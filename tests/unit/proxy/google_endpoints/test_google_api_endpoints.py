@@ -3,9 +3,11 @@
 Test to verify the Google GenAI proxy API endpoints
 """
 
+from collections.abc import Callable
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from litellm.types.utils import TokenCountResponse
@@ -170,7 +172,7 @@ def test_google_count_tokens_unchanged():
     )
 
     with patch(
-        "litellm.proxy.proxy_server.token_counter",
+        "litellm.proxy.proxy_server.count_request_tokens",
         new_callable=AsyncMock,
         return_value=fake_response,
     ):
@@ -192,7 +194,7 @@ def test_google_count_tokens_unexpected_failure_uses_the_google_error_envelope()
         pytest.skip(f"Skipping test due to missing dependency: {e}")
 
     with patch(
-        "litellm.proxy.proxy_server.token_counter",
+        "litellm.proxy.proxy_server.count_request_tokens",
         new_callable=AsyncMock,
         side_effect=RuntimeError("tokenizer unavailable"),
     ):
@@ -225,7 +227,7 @@ def test_google_count_tokens_uses_normalized_total_when_provider_shape_differs()
     )
 
     with patch(
-        "litellm.proxy.proxy_server.token_counter",
+        "litellm.proxy.proxy_server.count_request_tokens",
         new_callable=AsyncMock,
         return_value=fake_response,
     ):
@@ -240,3 +242,177 @@ def test_google_count_tokens_uses_normalized_total_when_provider_shape_differs()
         assert body["promptTokensDetails"] == []
         assert body["litellm_count_source"] == "token_count_model"
         assert body["litellm_count_model"] == "us.anthropic.claude-opus-5-5"
+
+
+@pytest.mark.parametrize("path", ["/v1beta/models/count-log-claude:countTokens", "/models/count-log-claude:countTokens"])
+def test_google_count_tokens_logs_one_line_with_the_callers_call_id_model_and_count(
+    monkeypatch: pytest.MonkeyPatch, token_count_log_lines: Callable[[], tuple[dict[str, object], ...]], path: str
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+    from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    claude: Final = {"model": "anthropic/claude-zeta-9", "api_key": "test-key", "api_base": "https://count-tokens.test"}
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "count-log-claude",
+                    "litellm_params": claude,
+                    "model_info": {"id": "count-log-gemini-deployment"},
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        anthropic_count_tokens_handler,
+        "get_async_httpx_client",
+        lambda *args, **kwargs: AsyncHTTPHandler(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"input_tokens": 77}, request=request)
+            )
+        ),
+    )
+
+    response: Final = _build_test_client().post(
+        path,
+        json={"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]},
+        headers={"x-litellm-call-id": "count-log-gemini"},
+    )
+
+    assert (response.status_code, response.json()["totalTokens"]) == (200, 77), response.text
+    assert response.headers.get("x-litellm-call-id") == "count-log-gemini"
+    assert token_count_log_lines() == (
+        {
+            "litellm_call_id": "count-log-gemini",
+            "request_model": "count-log-claude",
+            "model_id": "count-log-gemini-deployment",
+            "model_used": "claude-zeta-9",
+            "input_tokens": 77,
+            "count_source": "provider",
+            "status_code": 200,
+        },
+    )
+
+
+def test_google_count_tokens_rejected_body_logs_the_400_it_answers(
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+) -> None:
+    response: Final = _build_test_client().post(
+        "/v1beta/models/count-log-claude:countTokens",
+        json={"contents": "not a list"},
+        headers={"x-litellm-call-id": "count-log-gemini-bad-body"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert token_count_log_lines() == (
+        {
+            "litellm_call_id": "count-log-gemini-bad-body",
+            "request_model": "count-log-claude",
+            "model_id": None,
+            "model_used": None,
+            "input_tokens": None,
+            "count_source": None,
+            "status_code": 400,
+        },
+    )
+
+
+@pytest.mark.parametrize("client_call_id", [None, "count-echo-gemini"])
+def test_google_count_tokens_rejected_body_answers_the_call_id_its_count_line_names(
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]], client_call_id: str | None
+) -> None:
+    response: Final = _build_test_client().post(
+        "/v1beta/models/count-log-claude:countTokens",
+        json={"contents": "not a list"},
+        headers={} if client_call_id is None else {"x-litellm-call-id": client_call_id},
+    )
+
+    (line,) = token_count_log_lines()
+    assert (response.status_code, response.headers.get("x-litellm-call-id")) == (400, line["litellm_call_id"])
+    assert client_call_id in (None, line["litellm_call_id"])
+
+
+def _sends_clock(body: dict[str, object]) -> bool:
+    tools: Final = body.get("tools")
+    return isinstance(tools, list) and any(isinstance(tool, dict) and tool.get("type") == "clock" for tool in tools)
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_sends_the_persistent_setup_only_when_generate_content_sends_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import respx
+
+    import litellm
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "astra",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "<API_KEY>",
+                    "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    contents: Final = [{"role": "user", "parts": [{"text": "hello"}]}]
+    with respx.mock:
+        respx.route(host="testserver").pass_through()
+        chat: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "gpt-6.3-astra",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        responses: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "resp_1",
+                    "object": "response",
+                    "created_at": 0,
+                    "status": "completed",
+                    "model": "gpt-6.3-astra",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        await router.agenerate_content(model="astra", contents=contents)
+        count: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9})
+        )
+        answer: Final = _build_test_client().post("/v1beta/models/astra:countTokens", json={"contents": contents})
+    inference_sent: Final = json.loads((responses if responses.called else chat).calls.last.request.content)
+    counted: Final = json.loads(count.calls.last.request.content)
+
+    assert answer.status_code == 200, answer.text
+    assert counted.get("reasoning") == inference_sent.get("reasoning")
+    assert _sends_clock(counted) is _sends_clock(inference_sent)

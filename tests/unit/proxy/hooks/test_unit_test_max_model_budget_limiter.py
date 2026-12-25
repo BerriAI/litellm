@@ -10,7 +10,6 @@ import pytest
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.caching.redis_cache import RedisCache
-from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.hooks.model_max_budget_limiter import (
     PROXY_VirtualKeyModelMaxBudgetLimiter,
@@ -20,6 +19,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     model_budget_start_time_cache_key,
     resolve_model_budget,
 )
+from litellm.router_strategy.budget_limiter import budget_window_seconds
 
 
 async def _reset_at_of_open_window(
@@ -30,7 +30,7 @@ async def _reset_at_of_open_window(
             entity_type=entity_type, entity_id=entity_id, budget_model=budget_model, budget_duration=period
         )
     )
-    return datetime.fromtimestamp(started_at + duration_in_seconds(period), tz=timezone.utc).isoformat()
+    return datetime.fromtimestamp(started_at + budget_window_seconds(started_at, period), tz=timezone.utc).isoformat()
 
 
 # Test class setup
@@ -77,6 +77,53 @@ def test_budget_model_candidates():
                 "nova-pro-v1:0",
             ),
         ),
+        (
+            "bedrock/in.openai.gpt-5.6-luna",
+            (
+                "bedrock/in.openai.gpt-5.6-luna",
+                "in.openai.gpt-5.6-luna",
+                "openai.gpt-5.6-luna",
+                "gpt-5.6-luna",
+            ),
+        ),
+        (
+            "bedrock/in.openai.gpt-5.6-luna[1m]",
+            (
+                "bedrock/in.openai.gpt-5.6-luna[1m]",
+                "in.openai.gpt-5.6-luna[1m]",
+                "in.openai.gpt-5.6-luna",
+                "openai.gpt-5.6-luna",
+                "gpt-5.6-luna",
+            ),
+        ),
+        (
+            "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna[1m]",
+            (
+                "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna[1m]",
+                "in.openai.gpt-5.6-luna[1m]",
+                "in.openai.gpt-5.6-luna",
+                "openai.gpt-5.6-luna",
+                "gpt-5.6-luna",
+            ),
+        ),
+        (
+            "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
+            (
+                "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
+                "in.openai.gpt-5.6-luna",
+                "openai.gpt-5.6-luna",
+                "gpt-5.6-luna",
+            ),
+        ),
+        (
+            "litellm_proxy/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
+            (
+                "litellm_proxy/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
+                "in.openai.gpt-5.6-luna",
+                "openai.gpt-5.6-luna",
+                "gpt-5.6-luna",
+            ),
+        ),
     ],
 )
 def test_budget_model_candidates_reach_the_bedrock_family_name(model, expected):
@@ -96,6 +143,8 @@ def test_budget_model_candidates_reach_the_bedrock_family_name(model, expected):
         "gpt-image-1.5",
         "not-a-real-model.with.dots",
         "ft:gpt-4o:acme::abc",
+        "litellm_proxy/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "warn/in.openai.gpt-5.6-luna",
     ],
 )
 def test_budget_model_candidates_never_split_a_non_bedrock_dotted_name(model):
@@ -107,6 +156,35 @@ def test_budget_model_candidates_never_split_a_non_bedrock_dotted_name(model):
     """
     for candidate in _budget_model_candidates(model):
         assert candidate in (model, model.split("/")[-1])
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["in", "us", "global", "bedrock/in", "bedrock/converse/ca", "arn:aws:bedrock:ap-south-1:1:inference-profile/in[1m]"],
+)
+def test_a_bare_cross_region_prefix_is_matched_only_as_itself(model: str) -> None:
+    for candidate in _budget_model_candidates(model):
+        assert candidate in (model, model.split("/")[-1])
+
+
+@pytest.mark.parametrize(
+    "model,profile_id",
+    [
+        ("bedrock/in.anthropic.claude-haiku-5-5[1m]", "in.anthropic.claude-haiku-5-5"),
+        ("bedrock/global.anthropic.claude-haiku-5-5[1m]", "global.anthropic.claude-haiku-5-5"),
+        ("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0:28k", "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        (
+            "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna[1m]",
+            "in.openai.gpt-5.6-luna",
+        ),
+    ],
+)
+def test_a_profile_id_budget_governs_its_suffixed_deployments(model: str, profile_id: str) -> None:
+    resolved = resolve_model_budget(
+        model=model, model_max_budget={profile_id: {"budget_limit": 1.0, "time_period": "1d"}}
+    )
+    assert resolved is not None
+    assert resolved.budget_model == profile_id
 
 
 # Test resolve_model_budget
@@ -926,19 +1004,37 @@ async def test_bedrock_traffic_charges_the_bare_family_name_budget():
 
 
 @pytest.mark.asyncio
-async def test_user_model_budget_window_resets_when_the_period_elapses():
-    """
-    A monthly user budget must start a fresh window once the period elapses,
-    and the window start must be scoped to that one budget model so a second
-    model on a shorter period cannot drag it forward.
-    """
+@pytest.mark.parametrize(
+    ("charged_at", "expired_window_start", "next_reset"),
+    [
+        (
+            datetime(2026, 10, 31, tzinfo=timezone.utc),
+            datetime(2026, 9, 30, tzinfo=timezone.utc),
+            datetime(2026, 11, 30, tzinfo=timezone.utc),
+        ),
+        (
+            datetime(2024, 3, 1, tzinfo=timezone.utc),
+            datetime(2024, 1, 31, tzinfo=timezone.utc),
+            datetime(2024, 4, 1, tzinfo=timezone.utc),
+        ),
+        (
+            datetime(2025, 3, 1, tzinfo=timezone.utc),
+            datetime(2025, 1, 31, tzinfo=timezone.utc),
+            datetime(2025, 4, 1, tzinfo=timezone.utc),
+        ),
+    ],
+    ids=["shorter-current-month", "leap-february", "non-leap-february"],
+)
+async def test_user_model_budget_window_resets_when_the_period_elapses(
+    charged_at: datetime, expired_window_start: datetime, next_reset: datetime
+) -> None:
     from litellm.proxy.hooks.model_max_budget_limiter import (
         model_budget_spend_cache_key,
         model_budget_start_time_cache_key,
     )
 
     dual_cache = DualCache()
-    limiter = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=dual_cache)
+    limiter = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=dual_cache, clock=charged_at.timestamp)
     user_id = "user-1"
     user_model_max_budget = {"gpt-4": {"budget_limit": 1.0, "time_period": "1mo"}}
     spend_key = model_budget_spend_cache_key(
@@ -969,13 +1065,10 @@ async def test_user_model_budget_window_resets_when_the_period_elapses():
             model="gpt-4",
         )
 
-    # Age the window past its period. The next charge opens a new window rather
-    # than adding to the exhausted one.
-    elapsed = duration_in_seconds("1mo") + 60
     await dual_cache.async_set_cache(
         key=start_time_key,
-        value=datetime.now(timezone.utc).timestamp() - elapsed,
-        ttl=elapsed,
+        value=expired_window_start.timestamp(),
+        ttl=60,
     )
 
     await limiter.async_log_success_event(kwargs, response_obj=None, start_time=None, end_time=None)
@@ -985,14 +1078,13 @@ async def test_user_model_budget_window_resets_when_the_period_elapses():
         entity_id=user_id,
         model_max_budget=user_model_max_budget,
         cache=dual_cache,
+        now=charged_at,
     ) == {
         "gpt-4": {
             "current_spend": 1.5,
             "budget_limit": 1.0,
             "time_period": "1mo",
-            "budget_reset_at": await _reset_at_of_open_window(
-                dual_cache, Litellm_EntityType.USER, user_id, "gpt-4", "1mo"
-            ),
+            "budget_reset_at": next_reset.isoformat(),
         }
     }
 

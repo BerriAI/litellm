@@ -5,8 +5,8 @@ from typing import Final
 import pytest
 from pydantic import JsonValue, TypeAdapter
 
-from tests.integration._support.client import Gateway, string_value
-from tests.integration._support.database import read_rows
+from tests.integration._support.client import Gateway, object_value, string_value
+from tests.integration._support.database import read_rows, write_rows
 from tests.integration._support.process import owned_proxy
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -35,12 +35,30 @@ def test_shortening_budget_duration_moves_reset_at_onto_the_new_schedule(gateway
 
 
 BUDGET_COLUMNS: Final = (
-    "budget_id, max_budget, soft_budget, max_parallel_requests, tpm_limit, rpm_limit, tpd_limit, model_max_budget, "
-    "budget_duration, allowed_models, temp_budget_increase, temp_budget_expiry, created_by, updated_by"
+    "budget_id, name, max_budget, soft_budget, max_parallel_requests, tpm_limit, rpm_limit, tpd_limit, "
+    "model_max_budget, model_tpm_limit, model_rpm_limit, budget_duration, budget_limits, cap_policy, "
+    "budget_reset_count, allowed_models, temp_budget_increase, temp_budget_expiry, created_by, updated_by"
 )
 VOLATILE_INFO_FIELDS: Final = frozenset({"created_at", "updated_at", "budget_reset_at"})
 UNLOADED_RELATIONS: Final[dict[str, JsonValue]] = dict.fromkeys(
     (
+        "apps",
+        "app_groups",
+        "app_group_org_budgets",
+        "app_default_tiers",
+        "app_default_members",
+        "app_org_tiers",
+        "app_org_budgets",
+        "app_member_budgets",
+        "app_org_overrides",
+        "app_org_members",
+        "app_member_overrides",
+        "customer_organization_defaults",
+        "customer_organizations",
+        "customer_teams",
+        "customer_members",
+        "customer_member_overrides",
+        "customer_team_overrides",
         "organization",
         "projects",
         "keys",
@@ -121,6 +139,7 @@ def test_partial_update_keeps_sibling_budget_fields(gateway: Gateway) -> None:
         creator: Final = string_value(_budget_row(budget_id)["created_by"])
         expected: Final[dict[str, JsonValue]] = {
             "budget_id": budget_id,
+            "name": None,
             "max_budget": 10.0,
             "soft_budget": 5.0,
             "max_parallel_requests": None,
@@ -128,19 +147,24 @@ def test_partial_update_keeps_sibling_budget_fields(gateway: Gateway) -> None:
             "rpm_limit": 60,
             "tpd_limit": 100000,
             "model_max_budget": {"openai/gpt-4o-mini": {"max_budget": 1.0, "budget_duration": "1d"}},
+            "model_tpm_limit": None,
+            "model_rpm_limit": None,
             "budget_duration": "30d",
+            "budget_limits": None,
+            "cap_policy": None,
+            "budget_reset_count": 0,
             "allowed_models": [],
             "temp_budget_increase": None,
             "temp_budget_expiry": None,
             "created_by": creator,
             "updated_by": creator,
         }
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         before_partial: Final = datetime.now(timezone.utc)
         _update(gateway, {"budget_id": budget_id, "max_budget": 20.0})
         expected["max_budget"] = 20.0
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         _update(
             gateway,
@@ -150,11 +174,11 @@ def test_partial_update_keeps_sibling_budget_fields(gateway: Gateway) -> None:
             },
         )
         expected["model_max_budget"] = {"openai/gpt-4o-mini": {"max_budget": 2.0, "budget_duration": "1d"}}
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         _update(gateway, {"budget_id": budget_id, "soft_budget": None})
         expected["soft_budget"] = None
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         before_hourly: Final = datetime.now(timezone.utc)
         _update(gateway, {"budget_id": budget_id, "budget_duration": "1h"})
@@ -213,3 +237,50 @@ def test_model_max_budget_update_is_refused_by_the_handler_without_a_license(gat
             served: Final = unlicensed.request("POST", "/budget/update", {"budget_id": budget_id, "max_budget": 20.0})
             assert served.status_code == 200, served.text
             assert _budget_row(budget_id) == {**before, "max_budget": 20.0}
+
+
+def _team_metadata(gateway: Gateway, team_id: str) -> dict[str, object]:
+    info: Final = object_value(gateway.get("/team/info", params={"team_id": team_id})["team_info"])
+    return dict(object_value(info["metadata"]))
+
+
+def test_team_takes_a_new_member_budget_after_its_member_budget_is_deleted(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team_id: Final = scenario.team(team_member_budget=10.0, metadata={"cost_center": "kept"})
+        untouched_team_id: Final = scenario.team(team_member_budget=5.0)
+        deleted_budget_id: Final = string_value(_team_metadata(gateway, team_id)["team_member_budget_id"])
+        untouched_metadata: Final = _team_metadata(gateway, untouched_team_id)
+
+        deleted: Final = gateway.request("POST", "/budget/delete", {"id": deleted_budget_id})
+        assert deleted.status_code == 200, deleted.text
+        assert _team_metadata(gateway, team_id) == {"cost_center": "kept"}
+        assert _team_metadata(gateway, untouched_team_id) == untouched_metadata
+
+        updated: Final = gateway.request("POST", "/team/update", {"team_id": team_id, "team_member_budget": 20.0})
+        assert updated.status_code == 200, updated.text
+        new_budget_id: Final = string_value(_team_metadata(gateway, team_id)["team_member_budget_id"])
+        assert new_budget_id != deleted_budget_id
+        scenario.cleanups.callback(scenario.delete_budget, new_budget_id)
+        assert gateway.rows('SELECT max_budget FROM "LiteLLM_BudgetTable" WHERE budget_id = %s', (new_budget_id,)) == [
+            {"max_budget": 20.0}
+        ]
+
+
+def test_team_whose_metadata_names_a_missing_member_budget_takes_a_new_one(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team_id: Final = scenario.team(metadata={"cost_center": "kept"})
+        write_rows(
+            """UPDATE "LiteLLM_TeamTable" SET metadata = metadata || '{"team_member_budget_id": "missing-budget"}'
+            WHERE team_id = %s""",
+            (team_id,),
+        )
+
+        updated: Final = gateway.request("POST", "/team/update", {"team_id": team_id, "team_member_budget": 20.0})
+        assert updated.status_code == 200, updated.text
+        metadata: Final = _team_metadata(gateway, team_id)
+        new_budget_id: Final = string_value(metadata["team_member_budget_id"])
+        scenario.cleanups.callback(scenario.delete_budget, new_budget_id)
+        assert metadata == {"cost_center": "kept", "team_member_budget_id": new_budget_id}
+        assert gateway.rows('SELECT max_budget FROM "LiteLLM_BudgetTable" WHERE budget_id = %s', (new_budget_id,)) == [
+            {"max_budget": 20.0}
+        ]

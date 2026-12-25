@@ -7,12 +7,17 @@ looking up deployments — matching the behavior of the auth path in
 auth_checks.py:model_in_access_group().
 """
 
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from prisma.errors import PrismaError
 
-from litellm import Router
+from litellm._logging import verbose_proxy_logger
+
 from litellm.proxy.proxy_server import _filter_models_by_team_id
+from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
 def _make_model(model_name: str, model_id: str, access_groups: list[str] = None):
@@ -57,9 +62,9 @@ async def test_filter_resolves_access_group_names():
     all_models = [gpt4o, gpt5, claude]
 
     # Router mock
-    mock_router = MagicMock()
+    mock_router = route_entry_points_to_stubs(MagicMock())
     # get_model_access_groups returns {group_name: [model_names]}
-    mock_router.get_model_access_groups_usable_by_team.return_value = {
+    mock_router.get_model_access_groups.return_value = {
         "Group-A": ["gpt-4o", "gpt-5"],
         "Group-B": ["claude-3"],
     }
@@ -113,8 +118,8 @@ async def test_filter_resolves_mix_of_access_groups_and_literal_names():
 
     all_models = [gpt4o, gpt5, claude, mistral]
 
-    mock_router = MagicMock()
-    mock_router.get_model_access_groups_usable_by_team.return_value = {
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.get_model_access_groups.return_value = {
         "Group-A": ["gpt-4o", "gpt-5"],
         "Group-B": ["claude-3"],
     }
@@ -158,8 +163,8 @@ async def test_filter_excludes_models_from_other_access_group():
 
     all_models = [gpt4o, claude, llama]
 
-    mock_router = MagicMock()
-    mock_router.get_model_access_groups_usable_by_team.return_value = {
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.get_model_access_groups.return_value = {
         "Group-A": ["gpt-4o"],
         "Group-B": ["claude-3", "llama-4"],
     }
@@ -197,8 +202,8 @@ async def test_filter_db_fallback_receives_resolved_model_names():
     gpt4o = _make_model("gpt-4o", "id-1", ["Group-A"])
     all_models = [gpt4o]
 
-    mock_router = MagicMock()
-    mock_router.get_model_access_groups_usable_by_team.return_value = {
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.get_model_access_groups.return_value = {
         "Group-A": ["gpt-4o", "gpt-5"],
     }
     # get_model_list returns nothing — forces reliance on the DB fallback
@@ -212,9 +217,7 @@ async def test_filter_db_fallback_receives_resolved_model_names():
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
-    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(
-        return_value=[mock_db_model]
-    )
+    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[mock_db_model])
 
     result = await _filter_models_by_team_id(
         all_models=all_models,
@@ -234,46 +237,84 @@ async def test_filter_db_fallback_receives_resolved_model_names():
 
 
 @pytest.mark.asyncio
-async def test_filter_by_team_id_keeps_other_teams_deployments_out_of_a_shared_access_group():
-    router = Router(
-        model_list=[
-            {
-                "model_name": "bedrock-nova",
-                "litellm_params": {"model": "bedrock/us.amazon.nova-micro-v1:0"},
-                "model_info": {"id": "global-nova", "access_groups": ["bedrock-group"]},
-            },
-            {
-                "model_name": "model_name_team-b_1111",
-                "litellm_params": {"model": "bedrock/us.amazon.nova-micro-v1:0", "api_base": "https://team-b.example"},
-                "model_info": {
-                    "id": "team-b-nova",
-                    "team_id": "team-b",
-                    "team_public_model_name": "team-b-nova",
-                    "access_groups": ["bedrock-group"],
-                },
-            },
-        ]
-    )
-    db_rows = {
-        "bedrock-nova": MagicMock(model_id="global-nova", model_name="bedrock-nova"),
-        "model_name_team-b_1111": MagicMock(model_id="team-b-nova", model_name="model_name_team-b_1111"),
-    }
+async def test_filter_resolves_unified_access_group_ids():
+    model_a = _make_model("model-A", "id-a")
+    model_b = _make_model("model-B", "id-b")
+    model_c = _make_model("model-C", "id-c")
+    all_models = [model_a, model_b, model_c]
 
-    async def find_many(where):
-        return [row for name, row in db_rows.items() if name in where["model_name"]["in"]]
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.get_model_access_groups.return_value = {}
+    mock_router.get_model_list = MagicMock(
+        side_effect=lambda model_name=None, team_id=None: [m for m in all_models if m["model_name"] == model_name]
+    )
+
+    team_db = _make_team(models=["no-default-models"])
+    team_db.model_dump.return_value["access_group_ids"] = ["ag-1"]
+
+    assigned_group = MagicMock()
+    assigned_group.access_group_id = "ag-1"
+    assigned_group.access_model_names = ["model-B"]
+
+    unassigned_group = MagicMock()
+    unassigned_group.access_group_id = "ag-other"
+    unassigned_group.access_model_names = ["model-C"]
+
+    stored_groups = [assigned_group, unassigned_group]
+
+    async def _find_access_groups(*, where=None):
+        requested_ids = set((where or {}).get("access_group_id", {}).get("in", []))
+        return [group for group in stored_groups if group.access_group_id in requested_ids]
 
     mock_prisma = MagicMock()
-    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=_make_team(models=["bedrock-group"], team_id="team-a"))
-    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=find_many)
-    all_models = [{**row, "model_info": {**row["model_info"], "access_via_team_ids": []}} for row in router.model_list]
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
+    mock_prisma.db.litellm_accessgrouptable.find_many = AsyncMock(side_effect=_find_access_groups)
+    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
 
     result = await _filter_models_by_team_id(
         all_models=all_models,
-        team_id="team-a",
+        team_id="team_alpha",
         prisma_client=mock_prisma,
-        llm_router=router,
+        llm_router=mock_router,
     )
 
-    assert [m["model_info"]["id"] for m in result] == ["global-nova"]
-    queried_names = mock_prisma.db.litellm_proxymodeltable.find_many.call_args[1]["where"]["model_name"]["in"]
-    assert set(queried_names) == {"bedrock-nova"}
+    assert [m["model_name"] for m in result] == ["model-B"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "database_error",
+    [PrismaError("database unavailable"), httpx.ReadTimeout("database read timed out")],
+)
+async def test_filter_warns_and_keeps_team_models_when_access_groups_cannot_be_read(caplog, database_error):
+    model_a = _make_model("model-A", "id-a")
+    model_b = _make_model("model-B", "id-b")
+    all_models = [model_a, model_b]
+
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.get_model_access_groups.return_value = {}
+    mock_router.get_model_list = MagicMock(
+        side_effect=lambda model_name=None, team_id=None: [m for m in all_models if m["model_name"] == model_name]
+    )
+
+    team_db = _make_team(models=["model-A"])
+    team_db.model_dump.return_value["access_group_ids"] = ["ag-1"]
+
+    mock_prisma = MagicMock()
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
+    mock_prisma.db.litellm_accessgrouptable.find_many = AsyncMock(side_effect=database_error)
+    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        result = await _filter_models_by_team_id(
+            all_models=all_models,
+            team_id="team_alpha",
+            prisma_client=mock_prisma,
+            llm_router=mock_router,
+        )
+
+    assert [m["model_name"] for m in result] == ["model-A"]
+    assert any(
+        record.levelno == logging.WARNING and "team_alpha" in record.getMessage() and "ag-1" in record.getMessage()
+        for record in caplog.records
+    )

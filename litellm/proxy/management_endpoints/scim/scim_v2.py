@@ -6,9 +6,9 @@ This is an enterprise feature and requires a premium license.
 
 import re
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial, reduce
+from http import HTTPStatus
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, NamedTuple, NoReturn, Protocol, TypeAlias, overload
@@ -53,7 +53,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     delete_cache_team_object,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import (
+from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
     evict_and_broadcast,
     evict_local,
@@ -65,8 +65,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.litellm_pre_call_utils import sanitize_for_log
 from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
+from litellm.proxy.management_endpoints.scim.scim_errors import ScimError, ScimRoute, scim_detail_of
 from litellm.proxy.management_endpoints.scim.scim_transformations import (
     ScimTransformations,
+    uses_user_id_as_username,
 )
 from litellm.proxy.management_endpoints.team_endpoints import (
     delete_validated_team_rows,
@@ -74,7 +76,11 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     team_member_add,
     team_member_delete,
 )
-from litellm.proxy.management_helpers.access_group_team_sync import USER_ROWS_LOCK_SQL
+from litellm.proxy.management_helpers.access_group_team_sync import (
+    DETACH_TEAM_FROM_USERS_SQL,
+    TEAM_ADVISORY_LOCK_SQL,
+    USER_ROWS_LOCK_SQL,
+)
 from litellm.proxy.management_helpers.bulk_user_creation import (
     BULK_NEW_USER_CONCURRENCY,
     _bounded,  # pyright: ignore[reportPrivateUsage]  # the bounded gather /user/bulk_new runs its row writes through
@@ -90,6 +96,7 @@ from litellm.proxy.management_helpers.team_roster_sync import (
     RosterSyncOutcome,
     RosterTarget,
     TeamGone,
+    new_team_request_with_defaults,
     sync_team_roster,
     team_tx_db,
     user_tx_db,
@@ -130,7 +137,7 @@ class _UserTableClient(Protocol):
         where: Mapping[str, object] | None = None,
         skip: int | None = None,
         take: int | None = None,
-        order: Mapping[str, str] | None = None,
+        order: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
     ) -> Sequence[LiteLLM_UserTable]: ...
 
     async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_UserTable: ...
@@ -148,7 +155,7 @@ class _TeamTableClient(Protocol):
         where: Mapping[str, object] | None = None,
         skip: int | None = None,
         take: int | None = None,
-        order: Mapping[str, str] | None = None,
+        order: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
     ) -> Sequence[LiteLLM_TeamTable]: ...
 
     async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_TeamTable: ...
@@ -229,9 +236,15 @@ class UserProvisionerHelpers:
             return None
 
         requested_teams: Final = list(dict.fromkeys(new_user_request.teams or []))
-        new_teams: Final = requested_teams if requested_teams else list(existing_user.teams or [])
+        new_teams: Final = (
+            list(_keep_record_team_order(existing_user.teams or [], requested_teams))
+            if requested_teams
+            else list(existing_user.teams or [])
+        )
 
         if new_user_request.user_id != existing_user.user_id:
+            if uses_user_id_as_username():
+                raise HTTPException(status_code=409, detail="Email already belongs to a different user ID.")
             verbose_proxy_logger.info(
                 "SCIM: email %s already provisioned as user_id=%s, keeping that id instead of re-keying to %s",
                 new_user_request.user_email,
@@ -250,7 +263,6 @@ class UserProvisionerHelpers:
             data={
                 "user_email": new_user_request.user_email,
                 "user_alias": new_user_request.user_alias,
-                "teams": new_teams,
                 "metadata": safe_dumps(new_user_request.metadata),
                 **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
             },
@@ -290,7 +302,9 @@ scim_router: Final = APIRouter(
     prefix="/scim/v2",
     tags=["✨ SCIM v2 (Enterprise Only)"],
     dependencies=[Depends(premium_user_check)],
+    route_class=ScimRoute,
 )
+placeholder_router: Final = APIRouter()
 
 SCIM_MAX_PAGE_SIZE: Final = 100
 
@@ -904,10 +918,6 @@ class _UserIdWhere(TypedDict):
     user_id: ReadOnly[str]
 
 
-class _ScimErrorDetail(TypedDict):
-    error: ReadOnly[str]
-
-
 async def _ensure_group_member_user(
     user_id: str,
     created_via: str,
@@ -928,7 +938,7 @@ async def _ensure_group_member_user(
     existing: Final = await _table(UserRepository(prisma_client)).find_unique(where=where)
     if existing is not None:
         return None
-    detail: Final[_ScimErrorDetail] = {
+    detail: Final[ScimErrorDetail] = {
         "error": f"Failed to create user '{user_id}' while provisioning group membership."
     }
     raise HTTPException(status_code=500, detail=detail)
@@ -943,14 +953,14 @@ async def _raise_if_batch_over_license_limit(new_user_count: int, prisma_client:
         return
     billable_users: Final = await UserRepository(prisma_client).count_billable_users()
     if _license_check.is_over_limit(total_users=billable_users + new_user_count):
-        detail: Final[_ScimErrorDetail] = {
+        detail: Final[ScimErrorDetail] = {
             "error": "License is over limit. Please contact support@berri.ai to upgrade your license."
         }
         raise HTTPException(status_code=403, detail=detail)
 
 
 def _member_not_provisioned_error(user_id: str) -> HTTPException:
-    detail: Final[_ScimErrorDetail] = {
+    detail: Final[ScimErrorDetail] = {
         "error": f"User with ID '{user_id}' does not exist. "
         "Please create the user first via POST /Users before adding to group."
     }
@@ -1110,9 +1120,9 @@ async def _resolve_group_member_ids(
     created_users: Final = await _create_group_member_users(unique_unknown_ids, created_via, prisma_client)
 
     return GroupMemberExtractionResult(
-        existing_member_ids=partition.resolved_ids,
-        created_users=created_users,
-        all_member_ids=_admitted_member_ids(classified, frozenset(unique_unknown_ids)),
+        existing_member_ids=list(partition.resolved_ids),
+        created_users=list(created_users),
+        all_member_ids=list(_admitted_member_ids(classified, frozenset(unique_unknown_ids))),
     )
 
 
@@ -1165,7 +1175,7 @@ async def _handle_team_membership_changes(
     existing_teams_set: Final = set(existing_teams)
     new_teams_set: Final = set(new_teams)
 
-    teams_to_add: Final = new_teams_set - existing_teams_set
+    teams_to_add: Final = tuple(team for team in dict.fromkeys(new_teams) if team not in existing_teams_set)
     teams_to_remove: Final = existing_teams_set - new_teams_set
 
     if teams_to_add or teams_to_remove:
@@ -1175,6 +1185,52 @@ async def _handle_team_membership_changes(
             teams_ids_to_remove_user_from=list(teams_to_remove),
             raise_on_error=True,
         )
+
+
+async def _sync_requested_teams(
+    prisma_client: PrismaClient,
+    user_id: str,
+    record_teams: Sequence[str],
+    requested_teams: Sequence[str],
+) -> tuple[str, ...]:
+    """Write the roster change, drop deleted teams from the user's teams, and return the requested teams that exist.
+
+    A group the IdP pushed before LiteLLM has a team for it must not hold back the rest of the
+    request, since that same request may be the one that deactivates the user.
+    """
+    changed: Final = frozenset(record_teams) ^ frozenset(requested_teams)
+    rows: Final = await find_many_in(
+        _table(TeamRepository(prisma_client, use_writer=True)),
+        "team_id",
+        changed,
+        chunk_size=SCIM_GROUP_MEMBER_LOOKUP_BATCH_SIZE,
+    )
+    teamless: Final = changed - frozenset(team.team_id for team in rows)
+    if teamless:
+        verbose_proxy_logger.warning(
+            "SCIM: ignoring groups with no LiteLLM team for user %s: %s",
+            sanitize_for_log(user_id),
+            sanitize_for_log(sorted(teamless)),
+        )
+
+    for deleted_team in sorted(teamless.intersection(record_teams)):
+        await _detach_deleted_team(prisma_client, user_id, deleted_team)
+
+    teams_to_keep: Final = tuple(team for team in requested_teams if team not in teamless)
+    await _handle_team_membership_changes(
+        user_id=user_id,
+        existing_teams=[team for team in record_teams if team not in teamless],
+        new_teams=list(teams_to_keep),
+    )
+    return teams_to_keep
+
+
+async def _detach_deleted_team(prisma_client: PrismaClient, user_id: str, team_id: str) -> None:
+    async with prisma_client.tx() as tx:
+        await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
+        if await TeamRepository(prisma_client).get_members_with_roles_locked(tx, team_id) is not None:
+            return
+        await tx.execute_raw(DETACH_TEAM_FROM_USERS_SQL, team_id, [user_id])
 
 
 SCIM_BLOCKED_METADATA_KEY: Final = "scim_blocked"
@@ -1290,7 +1346,7 @@ async def _create_user_if_not_exists(user_id: str, created_via: str = "scim_grou
         if litellm.default_internal_user_params:
             default_role = litellm.default_internal_user_params.get("user_role")
 
-        new_user_request: Final = NewUserRequest(
+        new_user_request: Final = SCIMNewUserRequest(
             user_id=user_id,
             user_email=user_id,  # We don't have email from group membership
             user_alias=None,
@@ -1327,14 +1383,6 @@ async def _get_team_member_user_ids_from_team(team: LiteLLM_TeamTable) -> list[s
             if user_id is not None:
                 member_user_ids.append(user_id)
     return member_user_ids
-
-
-# Dependency to set the correct SCIM Content-Type
-async def set_scim_content_type(response: Response):
-    """Sets the Content-Type header to application/scim+json"""
-    # Check if content type is already application/json, only override in that case
-    # Avoids overriding for non-JSON responses or already correct types if they were set manually
-    response.headers["Content-Type"] = "application/scim+json"
 
 
 def _get_resource_types(base_url: str = "/scim/v2") -> Sequence[SCIMResourceType]:
@@ -1379,7 +1427,7 @@ def _get_schemas() -> Sequence[SCIMSchema]:
                     multiValued=False,
                     description="Unique identifier for the User.",
                     required=True,
-                    mutability="readWrite",
+                    mutability="immutable" if uses_user_id_as_username() else "readWrite",
                     returned="default",
                     uniqueness="server",
                 ),
@@ -1576,13 +1624,13 @@ def _get_schemas() -> Sequence[SCIMSchema]:
 @scim_router.get(
     "",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 @scim_router.get(
     "/",
     status_code=200,
     include_in_schema=False,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_scim_base(request: Request):
     """
@@ -1608,7 +1656,7 @@ async def get_scim_base(request: Request):
 @scim_router.get(
     "/ResourceTypes",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_resource_types(request: Request):
     """
@@ -1633,7 +1681,7 @@ async def get_resource_types(request: Request):
 @scim_router.get(
     "/ResourceTypes/{resource_type_id}",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_resource_type(
     request: Request,
@@ -1657,7 +1705,7 @@ async def get_resource_type(
 @scim_router.get(
     "/Schemas",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_schemas(request: Request):
     """
@@ -1681,7 +1729,7 @@ async def get_schemas(request: Request):
 @scim_router.get(
     "/Schemas/{schema_id:path}",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_schema(
     request: Request,
@@ -1705,7 +1753,7 @@ async def get_schema(
     "/ServiceProviderConfig",
     response_model=SCIMServiceProviderConfig,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_service_provider_config(request: Request):
     """Return SCIM Service Provider Configuration."""
@@ -1715,23 +1763,41 @@ async def get_service_provider_config(request: Request):
         request.url,
         safe_get_request_headers(request),
     )
-    meta: Final = {
-        "resourceType": "ServiceProviderConfig",
-        "location": str(request.url),
-    }
-    return SCIMServiceProviderConfig(meta=meta)
+    return SCIMServiceProviderConfig(
+        meta={
+            "resourceType": "ServiceProviderConfig",
+            "location": str(request.url),
+        }
+    )
 
 
 def _parse_scim_eq_filter(scim_filter: str) -> tuple[str, str] | None:
-    """Parse the SCIM equality filters Okta uses before user lifecycle changes."""
-    match: Final = re.match(
-        r"""\s*([\w.]+)\s+eq\s+(['"]?)(.*?)\2\s*$""",
+    match: Final = re.fullmatch(
+        r"""\s*([\w.]+)\s+eq\s+(?:"([^"]*)"|'([^']*)'|([^\s"']+))\s*""",
         scim_filter,
         flags=re.IGNORECASE,
     )
     if not match:
         return None
-    return match.group(1).lower(), match.group(3)
+    return match.group(1).lower(), next(value for value in match.group(2, 3, 4) if value is not None)
+
+
+def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, object], str | None]:
+    if scim_filter is None or not scim_filter.strip():
+        return {}, None
+    match _parse_scim_eq_filter(scim_filter):
+        case ("username", value):
+            if uses_user_id_as_username():
+                return {"user_id": value}, None
+            return {"OR": [{"user_email": value}, {"user_id": value}]}, value
+        case ("emails.value", value):
+            return {"user_email": value}, None
+        case _:
+            raise ScimError(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail="Expected a single equality filter on userName or emails.value.",
+                scim_type="invalidFilter",
+            )
 
 
 # User Endpoints
@@ -1739,7 +1805,7 @@ def _parse_scim_eq_filter(scim_filter: str) -> tuple[str, str] | None:
     "/Users",
     response_model=SCIMListResponse,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_users(
     startIndex: int = Query(1, ge=1),
@@ -1756,41 +1822,29 @@ async def get_users(
         count,
         filter,
     )
+    where_conditions, matched_user_name = _user_filter_conditions(filter)
     try:
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
-        # Parse filter if provided (basic support)
-        where_conditions: Final[dict[str, object]] = {}
-        if filter:
-            # Okta locates users by userName before deprovisioning. LiteLLM
-            # exposes SCIM userName from user_email, while older SCIM-created
-            # users may still have user_id == userName, so support both.
-            parsed_filter: Final = _parse_scim_eq_filter(filter)
-            if parsed_filter:
-                filter_attribute, filter_value = parsed_filter
-                if filter_attribute == "username":
-                    where_conditions["OR"] = [
-                        {"user_email": filter_value},
-                        {"user_id": filter_value},
-                    ]
-                elif filter_attribute == "emails.value":
-                    where_conditions["user_email"] = filter_value
 
         # Get users from database
         users: Final[Sequence[LiteLLM_UserTable]] = await _table(UserRepository(prisma_client)).find_many(
             where=where_conditions,
             skip=(startIndex - 1),
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"user_id": "asc"}),
         )
 
         # Get total count for pagination
         total_count: Final = await _table(UserRepository(prisma_client)).count(where=where_conditions)
+        rewrite_user_name: Final = matched_user_name if total_count == 1 and len(users) == 1 else None
 
         # Convert to SCIM format
         scim_users: Final[list[SCIMUser]] = []
         for user in users:
             scim_user = await ScimTransformations.transform_litellm_user_to_scim_user(user=user)
-            scim_users.append(scim_user)
+            scim_users.append(
+                scim_user if rewrite_user_name is None else scim_user.model_copy(update={"userName": rewrite_user_name})
+            )
 
         return SCIMListResponse(
             totalResults=total_count,
@@ -1807,7 +1861,7 @@ async def get_users(
     "/Users/{user_id}",
     response_model=SCIMUser,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_user(
     user_id: str = Path(..., title="User ID"),
@@ -1831,7 +1885,7 @@ async def get_user(
     "/Users",
     response_model=SCIMUser,
     status_code=201,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def create_user(
     user: SCIMUser = Body(...),
@@ -1845,6 +1899,9 @@ async def create_user(
 
         # Extract data from SCIM user
         user_data: Final = _extract_scim_user_data(user)
+
+        if uses_user_id_as_username() and not (user.userName and user.userName.strip()):
+            raise HTTPException(status_code=400, detail="userName is required when mapped to user_id.")
 
         # Check if user already exists
         if user.userName:
@@ -1869,7 +1926,7 @@ async def create_user(
         admin_group: Final = await _get_scim_admin_group()
         resolved_role: Final = _resolve_scim_user_role(user.groups or [], admin_group, default_role)
 
-        new_user_request: Final = NewUserRequest(
+        new_user_request: Final = SCIMNewUserRequest(
             user_id=user_id,
             user_email=user_data["user_email"],
             user_alias=user_data["user_alias"],
@@ -1906,7 +1963,7 @@ async def create_user(
     "/Users/{user_id}",
     response_model=SCIMUser,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def update_user(
     user_id: str = Path(..., title="User ID"),
@@ -1927,6 +1984,8 @@ async def update_user(
 
         prev_active: Final = _user_scim_active(existing_user)
 
+        if uses_user_id_as_username() and "userName" in user.model_fields_set:
+            _validate_mapped_username(user_id, user.userName)
         user_data: Final = _extract_scim_user_data(user)
 
         # SCIM PUT may legally omit `active` (full-replace with the field absent).
@@ -1948,18 +2007,22 @@ async def update_user(
 
         # SCIM User.groups is readOnly (RFC 7643 4.1.2): IdPs sync membership via /Groups and send
         # no groups or `groups: []` on profile PUTs, so empty means unspecified, not "remove from every team"
-        target_teams: Final = user_data["teams"] or existing_user.teams
-        await _handle_team_membership_changes(
+        target_teams: Final = (
+            list(_keep_record_team_order(existing_user.teams, user_data["teams"]))
+            if user_data["teams"]
+            else existing_user.teams
+        )
+        await _sync_requested_teams(
+            prisma_client=prisma_client,
             user_id=user_id,
-            existing_teams=existing_user.teams,
-            new_teams=target_teams,
+            record_teams=existing_user.teams,
+            requested_teams=target_teams,
         )
 
         update_data: Final = {
             "user_email": user_data["user_email"],
             "user_alias": user_data["user_alias"],
             "sso_user_id": user_data["sso_user_id"],
-            "teams": target_teams,
             "metadata": safe_dumps(metadata),
         }
 
@@ -1987,6 +2050,8 @@ async def update_user(
 
         return scim_user
 
+    except ScimError:
+        raise
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -2052,7 +2117,7 @@ async def delete_user(
         raise handle_exception_on_proxy(e)
 
 
-@scim_router.get(
+@placeholder_router.get(
     "/placeholders",
     response_model=tuple[SCIMPlaceholder, ...],
     dependencies=(Depends(user_api_key_auth),),
@@ -2090,7 +2155,7 @@ def _placeholder_rejection(placeholder: LiteLLM_UserTable, resolved: tuple[str, 
     return None
 
 
-@scim_router.post(
+@placeholder_router.post(
     "/placeholders/{user_id}/merge",
     response_model=SCIMPlaceholderMergeResult,
     dependencies=(Depends(user_api_key_auth),),
@@ -2116,7 +2181,7 @@ async def merge_placeholder(
         keys: Final = await _table(VerificationTokenRepository(prisma_client)).find_many(where=owned_keys)
         rejection: Final = _placeholder_rejection(placeholder, resolved, len(keys))
         if rejection is not None:
-            detail: Final[_ScimErrorDetail] = {"error": rejection}
+            detail: Final[ScimErrorDetail] = {"error": rejection}
             raise HTTPException(status_code=409, detail=detail)
 
         target_user_id: Final = resolved[0]
@@ -2133,6 +2198,9 @@ async def merge_placeholder(
         )
     except Exception as e:
         raise handle_exception_on_proxy(e)
+
+
+scim_router.include_router(placeholder_router)
 
 
 def _parse_member_entry(entry: object) -> SCIMMember | None:
@@ -2241,19 +2309,35 @@ def _handle_name_update(path: str, op_type: str, value: object, scim_metadata: d
             scim_metadata["familyName"] = str(value)
 
 
-def _handle_group_operations(op_type: str, value: object, teams_set: set[str], path: str | None) -> set[str] | None:
-    """Handle group/team membership operations."""
-    group_values = _extract_group_values(value)
-    if not group_values and value is None:
-        group_values = _extract_ids_from_path_filter(path, "groups")
-    if op_type == "replace":
-        return set(group_values)
-    elif op_type == "add":
-        teams_set.update(group_values)
-    elif op_type == "remove":
-        for gid in group_values:
-            teams_set.discard(gid)
-    return None
+def _is_group_path(path: str | None) -> bool:
+    return isinstance(path, str) and path.lower().startswith("groups")
+
+
+def _removes_every_value(op: SCIMPatchOperation, attribute: str) -> bool:
+    return op.op == "remove" and op.value is None and (op.path or "").lower() == attribute
+
+
+def _apply_group_operation(teams: tuple[str, ...], op: SCIMPatchOperation) -> tuple[str, ...]:
+    if _removes_every_value(op, "groups"):
+        return ()
+    listed: Final = _extract_group_values(op.value)
+    group_values: Final = listed if listed or op.value is not None else _extract_ids_from_path_filter(op.path, "groups")
+    if op.op == "replace":
+        return tuple(dict.fromkeys(group_values))
+    if op.op == "add":
+        return tuple(dict.fromkeys((*teams, *group_values)))
+    removed: Final = frozenset(group_values)
+    return tuple(team for team in teams if team not in removed)
+
+
+def _keep_record_team_order(record_teams: Sequence[str], target_teams: Sequence[str]) -> tuple[str, ...]:
+    target: Final = frozenset(target_teams)
+    record: Final = tuple(dict.fromkeys(record_teams))
+    known: Final = frozenset(record)
+    return (
+        *(team for team in record if team in target),
+        *(team for team in dict.fromkeys(target_teams) if team not in known),
+    )
 
 
 def _multi_valued_attribute_base(path: str) -> str:
@@ -2517,11 +2601,19 @@ def _handle_generic_metadata(path: str, op_type: str, value: object, metadata: d
         metadata[path] = value
 
 
+_USERNAME_PATHS: Final = frozenset({"username", "urn:ietf:params:scim:schemas:core:2.0:user:username"})
+
+
+def _validate_mapped_username(user_id: str, value: object) -> None:
+    if value != user_id:
+        raise ScimError(status_code=400, detail="userName must match the immutable user ID.", scim_type="mutability")
+
+
 def _apply_patch_ops(
     existing_user: LiteLLM_UserTable,
     patch_ops: SCIMPatchOp,
-) -> tuple[dict[str, object], set[str]]:
-    """Apply patch operations and return update data and final team set."""
+) -> tuple[dict[str, object], tuple[str, ...]]:
+    """Apply patch operations and return update data and the final teams in order."""
     update_data: Final[dict[str, object]] = {}
     stored_metadata: Final[object] = TypeAdapter(object).validate_python(existing_user.model_dump().get("metadata"))
     metadata: Final = _JSON_OBJECT_ADAPTER.validate_python(stored_metadata) if isinstance(stored_metadata, dict) else {}
@@ -2541,9 +2633,7 @@ def _apply_patch_ops(
     if isinstance(enterprise, _InvalidEnterpriseValue):
         _raise_invalid_enterprise_value(enterprise)
 
-    teams_set: Final[set[str]] = set(existing_user.teams or [])
-    replace_team_set: set[str] | None = None
-
+    mapped: Final = uses_user_id_as_username()
     for op in patch_ops.Operations:
         path = op.path.lower() if isinstance(op.path, str) else ""
         value = op.value
@@ -2555,7 +2645,9 @@ def _apply_patch_ops(
                 if _enterprise_extension_sub_path(key) is not None:
                     continue
                 key_lower = key.lower()
-                if key_lower == "active":
+                if mapped and key_lower in _USERNAME_PATHS:
+                    _validate_mapped_username(existing_user.user_id, None if op_type == "remove" else val)
+                elif key_lower == "active":
                     _handle_active_update(op_type, val, metadata)
                 elif key_lower == "displayname":
                     _handle_displayname_update(op_type, val, update_data)
@@ -2575,7 +2667,9 @@ def _apply_patch_ops(
                             )
             continue
 
-        if path == "displayname":
+        if mapped and path in _USERNAME_PATHS:
+            _validate_mapped_username(existing_user.user_id, None if op_type == "remove" else value)
+        elif path == "displayname":
             _handle_displayname_update(op_type, value, update_data)
         elif path == "externalid":
             _handle_externalid_update(op_type, value, update_data)
@@ -2585,16 +2679,17 @@ def _apply_patch_ops(
             _handle_name_update(path, op_type, value, scim_metadata)
         elif _multi_valued_attribute_base(path) in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
             _handle_multi_valued_attribute_update(path, op_type, value, metadata)
-        elif path.startswith("groups"):
-            new_replace_set = _handle_group_operations(op_type, value, teams_set, op.path)
-            if new_replace_set is not None:
-                replace_team_set = new_replace_set
-        elif _enterprise_extension_sub_path(path) is not None:
+        elif _is_group_path(path) or _enterprise_extension_sub_path(path) is not None:
             continue
         else:
             _handle_generic_metadata(path, op_type, value, metadata)
 
-    final_team_set: Final = replace_team_set if replace_team_set is not None else teams_set
+    record_teams: Final = tuple(existing_user.teams or [])
+    group_ops: Final = tuple(op for op in patch_ops.Operations if _is_group_path(op.path))
+    final_teams: Final = _keep_record_team_order(
+        record_teams,
+        reduce(_apply_group_operation, group_ops, record_teams),
+    )
     final_metadata: Final = (
         {
             **{key: metadata_value for key, metadata_value in metadata.items() if key != SCIM_ENTERPRISE_METADATA_KEY},
@@ -2605,7 +2700,7 @@ def _apply_patch_ops(
         else {**metadata, "scim_metadata": scim_metadata}
     )
     update_data["metadata"] = final_metadata
-    return update_data, final_team_set
+    return update_data, final_teams
 
 
 def _is_user_not_in_team_error(exc: HTTPException) -> bool:
@@ -2658,7 +2753,7 @@ async def _attempt_roster_write(label: str, write: Callable[[], Awaitable[object
         return e.failures
     except Exception as e:  # noqa: BLE001  # this boundary turns any write failure into a value so the batch continues
         verbose_proxy_logger.exception("SCIM roster write failed (%s): %s", label, e)
-        return (RosterWriteFailure(description=f"{label}: {e}", status_code=_roster_write_status(e)),)
+        return (RosterWriteFailure(description=f"{label}: {scim_detail_of(e)}", status_code=_roster_write_status(e)),)
     return ()
 
 
@@ -2681,7 +2776,24 @@ async def _add_user_to_team(user_id: str, team_id: str) -> None:
     except ProxyException as e:
         if e.type != ProxyErrorTypes.team_member_already_in_team:
             raise
-        verbose_proxy_logger.debug("User %s is already in team %s, skipping add", user_id, team_id)
+        await _restore_team_on_roster_member(user_id, team_id)
+
+
+async def _restore_team_on_roster_member(user_id: str, team_id: str) -> None:
+    prisma_client: Final = await _get_prisma_client_or_raise_exception()
+    async with prisma_client.tx() as tx:
+        await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
+        roster: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, team_id)
+        if roster is None or all(member.user_id != user_id for member in roster):
+            return
+        restored: Final = await user_tx_db(tx).update_many(
+            where={"user_id": user_id, "NOT": {"teams": {"has": team_id}}},
+            data={"teams": {"push": [team_id]}},
+        )
+    if restored:
+        from litellm.proxy.proxy_server import user_api_key_cache
+
+        await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
 
 
 async def _remove_user_from_team(user_id: str, team_id: str) -> None:
@@ -2737,7 +2849,7 @@ async def patch_team_membership(
     "/Users/{user_id}",
     response_model=SCIMUser,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def patch_user(
     user_id: str = Path(..., title="User ID"),
@@ -2758,7 +2870,7 @@ async def patch_user(
 
         prev_active: Final = _user_scim_active(existing_user)
 
-        update_data, final_team_set = _apply_patch_ops(
+        update_data, final_teams = _apply_patch_ops(
             existing_user=existing_user,
             patch_ops=patch_ops,
         )
@@ -2766,19 +2878,17 @@ async def patch_user(
         patched_metadata: Final = update_data.get("metadata")
         new_active: Final = _scim_active_value(patched_metadata if isinstance(patched_metadata, Mapping) else None)
 
-        # Handle team membership changes
-        await _handle_team_membership_changes(
+        synced_teams: Final = await _sync_requested_teams(
+            prisma_client=prisma_client,
             user_id=user_id,
-            existing_teams=existing_user.teams or [],
-            new_teams=list(final_team_set),
+            record_teams=existing_user.teams or [],
+            requested_teams=final_teams,
         )
-
-        update_data["teams"] = list(final_team_set)
 
         admin_group: Final = await _get_scim_admin_group()
         if admin_group is not None:
             update_data["user_role"] = _resolve_scim_user_role(
-                await _scim_groups_from_team_ids(prisma_client, list(final_team_set)),
+                await _scim_groups_from_team_ids(prisma_client, list(synced_teams)),
                 admin_group,
                 _default_scim_user_role(),
             )
@@ -2804,6 +2914,8 @@ async def patch_user(
 
         return scim_user
 
+    except ScimError:
+        raise
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -2819,7 +2931,7 @@ class _TeamWhereConditions(TypedDict, total=False):
     "/Groups",
     response_model=SCIMListResponse,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_groups(
     startIndex: int = Query(1, ge=1),
@@ -2851,7 +2963,7 @@ async def get_groups(
             where=where_conditions,
             skip=(startIndex - 1),
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"team_id": "asc"}),
         )
 
         # Get total count for pagination
@@ -2899,7 +3011,7 @@ async def get_groups(
     "/Groups/{group_id}",
     response_model=SCIMGroup,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_group(
     group_id: str = Path(..., title="Group ID"),
@@ -2926,27 +3038,8 @@ def _new_team_request_with_defaults(
 ) -> NewTeamRequest:
     """Build the SCIM group's team request, applying litellm.default_team_params
     (including models) the same way SSO auto-created teams do."""
-    default_params: Final = litellm.default_team_params
-    defaults: Final[Mapping[str, object]] = (
-        deepcopy(default_params)
-        if isinstance(default_params, dict)
-        else default_params.model_dump(exclude_none=True)
-        if default_params is not None
-        else {}
-    )
-    default_metadata: Final = defaults.get("metadata")
-    metadata: Final = {
-        **(default_metadata if isinstance(default_metadata, dict) else {}),
-        SCIM_MANAGED_TEAM_METADATA_KEY: True,
-    }
-    return NewTeamRequest.model_validate(
-        {
-            **defaults,
-            "team_id": team_id,
-            "team_alias": team_alias,
-            "members_with_roles": members_with_roles,
-            "metadata": metadata,
-        }
+    return new_team_request_with_defaults(
+        team_id, team_alias, members_with_roles, metadata={SCIM_MANAGED_TEAM_METADATA_KEY: True}
     )
 
 
@@ -2954,7 +3047,7 @@ def _new_team_request_with_defaults(
     "/Groups",
     response_model=SCIMGroup,
     status_code=201,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def create_group(
     group: SCIMGroup = Body(...),
@@ -3008,7 +3101,7 @@ async def create_group(
     "/Groups/{group_id}",
     response_model=SCIMGroup,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def update_group(
     group_id: str = Path(..., title="Group ID"),
@@ -3130,7 +3223,7 @@ def _pathless_group_resource(op: SCIMPatchOperation) -> Mapping[str, object] | N
     resource: Final = _json_object_fields(op.value)
     if op.op != "remove" and resource is not None:
         return resource
-    detail: Final[_ScimErrorDetail] = {
+    detail: Final[ScimErrorDetail] = {
         "error": (
             "A remove operation requires a 'path' (RFC 7644 Section 3.5.2.2)"
             if op.op == "remove"
@@ -3152,7 +3245,9 @@ def _group_patch_attribute_values(op: SCIMPatchOperation) -> tuple[tuple[str, ob
     )
 
 
-def _replaces_members(op: SCIMPatchOperation) -> bool:
+def _sets_member_roster(op: SCIMPatchOperation) -> bool:
+    if _removes_every_value(op, "members"):
+        return True
     if op.op != "replace":
         return False
     return any(attribute.startswith("members") for attribute, _ in _group_patch_attribute_values(op))
@@ -3187,13 +3282,13 @@ async def _process_group_patch_operations(
     patch_ops: SCIMPatchOp, existing_team: LiteLLM_TeamTable, prisma_client: PrismaClient
 ) -> tuple[dict[str, object], set[str], set[str] | None]:
     """Process patch operations for a group and return update data, final members
-    and, when the request contained a member ``replace`` op, the absolute target
-    roster it declared (``None`` otherwise).
+    and, when the request contained a member ``replace`` op or a ``remove`` of every
+    member, the absolute target roster it declared (``None`` otherwise).
 
     ``add``/``remove`` are deltas relative to the current roster, but ``replace``
-    is absolute: it declares the roster is exactly this set, so the caller must
-    reconcile against it as a set-to-target rather than rebasing it onto a
-    concurrently-mutated roster.
+    and a ``remove`` on ``members`` with no value or filter are absolute: they
+    declare the roster is exactly this set, so the caller must reconcile against it
+    as a set-to-target rather than rebasing it onto a concurrently-mutated roster.
 
     A ``remove`` drops the ids it names without resolving them first. Removal is
     idempotent and cannot put anything on a roster, while resolving would make it
@@ -3251,8 +3346,11 @@ async def _process_group_patch_operations(
                 )
 
                 if op_type == "remove":
-                    final_members = final_members - await _member_ids_to_drop(
-                        patched_members, frozenset(final_members), prisma_client
+                    final_members = (
+                        set[str]()
+                        if _removes_every_value(op, "members")
+                        else final_members
+                        - await _member_ids_to_drop(patched_members, frozenset(final_members), prisma_client)
                     )
                 else:
                     member_result = await _resolve_group_member_ids(
@@ -3289,8 +3387,8 @@ async def _process_group_patch_operations(
 
     update_data["metadata"] = metadata
 
-    member_replace_present: Final = any(map(_replaces_members, patch_ops.Operations))
-    replace_target: Final = set(final_members) if member_replace_present else None
+    roster_set_present: Final = any(map(_sets_member_roster, patch_ops.Operations))
+    replace_target: Final = set(final_members) if roster_set_present else None
 
     return update_data, final_members, replace_target
 
@@ -3335,8 +3433,9 @@ def _roster_ids(team: LiteLLM_TeamTable) -> frozenset[str]:
 
 def _roles_to_recompute(sync: RosterSync, alias_changed: bool) -> frozenset[str]:
     """Whose global role a group write can have changed: the members it added or removed,
-    and every retained member too when a rename can flip the admin-group match."""
-    return (_roster_ids(sync.team) | sync.removed) if alias_changed else (sync.added | sync.removed)
+    the ones whose ``teams`` it restored, and every retained member too when a rename can
+    flip the admin-group match."""
+    return (_roster_ids(sync.team) | sync.removed) if alias_changed else (sync.added | sync.removed | sync.restored)
 
 
 async def _write_group_roster(group_id: str, plan: RosterPlan, prisma_client: PrismaClient) -> RosterSyncOutcome:
@@ -3422,7 +3521,7 @@ async def _fill_new_group(group_id: str, member_ids: frozenset[str], prisma_clie
     "/Groups/{group_id}",
     response_model=SCIMGroup,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def patch_group(
     group_id: str = Path(..., title="Group ID"),

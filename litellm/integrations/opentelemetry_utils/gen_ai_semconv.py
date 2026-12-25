@@ -29,12 +29,14 @@ Events:
   included only when content capture is enabled).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm.integrations.otel.mappers.utils import drop_none
+from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
 if TYPE_CHECKING:
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
     from opentelemetry.trace import SpanContext
 
     from litellm.integrations.opentelemetry import OpenTelemetryConfig
+    from litellm.types.utils import StandardLoggingPayload
 
     Span = _Span
 else:
@@ -127,9 +130,9 @@ class OTELGenAISemconvMixin:
 
         def _capture_in_event(self) -> bool: ...
 
-        def _transform_messages_to_otel_semantic_conventions(self, messages: list[dict] | str) -> list[dict]: ...
+        def _transform_messages_to_otel_semantic_conventions(self, messages: Iterable[object] | str) -> list[dict]: ...
 
-        def _transform_choices_to_otel_semantic_conventions(self, choices: list[dict]) -> list[dict]: ...
+        def _transform_choices_to_otel_semantic_conventions(self, choices: Iterable[object]) -> list[dict]: ...
 
         def _to_ns(self, dt: datetime) -> int: ...
 
@@ -148,8 +151,11 @@ class OTELGenAISemconvMixin:
         """Map a LiteLLM ``call_type`` to spec ``gen_ai.operation.name``.
 
         Substring match (e.g. ``aembedding`` -> ``embeddings``); defaults to
-        ``chat``.
+        ``chat``. A pass-through call's operation, stored under ``PASSTHROUGH_OPERATION_KEY``, wins.
         """
+        passthrough_operation: Final = kwargs.get(PASSTHROUGH_OPERATION_KEY)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # kwargs is an untyped dict
+        if isinstance(passthrough_operation, GenAIOperation):
+            return passthrough_operation.value
         call_type: Final = kwargs.get("call_type", "") or ""
         match call_type:
             case s if "embedding" in s:
@@ -159,7 +165,7 @@ class OTELGenAISemconvMixin:
             case _:
                 return "chat"
 
-    def _set_semconv_request_attributes(self, span: Span, optional_params: dict) -> None:
+    def _set_semconv_request_attributes(self, span: Span, optional_params: Mapping[str, object]) -> None:
         """Add ``gen_ai.request.*`` span attributes from ``optional_params``.
 
         Covers the sampling params plus the conditionally-required
@@ -188,7 +194,9 @@ class OTELGenAISemconvMixin:
         if isinstance(n, int) and n > 1:
             self.safe_set_attribute(span=span, key="gen_ai.request.choice.count", value=n)
 
-    def _set_semconv_cache_token_attributes(self, span: Span, standard_logging_payload) -> None:
+    def _set_semconv_cache_token_attributes(
+        self, span: Span, standard_logging_payload: "StandardLoggingPayload | None"
+    ) -> None:
         """Add ``gen_ai.usage.cache_*.input_tokens`` from the usage object.
 
         No-op when the payload or the usage values are missing/zero.
@@ -202,7 +210,7 @@ class OTELGenAISemconvMixin:
                 self.safe_set_attribute(span=span, key=semconv_key, value=value)
 
     def _build_inference_details_attrs(
-        self, kwargs: dict, response_obj: dict, provider: str | None
+        self, kwargs: dict, choices: Iterable[object], provider: str | None
     ) -> dict[str, str | None]:
         """Build the attribute payload for the inference-details event.
 
@@ -218,8 +226,10 @@ class OTELGenAISemconvMixin:
         if not self._capture_in_event():
             return attrs
 
-        input_messages: Final = self._transform_messages_to_otel_semantic_conventions(kwargs.get("messages") or [])
-        output_messages: Final = self._transform_choices_to_otel_semantic_conventions(response_obj.get("choices", []))
+        input_messages: Final = self._transform_messages_to_otel_semantic_conventions(
+            logged_request_messages(kwargs.get("messages") or [])  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
+        )
+        output_messages: Final = self._transform_choices_to_otel_semantic_conventions(choices)
         if input_messages:
             attrs["gen_ai.input.messages"] = safe_dumps(input_messages)
         if output_messages:
@@ -228,8 +238,8 @@ class OTELGenAISemconvMixin:
 
     def _emit_inference_details_event(
         self,
-        kwargs: dict,
-        response_obj: dict,
+        kwargs: dict[str, object],
+        choices: Iterable[object],
         provider: str | None,
         otel_logger,
         parent_ctx: "SpanContext",
@@ -248,6 +258,6 @@ class OTELGenAISemconvMixin:
             severity_number=SeverityNumber.INFO,
             severity_text="INFO",
             body=None,
-            attributes=drop_none(self._build_inference_details_attrs(kwargs, response_obj, provider)),
+            attributes=drop_none(self._build_inference_details_attrs(kwargs, choices, provider)),
         )
         otel_logger.emit(log_record)

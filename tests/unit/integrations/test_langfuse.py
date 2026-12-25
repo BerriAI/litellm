@@ -3,7 +3,6 @@ import json
 import logging
 import threading
 import time
-import types
 import unittest
 from typing import Final
 from unittest.mock import MagicMock, Mock, patch
@@ -86,36 +85,6 @@ class TestLangfuseUsageDetails(unittest.TestCase):
         # and each test swaps in the export channel it wants
         self.logger = LangFuseLogger()
 
-        # Add the log_event_on_langfuse method to the instance
-        def log_event_on_langfuse(
-            self,
-            kwargs,
-            response_obj,
-            start_time=None,
-            end_time=None,
-            user_id=None,
-            level="DEFAULT",
-            status_message=None,
-        ):
-            # This implementation calls _log_langfuse_v2 directly
-            return self._log_langfuse_v2(
-                user_id=user_id,
-                metadata=kwargs.get("litellm_params", {}).get("metadata", {}),
-                litellm_params=kwargs.get("litellm_params", {}),
-                output=None,
-                start_time=start_time,
-                end_time=end_time,
-                kwargs=kwargs,
-                optional_params=kwargs.get("optional_params", {}),
-                input=None,
-                response_obj=response_obj,
-                level=level,
-                litellm_call_id=kwargs.get("litellm_call_id", None),
-            )
-
-        # Bind the method to the instance
-        self.logger.log_event_on_langfuse = types.MethodType(log_event_on_langfuse, self.logger)
-
     def tearDown(self):
         # Clean up logger instance to prevent state leakage
         if hasattr(self, "logger"):
@@ -154,130 +123,6 @@ class TestLangfuseUsageDetails(unittest.TestCase):
     @staticmethod
     def span_trace_id(span):
         return format(span.context.trace_id, "032x")
-
-    def test_langfuse_usage_details_type(self):
-        """Test that LangfuseUsageDetails TypedDict is properly defined with the correct fields"""
-        # Create an instance of LangfuseUsageDetails
-        usage_details: LangfuseUsageDetails = {
-            "input": 10,
-            "output": 20,
-            "total": 30,
-            "cache_creation_input_tokens": 5,
-            "cache_read_input_tokens": 3,
-        }
-
-        # Verify all fields are present
-        self.assertEqual(usage_details["input"], 10)
-        self.assertEqual(usage_details["output"], 20)
-        self.assertEqual(usage_details["total"], 30)
-        self.assertEqual(usage_details["cache_creation_input_tokens"], 5)
-        self.assertEqual(usage_details["cache_read_input_tokens"], 3)
-
-        # Test with all fields (all fields are required in TypedDict by default)
-        minimal_usage_details: LangfuseUsageDetails = {
-            "input": 10,
-            "output": 20,
-            "total": 30,
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0,
-        }
-
-        self.assertEqual(minimal_usage_details["input"], 10)
-        self.assertEqual(minimal_usage_details["output"], 20)
-        self.assertEqual(minimal_usage_details["total"], 30)
-
-    def test_log_langfuse_v2_usage_details(self):
-        """Test that usage_details in _log_langfuse_v2 is correctly typed and assigned"""
-        # Create a mock response object with usage information
-        response_obj = MagicMock()
-        response_obj.usage = MagicMock()
-        response_obj.usage.prompt_tokens = 15
-        response_obj.usage.completion_tokens = 25
-
-        # Add the cache token attributes using get method
-        def mock_get(key, default=None):
-            if key == "cache_creation_input_tokens":
-                return 7
-            elif key == "cache_read_input_tokens":
-                return 4
-            return default
-
-        response_obj.usage.get = mock_get
-
-        # Create kwargs for the log_event method
-        kwargs = {
-            "model": "gpt-4",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "litellm_params": {"metadata": {}},
-        }
-
-        # Create start and end times
-        start_time = datetime.datetime.now()
-        end_time = start_time + datetime.timedelta(seconds=1)
-
-        # Call the log_event method
-        with patch.object(self.logger, "_log_langfuse_v2") as mock_log_langfuse_v2:
-            self.logger.log_event_on_langfuse(
-                kwargs=kwargs,
-                response_obj=response_obj,
-                start_time=start_time,
-                end_time=end_time,
-            )
-
-            # Check if _log_langfuse_v2 was called
-            mock_log_langfuse_v2.assert_called_once()
-
-            # Get the arguments passed to _log_langfuse_v2
-            call_args = mock_log_langfuse_v2.call_args[1]
-
-            # Verify response_obj was passed correctly
-            self.assertEqual(call_args["response_obj"], response_obj)
-
-    def test_langfuse_usage_details_optional_fields(self):
-        """Test that LangfuseUsageDetails fields are properly defined as Optional"""
-        # Create an instance with None values for optional fields
-        usage_details: LangfuseUsageDetails = {
-            "input": 10,
-            "output": 20,
-            "total": 30,
-            "cache_creation_input_tokens": None,
-            "cache_read_input_tokens": None,
-        }
-
-        # Verify fields can be None
-        self.assertEqual(usage_details["input"], 10)
-        self.assertEqual(usage_details["output"], 20)
-        self.assertEqual(usage_details["total"], 30)
-        self.assertIsNone(usage_details["cache_creation_input_tokens"])
-        self.assertIsNone(usage_details["cache_read_input_tokens"])
-
-    def test_langfuse_usage_details_structure(self):
-        """Test that LangfuseUsageDetails has the correct structure as defined in the commit"""
-        # This test directly verifies the structure of the TypedDict
-        # without relying on the LangFuseLogger class
-
-        # Create a dictionary that matches the LangfuseUsageDetails structure
-        usage_details = {
-            "input": 15,
-            "output": 25,
-            "total": 40,
-            "cache_creation_input_tokens": 7,
-            "cache_read_input_tokens": 4,
-        }
-
-        # Verify the structure matches what we expect
-        self.assertIn("input", usage_details)
-        self.assertIn("output", usage_details)
-        self.assertIn("total", usage_details)
-        self.assertIn("cache_creation_input_tokens", usage_details)
-        self.assertIn("cache_read_input_tokens", usage_details)
-
-        # Verify the values
-        self.assertEqual(usage_details["input"], 15)
-        self.assertEqual(usage_details["output"], 25)
-        self.assertEqual(usage_details["total"], 40)
-        self.assertEqual(usage_details["cache_creation_input_tokens"], 7)
-        self.assertEqual(usage_details["cache_read_input_tokens"], 4)
 
     def test_log_langfuse_v2_handles_null_usage_values(self):
         """
@@ -829,6 +674,31 @@ class TestLangfuseUsageDetails(unittest.TestCase):
         generation_metadata = self.exported_generation_metadata()
         assert generation_metadata["litellm_response_cost"] == 0.25
         assert generation_metadata["api_base"] == "https://real-api-base"
+
+    def test_caller_sent_is_silent_experiment_cannot_hide_the_mirrored_call_flag(self):
+        payload = self._build_standard_logging_payload(trace_id="canary-trace-id")
+        payload["metadata"]["is_silent_experiment"] = True
+        payload["metadata"]["requester_metadata"] = {"is_silent_experiment": False}
+        kwargs = self._build_langfuse_kwargs(payload)
+        metadata = self._canary_request_metadata()
+        self.use_real_langfuse_client()
+
+        self.logger._log_langfuse_v2(
+            user_id="user-1",
+            metadata=metadata,
+            litellm_params={"metadata": metadata},
+            output=None,
+            start_time=datetime.datetime(2024, 1, 1, 12, 0, 0),
+            end_time=datetime.datetime(2024, 1, 1, 12, 0, 1),
+            kwargs=kwargs,
+            optional_params={},
+            input=None,
+            response_obj=None,
+            level="INFO",
+            litellm_call_id="canary-call-id",
+        )
+
+        assert self.exported_generation_metadata()["is_silent_experiment"] is True
 
     def test_generation_metadata_carries_the_call_id_and_response_id(self):
         """
@@ -1942,6 +1812,56 @@ def test_session_header_classifier_survives_non_string_header_keys():
     headers: Final = {7: "numeric key", "x-litellm-session-id": session}
     assert _is_session_header_trace(session, session, {"headers": headers}) is True
     assert _is_session_header_trace(session, session, {"headers": {7: "numeric key"}}) is False
+
+
+def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_without_repeating_an_object_tag():
+    logger, exporter = _steering_logger()
+    now: Final = datetime.datetime.now()
+
+    logger.log_event_on_langfuse(
+        kwargs={
+            "call_type": "completion",
+            "litellm_params": {
+                "metadata": {"tags": ["team:a"]},
+                "proxy_server_request": {"headers": {"langfuse_tags": '["org:x", "agent:y", {"env": "prod"}]'}},
+            },
+            "standard_logging_object": {"request_tags": ["team:a", {"env": "prod"}, "User-Agent: curl"], "metadata": {}},
+            "messages": [{"role": "user", "content": "the-input"}],
+            "optional_params": {},
+        },
+        response_obj=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "the-output"}}]),
+        start_time=now,
+        end_time=now,
+    )
+
+    assert list(_trace_params(_exported_span(logger, exporter))["tags"]) == [
+        "org:x",
+        "agent:y",
+        '{"env": "prod"}',
+        "team:a",
+        "User-Agent: curl",
+    ]
+
+
+def test_request_tags_reach_the_trace_as_sent_when_no_tags_header_is_present():
+    assert LangFuseLogger._get_langfuse_tags({"request_tags": ["x", "x", {"env": "prod"}]}) == [
+        "x",
+        "x",
+        {"env": "prod"},
+    ]
+
+
+def test_tags_header_leaves_the_request_tags_the_next_router_attempt_reuses():
+    request_metadata: Final = {"tags": ["team:a"]}
+    litellm_params: Final = {
+        "metadata": request_metadata,
+        "proxy_server_request": {"headers": {"langfuse_tags": "org:x,agent:y", "langfuse_session_id": "s-1"}},
+    }
+
+    logged: Final = LangFuseLogger.add_metadata_from_header(litellm_params, request_metadata)
+
+    assert logged["tags"] == "org:x,agent:y"
+    assert litellm_params["metadata"] == {"tags": ["team:a"], "session_id": "s-1"}
 
 
 def test_mask_input_header_false_keeps_the_prompt():

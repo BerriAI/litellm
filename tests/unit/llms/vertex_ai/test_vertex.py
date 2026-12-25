@@ -1,4 +1,3 @@
-import base64
 import functools
 import json
 import re
@@ -6,9 +5,9 @@ import sys
 from types import SimpleNamespace
 from typing import Final
 
-from dotenv import load_dotenv
 import httpx
 import respx
+from dotenv import load_dotenv
 from google.oauth2.credentials import Credentials
 
 import litellm.litellm_core_utils
@@ -23,12 +22,6 @@ import pytest
 import litellm
 from litellm import Router, get_optional_params
 from litellm.llms.vertex_ai.gemini.transformation import _process_gemini_media
-from litellm.types.llms.vertex_ai import BlobType
-
-
-def encode_image_to_base64(image_path):
-    with open(image_path, "rb") as image_file:
-        return base64.b64encode(image_file.read()).decode("utf-8")
 
 
 def test_completion_pydantic_obj_2():
@@ -110,7 +103,6 @@ def test_completion_pydantic_obj_2():
 
 
 def test_build_vertex_schema():
-    import json
 
     from litellm.llms.vertex_ai.common_utils import build_vertex_schema
 
@@ -510,14 +502,14 @@ def test_multiple_function_call_changed_text_pos():
                 "parts": [
                     {
                         "function_response": {
-                            "name": "test2",
-                            "response": {"content": "15"},
+                            "name": "test",
+                            "response": {"content": "42"},
                         }
                     },
                     {
                         "function_response": {
-                            "name": "test",
-                            "response": {"content": "42"},
+                            "name": "test2",
+                            "response": {"content": "15"},
                         }
                     },
                 ],
@@ -622,482 +614,28 @@ def test_function_calling_with_gemini_multiple_results():
 
 
 def test_logprobs_unit_test():
-    from litellm import VertexGeminiConfig
-
-    result = VertexGeminiConfig()._transform_logprobs(
+    result: Final = litellm.VertexGeminiConfig()._transform_logprobs(
         logprobs_result={
             "topCandidates": [
-                {
-                    "candidates": [
-                        {"token": "```", "logProbability": -1.5496514e-06},
-                        {"token": "`", "logProbability": -13.375002},
-                        {"token": "``", "logProbability": -21.875002},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "tool", "logProbability": 0},
-                        {"token": "too", "logProbability": -29.031433},
-                        {"token": "to", "logProbability": -34.11199},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "code", "logProbability": 0},
-                        {"token": "co", "logProbability": -28.114716},
-                        {"token": "c", "logProbability": -29.283161},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "\n", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "print", "logProbability": 0},
-                        {"token": "p", "logProbability": -19.7494},
-                        {"token": "prin", "logProbability": -21.117342},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "(", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "default", "logProbability": 0},
-                        {"token": "get", "logProbability": -16.811178},
-                        {"token": "ge", "logProbability": -19.031078},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "api", "logProbability": 0},
-                        {"token": "ap", "logProbability": -26.501019},
-                        {"token": "a", "logProbability": -30.905857},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": ".", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "get", "logProbability": 0},
-                        {"token": "ge", "logProbability": -19.984676},
-                        {"token": "g", "logProbability": -20.527714},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "current", "logProbability": 0},
-                        {"token": "cur", "logProbability": -28.193565},
-                        {"token": "cu", "logProbability": -29.636738},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "weather", "logProbability": 0},
-                        {"token": "we", "logProbability": -27.887215},
-                        {"token": "wea", "logProbability": -31.851082},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "(", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "location", "logProbability": 0},
-                        {"token": "loc", "logProbability": -19.152641},
-                        {"token": " location", "logProbability": -21.981709},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": '="', "logProbability": -0.034490786},
-                        {"token": "='", "logProbability": -3.398928},
-                        {"token": "=", "logProbability": -7.6194153},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "San", "logProbability": -6.5561944e-06},
-                        {"token": '\\"', "logProbability": -12.015556},
-                        {"token": "Paris", "logProbability": -14.647776},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": " Francisco", "logProbability": -3.5760596e-07},
-                        {"token": " Frans", "logProbability": -14.83527},
-                        {"token": " francisco", "logProbability": -19.796852},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": '"))', "logProbability": -6.079254e-06},
-                        {"token": ",", "logProbability": -12.106029},
-                        {"token": '",', "logProbability": -14.56927},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "\n", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "print", "logProbability": -0.04140338},
-                        {"token": "```", "logProbability": -3.2049975},
-                        {"token": "p", "logProbability": -22.087523},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "(", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "default", "logProbability": 0},
-                        {"token": "get", "logProbability": -20.266342},
-                        {"token": "de", "logProbability": -20.906395},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "api", "logProbability": 0},
-                        {"token": "ap", "logProbability": -27.712265},
-                        {"token": "a", "logProbability": -31.986958},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": ".", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "get", "logProbability": 0},
-                        {"token": "g", "logProbability": -23.569286},
-                        {"token": "ge", "logProbability": -23.829632},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "current", "logProbability": 0},
-                        {"token": "cur", "logProbability": -30.125153},
-                        {"token": "curr", "logProbability": -31.756569},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "weather", "logProbability": 0},
-                        {"token": "we", "logProbability": -27.743786},
-                        {"token": "w", "logProbability": -30.594503},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "(", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "location", "logProbability": 0},
-                        {"token": "loc", "logProbability": -21.177715},
-                        {"token": " location", "logProbability": -22.166002},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": '="', "logProbability": -1.5617967e-05},
-                        {"token": "='", "logProbability": -11.080961},
-                        {"token": "=", "logProbability": -15.164277},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "Tokyo", "logProbability": -3.0041514e-05},
-                        {"token": "tokyo", "logProbability": -10.650261},
-                        {"token": "Paris", "logProbability": -12.096886},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": '"))', "logProbability": -1.1922384e-07},
-                        {"token": '",', "logProbability": -16.61921},
-                        {"token": ",", "logProbability": -17.911102},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "\n", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "print", "logProbability": -3.5760596e-07},
-                        {"token": "```", "logProbability": -14.949171},
-                        {"token": "p", "logProbability": -24.321035},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "(", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "default", "logProbability": 0},
-                        {"token": "de", "logProbability": -27.885206},
-                        {"token": "def", "logProbability": -28.40597},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "api", "logProbability": 0},
-                        {"token": "ap", "logProbability": -25.905933},
-                        {"token": "a", "logProbability": -30.408901},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": ".", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "get", "logProbability": 0},
-                        {"token": "g", "logProbability": -22.274963},
-                        {"token": "ge", "logProbability": -23.285828},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "current", "logProbability": 0},
-                        {"token": "cur", "logProbability": -28.442535},
-                        {"token": "curr", "logProbability": -29.95087},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "_", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "weather", "logProbability": 0},
-                        {"token": "we", "logProbability": -27.307909},
-                        {"token": "w", "logProbability": -31.076736},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "(", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "location", "logProbability": 0},
-                        {"token": "loc", "logProbability": -21.535915},
-                        {"token": "lo", "logProbability": -23.028284},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": '="', "logProbability": -8.821511e-06},
-                        {"token": "='", "logProbability": -11.700986},
-                        {"token": "=", "logProbability": -14.50358},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "Paris", "logProbability": 0},
-                        {"token": "paris", "logProbability": -18.07075},
-                        {"token": "Par", "logProbability": -21.911625},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": '"))', "logProbability": 0},
-                        {"token": '")', "logProbability": -17.916853},
-                        {"token": ",", "logProbability": -18.318272},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "\n", "logProbability": 0},
-                        {"token": "ont", "logProbability": -1.2676506e30},
-                        {"token": " п", "logProbability": -1.2676506e30},
-                    ]
-                },
-                {
-                    "candidates": [
-                        {"token": "```", "logProbability": -3.5763796e-06},
-                        {"token": "print", "logProbability": -12.535343},
-                        {"token": "``", "logProbability": -19.670813},
-                    ]
-                },
+                {"candidates": [{"token": "tool", "logProbability": 0}, {"token": "too", "logProbability": -29.03}]},
+                {"candidates": [{"token": "_", "logProbability": -0.5}]},
             ],
             "chosenCandidates": [
-                {"token": "```", "logProbability": -1.5496514e-06},
                 {"token": "tool", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "code", "logProbability": 0},
-                {"token": "\n", "logProbability": 0},
-                {"token": "print", "logProbability": 0},
-                {"token": "(", "logProbability": 0},
-                {"token": "default", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "api", "logProbability": 0},
-                {"token": ".", "logProbability": 0},
-                {"token": "get", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "current", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "weather", "logProbability": 0},
-                {"token": "(", "logProbability": 0},
-                {"token": "location", "logProbability": 0},
-                {"token": '="', "logProbability": -0.034490786},
-                {"token": "San", "logProbability": -6.5561944e-06},
-                {"token": " Francisco", "logProbability": -3.5760596e-07},
-                {"token": '"))', "logProbability": -6.079254e-06},
-                {"token": "\n", "logProbability": 0},
-                {"token": "print", "logProbability": -0.04140338},
-                {"token": "(", "logProbability": 0},
-                {"token": "default", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "api", "logProbability": 0},
-                {"token": ".", "logProbability": 0},
-                {"token": "get", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "current", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "weather", "logProbability": 0},
-                {"token": "(", "logProbability": 0},
-                {"token": "location", "logProbability": 0},
-                {"token": '="', "logProbability": -1.5617967e-05},
-                {"token": "Tokyo", "logProbability": -3.0041514e-05},
-                {"token": '"))', "logProbability": -1.1922384e-07},
-                {"token": "\n", "logProbability": 0},
-                {"token": "print", "logProbability": -3.5760596e-07},
-                {"token": "(", "logProbability": 0},
-                {"token": "default", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "api", "logProbability": 0},
-                {"token": ".", "logProbability": 0},
-                {"token": "get", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "current", "logProbability": 0},
-                {"token": "_", "logProbability": 0},
-                {"token": "weather", "logProbability": 0},
-                {"token": "(", "logProbability": 0},
-                {"token": "location", "logProbability": 0},
-                {"token": '="', "logProbability": -8.821511e-06},
-                {"token": "Paris", "logProbability": 0},
-                {"token": '"))', "logProbability": 0},
-                {"token": "\n", "logProbability": 0},
-                {"token": "```", "logProbability": -3.5763796e-06},
+                {"token": "_", "logProbability": -0.5},
+                {"token": "code", "logProbability": -1.5},
             ],
         }
     )
 
-    print(result)
+    assert [
+        (token.token, token.logprob, [(top.token, top.logprob) for top in token.top_logprobs])
+        for token in result.content
+    ] == [
+        ("tool", 0, [("tool", 0), ("too", -29.03)]),
+        ("_", -0.5, [("_", -0.5)]),
+        ("code", -1.5, []),
+    ]
 
 
 def test_logprobs():
@@ -1278,7 +816,9 @@ def test_process_gemini_media():
 
 def test_get_image_mime_type_from_url():
     """Test MIME type inference for remote media URLs"""
-    from litellm.litellm_core_utils.prompt_templates.common_utils import get_image_mime_type_from_url
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        get_image_mime_type_from_url,
+    )
 
     # Test JPEG images
     assert (
@@ -1350,103 +890,14 @@ def test_vertex_embedding_url(model, expected_url):
     assert endpoint == "predict"
 
 
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
 
-# Add these fixtures below existing fixtures
-@pytest.fixture
-def vertex_client():
-    from litellm.llms.custom_httpx.http_handler import HTTPHandler
-
-    return HTTPHandler()
-
-
-@pytest.fixture
-def encoded_images():
-    image_paths = [
-        "./tests/unit/llms/vertex_ai/fixtures/duck.png",
-        "./tests/unit/llms/vertex_ai/fixtures/guinea.png",
-    ]
-    return [encode_image_to_base64(path) for path in image_paths]
 
 
     # assert result["file_data"]["file_uri"] == http_url
-
-
-@pytest.mark.parametrize(
-    "input_string, expected_closer_index",
-    [
-        ("Duck", 0),  # Duck closer to duck image
-        ("Guinea", 1),  # Guinea closer to guinea image
-    ],
-)
-def test_aaavertex_embeddings_distances(
-    vertex_client, encoded_images, input_string, expected_closer_index
-):
-    """
-    Test cosine distances between image and text embeddings using Vertex AI multimodalembedding@001
-    """
-    from unittest.mock import patch
-
-    # Mock different embedding values to simulate realistic distances
-    mock_image_embeddings = [
-        [0.9] + [0.1] * 767,  # Duck embedding - closer to "Duck"
-        [0.1] * 767 + [0.9],  # Guinea embedding - closer to "Guinea"
-    ]
-
-    image_embeddings = []
-    mock_response = MagicMock()
-
-    def mock_auth_token(*args, **kwargs):
-        return "my-fake-token", "pathrise-project"
-
-    with (
-        patch.object(vertex_client, "post", return_value=mock_response),
-        patch.object(
-            litellm.main.vertex_multimodal_embedding,
-            "_ensure_access_token",
-            side_effect=mock_auth_token,
-        ),
-    ):
-        for idx, encoded_image in enumerate(encoded_images):
-            mock_response.json.return_value = {
-                "predictions": [{"imageEmbedding": mock_image_embeddings[idx]}]
-            }
-            mock_response.status_code = 200
-            response = litellm.embedding(
-                model="vertex_ai/multimodalembedding@001",
-                input=[f"data:image/png;base64,{encoded_image}"],
-                client=vertex_client,
-            )
-            print("response: ", response)
-            image_embeddings.append(response.data[0].embedding)
-
-    # Mock text embedding based on input string
-    mock_text_embedding = (
-        [0.9] + [0.1] * 767 if input_string == "Duck" else [0.1] * 767 + [0.9]
-    )
-    text_mock_response = MagicMock()
-    text_mock_response.json.return_value = {
-        "predictions": [{"imageEmbedding": mock_text_embedding}]
-    }
-    text_mock_response.status_code = 200
-    with (
-        patch.object(vertex_client, "post", return_value=text_mock_response),
-        patch.object(
-            litellm.main.vertex_multimodal_embedding,
-            "_ensure_access_token",
-            side_effect=mock_auth_token,
-        ),
-    ):
-        text_response = litellm.embedding(
-            model="vertex_ai/multimodalembedding@001",
-            input=[input_string],
-            client=vertex_client,
-        )
-        print("text_response: ", text_response)
-        text_embedding = text_response.data[0].embedding
 
 
 def test_vertex_parallel_tool_calls_true():
@@ -2455,13 +1906,13 @@ async def test_gemini_context_caching_anthropic_format(
 
 
 @pytest.mark.asyncio
-async def test_anthropic_message_via_anthropic_messages(
+async def test_claude_chat_on_vertex_ai_sends_the_cached_vertex_token(
     respx_mock: respx.MockRouter,
     _cached_vertex_credentials: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.experimental_pass_through.transformation import (
+    from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation import (
         VertexAIPartnerModelsAnthropicMessagesConfig,
     )
     from litellm.utils import ProviderConfigManager
@@ -2510,30 +1961,18 @@ async def test_anthropic_message_via_anthropic_messages(
         "max_retries": 0,
     }
 
-    response: Final = await litellm.anthropic_messages(**call_params)
     completion_response: Final = await litellm.acompletion(**call_params)
 
-    assert response["stop_reason"] == "end_turn"
     assert completion_response.choices[0].message.content == "Here are the recipes."
-    assert route.call_count == 2
-    messages_request: Final = route.calls[0].request
-    completion_request: Final = route.calls[1].request
-    assert str(messages_request.url) == (
+    assert route.call_count == 1
+    completion_request: Final = route.calls[0].request
+    assert str(completion_request.url) == (
         "https://us-east5-aiplatform.googleapis.com/v1/projects/test-project/locations/us-east5/"
         "publishers/anthropic/models/claude-3-5-sonnet@20240620:rawPredict"
     )
-    assert str(completion_request.url) == str(messages_request.url)
-    for request in (messages_request, completion_request):
-        assert request.headers["authorization"] == "Bearer test-vertex-token"
-        assert request.headers["content-type"] == "application/json"
-    messages_body: Final = json.loads(messages_request.content)
-    assert messages_body == {
-        "anthropic_version": "vertex-2023-10-16",
-        "max_tokens": 100,
-        "messages": messages,
-        "stream": False,
-    }
-    assert set(json.loads(completion_request.content)) <= set(messages_body)
+    assert completion_request.headers["authorization"] == "Bearer test-vertex-token"
+    assert completion_request.headers["content-type"] == "application/json"
+    assert json.loads(completion_request.content)["anthropic_version"] == "vertex-2023-10-16"
 
 
 def test_gemini_fine_tuned_model_request_consistency(

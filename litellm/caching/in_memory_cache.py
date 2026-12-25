@@ -8,24 +8,92 @@ Has 4 methods:
     - async_get_cache
 """
 
+import dataclasses
 import heapq
 import json
 import sys
 import threading
 import time
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Final
+from collections import deque
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
     from litellm.types.caching import RedisPipelineIncrementOperation
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
+from litellm._logging import verbose_logger
 from litellm.constants import MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
 from .base_cache import BaseCache
 
 DEFAULT_MAX_SIZE_IN_MEMORY: Final = 200
+_UNTYPED_VALUE: Final = TypeAdapter(object)
+_SCALAR_BYTES: Final = 8
+_SCALAR_TYPES: Final = frozenset({bool, int, float, type(None)})
+
+
+def _as_collection(value: object) -> Collection[object] | None:
+    if isinstance(value, (list, tuple, set, frozenset, deque)):
+        return value  # pyright: ignore[reportUnknownVariableType]  # isinstance cannot name the item type
+    return None
+
+
+def _attributes(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, BaseModel):
+        return {**value.__dict__, **(value.model_extra or {})}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
+    try:
+        return value.__dict__
+    except AttributeError:
+        return None
+
+
+def _held_values(value: object) -> Iterable[object] | None:
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return (*mapping.keys(), *mapping.values())
+    attributes: Final = _attributes(value)
+    return None if attributes is None else (*attributes.keys(), *attributes.values())
+
+
+def _leaf_bytes(value: object) -> int | None:
+    if isinstance(value, str):
+        return len(value) if value.isascii() else len(value.encode("utf-8", errors="replace"))
+    if isinstance(value, (bytes, bytearray)):
+        return len(value)
+    if isinstance(value, memoryview):
+        return value.nbytes
+    if value is None or isinstance(value, (bool, int, float)):
+        return _SCALAR_BYTES
+    return None
+
+
+def _content_bytes(value: object) -> Iterator[int]:
+    seen: Final[set[int]] = set()  # mutable-ok: ids visited in this walk, so a shared or cyclic value counts once
+    pending: Final[list[object]] = [value]  # mutable-ok: the walk's own stack, since recursion is banned in litellm
+    while pending:
+        item = pending.pop()
+        leaf_bytes = _leaf_bytes(item)
+        if leaf_bytes is not None:
+            yield leaf_bytes
+        elif id(item) not in seen:
+            seen.add(id(item))
+            collection = _as_collection(item)
+            held = _held_values(item) if collection is None else collection
+            if held is None:
+                yield sys.getsizeof(item)
+            elif collection is not None and _SCALAR_TYPES.issuperset(map(type, collection)):
+                yield _SCALAR_BYTES * len(collection)
+            else:
+                pending.extend(held)
+
+
+def content_size_kb(value: object) -> float:
+    return sum(_content_bytes(value)) / 1024
 
 
 class InMemoryCache(BaseCache):
@@ -36,6 +104,7 @@ class InMemoryCache(BaseCache):
         | None = 600,  # default ttl is 10 minutes. At maximum litellm rate limiting logic requires objects to be in memory for 1 minute
         max_size_per_item: int | None = 1024,  # 1MB = 1024KB
         clock: Callable[[], float] | None = None,
+        size_kb: Callable[[object], float] | None = None,
     ):
         """
         max_size_in_memory [int]: Maximum number of items in cache. done to prevent memory leaks. Use 200 items as a default
@@ -53,13 +122,21 @@ class InMemoryCache(BaseCache):
         self._increment_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._clock = clock if clock is not None else lambda: time.time()
+        self._size_kb = size_kb
 
-    def check_value_size(self, value: Any):
+    @classmethod
+    def for_responses(cls) -> "InMemoryCache":
+        return cls(max_size_per_item=MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB, size_kb=content_size_kb)
+
+    def check_value_size(self, value: object):
         """
         Check if value size exceeds max_size_per_item (1MB)
         Returns True if value size is acceptable, False otherwise
         """
         try:
+            if self._size_kb is not None:
+                return self._size_kb(value) <= self.max_size_per_item
+
             # Fast path for common primitive types that are typically small
             if (
                 isinstance(value, (bool, int, float, str))
@@ -103,18 +180,23 @@ class InMemoryCache(BaseCache):
     def _cache_keys(self) -> tuple[str, ...]:
         return tuple(self.cache_dict)  # pyright: ignore[reportUnknownVariableType]  # cache_dict is untyped legacy state
 
-    def _remove_key(self, key: str) -> None:
+    def _remove_key(self, key: object) -> None:
         """
         Remove a key from both cache_dict and ttl_dict
         """
         self.cache_dict.pop(key, None)
         self.ttl_dict.pop(key, None)
 
-    def evict_cache(self):
+    def _lacks_room_for(self, incoming_key: object) -> bool:
+        cache_dict: Final[Mapping[object, object]] = self.cache_dict  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # cache_dict is untyped legacy state
+        return len(cache_dict) + (incoming_key not in cache_dict) > self.max_size_in_memory
+
+    def evict_cache(self, incoming_key: object = None):
         """
         Eviction policy:
         1. First, remove expired items from ttl_dict and cache_dict
-        2. If cache is still at or above max_size_in_memory, evict items with earliest expiration times
+        2. If the cache still has no room for incoming_key, evict items with earliest expiration times.
+           A key that is already cached takes no extra room.
 
 
         This guarantees the following:
@@ -141,20 +223,22 @@ class InMemoryCache(BaseCache):
                 break
 
         if len(self.expiration_heap) > 2 * self.max_size_in_memory:
-            self.expiration_heap = [entry for entry in self.expiration_heap if self.ttl_dict.get(entry[1]) == entry[0]]
+            self.expiration_heap = [
+                entry for entry in frozenset(self.expiration_heap) if self.ttl_dict.get(entry[1]) == entry[0]
+            ]
             heapq.heapify(self.expiration_heap)
 
         # Step 2: Evict if cache is still full
-        while self.expiration_heap and len(self.cache_dict) >= self.max_size_in_memory:
+        while self.expiration_heap and self._lacks_room_for(incoming_key):
             expiration_time, key = heapq.heappop(self.expiration_heap)
             # Skip if key was removed or updated
             if self.ttl_dict.get(key) == expiration_time:
                 self._remove_key(key)
 
         if not self.expiration_heap:
-            untracked_keys: Final = self._cache_keys()
-            overflow: Final = len(untracked_keys) - self.max_size_in_memory + 1
-            for untracked_key in untracked_keys[: max(overflow, 0)]:
+            for untracked_key in self._cache_keys():
+                if not self._lacks_room_for(incoming_key):
+                    break
                 self._remove_key(untracked_key)
 
         # de-reference the removed item
@@ -172,21 +256,32 @@ class InMemoryCache(BaseCache):
         else:
             return False
 
-    def set_cache(self, key, value, **kwargs):
+    def set_cache(self, key: str, value: object, **kwargs):
         # Handle the edge case where max_size_in_memory is 0
         if self.max_size_in_memory == 0:
             return  # Don't cache anything if max size is 0
 
         with self._write_lock:
+            if kwargs.get("preserve_newer_response") is True and self._has_newer_response(key, value):
+                return
+            fits: Final = self.check_value_size(_UNTYPED_VALUE.validate_python(value))
+            if not fits and self._size_kb is not None:
+                verbose_logger.debug(
+                    "InMemoryCache: not storing key=%s, its value is over the %s KB per-item limit",
+                    key,
+                    self.max_size_per_item,
+                )
+                self._remove_key(key)
+                return
             # Always prune expired/outdated heap roots before inserting.
             # This keeps expiration_heap bounded even when the live cache stays
             # below max_size_in_memory and keys are reinserted after TTL expiry.
-            self.evict_cache()
-            if not self.check_value_size(value):
+            self.evict_cache(incoming_key=key)
+            if not fits:
                 return
 
             self.cache_dict[key] = value
-            if self.allow_ttl_override(key):  # if ttl is not set, set it to default ttl
+            if kwargs.get("replace_ttl") is True or self.allow_ttl_override(key):
                 if "ttl" in kwargs and kwargs["ttl"] is not None:
                     self.ttl_dict[key] = self._clock() + float(kwargs["ttl"])
                     heapq.heappush(self.expiration_heap, (self.ttl_dict[key], key))
@@ -194,17 +289,33 @@ class InMemoryCache(BaseCache):
                     self.ttl_dict[key] = self._clock() + self.default_ttl
                     heapq.heappush(self.expiration_heap, (self.ttl_dict[key], key))
 
-    async def async_set_cache(self, key, value, **kwargs):
+    def _has_newer_response(self, key: str, value: object) -> bool:
+        current: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(self.get_cache(key)))
+        incoming: Final = as_str_mapping(value)
+        if current is None or incoming is None:
+            return False
+        current_timestamp: Final = current.get("timestamp")
+        incoming_timestamp: Final = incoming.get("timestamp")
+        return (
+            isinstance(current_timestamp, (int, float))
+            and isinstance(incoming_timestamp, (int, float))
+            and current_timestamp > incoming_timestamp
+        )
+
+    async def async_set_cache(self, key: str, value: object, **kwargs):
         self.set_cache(key=key, value=value, **kwargs)
 
-    async def async_set_cache_pipeline(self, cache_list, ttl=None, **kwargs):
+    async def async_set_cache_pipeline(
+        self, cache_list: Iterable[tuple[str, object]], ttl: object = None, **kwargs: object
+    ):
+        replace_ttl: Final = kwargs.get("replace_ttl") is True
         for cache_key, cache_value in cache_list:
             if ttl is not None:
-                self.set_cache(key=cache_key, value=cache_value, ttl=ttl)
+                self.set_cache(key=cache_key, value=cache_value, ttl=ttl, replace_ttl=replace_ttl)
             else:
                 self.set_cache(key=cache_key, value=cache_value)
 
-    async def async_set_cache_sadd(self, key, value: list, ttl: float | None):
+    async def async_set_cache_sadd(self, key: str, value: Sequence[object], ttl: float | None):
         """
         Add value to set
         """
@@ -226,7 +337,7 @@ class InMemoryCache(BaseCache):
             return True
         return False
 
-    def get_cache(self, key, **kwargs):
+    def get_cache(self, key, **kwargs: object):
         if key in self.cache_dict:
             if self.evict_element_if_expired(key):
                 return None
@@ -241,14 +352,14 @@ class InMemoryCache(BaseCache):
             return cached_response
         return None
 
-    def batch_get_cache(self, keys: list, **kwargs):
-        return_val: Final = []
+    def batch_get_cache(self, keys: Sequence[object], **kwargs: object):
+        return_val: Final[list[object | None]] = []
         for k in keys:
             val = self.get_cache(key=k, **kwargs)
             return_val.append(val)
         return return_val
 
-    def increment_cache(self, key, value: float, **kwargs) -> float:
+    def increment_cache(self, key: str, value: float, **kwargs: object) -> float:
         with self._increment_lock:
             # keep read-modify-write atomic
             init_value: Final = self.get_cache(key=key) or 0
@@ -256,25 +367,27 @@ class InMemoryCache(BaseCache):
             self.set_cache(key, value, **kwargs)
             return value
 
-    async def async_get_cache(self, key, **kwargs):
+    async def async_get_cache(self, key, **kwargs: object):
         return self.get_cache(key=key, **kwargs)
 
-    async def async_batch_get_cache(self, keys: list, **kwargs):
-        return_val: Final = []
+    async def async_batch_get_cache(self, keys: Sequence[object], **kwargs: object):
+        return_val: Final[list[object | None]] = []
         for k in keys:
             val = self.get_cache(key=k, **kwargs)
             return_val.append(val)
         return return_val
 
-    async def async_increment(self, key, value: float, **kwargs) -> float:
+    async def async_increment(self, key: str, value: float, **kwargs: object) -> float:
         return self.increment_cache(key=key, value=value, **kwargs)
 
     async def async_increment_pipeline(
-        self, increment_list: list["RedisPipelineIncrementOperation"], **kwargs
+        self, increment_list: list["RedisPipelineIncrementOperation"], **kwargs: object
     ) -> list[float] | None:
-        results: Final = []
+        results: Final[list[float]] = []
         for increment in increment_list:
-            result = await self.async_increment(increment["key"], increment["increment_value"], **kwargs)
+            result = await self.async_increment(
+                increment["key"], increment["increment_value"], ttl=increment["ttl"], **kwargs
+            )
             results.append(result)
         return results
 
@@ -287,14 +400,21 @@ class InMemoryCache(BaseCache):
     async def disconnect(self):
         pass
 
-    def delete_cache(self, key: str) -> None:
+    def delete_cache(self, key: object) -> None:
         self._remove_key(key)
 
-    async def async_get_ttl(self, key: str) -> int | None:
+    async def async_get_ttl(self, key: str) -> float | None:
         """
-        Get the remaining TTL of a key in in-memory cache
+        Get the remaining TTL of a key in in-memory cache, in seconds
         """
-        return self.ttl_dict.get(key, None)
+        try:
+            expires_at: Final = float(
+                self.ttl_dict[key]  # pyright: ignore[reportUnknownArgumentType]  # ttl_dict is untyped legacy state
+            )
+        except KeyError:
+            return None
+        remaining: Final = expires_at - self._clock()
+        return remaining if remaining > 0 else None
 
     async def async_get_oldest_n_keys(self, n: int) -> list[str]:
         """

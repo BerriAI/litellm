@@ -1,5 +1,7 @@
 from dataclasses import dataclass
-from typing import Literal, TypedDict
+from typing import Literal
+
+from typing_extensions import TypedDict
 
 
 @dataclass(frozen=True, slots=True)
@@ -10,21 +12,6 @@ class RealtimeMeteredUsage:
     audio_seconds_sent: float
     audio_seconds_received: float
     text_messages: int
-
-
-class XAIWebSearchFilters(TypedDict, total=False):
-    """Filters for XAI web search tool"""
-
-    allowed_domains: list[str] | None  # Max 5 domains
-    excluded_domains: list[str] | None  # Max 5 domains
-
-
-class XAIWebSearchTool(TypedDict, total=False):
-    """XAI web search tool configuration"""
-
-    type: Literal["web_search"]
-    filters: XAIWebSearchFilters | None
-    enable_image_understanding: bool | None
 
 
 class XAIXSearchTool(TypedDict, total=False):

@@ -9,26 +9,6 @@ from typing import Literal
 from typing_extensions import TypedDict
 
 
-# Request Types
-class AgentCoreRequestPayload(TypedDict):
-    """Payload for AgentCore request."""
-
-    prompt: str
-
-
-class AgentCoreRequest(TypedDict, total=False):
-    """Complete request structure for AgentCore API (internal use)."""
-
-    payload: str  # JSON-encoded AgentCoreRequestPayload
-
-
-# Response SSE Event Types
-class AgentCoreMessageRole(TypedDict):
-    """Message role information."""
-
-    role: Literal["assistant"]
-
-
 class AgentCoreMessageStart(TypedDict):
     """Message start event."""
 
@@ -81,31 +61,6 @@ class AgentCoreMetadata(TypedDict):
     metrics: AgentCoreMetrics
 
 
-class AgentCoreEventPayload(TypedDict, total=False):
-    """Union payload for different event types."""
-
-    # messageStart event
-    messageStart: AgentCoreMessageStart | None
-
-    # contentBlockDelta event
-    contentBlockDelta: AgentCoreContentBlockDeltaEvent | None
-
-    # contentBlockStop event
-    contentBlockStop: AgentCoreContentBlockStop | None
-
-    # messageStop event
-    messageStop: AgentCoreMessageStop | None
-
-    # metadata event
-    metadata: AgentCoreMetadata | None
-
-
-class AgentCoreEvent(TypedDict, total=False):
-    """SSE event structure from AgentCore."""
-
-    event: AgentCoreEventPayload | None
-
-
 class AgentCoreContentBlock(TypedDict):
     """Content block in final message."""
 
@@ -117,12 +72,6 @@ class AgentCoreMessage(TypedDict):
 
     role: Literal["assistant"]
     content: list[AgentCoreContentBlock]
-
-
-class AgentCoreFinalMessage(TypedDict):
-    """Final message event containing complete response."""
-
-    message: AgentCoreMessage
 
 
 # Response parsing result (internal use)

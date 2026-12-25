@@ -2,15 +2,19 @@
 Tests for access group management endpoints.
 """
 
+import asyncio
 import types
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 from prisma.errors import PrismaError
 
+import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.proxy._types import (
     CommonProxyErrors,
@@ -18,8 +22,15 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.proxy_server import app
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
+from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
+
+
+_ClientAndMocks: TypeAlias = tuple[TestClient, MagicMock, MagicMock, MagicMock, MagicMock]
 
 
 def _make_access_group_record(
@@ -30,12 +41,13 @@ def _make_access_group_record(
     access_mcp_server_ids: list | None = None,
     access_agent_ids: list | None = None,
     access_skill_names: list | None = None,
+    access_vector_store_ids: Sequence[str] = (),
     assigned_team_ids: list | None = None,
     assigned_key_ids: list | None = None,
     created_by: str | None = "admin-user",
     updated_by: str | None = "admin-user",
     created_at: datetime | None = None,
-):
+) -> MagicMock:
     created_at_val = created_at or datetime.now()
     updated_at_val = datetime.now()
     data = {
@@ -46,6 +58,7 @@ def _make_access_group_record(
         "access_mcp_server_ids": access_mcp_server_ids or [],
         "access_agent_ids": access_agent_ids or [],
         "access_skill_names": access_skill_names or [],
+        "access_vector_store_ids": list(access_vector_store_ids),
         "assigned_team_ids": assigned_team_ids or [],
         "assigned_key_ids": assigned_key_ids or [],
         "created_at": created_at_val,
@@ -78,12 +91,12 @@ def _make_key_record(token: str, key_alias: str | None = None):
 
 
 @pytest.fixture
-def client_and_mocks(monkeypatch):
+def client_and_mocks(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ClientAndMocks]:
     """Setup mock prisma and admin auth for access group endpoints."""
     mock_access_group_table = MagicMock()
     mock_prisma = MagicMock()
 
-    def _create_side_effect(*, data):
+    def _create_side_effect(*, data: Mapping[str, object]) -> MagicMock:
         return _make_access_group_record(
             access_group_id="ag-new",
             access_group_name=data.get("access_group_name", "new"),
@@ -92,6 +105,7 @@ def client_and_mocks(monkeypatch):
             access_mcp_server_ids=data.get("access_mcp_server_ids", []),
             access_agent_ids=data.get("access_agent_ids", []),
             access_skill_names=data.get("access_skill_names", []),
+            access_vector_store_ids=data.get("access_vector_store_ids", []),
             assigned_team_ids=data.get("assigned_team_ids", []),
             assigned_key_ids=data.get("assigned_key_ids", []),
             created_by=data.get("created_by"),
@@ -110,6 +124,7 @@ def client_and_mocks(monkeypatch):
             access_mcp_server_ids=data.get("access_mcp_server_ids", []),
             access_agent_ids=data.get("access_agent_ids", []),
             access_skill_names=data.get("access_skill_names", []),
+            access_vector_store_ids=data.get("access_vector_store_ids", []),
             assigned_team_ids=data.get("assigned_team_ids", []),
             assigned_key_ids=data.get("assigned_key_ids", []),
             updated_by=data.get("updated_by"),
@@ -134,9 +149,27 @@ def client_and_mocks(monkeypatch):
     mock_agents_table.find_many = AsyncMock(return_value=[])
     mock_agents_table.update = AsyncMock(return_value=None)
 
+    mock_vector_store_table = MagicMock()
+    mock_vector_store_table.find_many = AsyncMock(return_value=[])
+
+    async def read_transaction_rows(query: str, value: object, *args: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        if "AS assigned_key_ids" in query:
+            record: Final = await mock_access_group_table.find_unique(where={"access_group_id": value})
+            return [record.dict()] if record else []
+        if "owner.access_group_name" in query:
+            return []
+        teams: Final = mock_team_table.find_many.return_value
+        if "AS attached" in query:
+            return [
+                {"team_id": team.team_id, "attached": team.team_id in args[0] or value in team.access_group_ids}
+                for team in teams
+            ]
+        return [{"team_id": team.team_id} for team in teams]
+
     @asynccontextmanager
     async def mock_tx():
         tx = types.SimpleNamespace(
+            query_raw=AsyncMock(side_effect=read_transaction_rows),
             litellm_accessgrouptable=mock_access_group_table,
             litellm_teamtable=mock_team_table,
             litellm_verificationtoken=mock_key_table,
@@ -150,6 +183,7 @@ def client_and_mocks(monkeypatch):
         litellm_verificationtoken=mock_key_table,
         litellm_mcpservertable=mock_mcp_server_table,
         litellm_agentstable=mock_agents_table,
+        litellm_managedvectorstorestable=mock_vector_store_table,
         tx=mock_tx,
     )
     mock_prisma.db = mock_db
@@ -679,6 +713,7 @@ def test_delete_access_group_cleans_up_teams_and_keys(client_and_mocks):
 
     team_with_group = MagicMock()
     team_with_group.team_id = "team-1"
+    team_with_group.team_alias = None
     team_with_group.access_group_ids = ["ag-to-delete", "ag-other"]
     mock_team_table.find_many = AsyncMock(return_value=[team_with_group])
     mock_team_table.find_unique = AsyncMock(return_value=team_with_group)
@@ -756,223 +791,87 @@ def test_delete_access_group_without_attached_agents_leaves_agents_untouched(cli
     mock_agents_table.update.assert_not_awaited()
 
 
-@pytest.mark.parametrize(
-    "team_cache_group_ids,key_cache_group_ids,expected_team_ids_after,expected_key_ids_after",
-    [
-        # Team and key both cached with the deleted group
-        (
-            ["ag-to-delete", "ag-keep"],
-            ["ag-to-delete", "ag-stay"],
-            ["ag-keep"],
-            ["ag-stay"],
-        ),
-        # Only team cached; key not in cache
-        (
-            ["ag-to-delete"],
-            None,
-            [],
-            None,
-        ),
-        # Only key cached; team not in cache
-        (
-            None,
-            ["ag-to-delete"],
-            None,
-            [],
-        ),
-        # Neither cached — nothing to patch
-        (
-            None,
-            None,
-            None,
-            None,
-        ),
-        # Cached team has only the deleted group
-        (
-            ["ag-to-delete"],
-            ["ag-to-delete"],
-            [],
-            [],
-        ),
-        # Cached objects have multiple groups, only the deleted one is removed
-        (
-            ["ag-alpha", "ag-to-delete", "ag-beta"],
-            ["ag-to-delete", "ag-gamma"],
-            ["ag-alpha", "ag-beta"],
-            ["ag-gamma"],
-        ),
-    ],
-    ids=[
-        "both_cached",
-        "only_team_cached",
-        "only_key_cached",
-        "neither_cached",
-        "single_group_removed",
-        "multi_group_partial_removal",
-    ],
+_ASSIGNMENT_CACHE_KEYS: Final = (
+    AuthObject.team("team-1"),
+    AuthObject.team_alias("team-one"),
+    AuthObject.virtual_key("hashed-key-1"),
 )
-def test_delete_access_group_patches_cached_team_and_key(
-    client_and_mocks,
-    team_cache_group_ids,
-    key_cache_group_ids,
-    expected_team_ids_after,
-    expected_key_ids_after,
-):
-    """Delete patches cached team/key objects to remove the deleted access_group_id."""
+
+
+@pytest.mark.parametrize(
+    ("method", "url", "body", "evicted_group"),
+    (
+        pytest.param(
+            "POST",
+            "/v1/access_group",
+            {"access_group_name": "ag-new", "assigned_team_ids": ["team-1"], "assigned_key_ids": ["hashed-key-1"]},
+            (),
+            id="create-grants",
+        ),
+        pytest.param(
+            "PUT",
+            "/v1/access_group/ag-1",
+            {"assigned_team_ids": [], "assigned_key_ids": []},
+            (AuthObject.access_group("ag-1"),),
+            id="update-revokes",
+        ),
+        pytest.param("DELETE", "/v1/access_group/ag-1", None, (AuthObject.access_group("ag-1"),), id="delete"),
+    ),
+)
+def test_access_group_write_evicts_cached_teams_aliases_and_keys(
+    client_and_mocks: _ClientAndMocks,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    url: str,
+    body: Mapping[str, object] | None,
+    evicted_group: tuple[AuthObject, ...],
+) -> None:
     from litellm.proxy._types import LiteLLM_TeamTableCachedObj
+    from tests.unit.redis.stores.auth_cache_double import shared_cache
 
-    client, mock_prisma, mock_access_group_table, mock_cache, mock_proxy_logging = client_and_mocks
-    mock_team_table = mock_prisma.db.litellm_teamtable
-    mock_key_table = mock_prisma.db.litellm_verificationtoken
-
-    existing = _make_access_group_record(access_group_id="ag-to-delete")
-    mock_access_group_table.find_unique = AsyncMock(return_value=existing)
-
-    # Set up a team and key in the DB that reference the group
-    team_with_group = MagicMock()
-    team_with_group.team_id = "team-1"
-    team_with_group.access_group_ids = ["ag-to-delete", "ag-keep"]
-    mock_team_table.find_many = AsyncMock(return_value=[team_with_group])
-    mock_team_table.find_unique = AsyncMock(return_value=team_with_group)
-
-    key_with_group = MagicMock()
-    key_with_group.token = "hashed-key-1"
-    key_with_group.access_group_ids = ["ag-to-delete"]
-    mock_key_table.find_many = AsyncMock(return_value=[key_with_group])
-    mock_key_table.find_unique = AsyncMock(return_value=key_with_group)
-
-    # Build cached team object (returned from proxy_logging dual cache)
-    if team_cache_group_ids is not None:
-        cached_team = LiteLLM_TeamTableCachedObj(
-            team_id="team-1",
-            access_group_ids=list(team_cache_group_ids),
+    client, mock_prisma, mock_access_group_table, _mock_cache, _mock_proxy_logging = client_and_mocks
+    if method != "POST":
+        mock_access_group_table.find_unique = AsyncMock(
+            return_value=_make_access_group_record(
+                access_group_id="ag-1", assigned_team_ids=["team-1"], assigned_key_ids=["hashed-key-1"]
+            )
         )
-        mock_proxy_logging.internal_usage_cache.dual_cache.async_get_cache = AsyncMock(return_value=cached_team)
-    else:
-        mock_proxy_logging.internal_usage_cache.dual_cache.async_get_cache = AsyncMock(return_value=None)
+    team: Final = types.SimpleNamespace(
+        team_id="team-1", team_alias="team-one", access_group_ids=[] if method == "POST" else ["ag-1"]
+    )
+    mock_prisma.db.litellm_teamtable.find_many = AsyncMock(return_value=[team])
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team)
+    key: Final = types.SimpleNamespace(
+        token="hashed-key-1", key_alias=None, access_group_ids=[] if method == "POST" else ["ag-1"]
+    )
+    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[key])
+    mock_prisma.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=key)
 
-    # user_api_key_cache is queried both for teams (fallback after dual_cache) and
-    # hashed keys — return the right stub per ``key``. A single AsyncMock(return_value=key)
-    # would wrongly serve the key blob for ``team_id:team-1`` and trigger team patching.
-    # Use a synchronous side_effect (not async def): AsyncMock awaits coroutine side_effects
-    # inconsistently across Python/unittest versions; sync returns are awaited as immediate results.
-    def user_cache_get_side_effect(*args, **kwargs):
-        cache_key = kwargs.get("key") if "key" in kwargs else (args[0] if args else None)
-        if cache_key == "team_id:team-1":
-            if team_cache_group_ids is None:
-                return None
-            return LiteLLM_TeamTableCachedObj(
-                team_id="team-1",
-                access_group_ids=list(team_cache_group_ids),
-            )
-        if cache_key == "hashed-key-1":
-            if key_cache_group_ids is None:
-                return None
-            return UserAPIKeyAuth(
-                token="hashed-key-1",
-                access_group_ids=list(key_cache_group_ids),
-            )
-        return None
+    cache, _fake = shared_cache()
+    peer: Final = UserApiKeyCache()
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+    invalidation, channel_fake = channel(Worker(peer))
+    monkeypatch.setattr(ps.proxy_config, "cache_invalidation", invalidation)
+    team_obj: Final = LiteLLM_TeamTableCachedObj(team_id="team-1", team_alias="team-one")
+    untouched: Final = AuthObject.team("team-other")
+    for worker_cache in (cache, peer):
+        for cache_key, value in (
+            (AuthObject.team("team-1"), team_obj),
+            (AuthObject.team_alias("team-one"), team_obj),
+            (AuthObject.virtual_key("hashed-key-1"), UserAPIKeyAuth(token="hashed-key-1")),
+            (AuthObject.access_group("ag-1"), {"access_group_id": "ag-1"}),
+            (untouched, LiteLLM_TeamTableCachedObj(team_id="team-other")),
+        ):
+            asyncio.run(worker_cache.async_set_cache(key=cache_key, value=value))
 
-    mock_cache.async_get_cache = AsyncMock(side_effect=user_cache_get_side_effect)
+    resp = client.request(method, url, json=body)
 
-    resp = client.delete("/v1/access_group/ag-to-delete")
-    assert resp.status_code == 204
-
-    # Verify DB cleanup always happens
-    mock_team_table.update.assert_awaited_once()
-    mock_key_table.update.assert_awaited_once()
-
-    # Verify cache patching
-    if expected_team_ids_after is not None:
-        # _cache_team_object writes via _cache_management_object -> async_set_cache
-        team_set_calls = [
-            c
-            for c in mock_cache.async_set_cache.call_args_list
-            if c.kwargs.get("key", "") == "team_id:team-1" or (len(c.args) >= 1 and c.args[0] == "team_id:team-1")
-        ]
-        assert len(team_set_calls) >= 1, "Expected team cache to be patched"
-        # The cached team object should have the updated access_group_ids
-        written_team = team_set_calls[0].kwargs.get("value") or team_set_calls[0].args[1]
-        if isinstance(written_team, LiteLLM_TeamTableCachedObj):
-            assert written_team.access_group_ids == expected_team_ids_after
-    else:
-        # No team in cache — async_set_cache should not be called for team_id key
-        team_set_calls = [
-            c
-            for c in mock_cache.async_set_cache.call_args_list
-            if c.kwargs.get("key", "") == "team_id:team-1" or (len(c.args) >= 1 and c.args[0] == "team_id:team-1")
-        ]
-        assert len(team_set_calls) == 0, "Should not patch team cache when not cached"
-
-    if expected_key_ids_after is not None:
-        key_set_calls = [
-            c
-            for c in mock_cache.async_set_cache.call_args_list
-            if c.kwargs.get("key", "") == "hashed-key-1" or (len(c.args) >= 1 and c.args[0] == "hashed-key-1")
-        ]
-        assert len(key_set_calls) >= 1, "Expected key cache to be patched"
-        written_key = key_set_calls[0].kwargs.get("value") or key_set_calls[0].args[1]
-        if isinstance(written_key, UserAPIKeyAuth):
-            assert written_key.access_group_ids == expected_key_ids_after
-    else:
-        key_set_calls = [
-            c
-            for c in mock_cache.async_set_cache.call_args_list
-            if c.kwargs.get("key", "") == "hashed-key-1" or (len(c.args) >= 1 and c.args[0] == "hashed-key-1")
-        ]
-        assert len(key_set_calls) == 0, "Should not patch key cache when not cached"
-
-
-def test_delete_access_group_patches_key_cached_as_dict(client_and_mocks):
-    """Delete patches key cache — mock returns UserAPIKeyAuth (what UserApiKeyCache emits after deserialize)."""
-    client, mock_prisma, mock_access_group_table, mock_cache, mock_proxy_logging = client_and_mocks
-    mock_team_table = mock_prisma.db.litellm_teamtable
-    mock_key_table = mock_prisma.db.litellm_verificationtoken
-
-    existing = _make_access_group_record(access_group_id="ag-to-delete")
-    mock_access_group_table.find_unique = AsyncMock(return_value=existing)
-
-    mock_team_table.find_many = AsyncMock(return_value=[])
-
-    key_with_group = MagicMock()
-    key_with_group.token = "hashed-key-dict"
-    key_with_group.access_group_ids = ["ag-to-delete", "ag-other"]
-    mock_key_table.find_many = AsyncMock(return_value=[key_with_group])
-    mock_key_table.find_unique = AsyncMock(return_value=key_with_group)
-
-    # No team in cache
-    mock_proxy_logging.internal_usage_cache.dual_cache.async_get_cache = AsyncMock(return_value=None)
-
-    # Serialized shape from Redis dict; UserApiKeyCache.async_get_cache(model_type=...) yields a model — simulate that.
-    cached_key_payload = {
-        "token": "hashed-key-dict",
-        "access_group_ids": ["ag-to-delete", "ag-other"],
-    }
-
-    def user_cache_get_dict_when_key_matches(*args, **kwargs):
-        cache_key = kwargs.get("key") if "key" in kwargs else (args[0] if args else None)
-        if cache_key == "team_id:team-1":
-            return None
-        if cache_key == "hashed-key-dict":
-            return UserAPIKeyAuth.model_validate(cached_key_payload)
-        return None
-
-    mock_cache.async_get_cache = AsyncMock(side_effect=user_cache_get_dict_when_key_matches)
-
-    resp = client.delete("/v1/access_group/ag-to-delete")
-    assert resp.status_code == 204
-
-    # The key should have been re-cached with the deleted group removed
-    key_set_calls = [
-        c
-        for c in mock_cache.async_set_cache.call_args_list
-        if c.kwargs.get("key", "") == "hashed-key-dict" or (len(c.args) >= 1 and c.args[0] == "hashed-key-dict")
-    ]
-    assert len(key_set_calls) >= 1, "Expected key cache to be patched"
-    written_key = key_set_calls[0].kwargs.get("value") or key_set_calls[0].args[1]
-    if isinstance(written_key, UserAPIKeyAuth):
-        assert written_key.access_group_ids == ["ag-other"]
+    assert resp.status_code < 300, resp.text
+    evicted: Final = (*_ASSIGNMENT_CACHE_KEYS, *evicted_group)
+    for worker_cache in (cache, peer):
+        assert {key.key: worker_cache.get_cache(key) for key in evicted} == dict.fromkeys(key.key for key in evicted)
+        assert worker_cache.get_cache(untouched) is not None
+    assert [frozenset(batch) for batch in channel_fake.bulk] == [frozenset(key.key for key in evicted)], channel_fake.bulk
 
 
 def test_delete_access_group_503_on_db_connection_error(client_and_mocks):
@@ -1367,12 +1266,11 @@ def test_delete_access_group_handles_out_of_sync_assigned_teams(client_and_mocks
     )
     mock_access_group_table.find_unique = AsyncMock(return_value=existing)
 
-    # hasSome query finds nothing (team's own access_group_ids is out of sync)
-    mock_team_table.find_many = AsyncMock(return_value=[])
-
     out_of_sync_team = MagicMock()
     out_of_sync_team.team_id = "team-out-of-sync"
+    out_of_sync_team.team_alias = None
     out_of_sync_team.access_group_ids = []  # already clean, no update needed
+    mock_team_table.find_many = AsyncMock(return_value=[out_of_sync_team])
     mock_team_table.find_unique = AsyncMock(return_value=out_of_sync_team)
 
     resp = client.delete("/v1/access_group/ag-to-delete")
@@ -1438,9 +1336,22 @@ def test_update_access_group_null_assigned_ids_treated_as_empty(client_and_mocks
 # ---------------------------------------------------------------------------
 
 
-def _mock_resource_tables(mock_prisma, *, mcp_servers=(), agents=(), teams=(), keys=()):
+def _make_vector_store_record(vector_store_id: str, vector_store_name: str | None = None) -> types.SimpleNamespace:
+    return types.SimpleNamespace(vector_store_id=vector_store_id, vector_store_name=vector_store_name)
+
+
+def _mock_resource_tables(
+    mock_prisma: MagicMock,
+    *,
+    mcp_servers: Sequence[object] = (),
+    agents: Sequence[object] = (),
+    vector_stores: Sequence[object] = (),
+    teams: Sequence[object] = (),
+    keys: Sequence[object] = (),
+) -> None:
     mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=list(mcp_servers))
     mock_prisma.db.litellm_agentstable.find_many = AsyncMock(return_value=list(agents))
+    mock_prisma.db.litellm_managedvectorstorestable.find_many = AsyncMock(return_value=list(vector_stores))
     mock_prisma.db.litellm_teamtable.find_many = AsyncMock(return_value=list(teams))
     mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=list(keys))
 
@@ -1454,6 +1365,7 @@ def test_get_access_group_resolves_resource_names(client_and_mocks, base_path):
             access_group_id="ag-123",
             access_mcp_server_ids=["mcp-a", "mcp-b", "mcp-ghost"],
             access_agent_ids=["agent-a", "agent-ghost"],
+            access_vector_store_ids=["store-a", "store-unnamed", "store-ghost"],
             assigned_team_ids=["team-a", "team-b"],
             assigned_key_ids=["key-a", "key-b"],
         )
@@ -1465,6 +1377,10 @@ def test_get_access_group_resolves_resource_names(client_and_mocks, base_path):
             _make_mcp_server_record("mcp-b", server_name="jira_tools"),
         ],
         agents=[_make_agent_record("agent-a", "support-bot")],
+        vector_stores=[
+            _make_vector_store_record("store-a", "Parks knowledge base"),
+            _make_vector_store_record("store-unnamed"),
+        ],
         teams=[
             _make_team_record("team-a", ["ag-123"], team_alias="Platform"),
             _make_team_record("team-b", ["ag-123"]),
@@ -1481,6 +1397,12 @@ def test_get_access_group_resolves_resource_names(client_and_mocks, base_path):
         {"id": "mcp-ghost", "name": None},
     ]
     assert body["access_agents"] == [{"id": "agent-a", "name": "support-bot"}, {"id": "agent-ghost", "name": None}]
+    assert body["access_vector_stores"] == [
+        {"id": "store-a", "name": "Parks knowledge base"},
+        {"id": "store-unnamed", "name": None},
+        {"id": "store-ghost", "name": None},
+    ]
+    assert body["access_vector_store_ids"] == ["store-a", "store-unnamed", "store-ghost"]
     assert body["assigned_teams"] == [{"id": "team-a", "name": "Platform"}, {"id": "team-b", "name": None}]
     assert body["assigned_keys"] == [{"id": "key-a", "name": "ci-key"}, {"id": "key-b", "name": None}]
     assert body["access_mcp_server_ids"] == ["mcp-a", "mcp-b", "mcp-ghost"]
@@ -1490,6 +1412,8 @@ def test_get_access_group_resolves_resource_names(client_and_mocks, base_path):
     assert sorted(mcp_where["server_id"]["in"]) == ["mcp-a", "mcp-b", "mcp-ghost"]
     agent_where = mock_prisma.db.litellm_agentstable.find_many.call_args.kwargs["where"]
     assert sorted(agent_where["agent_id"]["in"]) == ["agent-a", "agent-ghost"]
+    store_where = mock_prisma.db.litellm_managedvectorstorestable.find_many.call_args.kwargs["where"]
+    assert sorted(store_where["vector_store_id"]["in"]) == ["store-a", "store-ghost", "store-unnamed"]
     key_where = mock_prisma.db.litellm_verificationtoken.find_many.call_args.kwargs["where"]
     assert sorted(key_where["token"]["in"]) == ["key-a", "key-b"]
 
@@ -1503,12 +1427,14 @@ def test_list_access_groups_resolves_names_with_one_query_per_table(client_and_m
                 access_group_id="ag-1",
                 access_mcp_server_ids=["mcp-a"],
                 access_agent_ids=["agent-a"],
+                access_vector_store_ids=["store-a"],
                 assigned_key_ids=["key-a"],
             ),
             _make_access_group_record(
                 access_group_id="ag-2",
                 access_mcp_server_ids=["mcp-b"],
                 access_agent_ids=["agent-b"],
+                access_vector_store_ids=["store-b"],
                 assigned_key_ids=["key-b"],
             ),
         ]
@@ -1517,6 +1443,10 @@ def test_list_access_groups_resolves_names_with_one_query_per_table(client_and_m
         mock_prisma,
         mcp_servers=[_make_mcp_server_record("mcp-a", alias="A"), _make_mcp_server_record("mcp-b", alias="B")],
         agents=[_make_agent_record("agent-a", "Agent A"), _make_agent_record("agent-b", "Agent B")],
+        vector_stores=[
+            _make_vector_store_record("store-a", "Store A"),
+            _make_vector_store_record("store-b", "Store B"),
+        ],
         keys=[_make_key_record("key-a", key_alias="Key A"), _make_key_record("key-b", key_alias="Key B")],
     )
 
@@ -1525,14 +1455,17 @@ def test_list_access_groups_resolves_names_with_one_query_per_table(client_and_m
     first, second = resp.json()
     assert first["access_mcp_servers"] == [{"id": "mcp-a", "name": "A"}]
     assert first["access_agents"] == [{"id": "agent-a", "name": "Agent A"}]
+    assert first["access_vector_stores"] == [{"id": "store-a", "name": "Store A"}]
     assert first["assigned_keys"] == [{"id": "key-a", "name": "Key A"}]
     assert second["access_mcp_servers"] == [{"id": "mcp-b", "name": "B"}]
     assert second["access_agents"] == [{"id": "agent-b", "name": "Agent B"}]
+    assert second["access_vector_stores"] == [{"id": "store-b", "name": "Store B"}]
     assert second["assigned_keys"] == [{"id": "key-b", "name": "Key B"}]
 
     for table, column in (
         (mock_prisma.db.litellm_mcpservertable, "server_id"),
         (mock_prisma.db.litellm_agentstable, "agent_id"),
+        (mock_prisma.db.litellm_managedvectorstorestable, "vector_store_id"),
         (mock_prisma.db.litellm_verificationtoken, "token"),
     ):
         table.find_many.assert_awaited_once()
@@ -1552,9 +1485,11 @@ def test_list_access_groups_skips_lookups_when_nothing_to_resolve(client_and_moc
     resp = client.get("/v1/access_group")
     assert resp.status_code == 200
     assert all(group["access_mcp_servers"] == [] and group["assigned_keys"] == [] for group in resp.json())
+    assert all(group["access_vector_stores"] == [] for group in resp.json())
 
     mock_prisma.db.litellm_mcpservertable.find_many.assert_not_awaited()
     mock_prisma.db.litellm_agentstable.find_many.assert_not_awaited()
+    mock_prisma.db.litellm_managedvectorstorestable.find_many.assert_not_awaited()
     mock_prisma.db.litellm_verificationtoken.find_many.assert_not_awaited()
 
 
@@ -1567,6 +1502,7 @@ def test_create_access_group_response_carries_resolved_names(client_and_mocks):
         mock_prisma,
         mcp_servers=[_make_mcp_server_record("mcp-a", alias="GitHub")],
         agents=[_make_agent_record("agent-a", "support-bot")],
+        vector_stores=[_make_vector_store_record("store-a", "Parks knowledge base")],
         teams=[team_record],
     )
 
@@ -1576,6 +1512,7 @@ def test_create_access_group_response_carries_resolved_names(client_and_mocks):
             "access_group_name": "new-group",
             "access_mcp_server_ids": ["mcp-a"],
             "access_agent_ids": ["agent-a"],
+            "access_vector_store_ids": ["store-a"],
             "assigned_team_ids": ["team-1"],
         },
     )
@@ -1583,6 +1520,7 @@ def test_create_access_group_response_carries_resolved_names(client_and_mocks):
     body = resp.json()
     assert body["access_mcp_servers"] == [{"id": "mcp-a", "name": "GitHub"}]
     assert body["access_agents"] == [{"id": "agent-a", "name": "support-bot"}]
+    assert body["access_vector_stores"] == [{"id": "store-a", "name": "Parks knowledge base"}]
     assert body["assigned_teams"] == [{"id": "team-1", "name": "Platform"}]
 
 
@@ -1596,16 +1534,55 @@ def test_update_access_group_response_carries_resolved_names(client_and_mocks):
         mock_prisma,
         mcp_servers=[_make_mcp_server_record("mcp-new", alias="Linear")],
         agents=[_make_agent_record("agent-a", "support-bot")],
+        vector_stores=[_make_vector_store_record("store-new", "HR policies")],
     )
 
     resp = client.put(
-        "/v1/access_group/ag-update", json={"access_mcp_server_ids": ["mcp-new"], "access_agent_ids": ["agent-a"]}
+        "/v1/access_group/ag-update",
+        json={
+            "access_mcp_server_ids": ["mcp-new"],
+            "access_agent_ids": ["agent-a"],
+            "access_vector_store_ids": ["store-new"],
+        },
     )
     assert resp.status_code == 200
     body = resp.json()
     assert body["access_mcp_servers"] == [{"id": "mcp-new", "name": "Linear"}]
     assert body["access_agents"] == [{"id": "agent-a", "name": "support-bot"}]
+    assert body["access_vector_stores"] == [{"id": "store-new", "name": "HR policies"}]
     assert body["access_mcp_server_ids"] == ["mcp-new"]
+
+
+def test_get_access_group_names_a_vector_store_declared_in_the_config_file(
+    client_and_mocks: _ClientAndMocks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A config-declared store has no row, so its name comes from the registry the config file filled."""
+    client, _, mock_table, *_ = client_and_mocks
+    mock_table.find_unique = AsyncMock(
+        return_value=_make_access_group_record(access_vector_store_ids=["store-config", "store-loaded"])
+    )
+    monkeypatch.setattr(
+        litellm,
+        "vector_store_registry",
+        VectorStoreRegistry(
+            [
+                {
+                    "vector_store_id": "store-config",
+                    "custom_llm_provider": "openai",
+                    "vector_store_name": "Config store",
+                    "is_config": True,
+                },
+                {"vector_store_id": "store-loaded", "custom_llm_provider": "openai", "vector_store_name": "stale"},
+            ]
+        ),
+    )
+
+    resp = client.get("/v1/access_group/ag-123")
+    assert resp.status_code == 200
+    assert resp.json()["access_vector_stores"] == [
+        {"id": "store-config", "name": "Config store"},
+        {"id": "store-loaded", "name": None},
+    ]
 
 
 def test_create_access_group_persists_mcp_tool_permissions_as_json(client_and_mocks):
@@ -1712,6 +1689,41 @@ def test_update_access_group_writes_skill_names(client_and_mocks, update_payload
     assert resp.status_code == 200
     assert resp.json()["access_skill_names"] == expected_skills
     assert mock_table.update.await_args.kwargs["data"]["access_skill_names"] == expected_skills
+
+
+def test_create_access_group_persists_and_returns_vector_store_ids(client_and_mocks: _ClientAndMocks) -> None:
+    client, _, mock_table, *_ = client_and_mocks
+
+    resp: Final = client.post(
+        "/v1/access_group", json={"access_group_name": "stores", "access_vector_store_ids": ["store-a"]}
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["access_vector_store_ids"] == ["store-a"]
+    assert mock_table.create.await_args.kwargs["data"]["access_vector_store_ids"] == ["store-a"]
+
+
+@pytest.mark.parametrize(
+    ("update_payload", "expected_stores"),
+    [
+        ({"access_vector_store_ids": ["store-a"]}, ["store-a"]),
+        ({"access_vector_store_ids": []}, []),
+        ({"access_vector_store_ids": None}, []),
+    ],
+)
+def test_update_access_group_writes_vector_store_ids(
+    client_and_mocks: _ClientAndMocks, update_payload: Mapping[str, object], expected_stores: Sequence[str]
+) -> None:
+    client, _, mock_table, *_ = client_and_mocks
+    mock_table.find_unique = AsyncMock(
+        return_value=_make_access_group_record(access_group_id="ag-stores", access_vector_store_ids=["old-store"])
+    )
+
+    resp: Final = client.put("/v1/access_group/ag-stores", json=update_payload)
+
+    assert resp.status_code == 200
+    assert resp.json()["access_vector_store_ids"] == expected_stores
+    assert mock_table.update.await_args.kwargs["data"]["access_vector_store_ids"] == expected_stores
 
 
 def test_update_access_group_without_skill_field_leaves_skills_untouched(client_and_mocks):

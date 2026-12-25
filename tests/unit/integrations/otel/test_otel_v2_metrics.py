@@ -23,14 +23,17 @@ dashboard already querying that histogram.
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta
+from typing import Final
 
 import pytest
 
 pytest.importorskip("opentelemetry")
 
 from opentelemetry.sdk.metrics import MeterProvider  # noqa: E402
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader  # noqa: E402
+from opentelemetry.sdk.metrics.export import DataPointT, InMemoryMetricReader  # noqa: E402
+from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View  # noqa: E402  # opentelemetry is imported after pytest.importorskip
 
 import litellm  # noqa: E402
 from litellm.constants import (  # noqa: E402
@@ -40,7 +43,15 @@ from litellm.integrations.otel.logger import OpenTelemetryV2  # noqa: E402
 from litellm.integrations.otel.model.config import (  # noqa: E402
     OpenTelemetryV2Config,
 )
+from litellm.integrations.otel.model.semconv import (  # noqa: E402
+    PASSTHROUGH_OPERATION_KEY,
+    GenAIOperation,
+    MetricBuckets,
+)
+from litellm.integrations.otel.plumbing.histograms import create_histogram  # noqa: E402  # opentelemetry is imported after pytest.importorskip
 from litellm.integrations.otel.plumbing.metrics import (  # noqa: E402
+    METRIC_METADATA_COMBINATION_LIMIT,
+    METRIC_METADATA_VALUE_MAX_LENGTH,
     GenAIMetricRecorder,
     create_genai_metrics,
 )
@@ -132,9 +143,7 @@ def _build_call(
 
 def _logger(reader, *, enable_metrics: bool):
     return OpenTelemetryV2(
-        config=OpenTelemetryV2Config(
-            exporter="in_memory", enable_metrics=enable_metrics
-        ),
+        config=OpenTelemetryV2Config(exporter="in_memory", enable_metrics=enable_metrics),
         meter_provider=MeterProvider(metric_readers=[reader]),
     )
 
@@ -158,9 +167,7 @@ def _drive_success(reader, callback_settings_attributes=None, **call_overrides):
     logger = _logger(reader, enable_metrics=True)
     previous = litellm.callback_settings
     if callback_settings_attributes is not None:
-        litellm.callback_settings = {
-            "otel": {"attributes": callback_settings_attributes}
-        }
+        litellm.callback_settings = {"otel": {"attributes": callback_settings_attributes}}
     try:
         kwargs, response_obj, start, end = _build_call(**call_overrides)
         asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
@@ -186,6 +193,228 @@ def test_all_six_metrics_emitted_when_enabled():
     cost_points = metrics[TOKEN_COST]
     assert len(cost_points) == 1
     assert cost_points[0].sum == pytest.approx(RESPONSE_COST)
+
+
+@pytest.mark.parametrize(
+    ("metric", "boundaries"),
+    [
+        (OPERATION_DURATION, MetricBuckets.OPERATION_DURATION),
+        (TOKEN_USAGE, MetricBuckets.TOKEN_USAGE),
+        (TOKEN_COST, MetricBuckets.TOKEN_COST),
+        (TIME_TO_FIRST_TOKEN, MetricBuckets.TIME_TO_FIRST_TOKEN),
+        (TIME_PER_OUTPUT_TOKEN, MetricBuckets.TIME_PER_OUTPUT_TOKEN),
+        (RESPONSE_DURATION, MetricBuckets.RESPONSE_DURATION),
+    ],
+)
+def test_histogram_buckets_resolve_sub_second_values(metric: str, boundaries: tuple[float, ...]):
+    points: Final = _drive_success(InMemoryMetricReader())[metric]
+
+    assert {tuple(dp.explicit_bounds) for dp in points} == {boundaries}
+    assert min(boundaries) < 5, "the SDK default puts every value under 5 into one bucket"
+
+
+@pytest.mark.parametrize(
+    ("boundaries", "typical_values"),
+    [
+        (MetricBuckets.OPERATION_DURATION, (0.05, 0.4, 1.5, 30.0, 120.0, 400.0, 900.0)),
+        (MetricBuckets.TOKEN_USAGE, (12, 800, 20_000, 400_000)),
+        (MetricBuckets.TOKEN_COST, (0.00002, 0.003, 0.2, 4.0)),
+        (MetricBuckets.TIME_TO_FIRST_TOKEN, (0.03, 0.2, 0.9, 6.0, 12.0, 30.0, 60.0)),
+        (MetricBuckets.TIME_PER_OUTPUT_TOKEN, (0.02, 0.06, 0.25, 0.9)),
+        (MetricBuckets.RESPONSE_DURATION, (0.05, 0.4, 1.5, 30.0, 120.0, 400.0, 900.0)),
+    ],
+)
+def test_typical_values_each_land_in_their_own_bucket(boundaries: tuple[float, ...], typical_values: tuple[float, ...]):
+    reader: Final = InMemoryMetricReader()
+    histogram: Final = create_histogram(
+        MeterProvider(metric_readers=[reader]).get_meter("test"),
+        name="typical",
+        unit="1",
+        description="typical values",
+        boundaries=boundaries,
+    )
+    for value in typical_values:
+        histogram.record(value)
+
+    (point,) = _metrics_by_name(reader)["typical"]
+    assert [count for count in point.bucket_counts if count] == [1] * len(typical_values), (
+        "values an order of magnitude apart must not share a bucket"
+    )
+
+
+def test_operator_view_overrides_the_default_histogram_buckets():
+    operator_boundaries: Final = (1.0, 2.0)
+    reader: Final = InMemoryMetricReader()
+    logger: Final = OpenTelemetryV2(
+        config=OpenTelemetryV2Config(exporter="in_memory", enable_metrics=True),
+        meter_provider=MeterProvider(
+            metric_readers=[reader],
+            views=[
+                View(
+                    instrument_name=OPERATION_DURATION,
+                    aggregation=ExplicitBucketHistogramAggregation(operator_boundaries),
+                )
+            ],
+        ),
+    )
+    kwargs, response_obj, start, end = _build_call()
+    asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
+
+    (point,) = _metrics_by_name(reader)[OPERATION_DURATION]
+    assert tuple(point.explicit_bounds) == operator_boundaries
+
+
+class _MeterWithoutBucketAdvisory:
+    """``Meter.create_histogram`` as opentelemetry-api shipped it before 1.30.0."""
+
+    def create_histogram(self, name: str, unit: str = "", description: str = "") -> tuple[str, str, str]:
+        return (name, unit, description)
+
+
+def test_histogram_is_still_created_on_an_api_without_the_bucket_advisory():
+    histogram: Final = create_histogram(
+        _MeterWithoutBucketAdvisory(),  # pyright: ignore[reportArgumentType]  # stands in for a pre-1.30.0 Meter
+        name=OPERATION_DURATION,
+        unit="s",
+        description="GenAI operation duration",
+        boundaries=MetricBuckets.OPERATION_DURATION,
+    )
+
+    assert histogram == (OPERATION_DURATION, "s", "GenAI operation duration")
+
+
+@pytest.mark.parametrize("response_cost", [0, 0.0, 0.0123])
+def test_cost_metric_records_every_known_cost_including_zero(response_cost: float):
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs["response_cost"] = response_cost
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    cost_points = metrics.get(TOKEN_COST, [])
+    assert len(cost_points) == 1
+    assert cost_points[0].count == 1
+    assert cost_points[0].sum == pytest.approx(response_cost)
+    assert cost_points[0].attributes == metrics[OPERATION_DURATION][0].attributes
+
+
+def test_cost_metric_is_skipped_when_the_cost_is_unknown():
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs["response_cost"] = None
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    assert TOKEN_COST not in metrics
+    assert OPERATION_DURATION in metrics
+
+
+_UNFINISHED_BATCH_POLL: Final = {
+    "call_type": "aretrieve_batch",
+    "polled_batch_id": "batch_1",
+    "polled_batch_cost_is_final": False,
+}
+_FINISHED_BATCH_POLL: Final = {**_UNFINISHED_BATCH_POLL, "polled_batch_cost_is_final": True}
+
+
+@pytest.mark.parametrize("call", [{"call_type": "aget_responses"}, _UNFINISHED_BATCH_POLL])
+def test_cost_metric_is_skipped_when_zero_stands_for_a_cost_charged_elsewhere(call: dict[str, object]):
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs.update(call, response_cost=0.0)
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    assert TOKEN_COST not in metrics
+    assert OPERATION_DURATION in metrics
+
+
+def test_cost_metric_records_the_batch_poll_that_settles_the_cost():
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs.update(_FINISHED_BATCH_POLL, response_cost=0.0)
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    cost_points = _metrics_by_name(reader).get(TOKEN_COST, [])
+    assert [(dp.count, dp.sum) for dp in cost_points] == [(1, 0.0)]
+
+
+def test_cost_metric_is_skipped_when_zero_stands_for_an_unknown_price():
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs.update(response_cost=0.0, response_price_is_known=False)
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    assert TOKEN_COST not in metrics
+    assert OPERATION_DURATION in metrics
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("pricing", "expected"),
+    [({}, []), ({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, [(1, 0.0)])],
+    ids=["no price", "priced at zero"],
+)
+def test_cost_metric_of_a_real_call_tells_a_free_model_from_one_without_a_price(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, pricing: dict[str, float], expected: list[tuple[int, float]]
+):
+    reader = InMemoryMetricReader()
+    monkeypatch.setattr(litellm, "callbacks", [_logger(reader, enable_metrics=True)])
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "deployment",
+                "litellm_params": {
+                    "model": "openai/model-missing-from-the-cost-map",
+                    "api_key": "unused",
+                    "mock_response": "hello",
+                    **pricing,
+                },
+            }
+        ]
+    )
+
+    async def call() -> None:
+        response = await router.acompletion(
+            model="deployment", messages=[{"role": "user", "content": "hi"}], stream=stream
+        )
+        if stream:
+            async for _ in response:
+                pass
+        for _ in range(100):
+            if OPERATION_DURATION in _metrics_by_name(reader):
+                return
+            await asyncio.sleep(0.05)
+
+    asyncio.run(call())
+
+    metrics = _metrics_by_name(reader)
+    assert OPERATION_DURATION in metrics
+    assert [(dp.count, dp.sum) for dp in metrics.get(TOKEN_COST, [])] == expected
+
+
+def test_cost_metric_records_a_call_priced_at_zero_by_its_own_arguments(monkeypatch: pytest.MonkeyPatch):
+    reader = InMemoryMetricReader()
+    monkeypatch.setattr(litellm, "callbacks", [_logger(reader, enable_metrics=True)])
+
+    async def call() -> None:
+        await litellm.acompletion(
+            model="openai/model-missing-from-the-cost-map",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="hello",
+            input_cost_per_token=0.0,
+            output_cost_per_token=0.0,
+        )
+        for _ in range(100):
+            if OPERATION_DURATION in _metrics_by_name(reader):
+                return
+            await asyncio.sleep(0.05)
+
+    asyncio.run(call())
+
+    assert [(dp.count, dp.sum) for dp in _metrics_by_name(reader).get(TOKEN_COST, [])] == [(1, 0.0)]
 
 
 def test_time_to_first_token_is_streaming_only():
@@ -314,9 +543,7 @@ def test_a_metric_ineligible_filter_name_is_reported_not_silently_dropped(caplog
     with caplog.at_level("WARNING"):
         _drive_success(
             InMemoryMetricReader(),
-            callback_settings_attributes={
-                "include_list": [MODEL_KEY, "metadata.requester_ip_address"]
-            },
+            callback_settings_attributes={"include_list": [MODEL_KEY, "metadata.requester_ip_address"]},
         )
 
     reported = [
@@ -416,6 +643,8 @@ def test_success_attributes_are_capped_at_the_ceiling():
         for dp in metrics[name]:
             leaked = set(dp.attributes) - set(BOUNDED_KEYS) - {TOKEN_TYPE}
             assert not leaked, f"{name} leaked {leaked}"
+
+
 def test_provider_is_labelled_with_semconv_provider_name():
     """Every recorded point carries gen_ai.provider.name holding the semconv
     provider value (bedrock -> aws.bedrock), the key the GenAI convention and the
@@ -500,6 +729,47 @@ def test_agent_message_is_not_labelled_as_chat(call_type):
             assert dp.attributes[OPERATION_KEY] == "invoke_agent"
 
 
+@pytest.mark.parametrize(
+    "call_type",
+    [
+        "create_skill",
+        "acreate_skill",
+        "list_skills",
+        "alist_skills",
+        "get_skill",
+        "aget_skill",
+        "delete_skill",
+        "adelete_skill",
+    ],
+)
+def test_skills_call_is_skills_management_and_carries_no_model(call_type: str) -> None:
+    reader: Final = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call(call_type=call_type)
+
+    asyncio.run(
+        _logger(reader, enable_metrics=True).async_log_success_event(
+            {**kwargs, "model": None}, response_obj, start, end
+        )
+    )
+
+    points: Final = _metrics_by_name(reader)[OPERATION_DURATION]
+    assert points
+    for dp in points:
+        assert dp.attributes[OPERATION_KEY] == "litellm.skills_management"
+        assert MODEL_KEY not in dp.attributes
+
+
+def test_passthrough_operation_labels_the_metrics() -> None:
+    reader: Final = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call(call_type="pass_through_endpoint")
+    labelled: Final = {**kwargs, PASSTHROUGH_OPERATION_KEY: GenAIOperation.RETRIEVAL}
+
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(labelled, response_obj, start, end))
+
+    for dp in _metrics_by_name(reader)[OPERATION_DURATION]:
+        assert dp.attributes[OPERATION_KEY] == "retrieval"
+
+
 def test_provider_name_is_filterable():
     """gen_ai.provider.name is a member of the metric-attribute allowlist, so an
     operator can include or exclude it; an unlisted name raises instead."""
@@ -536,9 +806,7 @@ def test_metrics_reach_operator_configured_global_provider(monkeypatch):
 def test_resolve_meter_provider_prefers_injected():
     """An injected provider is used verbatim, never replaced by the global."""
     injected = MeterProvider(metric_readers=[InMemoryMetricReader()])
-    resolved = resolve_meter_provider(
-        OpenTelemetryV2Config(exporter="in_memory"), injected
-    )
+    resolved = resolve_meter_provider(OpenTelemetryV2Config(exporter="in_memory"), injected)
     assert resolved is injected
     injected.shutdown()
 
@@ -584,7 +852,7 @@ def test_token_type_rejected_from_either_list(attributes, monkeypatch):
     recorder rather than silently ignored, so the misconfig is caught at all."""
     recorder = _recorder(monkeypatch, attributes)
     kwargs, response_obj, start, end = _build_call()
-    with pytest.raises(ValueError, match='otel\\.attributes: gen_ai\\.token\\.type is a structural') as exc_info:
+    with pytest.raises(ValueError, match="otel\\.attributes: gen_ai\\.token\\.type is a structural") as exc_info:
         recorder.record(kwargs, response_obj, start, end)
     # The dedicated discriminator guard, not the generic unknown-name path: assert
     # the specific reason so dropping that guard (and falling through to "unknown
@@ -849,3 +1117,237 @@ def test_proxy_gate_rejection_records_no_duration():
     points = _metrics_by_name(reader)[OPERATION_DURATION]
     assert [dp.attributes[ERROR_TYPE] for dp in points] == [ERROR_CLASS]
     assert points[0].count == 1
+
+
+# --- operator-listed caller metadata ------------------------------------------ #
+
+LISTED_TIER: Final = "litellm.metadata.tier"
+
+
+def _metadata_logger(reader: InMemoryMetricReader, metric_metadata_keys: tuple[str, ...]) -> OpenTelemetryV2:
+    return OpenTelemetryV2(
+        config=OpenTelemetryV2Config(
+            exporter="in_memory", enable_metrics=True, metric_metadata_keys=metric_metadata_keys
+        ),
+        meter_provider=MeterProvider(metric_readers=[reader]),
+    )
+
+
+def _drive_listed_success(
+    reader: InMemoryMetricReader, metric_metadata_keys: tuple[str, ...]
+) -> dict[str, list[DataPointT]]:
+    kwargs, response_obj, start, end = _build_call()
+    logger: Final = _metadata_logger(reader, metric_metadata_keys)
+    asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
+    return _metrics_by_name(reader)
+
+
+def test_listed_caller_metadata_key_labels_every_success_metric():
+    metrics: Final = _drive_listed_success(InMemoryMetricReader(), ("requester_metadata.tier",))
+
+    for name in ALL_METRICS:
+        assert metrics[name], f"{name} was not recorded"
+        for dp in metrics[name]:
+            assert dp.attributes[LISTED_TIER] == "gold"
+            assert set(dp.attributes) - set(BOUNDED_KEYS) - {TOKEN_TYPE} == {LISTED_TIER}
+
+
+def test_listed_key_absent_from_the_request_adds_no_label():
+    metrics: Final = _drive_listed_success(InMemoryMetricReader(), ("requester_metadata.component",))
+
+    for dp in metrics[OPERATION_DURATION]:
+        assert not [key for key in dp.attributes if key.startswith("litellm.metadata.")]
+
+
+def test_listed_caller_metadata_key_labels_the_failure_duration():
+    reader: Final = InMemoryMetricReader()
+    kwargs, start, end = _build_failure(error_information={"error_class": ERROR_CLASS})
+    logger: Final = _metadata_logger(reader, ("requester_metadata.trace",))
+    asyncio.run(logger.async_log_failure_event(kwargs, None, start, end))
+
+    attributes: Final = _metrics_by_name(reader)[OPERATION_DURATION][0].attributes
+    assert attributes["litellm.metadata.trace"] == "caller-supplied-unique-value"
+    assert attributes[ERROR_TYPE] == ERROR_CLASS
+    assert "metadata.spend_logs_metadata" not in attributes
+
+
+def test_include_list_does_not_strip_a_listed_metadata_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        litellm,
+        "callback_settings",
+        {"otel": {"attributes": {"include_list": [MODEL_KEY]}}},
+        raising=False,
+    )
+    metrics: Final = _drive_listed_success(InMemoryMetricReader(), ("requester_metadata.tier",))
+
+    assert [dict(dp.attributes) for dp in metrics[OPERATION_DURATION]] == [
+        {MODEL_KEY: "gpt-4o-mini", LISTED_TIER: "gold"}
+    ]
+
+
+def _record_requester_metadata(
+    recorder: GenAIMetricRecorder, requester_metadata: object, team_id: str = "team-1"
+) -> None:
+    kwargs, response_obj, start, end = _build_call()
+    kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = requester_metadata
+    kwargs["standard_logging_object"]["metadata"]["user_api_key_team_id"] = team_id
+    recorder.record(kwargs, response_obj, start, end)
+
+
+def _listed_recorder(reader: InMemoryMetricReader, metadata_keys: tuple[str, ...]) -> GenAIMetricRecorder:
+    meter: Final = MeterProvider(metric_readers=[reader]).get_meter("test")
+    return GenAIMetricRecorder(create_genai_metrics(meter), callback_name=None, metadata_keys=metadata_keys)
+
+
+def _listed_labels(reader: InMemoryMetricReader, name: str) -> list[str]:
+    return sorted(str(dp.attributes.get(name, "<absent>")) for dp in _metrics_by_name(reader)[OPERATION_DURATION])
+
+
+def _listed_pairs(reader: InMemoryMetricReader) -> dict[tuple[object, object], int]:
+    return {
+        (dp.attributes.get("litellm.metadata.a"), dp.attributes.get("litellm.metadata.b")): dp.count
+        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+    }
+
+
+@pytest.mark.parametrize(
+    "requester_metadata,key,expected",
+    [
+        ({"component": 123}, "requester_metadata.component", "123"),
+        ({"component": True}, "requester_metadata.component", "True"),
+        ({"component": [1, 2]}, "requester_metadata.component", "<absent>"),
+        ({"component": {"x": 1}}, "requester_metadata.component", "<absent>"),
+        ({"component": ""}, "requester_metadata.component", "<absent>"),
+        ({"service": {"name": "checkout"}}, "requester_metadata.service.name", "checkout"),
+        ("not-a-mapping", "requester_metadata.component", "<absent>"),
+    ],
+)
+def test_listed_key_value_shapes(requester_metadata: object, key: str, expected: str):
+    reader: Final = InMemoryMetricReader()
+    _record_requester_metadata(_listed_recorder(reader, (key,)), requester_metadata)
+
+    assert _listed_labels(reader, f"litellm.metadata.{key.removeprefix('requester_metadata.')}") == [expected]
+
+
+def test_listed_key_keeps_a_bounded_number_of_values(caplog: pytest.LogCaptureFixture):
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.component",))
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        for index in range(METRIC_METADATA_COMBINATION_LIMIT + 5):
+            _record_requester_metadata(recorder, {"component": f"c{index}"})
+        _record_requester_metadata(recorder, {"component": "c0"})
+
+    counts: Final = {
+        dp.attributes.get("litellm.metadata.component"): dp.count for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+    }
+    assert counts[None] == 5
+    assert counts["c0"] == 2
+    assert len(counts) == METRIC_METADATA_COMBINATION_LIMIT + 1
+    assert [record.message for record in caplog.records if "distinct label sets" in record.message] == [
+        f"OTel metrics: metric_metadata_keys reached {METRIC_METADATA_COMBINATION_LIMIT} distinct label sets "
+        "in this worker; requests with new ones are recorded without the listed keys"
+    ]
+
+
+def test_the_limit_counts_combinations_across_listed_keys():
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.a", "requester_metadata.b"))
+    for first in range(11):
+        for second in range(11):
+            _record_requester_metadata(recorder, {"a": f"a{first}", "b": f"b{second}"})
+
+    pairs: Final = _listed_pairs(reader)
+    assert pairs[(None, None)] == 11 * 11 - METRIC_METADATA_COMBINATION_LIMIT
+    assert len(pairs) == METRIC_METADATA_COMBINATION_LIMIT + 1
+
+
+def test_past_the_limit_a_request_sending_some_listed_keys_is_recorded_without_any_listed_key():
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.a", "requester_metadata.b"))
+    for index in range(METRIC_METADATA_COMBINATION_LIMIT):
+        _record_requester_metadata(recorder, {"a": f"a{index}", "b": "b"})
+    _record_requester_metadata(recorder, {"a": "late"})
+    _record_requester_metadata(recorder, {"b": "late"})
+    _record_requester_metadata(recorder, {"a": "late", "b": "late"})
+
+    pairs: Final = _listed_pairs(reader)
+    assert pairs[(None, None)] == 3
+    assert len(pairs) == METRIC_METADATA_COMBINATION_LIMIT + 1
+
+
+def test_listed_key_value_over_the_length_limit_is_dropped():
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.component",))
+    _record_requester_metadata(recorder, {"component": "x" * METRIC_METADATA_VALUE_MAX_LENGTH})
+    _record_requester_metadata(recorder, {"component": "x" * (METRIC_METADATA_VALUE_MAX_LENGTH + 1)})
+
+    assert _listed_labels(reader, "litellm.metadata.component") == sorted(
+        ["x" * METRIC_METADATA_VALUE_MAX_LENGTH, "<absent>"]
+    )
+
+
+def test_the_limit_counts_each_value_with_the_other_labels_of_its_series():
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.component",))
+    teams: Final = ("team-a", "team-b", "team-c")
+    values_per_team: Final = 40
+    for team in teams:
+        for index in range(values_per_team):
+            _record_requester_metadata(recorder, {"component": f"c{index}"}, team_id=team)
+    _record_requester_metadata(recorder, {"component": "c0"}, team_id="team-new")
+
+    series: Final = {
+        (dp.attributes["metadata.user_api_key_team_id"], dp.attributes.get("litellm.metadata.component")): dp.count
+        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+    }
+    overflow: Final = {team: count for (team, component), count in series.items() if component is None}
+    assert overflow == {"team-c": len(teams) * values_per_team - METRIC_METADATA_COMBINATION_LIMIT, "team-new": 1}
+    assert len(series) == METRIC_METADATA_COMBINATION_LIMIT + len(overflow)
+
+
+def test_the_limit_counts_each_failure_value_with_its_error_type():
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.component",))
+    error_types: Final = ("RateLimitError", "BadRequestError")
+    values_per_error: Final = 60
+    for error_type in error_types:
+        for index in range(values_per_error):
+            kwargs, start, end = _build_failure(error_information={"error_class": error_type})
+            kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = {"component": f"c{index}"}
+            recorder.record_failure(kwargs, start, end)
+
+    overflow: Final = {
+        dp.attributes[ERROR_TYPE]: dp.count
+        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+        if "litellm.metadata.component" not in dp.attributes
+    }
+    assert overflow == {"BadRequestError": len(error_types) * values_per_error - METRIC_METADATA_COMBINATION_LIMIT}
+
+
+def test_the_setting_adds_at_most_the_limit_of_series_to_what_unset_records():
+    teams: Final = [f"team-{index}" for index in range(150)]
+    series: Final[dict[tuple[str, ...], int]] = {}
+    for metadata_keys in ((), ("requester_metadata.component",)):
+        reader = InMemoryMetricReader()
+        recorder = _listed_recorder(reader, metadata_keys)
+        for team in teams:
+            _record_requester_metadata(recorder, {}, team_id=team)
+            _record_requester_metadata(recorder, {"component": "checkout"}, team_id=team)
+        series[metadata_keys] = len(_metrics_by_name(reader)[OPERATION_DURATION])
+
+    assert series == {(): len(teams), ("requester_metadata.component",): len(teams) + METRIC_METADATA_COMBINATION_LIMIT}
+
+
+def test_include_list_naming_caller_metadata_points_to_metric_metadata_keys(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    recorder: Final = _recorder(monkeypatch, {"include_list": [MODEL_KEY, "metadata.requester_metadata.component"]})
+    kwargs, response_obj, start, end = _build_call()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        recorder.record(kwargs, response_obj, start, end)
+
+    assert any(
+        "metadata.requester_metadata.component cannot be a metric attribute" in record.message
+        and "list it in metric_metadata_keys" in record.message
+        for record in caplog.records
+    )

@@ -16,7 +16,6 @@ from litellm.constants import (
 )
 from litellm.proxy._types import (
     GenerateKeyResponse,
-    LiteLLM_VerificationToken,
     RegenerateKeyRequest,
 )
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
@@ -36,13 +35,15 @@ from litellm.repositories.verification_token_repository import (
 if TYPE_CHECKING:
     from prisma import models as prisma_models
 
+    from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+
 
 class KeyRotationManager:
     """
     Manages automated key rotation based on individual key rotation schedules.
     """
 
-    def __init__(self, prisma_client: PrismaClient, pod_lock_manager=None):
+    def __init__(self, prisma_client: PrismaClient, pod_lock_manager: "PodLockManager | None" = None):
         self.prisma_client = prisma_client
         self.pod_lock_manager = pod_lock_manager
 
@@ -146,20 +147,6 @@ class KeyRotationManager:
                 verbose_proxy_logger.debug("Cleaned up %s expired deprecated key(s)", result)
         except Exception as e:
             verbose_proxy_logger.debug("Deprecated key cleanup skipped (table may not exist): %s", e)
-
-    def _should_rotate_key(self, key: LiteLLM_VerificationToken, now: datetime) -> bool:
-        """
-        Determine if a key should be rotated based on key_rotation_at timestamp.
-        """
-        if not key.rotation_interval:
-            return False
-
-        # If key_rotation_at is not set, rotate immediately (and set it)
-        if key.key_rotation_at is None:
-            return True
-
-        # Check if the rotation time has passed
-        return now >= key.key_rotation_at
 
     async def _rotate_key(self, key: "prisma_models.LiteLLM_VerificationToken"):
         """
