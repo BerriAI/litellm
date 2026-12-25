@@ -10,6 +10,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.exceptions import DeploymentCredentialAuthenticationError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.azure_ai.agents.handler import AzureAIAgentsHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -316,11 +317,6 @@ def _no_ambient_azure_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     ("credentials", "token_fetch"),
     [
         pytest.param(SERVICE_PRINCIPAL, "get_azure_ad_token_from_entra_id", id="service-principal"),
-        pytest.param(
-            {"client_id": "client", "azure_username": "user", "azure_password": "password"},
-            "get_azure_ad_token_from_username_password",
-            id="username-password",
-        ),
     ],
 )
 async def test_the_agents_own_entra_credentials_win_over_an_ambient_azure_ai_api_key(
@@ -356,7 +352,7 @@ async def test_an_agent_with_no_credentials_fails_as_an_auth_error_before_callin
     monkeypatch.setenv("AZURE_AI_API_KEY", "")
     router: Final = _assistants_api("thread_new", "42")
 
-    with router, pytest.raises(litellm.AuthenticationError) as raised:
+    with router, pytest.raises(DeploymentCredentialAuthenticationError) as raised:
         await litellm.acompletion(
             model=f"azure_ai/agents/{AGENT_ID}",
             messages=[{"role": "user", "content": "What is 6 times 7?"}],

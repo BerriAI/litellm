@@ -317,7 +317,7 @@ class AzureAIAgentsConfig(BaseConfig):
 
         See: https://learn.microsoft.com/en-us/azure/ai-foundry/agents/quickstart
         """
-        import litellm
+        from litellm.exceptions import DeploymentCredentialAuthenticationError
         from litellm.llms.azure.common_utils import get_azure_ad_token
         from litellm.llms.azure_ai.agents.handler import azure_ai_agents_handler
         from litellm.llms.azure_ai.common_utils import AZURE_ENTRA_CREDENTIAL_HELP
@@ -333,7 +333,7 @@ class AzureAIAgentsConfig(BaseConfig):
             api_key = get_azure_ad_token(GenericLiteLLMParams(**azure_auth_params))
 
         if not api_key:
-            raise litellm.AuthenticationError(
+            raise DeploymentCredentialAuthenticationError(
                 message=(
                     "Azure Foundry Agents need an Entra ID token or `api_key`. "
                     f"{AZURE_ENTRA_CREDENTIAL_HELP}, or the matching `AZURE_*` env vars"

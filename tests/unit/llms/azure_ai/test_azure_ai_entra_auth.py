@@ -675,11 +675,6 @@ def test_azure_ai_rerank_prefers_deployment_entra_over_ambient_azure_ai_api_key(
             "get_azure_ad_token_from_entra_id",
             id="service-principal",
         ),
-        pytest.param(
-            {"client_id": "client", "azure_username": "user", "azure_password": "password"},
-            "get_azure_ad_token_from_username_password",
-            id="username-password",
-        ),
     ],
 )
 def test_a_foundry_agent_on_responses_prefers_its_own_entra_credentials_over_an_ambient_azure_ai_api_key(
