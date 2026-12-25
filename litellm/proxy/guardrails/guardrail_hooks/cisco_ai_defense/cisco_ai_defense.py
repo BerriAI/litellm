@@ -525,9 +525,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return
 
         call_type: Final = self._call_type_from_request_route(user_api_key_dict.request_route)
-        request_messages: Final = self._extract_inspect_messages_from_request(
-            request_data, call_type=call_type
-        )
+        request_messages: Final = self._extract_inspect_messages_from_request(request_data, call_type=call_type)
         conversation: Final = request_messages + response_messages
 
         try:
@@ -1146,8 +1144,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
         elif action == _ACTION_REDACT:
             verbose_proxy_logger.warning(
-                "Cisco AI Defense guardrail (%s): redact requested but no "
-                "safe rewrite was available — blocking",
+                "Cisco AI Defense guardrail (%s): redact requested but no safe rewrite was available — blocking",
                 context.surface,
             )
         if applied_action == "blocked":
@@ -1711,7 +1708,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         is_anthropic_messages: Final = self._is_anthropic_messages_request(call_type)
         system_field: Final = "system" if is_anthropic_messages else "instructions"
         skip_system_message: Final = effective_skip_system_message_for_guardrail(self)
-        has_system_content: Final = bool(self._normalize_message_content(request_data.get(system_field))) and not skip_system_message
+        has_system_content: Final = (
+            bool(self._normalize_message_content(request_data.get(system_field))) and not skip_system_message
+        )
         instructions_redacted = False
         if has_system_content:
             if sanitized_messages and self._has_explicit_instruction_messages(request_data):
@@ -1739,8 +1738,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             if not sanitized_messages:
                 # A redacted instruction does not prove that the separate
                 # request body was rewritten too.
-                return instructions_redacted and not uses_input and not any(
-                    key in request_data for key in ("messages", "prompt")
+                return (
+                    instructions_redacted
+                    and not uses_input
+                    and not any(key in request_data for key in ("messages", "prompt"))
                 )
         if sanitized_messages:
             if uses_input:
@@ -1858,9 +1859,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         text_indices = [
             index
             for index, part in enumerate(original_content)
-            if isinstance(part, dict)
-            and part.get("type") in cls._TEXT_PART_TYPES
-            and isinstance(part.get("text"), str)
+            if isinstance(part, dict) and part.get("type") in cls._TEXT_PART_TYPES and isinstance(part.get("text"), str)
         ]
         if len(text_indices) != 1:
             return None
@@ -2062,10 +2061,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             value = request_data.get(key)
             if not isinstance(value, list):
                 continue
-            if any(
-                isinstance(item, dict) and cls._is_instruction_role(item.get("role"))
-                for item in value
-            ):
+            if any(isinstance(item, dict) and cls._is_instruction_role(item.get("role")) for item in value):
                 return True
         return False
 
@@ -2141,8 +2137,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     ) -> bool:
         """Redact assistant text only when the rewrite maps to every scanned field."""
         if any(
-            isinstance(choice, Choices)
-            and CiscoAIDefenseGuardrail._extract_message_reasoning_parts(choice.message)
+            isinstance(choice, Choices) and CiscoAIDefenseGuardrail._extract_message_reasoning_parts(choice.message)
             for choice in choices
         ):
             # AI Defense receives reasoning and visible text as one inspection
@@ -2156,9 +2151,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             content = CiscoAIDefenseGuardrail._field(message, "content")
             if isinstance(content, str) or not CiscoAIDefenseGuardrail._normalize_message_content(content):
                 continue
-            if not isinstance(content, list) or CiscoAIDefenseGuardrail._replace_single_text_part(
-                content, "[REDACTED]"
-            ) is None:
+            if (
+                not isinstance(content, list)
+                or CiscoAIDefenseGuardrail._replace_single_text_part(content, "[REDACTED]") is None
+            ):
                 return False
         scannable_choice_indexes: Final = CiscoAIDefenseGuardrail._scannable_choice_indexes(choices)
         mapped_messages: list[dict[str, object]] = []
@@ -2291,9 +2287,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             if not isinstance(choice, Choices):
                 continue
             message = choice.message
-            has_content = bool(
-                CiscoAIDefenseGuardrail._normalize_message_content(getattr(message, "content", None))
-            )
+            has_content = bool(CiscoAIDefenseGuardrail._normalize_message_content(getattr(message, "content", None)))
             has_tool_arguments = bool(CiscoAIDefenseGuardrail._extract_message_tool_argument_parts(message))
             if has_content or has_tool_arguments:
                 indexes.append(index)
