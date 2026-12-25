@@ -3287,6 +3287,51 @@ async def test_previous_response_reads_an_unlisted_deployments_media_support_fro
     assert route.called is not refused
 
 
+@pytest.mark.parametrize(
+    ("turn_input", "refused"),
+    [
+        pytest.param(
+            _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}),
+            True,
+            id="file",
+        ),
+        pytest.param(_notes_turn({"type": "input_image", "image_url": _PNG_DATA_URL}), True, id="image"),
+        pytest.param(
+            _notes_turn({"type": "input_audio", "input_audio": {"data": _WAV_BASE64, "format": "wav"}}),
+            False,
+            id="audio_converse_has_no_path_for",
+        ),
+    ],
+)
+async def test_previous_response_refuses_a_cut_file_or_image_on_any_bedrock_converse_model(
+    turn_input: list[dict[str, object]], refused: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="bedrock", model_id=None, response_id="chatcmpl-notes-turn"
+    )
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock(
+        assert_all_called=False
+    ) as router:
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(400, json={"message": "the request reached Bedrock"})
+        )
+        with pytest.raises(litellm.BadRequestError) as refusal:
+            await litellm.aresponses(
+                model="bedrock/converse/qa-unlisted-converse-model",
+                input="Which day was that again?",
+                previous_response_id=response_id,
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="test-secret-access-key",
+                aws_region_name="us-east-1",
+            )
+
+    assert ("cannot be replayed" in refusal.value.message) is refused
+    assert bedrock.called is not refused
+
+
 _TOKYO_REPLY: Final = [{"role": "assistant", "content": "Day 1: Asakusa."}]
 _CODE_WORD_QUESTION: Final = [{"role": "user", "content": "What is my code word?"}]
 _FEW_SHOT_INPUT: Final = [{"role": "user", "content": "Plan a Tokyo trip."}, *_TOKYO_REPLY, *_CODE_WORD_QUESTION]

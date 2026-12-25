@@ -1582,11 +1582,19 @@ _CUT_MEDIA_CAPABILITIES: Final = MappingProxyType(
 )
 
 
+_CONVERSE_INLINE_MEDIA: Final = frozenset(("image_url", "file"))
+
+
 def _target_reads_cut_media(
     cut_media_kinds: frozenset[str], model: str, custom_llm_provider: str | None, base_model: object
 ) -> bool:
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.utils import supports_factory
 
+    if not cut_media_kinds.isdisjoint(_CONVERSE_INLINE_MEDIA) and isinstance(
+        _resolved_chat_config(model, custom_llm_provider), AmazonConverseConfig
+    ):
+        return True
     capability_model: Final = base_model if isinstance(base_model, str) and base_model else model
     return any(
         supports_factory(
