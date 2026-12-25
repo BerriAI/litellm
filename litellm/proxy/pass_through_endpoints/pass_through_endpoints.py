@@ -122,6 +122,7 @@ from litellm.llms.vertex_ai.common_utils import get_vertex_model_id_from_url
 from litellm.passthrough import BasePassthroughUtils
 from litellm.proxy._lazy_features import lazy_owned_routes
 from litellm.proxy._types import (
+    BUILTIN_OPENAI_ROUTES,
     ConfigFieldInfo,
     ConfigFieldUpdate,
     LiteLLMRoutes,
@@ -331,7 +332,6 @@ class _RegisteredPassThroughRoute(TypedDict):
 
 
 # Global registry to track registered pass-through routes and prevent memory leaks
-_BUILTIN_OPENAI_ROUTES: Final = frozenset(LiteLLMRoutes.openai_routes.value)
 _registered_pass_through_routes: Final[dict[str, _RegisteredPassThroughRoute]] = {}
 
 
@@ -4661,18 +4661,6 @@ class SafeRouteAdder:
         )
 
     @staticmethod
-    def builtin_route_at(app: FastAPI, path: str) -> bool:
-        lazy_owned: Final = lazy_owned_routes(app)
-        return any(
-            isinstance(route, Route)
-            and route.path == path
-            and id(route) not in lazy_owned
-            and SafeRouteAdder._is_builtin_route(route)
-            and not (isinstance(route, SwitchedRoute) and route.switched_off)
-            for route in app.routes
-        )
-
-    @staticmethod
     def _is_builtin_route(route: Route) -> bool:
         return getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True and not isinstance(
             route, YieldsToConfiguredPassThroughRoute
@@ -5038,16 +5026,9 @@ class InitPassThroughEndpointHelpers:
         return serving is not None and serving["auth"] is True
 
     @staticmethod
-    def add_llm_api_route(app: FastAPI, served_path: str, llm_api_route: str) -> None:
-        openai_routes: Final = LiteLLMRoutes.openai_routes.value
-        if llm_api_route in openai_routes or SafeRouteAdder.builtin_route_at(app, served_path):
-            return
-        openai_routes.append(llm_api_route)
-
-    @staticmethod
     def drop_llm_api_routes(routes: frozenset[str]) -> None:
         openai_routes: Final = LiteLLMRoutes.openai_routes.value
-        for route in routes.intersection(openai_routes) - _BUILTIN_OPENAI_ROUTES:
+        for route in routes.intersection(openai_routes) - BUILTIN_OPENAI_ROUTES:
             openai_routes.remove(route)
 
     @staticmethod
@@ -5073,6 +5054,17 @@ class InitPassThroughEndpointHelpers:
         return normalized_route if normalized_route is not None else route
 
     @staticmethod
+    def is_builtin_pass_through_route(route: str) -> bool:
+        normalized_route: Final = normalize_route_for_root_path(route)
+        if normalized_route is not None and any(
+            normalized_route.startswith(mapped_route) for mapped_route in LiteLLMRoutes.mapped_pass_through_routes.value
+        ):
+            return True
+        return RouteChecks.is_builtin_eu_jev_decision_route(
+            route=InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
+        )
+
+    @staticmethod
     def is_registered_pass_through_route(route: str) -> bool:
         """
         Check if route is a registered pass-through endpoint from DB
@@ -5086,16 +5078,10 @@ class InitPassThroughEndpointHelpers:
         Returns:
             bool: True if route is a registered pass-through endpoint, False otherwise
         """
-        ## CHECK IF MAPPED PASS THROUGH ENDPOINT
-        normalized_route: Final = normalize_route_for_root_path(route)
-        if normalized_route is not None:
-            for mapped_route in LiteLLMRoutes.mapped_pass_through_routes.value:
-                if normalized_route.startswith(mapped_route):
-                    return True
+        if InitPassThroughEndpointHelpers.is_builtin_pass_through_route(route):
+            return True
 
         comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
-        if RouteChecks.is_builtin_eu_jev_decision_route(route=comparison_route):
-            return True
 
         # Fast path: check if any registered route key contains this path
         # Keys are in format: "{endpoint_id}:exact:{path}:{methods}" or "{endpoint_id}:subpath:{path}:{methods}"
@@ -5278,8 +5264,8 @@ async def _register_pass_through_endpoint(
         auth=auth_enforced,
         timeout=timeout,
     )
-    if auth_enforced and exact_route_registered:
-        InitPassThroughEndpointHelpers.add_llm_api_route(app, served_path=path, llm_api_route=path)
+    if auth_enforced and exact_route_registered and path not in LiteLLMRoutes.openai_routes.value:
+        LiteLLMRoutes.openai_routes.value.append(path)
 
     methods_for_key: Final = methods if methods else ["GET", "POST", "PUT", "DELETE", "PATCH"]
     methods_str: Final = ",".join(sorted(methods_for_key))
@@ -5306,10 +5292,8 @@ async def _register_pass_through_endpoint(
             timeout=timeout,
         )
         wildcard_path: Final = path.rstrip("/") + "/*"
-        if auth_enforced and subpath_route_registered:
-            InitPassThroughEndpointHelpers.add_llm_api_route(
-                app, served_path=f"{path}/{{subpath:path}}", llm_api_route=wildcard_path
-            )
+        if auth_enforced and subpath_route_registered and wildcard_path not in LiteLLMRoutes.openai_routes.value:
+            LiteLLMRoutes.openai_routes.value.append(wildcard_path)
         visited_endpoints.add(f"{endpoint_id}:subpath:{path}:{methods_str}")
 
     verbose_proxy_logger.debug("Added new pass through endpoint: %s (ID: %s)", path, endpoint_id)

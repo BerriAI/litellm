@@ -108,6 +108,7 @@ from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
+    LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -1952,6 +1953,35 @@ async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it
     assert _route_treatment("/builtin-admin") == before
 
 
+def _configured_handler() -> None:
+    return None
+
+
+setattr(_configured_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
+def _route_check_outcome(method: str, handler: object, valid_token: UserAPIKeyAuth) -> str:
+    from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    request: Final = Request(
+        scope={"type": "http", "method": method, "path": "/builtin-metrics", "headers": [], "endpoint": handler}
+    )
+    try:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=LiteLLM_UserTable(user_id="metrics-user", user_role=LitellmUserRoles.INTERNAL_USER.value),
+            _user_role=LitellmUserRoles.INTERNAL_USER,
+            route="/builtin-metrics",
+            request=request,
+            valid_token=valid_token,
+            request_data={},
+        )
+        RouteChecks.assert_key_allowed_routes_grant(route="/builtin-metrics", valid_token=valid_token, request=request)
+    except (HTTPException, ProxyException) as exc:
+        return f"denied {getattr(exc, 'status_code', None) or getattr(exc, 'code', None)}"
+    return "allowed"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "entries",
@@ -1961,12 +1991,22 @@ async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it
     ],
     ids=["only a method the built-in does not answer", "beside an entry for the built-in's method"],
 )
-async def test_a_protected_entry_beside_a_built_in_route_at_its_path_leaves_that_route_out_of_the_llm_routes(
-    pass_through_sync_app: FastAPI, entries: list[dict[str, object]]
+@pytest.mark.parametrize(
+    "allowed_routes", [None, ["openai_routes"], ["llm_api_routes"]], ids=["no route limit", "openai_routes", "llm_api_routes"]
+)
+async def test_a_protected_entry_for_another_method_leaves_ordinary_keys_where_they_were_on_the_built_in_route(
+    pass_through_sync_app: FastAPI, entries: list[dict[str, object]], allowed_routes: list[str] | None
 ) -> None:
     from litellm.proxy.auth.route_checks import RouteChecks
 
     pass_through_sync_app.add_api_route("/builtin-metrics", _built_in_handler, methods=["GET"])
+    ordinary_key: Final = UserAPIKeyAuth(user_id="metrics-user", allowed_routes=allowed_routes)
+    granted_key: Final = UserAPIKeyAuth(
+        user_id="metrics-user",
+        allowed_routes=allowed_routes,
+        metadata={"allowed_passthrough_routes": ["/builtin-metrics"]},
+    )
+    without_entries: Final = _route_check_outcome("GET", _built_in_handler, ordinary_key)
 
     await initialize_pass_through_endpoints(
         [
@@ -1976,10 +2016,11 @@ async def test_a_protected_entry_beside_a_built_in_route_at_its_path_leaves_that
     )
 
     assert (
-        RouteChecks.is_llm_api_route(route="/builtin-metrics"),
-        RouteChecks.is_auth_enforced_pass_through_route(route="/builtin-metrics", method="GET"),
-        RouteChecks.is_auth_enforced_pass_through_route(route="/builtin-metrics", method="POST"),
-    ) == (False, False, True)
+        _route_check_outcome("GET", _built_in_handler, ordinary_key),
+        _route_check_outcome("POST", _configured_handler, ordinary_key).startswith("denied"),
+        _route_check_outcome("POST", _configured_handler, granted_key),
+        RouteChecks.runs_inference_checks(route="/builtin-metrics"),
+    ) == (without_entries, True, "allowed", True)
 
 
 @pytest.mark.asyncio

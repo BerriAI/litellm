@@ -11,6 +11,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.file_id_codec import is_base64_encoded_unified_file_id
 from litellm.proxy._types import (
+    BUILTIN_OPENAI_ROUTES,
     MODEL_LIST_ROUTES,
     UI_TEAM_ID,
     CommonProxyErrors,
@@ -248,6 +249,7 @@ class RouteChecks:
             return True
 
         denied_auth_enforced_pass_through_route = False
+        builtin_classification_only: Final = RouteChecks._served_by_builtin_handler(request)
 
         route_grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=valid_token.allowed_routes)
 
@@ -269,7 +271,10 @@ class RouteChecks:
                     ) and RouteChecks.check_route_access(
                         route=route,
                         allowed_routes=RouteChecks.grants_reaching_route(
-                            route=route, allowed_routes=LiteLLMRoutes[allowed_route].value
+                            route=route,
+                            allowed_routes=BUILTIN_OPENAI_ROUTES
+                            if allowed_route == "openai_routes" and builtin_classification_only
+                            else LiteLLMRoutes[allowed_route].value,
                         ),
                     ):
                         if (
@@ -296,7 +301,10 @@ class RouteChecks:
                             InitPassThroughEndpointHelpers,
                         )
 
-                        if InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route):
+                        if InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route) and (
+                            not builtin_classification_only
+                            or InitPassThroughEndpointHelpers.is_builtin_pass_through_route(route)
+                        ):
                             if RouteChecks.is_auth_enforced_pass_through_route(
                                 route=route,
                                 method=RouteChecks.get_request_method(request=request),
@@ -443,7 +451,7 @@ class RouteChecks:
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
             )
-        elif RouteChecks.is_llm_api_route(route=route):
+        elif RouteChecks.serves_llm_api_route(route=route, request=request):
             pass
         elif RouteChecks.is_info_route(route=route):
             # check if user allowed to call an info route
@@ -584,6 +592,31 @@ class RouteChecks:
             - True: if route is an OpenAI route
             - False: if route is not an OpenAI route
         """
+        return RouteChecks._is_llm_api_route_among(route, LiteLLMRoutes.openai_routes.value)
+
+    @staticmethod
+    def serves_llm_api_route(route: str, request: Request | None) -> bool:
+        """Pass-through entries add their paths to the OpenAI routes, which a request a built-in handler serves
+        must not use: that route keeps its built-in classification."""
+        if RouteChecks._served_by_builtin_handler(request):
+            return RouteChecks._is_llm_api_route_among(route, BUILTIN_OPENAI_ROUTES)
+        return RouteChecks.is_llm_api_route(route=route)
+
+    @staticmethod
+    def _served_by_builtin_handler(request: Request | None) -> bool:
+        scope: Final[object] = getattr(request, "scope", None)
+        if not isinstance(scope, dict):
+            return False
+        return "endpoint" in scope and not RouteChecks._dispatched_to_configured_pass_through(request)
+
+    @staticmethod
+    def _dispatched_to_configured_pass_through(request: Request | None) -> bool:
+        from .auth_utils import request_dispatched_to_pass_through_endpoint  # noqa: PLC0415  # import cycle
+
+        return request_dispatched_to_pass_through_endpoint(request)
+
+    @staticmethod
+    def _is_llm_api_route_among(route: str, openai_routes: Collection[str]) -> bool:
         # Ensure route is a string before performing checks
         if not isinstance(route, str):
             return False
@@ -591,7 +624,7 @@ class RouteChecks:
         if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
-        if route in LiteLLMRoutes.openai_routes.value:
+        if route in openai_routes:
             return True
 
         if route in LiteLLMRoutes.anthropic_routes.value:
@@ -611,7 +644,7 @@ class RouteChecks:
 
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
         # Check for routes with placeholders or wildcard patterns
-        for openai_route in LiteLLMRoutes.openai_routes.value:
+        for openai_route in openai_routes:
             # Replace placeholders with regex pattern
             # placeholders are written as "/threads/{thread_id}"
             if "{" in openai_route:
