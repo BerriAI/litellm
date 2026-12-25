@@ -5,7 +5,7 @@ import contextlib
 import json
 import pathlib
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final, NoReturn
 
@@ -607,7 +607,51 @@ def test_completion_with_fallbacks_raises_the_last_models_own_error_when_every_m
         _completion_falling_back_to_second(sync=sync)
 
     assert (raised.value.status_code, raised.value.llm_provider) == (400, "openai")
-    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
+
+
+def _timing_out_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, timeouts: Mapping[str, type]) -> None:
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    def respond(request: httpx.Request) -> NoReturn:
+        raise timeouts[json.loads(request.content)["model"]]("timed out", request=request)
+
+    _ = respx_mock.post("https://fallbacks.test/v1/chat/completions").mock(side_effect=respond)
+
+
+def _timeout_raised_by(call: Callable[[], object], *, sync: bool) -> litellm.Timeout:
+    with pytest.raises(litellm.Timeout) as raised:
+        _ = call() if sync else asyncio.run(call())
+    return raised.value
+
+
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize(
+    ("first_timeout", "last_timeout"),
+    [(httpx.ReadTimeout, httpx.ConnectTimeout), (httpx.ConnectTimeout, httpx.ReadTimeout)],
+    ids=["read_then_connect", "connect_then_read"],
+)
+def test_every_model_failing_is_billed_like_the_last_models_own_failure(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool, first_timeout: type, last_timeout: type
+) -> None:
+    from litellm.proxy.utils import _provider_billed_the_failure  # pyright: ignore[reportPrivateUsage]  # the proxy's failure billing check is the behavior under test
+
+    _timing_out_route(respx_mock, monkeypatch, {"first": first_timeout, "second": last_timeout})
+    request: Final = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_base": "https://fallbacks.test/v1",
+        "api_key": "unused",
+        "max_retries": 0,
+    }
+
+    endpoint: Final = litellm.completion if sync else litellm.acompletion
+    chain_error: Final = _timeout_raised_by(
+        lambda: endpoint(**request, model="openai/first", fallbacks=["openai/second"]), sync=sync
+    )
+    direct_error: Final = _timeout_raised_by(lambda: endpoint(**request, model="openai/second"), sync=sync)
+
+    assert _provider_billed_the_failure(chain_error) is _provider_billed_the_failure(direct_error)
 
 
 @pytest.mark.parametrize("sync", [True, False])
