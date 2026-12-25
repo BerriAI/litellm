@@ -1771,7 +1771,7 @@ def _max_request_size_mb_or_none(raw: float | str | None) -> int | float | None:
             "no global size limit until it is set to a number of MB."
         )
         return None
-    return limit if limit is not None and 0 < limit * 1024 * 1024 < math.inf else None
+    return limit if limit is None or limit * 1024 * 1024 < math.inf else None
 
 
 def _max_request_size_mb_setting(raw: object) -> int | float | None:
