@@ -2024,3 +2024,166 @@ func TestKeyCreateSendsExplicitZeroLimitsAndOmitsUnset(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyMCPServersAndAuthProfiles(t *testing.T) {
+	t.Run("create_sends_mcp_servers_and_auth_profiles_and_read_preserves_state_when_omitted", func(t *testing.T) {
+		var createPayload map[string]interface{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/key/generate":
+				if err := json.NewDecoder(r.Body).Decode(&createPayload); err != nil {
+					t.Error(err)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"token_id": "tok-mcp-1",
+					"key":      "generated-key-fixture",
+				})
+			case "/key/info":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"info": map[string]interface{}{
+						"token": "tok-mcp-1",
+						"object_permission": map[string]interface{}{
+							"mcp_servers":             []string{"srv-1", "srv-2"},
+							"mcp_tool_search_ranking": "embedding",
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		d := schema.TestResourceDataRaw(t, resourceKey().Schema, map[string]interface{}{
+			"mcp_tool_search_ranking": "embedding",
+			"mcp_servers":             []interface{}{"srv-1", "srv-2"},
+			"mcp_auth_profiles":       map[string]interface{}{"srv-1": "readonly"},
+		})
+		if diags := resourceKeyCreate(context.Background(), d, NewClient(srv.URL, "<API_KEY>", true)); diags.HasError() {
+			t.Fatalf("create failed: %v", diags)
+		}
+
+		perm, ok := createPayload["object_permission"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("object_permission missing in create payload: %#v", createPayload)
+		}
+		if perm["mcp_tool_search_ranking"] != "embedding" {
+			t.Errorf("mcp_tool_search_ranking = %#v, want embedding", perm["mcp_tool_search_ranking"])
+		}
+		if !reflect.DeepEqual(perm["mcp_servers"], []interface{}{"srv-1", "srv-2"}) {
+			t.Errorf("mcp_servers = %#v, want [srv-1 srv-2]", perm["mcp_servers"])
+		}
+		if !reflect.DeepEqual(perm["mcp_auth_profiles"], map[string]interface{}{"srv-1": "readonly"}) {
+			t.Errorf("mcp_auth_profiles = %#v, want {srv-1: readonly}", perm["mcp_auth_profiles"])
+		}
+		if got := d.Get("mcp_servers"); !reflect.DeepEqual(got, []interface{}{"srv-1", "srv-2"}) {
+			t.Errorf("state mcp_servers = %#v, want [srv-1 srv-2]", got)
+		}
+		if got := d.Get("mcp_auth_profiles"); !reflect.DeepEqual(got, map[string]interface{}{"srv-1": "readonly"}) {
+			t.Errorf("state mcp_auth_profiles = %#v, want {srv-1: readonly}", got)
+		}
+	})
+
+	t.Run("read_syncs_mcp_auth_profiles_when_returned_by_proxy", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"info": map[string]interface{}{
+					"token": "tok-mcp-2",
+					"object_permission": map[string]interface{}{
+						"mcp_servers":       []string{"srv-1"},
+						"mcp_auth_profiles": map[string]string{"srv-1": "writer"},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		d := schema.TestResourceDataRaw(t, resourceKey().Schema, map[string]interface{}{})
+		d.SetId("tok-mcp-2")
+		if diags := resourceKeyRead(context.Background(), d, NewClient(srv.URL, "<API_KEY>", true)); diags.HasError() {
+			t.Fatalf("read failed: %v", diags)
+		}
+		if got := d.Get("mcp_auth_profiles"); !reflect.DeepEqual(got, map[string]interface{}{"srv-1": "writer"}) {
+			t.Errorf("state mcp_auth_profiles = %#v, want {srv-1: writer}", got)
+		}
+	})
+
+	t.Run("update_sends_changed_mcp_servers_without_mcp_auth_profiles", func(t *testing.T) {
+		var updatePayload map[string]interface{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/key/update":
+				if err := json.NewDecoder(r.Body).Decode(&updatePayload); err != nil {
+					t.Error(err)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"key": "tok-mcp-3"})
+			case "/key/info":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"info": map[string]interface{}{
+						"token": "tok-mcp-3",
+						"object_permission": map[string]interface{}{
+							"mcp_servers": []string{"srv-1", "srv-3"},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		res := resourceKey()
+		prior := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1"},
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "readonly"},
+		})
+		prior.SetId("tok-mcp-3")
+		diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1", "srv-3"},
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "readonly"},
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff.RequiresNew() {
+			t.Fatal("changing only mcp_servers must not force a new key")
+		}
+		d, err := schema.InternalMap(res.Schema).Data(prior.State(), diff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.SetId("tok-mcp-3")
+		if diags := resourceKeyUpdate(context.Background(), d, NewClient(srv.URL, "<API_KEY>", true)); diags.HasError() {
+			t.Fatalf("update failed: %v", diags)
+		}
+		perm, ok := updatePayload["object_permission"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("object_permission missing in update payload: %#v", updatePayload)
+		}
+		if !reflect.DeepEqual(perm["mcp_servers"], []interface{}{"srv-1", "srv-3"}) {
+			t.Errorf("update mcp_servers = %#v, want [srv-1 srv-3]", perm["mcp_servers"])
+		}
+		if _, present := perm["mcp_auth_profiles"]; present {
+			t.Errorf("update payload must not send mcp_auth_profiles, got %#v", perm["mcp_auth_profiles"])
+		}
+	})
+
+	t.Run("changing_mcp_auth_profiles_forces_new_resource", func(t *testing.T) {
+		res := resourceKey()
+		prior := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1"},
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "readonly"},
+		})
+		prior.SetId("tok-mcp-4")
+		diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1"},
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "writer"},
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !diff.RequiresNew() {
+			t.Fatal("changing mcp_auth_profiles must force a new key")
+		}
+	})
+}

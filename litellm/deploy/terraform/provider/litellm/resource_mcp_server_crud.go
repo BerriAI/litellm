@@ -279,6 +279,30 @@ func mcpInfoHasModeledFields(info *MCPInfo) bool {
 			info.MCPServerCostInfo != nil)
 }
 
+func validateMCPAdditionalAuthJSON(v interface{}, k string) ([]string, []error) {
+	raw, ok := v.(string)
+	if !ok {
+		return nil, []error{fmt.Errorf("%q must be a JSON array string", k)}
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &items); err != nil || items == nil {
+		return nil, []error{fmt.Errorf("%q must be a valid JSON array of account objects", k)}
+	}
+	return nil, nil
+}
+
+func parseMCPAdditionalAuthWO(d *schema.ResourceData) (json.RawMessage, error) {
+	raw := writeOnlyString(d, "additional_auth_wo")
+	if raw == "" {
+		return nil, nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &items); err != nil || items == nil {
+		return nil, fmt.Errorf("additional_auth_wo must be a valid JSON array of account objects")
+	}
+	return json.RawMessage(raw), nil
+}
+
 func resourceLiteLLMMCPServerCreate(d *schema.ResourceData, m interface{}) error {
 	client, ok := m.(*Client)
 	if !ok {
@@ -286,6 +310,11 @@ func resourceLiteLLMMCPServerCreate(d *schema.ResourceData, m interface{}) error
 	}
 
 	req := buildMCPServerRequest(d)
+	additionalAuth, err := parseMCPAdditionalAuthWO(d)
+	if err != nil {
+		return err
+	}
+	req.AdditionalAuth = additionalAuth
 
 	resp, err := MakeRequest(client, "POST", endpointMCPServerCreate, req)
 	if err != nil {
@@ -469,6 +498,19 @@ func resourceLiteLLMMCPServerUpdate(d *schema.ResourceData, m interface{}) error
 		delete(body, "credentials")
 	} else {
 		body["credentials"] = credentials
+	}
+
+	delete(body, "additional_auth")
+	if d.HasChange("additional_auth_wo_version") {
+		additionalAuth, err := parseMCPAdditionalAuthWO(d)
+		if err != nil {
+			return err
+		}
+		if additionalAuth != nil {
+			body["additional_auth"] = additionalAuth
+		} else {
+			body["additional_auth"] = nil
+		}
 	}
 
 	resp, err := MakeRequest(client, "PUT", endpointMCPServerUpdate, body)

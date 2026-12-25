@@ -75,6 +75,22 @@ func resourceKey() *schema.Resource {
 			},
 			"mcp_tool_search_ranking":         mcpToolSearchRankingSchema(),
 			"mcp_tool_search_embedding_model": mcpToolSearchEmbeddingModelSchema(),
+			"mcp_servers": {
+				Type:        schema.TypeList,
+				Optional:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "List of MCP server IDs this key is allowed to access (stored under object_permission.mcp_servers).",
+			},
+			"mcp_auth_profiles": {
+				Type:         schema.TypeMap,
+				Optional:     true,
+				ForceNew:     true,
+				Elem:         &schema.Schema{Type: schema.TypeString},
+				RequiredWith: []string{"mcp_servers"},
+				Description: "Map of MCP server ID to named authentication account ID (stored under object_permission.mcp_auth_profiles). " +
+					"Every server ID in this map must also be listed in mcp_servers. Requires a proxy admin key. " +
+					"Changing this attribute forces a new key because the proxy only accepts mcp_auth_profiles on key creation.",
+			},
 			"lens_enabled": {
 				Type: schema.TypeString, Optional: true, Computed: true,
 				ValidateFunc: validation.StringInSlice([]string{"true", "false", "inherit"}, false),
@@ -319,12 +335,57 @@ func keyModelMaxBudgetJSON(modelMaxBudget map[string]interface{}) string {
 	return string(encoded)
 }
 
+func keyObjectPermission(d *schema.ResourceData, update bool) map[string]interface{} {
+	permission := mcpToolSearchPermission(d, update)
+	ensure := func() {
+		if permission == nil {
+			permission = map[string]interface{}{}
+		}
+	}
+	if update {
+		if d.HasChange("mcp_servers") {
+			ensure()
+			permission["mcp_servers"] = expandStringList(d.Get("mcp_servers").([]interface{}))
+		}
+	} else {
+		if raw, ok := d.GetOk("mcp_servers"); ok {
+			ensure()
+			permission["mcp_servers"] = expandStringList(raw.([]interface{}))
+		}
+		if raw, ok := d.GetOk("mcp_auth_profiles"); ok {
+			profiles := map[string]string{}
+			for k, v := range raw.(map[string]interface{}) {
+				profiles[k] = v.(string)
+			}
+			ensure()
+			permission["mcp_auth_profiles"] = profiles
+		}
+	}
+	return permission
+}
+
+func readKeyMCPObjectPermission(d *schema.ResourceData, permission map[string]interface{}) error {
+	servers := []string{}
+	if raw, ok := permission["mcp_servers"].([]interface{}); ok {
+		servers = expandStringList(raw)
+	}
+	if err := d.Set("mcp_servers", servers); err != nil {
+		return err
+	}
+	if profiles, ok := permission["mcp_auth_profiles"].(map[string]interface{}); ok {
+		if err := d.Set("mcp_auth_profiles", profiles); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func resourceKeyCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
 	c := m.(*Client)
 
 	key := &Key{}
 	mapResourceDataToKey(d, key)
-	key.ObjectPermission = mcpToolSearchPermission(d, false)
+	key.ObjectPermission = keyObjectPermission(d, false)
 	if lens := lensEnabledValue(d.Get("lens_enabled").(string)); lens != nil {
 		key.Metadata = mergeKeyMetadata(key.Metadata, nil, nil)
 		key.Metadata["lens_enabled"] = *lens
@@ -411,6 +472,9 @@ func resourceKeyRead(ctx context.Context, d *schema.ResourceData, m interface{})
 	if err := readMCPToolSearchPermission(d, key.ObjectPermission); err != nil {
 		return diag.FromErr(err)
 	}
+	if err := readKeyMCPObjectPermission(d, key.ObjectPermission); err != nil {
+		return diag.FromErr(err)
+	}
 	lensEnabled := "inherit"
 	if enabled, ok := key.Metadata["lens_enabled"].(bool); ok {
 		lensEnabled = "false"
@@ -434,7 +498,7 @@ func resourceKeyUpdate(ctx context.Context, d *schema.ResourceData, m interface{
 
 	key := &Key{Key: d.Id()}
 	mapResourceDataToKey(d, key)
-	key.ObjectPermission = mcpToolSearchPermission(d, true)
+	key.ObjectPermission = keyObjectPermission(d, true)
 	key.UpdateLensEnabled = d.HasChange("lens_enabled")
 	key.LensEnabled = lensEnabledValue(d.Get("lens_enabled").(string))
 	allowedIPsConfigured, hasAllowedIPsRaw := attrConfigured(d, "allowed_ips")
