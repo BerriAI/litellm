@@ -280,6 +280,13 @@ class _SpendLogWindow:
 _UNBOUNDED_SPEND_LOG_WINDOW: Final = _SpendLogWindow()
 
 
+@dataclass(frozen=True, slots=True)
+class _SpendLogIdMatch:
+    id_column: _SpendLogIdColumn
+    lookup_id: str
+    window: _SpendLogWindow
+
+
 def _spend_log_id_filter(
     id_column: _SpendLogIdColumn, lookup_id: str, window: _SpendLogWindow, first_param: int = 1
 ) -> tuple[str, tuple[object, ...]]:
@@ -299,36 +306,42 @@ def _spend_log_id_filter(
             return f"litellm_call_id = ${first_param}{bound_sql}", (lookup_id, *(bound for _, bound in bounds))
 
 
-def _spend_log_lookup_timeout_hint(id_column: _SpendLogIdColumn) -> str:
+_CALL_ID_INDEX_CHECK: Final = "check that the LiteLLM_SpendLogs_litellm_call_id_idx index exists and is valid"
+
+
+def _spend_log_lookup_timeout_hint(id_column: _SpendLogIdColumn, window: _SpendLogWindow) -> str:
     match id_column:
         case "request_id":
             return "Try again"
+        case "litellm_call_id" if window == _UNBOUNDED_SPEND_LOG_WINDOW:
+            return f"Ask an admin to {_CALL_ID_INDEX_CHECK}"
         case "litellm_call_id":
-            return (
-                "Pass a narrower start_date and end_date, or ask an admin to check that the "
-                "LiteLLM_SpendLogs_litellm_call_id_idx index exists and is valid"
-            )
+            return f"Pass a narrower start_date and end_date, or ask an admin to {_CALL_ID_INDEX_CHECK}"
 
 
 async def _query_spend_logs_by_id(
-    prisma_client: PrismaClient, id_column: _SpendLogIdColumn, sql_query: str, *args: object
+    prisma_client: PrismaClient,
+    id_column: _SpendLogIdColumn,
+    window: _SpendLogWindow,
+    sql_query: str,
+    *args: object,
 ) -> Sequence[Mapping[str, object]]:
     return await query_raw_within_statement_timeout(
         prisma_client,
         sql_query,
         *args,
         what=f"Spend log lookup by {id_column}",
-        hint=_spend_log_lookup_timeout_hint(id_column),
+        hint=_spend_log_lookup_timeout_hint(id_column, window),
     )
 
 
 async def _query_spend_logs(
-    prisma_client: PrismaClient, sql_query: str, *args: object, id_column: _SpendLogIdColumn | None = None
+    prisma_client: PrismaClient, sql_query: str, *args: object, id_match: _SpendLogIdMatch | None = None
 ) -> Sequence[_RowT]:
     rows: Final = (
         await query_raw_within_statement_timeout(prisma_client, sql_query, *args)
-        if id_column is None
-        else await _query_spend_logs_by_id(prisma_client, id_column, sql_query, *args)
+        if id_match is None
+        else await _query_spend_logs_by_id(prisma_client, id_match.id_column, id_match.window, sql_query, *args)
     )
     return cast("Sequence[_RowT]", rows)  # cast-ok: callers declare the row shape their SELECT list produces
 
@@ -503,6 +516,7 @@ async def _find_spend_log_owners(
     rows: Final = await _query_spend_logs_by_id(
         prisma_client,
         id_column,
+        window,
         f'SELECT DISTINCT "user", team_id FROM "LiteLLM_SpendLogs" WHERE {id_filter}',
         *id_params,
     )
@@ -2576,13 +2590,6 @@ def _build_spend_log_search_condition(
 
 
 @dataclass(frozen=True, slots=True)
-class _SpendLogIdMatch:
-    id_column: _SpendLogIdColumn
-    lookup_id: str
-    window: _SpendLogWindow
-
-
-@dataclass(frozen=True, slots=True)
 class _SpendLogIdLookup:
     lookup_id: str
     call_id_window: _SpendLogWindow
@@ -2616,7 +2623,7 @@ def _spend_log_ui_date_or_none(value: str | None) -> datetime | None:
 class _SpendLogListFilter:
     where: str
     params: tuple[object, ...]
-    id_column: _SpendLogIdColumn | None
+    id_match: _SpendLogIdMatch | None
 
 
 def _spend_log_list_filter(
@@ -2625,7 +2632,6 @@ def _spend_log_list_filter(
     session_status: str | None,
     id_match: _SpendLogIdMatch | None,
 ) -> _SpendLogListFilter:
-    id_column: Final = None if id_match is None else id_match.id_column
     id_sql, id_params = (
         (None, ())
         if id_match is None
@@ -2634,7 +2640,7 @@ def _spend_log_list_filter(
     matched_conditions: Final = tuple(conditions) if id_sql is None else (*conditions, id_sql)
     matched_params: Final = (*params, *id_params)
     if session_status is None:
-        return _SpendLogListFilter(" AND ".join(matched_conditions), matched_params, id_column)
+        return _SpendLogListFilter(" AND ".join(matched_conditions), matched_params, id_match)
     session_outcome: Final = f"""({_SESSION_GROUP_KEY_SQL}) IN (
         SELECT session_key, api_key FROM (
             SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
@@ -2646,7 +2652,7 @@ def _spend_log_list_filter(
         WHERE COALESCE(status, 'success') = ${len(matched_params) + 1}
     )"""
     return _SpendLogListFilter(
-        " AND ".join((*matched_conditions, session_outcome)), (*matched_params, session_status), id_column
+        " AND ".join((*matched_conditions, session_outcome)), (*matched_params, session_status), id_match
     )
 
 
@@ -2667,7 +2673,7 @@ async def _count_spend_log_list_matches(
         """,
         *list_filter.params,
         SPEND_LOGS_PAGINATION_COUNT_CAP + 1,
-        id_column=list_filter.id_column,
+        id_match=list_filter.id_match,
     )
     return int(count_rows[0]["total_count"]) if count_rows else 0
 
@@ -3309,7 +3315,7 @@ async def ui_view_spend_logs(
         )
 
         data: Final[Sequence[Mapping[str, object]]] = await _query_spend_logs(
-            prisma_client, sql_query, *list_filter.params, page_size, skip, id_column=list_filter.id_column
+            prisma_client, sql_query, *list_filter.params, page_size, skip, id_match=list_filter.id_match
         )
 
         if request_id is not None and enforce_request_id_ownership:
@@ -5378,7 +5384,7 @@ async def _query_spend_log_payload(
     window: _SpendLogWindow,
 ) -> Sequence[Mapping[str, object]]:
     sql_query, sql_params = _spend_log_payload_query(id_column, lookup_id, scope, window)
-    return await _query_spend_logs_by_id(prisma_client, id_column, sql_query, *sql_params)
+    return await _query_spend_logs_by_id(prisma_client, id_column, window, sql_query, *sql_params)
 
 
 async def _fetch_spend_log_payload_rows(

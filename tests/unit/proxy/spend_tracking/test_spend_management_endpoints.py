@@ -3351,7 +3351,8 @@ def test_ui_view_spend_logs_call_id_lookup_without_call_id_index(
 ):
     """An id no row has as its request_id is read as a litellm_call_id inside the window the page sends first,
     which the startTime index serves, so a call inside the window opens without the call id index. One older
-    than the window needs the whole table, which Postgres cancels, so the caller gets a 503 naming the index."""
+    than the window needs the whole table, which Postgres cancels, so the caller gets a 503 naming the index,
+    without advice to narrow dates that this read does not use."""
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client", _call_id_lookup_prisma(_cancel_call_id_reads_without_a_window)
     )
@@ -3367,6 +3368,7 @@ def test_ui_view_spend_logs_call_id_lookup_without_call_id_index(
             assert [row["request_id"] for row in response.json()["data"]] == ["chatcmpl-provider-id"]
         else:
             assert "LiteLLM_SpendLogs_litellm_call_id_idx" in response.text
+            assert "narrower" not in response.text
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 

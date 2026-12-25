@@ -2,12 +2,13 @@ import { CircleCheck, ChevronDown, MinusCircle, TriangleAlert, X } from "lucide-
 import { useQuery } from "@tanstack/react-query";
 import type { ParseKeys } from "i18next";
 import moment from "moment";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DataTablePagination, type DataTablePaginationProps } from "@/components/shared/DataTable";
 import { Button } from "@/components/ui/button";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { uiSpendLogsCall } from "@/components/networking";
+import { toast } from "@/lib/toast";
 import { LogDetailsDrawer } from "@/components/logs/detail";
 import type { LogEntry as ViewLogsLogEntry } from "@/components/logs/types";
 import type { LogEntry } from "./mockData";
@@ -95,7 +96,7 @@ export function LogViewer({
     ? moment(endDate).utc().endOf("day").format("YYYY-MM-DD HH:mm:ss")
     : moment().utc().format("YYYY-MM-DD HH:mm:ss");
 
-  const { data: fullLogResponse } = useQuery({
+  const fullLogQueryOptions = {
     queryKey: ["spend-log-by-request", selectedRequestId, startTime, endTime],
     queryFn: async () => {
       if (!accessToken || !selectedRequestId) return null;
@@ -110,7 +111,14 @@ export function LogViewer({
       return res as { data: ViewLogsLogEntry[]; total: number };
     },
     enabled: Boolean(accessToken && selectedRequestId && drawerOpen),
-  });
+    retry: false,
+  };
+
+  const { data: fullLogResponse, error: fullLogError } = useQuery(fullLogQueryOptions);
+
+  useEffect(() => {
+    if (fullLogError) toast.fromError(fullLogError);
+  }, [fullLogError]);
 
   const selectedLog: ViewLogsLogEntry | null =
     fullLogResponse?.data?.find((log) => log.request_id === selectedRequestId) ?? fullLogResponse?.data?.[0] ?? null;

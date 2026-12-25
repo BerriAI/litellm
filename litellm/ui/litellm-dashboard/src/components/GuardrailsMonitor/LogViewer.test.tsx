@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, screen, testQueryClient, waitFor, within } from "../../../tests/test-utils";
 import type { LogEntry as SpendLogEntry } from "@/components/logs/types";
 import { LogViewer } from "./LogViewer";
+import { toast } from "@/lib/toast";
 
 vi.mock("@/components/networking", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/networking")>();
@@ -93,6 +94,44 @@ describe("GuardrailsMonitor LogViewer drawer", () => {
     await waitFor(() => {
       expect(screen.getByTestId("log-details-drawer")).toHaveAttribute("data-log-id", "provider-other");
     });
+  });
+});
+
+describe("GuardrailsMonitor LogViewer failed lookups", () => {
+  beforeEach(() => {
+    vi.mocked(uiSpendLogsCall).mockReset();
+    testQueryClient.clear();
+  });
+
+  it("tells the user why a clicked log could not load instead of opening nothing", async () => {
+    const fromError = vi.spyOn(toast, "fromError");
+    const failure = new Error("Spend log lookup by litellm_call_id took longer than 30s");
+    vi.mocked(uiSpendLogsCall).mockRejectedValue(failure);
+
+    renderWithProviders(<LogViewer logs={[guardrailLog]} accessToken="sk-test" />);
+    await userEvent.click(screen.getByText("victim prompt"));
+
+    await waitFor(() => {
+      expect(fromError).toHaveBeenCalledWith(failure);
+    });
+  });
+
+  it("asks for a clicked log that failed only once, since each retry repeats a slow read", async () => {
+    const defaults = testQueryClient.getDefaultOptions();
+    testQueryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, retry: 3, retryDelay: 0 } });
+    const fromError = vi.spyOn(toast, "fromError");
+    vi.mocked(uiSpendLogsCall).mockRejectedValue(new Error("Spend logs took longer than 30s"));
+    try {
+      renderWithProviders(<LogViewer logs={[guardrailLog]} accessToken="sk-test" />);
+      await userEvent.click(screen.getByText("victim prompt"));
+
+      await waitFor(() => {
+        expect(fromError).toHaveBeenCalled();
+      });
+      expect(vi.mocked(uiSpendLogsCall)).toHaveBeenCalledTimes(1);
+    } finally {
+      testQueryClient.setDefaultOptions(defaults);
+    }
   });
 });
 
