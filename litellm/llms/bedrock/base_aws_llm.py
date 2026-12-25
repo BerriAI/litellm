@@ -1122,9 +1122,12 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             "Policy": self._effective_web_identity_session_policy_document,
         }
 
-        # Add ExternalId parameter if provided
         if aws_external_id is not None:
-            assume_role_params["ExternalId"] = aws_external_id
+            verbose_logger.warning(
+                "Ignoring aws_external_id for web identity auth on role %s, since STS AssumeRoleWithWebIdentity "
+                "takes no ExternalId. A role trust policy that requires sts:ExternalId denies this login.",
+                aws_role_name,
+            )
 
         try:
             sts_response: Final = sts_client.assume_role_with_web_identity(**assume_role_params)

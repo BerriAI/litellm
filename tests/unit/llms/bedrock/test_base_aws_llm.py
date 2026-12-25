@@ -3725,6 +3725,61 @@ def test_resolve_credentials_forwards_static_keys_role_session_and_external_id()
 
 
 @pytest.mark.parametrize(
+    ("deployment_external_id", "env_external_id"),
+    [("litellm-external-id", None), (None, "litellm-external-id-from-env")],
+    ids=["deployment-param", "env-var"],
+)
+def test_web_identity_login_succeeds_with_external_id_set(
+    deployment_external_id: str | None, env_external_id: str | None
+) -> None:
+    """STS AssumeRoleWithWebIdentity has no ExternalId, so a configured one must not stop the login before STS."""
+    from botocore.stub import ANY, Stubber
+
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    role_arn: Final = "arn:aws:iam::123456789012:role/litellm-web-identity"
+    sts: Final = boto3.client("sts", region_name="us-east-1", aws_access_key_id="unused", aws_secret_access_key="unused")
+    stubber: Final = Stubber(sts)
+    stubber.add_response(
+        "assume_role_with_web_identity",
+        {
+            "Credentials": {
+                "AccessKeyId": "web-identity-key",
+                "SecretAccessKey": "web-identity-secret",
+                "SessionToken": "web-identity-session",
+                "Expiration": datetime.now(timezone.utc) + timedelta(hours=1),
+            },
+            "PackedPolicySize": 10,
+        },
+        {
+            "RoleArn": role_arn,
+            "RoleSessionName": "litellm-session",
+            "WebIdentityToken": "header.payload.signature",
+            "DurationSeconds": 3600,
+            "Policy": ANY,
+        },
+    )
+    external_id_env: Final = {} if env_external_id is None else {"AWS_EXTERNAL_ID": env_external_id}
+    env: Final = {
+        **_os_environ_without_aws_keys(),
+        "LITELLM_TEST_OIDC_TOKEN": "header.payload.signature",
+        **external_id_env,
+    }
+    auth_params: Final = AwsAuthParams(
+        aws_web_identity_token="oidc/env/LITELLM_TEST_OIDC_TOKEN",
+        aws_role_name=role_arn,
+        aws_session_name="litellm-session",
+        aws_external_id=deployment_external_id,
+    )
+
+    with patch.dict(os.environ, env, clear=True), patch("boto3.client", return_value=sts), stubber:
+        credentials: Final = BaseAWSLLM().resolve_credentials(auth_params, "us-east-1")
+
+    stubber.assert_no_pending_responses()
+    assert credentials.access_key == "web-identity-key"
+
+
+@pytest.mark.parametrize(
     "malformed_tags",
     [
         "team=genai",
