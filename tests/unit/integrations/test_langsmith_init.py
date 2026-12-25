@@ -3,7 +3,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -683,9 +683,11 @@ class TestLangsmithRootRunIdConsistency:
             "null-id-beside-a-valid-run-id",
         ],
     )
-    def test_a_caller_run_id_langsmith_would_refuse_is_replaced_with_a_minted_root_run(self, run_ids):
+    def test_a_caller_run_id_langsmith_would_refuse_is_replaced_with_a_minted_root_run(
+        self, run_ids: Mapping[str, object]
+    ) -> None:
         """LangSmith answers 422 and stores no run of the batch when one run's id is not a UUID."""
-        data = self._prepare(run_ids)
+        data: Final = self._prepare(run_ids)
 
         assert str(uuid.UUID(data["id"])) == data["id"]
         assert data["id"] != self._prepare(run_ids)["id"]
@@ -715,8 +717,8 @@ class TestLangsmithRootRunIdConsistency:
             "malformed-id-falls-back-to-run-id",
         ],
     )
-    def test_a_caller_run_id_langsmith_takes_names_the_run(self, run_ids, expected):
-        data = json.loads(json.dumps(self._prepare(run_ids), default=str))
+    def test_a_caller_run_id_langsmith_takes_names_the_run(self, run_ids: Mapping[str, object], expected: str) -> None:
+        data: Final = json.loads(json.dumps(self._prepare(run_ids), default=str))
 
         assert data["id"] == expected
         assert data["trace_id"] == expected
@@ -724,18 +726,20 @@ class TestLangsmithRootRunIdConsistency:
 
     @pytest.mark.parametrize("value", [42, ["not", "a", "string"]], ids=["int", "list"])
     @pytest.mark.parametrize("key, field", [("run_name", "name"), ("project_name", "session_name")])
-    def test_a_caller_name_langsmith_would_refuse_falls_back_to_the_default(self, key, field, value):
+    def test_a_caller_name_langsmith_would_refuse_falls_back_to_the_default(
+        self, key: str, field: str, value: object
+    ) -> None:
         assert self._prepare({key: value})[field] == self._prepare({})[field]
 
-    def test_a_null_project_name_still_reaches_langsmith_as_null(self):
+    def test_a_null_project_name_still_reaches_langsmith_as_null(self) -> None:
         """LangSmith stores a run whose session_name is null in its default project, but refuses a null name."""
         assert self._prepare({"project_name": None})["session_name"] is None
 
-    def test_a_null_run_name_falls_back_to_the_default(self):
+    def test_a_null_run_name_falls_back_to_the_default(self) -> None:
         assert self._prepare({"run_name": None})["name"] == self._prepare({})["name"]
 
     @pytest.mark.parametrize("key, field", [("run_name", "name"), ("project_name", "session_name")])
-    def test_a_caller_name_reaches_the_run(self, key, field):
+    def test_a_caller_name_reaches_the_run(self, key: str, field: str) -> None:
         assert self._prepare({key: "checkout-agent"})[field] == "checkout-agent"
 
     def test_caller_supplied_dotted_order_and_trace_id_are_untouched(self):
