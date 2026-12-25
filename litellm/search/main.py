@@ -16,6 +16,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import request_timeout
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import has_sensitive_keyword
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -306,7 +307,11 @@ def search(
         litellm_logging_obj.update_from_kwargs(
             kwargs=search_kwargs,
             model=model_name,
-            optional_params=dict(redact_credentials_in_payload(optional_params)),
+            optional_params=dict(
+                redact_credentials_in_payload(
+                    optional_params, is_credential=lambda key, _value: has_sensitive_keyword(key)
+                )
+            ),
             litellm_params={
                 "litellm_call_id": litellm_call_id,
                 "api_base": complete_url,

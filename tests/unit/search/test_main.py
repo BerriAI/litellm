@@ -737,6 +737,7 @@ def test_a_search_tools_aws_keys_sign_the_request_but_never_reach_logging_callba
     gateway: Final = "https://web.gateway.bedrock-agentcore.us-west-2.amazonaws.com/mcp"
     access_key_id: Final = "-".join(("access", secrets.token_hex(8)))
     secret_access_key: Final = "-".join(("secret", secrets.token_hex(16)))
+    gateway_keys: Final = ["-".join(("gateway", secrets.token_hex(12)))]
     route: Final = respx_mock.post(gateway).respond(
         json={"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "[]"}]}}
     )
@@ -751,8 +752,10 @@ def test_a_search_tools_aws_keys_sign_the_request_but_never_reach_logging_callba
         aws_region_name="us-west-2",
         aws_access_key_id=access_key_id,
         aws_secret_access_key=secret_access_key,
+        api_keys=gateway_keys,
     )
 
     assert f"Credential={access_key_id}/" in route.calls.last.request.headers["authorization"]
     logged: Final = json.dumps(recorder.optional_params, default=str)
-    assert (logged.count("us-west-2"), access_key_id in logged, secret_access_key in logged) == (1, False, False)
+    assert logged.count("us-west-2") == 1
+    assert [secret for secret in (access_key_id, secret_access_key, *gateway_keys) if secret in logged] == []

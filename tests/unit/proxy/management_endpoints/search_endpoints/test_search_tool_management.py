@@ -1832,6 +1832,21 @@ async def test_an_edit_that_can_move_the_keys_saves_secrets_typed_again(salt_key
     assert (outcome.edit_status, outcome.loaded_params) == (200, {**sent_params, **moved})
 
 
+@pytest.mark.asyncio
+async def test_an_edit_that_shortens_a_secret_list_without_sending_it_again_is_refused(salt_key):
+    sent_params: Final = {
+        "search_provider": "tavily",
+        "api_key": _generated("tvly"),
+        "session_tokens": [_generated("first"), _generated("second")],
+    }
+
+    outcome: Final = _create_then_edit(
+        sent_params, lambda listed: {**listed, "api_key": sent_params["api_key"], "session_tokens": listed["session_tokens"][1:]}
+    )
+
+    assert (outcome.edit_status, outcome.loaded_params) == (400, sent_params)
+
+
 @pytest.mark.parametrize(
     "setting_change",
     [{"input_cost_per_query": 0.02}, {"timeout": 45}, {"max_retries": 3}],

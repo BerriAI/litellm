@@ -425,8 +425,14 @@ _SETTINGS_THAT_DO_NOT_MOVE_SECRETS: Final = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class _MaskedSecretsSentWithMovedSettings:
+class _MaskedSecretsRefused:
     detail: str
+
+
+def _carries_masked_secret(params: Mapping[str, object]) -> bool:
+    from litellm.litellm_core_utils.litellm_logging import is_masked_value
+
+    return _with_secrets_replaced(params, lambda _path, value: None if is_masked_value(value) else value) != params
 
 
 def _settings_besides_secrets(params: Mapping[str, object]) -> Mapping[str, object]:
@@ -437,9 +443,7 @@ def _settings_besides_secrets(params: Mapping[str, object]) -> Mapping[str, obje
     }
 
 
-def _keep_stored_secrets_sent_back_masked(
-    sent: SearchTool, stored: SearchTool
-) -> SearchTool | _MaskedSecretsSentWithMovedSettings:
+def _keep_stored_secrets_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool | _MaskedSecretsRefused:
     sent_params: Final = sent["litellm_params"]
     stored_params: Final = stored["litellm_params"]
     shown_params: Final = _shown_litellm_params(stored_params)
@@ -449,12 +453,14 @@ def _keep_stored_secrets_sent_back_masked(
         return stored_value if value == _value_at(shown_params, path) != stored_value else value
 
     restored_params: Final = _with_secrets_replaced(sent_params, stored_if_sent_back_masked)
-    if restored_params == sent_params:
+    if restored_params == sent_params and not _carries_masked_secret(sent_params):
         return sent
-    if _settings_besides_secrets(sent_params) != _settings_besides_secrets(stored_params):
-        return _MaskedSecretsSentWithMovedSettings(
-            detail="Send the secret values again: this edit changes a setting that can decide where they are sent, "
-            "so the stored ones are not reused for masked values"
+    if _carries_masked_secret(restored_params) or _settings_besides_secrets(sent_params) != _settings_besides_secrets(
+        stored_params
+    ):
+        return _MaskedSecretsRefused(
+            detail="Send the secret values again: this edit sends a masked value that matches no stored secret, "
+            "or changes a setting that can decide where the secrets are sent"
         )
     return {**sent, "litellm_params": _SEARCH_TOOL_LITELLM_PARAMS.validate_python(restored_params)}
 
@@ -522,7 +528,7 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
             )
 
         search_tool: Final = _keep_stored_secrets_sent_back_masked(request.search_tool, existing_tool)
-        if isinstance(search_tool, _MaskedSecretsSentWithMovedSettings):
+        if isinstance(search_tool, _MaskedSecretsRefused):
             raise HTTPException(status_code=400, detail=search_tool.detail)
 
         result: Final = await SEARCH_TOOL_REGISTRY.update_search_tool_in_db(
