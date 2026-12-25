@@ -52,6 +52,7 @@ RESPONSES_API_PROVIDERS: Final = frozenset({"openai"})
 _PROVIDERS_ROUNDING_REASONING_EFFORT: Final = frozenset({"zai"})
 _LOWEST_REASONING_TIERS: Final = ("minimal", "low")
 _UNCONFIRMED_MINIMAL_LOWEST_TIERS: Final = ("low",)
+_CHAT_PROVIDERS_FORWARDING_REASONING_EFFORT_AS_SENT: Final = frozenset({"xai"})
 
 _ANTHROPIC_TOOL_CHOICE_TYPES: Final = ("auto", "any", "tool", "none")
 _MAX_ECHOED_TOOL_CHOICE_TYPE_LENGTH: Final = 64
@@ -795,6 +796,14 @@ def drops_off_switch(
         )
         is ClientEffort.DROPPED
     )
+
+
+def chat_reasoning_off_level(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> str:
+    if custom_llm_provider not in _CHAT_PROVIDERS_FORWARDING_REASONING_EFFORT_AS_SENT:
+        return REASONING_EFFORT_OFF
+    model_info: Final = _deployment_model_info(model, custom_llm_provider, deployment_model_info)
+    levels: Final = _resolved_reasoning_efforts(model_info, model, custom_llm_provider)
+    return _lowest_tier_instead_of_off(levels, model_info) or REASONING_EFFORT_OFF
 
 
 def _reasons_without_confirming_none(model_info: Mapping[str, object] | None) -> bool:

@@ -32,6 +32,7 @@ from litellm.llms.anthropic.messages.utils import (
     REASONING_EFFORT_OFF,
     RESPONSES_API_PROVIDERS,
     ClientEffort,
+    chat_reasoning_off_level,
     deployment_base_model,
     is_between_tool_calls,
     is_reasoning_auto_summary_enabled,
@@ -1688,6 +1689,8 @@ class LiteLLMAnthropicMessagesAdapter:
                 between_tools=off_switch == "between_tools",
             )
             if mirrors_responses_bridge and off_switch is not None and effort_sent == REASONING_EFFORT_OFF
+            else chat_reasoning_off_level(model, custom_llm_provider, deployment_model_info=deployment_model_info)
+            if off_switch == "disabled" and effort_sent == REASONING_EFFORT_OFF
             else effort_sent
         )
         if target_effort is None or target_effort is ClientEffort.DROPPED:

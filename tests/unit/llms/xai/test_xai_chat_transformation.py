@@ -623,3 +623,26 @@ def test_xai_tools_are_rewritten_without_touching_the_callers_tool() -> None:
         }
     ]
     assert tools == tools_before
+
+
+@pytest.mark.parametrize(
+    "reasoning_effort, drop_params, forwarded",
+    [
+        ("none", True, False),
+        ({"effort": "none", "summary": "auto"}, True, False),
+        ("none", False, True),
+        ("minimal", True, True),
+        ("xhigh", True, True),
+    ],
+)
+def test_drop_params_drops_only_a_reasoning_effort_the_model_row_refuses(
+    local_model_cost_map: None, reasoning_effort: object, drop_params: bool, forwarded: bool
+) -> None:
+    params: Final = XAIChatConfig().map_openai_params(
+        non_default_params={"reasoning_effort": reasoning_effort},
+        optional_params={},
+        model="grok-4.7",
+        drop_params=drop_params,
+    )
+
+    assert ("reasoning_effort" in params) == forwarded
