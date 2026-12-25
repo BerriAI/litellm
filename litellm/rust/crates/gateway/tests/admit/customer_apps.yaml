@@ -1,0 +1,34 @@
+# Once the proxy's database defines customer apps, Python checks every inference caller against
+# the app its key, team or project belongs to, with or without an `x-litellm-app` header
+# (`resolve_app_hierarchy`). The gateway reads no app, so while the definition names a resource
+# type every caller it would serve goes to Python. A request naming an app in that header already
+# goes to Python over the header.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+keys:
+  sk-bare: {}
+
+rows:
+  - LiteLLM_Config: {param_name: customer_app_definition, param_value: {resource_type: virtual_key}}
+
+requests:
+  - name: a key with no app header
+    headers: {authorization: Bearer sk-bare}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: customer_app_definition
+
+  - name: the master key
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: customer_app_definition

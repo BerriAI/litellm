@@ -148,6 +148,28 @@ describe("transformModelData", () => {
     expect(transformModelData(rawData, mockGetProviderFromModel).data[0].output_cost_per_second).toBe(0.5);
   });
 
+  it("should carry input per-second pricing, preferring litellm_params over model_info", () => {
+    const rawData = {
+      data: [
+        {
+          model_name: "gpt-transcribe",
+          litellm_params: { model: "azure/gpt-transcribe", input_cost_per_second: 0.000075 },
+          model_info: { input_cost_per_second: 0.0001 },
+        },
+        {
+          model_name: "whisper",
+          litellm_params: { model: "azure/whisper-1" },
+          model_info: { input_cost_per_second: 0.0001 },
+        },
+        { model_name: "gpt-4", litellm_params: { model: "gpt-4" }, model_info: {} },
+      ],
+    };
+
+    const result = transformModelData(rawData, mockGetProviderFromModel);
+
+    expect(result.data.map((model) => model.input_cost_per_second)).toEqual([0.000075, 0.0001, null]);
+  });
+
   it("should handle missing model_info", () => {
     const rawData = {
       data: [

@@ -35,6 +35,10 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
         return _ProxyModelTableRepository(self._prisma_client).table
 
     @property
+    def writer_table(self) -> TableActions["prisma_models.LiteLLM_ProxyModelTable"]:
+        return _ProxyModelTableRepository(self._prisma_client, use_writer=True).table
+
+    @property
     def model_class(self) -> type[LiteLLM_ProxyModelTable]:
         return LiteLLM_ProxyModelTable
 
@@ -96,11 +100,6 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
     async def find_all(self) -> list[LiteLLM_ProxyModelTable]:
         """Find all models."""
         records: Final = await self.table.find_many()
-        return self._to_model_list(records)
-
-    async def find_unblocked(self) -> list[LiteLLM_ProxyModelTable]:
-        """Find all models that are not blocked."""
-        records: Final = await self.table.find_many(where={"blocked": False})
         return self._to_model_list(records)
 
     async def find_all_except(self, model_id: str) -> Sequence[LiteLLM_ProxyModelTable]:

@@ -11,7 +11,7 @@ use litellm_redis_testing::{RedisDeployment, Topology};
 use rstest::rstest;
 use support::{connect, remote, within};
 
-/// The same literals sit in `tests/unit/redis/stores/test_active_teams.py`, where main's Python
+/// The same literals sit in `tests/unit/redis/stores/test_active_teams.py`, where Python
 /// is checked to spell them.
 const KEY: &str = "dynamic_rate_limiter:active_teams:chat";
 const TEAM: &str = "team\u{1f}t1";

@@ -105,6 +105,7 @@ def _batch_routes(
     *,
     output_file: bool = True,
     metadata_fails: bool = False,
+    metadata_failure_status: int = 500,
 ) -> RoutedResponse:
     completed: Final[dict[str, JsonValue]] = {
         "id": "batch-$REQUEST_ID",
@@ -138,7 +139,7 @@ def _batch_routes(
                 "status": "processed",
             }
         ),
-        status=500 if metadata_fails else 200,
+        status=metadata_failure_status if metadata_fails else 200,
     )
     return RoutedResponse(
         content_type="application/x-routed",
@@ -355,7 +356,7 @@ def test_fallback_output_file_details_refresh_once_provider_recovers(gateway: Ga
     with gateway.scenario() as scenario:
         batch: Final = _create_batch(
             scenario,
-            _batch_routes(model="gpt-4o-mini", metadata_fails=True),
+            _batch_routes(model="gpt-4o-mini", metadata_fails=True, metadata_failure_status=400),
             unrelated_user=True,
         )
         retrieved: Final = _retrieve_batch(gateway, batch)

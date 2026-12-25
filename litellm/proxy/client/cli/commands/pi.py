@@ -24,6 +24,7 @@ from litellm.types.llms.base_model import LiteLLMBaseModel
 PI_CONFIG_DIR_ENV: Final = "PI_CODING_AGENT_DIR"
 PI_PROVIDER_NAME: Final = "litellm"
 LITELLM_PROXY_API_KEY_ENV: Final = "LITELLM_PROXY_API_KEY"
+ALL_PROXY_MODELS: Final = "all-proxy-models"
 _REJECTED_STATUSES: Final = frozenset((401, 403))
 
 
@@ -117,7 +118,7 @@ def fetch_model_listing(
         listing: Final = _ModelList.model_validate(resp.json())
     except (ValueError, ValidationError) as e:
         return PiSyncError(f"Unexpected /v1/models response from the proxy: {e}", kind=ListingFailure.BAD_BODY)
-    models: Final = tuple(dict.fromkeys(listing.data))
+    models: Final = tuple(dict.fromkeys(model for model in listing.data if model.id != ALL_PROXY_MODELS))
     if not models:
         return PiSyncError("The proxy returned no models for your key.", kind=ListingFailure.EMPTY)
     return models
@@ -287,6 +288,7 @@ def sync_models_json(
 
 
 __all__ = (
+    "ALL_PROXY_MODELS",
     "LITELLM_PROXY_API_KEY_ENV",
     "PI_CONFIG_DIR_ENV",
     "PI_PROVIDER_NAME",

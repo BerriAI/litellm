@@ -1,7 +1,8 @@
 import asyncio
 import contextvars
 import json
-from collections.abc import Coroutine, Generator, Iterable, Mapping, Sequence
+import time
+from collections.abc import Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -46,13 +47,18 @@ from litellm.litellm_core_utils.bridged_audio_output import (
     bridged_audio_output_request,
     raise_audio_output_refusal,
 )
+from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, shared_session_of
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
+    as_object_list,
     as_str_mapping,
     drops_unsupported_params,
+    has_attributes,
     normalize_drop_params,
     require_attributes,
+    require_get,
+    str_param,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
@@ -60,6 +66,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     update_responses_input_with_model_file_ids,
     update_responses_tools_with_model_file_ids,
@@ -70,11 +77,22 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_deployment_reasoning_effort,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    extra_body_sets_reasoning,
+    input_with_reasoning_deadline,
+    is_hosted_clock_tool,
+    persistent_reasoning_over_effort,
+    requests_persistent_reasoning,
+    with_deployment_persistent_reasoning,
+    with_hosted_clock,
+    without_dropped_reasoning_fields,
+)
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
+from litellm.responses.bridge_check import is_openai_compatible_backend
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     with_compaction_items_as_summaries,
 )
@@ -84,14 +102,20 @@ from litellm.responses.litellm_completion_transformation.handler import (
 from litellm.responses.litellm_completion_transformation.transformation import (
     with_compaction_items_as_params,
 )
-from litellm.responses.mcp.request_context import MCPRequestContext
+from litellm.responses.mcp.request_context import MCPRequestContext, resolve_inference_mcp_auth
 from litellm.responses.mcp.round_billing import (
     billed_for_every_round,
     first_round_billed_on_failure,
     summed_cost_breakdown,
 )
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
-from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.responses.utils import (
+    RefusedReasoningFields,
+    ResponsesAPIRequestUtils,
+    answered_by_the_chat_bridge,
+    native_reasoning,
+    raise_refused_reasoning_fields,
+)
 from litellm.types.integrations.custom_logger import CHAT_COMPLETION_AGENTIC_SURFACE
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -113,11 +137,13 @@ if TYPE_CHECKING:
         ResponsesWsTurnUsageRecorder,
     )
     from litellm.types.llms.openai import ResponseText
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 else:
     ResponseText = str  # Fallback for ResponseText import
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
 from litellm.llms.openai.data_residency import infer_openai_data_residency
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.types.litellm_params import (
     PROMPT_TEMPLATE_APPLIED,
     params_the_prompt_hook_changed,
@@ -136,6 +162,7 @@ from litellm.types.utils import (
 from litellm.utils import (
     ProviderConfigManager,
     client,
+    responses_input_without_foreign_thought_signatures,
 )
 
 if TYPE_CHECKING:
@@ -159,6 +186,7 @@ from .retrieve_stream_query import (
 )
 from .streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
+    MockResponsesAPIStreamingIterator,
     ResponsesAPIStreamingIterator,
     SyncResponsesAPIStreamingIterator,
 )
@@ -185,6 +213,24 @@ __all__ = (
 base_llm_http_handler = BaseLLMHTTPHandler()
 litellm_completion_transformation_handler: Final = LiteLLMCompletionTransformationHandler()
 #################################################
+
+
+def _metadata_dict_of(value: object) -> dict[str, object] | None:
+    return value if has_attributes(value, dict[str, object], "get") else None
+
+
+def _user_api_key_auth_of(value: object) -> "UserAPIKeyAuth | None":
+    if value is None:
+        return None
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+
+    return require_attributes(value, UserAPIKeyAuth, "api_key")
+
+
+def _prompt_version_of(value: object) -> int | None:
+    if isinstance(value, int):
+        return value
+    return int(value) if isinstance(value, str) and value.isdecimal() else None
 
 
 def _has_file_search_tool(tools: Iterable[Mapping[str, object]] | None) -> bool:
@@ -246,6 +292,50 @@ def mock_responses_api_response(
     )
 
 
+def _mocked_result(
+    *,
+    mock_response: str,
+    stream: bool | None,
+    is_async: bool,
+    model: str,
+    custom_llm_provider: str | None,
+    logging_obj: LiteLLMLoggingObj,
+    request_kwargs: Mapping[str, object],
+) -> (
+    ResponsesAPIResponse
+    | MockResponsesAPIStreamingIterator
+    | Coroutine[object, object, ResponsesAPIResponse | MockResponsesAPIStreamingIterator]
+):
+    response: Final = mock_responses_api_response(mock_response=mock_response)
+    result: Final = (
+        MockResponsesAPIStreamingIterator(
+            response=httpx.Response(200, content=response.model_copy(update={"model": model}).model_dump_json()),
+            model=model,
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            litellm_metadata=_metadata_dict_of(request_kwargs.get("litellm_metadata")),
+            custom_llm_provider=custom_llm_provider,
+            call_type=CallTypes.responses.value,
+        )
+        if stream
+        else response
+    )
+    mock_delay: Final = request_kwargs.get("mock_delay")
+    if not isinstance(mock_delay, (int, float)):
+        return result
+    if is_async:
+        return _return_after(mock_delay, result)
+    time.sleep(mock_delay)
+    return result
+
+
+async def _return_after(
+    delay_seconds: float, result: ResponsesAPIResponse | MockResponsesAPIStreamingIterator
+) -> ResponsesAPIResponse | MockResponsesAPIStreamingIterator:
+    await asyncio.sleep(delay_seconds)
+    return result
+
+
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _STR_DICT: Final = TypeAdapter(dict[str, object])
 _FORWARDED_VALUE: Final = TypeAdapter(object)
@@ -284,20 +374,17 @@ def _request_trace_id(request_kwargs: Mapping[str, object]) -> str | None:
 
 
 def _langfuse_request_trace_id(request_kwargs: Mapping[str, object], standard_trace_id: str | None) -> str | None:
-    from litellm.integrations.langfuse.langfuse import langfuse_trace_id, langfuse_trace_metadata
+    from litellm.integrations.langfuse.langfuse import request_langfuse_trace_id
 
     logging_obj: Final = request_kwargs.get("litellm_logging_obj")
     if not isinstance(logging_obj, LiteLLMLoggingObj):
         return None
-    litellm_params: Final = _request_logging_params(logging_obj, request_kwargs)
-    trace_id: Final = langfuse_trace_id(
-        metadata=langfuse_trace_metadata(litellm_params.get("metadata"), litellm_params.get("proxy_server_request")),
+    return request_langfuse_trace_id(
+        _request_logging_params(logging_obj, request_kwargs),
         standard_trace_id=standard_trace_id,
         litellm_trace_id=logging_obj.litellm_trace_id,
         litellm_call_id=logging_obj.litellm_call_id,
-        proxy_server_request=litellm_params.get("proxy_server_request"),
     )
-    return trace_id if isinstance(trace_id, str) else None
 
 
 def _listing_trace_id(request_kwargs: Mapping[str, object], *, bridged_first_turn: bool) -> str | None:
@@ -338,7 +425,7 @@ async def aresponses_api_with_mcp(
     timeout: float | httpx.Timeout | None = None,
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
     """
     Async version of responses API with MCP integration.
@@ -367,12 +454,16 @@ async def aresponses_api_with_mcp(
 
     # Process MCP tools through the complete pipeline (fetch + filter + deduplicate + transform)
     # Extract user_api_key_auth from litellm_metadata (where it's added by add_user_api_key_auth_to_request_metadata)
-    user_api_key_auth = kwargs.get("user_api_key_auth") or kwargs.get("litellm_metadata", {}).get("user_api_key_auth")
+    user_api_key_auth: Final = await resolve_inference_mcp_auth(
+        kwargs.get("user_api_key_auth") or require_get(kwargs.get("litellm_metadata", {})).get("user_api_key_auth")
+    )
 
     # Extract MCP auth headers from request (for dynamic auth when fetching tools)
     secret_fields: Final = kwargs.get("secret_fields")
     mcp_auth_header, mcp_server_auth_headers, _, discovery_raw_headers = (
-        ResponsesAPIRequestUtils.extract_mcp_headers_from_request(secret_fields=secret_fields, tools=tools)
+        ResponsesAPIRequestUtils.extract_mcp_headers_from_request(
+            secret_fields=secret_fields, tools=tools, mcp_auth=user_api_key_auth
+        )
         if isinstance(secret_fields, dict) and secret_fields
         else (None, None, None, None)
     )
@@ -469,6 +560,7 @@ async def aresponses_api_with_mcp(
             served_tools=original_mcp_tools,
             tool_choice=tool_choice_in_effect,
             gateway=gateway,
+            mcp_execution_auth=user_api_key_auth,
             **kwargs,
         )
         await mcp_streaming_response.start_initial_response()
@@ -514,8 +606,6 @@ async def aresponses_api_with_mcp(
             )
 
             if tool_calls:
-                user_api_key_auth = kwargs.get("litellm_metadata", {}).get("user_api_key_auth")
-
                 # Extract MCP auth headers from the request to pass to MCP server
                 (
                     mcp_auth_header,
@@ -523,8 +613,9 @@ async def aresponses_api_with_mcp(
                     oauth2_headers,
                     raw_headers_from_request,
                 ) = ResponsesAPIRequestUtils.extract_mcp_headers_from_request(
-                    secret_fields=secret_fields,
+                    secret_fields=secret_fields if isinstance(secret_fields, dict) else None,
                     tools=tools,
+                    mcp_auth=user_api_key_auth,
                 )
 
                 tool_trace_id: Final = _request_trace_id(request_kwargs)
@@ -544,6 +635,7 @@ async def aresponses_api_with_mcp(
                         MappingProxyType({**kwargs, "metadata": metadata, "model": model})
                     ),
                     request_trace_id=_langfuse_request_trace_id(request_kwargs, tool_trace_id),
+                    request_logging_obj=logging_obj,
                 )
 
                 if tool_results:
@@ -673,17 +765,6 @@ def _bridges_to_chat_completions(
 _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED: Final = frozenset({"client_metadata"})
 
 
-_CHAT_COMPLETION_ID_PREFIX: Final = "chatcmpl-"
-
-
-def answered_by_the_chat_bridge(response_id: object) -> bool:
-    return isinstance(
-        response_id, str
-    ) and ResponsesAPIRequestUtils.decode_previous_response_id_to_original_previous_response_id(response_id).startswith(
-        _CHAT_COMPLETION_ID_PREFIX
-    )
-
-
 def follows_a_bridged_model_router_turn(
     model: str, custom_llm_provider: str | None, api_base: str | None, previous_response_id: object
 ) -> bool:
@@ -755,6 +836,21 @@ def _bridge_kwargs(
     return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
 
 
+def _without_top_logprobs_the_bridged_reply_loses(
+    bridge_kwargs: Mapping[str, object], custom_llm_provider: str | None, allowed_openai_params: Sequence[str] | None
+) -> Mapping[str, object] | _UntranslatableResponsesFields:
+    if custom_llm_provider != "databricks" or bridge_kwargs.get("top_logprobs") is None:
+        return bridge_kwargs
+    if "top_logprobs" in (
+        *_explicitly_dropped_fields(bridge_kwargs),
+        *allowed_openai_param_names(allowed_openai_params),
+    ):
+        return bridge_kwargs
+    if not drops_unsupported_params(bridge_kwargs.get("drop_params")):
+        return _UntranslatableResponsesFields(("top_logprobs",))
+    return MappingProxyType({key: value for key, value in bridge_kwargs.items() if key != "top_logprobs"})
+
+
 def _raise_untranslatable_responses_fields(
     failure: _UntranslatableResponsesFields, model: str, custom_llm_provider: str | None
 ) -> NoReturn:
@@ -780,7 +876,14 @@ def _chat_completions_bridge_kwargs(
     custom_llm_provider: str | None,
     prompt_kwargs: Mapping[str, object],
 ) -> Mapping[str, object]:
-    bridge_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    translatable_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    bridge_kwargs: Final = (
+        translatable_kwargs
+        if isinstance(translatable_kwargs, _UntranslatableResponsesFields)
+        else _without_top_logprobs_the_bridged_reply_loses(
+            translatable_kwargs, custom_llm_provider, allowed_openai_params
+        )
+    )
     if isinstance(bridge_kwargs, _UntranslatableResponsesFields):
         _raise_untranslatable_responses_fields(bridge_kwargs, model, custom_llm_provider)
     chat_kwargs: Final = bridged_audio_output_request({**bridge_kwargs, **prompt_kwargs}, model, custom_llm_provider)
@@ -880,6 +983,179 @@ def _resolve_responses_api_provider_config(
     return OpenAILikeResponsesConfig()
 
 
+def _deployment_base_model(request_kwargs: Mapping[str, object], deployment_model_info: object) -> str | None:
+    return str_param(request_kwargs, "base_model") or str_param(
+        as_str_mapping(deployment_model_info) or {}, "base_model"
+    )
+
+
+def _with_reasoning_the_backend_accepts(
+    fields: Mapping[str, object],
+    *,
+    model: str,
+    custom_llm_provider: str,
+    request_kwargs: Mapping[str, object],
+    api_base: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
+    deployment_model_info: object,
+    sent_as: str = "reasoning",
+) -> Mapping[str, object]:
+    sent: Final = without_dropped_reasoning_fields(fields, _explicitly_dropped_fields(request_kwargs), sent_as=sent_as)
+    requested: Final = as_str_mapping(sent.get("reasoning"))
+    if requested is None or is_openai_compatible_backend(custom_llm_provider, api_base):
+        return sent
+    model_info: Final = as_str_mapping(deployment_model_info)
+    checked: Final = native_reasoning(
+        requested,
+        model=model,
+        base_model=_deployment_base_model(request_kwargs, model_info),
+        custom_llm_provider=custom_llm_provider,
+        responses_config=responses_config,
+        deployment_model_info=model_info,
+        drop_params=drops_unsupported_params(request_kwargs.get("drop_params")),
+    )
+    if isinstance(checked, RefusedReasoningFields):
+        raise_refused_reasoning_fields(checked, model, custom_llm_provider, param="reasoning")
+    if checked is requested:
+        return sent
+    without_reasoning: Final = {key: value for key, value in sent.items() if key != "reasoning"}
+    return {**without_reasoning, "reasoning": checked} if checked else without_reasoning
+
+
+def _with_sent_reasoning_checked(
+    optional_params: Mapping[str, object],
+    extra_body: Mapping[str, object] | None,
+    *,
+    model: str,
+    custom_llm_provider: str,
+    request_kwargs: Mapping[str, object],
+    api_base: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
+    deployment_model_info: object,
+    reasoning_sent_as: str = "reasoning",
+) -> tuple[Mapping[str, object], Mapping[str, object] | None]:
+    check: Final = partial(
+        _with_reasoning_the_backend_accepts,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        request_kwargs=request_kwargs,
+        api_base=api_base,
+        responses_config=responses_config,
+        deployment_model_info=deployment_model_info,
+    )
+    if extra_body is None or "reasoning" not in extra_body:
+        checked: Final = check(optional_params, sent_as=reasoning_sent_as)
+        translated_persistent: Final = (
+            reasoning_sent_as == "reasoning_effort"
+            and requests_persistent_reasoning(checked.get("reasoning"))
+            and not _ignores_persistent_reasoning(responses_config)
+        )
+        if translated_persistent:
+            return _with_clock_in_sent_tools(checked, extra_body)
+        return _without_orphaned_clock(checked, optional_params.get("reasoning"), checked.get("reasoning")), extra_body
+    checked_extra_body: Final = check(extra_body)
+    if "reasoning" in checked_extra_body:
+        return (
+            _without_orphaned_clock(optional_params, extra_body.get("reasoning"), checked_extra_body.get("reasoning")),
+            checked_extra_body,
+        )
+    without_reasoning: Final = {key: value for key, value in optional_params.items() if key != "reasoning"}
+    return _without_orphaned_clock(without_reasoning, extra_body.get("reasoning"), None), checked_extra_body
+
+
+def _with_persistent_reasoning_effort(current: Reasoning | None, mapped_effort: Reasoning) -> Reasoning:
+    if current is None:
+        return mapped_effort
+    return cast(  # cast-ok: a Reasoning with its effort swapped for the persistent setting is still a Reasoning
+        Reasoning, persistent_reasoning_over_effort(current, mapped_effort)
+    )
+
+
+def _with_clock_in_sent_tools(
+    params: Mapping[str, object], extra_body: Mapping[str, object] | None
+) -> tuple[Mapping[str, object], Mapping[str, object] | None]:
+    if extra_body is None or extra_body.keys().isdisjoint(("tools", "tool_choice")):
+        return with_hosted_clock(params), extra_body
+    sent: Final = with_hosted_clock({**params, **extra_body})
+    sent_tool_fields: Final = {field: sent[field] for field in ("tools", "tool_choice") if field in sent}
+    return (
+        {**params, **{field: value for field, value in sent_tool_fields.items() if field not in extra_body}},
+        {**extra_body, **{field: value for field, value in sent_tool_fields.items() if field in extra_body}},
+    )
+
+
+def _ignores_persistent_reasoning(responses_config: BaseResponsesAPIConfig | None) -> bool:
+    return responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
+
+
+def _backend_drops_persistent_effort(
+    reasoning_effort: object,
+    *,
+    model: str,
+    custom_llm_provider: str | None,
+    request_kwargs: Mapping[str, object],
+    api_base: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
+    use_chat_completions_api: bool,
+    deployment_model_info: object,
+) -> bool:
+    persistent: Final = as_str_mapping(reasoning_effort)
+    if persistent is None or not requests_persistent_reasoning(persistent):
+        return False
+    if custom_llm_provider is None or _bridges_to_chat_completions(responses_config, use_chat_completions_api):
+        return False
+    sent: Final = _with_reasoning_the_backend_accepts(
+        {"reasoning": persistent},
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        request_kwargs=request_kwargs,
+        api_base=api_base,
+        responses_config=responses_config,
+        deployment_model_info=deployment_model_info,
+        sent_as="reasoning_effort",
+    )
+    return not requests_persistent_reasoning(sent.get("reasoning"))
+
+
+def _without_orphaned_clock(params: Mapping[str, object], requested: object, kept: object) -> Mapping[str, object]:
+    tools: Final = as_object_list(params.get("tools"))
+    if tools is None or not requests_persistent_reasoning(requested) or requests_persistent_reasoning(kept):
+        return params
+    return {**params, "tools": [tool for tool in tools if not is_hosted_clock_tool(tool)]}
+
+
+_PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset({litellm.LlmProviders.BEDROCK_MANTLE.value})
+_PROVIDERS_WITHOUT_STORED_INPUT_ITEMS: Final = frozenset(
+    {litellm.LlmProviders.BEDROCK.value, litellm.LlmProviders.BEDROCK_MANTLE.value}
+)
+
+
+def _raise_unsupported_responses_operation(operation: str, custom_llm_provider: str, model: str | None) -> NoReturn:
+    message: Final = f"{operation} is not supported for {custom_llm_provider}"
+    raise litellm.UnsupportedEndpointError(
+        message=message,
+        model=model,
+        llm_provider=custom_llm_provider,
+        body={"message": message, "type": "invalid_request_error"},
+    )
+
+
+def _stored_response_provider_config(
+    provider: str, model: str | None, api_base: str | None
+) -> BaseResponsesAPIConfig | None:
+    provider_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        model=None, provider=provider, api_base=api_base
+    )
+    if model is None:
+        return provider_config
+    model_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        model=model.removeprefix(f"{provider}/"), provider=provider, api_base=api_base
+    )
+    if provider in _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL:
+        return model_config
+    return provider_config if model_config is not None else None
+
+
 def _api_base_kwarg(kwargs: Mapping[str, object]) -> str | None:
     api_base: Final = kwargs.get("api_base")
     return api_base if isinstance(api_base, str) else None
@@ -921,6 +1197,35 @@ def will_bridge_to_chat_completions(
         ),
         use_chat_completions_api or normalized_model[1],
     )
+
+
+@dataclass(frozen=True, slots=True)
+class NativeResponsesDispatch:
+    provider_config: BaseResponsesAPIConfig
+    model: str
+    custom_llm_provider: str
+    api_base: str | None
+
+    def fakes_stream(self) -> bool:
+        return self.provider_config.should_fake_stream(
+            model=self.model, stream=True, custom_llm_provider=self.custom_llm_provider
+        )
+
+    def starts_background_runs(self) -> bool:
+        return self.provider_config.starts_background_runs(self.model, self.api_base)
+
+
+def native_responses_dispatch(
+    model: str, custom_llm_provider: str, model_info: object, api_base: str | None
+) -> NativeResponsesDispatch | None:
+    normalized_model, use_chat_completions_api = _normalize_openai_chat_completions_responses_model(model)
+    dispatched_model: Final = _dispatched_model_name(normalized_model, custom_llm_provider)
+    provider_config: Final = _resolve_responses_api_provider_config(
+        dispatched_model, custom_llm_provider, model_info, api_base
+    )
+    if provider_config is None or _bridges_to_chat_completions(provider_config, use_chat_completions_api):
+        return None
+    return NativeResponsesDispatch(provider_config, dispatched_model, custom_llm_provider, api_base)
 
 
 def provider_stores_the_conversation(model: str, custom_llm_provider: str | None, kwargs: Mapping[str, object]) -> bool:
@@ -1071,7 +1376,7 @@ async def aresponses(
     timeout: float | httpx.Timeout | None = None,
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
     """
     Async: Handles responses API requests by reusing the synchronous function
@@ -1094,7 +1399,7 @@ async def aresponses(
                 api_base=local_vars.get("base_url", None),
                 litellm_params=GenericLiteLLMParams(
                     extra_headers=extra_headers,
-                    **cast("dict[str, object]", kwargs),  # cast-ok: kwargs is the untyped request dict
+                    **kwargs,
                 ),
             )
             # Update local_vars with detected provider (fixes #19782)
@@ -1148,8 +1453,8 @@ async def aresponses(
                     non_default_params=kwargs,
                     prompt_id=prompt_id,
                     prompt_variables=prompt_variables,
-                    prompt_label=kwargs.get("prompt_label", None),
-                    prompt_version=kwargs.get("prompt_version", None),
+                    prompt_label=str_param(kwargs, "prompt_label"),
+                    prompt_version=_prompt_version_of(kwargs.get("prompt_version", None)),
                     request_kwargs=kwargs,
                 )
             input = cast(
@@ -1160,6 +1465,7 @@ async def aresponses(
                     merged_input=merged_input,
                 ),
             )
+            litellm_logging_obj.update_messages(input)
             requested_provider: Final = custom_llm_provider
             if model != original_model:
                 custom_llm_provider = _resolve_prompt_swapped_provider(
@@ -1230,7 +1536,7 @@ async def aresponses(
         if isinstance(response, ResponsesAPIResponse):
             response = ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
                 responses_api_response=response,
-                litellm_metadata=kwargs.get("litellm_metadata", {}),
+                litellm_metadata=as_str_mapping(kwargs.get("litellm_metadata", {})),
                 custom_llm_provider=custom_llm_provider,
             )
             # Stamp custom_llm_provider so callbacks can identify the provider
@@ -1355,7 +1661,7 @@ def _apply_prompt_management_to_responses_call(
                 non_default_params=kwargs,
                 prompt_id=prompt_id,
                 prompt_variables=prompt_variables,
-                prompt_label=kwargs.get("prompt_label", None),
+                prompt_label=str_param(kwargs, "prompt_label"),
                 prompt_version=kwargs.get("prompt_version", None),
                 request_kwargs=kwargs,
             )
@@ -1367,6 +1673,7 @@ def _apply_prompt_management_to_responses_call(
                 merged_input=merged_input,
             ),
         )
+        litellm_logging_obj.update_messages(input)
         local_vars["input"] = input
         local_vars["model"] = model
         resolved_provider: Final = (
@@ -1696,7 +2003,7 @@ def responses(
     # LiteLLM specific params,
     allowed_openai_params: list[str] | None = None,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ):
     """
     Synchronous version of the Responses API.
@@ -1705,8 +2012,8 @@ def responses(
     local_vars: Final = locals()
 
     try:
-        litellm_logging_obj: Final[LiteLLMLoggingObj] = kwargs.get("litellm_logging_obj")
-        litellm_call_id: Final[str | None] = kwargs.get("litellm_call_id", None)
+        litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
+        litellm_call_id: Final = str_param(kwargs, "litellm_call_id")
         _is_async: Final = kwargs.pop("aresponses", False) is True
         skip_mcp_handler: Final = kwargs.pop("_skip_mcp_handler", False)
         require_encrypted_task_support: Final = kwargs.pop("_require_encrypted_task_support", False) is True
@@ -1741,7 +2048,7 @@ def responses(
                 api_base=local_vars.get("base_url", None),
                 litellm_params=GenericLiteLLMParams(
                     extra_headers=extra_headers,
-                    **cast("dict[str, object]", kwargs),  # cast-ok: kwargs is the untyped request dict
+                    **kwargs,
                 ),
             )
             local_vars["custom_llm_provider"] = custom_llm_provider
@@ -1812,7 +2119,15 @@ def responses(
         # MOCK RESPONSE LOGIC
         #########################################################
         if litellm_params.mock_response and isinstance(litellm_params.mock_response, str):
-            return mock_responses_api_response(mock_response=litellm_params.mock_response)
+            return _mocked_result(
+                mock_response=litellm_params.mock_response,
+                stream=stream,
+                is_async=_is_async,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                logging_obj=litellm_logging_obj,
+                request_kwargs=request_kwargs,
+            )
 
         model, custom_llm_provider = _resolve_model_provider_for_responses(
             model=model,
@@ -1857,7 +2172,7 @@ def responses(
             custom_llm_provider=custom_llm_provider,
             kwargs=kwargs,
             _is_async=_is_async,
-            skip_mcp_handler=skip_mcp_handler,
+            skip_mcp_handler=bool(skip_mcp_handler),
         )
         if _mcp_dispatch is not None:
             return _mcp_dispatch
@@ -1887,9 +2202,32 @@ def responses(
             Reasoning | None, local_vars.get("reasoning")
         )
         reasoning_effort: Final[object] = local_vars.get("reasoning_effort")
+        effort_param_wins: Final = current_reasoning is None or (
+            requests_persistent_reasoning(reasoning_effort)
+            and not requests_persistent_reasoning(current_reasoning)
+            and not _ignores_persistent_reasoning(responses_api_provider_config)
+            and not _backend_drops_persistent_effort(
+                reasoning_effort,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                request_kwargs=request_kwargs,
+                api_base=litellm_params.api_base,
+                responses_config=responses_api_provider_config,
+                use_chat_completions_api=use_chat_completions_api,
+                deployment_model_info=deployment_model_info,
+            )
+        )
+        reasoning_sent_as: Final = (
+            "reasoning_effort" if effort_param_wins and reasoning_effort is not None else "reasoning"
+        )
         request_reasoning: Final = (
-            LiteLLMResponsesTransformationHandler().map_reasoning_effort(reasoning_effort, model, custom_llm_provider)
-            if current_reasoning is None and reasoning_effort is not None
+            _with_persistent_reasoning_effort(
+                current_reasoning,
+                LiteLLMResponsesTransformationHandler().map_reasoning_effort(
+                    reasoning_effort, model, custom_llm_provider
+                ),
+            )
+            if reasoning_sent_as == "reasoning_effort"
             else current_reasoning
         )
         deployment_reasoning: Final = cast(  # cast-ok: the resolver hands a Reasoning back in the shape it was given
@@ -1904,10 +2242,35 @@ def responses(
                 or normalize_drop_params(request_kwargs.get("drop_params")) is True,
             ).value,
         )
-        response_api_optional_params: Final[ResponsesAPIOptionalRequestParams] = (
-            ResponsesAPIRequestUtils.get_requested_response_api_optional_param(
-                {k: v for k, v in {**local_vars, "reasoning": deployment_reasoning}.items() if k != "reasoning_effort"}
+        requested_optional_params: Final = ResponsesAPIRequestUtils.get_requested_response_api_optional_param(
+            {k: v for k, v in {**local_vars, "reasoning": deployment_reasoning}.items() if k != "reasoning_effort"}
+        )
+        checked_optional_params, checked_extra_body = (
+            _with_sent_reasoning_checked(
+                requested_optional_params,
+                extra_body,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                request_kwargs=request_kwargs,
+                api_base=litellm_params.api_base,
+                responses_config=responses_api_provider_config,
+                deployment_model_info=deployment_model_info,
+                reasoning_sent_as=reasoning_sent_as,
             )
+            if custom_llm_provider is not None
+            and not _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api)
+            else (requested_optional_params, extra_body)
+        )
+        response_api_optional_params: Final = cast(  # cast-ok: the caller's params, reasoning narrowed
+            ResponsesAPIOptionalRequestParams, checked_optional_params
+        )
+        deployment_persistent_params: Final[Mapping[str, object]] = (
+            checked_optional_params
+            if reasoning_sent_as == "reasoning_effort"
+            and previous_response_id is None
+            and "reasoning" not in (checked_extra_body or {})
+            and not _ignores_persistent_reasoning(responses_api_provider_config)
+            else {}
         )
 
         _file_search_dispatch: Final = _responses_try_dispatch_emulated_file_search(
@@ -1966,10 +2329,12 @@ def responses(
                 _is_async=_is_async,
                 stream=stream,
                 extra_headers=effective_extra_headers,
-                extra_body=extra_body,
-                timeout=timeout if timeout is not None else request_timeout,
-                allowed_openai_params=allowed_openai_params,
-                **chat_kwargs,
+                request_kwargs={
+                    **chat_kwargs,
+                    "extra_body": extra_body,
+                    "timeout": timeout if timeout is not None else request_timeout,
+                    "allowed_openai_params": allowed_openai_params,
+                },
             )
 
         # Get optional parameters for the responses API
@@ -1981,6 +2346,7 @@ def responses(
             allowed_openai_params=allowed_openai_params,
             drop_params=normalize_drop_params(request_drop_params),
             declared_reasoning_efforts=deployment_reasoning_effort_levels(deployment_model_info) or (),
+            base_model=_deployment_base_model(request_kwargs, deployment_model_info),
         )
 
         litellm_logging_obj.update_from_kwargs(
@@ -2005,9 +2371,28 @@ def responses(
         if not _is_router_deployment(deployment_model_info):
             litellm_logging_obj.custom_cost_per_token = _per_call_cost_per_token(litellm_params)
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
+        elif custom_llm_provider is not None:
+            sets_prices: Final = request_set_prices(request_kwargs)
+            litellm_logging_obj.set_per_call_pricing(
+                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"),
+                sets_prices,
+                beats_provider_total=sets_prices,
+            )
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
-        input = with_compaction_items_as_summaries(
-            with_compaction_items_as_params(ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input))
+        input = cast(  # cast-ok: LiteLLM's deadline items are plain Responses input items
+            str | ResponseInputParam,
+            input_with_reasoning_deadline(
+                with_compaction_items_as_summaries(
+                    with_compaction_items_as_params(
+                        responses_input_without_foreign_thought_signatures(
+                            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
+                            model,
+                            custom_llm_provider,
+                        )
+                    )
+                ),
+                deployment_persistent_params,
+            ),
         )
 
         # Call the handler with _is_async flag instead of directly calling the async handler
@@ -2034,20 +2419,20 @@ def responses(
             litellm_params=litellm_params,
             logging_obj=litellm_logging_obj,
             extra_headers=effective_extra_headers,
-            extra_body=extra_body,
+            extra_body=checked_extra_body,
             timeout=applied_timeout,
             _is_async=_is_async,
-            client=kwargs.get("client"),
+            client=http_client_of(kwargs.get("client")),
             fake_stream=fake_stream,
-            litellm_metadata=kwargs.get("litellm_metadata", {}),
-            shared_session=kwargs.get("shared_session"),
+            litellm_metadata=_metadata_dict_of(kwargs.get("litellm_metadata", {})),
+            shared_session=shared_session_of(kwargs.get("shared_session")),
         )
 
         # Update the responses_api_response_id with the model_id
         if isinstance(response, ResponsesAPIResponse):
             response = ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
                 responses_api_response=response,
-                litellm_metadata=kwargs.get("litellm_metadata", {}),
+                litellm_metadata=as_str_mapping(kwargs.get("litellm_metadata", {})),
                 custom_llm_provider=custom_llm_provider,
             )
             # Stamp custom_llm_provider so callbacks can identify the provider
@@ -2137,7 +2522,7 @@ def delete_responses(
     timeout: float | httpx.Timeout | None = None,
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> DeleteResponseResult | Coroutine[object, object, DeleteResponseResult]:
     """
     Synchronous version of the DELETE Responses API
@@ -2147,8 +2532,8 @@ def delete_responses(
     """
     local_vars: Final = locals()
     try:
-        litellm_logging_obj: Final[LiteLLMLoggingObj] = kwargs.get("litellm_logging_obj")
-        litellm_call_id: Final[str | None] = kwargs.get("litellm_call_id", None)
+        litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
+        litellm_call_id: Final = str_param(kwargs, "litellm_call_id")
         _is_async: Final = kwargs.pop("adelete_responses", False) is True
 
         # get llm provider logic
@@ -2165,16 +2550,14 @@ def delete_responses(
             raise ValueError("custom_llm_provider is required but passed as None")
 
         # get provider config
-        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
-            ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
-                provider=custom_llm_provider,
-                api_base=litellm_params.api_base,
-            )
+        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = _stored_response_provider_config(
+            provider=custom_llm_provider,
+            model=str_param(kwargs, "model"),
+            api_base=litellm_params.api_base,
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"DELETE responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("DELETE responses", custom_llm_provider, str_param(kwargs, "model"))
 
         local_vars.update(kwargs)
 
@@ -2203,8 +2586,8 @@ def delete_responses(
             extra_body=extra_body,
             timeout=timeout or request_timeout,
             _is_async=_is_async,
-            client=kwargs.get("client"),
-            shared_session=kwargs.get("shared_session"),
+            client=http_client_of(kwargs.get("client")),
+            shared_session=shared_session_of(kwargs.get("shared_session")),
         )
 
         return response
@@ -2359,7 +2742,7 @@ def get_responses(
     custom_llm_provider: str | None = None,
     stream: bool | None = None,
     starting_after: int | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> (
     ResponsesAPIResponse
     | SyncResponsesAPIStreamingIterator
@@ -2379,8 +2762,8 @@ def get_responses(
     """
     local_vars: Final = locals()
     try:
-        litellm_logging_obj: Final[LiteLLMLoggingObj] = kwargs.get("litellm_logging_obj")
-        litellm_call_id: Final[str | None] = kwargs.get("litellm_call_id", None)
+        litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
+        litellm_call_id: Final = str_param(kwargs, "litellm_call_id")
         _is_async: Final = kwargs.pop("aget_responses", False) is True
 
         # get llm provider logic
@@ -2397,16 +2780,14 @@ def get_responses(
             raise ValueError("custom_llm_provider is required but passed as None")
 
         # get provider config
-        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
-            ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
-                provider=custom_llm_provider,
-                api_base=litellm_params.api_base,
-            )
+        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = _stored_response_provider_config(
+            provider=custom_llm_provider,
+            model=str_param(kwargs, "model"),
+            api_base=litellm_params.api_base,
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"GET responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("GET responses", custom_llm_provider, str_param(kwargs, "model"))
 
         stream_query: Final = _supported_retrieve_stream_query(
             requested=_requested_retrieve_stream_query(
@@ -2455,8 +2836,8 @@ def get_responses(
             litellm_metadata=litellm_metadata,
             timeout=timeout or request_timeout,
             _is_async=_is_async,
-            client=kwargs.get("client"),
-            shared_session=kwargs.get("shared_session"),
+            client=http_client_of(kwargs.get("client")),
+            shared_session=shared_session_of(kwargs.get("shared_session")),
         )
 
         # Update the responses_api_response_id with the model_id
@@ -2572,13 +2953,13 @@ def list_input_items(
     timeout: float | httpx.Timeout | None = None,
     custom_llm_provider: str | None = None,
     extra_query: Mapping[str, object] | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> dict[str, object] | Coroutine[object, object, dict[str, object]]:
     """List input items for a response"""
     local_vars: Final = locals()
     try:
-        litellm_logging_obj: Final[LiteLLMLoggingObj] = kwargs.get("litellm_logging_obj")
-        litellm_call_id: Final[str | None] = kwargs.get("litellm_call_id", None)
+        litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
+        litellm_call_id: Final = str_param(kwargs, "litellm_call_id")
         _is_async: Final = kwargs.pop("alist_input_items", False) is True
 
         litellm_params: Final = GenericLiteLLMParams(**kwargs)
@@ -2591,15 +2972,17 @@ def list_input_items(
             raise ValueError("custom_llm_provider is required but passed as None")
 
         responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
-            ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
+            None
+            if custom_llm_provider in _PROVIDERS_WITHOUT_STORED_INPUT_ITEMS
+            else _stored_response_provider_config(
                 provider=custom_llm_provider,
+                model=str_param(kwargs, "model"),
                 api_base=litellm_params.api_base,
             )
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"list_input_items is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("list_input_items", custom_llm_provider, str_param(kwargs, "model"))
 
         local_vars.update(kwargs)
 
@@ -2632,8 +3015,8 @@ def list_input_items(
             extra_headers=extra_headers,
             timeout=timeout or request_timeout,
             _is_async=_is_async,
-            client=kwargs.get("client"),
-            shared_session=kwargs.get("shared_session"),
+            client=http_client_of(kwargs.get("client")),
+            shared_session=shared_session_of(kwargs.get("shared_session")),
         )
 
         return response
@@ -2727,7 +3110,7 @@ def cancel_responses(
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
     litellm_metadata: Mapping[str, object] | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> ResponsesAPIResponse | Coroutine[object, object, ResponsesAPIResponse]:
     """
     Synchronous version of the POST Responses API
@@ -2737,8 +3120,8 @@ def cancel_responses(
     """
     local_vars: Final = locals()
     try:
-        litellm_logging_obj: Final[LiteLLMLoggingObj] = kwargs.get("litellm_logging_obj")
-        litellm_call_id: Final[str | None] = kwargs.get("litellm_call_id", None)
+        litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
+        litellm_call_id: Final = str_param(kwargs, "litellm_call_id")
         _is_async: Final = kwargs.pop("acancel_responses", False) is True
 
         # get llm provider logic
@@ -2755,16 +3138,14 @@ def cancel_responses(
             raise ValueError("custom_llm_provider is required but passed as None")
 
         # get provider config
-        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
-            ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
-                provider=custom_llm_provider,
-                api_base=litellm_params.api_base,
-            )
+        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = _stored_response_provider_config(
+            provider=custom_llm_provider,
+            model=str_param(kwargs, "model"),
+            api_base=litellm_params.api_base,
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"CANCEL responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("CANCEL responses", custom_llm_provider, str_param(kwargs, "model"))
 
         local_vars.update(kwargs)
 
@@ -2793,8 +3174,8 @@ def cancel_responses(
             extra_body=extra_body,
             timeout=timeout or request_timeout,
             _is_async=_is_async,
-            client=kwargs.get("client"),
-            shared_session=kwargs.get("shared_session"),
+            client=http_client_of(kwargs.get("client")),
+            shared_session=shared_session_of(kwargs.get("shared_session")),
         )
 
         if not isinstance(response, ResponsesAPIResponse):
@@ -2828,7 +3209,7 @@ async def acompact_responses(
     timeout: float | httpx.Timeout | None = None,
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> ResponsesAPIResponse:
     """
     Async version of the POST Compact Responses API
@@ -2848,7 +3229,7 @@ async def acompact_responses(
                 model=model,
                 api_base=local_vars.get("base_url", None),
                 litellm_params=GenericLiteLLMParams(
-                    **cast("dict[str, object]", kwargs)  # cast-ok: kwargs is the untyped request dict
+                    **kwargs,
                 ),
             )
             # Update local_vars with detected provider (fixes #19782)
@@ -2911,7 +3292,7 @@ def compact_responses(
     timeout: float | httpx.Timeout | None = None,
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> ResponsesAPIResponse | Coroutine[object, object, ResponsesAPIResponse]:
     """
     Synchronous version of the POST Compact Responses API
@@ -2922,8 +3303,8 @@ def compact_responses(
     """
     local_vars: Final = locals()
     try:
-        litellm_logging_obj: Final[LiteLLMLoggingObj] = kwargs.get("litellm_logging_obj")
-        litellm_call_id: Final[str | None] = kwargs.get("litellm_call_id", None)
+        litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
+        litellm_call_id: Final = str_param(kwargs, "litellm_call_id")
         _is_async: Final = kwargs.pop("acompact_responses", False) is True
 
         # get llm provider logic
@@ -2949,13 +3330,21 @@ def compact_responses(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"COMPACT responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("COMPACT responses", custom_llm_provider, model)
 
         local_vars.update(kwargs)
 
-        # Build optional params for compact endpoint
-        response_api_optional_params: Final[ResponsesAPIOptionalRequestParams] = (
-            ResponsesAPIRequestUtils.get_requested_response_api_optional_param(local_vars)
+        checked_optional_params: Final = _with_reasoning_the_backend_accepts(
+            ResponsesAPIRequestUtils.get_requested_response_api_optional_param(local_vars),
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            request_kwargs=kwargs,
+            api_base=litellm_params.api_base,
+            responses_config=responses_api_provider_config,
+            deployment_model_info=kwargs.get("model_info"),
+        )
+        response_api_optional_params: Final = cast(  # cast-ok: the caller's params, reasoning narrowed
+            ResponsesAPIOptionalRequestParams, checked_optional_params
         )
 
         # Get optional parameters for the responses API
@@ -2985,7 +3374,13 @@ def compact_responses(
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         # before forwarding to the upstream provider.
         input = with_compaction_items_as_summaries(
-            with_compaction_items_as_params(ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input))
+            with_compaction_items_as_params(
+                responses_input_without_foreign_thought_signatures(
+                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
+                    model,
+                    custom_llm_provider,
+                )
+            )
         )
 
         # Call the handler with _is_async flag instead of directly calling the async handler
@@ -3001,15 +3396,15 @@ def compact_responses(
             extra_body=extra_body,
             timeout=timeout or request_timeout,
             _is_async=_is_async,
-            client=kwargs.get("client"),
-            shared_session=kwargs.get("shared_session"),
+            client=http_client_of(kwargs.get("client")),
+            shared_session=shared_session_of(kwargs.get("shared_session")),
         )
 
         # Update the responses_api_response_id with the model_id
         if isinstance(response, ResponsesAPIResponse):
             response = ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
                 responses_api_response=response,
-                litellm_metadata=kwargs.get("litellm_metadata", {}),
+                litellm_metadata=as_str_mapping(kwargs.get("litellm_metadata", {})),
                 custom_llm_provider=custom_llm_provider,
             )
 
@@ -3029,7 +3424,7 @@ def compact_responses(
 # ---------------------------------------------------------------------------
 
 
-def _build_litellm_metadata_for_ws(kwargs: dict) -> dict:
+def _build_litellm_metadata_for_ws(kwargs: dict) -> dict[str, object]:
     metadata: Final[dict] = {**(kwargs.get("litellm_metadata") or {})}
     guardrails: Final = (kwargs.get("metadata") or {}).get("guardrails") or kwargs.get("guardrails") or []
     if guardrails:
@@ -3037,7 +3432,7 @@ def _build_litellm_metadata_for_ws(kwargs: dict) -> dict:
     return metadata
 
 
-_JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, object] | None)
+_JSON_OBJECT_ADAPTER: Final[TypeAdapter[dict[str, object] | None]] = TypeAdapter(dict[str, object] | None)
 
 
 def _deployment_reasoning_default(kwargs: Mapping[str, object]) -> Reasoning | dict[str, object] | None:
@@ -3051,7 +3446,7 @@ def _deployment_reasoning_default(kwargs: Mapping[str, object]) -> Reasoning | d
     return LiteLLMResponsesTransformationHandler().map_reasoning_effort(reasoning_effort)
 
 
-_RESPONSES_WS_ROUTING_HINT_KEYS: Final = frozenset({"input", "previous_response_id"})
+_RESPONSES_WS_ROUTING_HINT_KEYS: Final = frozenset({"generate", "input", "previous_response_id"})
 
 
 def _first_ws_frame_with_routed_input(first_message: str, routed_input: object) -> str:
@@ -3072,8 +3467,17 @@ def _first_ws_frame_with_routed_input(first_message: str, routed_input: object) 
     return json.dumps({**frame, "input": routed_input})
 
 
-def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) -> ResponsesWebSocketRequestDefaults:
-    default_reasoning: Final = _deployment_reasoning_default(kwargs)
+def _build_responses_websocket_request_defaults(
+    kwargs: Mapping[str, object], *, backend_drops_persistent: bool = False, backend_ignores_persistent: bool = False
+) -> ResponsesWebSocketRequestDefaults:
+    deployment_effort: Final = kwargs.get("reasoning_effort")
+    configures_persistent: Final = requests_persistent_reasoning(deployment_effort) and not backend_ignores_persistent
+    persistent: Final = (
+        _JSON_OBJECT_ADAPTER.validate_python(deployment_effort)
+        if configures_persistent and not backend_drops_persistent and not extra_body_sets_reasoning(kwargs)
+        else None
+    )
+    default_reasoning: Final = None if configures_persistent else _deployment_reasoning_default(kwargs)
     candidate_params: Final[dict[str, object]] = {
         **kwargs,
         **({"reasoning": default_reasoning} if default_reasoning is not None else {}),
@@ -3082,6 +3486,7 @@ def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) ->
     return ResponsesWebSocketRequestDefaults(
         fill_missing=MappingProxyType(dict(fill_missing)),
         overrides=MappingProxyType(_JSON_OBJECT_ADAPTER.validate_python(kwargs.get("extra_body")) or {}),
+        **({"shape_turn": partial(with_deployment_persistent_reasoning, persistent)} if persistent is not None else {}),
     )
 
 
@@ -3102,7 +3507,8 @@ async def _aresponses_websocket(
     turn_admission: "ResponsesWsTurnAdmission | None" = None,
     turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
     responses_ws_frame_guard: "ResponsesWsFrameGuard | None" = None,
-    **kwargs,
+    responses_ws_on_unfinished_turn: Callable[[], None] | None = None,
+    **kwargs: object,
 ) -> Exception | None:
     """
     Private function to handle the Responses API WebSocket mode.
@@ -3113,7 +3519,7 @@ async def _aresponses_websocket(
     ``BaseResponsesAPIConfig``, and hands off to
     ``BaseLLMHTTPHandler.async_responses_websocket``.
     """
-    litellm_logging_obj: Final[LiteLLMLoggingObj] = kwargs.get("litellm_logging_obj")
+    litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
     user: Final = kwargs.get("user", None)
     litellm_params: Final = GenericLiteLLMParams(**kwargs)
     litellm_params_dict: Final = {**get_litellm_params(**kwargs), CallTypes.aresponses_websocket.value: True}
@@ -3176,6 +3582,7 @@ async def _aresponses_websocket(
     remaining_kwargs: Final = {k: v for k, v in kwargs.items() if k not in _explicit_keys}
     deployment_kwargs: Final = {k: v for k, v in kwargs.items() if k not in _RESPONSES_WS_ROUTING_HINT_KEYS}
     first_message: Final = kwargs.get("first_message")
+    ignores_persistent: Final = _ignores_persistent_reasoning(responses_api_provider_config)
 
     return await base_llm_http_handler.async_responses_websocket(
         model=resolved_model,
@@ -3190,12 +3597,27 @@ async def _aresponses_websocket(
             if isinstance(first_message, str)
             else None
         ),
-        user_api_key_dict=kwargs.get("user_api_key_dict"),
+        user_api_key_dict=_user_api_key_auth_of(kwargs.get("user_api_key_dict")),
         litellm_metadata=_build_litellm_metadata_for_ws(kwargs),
         custom_llm_provider=_custom_llm_provider,
-        request_defaults=_build_responses_websocket_request_defaults(deployment_kwargs),
+        request_defaults=_build_responses_websocket_request_defaults(
+            deployment_kwargs,
+            backend_ignores_persistent=ignores_persistent,
+            backend_drops_persistent=not ignores_persistent
+            and _backend_drops_persistent_effort(
+                deployment_kwargs.get("reasoning_effort"),
+                model=resolved_model,
+                custom_llm_provider=_custom_llm_provider,
+                request_kwargs=deployment_kwargs,
+                api_base=resolved_api_base,
+                responses_config=responses_api_provider_config,
+                use_chat_completions_api=False,
+                deployment_model_info=deployment_kwargs.get("model_info"),
+            ),
+        ),
         turn_admission=turn_admission,
         turn_usage_recorder=turn_usage_recorder,
         frame_guard=responses_ws_frame_guard,
+        on_unfinished_turn=responses_ws_on_unfinished_turn,
         **remaining_kwargs,
     )

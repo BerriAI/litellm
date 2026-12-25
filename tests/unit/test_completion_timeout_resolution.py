@@ -11,7 +11,14 @@ from openai import Timeout as SDKTimeout
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")))
 
 import litellm
+from litellm.constants import (
+    COMPLETION_HTTP_FALLBACK_SECONDS,
+    DEFAULT_A2A_AGENT_TIMEOUT,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+)
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
 from litellm.main import _completion_supports_httpx_timeout
 from litellm.utils import supports_httpx_timeout
@@ -129,6 +136,168 @@ def test_fallback_600_when_no_global_timeout():
             stream_kind=StreamKind.NOT_STREAMED,
         )
         == 600.0
+    )
+
+
+@pytest.mark.parametrize("stream_kind", (StreamKind.NOT_STREAMED, StreamKind.LIVE, StreamKind.FAKED))
+def test_a2a_agent_called_as_a_model_gets_the_agent_timeout_when_none_is_configured(stream_kind: StreamKind) -> None:
+    assert (
+        CompletionTimeout.resolve(
+            None,
+            {},
+            "a2a",
+            global_timeout=None,
+            supports_httpx_timeout=supports_httpx_timeout,
+            stream_kind=stream_kind,
+        )
+        == DEFAULT_A2A_AGENT_TIMEOUT
+    )
+
+
+@pytest.mark.parametrize(
+    "model_timeout, kwargs, global_timeout, expected",
+    (
+        (5.0, {}, None, 5.0),
+        (None, {"timeout": 7.0}, None, 7.0),
+        (None, {"request_timeout": 9.0}, None, 9.0),
+        (None, {}, 11.0, 11.0),
+    ),
+    ids=("model", "request", "request_alias", "global"),
+)
+def test_a2a_agent_called_as_a_model_keeps_a_configured_timeout(
+    model_timeout: float | None, kwargs: dict[str, float], global_timeout: float | None, expected: float
+) -> None:
+    assert (
+        CompletionTimeout.resolve(
+            model_timeout,
+            kwargs,
+            "a2a",
+            global_timeout=global_timeout,
+            supports_httpx_timeout=supports_httpx_timeout,
+            stream_kind=StreamKind.LIVE,
+        )
+        == expected
+    )
+
+
+def test_a2a_agent_default_below_the_fallback_bounds_every_phase_of_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("litellm.litellm_core_utils.completion_timeout.DEFAULT_A2A_AGENT_TIMEOUT", 20.0)
+    assert CompletionTimeout.resolve(
+        None,
+        {},
+        "a2a",
+        global_timeout=None,
+        supports_httpx_timeout=_completion_supports_httpx_timeout,
+        stream_kind=StreamKind.LIVE,
+        transport=True,
+    ) == httpx.Timeout(20.0)
+
+
+@pytest.mark.parametrize(
+    "kwargs, stream_kind, expected",
+    (
+        ({"timeout": 1200.0}, StreamKind.NOT_STREAMED, 1200.0),
+        ({"stream_timeout": 1200.0}, StreamKind.LIVE, 1200.0),
+        (
+            {"stream_timeout": httpx.Timeout(30.0)},
+            StreamKind.FAKED,
+            httpx.Timeout(COMPLETION_HTTP_FALLBACK_SECONDS, read=DEFAULT_A2A_AGENT_TIMEOUT),
+        ),
+        (
+            {"stream_timeout": 900.0},
+            StreamKind.FAKED,
+            httpx.Timeout(900.0, read=max(900.0, DEFAULT_A2A_AGENT_TIMEOUT)),
+        ),
+    ),
+    ids=("request_above_fallback", "live_stream_above_fallback", "faked_stream_object", "faked_stream_number"),
+)
+def test_a2a_agent_called_as_a_model_connects_writes_and_pools_within_the_limits_any_provider_gets(
+    kwargs: dict[str, float | httpx.Timeout], stream_kind: StreamKind, expected: float | httpx.Timeout
+) -> None:
+    def transport_timeout(custom_llm_provider: str) -> float | httpx.Timeout:
+        return CompletionTimeout.resolve(
+            None,
+            kwargs,
+            custom_llm_provider,
+            global_timeout=None,
+            supports_httpx_timeout=_completion_supports_httpx_timeout,
+            stream_kind=stream_kind,
+            transport=True,
+        )
+
+    any_provider_limits: Final = httpx.Timeout(transport_timeout("groq"))
+    a2a_limits: Final = httpx.Timeout(transport_timeout("a2a"))
+    assert (transport_timeout("a2a"), a2a_limits.connect, a2a_limits.write, a2a_limits.pool) == (
+        expected,
+        any_provider_limits.connect,
+        any_provider_limits.write,
+        any_provider_limits.pool,
+    )
+
+
+def test_a2a_chat_completion_stream_waits_the_agent_timeout_only_between_reads_when_none_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "request_timeout", DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
+    request_timeouts: Final[list[object]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        request_timeouts.append(request.extensions["timeout"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"jsonrpc": "2.0", "id": "1", "result": {"kind": "status-update", "taskId": "t", '
+            b'"contextId": "c", "status": {"state": "completed"}, "final": true}}\n\n',
+        )
+
+    stream: Final = litellm.completion(
+        model="a2a/slow-agent",
+        api_base="http://slow-agent.invalid/",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+    )
+    list(stream)
+    assert request_timeouts == [
+        {
+            "connect": COMPLETION_HTTP_FALLBACK_SECONDS,
+            "read": DEFAULT_A2A_AGENT_TIMEOUT,
+            "write": COMPLETION_HTTP_FALLBACK_SECONDS,
+            "pool": COMPLETION_HTTP_FALLBACK_SECONDS,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a2a_chat_completion_stream_that_fails_reports_its_timeout_as_a_number_when_none_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "request_timeout", DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
+    logged_timeouts: Final[list[object]] = []
+
+    class TimeoutLogger(CustomLogger):
+        def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, dict[str, object]]) -> None:
+            logged_timeouts.append(kwargs["litellm_params"]["timeout"])
+
+    monkeypatch.setattr(litellm, "callbacks", [TimeoutLogger()])
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("agent host is down", request=request)
+
+    with pytest.raises(litellm.APIConnectionError) as raised:
+        await litellm.acompletion(
+            model="a2a/slow-agent",
+            api_base="http://slow-agent.invalid/",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(refuse)),
+        )
+
+    assert (logged_timeouts, getattr(raised.value, "timeout")) == (
+        [DEFAULT_A2A_AGENT_TIMEOUT],
+        DEFAULT_A2A_AGENT_TIMEOUT,
     )
 
 

@@ -1,8 +1,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from enum import Enum
-from typing import Annotated, Any, Final, Literal, TypeAlias
+from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import AfterValidator, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
 from typing_extensions import ReadOnly, TypedDict
@@ -10,20 +9,6 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm.types.llms.base import LiteLLMBaseModel
 
 RETRIEVAL_QUERY_PARAMS: Final = ("retrievalQuery", "retrieval_query")
-
-
-class SupportedVectorStoreIntegrations(str, Enum):
-    """Supported vector store integrations."""
-
-    BEDROCK = "bedrock"
-    RAGFLOW = "ragflow"
-
-
-class LiteLLM_VectorStoreConfig(TypedDict, total=False):
-    """Parameters for initializing a vector store on Litellm proxy config.yaml"""
-
-    vector_store_name: str
-    litellm_params: dict[str, Any] | None
 
 
 class LiteLLM_ManagedVectorStore(TypedDict, total=False):
@@ -42,7 +27,7 @@ class LiteLLM_ManagedVectorStore(TypedDict, total=False):
     litellm_credential_name: str | None
 
     # litellm_params
-    litellm_params: dict[str, Any] | None
+    litellm_params: dict[str, object] | None
 
     # access control fields
     team_id: str | None
@@ -215,24 +200,11 @@ class VectorStoreExpirationPolicy(TypedDict, total=False):
     days: int  # Number of days after anchor time that the vector store will expire
 
 
-class VectorStoreAutoChunkingStrategy(TypedDict, total=False):
-    """Auto chunking strategy configuration"""
-
-    type: Literal["auto"]  # Always "auto"
-
-
 class VectorStoreStaticChunkingStrategyConfig(TypedDict, total=False):
     """Static chunking strategy configuration"""
 
     max_chunk_size_tokens: int  # Maximum number of tokens per chunk
     chunk_overlap_tokens: int  # Number of tokens to overlap between chunks
-
-
-class VectorStoreStaticChunkingStrategy(TypedDict, total=False):
-    """Static chunking strategy"""
-
-    type: Literal["static"]  # Always "static"
-    static: VectorStoreStaticChunkingStrategyConfig
 
 
 class VectorStoreChunkingStrategy(TypedDict, total=False):
@@ -319,13 +291,6 @@ class IndexListResponse(LiteLLMBaseModel):
     data: tuple[LiteLLM_ManagedVectorStoreIndex, ...]
 
 
-class VectorStoreIndexType(str, Enum):
-    """Type of vector store index"""
-
-    READ = "read"
-    WRITE = "write"
-
-
 class VectorStoreIndexEndpoints(TypedDict):
     """Endpoints for vector store index"""
 
@@ -398,9 +363,9 @@ OpenAIVectorStoreFilter: TypeAlias = Annotated[
 class VectorStoreToolParams:
     """Parameters extracted from a file_search tool definition"""
 
-    filters: dict | None = None
+    filters: Mapping[str, object] | None = None
     max_num_results: int | None = None
-    ranking_options: dict | None = None
+    ranking_options: Mapping[str, object] | None = None
     rewrite_query: bool | None = None
 
     def to_dict(self) -> dict[str, object]:

@@ -15,6 +15,7 @@ import httpx
 from pydantic import ConfigDict, Field, JsonValue, StrictInt, TypeAdapter, ValidationError
 
 import litellm
+from litellm._internal_context import unsent_transform
 from litellm.caching.dual_cache import DualCache
 from litellm.exceptions import AuthenticationError, ServiceUnavailableError
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
@@ -34,6 +35,7 @@ from litellm.router_strategy.auto_router.baseline_request import (
     BASELINE_PARAMETERS,
     capture_baseline_parameters,
 )
+from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import GenericLiteLLMParams, LiteLLM_Params
 from litellm.types.utils import API_KEY_UPSTREAM_PARAMS, AdminApiKeySecretReference, ModelResponse
@@ -46,7 +48,8 @@ from litellm.utils import (
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _HEADERS: Final = TypeAdapter(dict[str, str])
 _MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
-_SYSTEM: Final = TypeAdapter(str | list[dict[str, JsonValue]] | None)
+_SystemPrompt: TypeAlias = str | list[dict[str, JsonValue]] | None
+_SYSTEM: Final[TypeAdapter[_SystemPrompt]] = TypeAdapter(str | list[dict[str, JsonValue]] | None)
 _counter: Final = AnthropicCountTokensHandler()
 
 
@@ -186,6 +189,8 @@ class _PlanRequest(_RequestOptions):
     output_config: Mapping[str, JsonValue] | None = None
     speed: Literal["fast", "standard"] | None = None
     service_tier: Literal["auto", "standard_only"] | None = None
+    resumption: Mapping[str, JsonValue] | None = None
+    server_timeout_minutes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -720,22 +725,24 @@ def prepare_native_baseline_body(request: Mapping[str, object], model: str) -> M
             tools=_MESSAGES.validate_python(owned.get("tools") or []),
         )
         drop_paths: Final = TypeAdapter(tuple[str, ...]).validate_python(owned.get("additional_drop_params") or ())
+        drop_params: Final = owned.get("drop_params") is True
         options: Final = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
             {**owned, "system": system},
             model=resolved_model,
             custom_llm_provider="anthropic",
-            drop_params=owned.get("drop_params") is True,
+            drop_params=drop_params,
             additional_drop_params=drop_paths,
         )
         filtered: Final = reduce(delete_nested_value, drop_paths, dict(options))
         config: Final = _BaselineAnthropicMessagesConfig()
-        body: Final = config.transform_anthropic_messages_request(
-            model=resolved_model,
-            messages=strip_provider_specific_fields_from_anthropic_messages(messages),
-            anthropic_messages_optional_request_params=filtered,
-            litellm_params=GenericLiteLLMParams(),
-            headers=config.finalize_messages_headers({}, dict(filtered), list(messages)),  # pyright: ignore[reportUnknownMemberType]  # the shared helper takes and returns bare dicts
-        )
+        with unsent_transform():
+            body: Final = config.transform_anthropic_messages_request(
+                model=resolved_model,
+                messages=strip_provider_specific_fields_from_anthropic_messages(messages),
+                anthropic_messages_optional_request_params=filtered,
+                litellm_params=GenericLiteLLMParams(drop_params=drop_params),
+                headers=config.finalize_messages_headers({}, dict(filtered), list(messages)),  # pyright: ignore[reportUnknownMemberType]  # the shared helper takes and returns bare dicts
+            )
         return MappingProxyType(_JSON_OBJECT.validate_python(body))
     except Exception:  # noqa: BLE001  # an unsupported hypothetical request is unavailable, never an inference failure
         return None
@@ -776,9 +783,18 @@ def _supported_provider_key(api_key: str) -> bool:
     return bool(api_key) and not is_anthropic_oauth_key(api_key)
 
 
+_PROMPT_NEUTRAL_BETAS: Final = frozenset({ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value})
+
+
+def _prompt_neutral_betas(value: str) -> bool:
+    """Whether every beta in the header only changes how the response is delivered, never the prompt's tokens or cache"""
+    betas: Final = frozenset(beta.strip() for beta in value.split(","))
+    return betas <= _PROMPT_NEUTRAL_BETAS
+
+
 def supported_prediction_headers(headers: Mapping[str, str]) -> bool:
     return all(
-        name.lower() != "anthropic-beta"
+        (name.lower() != "anthropic-beta" or _prompt_neutral_betas(value))
         and (name.lower() != "anthropic-version" or value == DEFAULT_ANTHROPIC_API_VERSION)
         for name, value in headers.items()
     )

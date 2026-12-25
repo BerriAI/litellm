@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import posixpath
+import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
@@ -60,6 +61,7 @@ from litellm.llms.base_llm.files.transformation import (
     BaseFilesConfig,
     LiteLLMLoggingObj,
 )
+from litellm.llms.bedrock.common_utils import bedrock_service_tier_name
 from litellm.llms.bedrock.web_identity_session_policy import BEDROCK_FILES_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -85,7 +87,6 @@ from ..common_utils import (
     deployment_model_info,
     merge_bedrock_aws_request_params,
     resolve_s3_encryption_key_id,
-    without_bedrock_native_output_opt_in,
 )
 
 S3_SIGNED_REQUEST_HEADERS_PARAM: Final = "_s3_signed_request_headers"
@@ -246,12 +247,6 @@ class _BedrockBatchRecord(TypedDict):
     modelInput: ReadOnly[Mapping[str, object]]
 
 
-class _S3UploadResponse(TypedDict, total=False):
-    Key: ReadOnly[str]
-    Bucket: ReadOnly[str]
-    ContentLength: ReadOnly[int]
-
-
 class _BedrockS3RequestParams(AwsAuthParams):
     """Typed view of the credential/region params the S3 GetObject path reads."""
 
@@ -393,15 +388,32 @@ class _BatchInputLine:
 _BATCH_RECORD_CONVERSION_ERRORS: Final = (
     AttributeError,
     LookupError,
+    NotImplementedError,
     TypeError,
     ValueError,
-    BadRequestError,
     AnthropicError,
+    httpx.HTTPError,
+    httpx.InvalidURL,
 )
 
 
-def _batch_line_error(line_number: int, problem: str) -> BedrockError:
-    return _client_error(f"Batch input file line {line_number} {problem}")
+def _batch_line_message(line_number: int, problem: str) -> str:
+    return f"Batch input file line {line_number} {problem}"
+
+
+def _batch_line_error(line_number: int, problem: str, model: str | None = None) -> BadRequestError:
+    message: Final = _batch_line_message(line_number, problem)
+    error: Final = BadRequestError(message=message, model=model, llm_provider="bedrock")
+    error.message = message
+    return error
+
+
+_ERROR_NAME_PREFIXES: Final = re.compile(r"^(?:litellm\.\w+: )+")
+
+
+def _conversion_problem(error: Exception) -> str:
+    reason: Final = _ERROR_NAME_PREFIXES.sub("", str(error))
+    return f"could not be converted to a Bedrock batch record: {reason}"
 
 
 class _S3MediaInBatchRecord(ValueError):
@@ -439,8 +451,6 @@ def _check_batch_record_service_tier(
 
 
 def _openai_format_batch_record_service_tier(value: object, model: str, drop_params: bool) -> Mapping[str, str]:
-    from litellm.llms.bedrock.chat.converse_transformation import bedrock_service_tier_name
-
     tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
     if tier in _OPENAI_FORMAT_INVOKE_SERVICE_TIERS:
         return MappingProxyType({"service_tier": tier})
@@ -461,7 +471,9 @@ def _load_batch_line(line_number: int, line: str) -> object:
     try:
         return _DECODED_JSON.validate_python(json.loads(line))
     except json.JSONDecodeError as e:
-        raise _batch_line_error(line_number, f"is not valid JSON: {e.msg} at column {e.colno}") from e
+        raise _batch_line_error(
+            line_number, f"is not valid JSON: {e.msg.removesuffix(' at')} at column {e.colno}"
+        ) from e
     except (ValueError, RecursionError) as e:
         raise _batch_line_error(line_number, f"could not be parsed: {e}") from e
 
@@ -683,11 +695,11 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         headers: MutableMapping[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: MutableMapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         result: Final[dict[str, object]] = {}
         result.update(headers)
         signed_headers: Final = litellm_params.pop(S3_SIGNED_REQUEST_HEADERS_PARAM, None)
@@ -803,11 +815,11 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         return optional_params
 
     # Providers whose InvokeModel body uses the Converse API format
@@ -1155,21 +1167,20 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
 
         # --- Anthropic: use existing AmazonAnthropicClaudeConfig ---
         if provider == LlmProviders.ANTHROPIC:
+            from litellm.llms.anthropic.chat.transformation import without_malformed_thinking_blocks
             from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
                 AmazonAnthropicClaudeConfig,
             )
 
             _check_batch_record_service_tier(requested_service_tier, model, drop_params)
             config: Final = AmazonAnthropicClaudeConfig()
-            litellm_params: Final = without_bedrock_native_output_opt_in(
-                {
-                    "model_info": {
-                        "supports_native_structured_output": bedrock_batch_record_takes_native_output(
-                            _invoke_route_model(model), optional_params.get("response_format"), model_info
-                        )
-                    }
+            litellm_params: Final = {
+                "model_info": {
+                    "supports_native_structured_output": bedrock_batch_record_takes_native_output(
+                        _invoke_route_model(model), optional_params.get("response_format"), model_info
+                    )
                 }
-            )
+            }
             mapped_params = get_optional_params(
                 model=_invoke_route_model(model),
                 custom_llm_provider="bedrock",
@@ -1194,7 +1205,9 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
             )
             return config.transform_request(
                 model=model,
-                messages=messages,
+                messages=[without_malformed_thinking_blocks(message) for message in messages]
+                if drop_params
+                else messages,
                 optional_params={
                     k: v for k, v in mapped_params.items() if k not in _MAPPED_PARAMS_THE_REQUEST_HANDLER_STRIPS
                 },
@@ -1321,11 +1334,12 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 idx, batch_input_line.record, target_model, model_info, deployment_drop_params=deployment_drop_params
             )
         except _S3MediaInBatchRecord as e:
-            raise _batch_line_error(batch_input_line.line_number, str(e)) from e
+            raise _batch_line_error(batch_input_line.line_number, str(e), target_model) from e
+        except BadRequestError as e:
+            e.message = _batch_line_message(batch_input_line.line_number, _conversion_problem(e))
+            raise
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
-            raise _batch_line_error(
-                batch_input_line.line_number, f"could not be converted to a Bedrock batch record: {e}"
-            ) from e
+            raise _batch_line_error(batch_input_line.line_number, _conversion_problem(e), target_model) from e
 
     def _transform_openai_batch_record(
         self,
@@ -1381,9 +1395,9 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         self,
         model: str,
         create_file_data: CreateFileRequest,
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: dict[str, object],
-    ) -> bytes | str | dict:
+    ) -> bytes | str | dict[str, object]:
         """
         Transform file request and return a pre-signed request for S3.
         This keeps the HTTP handler clean by doing all the signing here.
@@ -1468,9 +1482,9 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         self,
         content: str,
         api_base: str,
-        optional_params: dict,
+        optional_params: dict[str, object],
         s3_encryption_key_id: str | None = None,
-    ) -> tuple[dict, str]:
+    ) -> tuple[dict[str, object], str]:
         """
         Sign S3 PUT request using the same proven logic as S3Logger.
         Reuses the exact pattern from litellm/integrations/s3_v2.py
@@ -1619,7 +1633,9 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
             object="file",
         )
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | Headers
+    ) -> BaseLLMException:
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
 
     def transform_retrieve_file_request(
@@ -1894,7 +1910,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        litellm_params: dict,
+        litellm_params: Mapping[str, object],
     ) -> HttpxBinaryResponseContent:
         if raw_response.status_code >= 400:
             raise BedrockError(
@@ -1910,24 +1926,6 @@ class BedrockJsonlFilesTransformation:
     """
     Transforms OpenAI /v1/files/* requests to Bedrock S3 file uploads for batch processing
     """
-
-    def transform_openai_file_content_to_bedrock_file_content(
-        self, openai_file_content: FileTypes | None = None
-    ) -> tuple[str, str]:
-        """
-        Transforms OpenAI FileContentRequest to Bedrock S3 file format
-        """
-
-        if openai_file_content is None:
-            raise ValueError("contents of file are None")
-        # Read the content of the file
-        file_content: Final = self._get_content_from_openai_file(openai_file_content)
-
-        batch_input_lines: Final = _parse_batch_jsonl(file_content)
-        bedrock_jsonl_content: Final = BedrockFilesConfig().transform_batch_input_lines(batch_input_lines)
-        bedrock_jsonl_string: Final = "\n".join(json.dumps(item) for item in bedrock_jsonl_content)
-        first_model: Final = batch_input_lines[0].record.get("body", {}).get("model", "") if batch_input_lines else ""
-        return bedrock_jsonl_string, _batch_s3_object_name(first_model)
 
     def _get_content_from_openai_file(self, openai_file_content: FileTypes) -> str:
         """
@@ -1961,26 +1959,3 @@ class BedrockJsonlFilesTransformation:
             content = file_content.read()
 
         return _decode_batch_input(content)
-
-    def transform_s3_bucket_response_to_openai_file_object(
-        self, create_file_data: CreateFileRequest, s3_upload_response: _S3UploadResponse
-    ) -> OpenAIFileObject:
-        """
-        Transforms S3 Bucket upload file response to OpenAI FileObject
-        """
-        # S3 response typically contains ETag, key, etc.
-        object_key: Final = s3_upload_response.get("Key", "")
-        bucket_name: Final = s3_upload_response.get("Bucket", "")
-
-        # Extract filename from object key
-        filename: Final = object_key.split("/")[-1] if "/" in object_key else object_key
-
-        return OpenAIFileObject(
-            purpose=create_file_data.get("purpose", "batch"),
-            id=f"s3://{bucket_name}/{object_key}",
-            filename=filename,
-            created_at=int(time.time()),  # Current timestamp
-            status="uploaded",
-            bytes=s3_upload_response.get("ContentLength", 0),
-            object="file",
-        )

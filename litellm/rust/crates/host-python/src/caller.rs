@@ -6,11 +6,11 @@ use pyo3::prelude::*;
 use crate::Error;
 use crate::handle::Suspension;
 
-pub(crate) type Answer = PyResult<Py<PyAny>>;
+pub(crate) type PythonResult = PyResult<Py<PyAny>>;
 
 pub(crate) struct Yielded {
     pub(crate) suspension: Suspension,
-    pub(crate) reply: Reply<Answer>,
+    pub(crate) reply: Reply<PythonResult>,
 }
 
 /// Hands suspensions to the Python caller and receives its answers.
@@ -26,7 +26,7 @@ impl PythonCaller {
     }
 
     /// Asks the caller to await Python work and return its value or exception.
-    pub(crate) async fn await_python(&self, awaitable: Py<PyAny>) -> Answer {
+    pub(crate) async fn await_python(&self, awaitable: Py<PyAny>) -> PythonResult {
         self.suspend(Suspension::Await(awaitable)).await
     }
 
@@ -40,6 +40,13 @@ impl PythonCaller {
         self.stream_boundary(Suspension::StreamChunk(chunk)).await
     }
 
+    #[cfg(unix)]
+    /// Hands the caller the socket the rest of the stream is written to, and waits until the
+    /// caller has read it to its end or closed it.
+    pub(crate) async fn pipe_stream(&self, socket: Py<PyAny>) -> PythonResult {
+        self.suspend(Suspension::StreamPipe(socket)).await
+    }
+
     /// Maps stream demand to continuation and any error to detachment.
     async fn stream_boundary(&self, suspension: Suspension) -> ControlFlow<()> {
         match self.suspend(suspension).await {
@@ -49,9 +56,9 @@ impl PythonCaller {
     }
 
     /// Yields a suspension with its reply handle and waits for the answer.
-    async fn suspend(&self, suspension: Suspension) -> Answer {
+    async fn suspend(&self, suspension: Suspension) -> PythonResult {
         match self.co.yield_(|reply| Yielded { suspension, reply }).await {
-            Ok(answer) => answer,
+            Ok(result) => result,
             Err(Abandoned) => Err(Error::MissingState.into()),
         }
     }

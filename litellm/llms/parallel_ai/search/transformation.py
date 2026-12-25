@@ -12,13 +12,13 @@ import httpx
 from pydantic import ConfigDict
 from typing_extensions import ReadOnly
 
+from litellm.cost.search.providers.parallel_ai import PARALLEL_AI_USAGE_PARAM
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.search.transformation import (
     BaseSearchConfig,
     SearchResponse,
     SearchResult,
 )
-from litellm.llms.parallel_ai.search.cost_calculator import PARALLEL_AI_USAGE_PARAM
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -91,6 +91,9 @@ class ParallelAISearchConfig(BaseSearchConfig):
     def ui_friendly_name() -> str:
         return "Parallel AI"
 
+    def domain_filter_params(self) -> frozenset[str]:
+        return frozenset(("search_domain_filter", "include_domains", "exclude_domains"))
+
     def supports_rich_search_input(self) -> bool:
         # The v1 search API takes `objective` + multiple `search_queries`
         # natively; sending both is the documented best practice.
@@ -98,11 +101,11 @@ class ParallelAISearchConfig(BaseSearchConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
         **kwargs: object,
-    ) -> dict:
+    ) -> dict[str, object]:
         resolved_api_key: Final = self.resolve_server_api_key(
             caller_api_key=api_key,
             caller_api_base=api_base,

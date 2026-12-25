@@ -43,8 +43,10 @@ import pytest
 from botocore.session import get_session
 from pydantic import TypeAdapter
 
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.sqs import SQSLogger
 from litellm.llms.aws_polly.text_to_speech.transformation import AWSPollyTextToSpeechConfig
+from litellm.llms.bedrock.application_inference_profile import ApplicationInferenceProfileLookup
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.batches.transformation import BedrockBatchesConfig
 from litellm.llms.bedrock.chat.converse_handler import BedrockConverseLLM
@@ -459,8 +461,21 @@ def _bedrock_knowledge_base_ingestion() -> BedrockRAGIngestion:
     )
 
 
+def _application_inference_profile_lookup() -> ApplicationInferenceProfileLookup:
+    return ApplicationInferenceProfileLookup(
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a5md7k8bk571",
+        "us-east-1",
+        {},
+        HTTPHandler(),
+        "https://bedrock.us-east-1.amazonaws.com",
+        None,
+    )
+
+
 def _bedrock_model_lister() -> BedrockModelLister:
-    return BedrockModelLister(deployment={"aws_region_name": "us-east-1"}, client=HTTPHandler())
+    return BedrockModelLister(
+        deployment={"aws_region_name": "us-east-1"}, client=HTTPHandler(), endpoint_failures=InMemoryCache()
+    )
 
 
 def _s3_vectors_ingestion() -> S3VectorsRAGIngestion:
@@ -534,6 +549,10 @@ _CALLER_ROUTE_ACTIONS: Final[MappingProxyType[str, _CallerAndActions]] = Mapping
         "bedrock model listing": (
             _bedrock_model_lister,
             ("bedrock:ListFoundationModels", "bedrock:ListInferenceProfiles"),
+        ),
+        "bedrock application inference profile lookup": (
+            _application_inference_profile_lookup,
+            ("bedrock:GetInferenceProfile",),
         ),
         "bedrock knowledge base ingestion": (
             _bedrock_knowledge_base_ingestion,
