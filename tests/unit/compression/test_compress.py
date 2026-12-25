@@ -28,6 +28,7 @@ from tests.unit.conftest import write_cost_map_field
 
 _COMPRESSED_STUB_KEY: Final = TypeAdapter(str)
 _TOOL_RESULT_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
+_MAPPING: Final = TypeAdapter(dict[str, object])
 
 
 def _stub_key(tool_result_stub: object) -> str:
@@ -475,7 +476,7 @@ def test_without_retrieval_a_left_out_message_with_no_text_is_sent_whole() -> No
     assert result["messages"][2] != messages[2]
 
 
-def test_without_retrieval_a_left_out_message_says_its_image_was_removed() -> None:
+def test_without_retrieval_a_left_out_image_stays_until_the_request_could_overflow() -> None:
     floor_plan: Final = {
         "role": "user",
         "content": [
@@ -491,6 +492,35 @@ def test_without_retrieval_a_left_out_message_says_its_image_was_removed() -> No
         {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
     ]
 
+    def sent_floor_plan(stub_results_past_tokens: int | None) -> object:
+        result: Final = compress(
+            messages,
+            model="gpt-4o",
+            call_type=CallTypes.anthropic_messages,
+            compression_trigger=1000,
+            compression_target=300,
+            retrieval_available=False,
+            stub_results_past_tokens=stub_results_past_tokens,
+        )
+        assert result["messages"][2] != messages[2]
+        return result["messages"][0]
+
+    assert sent_floor_plan(None) == floor_plan
+    past_threshold: Final = _COMPRESSED_STUB_KEY.validate_python(_MAPPING.validate_python(sent_floor_plan(1000))["content"])
+    assert past_threshold.startswith("Here is the floor plan.")
+    assert NON_TEXT_REMOVED_NOTE in past_threshold
+
+
+def test_past_the_stub_threshold_without_retrieval_tool_results_become_notes_with_nothing_to_read_back() -> None:
+    weather_call, weather_result = _tool_exchange("toolu_1", "get_weather", "Humidity 81 percent.\n" * 300)
+    messages: Final = [
+        {"role": "user", "content": "Check the weather."},
+        weather_call,
+        weather_result,
+        {"role": "assistant", "content": "The humidity is 81 percent."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
     result: Final = compress(
         messages,
         model="gpt-4o",
@@ -498,11 +528,16 @@ def test_without_retrieval_a_left_out_message_says_its_image_was_removed() -> No
         compression_trigger=1000,
         compression_target=300,
         retrieval_available=False,
+        stub_results_past_tokens=1000,
     )
 
-    sent: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][0]["content"])
-    assert sent.startswith("Here is the floor plan.")
-    assert NON_TEXT_REMOVED_NOTE in sent
+    sent_result: Final = _COMPRESSED_STUB_KEY.validate_python(
+        _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
+    )
+    assert result["messages"][1] == weather_call
+    assert "Humidity 81 percent." not in sent_result
+    assert "litellm_content_retrieve" not in sent_result
+    assert (result["cache"], result["tools"]) == ({}, [])
 
 
 def test_a_truncated_message_can_be_read_back_in_full() -> None:
@@ -566,7 +601,7 @@ def test_a_request_past_the_read_back_threshold_stubs_image_results_too() -> Non
         {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
     ]
 
-    def sent_screenshot(read_back_past_tokens: int | None) -> object:
+    def sent_screenshot(stub_results_past_tokens: int | None) -> object:
         result: Final = compress(
             messages,
             model="gpt-4o",
@@ -574,7 +609,7 @@ def test_a_request_past_the_read_back_threshold_stubs_image_results_too() -> Non
             compression_trigger=1000,
             compression_target=300,
             retrieval_available=False,
-            read_back_past_tokens=read_back_past_tokens,
+            stub_results_past_tokens=stub_results_past_tokens,
         )
         return _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
 
@@ -607,7 +642,7 @@ def test_past_the_read_back_threshold_an_image_result_keeps_its_text() -> None:
         compression_trigger=1000,
         compression_target=300,
         retrieval_available=False,
-        read_back_past_tokens=1000,
+        stub_results_past_tokens=1000,
     )
 
     sent: Final = _TOOL_RESULT_BLOCKS.validate_python(

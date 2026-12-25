@@ -982,9 +982,7 @@ async def test_a_custom_named_deployment_is_compressed_like_the_base_model_it_na
 
 
 @pytest.mark.asyncio
-async def test_a_bridged_request_on_an_unmapped_model_falls_back_to_stubs_once_it_could_overflow_a_typical_window() -> (
-    None
-):
+async def test_a_bridged_request_on_an_unmapped_model_drops_results_once_it_could_overflow_a_typical_window() -> None:
     logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
     huge_report: Final = "Wind gusts reach 47 km/h from the north-northwest.\n" * 7000
     session: Final = [
@@ -1001,21 +999,21 @@ async def test_a_bridged_request_on_an_unmapped_model_falls_back_to_stubs_once_i
     assert sent is not None
     sent_result: Final = _MESSAGES.validate_python(_MESSAGES.validate_python(sent["messages"])[2]["content"])[0]
     assert sent_result["content"] != huge_report
-    assert any(tool.get("name") == "litellm_content_retrieve" for tool in _MESSAGES.validate_python(sent["tools"]))
+    assert "tools" not in sent
 
 
 @pytest.mark.asyncio
-async def test_a_bridged_request_whole_exchanges_would_overflow_falls_back_to_stubs() -> None:
+async def test_a_bridged_request_whole_exchanges_would_overflow_drops_results_without_offering_read_back() -> None:
     sent_result, offers_retrieval = await _left_out_weather_result(
         {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": 1200}}
     )
 
-    assert offers_retrieval is True
+    assert offers_retrieval is False
     assert sent_result != _WEATHER_REPORT
 
 
 @pytest.mark.asyncio
-async def test_a_bridged_request_past_half_its_window_falls_back_to_stubs() -> None:
+async def test_a_bridged_request_past_half_its_window_drops_results_without_offering_read_back() -> None:
     whole: Final = compress(
         list(_LONG_SESSION),
         model="openai/gpt-5.5",
@@ -1030,5 +1028,5 @@ async def test_a_bridged_request_past_half_its_window_falls_back_to_stubs() -> N
         {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": window_the_local_count_fills_60_percent_of}}
     )
 
-    assert offers_retrieval is True
+    assert offers_retrieval is False
     assert sent_result != _WEATHER_REPORT

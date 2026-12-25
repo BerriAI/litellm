@@ -100,7 +100,19 @@ def stub_tool_result_text(content: str, key: str) -> str:
     )
 
 
-NON_TEXT_REMOVED_NOTE: Final = "[An image, file, or other part of this message that was not text was removed.]"
+def dropped_tool_result_text(content: str) -> str:
+    """
+    Stub for a tool result the model already read and nothing can read back, so it knows the result existed.
+    """
+    line_count: Final = content.count("\n") + 1
+    return (
+        f"[Compressed after you read it: this tool result had {line_count} lines and is no longer in the conversation.]"
+    )
+
+
+NON_TEXT_REMOVED_NOTE: Final = (
+    "[Compressed after you read it: a part of this message that was not text, such as an image, is no longer here.]"
+)
 
 
 def _shortened_text(content: str, max_tokens: int) -> str:

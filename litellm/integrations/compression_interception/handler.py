@@ -90,7 +90,7 @@ def _read_back_breaks_thinking(model: str, kwargs: Mapping[str, object], binds_t
     return AnthropicModelInfo.will_think(resolved_model, provider, kwargs)
 
 
-def _read_back_past_tokens(model: str, model_info: Mapping[str, object]) -> int:
+def _stub_results_past_tokens(model: str, model_info: Mapping[str, object]) -> int:
     deployment_limit: Final = model_info.get("max_input_tokens")
     limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
     return int((_ASSUMED_CONTEXT_WINDOW if limit is None else limit) * _COUNTED_SHARE_OF_CONTEXT_WINDOW)
@@ -236,7 +236,7 @@ class CompressionInterceptionLogger(CustomLogger):
             base_model=base_model if isinstance(base_model, str) else None,
             thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
             retrieval_available=retrieval_available,
-            read_back_past_tokens=_read_back_past_tokens(catalog_model, model_info),
+            stub_results_past_tokens=_stub_results_past_tokens(catalog_model, model_info),
         )
 
         cache: Final = compressed.get("cache", {})
