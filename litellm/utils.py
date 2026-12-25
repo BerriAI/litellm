@@ -11626,6 +11626,15 @@ class ProviderConfigManager:
         return None
 
     @staticmethod
+    def _get_cohere_rerank_config(
+        api_base: str | None,
+        present_version_params: list[str],  # mutable-ok: mirrors dispatch signature
+    ) -> BaseRerankConfig:
+        if should_use_cohere_v1_client(api_base, present_version_params):
+            return litellm.CohereRerankConfig()
+        return litellm.CohereRerankV2Config()
+
+    @staticmethod
     def get_provider_rerank_config(
         model: str,
         provider: LlmProviders,
@@ -11633,11 +11642,7 @@ class ProviderConfigManager:
         present_version_params: list[str],  # mutable-ok: mirrors dispatch signature
     ) -> BaseRerankConfig:
         if litellm.LlmProviders.COHERE == provider or litellm.LlmProviders.COHERE_CHAT == provider:
-            return (
-                litellm.CohereRerankConfig()
-                if should_use_cohere_v1_client(api_base, present_version_params)
-                else litellm.CohereRerankV2Config()
-            )
+            return ProviderConfigManager._get_cohere_rerank_config(api_base, present_version_params)
         elif litellm.LlmProviders.AZURE_AI == provider:
             return litellm.AzureAIRerankConfig()
         elif litellm.LlmProviders.INFINITY == provider:
@@ -11648,8 +11653,11 @@ class ProviderConfigManager:
                 if provider == litellm.LlmProviders.SCALEWAY
                 else litellm.JinaAIRerankConfig()
             )
-        elif litellm.LlmProviders.HOSTED_VLLM == provider:
-            return litellm.HostedVLLMRerankConfig()
+        elif provider in (litellm.LlmProviders.HOSTED_VLLM, litellm.LlmProviders.DOCKER_MODEL_RUNNER):
+            return {
+                litellm.LlmProviders.HOSTED_VLLM: litellm.HostedVLLMRerankConfig(),
+                litellm.LlmProviders.DOCKER_MODEL_RUNNER: litellm.DockerModelRunnerRerankConfig(),
+            }[provider]
         elif litellm.LlmProviders.HUGGINGFACE == provider:
             return litellm.HuggingFaceRerankConfig()
         elif litellm.LlmProviders.DEEPINFRA == provider:
@@ -11682,8 +11690,6 @@ class ProviderConfigManager:
             )
 
             return get_dashscope_family_rerank_config(provider.value)
-        elif litellm.LlmProviders.DOCKER_MODEL_RUNNER == provider:
-            return litellm.DockerModelRunnerRerankConfig()
         return litellm.CohereRerankConfig()
 
     @staticmethod

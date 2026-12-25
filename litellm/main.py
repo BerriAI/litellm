@@ -6517,12 +6517,16 @@ def embedding(
                 aembedding=aembedding,
             )
         elif custom_llm_provider in ("hosted_vllm", "docker_model_runner"):
-            provider_env_prefix: Final = custom_llm_provider.upper()
-            api_base = api_base or litellm.api_base or get_secret_str(f"{provider_env_prefix}_API_BASE")
+            provider_env_prefix: Final = custom_llm_provider.upper()  # pyright: ignore[reportUnusedVariable]  # used below
+            api_base = (  # pyright: ignore[reportUnusedVariable]  # used by the embedding call
+                api_base or litellm.api_base or get_secret_str(f"{provider_env_prefix}_API_BASE")
+            )
 
             # set API KEY
             if api_key is None:
-                api_key = litellm.api_key or get_secret_str(f"{provider_env_prefix}_API_KEY")
+                api_key = (  # pyright: ignore[reportUnusedVariable]  # used by the embedding call
+                    litellm.api_key or get_secret_str(f"{provider_env_prefix}_API_KEY")
+                )
 
             response = base_llm_http_handler.embedding(
                 model=model,
