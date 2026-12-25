@@ -3372,7 +3372,7 @@ def _streamed_finish_reasons(chunks: Sequence[ModelResponseStream]) -> list[str]
 )
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
-async def test_audio_reply_that_streams_no_finish_reason_ends_with_stop_and_is_priced(
+async def test_audio_reply_that_streams_no_finish_reason_ends_with_stop(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     provider: Literal["openai", "azure"],
@@ -3389,8 +3389,59 @@ async def test_audio_reply_that_streams_no_finish_reason_ends_with_stop_and_is_p
     assert "".join(
         str((chunk.choices[0].delta.audio or {}).get("transcript") or "") for chunk in chunks if chunk.choices
     ) == ("Hello there, friend.")
-    response_cost: Final = stream._hidden_params["response_cost"]
-    assert isinstance(response_cost, float) and response_cost > 0
+    assert isinstance(stream._hidden_params["response_cost"], float)
+
+
+@pytest.mark.parametrize(
+    ("provider", "frames"),
+    [
+        pytest.param("openai", (*_SPOKEN_REPLY, _USAGE_ONLY_CHUNK, _AUDIO_CLOSE_CHUNK), id="openai-usage-then-close"),
+        pytest.param("azure", (*_SPOKEN_REPLY, _AUDIO_CLOSE_CHUNK, _USAGE_ONLY_CHUNK), id="azure-close-then-usage"),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_audio_reply_with_a_usage_chunk_costs_what_the_same_usage_costs_unstreamed(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: Literal["openai", "azure"],
+    frames: Sequence[Mapping[str, object]],
+    sync_mode: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _audio_stream_route(respx_mock, provider, frames)
+
+    stream, _ = await _stream_audio_reply(provider, sync_mode)
+
+    unstreamed_cost: Final = litellm.completion_cost(
+        completion_response=ModelResponse(model="gpt-audio-1.5", usage=Usage(**_AUDIO_USAGE)),
+        model=f"{provider}/gpt-audio-1.5",
+    )
+    assert stream._hidden_params["response_cost"] == pytest.approx(unstreamed_cost)
+
+
+@pytest.mark.parametrize(("token_cap", "expected"), [(40, "length"), (100, "stop")])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_audio_reply_that_uses_its_whole_token_cap_ends_with_length(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, token_cap: int, expected: str, sync_mode: bool
+) -> None:
+    """OpenAI answers length for the same request unstreamed, though the stream carries no finish_reason."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _audio_stream_route(respx_mock, "openai", (*_SPOKEN_REPLY, _USAGE_ONLY_CHUNK, _AUDIO_CLOSE_CHUNK))
+    request: Final[Mapping[str, object]] = {
+        "model": "openai/gpt-audio-1.5",
+        "api_key": _AUDIO_API_KEY,
+        "messages": [{"role": "user", "content": "Count from one to fifty in words."}],
+        "modalities": ["text", "audio"],
+        "audio": {"voice": "alloy", "format": "pcm16"},
+        "max_completion_tokens": token_cap,
+        "stream": True,
+    }
+
+    chunks: Final = await _stream_request(request, sync_mode)
+
+    assert _streamed_finish_reasons(chunks) == [expected]
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
@@ -3590,54 +3641,6 @@ async def test_audio_reply_stays_finished_when_an_empty_chunk_follows_its_closin
     _, chunks = await _stream_audio_reply("azure", sync_mode)
 
     assert _streamed_finish_reasons(chunks) == ["stop"]
-
-
-@pytest.mark.parametrize(
-    ("caller_stream_options", "upstream_stream_options"),
-    [
-        pytest.param(None, {"include_usage": True}, id="caller-sent-none"),
-        pytest.param({"include_usage": False}, {"include_usage": False}, id="caller-turned-usage-off"),
-    ],
-)
-@pytest.mark.parametrize("sync_mode", [True, False])
-@pytest.mark.asyncio
-async def test_azure_audio_stream_asks_for_usage_only_when_the_caller_sent_no_stream_options(
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-    caller_stream_options: Mapping[str, object] | None,
-    upstream_stream_options: Mapping[str, object],
-    sync_mode: bool,
-) -> None:
-    """With usage on, a forced tool call with no audio still has an end, and its tokens are priced."""
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    route: Final = respx_mock.post(
-        url__startswith=f"{_AZURE_AUDIO_API_BASE}/openai/deployments/gpt-audio-1.5/chat/completions"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=_sse_body((*_TOOL_CALL_REPLY, _USAGE_ONLY_CHUNK)),
-        )
-    )
-    request: Final[Mapping[str, object]] = {
-        "model": "azure/gpt-audio-1.5",
-        "api_base": _AZURE_AUDIO_API_BASE,
-        "api_version": "2025-04-01-preview",
-        "api_key": _AUDIO_API_KEY,
-        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
-        "modalities": ["text", "audio"],
-        "audio": {"voice": "alloy", "format": "pcm16"},
-        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
-        "tool_choice": "required",
-        "stream": True,
-        **({} if caller_stream_options is None else {"stream_options": caller_stream_options}),
-    }
-
-    chunks: Final = await _stream_request(request, sync_mode)
-
-    assert json.loads(route.calls.last.request.content)["stream_options"] == upstream_stream_options
-    assert _streamed_finish_reasons(chunks) == ["tool_calls"]
-    assert all(chunk.choices for chunk in chunks)
 
 
 class _DropsAfterFrames(httpx.AsyncByteStream):

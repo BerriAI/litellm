@@ -2887,7 +2887,7 @@ class CustomStreamWrapper:
             or self.received_finish_reasons.get(model_response.choices[0].index)
             or self.intermittent_finish_reason
         )
-        sent_finish_reason: Final = _finish_reason or "stop"
+        sent_finish_reason: Final = _finish_reason or self._unreported_finish_reason()
         keeps_sent_finish_reason: Final = self._is_registered_custom_provider()
         mapped_finish_reason: Final = (
             sent_finish_reason if keeps_sent_finish_reason else map_finish_reason(sent_finish_reason)
@@ -2908,6 +2908,18 @@ class CustomStreamWrapper:
         if close_tag is not None:
             model_response.choices[0].delta.content = close_tag
         return model_response
+
+    def _unreported_finish_reason(self) -> str:
+        return "length" if self.received_end_of_response and self._reached_requested_token_cap() else "stop"
+
+    def _reached_requested_token_cap(self) -> bool:
+        params: Final = as_str_mapping(getattr(self.logging_obj, "optional_params", None))
+        cap: Final = (params.get("max_completion_tokens") or params.get("max_tokens")) if params is not None else None
+        usage: Final = next(
+            (found for chunk in reversed(self.chunks) if (found := chunk_usage(chunk)) is not None), None
+        )
+        completion_tokens: Final = attribute_or_none(usage, "completion_tokens")
+        return isinstance(cap, int) and isinstance(completion_tokens, int) and completion_tokens >= cap
 
     def _should_fail_on_clean_eof(self) -> bool:
         return (
