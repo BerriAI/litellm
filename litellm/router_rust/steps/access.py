@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
+from litellm.exceptions import PermissionDeniedError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import (
     get_request_team_id,
@@ -22,6 +23,12 @@ if TYPE_CHECKING:
 
 _NAMES: Final = TypeAdapter(tuple[object, ...])
 MODEL_ACCESS_DENIED_TYPE: Final = "key_model_access_denied"
+
+
+class ModelLimitsRefusal(PermissionDeniedError):
+    """The router's refusal of a pick the caller's model limits leave no deployment of the model for."""
+
+
 _SCOPES: Final = TypeAdapter(tuple[tuple[str, ...], ...])
 
 
@@ -170,7 +177,7 @@ def selection_refusal(step: Mapping[str, object], model: str, request: Mapping[s
     if kind == "no_permitted_deployments":
         import httpx
 
-        return litellm_exceptions.PermissionDeniedError(
+        return ModelLimitsRefusal(
             message=f"The model limits on this request allow none of the deployments of model '{named}'.",
             model=named,
             llm_provider="",
@@ -191,7 +198,4 @@ def selection_refusal(step: Mapping[str, object], model: str, request: Mapping[s
 
 
 def is_model_access_refusal(error: BaseException) -> bool:
-    """A pick the caller's model limits refused: no fallback entry would change it, so it names none."""
-    import litellm.exceptions as litellm_exceptions
-
-    return isinstance(error, litellm_exceptions.PermissionDeniedError) and error.type == MODEL_ACCESS_DENIED_TYPE
+    return isinstance(error, ModelLimitsRefusal)

@@ -6669,7 +6669,7 @@ class _Driver:
     def _explanation(self, primary: BaseException, model: str, failed_hop: BaseException | None = None) -> str:
         """What ``async_function_with_fallbacks_common_utils`` appends to the error it re-raises
         under ``expose_router_debug_in_errors``, from the resolved settings and what the call did."""
-        if _answered_without_an_image(primary) or is_model_access_refusal(primary):
+        if _answered_without_an_image(primary):
             return ""
         import litellm.exceptions as litellm_exceptions
         from litellm.router_utils.fallback_event_handlers import (
@@ -6714,7 +6714,11 @@ class _Driver:
         group: Final[Sequence[object] | None] = (
             found if found is not None or generic is None else _as_list(_as_list(fallbacks)[generic]["*"])  # pyright: ignore[reportIndexIssue, reportCallIssue, reportArgumentType, reportUnknownArgumentType]  # the entry the lookup matched
         )
-        return format_no_fallback_group_message(lookup, _as_list(fallbacks)) if group is None else outcome(group)  # pyright: ignore[reportArgumentType]  # the fallbacks config shape
+        if group is not None:
+            return outcome(group)
+        if is_model_access_refusal(primary):
+            return ""
+        return format_no_fallback_group_message(lookup, _as_list(fallbacks))  # pyright: ignore[reportArgumentType]  # the fallbacks config shape
 
     def _fallback_detail(self, primary: BaseException, failed_hop: BaseException | None = None) -> str:
         """``run_async_fallback`` raises its last hop's error, or the primary's when no hop ran."""

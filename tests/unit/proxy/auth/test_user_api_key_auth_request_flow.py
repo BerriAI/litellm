@@ -5050,17 +5050,7 @@ async def _routed_after_centralized_checks(user_api_key_cache: UserApiKeyCache, 
     return {deployment["model_info"]["id"] for deployment in healthy}
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("team_id", "key_models"),
-    [
-        pytest.param(None, [], id="personal-key-whose-owner-is-limited"),
-        pytest.param("t1", ["gpub"], id="team-key-naming-the-model"),
-    ],
-)
-async def test_a_request_naming_no_model_still_carries_the_team_and_owner_lists(
-    team_id: str | None, key_models: list[str]
-) -> None:
+async def _model_less_caller(team_id: str | None, key_models: list[str]) -> tuple[UserApiKeyCache, UserAPIKeyAuth]:
     user_api_key_cache: Final = UserApiKeyCache()
     await user_api_key_cache.async_set_cache(
         key=AuthObject.team("t1"),
@@ -5077,11 +5067,46 @@ async def test_a_request_naming_no_model_still_carries_the_team_and_owner_lists(
         value=LiteLLM_UserTable(user_id="u1", models=["G"] if team_id is None else []),
         model_type=LiteLLM_UserTable,
     )
-    token: Final = UserAPIKeyAuth(api_key="sk-test", token="hashed", models=key_models, team_id=team_id, user_id="u1")
+    return user_api_key_cache, UserAPIKeyAuth(
+        api_key="sk-test", token="hashed", models=key_models, team_id=team_id, user_id="u1"
+    )
+
+
+_MODEL_LESS_CALLERS: Final = [
+    pytest.param(None, [], id="personal-key-whose-owner-is-limited"),
+    pytest.param("t1", ["gpub"], id="team-key-naming-the-model"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("team_id", "key_models"), _MODEL_LESS_CALLERS)
+async def test_the_per_key_health_listing_carries_the_team_and_owner_lists(
+    team_id: str | None, key_models: list[str]
+) -> None:
+    user_api_key_cache, token = await _model_less_caller(team_id, key_models)
 
     await _run_centralized_checks(user_api_key_cache, token, _grouped_gpub_router(), "/health", {})
 
     assert {frozenset(scope) for scope in token.model_scopes} == {frozenset({"G"})}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("team_id", "key_models"), _MODEL_LESS_CALLERS)
+@pytest.mark.parametrize(
+    "route", ["/v1/responses/resp_abc", "/v1/responses/resp_abc/input_items", "/v1/containers/cntr_abc"]
+)
+async def test_a_request_naming_no_model_still_reaches_a_deployment_it_pins_outside_the_group(
+    team_id: str | None, key_models: list[str], route: str
+) -> None:
+    user_api_key_cache, token = await _model_less_caller(team_id, key_models)
+    router: Final = _grouped_gpub_router()
+
+    await _run_centralized_checks(user_api_key_cache, token, router, route, {})
+    pinned: Final = await router.select(
+        "open", {"model": "open", "metadata": {"user_api_key_auth": token}}, kind="pick"
+    )
+
+    assert pinned["model_info"]["id"] == "open"
 
 
 @pytest.mark.asyncio

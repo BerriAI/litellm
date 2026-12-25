@@ -1481,6 +1481,7 @@ async def _deployments_key_may_reach(
     user_api_key_dict: UserAPIKeyAuth,
     owner: LiteLLM_UserTable | None,
     llm_router: Router | None,
+    caller_is_admin: bool,
 ) -> _ReachableDeployments:
     candidate_names: Final = (await _names_any_limit_grants(user_api_key_dict, owner)).union(
         _alias_names_caller_may_request(aliases, llm_router),
@@ -1510,7 +1511,8 @@ async def _deployments_key_may_reach(
     within_limits: Final = _ids_of(
         deployment
         for deployment in llm_model_list
-        if _deployment_id(deployment) in served_ids and limits.reach(deployment, user_api_key_dict.team_id)
+        if _deployment_id(deployment) in served_ids
+        and (caller_is_admin or limits.reach(deployment, user_api_key_dict.team_id))
     )
     return _ReachableDeployments(within_limits, groups)
 
@@ -1767,9 +1769,7 @@ async def health_endpoint(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"error": "Model list not initialized"},
             )
-        restrict_to_allowed_models: Final = (
-            not is_admin or not _key_models_unrestricted(user_api_key_dict) or bool(user_api_key_dict.model_scopes)
-        )
+        restrict_to_allowed_models: Final = not is_admin or not _key_models_unrestricted(user_api_key_dict)
         aliases: Final = await _caller_aliases(user_api_key_dict) if restrict_to_allowed_models else None
         reachable: Final = (
             await _deployments_key_may_reach(
@@ -1778,6 +1778,7 @@ async def health_endpoint(
                 user_api_key_dict,
                 await _key_owner(user_api_key_dict),
                 llm_router,
+                is_admin,
             )
             if aliases is not None
             else _NOTHING_REACHABLE

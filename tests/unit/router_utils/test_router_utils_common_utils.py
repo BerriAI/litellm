@@ -633,6 +633,15 @@ def _disjoint_groups_router(fallbacks: list[dict[str, list[str]]] | None = None)
                 "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-3", "mock_response": "solo"},
                 "model_info": {"id": "solo"},
             },
+            {
+                "model_name": "broken",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "key-4",
+                    "mock_response": "litellm.InternalServerError",
+                },
+                "model_info": {"id": "broken"},
+            },
         ]
     )
 
@@ -664,6 +673,50 @@ async def test_a_model_limits_refusal_names_no_fallback_to_configure() -> None:
         )
 
     assert "fallback" not in refused.value.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_a_model_limits_refusal_whose_fallback_fails_says_the_fallback_failed() -> None:
+    with pytest.raises(litellm.PermissionDeniedError) as refused:
+        await _disjoint_groups_router().acompletion(
+            model="inter",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"user_api_key_auth": _auth_held_to(("G",), key_models=["H"])},
+            fallbacks=["broken"],
+        )
+
+    assert "model limits" in refused.value.message
+    assert "also failed" in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_model_access_refusal_keeps_the_fallback_hint() -> None:
+    import httpx
+
+    upstream: Final = litellm.PermissionDeniedError(
+        message="upstream refused",
+        llm_provider="openai",
+        model="gpt-6.3-astra",
+        response=httpx.Response(status_code=403, request=httpx.Request("POST", "https://litellm.invalid")),
+        body={"type": "key_model_access_denied", "param": "model"},
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "upstream",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-1"},
+                "model_info": {"id": "upstream"},
+            },
+        ],
+        fallbacks=[{"solo": ["upstream"]}],
+    )
+
+    with pytest.raises(litellm.PermissionDeniedError) as refused:
+        await router.acompletion(
+            model="upstream", messages=[{"role": "user", "content": "hi"}], mock_response=upstream
+        )
+
+    assert "Add a fallbacks entry" in refused.value.message
 
 
 @pytest.mark.asyncio

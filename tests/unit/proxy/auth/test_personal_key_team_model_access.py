@@ -61,6 +61,7 @@ _TEAMS: Final[Mapping[str, LiteLLM_TeamTableCachedObj]] = {
     ),
     "team-billing-b": LiteLLM_TeamTableCachedObj(team_id="team-billing-b", models=["shared"], max_budget=10, spend=3),
     "team-g": LiteLLM_TeamTableCachedObj(team_id="team-g", models=["G"]),
+    "team-gpub": LiteLLM_TeamTableCachedObj(team_id="team-gpub", models=["gpub"]),
     "team-h": LiteLLM_TeamTableCachedObj(team_id="team-h", models=["H"]),
 }
 
@@ -865,6 +866,9 @@ async def test_dashboard_spend_row_and_budget_use_the_same_granting_team(
     await release_budget_reservation(billed.budget_reservation)
 
 
+_NO_OWN_MODELS: Final = ["no-default-models"]
+
+
 def _grouped_router() -> litellm.Router:
     def deployment(name: str, model_id: str, groups: list[str]) -> dict[str, object]:
         return {
@@ -885,20 +889,50 @@ def _grouped_router() -> litellm.Router:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("owner_teams", "model", "expected"),
+    ("owner_models", "owner_teams", "member_models", "model", "expected"),
     [
-        pytest.param(["team-g", "team-open"], "gpub", {"gpub-g", "gpub-open"}, id="a-group-and-every-model"),
-        pytest.param(["team-g", "team-h"], "inter", {"inter-g", "inter-h"}, id="two-groups"),
-        pytest.param(["team-g"], "gpub", {"gpub-g"}, id="one-group"),
+        pytest.param(
+            _NO_OWN_MODELS, ["team-g", "team-open"], {}, "gpub", {"gpub-g", "gpub-open"}, id="a-group-and-every-model"
+        ),
+        pytest.param(_NO_OWN_MODELS, ["team-g", "team-h"], {}, "inter", {"inter-g", "inter-h"}, id="two-groups"),
+        pytest.param(_NO_OWN_MODELS, ["team-g"], {}, "gpub", {"gpub-g"}, id="one-group"),
+        pytest.param(
+            _NO_OWN_MODELS,
+            ["team-gpub"],
+            {"team-gpub": ["G"]},
+            "gpub",
+            {"gpub-g"},
+            id="team-naming-the-model-member-in-a-group",
+        ),
+        pytest.param(
+            _NO_OWN_MODELS, ["team-g"], {"team-g": ["G", "H"]}, "gpub", {"gpub-g"}, id="team-group-member-in-two-groups"
+        ),
+        pytest.param(["G"], ["team-g"], {}, "gpub", {"gpub-g"}, id="owner-list-naming-a-group"),
+        pytest.param(["gpub"], ["team-g"], {}, "gpub", {"gpub-g", "gpub-open"}, id="owner-list-naming-the-model"),
     ],
 )
 async def test_a_dashboard_session_routes_within_every_team_of_its_owner_not_its_billing_team(
-    monkeypatch: pytest.MonkeyPatch, teams: None, owner_teams: list[str], model: str, expected: set[str]
+    monkeypatch: pytest.MonkeyPatch,
+    teams: None,
+    owner_models: list[str],
+    owner_teams: list[str],
+    member_models: Mapping[str, list[str]],
+    model: str,
+    expected: set[str],
 ) -> None:
+    from litellm.proxy._types import LiteLLM_BudgetTable, LiteLLM_TeamMembership
+
+    async def _membership(user_id: str, team_id: str, **_: object) -> LiteLLM_TeamMembership | None:
+        allowed: Final = member_models.get(team_id)
+        if allowed is None:
+            return None
+        return LiteLLM_TeamMembership(
+            user_id=user_id, team_id=team_id, litellm_budget_table=LiteLLM_BudgetTable(allowed_models=allowed)
+        )
+
+    monkeypatch.setattr(auth_checks, "get_team_membership", _membership)
     router: Final = _grouped_router()
-    _billing_database(
-        monkeypatch, LiteLLM_UserTable(user_id="u1", models=["no-default-models"], teams=owner_teams), router
-    )
+    _billing_database(monkeypatch, LiteLLM_UserTable(user_id="u1", models=owner_models, teams=owner_teams), router)
     token: Final = UserAPIKeyAuth(
         api_key="dashboard-key", user_id="u1", team_id=UI_TEAM_ID, user_role=LitellmUserRoles.INTERNAL_USER
     )

@@ -1344,6 +1344,9 @@ def user_model_limit_applies(valid_token: UserAPIKeyAuth | None, team_object: Li
     )
 
 
+_MODEL_LESS_SCOPE_ROUTES: Final = frozenset({"/health"})
+
+
 def _non_empty_scopes(*scopes: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     return tuple(scope for scope in scopes if scope)
 
@@ -1549,7 +1552,7 @@ async def common_checks(
             )
             if _model and team_object
             else await team_list_scope(team_object, prisma_client, user_api_key_cache, proxy_logging_obj)
-            if team_object
+            if team_object and route in _MODEL_LESS_SCOPE_ROUTES
             else ()
         )
 
@@ -1742,7 +1745,9 @@ async def common_checks(
                 tuple(project_object.models) if project_object is not None else (),
                 (
                     user_models(user_object)
-                    if user_object is not None and user_model_limit_applies(valid_token, team_object)
+                    if user_object is not None
+                    and (bool(_model) or route in _MODEL_LESS_SCOPE_ROUTES)
+                    and user_model_limit_applies(valid_token, team_object)
                     else ()
                 ),
             )
@@ -6705,6 +6710,23 @@ async def _team_grants_personal_key_model(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
 ) -> bool:
+    grant: Final = await _personal_key_team_grant(
+        model, team_object, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+    )
+    return grant is not None
+
+
+async def _personal_key_team_grant(
+    model: str,
+    team_object: LiteLLM_TeamTableCachedObj,
+    valid_token: UserAPIKeyAuth,
+    llm_router: RegistryReader | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> tuple[str, ...] | None:
+    """The member list the team holds a model it grants to (empty when it holds none), or None when it does not
+    grant the model."""
     key_model_aliases: Final = key_model_aliases_for_auth_check(valid_token)
     try:
         await can_team_access_model(
@@ -6714,7 +6736,7 @@ async def _team_grants_personal_key_model(
             key_model_aliases=key_model_aliases,
             prisma_client=prisma_client,
         )
-        await _check_team_member_model_access(
+        member_models: Final = await team_member_model_scope(
             model=model,
             team_object=team_object,
             valid_token=valid_token,
@@ -6724,22 +6746,24 @@ async def _team_grants_personal_key_model(
             proxy_logging_obj=proxy_logging_obj,
             key_model_aliases=key_model_aliases,
         )
-        if _is_dashboard_session(valid_token):
-            return prisma_client is not None and await _personal_key_team_within_budget(
+        within_budget: Final = not _is_dashboard_session(valid_token) or (
+            prisma_client is not None
+            and await _personal_key_team_within_budget(
                 team=team_object,
                 valid_token=valid_token,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
             )
+        )
     except ProxyException:
-        return False
+        return None
     except Exception as e:  # noqa: BLE001  # fail closed: a team check that errors grants nothing
         verbose_proxy_logger.warning(
             "Personal key team model access: team=%s check failed, granting nothing: %s", team_object.team_id, e
         )
-        return False
-    return True
+        return None
+    return member_models if within_budget else None
 
 
 async def _loaded_teams_allow_model(
@@ -6751,24 +6775,53 @@ async def _loaded_teams_allow_model(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
 ) -> bool:
+    grants: Final = await _loaded_team_grants(
+        model, teams, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+    )
+    return bool(grants)
+
+
+async def _loaded_team_grants(
+    model: str,
+    teams: tuple[LiteLLM_TeamTableCachedObj | None, ...],
+    valid_token: UserAPIKeyAuth,
+    llm_router: RegistryReader | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> tuple[tuple[LiteLLM_TeamTableCachedObj, tuple[str, ...]], ...]:
+    """Each loaded team that grants ``model``, with the member list it holds the model to."""
     loaded: Final = tuple(team for team in teams if team is not None)
-    if not loaded:
-        return False
     grants: Final = await asyncio.gather(
         *(
-            _team_grants_personal_key_model(
-                model=model,
-                team_object=team,
-                valid_token=valid_token,
-                llm_router=llm_router,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
+            _personal_key_team_grant(
+                model, team, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
             )
             for team in loaded
         )
     )
-    return any(grants)
+    return tuple((team, grant) for team, grant in zip(loaded, grants, strict=True) if grant is not None)
+
+
+def _reaches_wholly(models: Sequence[str], model: str) -> bool:
+    return (
+        not models
+        or model in models
+        or any(name in _EVERY_MODEL for name in models)
+        or model_matches_any_wildcard_pattern_in_list(model, models)
+    )
+
+
+def _team_effective_models(model: str, team_models: tuple[str, ...], member_models: tuple[str, ...]) -> tuple[str, ...]:
+    """The list a team that grants ``model`` holds the caller to once its member limit applies too."""
+    if not member_models:
+        return team_models
+    if _reaches_wholly(team_models, model):
+        return member_models
+    if _reaches_wholly(member_models, model):
+        return team_models
+    shared: Final = tuple(name for name in team_models if name in member_models)
+    return shared or team_models
 
 
 async def _personal_key_listing_teams(
@@ -7140,8 +7193,11 @@ async def personal_key_teams_model_scope(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
 ) -> tuple[str, ...]:
-    """``can_personal_key_call_model_via_teams``, returning the combined model list of the owner's teams as one
-    routing scope: none when the owner's own grant admitted the model or a team reaches every model."""
+    """``can_personal_key_call_model_via_teams``, returning as one routing scope the combined lists the owner's
+    teams that grant the model hold it to, each team's list narrowed by its member limit, and the owner's own list
+    when that admitted the model: none when any of those reaches the model wholly."""
+    from litellm.proxy.auth.resolvers.grants import user_models
+
     requested_models: Final = (model,) if isinstance(model, str) else tuple(model)
     teams: Final = (
         await _load_personal_key_teams(
@@ -7154,18 +7210,29 @@ async def personal_key_teams_model_scope(
         if user_object is not None
         else ()
     )
-    for requested_model in requested_models:
-        if _dashboard_user_grants_model(requested_model, valid_token, user_object, llm_router):
-            continue
-        if user_object is None or not await _loaded_teams_allow_model(
-            model=requested_model,
-            teams=teams,
-            valid_token=valid_token,
-            llm_router=llm_router,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-        ):
+    owner_admitted: Final = tuple(
+        requested_model
+        for requested_model in requested_models
+        if _dashboard_user_grants_model(requested_model, valid_token, user_object, llm_router)
+    )
+    team_grants: Final = [
+        (
+            requested_model,
+            await _loaded_team_grants(
+                requested_model,
+                teams,
+                valid_token,
+                llm_router,
+                prisma_client,
+                user_api_key_cache,
+                proxy_logging_obj,
+            ),
+        )
+        for requested_model in requested_models
+        if requested_model not in owner_admitted
+    ]
+    for requested_model, grants in team_grants:
+        if user_object is None or not grants:
             raise ModelAccessDeniedProxyException(
                 message=model_access_denied_client_message(model=requested_model),
                 internal_message=(
@@ -7177,18 +7244,27 @@ async def personal_key_teams_model_scope(
                 param="model",
                 code=status.HTTP_403_FORBIDDEN,
             )
-    if any(_dashboard_user_grants_model(name, valid_token, user_object, llm_router) for name in requested_models):
-        return ()
-    team_lists: Final = await asyncio.gather(
-        *(
-            team_list_scope(team, prisma_client, user_api_key_cache, proxy_logging_obj)
-            for team in teams
-            if team is not None
+    owner_models: Final = user_models(user_object) if user_object is not None else ()
+    granting: Final = tuple(
+        chain.from_iterable(
+            ((requested_model, team, member) for team, member in grants) for requested_model, grants in team_grants
         )
     )
-    if not team_lists or not all(team_lists):
+    effective: Final = [
+        (
+            requested_model,
+            _team_effective_models(
+                requested_model,
+                await team_list_scope(team, prisma_client, user_api_key_cache, proxy_logging_obj),
+                member,
+            ),
+        )
+        for requested_model, team, member in granting
+    ]
+    paths: Final = (*((requested_model, owner_models) for requested_model in owner_admitted), *effective)
+    if not paths or any(_reaches_wholly(models, requested_model) for requested_model, models in paths):
         return ()
-    return tuple(sorted(frozenset(chain.from_iterable(team_lists))))
+    return tuple(sorted(frozenset(chain.from_iterable(models for _, models in paths))))
 
 
 def _search_tool_names_from_object_permission(
