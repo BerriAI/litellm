@@ -79,7 +79,7 @@ def test_vertex_gemini_edit_size_reaches_request(size: str, model: str) -> None:
         {},
     )
     request: Final = TypeAdapter(dict[str, JsonValue]).validate_json(TypeAdapter(str).validate_python(payload))
-    expected: Final = map_openai_size_to_gemini_image_config(size, model) or {}
+    expected: Final = map_openai_size_to_gemini_image_config(size, model, drop_params=False) or {}
     assert request["generationConfig"] == {
         "responseModalities": ["IMAGE"],
         **({"imageConfig": expected} if expected else {}),
