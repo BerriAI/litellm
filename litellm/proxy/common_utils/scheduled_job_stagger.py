@@ -252,31 +252,6 @@ def _offset_for(
     )
 
 
-def stagger_trigger(
-    *,
-    job_id: str,
-    trigger: Trigger,
-    period_seconds: int | None,
-    settings: ScheduledJobStaggerSettings,
-    identity: str | None = None,
-) -> Trigger:
-    """
-    The trigger a job should carry, shifted by its own share of the window.
-
-    For a job registered against an already-running scheduler, which the startup sweep cannot
-    reach: every job carries a ``next_run_time`` by then, so re-running the sweep would treat
-    them all as self-anchored and change nothing.
-    """
-    offset: Final = _offset_for(
-        job_id=job_id,
-        period_seconds=period_seconds,
-        staggerable=True,
-        settings=settings,
-        identity=identity or resolve_stagger_identity(settings.identity),
-    )
-    return trigger if offset == 0 else _OffsetTrigger(trigger, timedelta(seconds=offset))
-
-
 def apply_scheduled_job_stagger(
     *,
     scheduler: JobScheduler,

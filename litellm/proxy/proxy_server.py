@@ -39,7 +39,7 @@ from collections.abc import (
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import chain
-from types import MappingProxyType, TracebackType, UnionType
+from types import MappingProxyType, TracebackType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -56,7 +56,6 @@ from typing import (
     Union,
     cast,
     get_args,
-    get_origin,
     get_type_hints,
     overload,
 )
@@ -142,7 +141,6 @@ from litellm.litellm_core_utils.token_counter import (
     offload_token_count,
     sends_function_tools,
 )
-from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     HUGGING_FACE_SOURCE,
     KimiK3Encodings,
@@ -678,11 +676,12 @@ from litellm.proxy.common_utils.model_listing_utils import (
     claude_code_view_ids,
     configured_descriptions,
     configured_display_names,
-    dispatch,
     dispatched_model,
+    dispatcher,
     label_entries,
-    team_alias_lookup_id,
+    team_alias_lookup,
     unlisted_alias_targets,
+    without_aliases_chat_cannot_finish,
 )
 from litellm.proxy.common_utils.openai_endpoint_utils import (
     remove_sensitive_info_from_deployment,
@@ -3378,35 +3377,6 @@ last_anthropic_beta_headers_reload = None
 ### DB WRITER ###
 db_writer_client: AsyncHTTPHandler | None = None
 ### logger ###
-
-
-def _resolve_typed_dict_type(typ: object):
-    """Resolve the actual TypedDict class from a potentially wrapped type."""
-    from typing_extensions import _TypedDictMeta
-
-    origin: Final[object] = get_origin(typ)
-    if origin is Union or origin is UnionType:  # Check if it's a Union (like Optional)
-        union_args: Final[tuple[object, ...]] = get_args(typ)
-        for arg in union_args:
-            if isinstance(arg, _TypedDictMeta):
-                return arg
-    elif isinstance(typ, type) and isinstance(typ, dict):
-        return typ
-    return None
-
-
-def _resolve_pydantic_type(typ: object) -> list:
-    """Resolve the actual TypedDict class from a potentially wrapped type."""
-    origin: Final[object] = get_origin(typ)
-    typs: Final = []
-    if origin is Union or origin is UnionType:  # Check if it's a Union (like Optional)
-        union_args: Final[tuple[object, ...]] = get_args(typ)
-        for arg in union_args:
-            if arg is not None and "NoneType" not in str(arg):
-                typs.append(arg)
-    elif isinstance(typ, type) and isinstance(typ, BaseModel):
-        return [typ]
-    return typs
 
 
 def load_from_azure_key_vault(use_azure_key_vault: bool = False):
@@ -11564,17 +11534,6 @@ async def initialize(
         pass
 
 
-# for streaming
-def data_generator(response):
-    verbose_proxy_logger.debug("inside generator")
-    for chunk in response:
-        verbose_proxy_logger.debug("returned chunk: %s", chunk)
-        try:
-            yield f"data: {json.dumps(chunk.dict())}\n\n"
-        except Exception:
-            yield f"data: {json.dumps(chunk)}\n\n"
-
-
 def _get_client_requested_model_for_streaming(request_data: dict[str, object]) -> str:
     """
     Prefer the original client-requested model (pre-alias mapping) when available.
@@ -14354,6 +14313,20 @@ def _listed_model_info(
     return model_info
 
 
+def _row_listed_as(row: "ModelInfoResponse", response_id: str) -> "ModelInfoResponse":
+    return {**copy.deepcopy(row), "id": response_id}
+
+
+def _listed_rows(
+    entries: Sequence[tuple[str, str]], include_metadata: bool, fallback_type: str | None, team_id: str | None
+) -> "tuple[ModelInfoResponse, ...]":
+    rows_by_lookup_id: Final = {
+        lookup_id: _listed_model_info(lookup_id, lookup_id, include_metadata, fallback_type, team_id)
+        for lookup_id in dict.fromkeys(lookup_id for _, lookup_id in entries)
+    }
+    return tuple(_row_listed_as(rows_by_lookup_id[lookup_id], response_id) for response_id, lookup_id in entries)
+
+
 async def _key_model_listing(
     user_api_key_dict: UserAPIKeyAuth,
     caller_aliases: CallerAliases,
@@ -14383,7 +14356,7 @@ async def _key_model_listing(
         return_wildcard_routes=include_wildcard_routes,
         user_api_key_cache=user_api_key_cache,
         healthy_only=healthy_only,
-        served_model=partial(dispatch, aliases=caller_aliases),
+        served_model=dispatcher(caller_aliases),
     )
     names: Final = (*available.names, *(name for name in offered_model_names if name not in available.names))
     excluded: Final = hidden_names | undiscoverable_model_names(
@@ -14401,7 +14374,7 @@ async def _key_model_listing(
         available.team_alias_targets,
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
-    alias_lookup_id: Final = partial(team_alias_lookup_id, aliases=caller_aliases, entries=listed_entries)
+    alias_lookup_id: Final = team_alias_lookup(caller_aliases, listed_entries)
     entries: Final = available.described_by_served_models(
         (
             entry
@@ -14411,18 +14384,14 @@ async def _key_model_listing(
                 _describable_model_groups(
                     listed_entries, hidden_names, user_api_key_dict, team_id, verdict.kept_alias_targets
                 ),
+                ClaudeCodeRoutingNames(llm_router, team_id or user_api_key_dict.team_id),
             )
             if entry[0] not in verdict.hid
         ),
         alias_lookup_id,
     )
     return _KeyModelListing(
-        rows=tuple(
-            _listed_model_info(
-                response_id, lookup_id, include_metadata, fallback_type, team_id or user_api_key_dict.team_id
-            )
-            for response_id, lookup_id in entries
-        ),
+        rows=_listed_rows(entries, include_metadata, fallback_type, team_id or user_api_key_dict.team_id),
         entries=entries,
         labels=label_entries(available.described_by_served_models(listed_entries, alias_lookup_id), entries),
     )
@@ -14768,7 +14737,7 @@ async def model_info(
         user_api_key_cache=user_api_key_cache,
         healthy_only=healthy_only,
         include_undiscoverable=True,
-        served_model=partial(dispatch, aliases=caller_aliases),
+        served_model=dispatcher(caller_aliases),
     )
     all_models = list(available.names)
 
@@ -14808,9 +14777,7 @@ async def model_info(
     aliased_model_id: Final = (
         None
         if model_id in verdict.hid
-        else available.lookup_id_of(
-            model_id, partial(team_alias_lookup_id, aliases=caller_aliases, entries=listed_entries)
-        )
+        else available.lookup_id_of(model_id, team_alias_lookup(caller_aliases, listed_entries))
         or alias_target(
             model_id,
             caller_aliases,
@@ -18268,7 +18235,7 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
-            falls_back_to_estimate=isinstance(provider_counter, BedrockTokenCounter)
+            falls_back_to_estimate=_count_model_counter(settings) is None
             and is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
@@ -18554,6 +18521,8 @@ def _check_if_model_is_team_model(models: list[DeploymentTypedDict], user_row: _
     Check if model is a team model
 
     Check if user is a member of the team that the model belongs to
+
+    Returns copies, since the listing enriches its rows in place and the registry's own rows must stay as stored
     """
 
     user_team_models: Final[list[dict]] = []
@@ -18562,7 +18531,7 @@ def _check_if_model_is_team_model(models: list[DeploymentTypedDict], user_row: _
 
         if model_team_id is not None:
             if model_team_id in user_row.teams:
-                user_team_models.append(cast(dict, model))
+                user_team_models.append(cast(dict, copy.deepcopy(model)))
 
     return user_team_models
 
@@ -19029,9 +18998,18 @@ def _enrich_model_info_with_litellm_data(
         "supports_bedrock_native_structured_output_by_default": litellm_model_info.get(
             "supports_bedrock_native_structured_output_by_default"
         ),
+        "bedrock_supports_native_structured_output_by_default_v2": None,
     }
+    deployment_native_output: Final = model_info.get("supports_bedrock_native_structured_output")
     capable_model_info: Final = (
-        {**merged_model_info, "supports_native_structured_output": native_structured_output_support(native_output_info)}
+        {
+            **merged_model_info,
+            "supports_native_structured_output": (
+                deployment_native_output
+                if isinstance(deployment_native_output, bool)
+                else native_structured_output_support(native_output_info)
+            ),
+        }
         if "supports_native_structured_output" in merged_model_info
         and "supports_native_structured_output" not in stamped_model_info
         else merged_model_info
@@ -21316,7 +21294,7 @@ async def model_group_info(
             only_model_access_groups=False,
             return_wildcard_routes=False,
             user_api_key_cache=user_api_key_cache,
-            served_model=partial(dispatch, aliases=caller_aliases),
+            served_model=dispatcher(caller_aliases),
         )
     )
     all_models_str: Final = available.names
@@ -21375,13 +21353,12 @@ async def model_group_info(
                 _describable_model_groups(
                     kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
                 ),
+                ClaudeCodeRoutingNames(llm_router, requested_team_id or user_api_key_dict.team_id),
             )
             if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
         ),
-        partial(
-            team_alias_lookup_id,
-            aliases=caller_aliases,
-            entries=TeamModelNameTranslator.public_name_entries(listed_group_names, internal_to_public),
+        team_alias_lookup(
+            caller_aliases, TeamModelNameTranslator.public_name_entries(listed_group_names, internal_to_public)
         ),
     )
     lookup_ids: Final = tuple(dict.fromkeys(lookup_id for _, lookup_id in requested_entries))
@@ -21428,12 +21405,16 @@ def _listing_with_aliases_to_unpaused_models(
     unpaused_public_entries: Sequence[tuple[str, str]],
     aliases: CallerAliases,
     deployed: Container[str],
+    routable: Container[str],
 ) -> tuple[tuple[str, str], ...]:
-    described: Final = alias_listing_entries(unpaused_public_entries, aliases, deployed)
+    described: Final = alias_listing_entries(unpaused_public_entries, aliases, deployed, routable)
     lookup_by_name: Final = MappingProxyType(dict(described))
     shown_names: Final = frozenset(name for name, _ in (*listed_entries, *unpaused_public_entries))
     return (
-        *((name, lookup_by_name.get(name, lookup_id)) for name, lookup_id in listed_entries),
+        *(
+            (name, lookup_by_name.get(name, lookup_id))
+            for name, lookup_id in without_aliases_chat_cannot_finish(listed_entries, aliases, deployed, routable)
+        ),
         *(entry for entry in described if entry[0] not in shown_names),
     )
 
@@ -22436,7 +22417,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     tx_manager: Final[_InvitationAcceptTxManager] = prisma_client.db.tx()
     async with tx_manager as tx:
         updated_count: Final = await tx.litellm_invitationlink.update_many(
-            where={"id": data.invitation_link, "is_accepted": False},
+            where={"id": data.invitation_link, "is_accepted": False, "expires_at": invite_obj.expires_at},
             data={
                 "is_accepted": True,
                 "updated_at": current_time,

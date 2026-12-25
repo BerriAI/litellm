@@ -1,15 +1,5 @@
 from typing import TypedDict
 
-from litellm.types.integrations.custom_logger import StandardCustomLoggerInitParams
-
-
-class DatadogCostManagementInitParams(StandardCustomLoggerInitParams):
-    """
-    Init params for Datadog Cost Management
-    """
-
-    cost_tag_keys: list[str] | None = None
-
 
 class DatadogFOCUSCostEntry(TypedDict):
     """

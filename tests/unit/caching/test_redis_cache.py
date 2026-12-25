@@ -920,6 +920,72 @@ async def test_a_call_that_cannot_trip_the_breaker_still_probes_it_closed_once_r
 
 
 @pytest.mark.asyncio
+async def test_a_call_that_cannot_trip_the_breaker_clears_the_failure_streak_when_it_succeeds():
+    from litellm.caching.redis_cache import _run_without_tripping_breaker
+
+    health: Final = _health()
+
+    async def answers() -> str:
+        return "in_progress"
+
+    for _ in range(_THRESHOLD - 1):
+        health.breaker.record_failure(False)
+    assert await _run_without_tripping_breaker(health, "op", answers) == "in_progress"
+    health.breaker.record_failure(False)
+
+    assert health.breaker.state == "closed"
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_cannot_trip_the_breaker_does_not_open_it_by_failing():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import _run_without_tripping_breaker
+
+    health: Final = _health()
+
+    async def redis_is_down() -> str:
+        raise RedisConnectionError("redis unreachable")
+
+    for _ in range(_THRESHOLD + 1):
+        with pytest.raises(RedisConnectionError):
+            await _run_without_tripping_breaker(health, "op", redis_is_down)
+
+    assert health.breaker.state == "closed"
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_fails_after_another_caller_opened_the_breaker_delays_the_recovery_probe():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import _run_without_tripping_breaker
+
+    recovery_timeout: Final = 0.5
+    health: Final = _health(recovery_timeout=recovery_timeout)
+    in_flight: Final = asyncio.Event()
+    breaker_opened: Final = asyncio.Event()
+
+    async def fails_after_the_breaker_opened() -> str:
+        in_flight.set()
+        await asyncio.wait_for(breaker_opened.wait(), timeout=5)
+        await asyncio.sleep(recovery_timeout * 0.8)
+        raise RedisConnectionError("redis unreachable")
+
+    call: Final = asyncio.create_task(_run_without_tripping_breaker(health, "op", fails_after_the_breaker_opened))
+    await asyncio.wait_for(in_flight.wait(), timeout=5)
+    for _ in range(_THRESHOLD):
+        health.breaker.record_failure(False)
+    breaker_opened.set()
+    with pytest.raises(RedisConnectionError):
+        await call
+
+    await asyncio.sleep(recovery_timeout * 0.5)
+    assert health.breaker.admit() is None
+    await asyncio.sleep(recovery_timeout * 0.8)
+    assert health.breaker.admit() is not None
+
+
+@pytest.mark.asyncio
 async def test_concurrent_success_is_not_cancelled_by_another_calls_failure():
     """One caller's failure must not discard a different caller's success.
 
