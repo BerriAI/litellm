@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from typing import Final
 
@@ -6,6 +7,17 @@ import httpx
 from litellm.llms.azure.common_utils import BaseAzureLLM, is_azure_openai_v1_base
 from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreConfig
 from litellm.types.router import GenericLiteLLMParams
+
+_FOUNDRY_PROJECT_V1_VECTOR_STORES_PATH: Final = re.compile(r"/api/projects/[^/]+/openai/v1/vector_stores$")
+
+
+def _rejected_by_azure(url: httpx.URL, opts_out: bool) -> bool:
+    api_versions: Final = url.params.get_list("api-version")
+    if not api_versions:
+        return False
+    if opts_out or _FOUNDRY_PROJECT_V1_VECTOR_STORES_PATH.search(url.path) is not None:
+        return True
+    return url.path.endswith("/openai/v1/vector_stores") and not BaseAzureLLM.is_azure_v1_api_version(api_versions[0])
 
 
 class AzureOpenAIVectorStoreConfig(OpenAIVectorStoreConfig):
@@ -18,22 +30,16 @@ class AzureOpenAIVectorStoreConfig(OpenAIVectorStoreConfig):
         api_version: Final = configured_api_version if isinstance(configured_api_version, str) else None
         resolved_api_base: Final = BaseAzureLLM.resolve_azure_api_base(api_base)
         opts_out: Final = BaseAzureLLM.is_api_version_opt_out(api_version)
-        if not (is_azure_openai_v1_base(resolved_api_base) or opts_out):
-            return BaseAzureLLM.get_base_azure_url(
-                api_base=api_base,
-                litellm_params=litellm_params,
-                route="/openai/vector_stores",
-            )
-        v1_url: Final = httpx.URL(
-            BaseAzureLLM.get_base_azure_url(
-                api_base=resolved_api_base,
-                litellm_params=litellm_params,
-                route="/openai/v1/vector_stores",
-            )
+        v1_route: Final = is_azure_openai_v1_base(resolved_api_base) or opts_out
+        complete_url: Final = BaseAzureLLM.get_base_azure_url(
+            api_base=resolved_api_base if v1_route else api_base,
+            litellm_params=litellm_params,
+            route="/openai/v1/vector_stores" if v1_route else "/openai/vector_stores",
         )
-        if opts_out or BaseAzureLLM.is_foundry_project_v1_base(resolved_api_base):
-            return str(v1_url.copy_with(params=v1_url.params.remove("api-version")))
-        return str(v1_url)
+        parsed_url: Final = httpx.URL(complete_url)
+        if not _rejected_by_azure(parsed_url, opts_out):
+            return complete_url
+        return str(parsed_url.copy_with(params=parsed_url.params.remove("api-version")))
 
     def get_vector_store_url(self, api_base: str, encoded_vector_store_id: str) -> str:
         path, _, query = api_base.partition("?")

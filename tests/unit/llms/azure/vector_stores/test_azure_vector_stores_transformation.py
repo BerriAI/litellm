@@ -100,6 +100,30 @@ _PROJECT_V1: Final = "https://r.services.ai.azure.com/api/projects/p/openai/v1"
             "https://r.openai.azure.com/openai/vector_stores?api-version=2025-04-01-preview",
             id="resource-root-dated",
         ),
+        pytest.param(
+            "https://r.services.ai.azure.com/api/projects/p",
+            "v1",
+            f"{_PROJECT_V1}/vector_stores",
+            id="project-root-v1",
+        ),
+        pytest.param(
+            "https://r.services.ai.azure.com/api/projects/p",
+            "preview",
+            f"{_PROJECT_V1}/vector_stores",
+            id="project-root-preview",
+        ),
+        pytest.param(
+            "https://r.openai.azure.com/openai/v1",
+            "2025-04-01-preview",
+            "https://r.openai.azure.com/openai/v1/vector_stores",
+            id="resource-v1-dated-dropped",
+        ),
+        pytest.param(
+            "https://r.openai.azure.com",
+            "latest",
+            "https://r.openai.azure.com/openai/v1/vector_stores?api-version=latest",
+            id="resource-root-latest",
+        ),
     ],
 )
 def test_vector_store_url_uses_the_v1_route_on_v1_bases_and_drops_api_version_where_azure_rejects_it(
