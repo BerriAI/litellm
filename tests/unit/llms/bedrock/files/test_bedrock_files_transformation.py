@@ -1185,24 +1185,28 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
         }
 
     @pytest.mark.parametrize(
-        "deployment",
+        ("profile_model", "deployment", "anthropic_shape"),
         [
-            {"model_info": {"base_model": "us.anthropic.claude-opus-5"}},
-            {"model_info": {"base_model": "bedrock/converse/us.anthropic.claude-opus-5"}},
-            {"litellm_metadata": {"model_info": {"base_model": "anthropic.claude-opus-5"}}},
-            {"base_model": "bedrock/us.anthropic.claude-opus-5"},
+            ("openai.gpt-oss-120b-1:0", {"model_info": {"base_model": "anthropic.claude-opus-5"}}, False),
+            ("openai.gpt-oss-120b-1:0", {"base_model": "bedrock/us.anthropic.claude-opus-5"}, False),
+            ("anthropic.claude-opus-5", {"model_info": {"base_model": "openai.gpt-oss-120b-1:0"}}, True),
+            (
+                "anthropic.claude-opus-5",
+                {"litellm_metadata": {"model_info": {"base_model": "us.anthropic.claude-opus-5"}}},
+                True,
+            ),
         ],
-        ids=["model_info", "route-prefixed", "litellm_metadata", "sdk-kwarg"],
+        ids=["gpt-oss-priced-as-claude", "gpt-oss-sdk-kwarg", "claude-priced-as-gpt-oss", "claude-litellm-metadata"],
     )
-    def test_profile_with_a_base_model_uploads_its_record_shape_without_a_lookup(
-        self, deployment: Mapping[str, object]
+    def test_base_model_prices_the_deployment_but_the_lookup_alone_sets_the_record_shape(
+        self, profile_model: str, deployment: Mapping[str, object], anthropic_shape: bool
     ):
         with respx.mock(assert_all_called=False) as aws:
-            lookup: Final = aws.get(self.PROFILE_URL).mock(return_value=self._profile("amazon.nova-pro-v1:0"))
+            lookup: Final = aws.get(self.PROFILE_URL).mock(return_value=self._profile(profile_model))
             record: Final = self._uploaded_record({"model": f"bedrock/{self.PROFILE_ARN}", **deployment})
 
-        assert lookup.call_count == 0
-        assert record["modelInput"]["anthropic_version"] == "bedrock-2023-05-31"
+        assert lookup.call_count == 1
+        assert ("anthropic_version" in record["modelInput"]) is anthropic_shape
 
     def test_profile_fronting_nova_uploads_the_converse_record_shape(self):
         with respx.mock(assert_all_called=False) as aws:
@@ -1264,8 +1268,12 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
 
     @pytest.mark.parametrize(
         ("deployment", "lookups"),
-        [({}, 1), ({"aws_bedrock_runtime_endpoint": f"https://bedrock-runtime.{REGION}.amazonaws.com"}, 0)],
-        ids=["lookup-denied", "own-runtime-endpoint"],
+        [
+            ({}, 1),
+            ({"model_info": {"base_model": "us.anthropic.claude-opus-5"}}, 1),
+            ({"aws_bedrock_runtime_endpoint": f"https://bedrock-runtime.{REGION}.amazonaws.com"}, 0),
+        ],
+        ids=["lookup-denied", "lookup-denied-with-base-model", "own-runtime-endpoint"],
     )
     def test_profile_with_no_model_found_uploads_the_openai_record_shape_and_says_how_to_fix_it(
         self, deployment: Mapping[str, object], lookups: int, caplog: pytest.LogCaptureFixture
@@ -1286,19 +1294,11 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
             "max_tokens": 16,
         }
         assert any(
-            self.PROFILE_ARN in message and "model_info.base_model" in message and "OpenAI record shape" in message
+            self.PROFILE_ARN in message
+            and "bedrock:GetInferenceProfile" in message
+            and "OpenAI record shape" in message
             for message in caplog.messages
         )
-
-    def test_base_model_that_names_no_bedrock_model_falls_back_to_the_lookup(self):
-        with respx.mock(assert_all_called=False) as aws:
-            lookup: Final = aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
-            record: Final = self._uploaded_record(
-                {"model": f"bedrock/{self.PROFILE_ARN}", "model_info": {"base_model": "claude-opus-5"}}
-            )
-
-        assert lookup.call_count == 1
-        assert record["modelInput"]["anthropic_version"] == "bedrock-2023-05-31"
 
     @pytest.mark.parametrize("route", ["", "bedrock/"])
     def test_upload_with_no_deployment_model_never_looks_up_a_profile_its_lines_name(self, route: str):

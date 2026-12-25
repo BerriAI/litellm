@@ -89,7 +89,6 @@ from ..common_utils import (
     is_bedrock_application_inference_profile_arn,
     merge_bedrock_aws_request_params,
     resolve_s3_encryption_key_id,
-    strip_bedrock_routing_prefix,
 )
 
 S3_SIGNED_REQUEST_HEADERS_PARAM: Final = "_s3_signed_request_headers"
@@ -105,11 +104,10 @@ LIST_FILES_PURPOSE_PARAM: Final = "_s3_list_files_purpose"
 
 LIST_FILES_LOCATION_PARAM: Final = "_s3_list_files_location"
 PROFILE_RECORD_SHAPE_UNKNOWN_WARNING: Final = (
-    "Bedrock batch file for application inference profile %s keeps the OpenAI record shape, since LiteLLM found no "
-    "model behind the profile, so every record fails if the profile runs a Claude, Nova, or Titan model. Set "
-    "model_info.base_model on the deployment to the Bedrock model id the profile runs, or grant its AWS credentials "
-    "bedrock:GetInferenceProfile, which a deployment with its own runtime endpoint or api_base also needs "
-    "aws_bedrock_control_plane_endpoint for."
+    "Bedrock batch file for application inference profile %s keeps the OpenAI record shape, since LiteLLM could not "
+    "look up the model behind the profile, so every record fails if the profile runs a Claude, Nova, or Titan model. "
+    "Grant the deployment's AWS credentials bedrock:GetInferenceProfile on the profile, and on a deployment with its "
+    "own runtime endpoint or api_base also set aws_bedrock_control_plane_endpoint."
 )
 
 
@@ -214,23 +212,11 @@ def _upload_deployment_model_info(litellm_params: object) -> Mapping[str, object
 def _model_behind_target(target_model: str, litellm_params: Mapping[str, object]) -> str:
     if not is_bedrock_application_inference_profile_arn(target_model):
         return target_model
-    behind: Final = _configured_base_model(litellm_params) or model_behind_profile(
-        target_model, _profile_lookup_params(litellm_params)
-    )
+    behind: Final = model_behind_profile(target_model, _profile_lookup_params(litellm_params))
     if behind is None:
         verbose_logger.warning(PROFILE_RECORD_SHAPE_UNKNOWN_WARNING, target_model)
         return target_model
     return f"bedrock/{behind}"
-
-
-def _configured_base_model(litellm_params: Mapping[str, object]) -> str | None:
-    base_model: Final = litellm_params.get("base_model") or _upload_deployment_model_info(litellm_params).get(
-        "base_model"
-    )
-    if not isinstance(base_model, str):
-        return None
-    model_id: Final = strip_bedrock_routing_prefix(base_model)
-    return model_id if BaseAWSLLM.get_bedrock_invoke_provider(model_id) is not None else None
 
 
 _BEDROCK_NATIVE_BODY_KEYS: Final = frozenset({"anthropic_version", "inferenceConfig"})
