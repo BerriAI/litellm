@@ -6768,6 +6768,38 @@ async def test_bulk_update_all_users_metadata_stores_the_sent_metadata_with_each
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "number",
+    [10**309, float("inf"), float("nan")],
+    ids=["integer-past-float-range", "infinity", "nan"],
+)
+async def test_bulk_update_all_users_refuses_metadata_with_a_number_a_user_row_cannot_store(
+    mocker: MockerFixture, number: float
+) -> None:
+    with pytest.raises(HTTPException) as refused:
+        _ = await _write_metadata_to_all_users(
+            mocker, (LiteLLM_UserTable(user_id="user-number"),), {"region": "eu", "value": number}
+        )
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        400,
+        {"error": "metadata holds a number outside the range a user row can store"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_all_users_writes_metadata_with_a_large_number_a_user_row_can_store(
+    mocker: MockerFixture,
+) -> None:
+    transaction, response = await _write_metadata_to_all_users(
+        mocker, (LiteLLM_UserTable(user_id="user-number"),), {"value": 10**308}
+    )
+
+    assert response.successful_updates == 1
+    assert json.loads(transaction.execute_raw.await_args.args[1]) == {"value": 10**308}
+
+
+@pytest.mark.asyncio
 async def test_bulk_update_all_users_metadata_answers_with_each_users_kept_tool_block(mocker: MockerFixture) -> None:
     saved_users: Final = (
         LiteLLM_UserTable(user_id="user-blocked", metadata={"blocked_ai_tools": ["copilot"], "region": "us"}),

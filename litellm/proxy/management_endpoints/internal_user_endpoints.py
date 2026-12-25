@@ -15,6 +15,7 @@ These are members of a Team on LiteLLM
 import asyncio
 import contextlib
 import json
+import math
 import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -180,7 +181,7 @@ _LOCK_ALL_USERS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
 _WRITE_ALL_USERS_METADATA_KEEPING_TOOL_BLOCKS_SQL: Final = (
-    'UPDATE "LiteLLM_UserTable" AS stored SET metadata = ('
+    'UPDATE "LiteLLM_UserTable" AS stored SET updated_at = CURRENT_TIMESTAMP, metadata = ('
     " SELECT CASE WHEN kept.block IS NULL THEN $1::text::jsonb"
     " ELSE COALESCE($1::text::jsonb, '{}'::jsonb) || jsonb_build_object($2::text, kept.block) END"
     " FROM (SELECT jsonb_agg(listed.entry ORDER BY listed.position) AS block"
@@ -1599,6 +1600,31 @@ def _windows_by_user(
     )
 
 
+def _finite_number(text: str) -> float:
+    number: Final = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"{text} is outside the range a user row can store")
+    return number
+
+
+def _refused_constant(text: str) -> float:
+    raise ValueError(f"{text} is outside the range a user row can store")
+
+
+def _metadata_numbers_fit_a_user_row(metadata_text: object) -> bool:
+    if not isinstance(metadata_text, str):
+        return True
+    try:
+        _ = _JSON_VALUE_ADAPTER.validate_python(
+            json.loads(
+                metadata_text, parse_int=_finite_number, parse_float=_finite_number, parse_constant=_refused_constant
+            )
+        )
+    except (OverflowError, ValueError):
+        return False
+    return True
+
+
 def _tool_blocks_by_user(users: Sequence["prisma_models.LiteLLM_UserTable"]) -> MappingProxyType[str, tuple[str, ...]]:
     blocks: Final = ((user.user_id, blocked_ai_tools(user.metadata)) for user in users)
     return MappingProxyType({user_id: block for user_id, block in blocks if block})
@@ -2484,6 +2510,11 @@ async def bulk_user_update(
         non_default_values.pop("user_email", None)
         shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k != "budget_limits"})
         bulk_update_data: Final = _prepare_bulk_all_users_update_data(shared_values)
+        if not _metadata_numbers_fit_a_user_row(bulk_update_data.get("metadata")):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "metadata holds a number outside the range a user row can store"},
+            )
         role_defaults: Final = _internal_user_role_defaults(data.user_updates, non_default_values, stored_role=None)
 
         successful_updates = 0

@@ -22,7 +22,8 @@ def private_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFac
 
 def _store_user(proxy: Gateway, user_id: str, metadata: Mapping[str, object]) -> None:
     write_rows(
-        'INSERT INTO "LiteLLM_UserTable" (user_id, user_role, metadata) VALUES (%s, %s, %s::jsonb)',
+        'INSERT INTO "LiteLLM_UserTable" (user_id, user_role, metadata, updated_at)'
+        " VALUES (%s, %s, %s::jsonb, '2020-01-01T00:00:00Z')",
         (user_id, "internal_user", json.dumps(metadata)),
         database_url=proxy.database_url,
     )
@@ -47,16 +48,25 @@ def test_all_users_metadata_write_keeps_each_users_own_tool_block(private_proxy:
             _store_user(proxy, user_id, {"region": "us", "blocked_ai_tools": ["copilot"]})
         mixed: Final = f"{prefix}-mixed"
         _store_user(proxy, mixed, {"region": "us", "blocked_ai_tools": [1, "cursor", None]})
+        not_a_list: Final = f"{prefix}-not-a-list"
+        _store_user(proxy, not_a_list, {"region": "us", "blocked_ai_tools": "copilot"})
 
         proxy.post("/user/bulk_update", {"all_users": True, "user_updates": {"metadata": {"region": "eu"}}})
 
         stored: Final = {
             user_id: proxy.rows('SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,))
-            for user_id in (*blocked, unblocked, *separated, mixed)
+            for user_id in (*blocked, unblocked, *separated, mixed, not_a_list)
         }
+        edited: Final = proxy.rows(
+            'SELECT count(*) AS stale FROM "LiteLLM_UserTable"'
+            " WHERE starts_with(user_id, %s) AND updated_at < '2021-01-01'",
+            (prefix,),
+        )
     assert stored == {
         **{user_id: [{"metadata": {"region": "eu", "blocked_ai_tools": block}}] for user_id, block in blocked.items()},
         unblocked: [{"metadata": {"region": "eu"}}],
         **{user_id: [{"metadata": {"region": "eu", "blocked_ai_tools": ["copilot"]}}] for user_id in separated},
         mixed: [{"metadata": {"region": "eu", "blocked_ai_tools": ["cursor"]}}],
+        not_a_list: [{"metadata": {"region": "eu"}}],
     }
+    assert edited == [{"stale": 0}]
