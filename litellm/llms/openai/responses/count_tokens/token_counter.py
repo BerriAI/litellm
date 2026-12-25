@@ -308,8 +308,9 @@ def _chat_response_text(
     )
 
     response_format: Final = chat_params.get("response_format")
-    json_schema: Final = as_str_mapping((as_str_mapping(response_format) or {}).get("json_schema", {}))
-    if json_schema is None:
+    sent_format: Final = as_str_mapping(response_format) or {}
+    json_schema: Final = as_str_mapping(sent_format.get("json_schema", {}))
+    if sent_format.get("type") != "json_schema" or json_schema is None:
         return None
     bridged: Final = LiteLLMResponsesTransformationHandler().transform_response_format_to_text_format(response_format)
     bridged_format: Final = None if bridged is None else bridged.get("format")

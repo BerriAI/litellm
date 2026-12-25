@@ -911,8 +911,6 @@ CHAT_RESPONSE_FORMATS: Final[tuple[dict[str, JsonValue], ...]] = (
             "strict": True,
         },
     },
-    {"type": "json_object"},
-    {"type": "text"},
 )
 
 
@@ -964,6 +962,28 @@ async def test_openai_format_count_sends_every_response_format_field_chat_comple
     expected: Final = {"type": sent_format["type"], **sent_format.get("json_schema", {})}
 
     assert {field: counted_format.get(field) for field in expected} == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_info", [{}, {"mode": "responses"}])
+@pytest.mark.parametrize("response_format", [{"type": "json_object"}, {"type": "text"}])
+async def test_openai_format_count_sends_no_text_format_for_a_format_that_adds_no_input_tokens(
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, object], response_format: dict[str, JsonValue]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 10}))
+        await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-6.2-sol",
+            messages=[{"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "Weather in Paris?"}],
+            contents=None,
+            deployment=_chat_deployment({}, model_info),
+            request_model="openai/gpt-6.2-sol",
+            messages_format="openai",
+            chat_params={"response_format": response_format},
+        )
+
+    assert "text" not in json.loads(route.calls.last.request.content)
 
 
 @pytest.mark.asyncio
