@@ -24,7 +24,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_CHAT_COMPLETION_PARAM_VALUES, RESPONSE_FORMAT_TOOL_NAME
-from litellm.exceptions import UnsupportedParamsError
+from litellm.exceptions import MalformedRequestFieldError, UnsupportedParamsError
 from litellm.files.types import FileContentStreamingResult
 from litellm.files.utils import FilesAPIUtils
 from litellm.litellm_core_utils.cloud_storage_security import (
@@ -1519,6 +1519,8 @@ def _describe_batch_row_error(error: Exception) -> str:
     match error:
         case KeyError():
             return f"missing field {error}"
+        case MalformedRequestFieldError():
+            return error.message.removeprefix("litellm.BadRequestError: ")
         case _:
             return str(error)
 
