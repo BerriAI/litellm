@@ -127,17 +127,19 @@ describe("describeModels", () => {
     expect(model?.tooltip).toContain("Reasoning effort: not configurable");
   });
 
-  it("keeps groups without a mode and skips non-chat groups", () => {
+  it("keeps chat, responses, and unlabeled groups and skips groups the gateway cannot chat with", () => {
     const models = describeModels(
       parsed(
         gatewayGroup({ model_group: "text-embedding-4", mode: "embedding" }),
         gatewayGroup({ model_group: "whisper-3", mode: "audio_transcription" }),
         gatewayGroup({ model_group: "gpt-image-2", mode: "image_generation" }),
+        gatewayGroup({ model_group: "gpt-realtime-2", mode: "realtime" }),
         gatewayGroup({ model_group: "unlabeled", mode: null }),
+        gatewayGroup({ model_group: "copilot-gpt-6.3-astra", mode: "responses" }),
         gatewayGroup(),
       ),
     );
-    expect(models.map((model) => model.id)).toEqual(["unlabeled", "gpt-5.6"]);
+    expect(models.map((model) => model.id)).toEqual(["unlabeled", "copilot-gpt-6.3-astra", "gpt-5.6"]);
   });
 
   it("falls back to assumed context limits and says so", () => {
