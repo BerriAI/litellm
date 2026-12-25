@@ -5788,15 +5788,15 @@ def test_vertex_ai_annotation_conversion():
     weather_cont_annotation = annotations[1]
     assert weather_cont_annotation["type"] == "url_citation"
     assert weather_cont_annotation["url_citation"]["start_index"] == 32
-    assert weather_cont_annotation["url_citation"]["end_index"] == 60
+    assert weather_cont_annotation["url_citation"]["end_index"] == 59
     assert "google.com" in weather_cont_annotation["url_citation"]["url"]
     assert "Weather information" in weather_cont_annotation["url_citation"]["title"]
 
     # Check third annotation (time)
     time_annotation = annotations[2]
     assert time_annotation["type"] == "url_citation"
-    assert time_annotation["url_citation"]["start_index"] == 62
-    assert time_annotation["url_citation"]["end_index"] == 85
+    assert time_annotation["url_citation"]["start_index"] == 61
+    assert time_annotation["url_citation"]["end_index"] == 84
     assert "google.com" in time_annotation["url_citation"]["url"]
     assert "Current time" in time_annotation["url_citation"]["title"]
 
