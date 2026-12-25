@@ -1,8 +1,7 @@
 import base64
 import datetime
-import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import Final, cast
 
@@ -147,58 +146,6 @@ def supports_gemini_image_size(model: str) -> bool:
 
 
 _JSON_VALUE: Final = TypeAdapter(object)
-
-
-def _parse_image_config_string(raw_image_config: str, model: str) -> object:
-    try:
-        return _JSON_VALUE.validate_python(json.loads(raw_image_config))
-    except json.JSONDecodeError as exc:
-        raise litellm.UnsupportedParamsError(
-            model=model,
-            message="`imageConfig` must be valid JSON when provided as a string.",
-        ) from exc
-
-
-def map_openai_image_params_to_gemini(
-    params: Mapping[str, object],
-    model: str,
-    supported_params: Sequence[str],
-    drop_params: bool,
-    optional_params: Mapping[str, object] | None = None,
-    parse_image_config_string: bool = False,
-) -> dict[str, object]:
-    already_mapped: Final[Mapping[str, object]] = optional_params or {}
-    filtered_params: Final = {key: value for key, value in params.items() if key in supported_params}
-
-    mapped_params: Final[dict[str, object]] = {}
-
-    if "n" in filtered_params and "n" not in already_mapped:
-        mapped_params["sampleCount"] = filtered_params["n"]
-
-    size_param: Final = filtered_params.get("size")
-    if isinstance(size_param, str) and "size" not in already_mapped:
-        image_config: Final = map_openai_size_to_gemini_image_config(
-            size_param,
-            model,
-            drop_params,
-        )
-        if image_config is not None:
-            mapped_params["imageConfig"] = image_config
-
-    raw_image_config: Final = filtered_params.get("imageConfig")
-    image_config_param: Final[object] = (
-        _parse_image_config_string(raw_image_config, model)
-        if isinstance(raw_image_config, str) and parse_image_config_string
-        else raw_image_config
-    )
-    if isinstance(image_config_param, dict):
-        mapped_params["imageConfig"] = image_config_param
-
-    for key, value in filtered_params.items():
-        if key not in ("n", "size", "imageConfig", "tools", "web_search_options") and key not in already_mapped:
-            mapped_params[key] = value
-
-    return mapped_params
 
 
 def _dedupe_gemini_search_tools(tools: list[dict[str, object]]) -> list[dict[str, object]]:

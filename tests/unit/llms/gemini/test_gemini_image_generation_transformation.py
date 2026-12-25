@@ -1,12 +1,15 @@
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import Mock
 
 import httpx
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
+import litellm
 from litellm.exceptions import UnprocessableEntityError
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.gemini.image_generation.transformation import GoogleImageGenConfig
 from litellm.types.utils import ImageResponse
 
@@ -509,3 +512,89 @@ def test_gemini_image_generation_response_rejection_text_is_the_same_wherever_th
         {"candidates": [{"content": {"parts": [malformed_entry]}}]}
     )
     assert _rejection_text({"candidates": late_candidates}) == _rejection_text({"candidates": [malformed_entry]})
+
+
+_SENT_JSON: Final = TypeAdapter(dict[str, object])
+_GEMINI_IMAGE_REPLY: Final = {
+    "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}]
+}
+_GEMINI_IMAGE_ROUTES: Final = ("gemini/gemini-3.1-flash-image", "vertex_ai/gemini-3.1-flash-image")
+
+
+def _sent_generation_request(model: str, **params: object) -> Mapping[str, object]:
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: MockTransport hands each request to a callback
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=_GEMINI_IMAGE_REPLY)
+
+    litellm.image_generation(
+        model=model,
+        prompt="a lighthouse",
+        api_key="test-key",
+        api_base="https://google.invalid/v1beta",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply))),
+        **params,
+    )
+    return _SENT_JSON.validate_json(sent[0].content)
+
+
+def _sent_image_config(model: str, **params: object) -> object:
+    return _SENT_JSON.validate_python(_sent_generation_request(model, **params)["generationConfig"]).get("imageConfig")
+
+
+@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize(
+    ("param", "value"),
+    (
+        ("size", "not-a-size"),
+        ("imageConfig", "banana"),
+        ("imageConfig", [1, 2]),
+        ("image_config", '"9:16"'),
+        ("background", "transparent"),
+        ("moderation", "low"),
+        ("output_compression", 50),
+    ),
+)
+def test_gemini_image_generation_refuses_a_value_gemini_cannot_use_unless_dropping_params(
+    model: str, param: str, value: object
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"`{param}`"):
+        _sent_generation_request(model, **{param: value})
+
+    assert _sent_image_config(model, **{param: value}, drop_params=True) is None
+
+
+@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize(
+    ("param", "value"),
+    (("background", "auto"), ("background", "opaque"), ("moderation", "auto"), ("output_compression", 100)),
+)
+def test_gemini_image_generation_leaves_out_an_openai_default_that_changes_nothing(
+    model: str, param: str, value: object
+) -> None:
+    request: Final = _sent_generation_request(model, **{param: value})
+
+    assert param not in str(request)
+    assert "imageConfig" not in _SENT_JSON.validate_python(request["generationConfig"])
+
+
+@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize(
+    ("params", "image_config"),
+    (
+        ({"size": "2048x2048", "imageConfig": {"aspectRatio": "9:16"}}, {"aspectRatio": "9:16", "imageSize": "2K"}),
+        ({"size": "2048x2048", "imageConfig": '{"aspect_ratio": "9:16"}'}, {"aspectRatio": "9:16", "imageSize": "2K"}),
+        ({"aspect_ratio": "9:16", "image_size": "2K"}, {"aspectRatio": "9:16", "imageSize": "2K"}),
+        ({"size": "2048x2048", "aspectRatio": "9:16"}, {"aspectRatio": "9:16", "imageSize": "2K"}),
+        (
+            {"imageConfig": {"aspectRatio": "1:1"}, "imageSize": "4K", "aspectRatio": "9:16"},
+            {"aspectRatio": "9:16", "imageSize": "4K"},
+        ),
+        ({"size": "auto"}, None),
+    ),
+)
+def test_gemini_image_generation_merges_size_image_config_and_flat_settings(
+    model: str, params: Mapping[str, object], image_config: object
+) -> None:
+    assert _sent_image_config(model, **params) == image_config

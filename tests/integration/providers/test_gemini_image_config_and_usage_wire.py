@@ -84,14 +84,10 @@ def _generation_config(request: Request) -> JsonValue:
             {**_ONLY_MODALITIES, "imageConfig": {"aspectRatio": "1:1"}},
             id="json-object",
         ),
-        pytest.param("null", _ONLY_MODALITIES, id="json-null"),
-        pytest.param("[1, 2]", _ONLY_MODALITIES, id="json-array"),
-        pytest.param('"1:1"', _ONLY_MODALITIES, id="json-string"),
-        pytest.param("7", _ONLY_MODALITIES, id="json-number"),
         pytest.param(None, _ONLY_MODALITIES, id="field-absent"),
     ),
 )
-def test_gemini_image_edit_forwards_only_a_json_object_image_config(
+def test_gemini_image_edit_forwards_a_json_object_image_config(
     gateway: Gateway,
     image_config: str | None,
     expected: dict[str, JsonValue],
@@ -108,8 +104,18 @@ def test_gemini_image_edit_forwards_only_a_json_object_image_config(
         assert _generation_config(requests[0]) == expected, requests[0].body
 
 
-@pytest.mark.parametrize("image_config", (pytest.param("{not json", id="truncated-json"), pytest.param("", id="empty")))
-def test_gemini_image_edit_rejects_an_image_config_string_that_is_not_json(
+_NOT_AN_OBJECT: Final = (
+    pytest.param("{not json", id="truncated-json"),
+    pytest.param("", id="empty"),
+    pytest.param("null", id="json-null"),
+    pytest.param("[1, 2]", id="json-array"),
+    pytest.param('"1:1"', id="json-string"),
+    pytest.param("7", id="json-number"),
+)
+
+
+@pytest.mark.parametrize("image_config", _NOT_AN_OBJECT)
+def test_gemini_image_edit_rejects_an_image_config_that_is_not_a_json_object(
     gateway: Gateway,
     image_config: str,
 ) -> None:
@@ -121,9 +127,23 @@ def test_gemini_image_edit_rejects_an_image_config_string_that_is_not_json(
         assert isinstance(error, dict), response.text
         assert error["type"] == "invalid_request_error" and error["code"] == "400", response.text
         assert str(error["message"]).startswith(
-            "litellm.UnsupportedParamsError: `imageConfig` must be valid JSON when provided as a string."
+            f"litellm.UnsupportedParamsError: `imageConfig` must be a JSON object for {_BACKEND}."
         ), response.text
         assert wire.drain() == (), "a rejected imageConfig must not reach the provider"
+
+
+@pytest.mark.parametrize("image_config", _NOT_AN_OBJECT)
+def test_gemini_image_edit_drops_an_image_config_that_is_not_a_json_object_under_drop_params(
+    gateway: Gateway,
+    image_config: str,
+) -> None:
+    with wire_server(_peer(_image_reply(_FULL_USAGE))) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model=f"gemini/{_BACKEND}", api_base=wire.url, api_key=_API_KEY, drop_params=True)
+        response: Final = _edit(gateway, model, image_config)
+        assert response.status_code == 200, response.text
+        requests: Final = wire.drain()
+        assert len(requests) == 1, requests
+        assert _generation_config(requests[0]) == _ONLY_MODALITIES, requests[0].body
 
 
 @pytest.mark.parametrize(

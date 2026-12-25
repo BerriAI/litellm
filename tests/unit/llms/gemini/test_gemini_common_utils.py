@@ -1,4 +1,3 @@
-import contextlib
 import re
 from typing import Final
 from unittest.mock import AsyncMock, patch
@@ -13,7 +12,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.common_utils import (
     GeminiModelInfo,
     GoogleAIStudioTokenCounter,
-    map_openai_image_params_to_gemini,
+    map_openai_size_to_gemini_image_config,
 )
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.gemini.count_tokens.handler import GoogleAIStudioTokenCounter as GeminiCountTokensHandler
@@ -598,20 +597,6 @@ class TestGoogleAIStudioTokenCounter:
             GeminiCountTokensHandler()._clean_contents_for_gemini_api([{"role": "user", "parts": [part]}])
 
 
-def _map_image_config(raw_image_config: str) -> dict[str, object]:
-    return map_openai_image_params_to_gemini(
-        {"imageConfig": raw_image_config},
-        "gemini-3.1-flash-image",
-        ["imageConfig"],
-        drop_params=False,
-        parse_image_config_string=True,
-    )
-
-
-def test_map_openai_image_params_to_gemini_forwards_a_json_object_image_config():
-    assert _map_image_config('{"aspectRatio": "1:1"}') == {"imageConfig": {"aspectRatio": "1:1"}}
-
-
 @pytest.mark.parametrize("prefix", ("", "gemini/", "vertex_ai/"))
 @pytest.mark.parametrize(
     "model, size, expected",
@@ -643,9 +628,7 @@ def test_map_openai_image_params_to_gemini_forwards_a_json_object_image_config()
 )
 def test_size_mapping_respects_model_image_limits(prefix: str, model: str, size: str, expected: dict[str, str]) -> None:
     """Limits as of 2026-10-26, https://ai.google.dev/gemini-api/docs/image-generation#aspect_ratios_and_image_size."""
-    assert map_openai_image_params_to_gemini({"size": size}, prefix + model, ["size"], drop_params=True) == {
-        "imageConfig": expected
-    }
+    assert map_openai_size_to_gemini_image_config(size, prefix + model, drop_params=True) == expected
 
 
 @pytest.mark.parametrize("prefix", ("", "gemini/", "vertex_ai/"))
@@ -655,9 +638,10 @@ def test_size_mapping_respects_model_image_limits(prefix: str, model: str, size:
 def test_size_above_the_largest_tier_is_only_capped_with_drop_params(
     prefix: str, drop_params: bool, expected_image_size: str
 ) -> None:
-    assert map_openai_image_params_to_gemini(
-        {"size": "8192x8192"}, prefix + "gemini-3-pro-image", ["size"], drop_params=drop_params
-    ) == {"imageConfig": {"aspectRatio": "1:1", "imageSize": expected_image_size}}
+    assert map_openai_size_to_gemini_image_config("8192x8192", prefix + "gemini-3-pro-image", drop_params) == {
+        "aspectRatio": "1:1",
+        "imageSize": expected_image_size,
+    }
 
 
 @pytest.mark.parametrize(
@@ -670,9 +654,10 @@ def test_size_mapping_reads_the_largest_tier_from_a_flat_or_nested_row(
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "gemini/an-8k-image-model", row)
 
-    assert map_openai_image_params_to_gemini(
-        {"size": "11648x6528"}, "gemini/an-8k-image-model", ["size"], drop_params=True
-    ) == {"imageConfig": {"aspectRatio": "16:9", "imageSize": "8K"}}
+    assert map_openai_size_to_gemini_image_config("11648x6528", "gemini/an-8k-image-model", drop_params=True) == {
+        "aspectRatio": "16:9",
+        "imageSize": "8K",
+    }
 
 
 def test_size_mapping_keeps_a_registered_tier_over_the_nested_one(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -681,12 +666,7 @@ def test_size_mapping_keeps_a_registered_tier_over_the_nested_one(monkeypatch: p
     )
     litellm.register_model({"gemini/an-8k-image-model": {"gemini_max_image_size": "4K"}})
 
-    assert map_openai_image_params_to_gemini(
-        {"size": "11648x6528"}, "gemini/an-8k-image-model", ["size"], drop_params=True
-    ) == {"imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}}
-
-
-@pytest.mark.parametrize("raw_image_config", ["[1, 2]", '"16:9"', "null"])
-def test_map_openai_image_params_to_gemini_drops_or_refuses_a_non_object_image_config(raw_image_config: str):
-    with contextlib.suppress(litellm.UnsupportedParamsError):
-        assert "imageConfig" not in _map_image_config(raw_image_config)
+    assert map_openai_size_to_gemini_image_config("11648x6528", "gemini/an-8k-image-model", drop_params=True) == {
+        "aspectRatio": "16:9",
+        "imageSize": "4K",
+    }

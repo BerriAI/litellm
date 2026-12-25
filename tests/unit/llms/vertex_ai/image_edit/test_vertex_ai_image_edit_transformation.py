@@ -555,11 +555,6 @@ def test_vertex_gemini_edit_rejects_unfoldable_bracket_fields_unless_dropping_pa
     }
 
 
-@pytest.mark.parametrize("value", (100, "100", 50))
-def test_vertex_gemini_edit_leaves_out_output_compression_without_failing_the_call(value: object) -> None:
-    assert _sent_gemini_edit_generation_config(output_compression=value) == {"responseModalities": ["IMAGE"]}
-
-
 def test_vertex_gemini_edit_auto_size_keeps_the_input_image_shape() -> None:
     assert _sent_gemini_edit_generation_config(size="auto") == {"responseModalities": ["IMAGE"]}
 
