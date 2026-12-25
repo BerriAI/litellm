@@ -207,6 +207,18 @@ def save_cli_token(record: CliTokenRecord, *, vault: SecretVault = SYSTEM_KEYRIN
         return CredentialNotSaved(str(error))
 
 
+def probe_cli_token_store() -> CredentialNotSaved | None:
+    """Stage and discard a throwaway token file, the step a save needs first, so a renewal can tell
+    before it spends its single-use refresh token that no save would keep the pair it gets back."""
+    path: Final = Path(get_cli_token_file_path())
+    try:
+        ensure_private_dir(path.parent)
+        discard_staged_json(stage_private_json(str(path), {}))
+    except OSError as error:
+        return CredentialNotSaved(str(error))
+    return None
+
+
 def _save_cli_token(record: CliTokenRecord, vault: SecretVault) -> SecretSave:
     """Store a freshly minted credential. Reports where its secret material ended up, and why.
 

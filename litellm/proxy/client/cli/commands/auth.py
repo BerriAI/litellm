@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
     is_cli_token_fresh,
     load_cli_token,
     load_cli_token_left_in_keychain,
+    probe_cli_token_store,
     read_cli_token,
     save_cli_token,
 )
@@ -374,6 +375,7 @@ def _fresh_stored_key(token_data: Mapping[str, object], vault: SecretVault) -> s
         _renewal_saver(vault, http),
         http,
         reload=_renewal_reader(vault),
+        probe_store=probe_cli_token_store,
         warn=_warn,
         lock_failure=_raise_credential_error,
     )
@@ -1320,6 +1322,7 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
             _renewal_saver(vault, http),
             http,
             reload=_renewal_reader(vault),
+            probe_store=probe_cli_token_store,
             warn=_warn,
             lock_failure=_raise_credential_error,
         )

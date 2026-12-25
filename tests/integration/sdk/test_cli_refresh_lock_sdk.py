@@ -25,13 +25,16 @@ ROTATED_REFRESH_TOKEN: Final = "fixture-rotated-refresh"
 _REFRESH: Final = textwrap.dedent(
     """
     import sys, requests
+    from litellm.litellm_core_utils.cli_token_utils import probe_cli_token_store
     from litellm.proxy.client.cli.commands.auth import load_token, save_token
     from litellm.proxy.client.cli.commands.pkce_login import fresh_api_key
     record = load_token()
     assert record is not None
     print("ready", flush=True)
     sys.stdin.readline()
-    key = fresh_api_key(record, save_token, requests.Session(), reload=load_token)
+    key = fresh_api_key(
+        record, save_token, requests.Session(), reload=load_token, probe_store=probe_cli_token_store
+    )
     if key is None:
         raise SystemExit(1)
     print(key, flush=True)
@@ -306,3 +309,28 @@ def test_print_token_reports_lock_contention_and_can_retry_without_logging_in_ag
     assert retried.returncode == 0, retried.stderr
     assert retried.stdout == f"{FRESH_KEY}\n"
     assert len(token_endpoint.requests) == 1
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="a read-only directory needs POSIX modes and a non-root user"
+)
+def test_print_token_leaves_the_refresh_token_unspent_while_the_token_directory_is_read_only(
+    tmp_path: Path,
+    token_endpoint: _TokenEndpoint,
+) -> None:
+    _seed(tmp_path, token_endpoint.origin)
+    directory: Final = tmp_path / ".litellm"
+    directory.chmod(0o500)
+    try:
+        refused: Final = _print_token(tmp_path, token_endpoint.origin)
+    finally:
+        directory.chmod(0o700)
+    assert refused.returncode == 1
+    assert refused.stdout == ""
+    assert "the CLI credential store refused a write" in refused.stderr
+    assert token_endpoint.requests == []
+    renewed: Final = _print_token(tmp_path, token_endpoint.origin)
+    assert renewed.returncode == 0, renewed.stderr
+    assert renewed.stdout == f"{FRESH_KEY}\n"
+    assert [form["refresh_token"] for form in token_endpoint.requests] == [[REFRESH_TOKEN]]

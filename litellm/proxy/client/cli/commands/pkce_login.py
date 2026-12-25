@@ -24,7 +24,11 @@ from filelock import Timeout
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.litellm_core_utils.cli_token_utils import CLI_TOKEN_FRESHNESS_BUFFER_SECONDS, cli_token_lock
+from litellm.litellm_core_utils.cli_token_utils import (
+    CLI_TOKEN_FRESHNESS_BUFFER_SECONDS,
+    CredentialNotSaved,
+    cli_token_lock,
+)
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -511,13 +515,15 @@ def fresh_api_key(
     http: Http,
     *,
     reload: Callable[[], Mapping[str, object] | None],
+    probe_store: Callable[[], CredentialNotSaved | None],
     now: Callable[[], float] = time.time,
     warn: Callable[[str], None] = _ignore_warning,
     lock_failure: Callable[[str], None] = _ignore_warning,
 ) -> str | None:
     """Refresh under the shared credential lock, reloading before spending a single-use token.
 
-    A replaced or cleared login must not be renewed from the caller's stale snapshot.
+    A replaced or cleared login must not be renewed from the caller's stale snapshot, and a store
+    that `probe_store` finds refusing writes keeps the refresh token unspent until it accepts them.
     The lock covers persistence, but cannot recover a lost token response or interrupted save.
     """
     expires_at: Final = token_data.get("expires_at")
@@ -527,7 +533,9 @@ def fresh_api_key(
         or checked_at < expires_at - CLI_TOKEN_FRESHNESS_BUFFER_SECONDS
         or _refresh_inputs(token_data) is None
     ):
-        return _fresh_api_key(token_data, save, http, reload=reload, now=lambda: checked_at, warn=warn)
+        return _fresh_api_key(
+            token_data, save, http, reload=reload, probe_store=probe_store, now=lambda: checked_at, warn=warn
+        )
     key: Final = token_data.get("key")
     try:
         lock: Final = cli_token_lock()
@@ -547,7 +555,10 @@ def fresh_api_key(
             return still_valid
         if not isinstance(current.get("expires_at"), (int, float)):
             return still_valid
-        return _fresh_api_key(current, save, http, reload=reload, now=now, warn=warn) or still_valid
+        return (
+            _fresh_api_key(current, save, http, reload=reload, probe_store=probe_store, now=now, warn=warn)
+            or still_valid
+        )
     finally:
         lock.release()
 
@@ -558,6 +569,7 @@ def _fresh_api_key(
     http: Http,
     *,
     reload: Callable[[], Mapping[str, object] | None],
+    probe_store: Callable[[], CredentialNotSaved | None],
     now: Callable[[], float],
     warn: Callable[[str], None],
 ) -> str | None:
@@ -572,6 +584,13 @@ def _fresh_api_key(
     still_valid: Final = key if now() < expires_at else None
     refresh_inputs: Final = _refresh_inputs(token_data)
     if refresh_inputs is None:
+        return still_valid
+    refusal: Final = probe_store()
+    if refusal is not None:
+        warn(
+            f"Could not renew the key: the CLI credential store refused a write ({refusal.detail}); "
+            "no refresh was attempted"
+        )
         return still_valid
     refreshed: Final = refresh_credential(*refresh_inputs, http=http, now=now)
     if isinstance(refreshed, PkceFailure):

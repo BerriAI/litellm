@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
     CredentialNotRecorded,
     CredentialNotSaved,
     cli_token_lock,
+    load_cli_token,
     save_cli_token,
 )
 from litellm.proxy.client.cli import cli
@@ -2956,6 +2957,40 @@ class TestPkcePrintToken:
         saved = save.call_args.args[0]
         assert saved["key"] == "sk-cli-rotated"
         assert saved["refresh_token"] == "llm_srefresh_rotated"
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_print_token_keeps_the_refresh_token_while_the_token_directory_is_read_only(
+        self, isolated_home, secret_vault_factory
+    ):
+        vault: Final = secret_vault_factory()
+        save_cli_token(CliTokenRecord(**_pkce_record()), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+
+        class _RefreshingSession(_FakeSession):
+            def __init__(self):
+                super().__init__()
+                self.response = _FakeHttpResponse(200, PKCE_TOKEN_RESPONSE)
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", _RefreshingSession):
+            token_dir.chmod(0o500)
+            try:
+                while_read_only: Final = self.runner.invoke(print_token, obj={"secret_vault": vault})
+            finally:
+                token_dir.chmod(0o700)
+            once_writable: Final = self.runner.invoke(print_token, obj={"secret_vault": vault})
+
+        assert while_read_only.exit_code == 0, while_read_only.output
+        assert while_read_only.stdout == "sk-cli-old\n"
+        assert "the CLI credential store refused a write" in while_read_only.stderr
+        assert once_writable.exit_code == 0, once_writable.output
+        assert once_writable.stdout == "sk-cli-rotated\n"
+        assert [post["refresh_token"] for session in _FakeSession.instances for _, post in session.posts] == [
+            "llm_srefresh_old"
+        ]
+        stored: Final = load_cli_token(vault=vault)
+        assert stored is not None
+        assert stored.refresh_token == "llm_srefresh_rotated"
+        assert sorted(path.name for path in token_dir.iterdir()) == ["token.json"]
 
     def test_print_token_prints_a_fresh_pkce_key_without_a_request(self):
         with (
