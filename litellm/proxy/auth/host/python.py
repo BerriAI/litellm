@@ -12,10 +12,10 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, NoReturn, Protocol
 
 import httpx
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, status
 from pydantic import TypeAdapter
 
 import litellm
@@ -35,6 +35,7 @@ from litellm.proxy._types import (
     LiteLLM_OrganizationTable,
     LiteLLM_ProjectTableCachedObj,
     LiteLLM_TeamTable,
+    ProxyErrorTypes,
     ProxyException,
 )
 from litellm.proxy.agent_endpoints.identity import has_legacy_identity
@@ -205,10 +206,21 @@ def _utc(moment: datetime) -> datetime:
     return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
 
 
-def _minted_for_an_earlier_user_row(key: UserAPIKeyAuth, user: LiteLLM_UserTable) -> bool:
-    if key.user_created_at is None:
+def _minted_for_an_earlier_user_row(key: UserAPIKeyAuth, user: LiteLLM_UserTable | None) -> bool:
+    if key.user_created_at is None or user is None:
         return False
     return user.created_at is None or _utc(user.created_at) != _utc(key.user_created_at)
+
+
+def _refuse_login_for_an_earlier_user_row(user_id: str) -> NoReturn:
+    with refusals_fail_authentication():
+        raise ProxyException(
+            message=f"Authentication Error, this login was issued before user '{user_id}' was deleted and created "
+            "again. Sign in again.",
+            type=ProxyErrorTypes.auth_error,
+            param="user_id",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,9 +380,10 @@ class PythonAuthHost:
             UserLookup(user_id=key.user_id), team_id=key.team_id
         )
         match outcome:
-            case ResolvedGrants(user_object=LiteLLM_UserTable() as user) if _minted_for_an_earlier_user_row(key, user):
-                with refusals_fail_authentication():
-                    raise_public(UserGone(user_id=user.user_id))
+            case ResolvedGrants(user_object=user) | LookupDegraded(user_object=user) if _minted_for_an_earlier_user_row(
+                key, user
+            ):
+                _refuse_login_for_an_earlier_user_row(key.user_id or "")
             case ResolvedGrants(user_object=LiteLLM_UserTable() as user, team_object=team, team_membership=membership):
                 return UserAPIKeyAuth.model_validate(
                     MappingProxyType(

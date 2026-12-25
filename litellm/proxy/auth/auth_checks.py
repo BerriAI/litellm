@@ -10,6 +10,7 @@ Run checks for:
 """
 
 import asyncio
+import json
 import math
 import os
 import re
@@ -4385,6 +4386,21 @@ async def get_org_object_by_alias(
 
 
 LITELLM_SESSION_TOKEN_PREFIX: Final = "litellm_login_"
+SESSION_USER_CREATED_AT_CLAIM: Final = "user_created_at"
+_SESSION_CLAIMS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_SESSION_USER_CREATED_AT: Final[TypeAdapter[datetime | None]] = TypeAdapter(datetime | None)
+
+
+def seal_session_token(key: UserAPIKeyAuth, user_created_at: datetime | None) -> str:
+    """A ``litellm_login_`` credential for ``key``, carrying the creation time of the user row it was minted for
+    as its own claim, so the stamp never becomes a field of the request's auth object."""
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+
+    claims: Final = key.model_dump(mode="json", exclude_none=True)
+    stamped: Final = (
+        claims if user_created_at is None else {**claims, SESSION_USER_CREATED_AT_CLAIM: user_created_at.isoformat()}
+    )
+    return encrypt_bearer_token(json.dumps(stamped), prefix=LITELLM_SESSION_TOKEN_PREFIX)
 
 
 class ExperimentalUIJWTToken:
@@ -4457,10 +4473,6 @@ class ExperimentalUIJWTToken:
         import secrets
         from datetime import timedelta
 
-        from litellm.proxy.common_utils.encrypt_decrypt_utils import (
-            encrypt_bearer_token,
-        )
-
         if user_info.user_role is None:
             raise Exception("User role is required for CLI JWT login")
 
@@ -4490,7 +4502,6 @@ class ExperimentalUIJWTToken:
             expires=expires,
             max_budget=max_budget,
             user_id=user_info.user_id,
-            user_created_at=user_info.created_at,
             team_id=_team_id,
             team_alias=team_alias,
             team_models=list(team_models) if team_models is not None else [],
@@ -4505,14 +4516,12 @@ class ExperimentalUIJWTToken:
             agent_binding_revision=agent.binding_revision if agent is not None else None,
         )
 
-        return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+        return seal_session_token(valid_token, user_info.created_at)
 
     @staticmethod
     def get_key_object_from_ui_hash_key(
         hashed_token: str,
     ) -> UserAPIKeyAuth | None:
-        import json
-
         from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
         from litellm.proxy.common_utils.encrypt_decrypt_utils import (
             decrypt_bearer_token,
@@ -4522,7 +4531,10 @@ class ExperimentalUIJWTToken:
         if decrypted_token is None:
             return None
         try:
-            return UserAPIKeyAuth.model_validate(json.loads(decrypted_token))
+            claims: Final = _SESSION_CLAIMS.validate_python(json.loads(decrypted_token))
+            return UserAPIKeyAuth.model_validate(claims).issued_for_user_row(
+                _SESSION_USER_CREATED_AT.validate_python(claims.get(SESSION_USER_CREATED_AT_CLAIM))
+            )
         except Exception as e:
             undecodable: Final = Exception(
                 f"Invalid hash key. Hash key={hashed_token}. Decrypted token={decrypted_token}. Error: {e}"

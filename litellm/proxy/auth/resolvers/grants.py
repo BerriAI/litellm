@@ -125,9 +125,11 @@ class NotAMember:
 @dataclass(frozen=True, slots=True)
 class LookupDegraded:
     """A row could not be read for a reason that says nothing about the caller: the database is down or a
-    loader failed. The caller decides whether a grant it already holds may stand in."""
+    loader failed. The caller decides whether a grant it already holds may stand in. ``user_object`` is the user row
+    when only the team read failed."""
 
     error: Exception
+    user_object: LiteLLM_UserTable | None = None
 
 
 GrantDenial: TypeAlias = UserGone | TeamGone | NotAMember
@@ -280,7 +282,7 @@ class GrantResolver:
         except TeamNotFoundError:
             return TeamGone(team_id=team_id)
         except Exception as error:
-            return LookupDegraded(error=error)
+            return LookupDegraded(error=error, user_object=user_object)
         return ResolvedGrants(user_object, team_object, membership, effective_user_id)
 
     async def _user(self, lookup: UserLookup) -> LiteLLM_UserTable | None:

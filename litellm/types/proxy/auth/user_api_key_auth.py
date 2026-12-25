@@ -170,7 +170,6 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
 
     api_key: str | None = None
     agent_binding_revision: str | None = Field(default=None, exclude_if=partial(operator.is_, None))
-    user_created_at: datetime | None = Field(default=None, exclude_if=partial(operator.is_, None))
     _access_group_rule_grants: frozenset[str] = PrivateAttr(default=frozenset())
     _dashboard_session_origin: "UserAPIKeyAuth | None" = PrivateAttr(default=None)
     _dashboard_session_billing_team_id: str | None = PrivateAttr(default=None)
@@ -235,6 +234,18 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         )
         values: Final = _BILLING_FIELDS_ADAPTER.validate_python(origin.model_dump(include=set(fields)))
         return self.model_copy(update=values)
+
+    _user_created_at: datetime | None = PrivateAttr(default=None)
+
+    @property
+    def user_created_at(self) -> datetime | None:
+        """The creation time of the user row a session token was minted for. Never serialized."""
+        return self._user_created_at
+
+    def issued_for_user_row(self, created_at: datetime | None) -> "UserAPIKeyAuth":
+        stamped: Final = self.model_copy()
+        stamped._user_created_at = created_at
+        return stamped
 
     _role_permissions: frozenset[str] = PrivateAttr(default=frozenset())
 
