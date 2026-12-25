@@ -261,6 +261,23 @@ def _provider_usage_facts(custom_llm_provider: str, usage: Usage) -> Mapping[str
                 "citation": _count(getattr(usage, "citation_tokens", None)),
                 "web_search": {"requests": searches} if searches > 0 else None,
             }
+        case (
+            "bedrock"
+            | "bedrock_converse"
+            | "bedrock_mantle"
+            | "vertex_ai"
+            | "azure_ai"
+            | "azure"
+            | "anthropic"
+            | "anthropic_google_cloud"
+            | "claude_platform_on_aws"
+        ):
+            speed: Final[object] = getattr(usage, "speed", None)
+            geo: Final[object] = getattr(usage, "inference_geo", None)
+            return {
+                "speed": "fast" if speed == "fast" else None,
+                "inference_geo": geo if isinstance(geo, str) else None,
+            }
         case _:
             return {}
 

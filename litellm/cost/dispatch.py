@@ -61,6 +61,7 @@ from litellm.litellm_core_utils.core_helpers import (
     claude_subscription_usage,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.cost.shared.model_resolution import is_azure_model_router
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
@@ -764,22 +765,25 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
             return None
 
 
-_PYTHON_TOKEN_RULE_PROVIDERS: Final = frozenset(
-    {
-        *FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
-        "bedrock",
-        "bedrock_converse",
-        "bedrock_mantle",
-        "azure_ai",
-    }
-)
-"""Providers whose Python token rule still reads facts the typed query does not carry."""
+def _reads_a_fact_rust_is_not_handed(call: _PricedCall) -> bool:
+    """A Bedrock call priced on a row its caller resolved, and an Azure AI call that owes the Model Router fee."""
+    match call.custom_llm_provider:
+        case "bedrock":
+            return call.bedrock_model_info is not None
+        case "azure_ai":
+            return (
+                is_azure_model_router(call.model)
+                or azure_ai_pricing.is_router_fee_entry(call.model)
+                or (call.request_model is not None and is_azure_model_router(call.request_model))
+            )
+        case _:
+            return False
 
 
 def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
     """The token rule Rust ports for the call's provider. None leaves the call to the provider's Python rule."""
     if (
-        call.custom_llm_provider in _PYTHON_TOKEN_RULE_PROVIDERS
+        _reads_a_fact_rust_is_not_handed(call)
         or call.completion_window is not None
         or _reads_a_price_rust_has_no_meter_for(call)
     ):
@@ -799,7 +803,7 @@ def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
 def _rust_decisions_cost(call: _PricedCall) -> tuple[float, float] | None:
     """A decisions call on the row's decisions prices, or as the token call it otherwise is."""
     if (
-        call.custom_llm_provider in _PYTHON_TOKEN_RULE_PROVIDERS
+        _reads_a_fact_rust_is_not_handed(call)
         or call.completion_window is not None
         or _reads_a_price_rust_has_no_meter_for(call)
     ):

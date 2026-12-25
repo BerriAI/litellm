@@ -116,6 +116,7 @@ impl Rule {
         let web_search = query.usage.web_search.is_some();
         match &candidate.provider {
             Provider::Anthropic => Ok(Self::Anthropic),
+            Provider::Other(name) if name == "anthropic_google_cloud" => Ok(Self::Anthropic),
             Provider::Bedrock => Ok(Self::Bedrock {
                 geo: lookup == Lookup::Catalog && at.provenance != Provenance::Registered,
             }),
