@@ -60,9 +60,11 @@ def _vertex_deployment(params: Mapping[str, object]) -> _Deployment | None:
     return _Deployment(upstream, credentials)
 
 
-async def _select_deployment(model: str, router: Router, call_id: str) -> _Deployment | None:
+async def _select_deployment(model: str, router: Router, call_id: str, team_id: str | None) -> _Deployment | None:
     try:
-        deployment: Final = await router.select(model, {"litellm_call_id": call_id}, kind="pass_through")
+        deployment: Final = await router.select(
+            model, {"litellm_call_id": call_id, "metadata": {"user_api_key_team_id": team_id}}, kind="pass_through"
+        )
     except Exception as error:  # noqa: BLE001  # a model outside the router can still use the URL credentials
         verbose_proxy_logger.debug(
             "Vertex interactions deployment lookup failed for %s: %s", model, type(error).__name__
@@ -74,11 +76,12 @@ async def _select_deployment(model: str, router: Router, call_id: str) -> _Deplo
     return _vertex_deployment(params) if params else None
 
 
-def _pinned_deployment(route: InteractionRoute, model: str, router: Router) -> _Deployment | None:
+def _pinned_deployment(route: InteractionRoute, model: str, router: Router, team_id: str | None) -> _Deployment | None:
+    registry: Final = router.registry()
     candidates: Final = tuple(
         target
-        for row in router.registry().deployments(model) or ()
-        if (target := _vertex_deployment(row["litellm_params"])) is not None
+        for row in registry.deployments(model, team_id=team_id) or ()
+        if registry.includes(row, team_id=team_id) and (target := _vertex_deployment(row["litellm_params"])) is not None
     )
     for candidate in candidates:
         if route.accepts_credentials(candidate.credentials.vertex_project, candidate.credentials.vertex_location):
@@ -94,6 +97,7 @@ async def resolve_interaction_route(
     llm_router: Router | None,
     call_id: str,
     codec: InteractionIdCodec,
+    team_id: str | None = None,
 ) -> InteractionRoute | InvalidInteractionId:
     item: Final = get_vertex_interaction_id_from_url(endpoint)
     previous: Final = body.get("previous_interaction_id") if body is not None else None
@@ -123,7 +127,9 @@ async def resolve_interaction_route(
     if not isinstance(model, str) or not model or llm_router is None:
         return route
     deployment: Final = (
-        _pinned_deployment(route, model, llm_router) if pinned else await _select_deployment(model, llm_router, call_id)
+        _pinned_deployment(route, model, llm_router, team_id)
+        if pinned
+        else await _select_deployment(model, llm_router, call_id, team_id)
     )
     if deployment is None:
         return route
