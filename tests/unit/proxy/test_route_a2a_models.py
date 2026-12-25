@@ -350,6 +350,40 @@ async def test_route_a2a_bridge_agent_lets_the_request_win_except_for_the_agent_
     assert sent["model"] == "databricks_agent/my-agent"
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_route_a2a_bridge_agent_keeps_its_credential_name_and_organization_over_a_blank_request_value(
+    blank: str | None,
+) -> None:
+    agent = AgentResponse(
+        agent_id="dbx-agent-id",
+        agent_name="dbx-agent",
+        agent_card_params={"url": WORKSPACE},
+        litellm_params={
+            "custom_llm_provider": "databricks_agent",
+            "model": "my-agent",
+            "api_base": WORKSPACE,
+            "litellm_credential_name": "dbx-cred",
+            "organization": "org-agent",
+        },
+    )
+    data = {
+        "model": "a2a/dbx-agent",
+        "messages": [{"role": "user", "content": "ping"}],
+        "litellm_credential_name": blank,
+        "organization": blank,
+    }
+    completion = Mock(return_value="reply")
+
+    with (
+        patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry", _registry_with(agent)),
+        patch.object(litellm, "acompletion", completion),
+    ):
+        await route_a2a_agent_request(data=data, route_type="acompletion")
+
+    sent = completion.call_args.kwargs
+    assert (sent["litellm_credential_name"], sent["organization"]) == ("dbx-cred", "org-agent")
+
+
 @respx.mock
 async def test_route_a2a_bridge_agent_keeps_its_custom_inputs_and_extra_body_keys_over_the_callers(
     httpx_transport: None,

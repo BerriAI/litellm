@@ -825,8 +825,8 @@ class TestDashscopeCostCalculator:
                     "input_cost_per_token": 1.5e-06,
                     "cache_creation_input_token_cost": 1.875e-06,
                 },
-                1.875e-06,
-                id="no_one_hour_rate_bills_the_write_rate",
+                3e-06,
+                id="no_one_hour_rate_bills_twice_the_input_rate",
             ),
             pytest.param(
                 {
@@ -845,7 +845,7 @@ class TestDashscopeCostCalculator:
             ),
             pytest.param(
                 {
-                    "cache_creation_input_token_cost_above_1hr": 3e-06,
+                    "cache_creation_input_token_cost_above_1hr": 9e-06,
                     "tiered_pricing": [
                         {
                             "range": [0, 256000],
@@ -854,8 +854,8 @@ class TestDashscopeCostCalculator:
                         }
                     ],
                 },
-                1.875e-06,
-                id="tier_without_a_one_hour_rate_bills_the_tier_write_rate",
+                3e-06,
+                id="tier_without_a_one_hour_rate_bills_twice_the_tier_input_rate",
             ),
         ],
     )

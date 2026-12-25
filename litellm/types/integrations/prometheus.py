@@ -142,6 +142,7 @@ EXCEPTION_CLASS: Final = "exception_class"
 RATE_LIMIT_CATEGORY: Final = "rate_limit_category"
 RATE_LIMIT_TYPE: Final = "rate_limit_type"
 ZERO_COST_REASON_LABEL: Final = "reason"
+PROVIDER_FILTER_REASON_LABEL: Final = "reason"
 STATUS_CODE: Final = "status_code"
 EXCEPTION_LABELS: Final = [EXCEPTION_STATUS, EXCEPTION_CLASS]
 LATENCY_BUCKETS: Final = (
@@ -312,6 +313,7 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_guardrail_requests_total",
     "litellm_guardrail_actions_total",
     "litellm_zero_cost_requests_total",
+    "litellm_provider_filtered_responses_total",
     "litellm_spend_capture_rate",
     # Cache metrics
     "litellm_cache_hits_metric",
@@ -642,6 +644,12 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.MODEL_ID.value,
         UserAPIKeyLabelNames.API_PROVIDER.value,
         ZERO_COST_REASON_LABEL,
+    )
+
+    litellm_provider_filtered_responses_total = (
+        UserAPIKeyLabelNames.v1_LITELLM_MODEL_NAME.value,
+        UserAPIKeyLabelNames.API_PROVIDER.value,
+        PROVIDER_FILTER_REASON_LABEL,
     )
 
     litellm_spend_capture_rate = (UserAPIKeyLabelNames.API_PROVIDER.value,)

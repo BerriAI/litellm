@@ -67,13 +67,6 @@ class LoggingCallbackManager:
             else:
                 self._safe_add_callback_to_list(callback=callback, parent_list=litellm.input_callback)
 
-    def add_litellm_service_callback(self, callback: CustomLogger | str | Callable[..., object]):
-        """
-        Add a service callback to litellm.service_callback
-        """
-        with _callback_lists_lock:
-            self._safe_add_callback_to_list(callback=callback, parent_list=litellm.service_callback)
-
     def add_litellm_callback(self, callback: CustomLogger | str | Callable[..., object]):
         """
         Add a callback to litellm.callbacks

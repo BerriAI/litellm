@@ -16,6 +16,7 @@ import type {
   UnavailableReason,
 } from "../insightsTypes";
 import { CLIENTS, OTHER_CLIENT } from "../clientCatalog";
+import { groupBy } from "../groupBy";
 import {
   chartPeriods,
   dayCount,
@@ -109,7 +110,7 @@ const totalCents = (slice: Slice): number => gatewayCents(slice) + (slice.subscr
 const tokensIn = (slice: Slice): number => sum(slice.sessions.map(({ tokens }) => tokens));
 
 const taskSpend = (sessions: readonly DemoSession[]): TaskSpend[] =>
-  [...Map.groupBy(sessions, ({ task }) => task)]
+  [...groupBy(sessions, ({ task }) => task)]
     .map(([task, rows]) => ({ task, spend: dollars(sum(rows.map(({ cents }) => cents))) }))
     .sort((a, b) => b.spend - a.spend);
 
@@ -214,7 +215,7 @@ const spendRow = (filters: FacetFilters, id: string, name: string, slice: Slice)
   tasks: taskSpend(slice.sessions),
 });
 
-const isActive = ({ spend }: SpendRow): boolean => spend > 0;
+const isActive = ({ spend, mergedPrs: prs }: SpendRow): boolean => spend > 0 || (prs.kind === "value" && prs.value > 0);
 const bySpend = (a: SpendRow, b: SpendRow): number => b.spend - a.spend;
 
 const count = (sessions: readonly DemoSession[]): ActivityCount => ({
@@ -223,7 +224,7 @@ const count = (sessions: readonly DemoSession[]): ActivityCount => ({
 });
 
 const countBy = (sessions: readonly DemoSession[], key: "task" | "model"): Record<string, ActivityCount> =>
-  Object.fromEntries([...Map.groupBy(sessions, (session) => session[key])].map(([name, rows]) => [name, count(rows)]));
+  Object.fromEntries([...groupBy(sessions, (session) => session[key])].map(([name, rows]) => [name, count(rows)]));
 
 export const createDemoSource = (filters: FacetFilters, requested: Period | null): InsightsSource => {
   const period = requested ?? monthToDate(DEMO_COVERAGE.end);
@@ -264,10 +265,10 @@ export const createDemoSource = (filters: FacetFilters, requested: Period | null
       costPerMillionTokens: measure(costPerMillion(company), null),
       cache: cacheUse(company),
     },
-    teams: teams.filter(isActive).sort(bySpend),
+    teams: teams.filter(({ spend }) => spend > 0).sort(bySpend),
   };
   const activity = ({ teamId, personId }: RowSelection): ActivityDay[] => {
-    const byDay = Map.groupBy(
+    const byDay = groupBy(
       company.sessions.filter(({ team, user }) => team === teamId && (personId === null || user === personId)),
       ({ day }) => day,
     );
