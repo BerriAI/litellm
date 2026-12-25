@@ -21,7 +21,7 @@ import litellm
 from litellm import Router
 from litellm.caching.redis_cache import RedisCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
-from litellm.router_strategy.least_busy_picks import Candidate, RedisPicks
+from litellm.router_strategy.least_busy_picks import Candidate, RedisPicks, reservations_key
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -112,96 +112,112 @@ def _picks(server: OwnedRedis, ttl_ms: int = 30_000) -> RedisPicks:
     return RedisPicks(RedisCache(host=server.host, port=server.port), ttl_ms=ttl_ms)
 
 
-def _key() -> str:
-    return f"least-busy-picks-{uuid.uuid4().hex}"
-
-
 def _token() -> str:
     return uuid.uuid4().hex
 
 
+def _counters(names: str) -> tuple[str, ...]:
+    return tuple(f"least-busy-count-{name}" for name in names)
+
+
 def test_a_pick_takes_the_candidate_with_the_least_in_flight_and_reserved_load(redis_server: OwnedRedis) -> None:
     picks: Final = _picks(redis_server)
-    key: Final = _key()
-    counters: Final = tuple(f"{key}-count-{name}" for name in "abc")
+    counters: Final = _counters("abc")
     with Redis(host=redis_server.host, port=redis_server.port) as redis:
         redis.set(counters[0], 3)
         redis.set(counters[2], 1)
     candidates: Final = (Candidate("a", 0, 0), Candidate("b", 0, 1), Candidate("c", 0, 0))
-    picks.pick(key, (Candidate("b", 0, 0),), (), _token())
+    picks.pick((Candidate("b", 0, 0),), (), _token())
 
-    assert picks.pick(key, candidates, counters, _token()) == 2
-    assert picks.pick(key, candidates, counters, _token()) == 1
-    assert picks.pick(key, (*candidates[:2], Candidate("c", 4, 0)), counters, "") == 0
+    assert picks.pick(candidates, counters, _token()) == 2
+    assert picks.pick(candidates, counters, _token()) == 1
+    assert picks.pick((*candidates[:2], Candidate("c", 4, 0)), counters, "") == 0
+
+
+def test_a_deployment_listed_twice_counts_its_picks_on_both_copies(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    listed_twice: Final = (Candidate("p", 0, 0), Candidate("p", 0, 0), Candidate("q", 0, 0))
+
+    assert [picks.pick(listed_twice, (), _token()) for _ in range(3)] == [0, 2, 0]
 
 
 def test_a_lookup_reserves_nothing_and_a_reservation_keeps_its_key_no_longer_than_its_ttl(
     redis_server: OwnedRedis,
 ) -> None:
     picks: Final = _picks(redis_server, ttl_ms=30_000)
-    key: Final = _key()
 
-    assert picks.pick(key, _IDLE, (), "") == 0
-    assert picks.pick(key, _IDLE, (), "") == 0
+    assert picks.pick(_IDLE, (), "") == 0
+    assert picks.pick(_IDLE, (), "") == 0
 
-    assert picks.pick(key, _IDLE, (), _token()) == 0
+    assert picks.pick(_IDLE, (), _token()) == 0
     with Redis(host=redis_server.host, port=redis_server.port) as redis:
-        assert 0 < int(redis.pttl(key)) <= 30_000
-    assert picks.pick(key, _IDLE, (), "") == 1
+        assert 0 < int(redis.pttl(reservations_key("a"))) <= 30_000
+    assert picks.pick(_IDLE, (), "") == 1
 
 
 def test_a_reservation_lapses_after_its_ttl(redis_server: OwnedRedis) -> None:
     picks: Final = _picks(redis_server, ttl_ms=300)
-    key: Final = _key()
-    picks.pick(key, _IDLE, (), _token())
+    picks.pick(_IDLE, (), _token())
 
-    assert picks.pick(key, _IDLE, (), "") == 1
-    assert eventually(lambda: picks.pick(key, _IDLE, (), ""), lambda index: index == 0) == 0
+    assert picks.pick(_IDLE, (), "") == 1
+    assert eventually(lambda: picks.pick(_IDLE, (), ""), lambda index: index == 0) == 0
 
 
 def test_releasing_a_reservation_frees_its_candidate(redis_server: OwnedRedis) -> None:
     picks: Final = _picks(redis_server)
-    key: Final = _key()
     token: Final = _token()
-    assert picks.pick(key, _IDLE, (), token) == 0
+    assert picks.pick(_IDLE, (), token) == 0
 
-    picks.release(key, f"{token}:a")
+    picks.release("a", token)
 
-    assert picks.pick(key, _IDLE, (), "") == 0
+    assert picks.pick(_IDLE, (), "") == 0
+
+
+def test_starting_a_pick_counts_its_request_once(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    counters: Final = _counters("ab")
+    picks.redis.increment_with_floor(counters[1], 1, 600)
+    token: Final = _token()
+    assert picks.pick(_IDLE, counters, token) == 0
+
+    picks.start("a", token, counters[0], 600)
+
+    with Redis(host=redis_server.host, port=redis_server.port) as redis:
+        assert int(redis.get(counters[0]) or 0) == 1
+    assert picks.pick(_IDLE, counters, "") == 0
 
 
 async def test_the_async_pick_and_release_behave_the_same_way(redis_server: OwnedRedis) -> None:
     picks: Final = _picks(redis_server)
-    key: Final = _key()
-    counters: Final = (f"{key}-count-a", f"{key}-count-b")
+    counters: Final = _counters("ab")
     await picks.redis.async_increment_with_floor(counters[0], 1, 600)
     token: Final = _token()
 
-    assert await picks.async_pick(key, _IDLE, counters, "") == 1
-    assert await picks.async_pick(key, _IDLE, counters, token) == 1
-    assert await picks.async_pick(key, _IDLE, counters, "") == 0
+    assert await picks.async_pick(_IDLE, counters, "") == 1
+    assert await picks.async_pick(_IDLE, counters, token) == 1
+    assert await picks.async_pick(_IDLE, counters, "") == 0
 
-    await picks.async_release(key, f"{token}:b")
+    await picks.async_release("b", token)
 
-    assert await picks.async_pick(key, _IDLE, counters, "") == 1
+    assert await picks.async_pick(_IDLE, counters, "") == 1
 
 
-def test_on_a_cluster_a_pick_counts_counters_in_other_slots_and_a_released_pick_lingers_its_grace(
-    cluster_port: int,
-) -> None:
+def test_on_a_cluster_counters_in_other_slots_count_and_a_started_pick_lingers_its_grace(cluster_port: int) -> None:
     picks: Final = RedisPicks(
-        RedisClusterCache(startup_nodes=[{"host": _HOST, "port": cluster_port}]), released_grace_ms=500
+        RedisClusterCache(startup_nodes=[{"host": _HOST, "port": cluster_port}]), started_grace_ms=500
     )
-    key: Final = _key()
-    counters: Final = (f"{key}-count-a", f"{key}-count-b")
-    picks.redis.increment_with_floor(counters[0], 1, 600)
-    token: Final = _token()
+    counters: Final = _counters("ab")
+    picks.redis.increment_with_floor(counters[1], 1, 600)
+    assert picks.pick(_IDLE, counters, "") == 0
+    started, unstarted = _token(), _token()
+    assert picks.pick(_IDLE, (), started) == 0
+    assert picks.pick(_IDLE, (), unstarted) == 1
 
-    assert picks.pick(key, _IDLE, counters, "") == 1
-    assert picks.pick(key, _IDLE, (), token) == 0
-    picks.release(key, f"{token}:a")
-    assert picks.pick(key, _IDLE, (), "") == 1
-    assert eventually(lambda: picks.pick(key, _IDLE, (), ""), lambda index: index == 0) == 0
+    picks.release("b", unstarted)
+    picks.start("a", started, counters[0], 600)
+
+    assert picks.pick(_IDLE, counters, "") == 1
+    assert eventually(lambda: picks.pick(_IDLE, counters, ""), lambda index: index == 0) == 0
 
 
 def _held_until_both_arrive(arrived: threading.Barrier) -> Callable[[Request], Reply]:
@@ -212,7 +228,7 @@ def _held_until_both_arrive(arrived: threading.Barrier) -> Callable[[Request], R
     return respond
 
 
-def _router(group: str, deployment_ids: tuple[str, ...], api_base: str, redis: dict[str, object]) -> Router:
+def _router(group: str, deployment_ids: tuple[str, ...], api_base: str, redis: dict[str, object], alias: str) -> Router:
     return Router(
         model_list=[
             {
@@ -223,36 +239,44 @@ def _router(group: str, deployment_ids: tuple[str, ...], api_base: str, redis: d
             for deployment_id in deployment_ids
         ],
         routing_strategy="least-busy",
+        model_group_alias={alias: group},
         num_retries=0,
         disable_cooldowns=True,
         **redis,
     )
 
 
-def _settled(redis: Redis, group: str) -> bool:
+def _settled(redis: Redis, group: str, deployment_ids: tuple[str, ...]) -> bool:
     in_flight: Final = sum(int(redis.get(key) or 0) for key in redis.scan_iter(f"{group}_request_count:*"))
     seconds, microseconds = redis.time()
-    live_picks: Final = redis.zcount(f"least_busy_picks:{group}", f"({seconds * 1000 + microseconds // 1000}", "+inf")
-    return in_flight == 0 and int(live_picks) == 0
+    now_ms: Final = seconds * 1000 + microseconds // 1000
+    live_picks: Final = sum(int(redis.zcount(reservations_key(id_), f"({now_ms}", "+inf")) for id_ in deployment_ids)
+    return in_flight == 0 and live_picks == 0
 
 
-async def _bursts(routers: tuple[Router, ...], redis: Redis, group: str) -> tuple[Counter[str], ...]:
-    async def burst() -> Counter[str]:
+async def _split_by_two_routers(
+    redis_settings: dict[str, object], redis: Redis, second_name: str = ""
+) -> tuple[Counter[str], ...]:
+    group: Final = f"least-busy-shared-{uuid.uuid4().hex[:8]}"
+    alias: Final = f"{group}-alias"
+    deployment_ids: Final = (f"{group}-a", f"{group}-b")
+    names: Final = (group, alias if second_name == "alias" else group)
+
+    async def burst(routers: tuple[Router, ...]) -> Counter[str]:
         answered: Final = await asyncio.gather(
-            *(router.acompletion(model=group, messages=[{"role": "user", "content": "Say ok"}]) for router in routers)
+            *(
+                router.acompletion(model=name, messages=[{"role": "user", "content": "Say ok"}])
+                for router, name in zip(routers, names, strict=True)
+            )
         )
-        await asyncio.to_thread(eventually, lambda: _settled(redis, group), bool)
+        await asyncio.to_thread(eventually, lambda: _settled(redis, group, deployment_ids), bool)
         return Counter(response._hidden_params["model_id"] for response in answered)
 
-    return tuple([await burst() for _ in range(_ROUNDS)])
-
-
-async def _split_by_two_routers(redis_settings: dict[str, object], redis: Redis) -> tuple[Counter[str], ...]:
-    group: Final = f"least-busy-shared-{uuid.uuid4().hex[:8]}"
-    deployment_ids: Final = (f"{group}-a", f"{group}-b")
     with wire_server(_held_until_both_arrive(threading.Barrier(2, timeout=60))) as upstream:
-        routers: Final = tuple(_router(group, deployment_ids, upstream.url + "/v1", redis_settings) for _ in range(2))
-        return await _bursts(routers, redis, group)
+        routers: Final = tuple(
+            _router(group, deployment_ids, upstream.url + "/v1", redis_settings, alias) for _ in range(2)
+        )
+        return tuple([await burst(routers) for _ in range(_ROUNDS)])
 
 
 async def test_two_routers_sharing_redis_split_every_burst_across_idle_deployments(
@@ -277,6 +301,17 @@ async def test_two_routers_sharing_a_redis_cluster_split_every_burst_across_idle
                 "cache_kwargs": {"startup_nodes": [{"host": _HOST, "port": cluster_port}]},
             },
             redis,
+        )
+
+    assert all(sorted(split.values()) == [1, 1] for split in splits), splits
+
+
+async def test_two_routers_reaching_the_same_deployments_under_two_names_split_every_burst(
+    redis_server: OwnedRedis,
+) -> None:
+    with Redis(host=redis_server.host, port=redis_server.port) as redis:
+        splits: Final = await _split_by_two_routers(
+            {"redis_host": redis_server.host, "redis_port": redis_server.port}, redis, second_name="alias"
         )
 
     assert all(sorted(split.values()) == [1, 1] for split in splits), splits

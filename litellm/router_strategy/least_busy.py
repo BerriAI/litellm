@@ -113,16 +113,16 @@ _PICKED_DEPLOYMENTS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tu
 @dataclass(frozen=True, slots=True)
 class _SharedPick:
     picks: SharedPicks
-    key: str
-    member: str
+    deployment_id: str
+    token: str
 
 
 _Pick: TypeAlias = tuple[float, str | None, InstanceOf[_SharedPick] | None]
 _PICKS: Final[TypeAdapter[tuple[_Pick, ...] | None]] = TypeAdapter(tuple[_Pick, ...] | None)
 
 
-def _shared_pick(picks: SharedPicks, key: str, token: str, deployment_id: str) -> _SharedPick | None:
-    return _SharedPick(picks, key, f"{token}:{deployment_id}") if token else None
+def _shared_pick(picks: SharedPicks, token: str, deployment_id: str) -> _SharedPick | None:
+    return _SharedPick(picks, deployment_id, token) if token else None
 
 
 def _request_count_key(model_group: str, deployment_id: str) -> str:
@@ -210,10 +210,6 @@ def _deployment_ref(kwargs: Mapping[str, object]) -> tuple[str, str] | None:
 
 def _reservation_key(deployment_id: str) -> str:
     return f"least_busy_reservations:{deployment_id}"
-
-
-def _shared_reservations_key(model_group: str) -> str:
-    return f"least_busy_picks:{model_group}"
 
 
 def _started_attempts_key(call_id: str, ref: tuple[str, str]) -> str:
@@ -308,11 +304,11 @@ def _warn_unwritable(key: str, error: Exception) -> None:
     )
 
 
-def _warn_unreleased(key: str, error: Exception) -> None:
+def _warn_unreleased(deployment_id: str, error: Exception) -> None:
     log_redis_failure(
         verbose_router_logger,
         logging.WARNING,
-        f"least-busy routing could not drop its pick under {key}, which lapses on its own",
+        f"least-busy routing could not drop its pick on deployment {deployment_id}, which lapses on its own",
         error,
     )
 
@@ -423,15 +419,15 @@ async def _async_uncount_shared(cache: DualCache, ref: tuple[str, str], buckets:
 
 
 def _release(pick: _SharedPick) -> None:
-    released: Final = _outcome(functools.partial(pick.picks.release, pick.key, pick.member))
+    released: Final = _outcome(functools.partial(pick.picks.release, pick.deployment_id, pick.token))
     if isinstance(released, Exception):
-        _warn_unreleased(pick.key, released)
+        _warn_unreleased(pick.deployment_id, released)
 
 
 async def _async_release(pick: _SharedPick) -> None:
-    released: Final = await _async_outcome(pick.picks.async_release(pick.key, pick.member))
+    released: Final = await _async_outcome(pick.picks.async_release(pick.deployment_id, pick.token))
     if isinstance(released, Exception):
-        _warn_unreleased(pick.key, released)
+        _warn_unreleased(pick.deployment_id, released)
 
 
 @with_service_target(ROUTER_USAGE_TARGET)
@@ -640,8 +636,15 @@ class LeastBusyLoggingHandler(CustomLogger):
         taken: Final = self._start_attempt(
             ref, call_id, kwargs.get("call_type") == CallTypes.pass_through.value, bucket
         )
-        self._count_shared(_shared_count_key(ref, None if call_id is None else bucket), 1)
-        _forget_shared(() if taken is None else (taken,))
+        key: Final = _shared_count_key(ref, None if call_id is None else bucket)
+        if taken is None:
+            self._count_shared(key, 1)
+            return
+        started: Final = _outcome(
+            functools.partial(taken.picks.start, taken.deployment_id, taken.token, key, IN_FLIGHT_COUNT_TTL_SECONDS)
+        )
+        if isinstance(started, Exception):
+            _warn_unwritable(key, started)
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_success_event(
@@ -713,16 +716,15 @@ class LeastBusyLoggingHandler(CustomLogger):
         if redis_cache is None or not healthy_deployments:
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
         picks: Final = self._shared_picks(redis_cache)
-        key: Final = _shared_reservations_key(model_group)
         token: Final = uuid.uuid4().hex if reserve else ""
         index: Final = _outcome(
-            lambda: picks.pick(key, self._candidates(deployment_ids, keys), self._shared_keys(refs), token)
+            lambda: picks.pick(self._candidates(deployment_ids, keys), self._shared_keys(refs), token)
         )
         if isinstance(index, Exception):
             _warn_unreadable(model_group, index)
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
         return self._picked(
-            healthy_deployments, deployment_ids, index, call_id, _shared_pick(picks, key, token, deployment_ids[index])
+            healthy_deployments, deployment_ids, index, call_id, _shared_pick(picks, token, deployment_ids[index])
         )
 
     @with_service_target(ROUTER_USAGE_TARGET)
@@ -740,16 +742,15 @@ class LeastBusyLoggingHandler(CustomLogger):
         if redis_cache is None or not healthy_deployments:
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
         picks: Final = self._shared_picks(redis_cache)
-        key: Final = _shared_reservations_key(model_group)
         token: Final = uuid.uuid4().hex if reserve else ""
         index: Final = await _async_outcome(
-            picks.async_pick(key, self._candidates(deployment_ids, keys), self._shared_keys(refs), token)
+            picks.async_pick(self._candidates(deployment_ids, keys), self._shared_keys(refs), token)
         )
         if isinstance(index, Exception):
             _warn_unreadable(model_group, index)
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
         return self._picked(
-            healthy_deployments, deployment_ids, index, call_id, _shared_pick(picks, key, token, deployment_ids[index])
+            healthy_deployments, deployment_ids, index, call_id, _shared_pick(picks, token, deployment_ids[index])
         )
 
     def _shared_keys(self, refs: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
