@@ -12,6 +12,7 @@ export interface ModelGroup {
   supports_background_chat?: boolean;
   supports_web_search?: boolean;
   supported_reasoning_efforts?: string[] | null;
+  supported_endpoints?: string[];
 }
 
 interface AvailableModel {
@@ -25,6 +26,7 @@ interface AvailableModel {
   supports_background_chat?: boolean | null;
   supports_web_search?: boolean | null;
   supported_reasoning_efforts?: string[] | null;
+  supported_endpoints?: string[] | null;
 }
 
 const toModelGroup = (item: AvailableModel): ModelGroup => {
@@ -40,6 +42,7 @@ const toModelGroup = (item: AvailableModel): ModelGroup => {
     ...(item.supported_reasoning_efforts !== undefined && {
       supported_reasoning_efforts: item.supported_reasoning_efforts,
     }),
+    ...(item.supported_endpoints && { supported_endpoints: item.supported_endpoints }),
   };
 };
 

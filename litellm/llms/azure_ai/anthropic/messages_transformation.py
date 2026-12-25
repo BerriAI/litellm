@@ -25,9 +25,6 @@ class AzureAnthropicMessagesConfig(AnthropicMessagesConfig):
     def custom_llm_provider(self) -> str | None:
         return "azure_ai"
 
-    def should_strip_billing_metadata(self) -> bool:
-        return True
-
     def anthropic_api_version(self, headers: Mapping[str, object], api_base: str | None) -> str | None:
         return requested_api_version(headers)
 

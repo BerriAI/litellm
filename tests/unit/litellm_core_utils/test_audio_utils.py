@@ -591,3 +591,42 @@ def test_duration_does_not_open_bare_string_tuple_content(tmp_path: Path) -> Non
     audio_path: Final = tmp_path / "sample.wav"
     audio_path.write_bytes(base64.b64decode(_encoded_audio(2, 8000, 1, "WAV")))
     assert calculate_request_duration(("sample.wav", str(audio_path))) is None
+
+
+_UPLOAD_CONTENT: Final = bytes(range(256)) * 64
+
+
+@pytest.mark.parametrize(
+    ("upload", "expected_name"),
+    [
+        (("meeting.mp3", _UPLOAD_CONTENT, "audio/mpeg"), "meeting.mp3"),
+        (("meeting.mp3", io.BytesIO(_UPLOAD_CONTENT)), "meeting.mp3"),
+        ((None, _UPLOAD_CONTENT), "audio.wav"),
+        (("", _UPLOAD_CONTENT), "audio.wav"),
+        ((_UPLOAD_CONTENT, _UPLOAD_CONTENT), "audio.wav"),
+        ((), "audio.wav"),
+        (_UPLOAD_CONTENT, "audio.wav"),
+        (bytearray(_UPLOAD_CONTENT), "audio.wav"),
+        (Path("recordings/meeting.mp3"), "meeting.mp3"),
+    ],
+    ids=[
+        "tuple_with_bytes",
+        "tuple_with_file",
+        "tuple_without_filename",
+        "tuple_with_empty_filename",
+        "tuple_with_bytes_filename",
+        "empty_tuple",
+        "bytes",
+        "bytearray",
+        "path",
+    ],
+)
+def test_audio_file_name_is_the_upload_name_and_never_its_content(upload: object, expected_name: str) -> None:
+    assert get_audio_file_name(upload) == expected_name
+
+
+def test_audio_file_name_of_an_open_file_is_its_name(tmp_path: Path) -> None:
+    audio_path: Final = tmp_path / "meeting.mp3"
+    audio_path.write_bytes(_UPLOAD_CONTENT)
+    with audio_path.open("rb") as audio_file:
+        assert get_audio_file_name(audio_file) == str(audio_path)

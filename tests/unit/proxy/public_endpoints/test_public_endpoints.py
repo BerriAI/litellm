@@ -291,6 +291,7 @@ def test_anthropic_provider_fields_support_byok():
     response = test_client.get("/public/providers/fields")
     assert response.status_code == 200
     providers = response.json()
+    assert all(p["litellm_provider"] != "claude_subscription" for p in providers)
 
     anthropic = next((p for p in providers if p["provider"] == "Anthropic"), None)
     assert anthropic is not None, "Anthropic provider entry not found"

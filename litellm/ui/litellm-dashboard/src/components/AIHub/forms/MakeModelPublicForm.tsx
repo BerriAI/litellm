@@ -13,7 +13,6 @@ import { toast } from "@/lib/toast";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toModelPublicationRequest } from "./makeModelPublicMapper";
 import { makeModelPublicSchema } from "./makeModelPublicSchema";
-import { displayMode } from "@/lib/decisionModels";
 
 const STEP_TITLES: ParseKeys[] = ["aiHub.makeModelPublic.steps.selectModels", "aiHub.makeModelPublic.steps.confirm"];
 
@@ -192,7 +191,7 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
                   <div className="flex-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="font-medium break-words">{model.model_group}</p>
-                      {model.mode && <Badge>{displayMode(model.mode)}</Badge>}
+                      {model.mode && <Badge>{model.mode}</Badge>}
                     </div>
                     <div className="flex flex-wrap gap-1 mt-1">
                       {model.providers.map((provider) => (

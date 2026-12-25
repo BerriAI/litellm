@@ -7,6 +7,7 @@ import {
   stageConfidence,
   switchyardSaveError,
   switchyardConfigSchema,
+  switchyardModelChoices,
   switchyardRouterPayload,
   toggleClassifier,
 } from "./switchyard_config";
@@ -116,12 +117,25 @@ describe("Switchyard configuration", () => {
     );
   });
   it.each([
-    ["evaluation", true],
     ["decisions", true],
     ["chat", false],
     [undefined, false],
   ])("treats mode %s as a decision model: %s", (mode, expected) => {
     expect(isDecisionModelMode(mode)).toBe(expected);
+  });
+  it("offers every reachable model that serves a decisions endpoint as a decision model", () => {
+    const available = [
+      { model_group: "typesafe/jev-latest", mode: "decisions" },
+      { model_group: "openai/gpt-6-luna", mode: "chat", supported_endpoints: ["/v1/responses", "/v1/decisions"] },
+      { model_group: "bespoke/nimble", mode: "decisions", supported_endpoints: ["/v1/systemone"] },
+      { model_group: "openai/gpt-5", mode: "chat", supported_endpoints: ["/v1/responses"] },
+      { model_group: "route", mode: "decisions" },
+      { model_group: "auto_router/other", mode: "decisions" },
+    ];
+    expect(switchyardModelChoices(available, "route")).toEqual({
+      models: ["openai/gpt-6-luna", "openai/gpt-5"],
+      decisionModels: ["typesafe/jev-latest", "openai/gpt-6-luna", "bespoke/nimble"],
+    });
   });
   it("blocks saving without a name or with the router as one of its own targets", () => {
     const config = { ...emptySwitchyardConfig(), models: { capable: "strong", efficient: "fast" } };

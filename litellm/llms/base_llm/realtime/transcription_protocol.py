@@ -1,7 +1,7 @@
 import base64
 import binascii
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Literal
 from urllib.parse import urlparse, urlunparse
@@ -34,6 +34,10 @@ class RealtimeTranscriptionProtocolError(ValueError):
     pass
 
 
+class RealtimeClientEventRefusedError(RealtimeTranscriptionProtocolError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class TranscriptionAudioFormat:
     layout: Literal["beta", "ga"]
@@ -56,6 +60,7 @@ class TranscriptionSessionUpdate:
     turn_detection: Mapping[str, JsonValue] | None
     turn_detection_disabled: bool
     unsupported_session_keys: tuple[str, ...] = ()
+    transcription_settings: Mapping[str, JsonValue] = field(default_factory=lambda: EMPTY_JSON_OBJECT)
 
     @property
     def turn_detection_type(self) -> JsonValue | None:
@@ -161,6 +166,7 @@ def parse_transcription_session_update(
         turn_detection=None if turn_detection is None else json_mapping(turn_detection, "turn_detection", error),
         turn_detection_disabled=turn_detection_present and turn_detection is None,
         unsupported_session_keys=_unsupported_session_keys(session, audio_input),
+        transcription_settings=transcription,
     )
 
 
@@ -257,12 +263,10 @@ def transcription_session_created_event(
     return event
 
 
-def error_event(message: str, error_type: str = "server_error") -> OpenAIRealtimeErrorEvent:
-    event: Final[OpenAIRealtimeErrorEvent] = {
-        "type": "error",
-        "error": {"type": error_type, "message": message},
-    }
-    return event
+def error_event(message: str, error_type: str = "server_error", *, code: str | None = None) -> OpenAIRealtimeErrorEvent:
+    if code is None:
+        return {"type": "error", "error": {"type": error_type, "message": message}}
+    return {"type": "error", "error": {"type": error_type, "message": message, "code": code}}
 
 
 def speech_event(

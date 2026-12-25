@@ -10,6 +10,9 @@ from typing import Final
 
 from litellm._logging import verbose_logger
 
+GEN_AI_LATEST_EXPERIMENTAL: Final = "gen_ai_latest_experimental"
+"""The ``OTEL_SEMCONV_STABILITY_OPT_IN`` token for the experimental GenAI conventions."""
+
 
 class GenAIOperation(str, Enum):
     """Values for ``gen_ai.operation.name``.
@@ -220,6 +223,7 @@ class LiteLLMError:
     CODE: Final = "litellm.provider.error.code"
     STACK_TRACE: Final = "litellm.provider.error.stack_trace"
     LLM_PROVIDER: Final = "litellm.provider.error.llm_provider"
+    PROVIDER_SPECIFIC_FIELDS: Final = "litellm.provider.error.provider_specific_fields"
 
 
 class ExceptionEvent:
@@ -374,6 +378,37 @@ class Metric:
     TIME_TO_FIRST_TOKEN: Final = "gen_ai.server.time_to_first_token"
     TIME_PER_OUTPUT_TOKEN: Final = "gen_ai.server.time_per_output_token"
     RESPONSE_DURATION: Final = "gen_ai.client.response.duration"
+
+
+class MetricBuckets:
+    """Default histogram bucket boundaries for the :class:`Metric` instruments.
+
+    Without them the SDK falls back to 0, 5, 10, 25, ... 10000, which is sized for
+    milliseconds and puts nearly every seconds-valued latency into one bucket.
+
+    The values are the GenAI semantic conventions' recommendations, read on 2026-12-22 from
+    https://github.com/open-telemetry/semantic-conventions/blob/v1.36.0/docs/gen-ai/gen-ai-metrics.md
+    The conventions stop at 81.92 s for a request and 10 s for the first token. Both lists
+    go on past that, so long reasoning and streaming calls do not all share the overflow bucket.
+    ``RESPONSE_DURATION`` and ``TOKEN_COST`` are litellm metrics with no convention.
+    The first measures the same kind of latency as ``OPERATION_DURATION`` and shares
+    its boundaries. The second spans a millionth of a dollar to a hundred dollars.
+    """
+
+    OPERATION_DURATION: Final = (
+        0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92,
+        163.84, 327.68, 655.36, 1310.72, 2621.44, 5242.88,
+    )  # fmt: skip
+    TOKEN_USAGE: Final = (
+        1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864,
+    )  # fmt: skip
+    TIME_TO_FIRST_TOKEN: Final = (
+        0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+        25.0, 50.0, 100.0, 250.0, 500.0,
+    )  # fmt: skip
+    TIME_PER_OUTPUT_TOKEN: Final = (0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5)
+    RESPONSE_DURATION: Final = OPERATION_DURATION
+    TOKEN_COST: Final = (0.000001, 0.00001, 0.0001, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 50.0, 100.0)
 
 
 # litellm ``custom_llm_provider`` -> ``gen_ai.provider.name`` value.

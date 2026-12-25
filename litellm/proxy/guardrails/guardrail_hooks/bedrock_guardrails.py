@@ -261,6 +261,7 @@ def _redacted_payload(payload: object) -> object:
 
 
 _RESPONSES_API_CALL_TYPES: Final = frozenset({CallTypes.responses, CallTypes.aresponses})
+_EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
 
 
 def _without_image_bytes(content: Sequence[BedrockContentItem]) -> tuple[BedrockContentItem, ...]:
@@ -2960,11 +2961,12 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             messages=filtered_messages,
             bedrock_guardrail_response=bedrock_guardrail_response,
         )
-        data["messages"] = self._merge_filtered_messages(
-            original_messages=filter_result.original_messages or new_messages,
-            updated_target_messages=updated_subset,
-            target_indices=filter_result.target_indices,
-        )
+        if call_type not in _EMBEDDING_CALL_TYPES:
+            data["messages"] = self._merge_filtered_messages(
+                original_messages=filter_result.original_messages or new_messages,
+                updated_target_messages=updated_subset,
+                target_indices=filter_result.target_indices,
+            )
 
         #########################################################
         ########## 3. Add the guardrail to the applied guardrails header ##########
@@ -3024,11 +3026,13 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             log_when_nothing_new=True,
         )
         if session_scan is True:
-            data["messages"] = self._merge_filtered_messages(  # rebind-ok: post_call reads the request messages back
-                original_messages=filter_result.original_messages or new_messages,
-                updated_target_messages=filtered_messages,
-                target_indices=filter_result.target_indices,
-            )
+            if call_type not in _EMBEDDING_CALL_TYPES:
+                unchanged_messages: Final = self._merge_filtered_messages(
+                    original_messages=filter_result.original_messages or new_messages,
+                    updated_target_messages=filtered_messages,
+                    target_indices=filter_result.target_indices,
+                )
+                data["messages"] = unchanged_messages  # rebind-ok: post_call reads the request messages back
             add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
             return data
 
@@ -3063,11 +3067,12 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 bedrock_guardrail_response=bedrock_guardrail_response,
             )
         )
-        data["messages"] = self._merge_filtered_messages(
-            original_messages=filter_result.original_messages or new_messages,
-            updated_target_messages=updated_subset,
-            target_indices=filter_result.target_indices,
-        )
+        if call_type not in _EMBEDDING_CALL_TYPES:
+            data["messages"] = self._merge_filtered_messages(
+                original_messages=filter_result.original_messages or new_messages,
+                updated_target_messages=updated_subset,
+                target_indices=filter_result.target_indices,
+            )
 
         #########################################################
         ########## 3. Add the guardrail to the applied guardrails header ##########
