@@ -68,7 +68,6 @@ class _SuccessEventKwargs(TypedDict, total=False):
 
     call_type: ReadOnly[object]
     cache_hit: ReadOnly[object]
-    litellm_params: ReadOnly[Mapping[str, object] | None]
     standard_logging_object: ReadOnly[StandardLoggingPayload | None]
 
 
@@ -334,12 +333,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
     def log_success_event(
         self, kwargs: _SuccessEventKwargs, response_obj: object, start_time: object, end_time: object
     ) -> None:
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
-            return
-        if kwargs.get("cache_hit") is True:
-            counted: Final = self._rpm_counted_for_cache_hit(kwargs)
-            if counted is not None:
-                self.usage.increment_sync(counted, -1, self.routing_args.ttl)
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or kwargs.get("cache_hit") is True:
             return
         try:
             """
@@ -385,12 +379,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
     async def async_log_success_event(
         self, kwargs: _SuccessEventKwargs, response_obj: object, start_time: object, end_time: object
     ) -> None:
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
-            return
-        if kwargs.get("cache_hit") is True:
-            counted: Final = self._rpm_counted_for_cache_hit(kwargs)
-            if counted is not None:
-                await self._increment_value_in_current_window(counted, -1, self.routing_args.ttl)
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or kwargs.get("cache_hit") is True:
             return
         try:
             """
@@ -425,18 +414,6 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             verbose_logger.exception(
                 "litellm.proxy.hooks.lowest_tpm_rpm_v2.py::async_log_success_event(): Exception occured - %s", e
             )
-
-    def _rpm_counted_for_cache_hit(self, kwargs: _SuccessEventKwargs) -> UsageCounter | None:
-        """The request the pre-call check counted for a call the response cache then answered. Calls that
-        run no pre-call check (rerank, moderation) counted nothing, so they have nothing to give back."""
-        metadata: Final = as_str_mapping((kwargs.get("litellm_params") or {}).get("metadata")) or {}
-        deployment_id: Final = (as_str_mapping(metadata.get("model_info")) or {}).get("id")
-        deployment_name: Final = metadata.get("deployment")
-        if deployment_id is None or deployment_name is None:
-            return None
-        current_minute: Final = get_utc_datetime().strftime("%H-%M")
-        counter: Final = UsageCounter.for_deployment(f"{deployment_id}", f"{deployment_name}", "rpm", current_minute)
-        return counter if (self.usage.get_local(counter) or 0) >= 1 else None
 
     def logs_failed_attempt(self, exception: BaseException) -> bool:
         return is_answer_without_an_image(exception)
