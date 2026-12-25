@@ -31,6 +31,7 @@ from litellm.types.utils import (
     LiteLLMBatch,
     ModelResponse,
     ModelResponseStream,
+    TextChoices,
     TextCompletionResponse,
     all_litellm_params,
     is_decisions_model_mode,
@@ -103,6 +104,32 @@ def test_text_completion_response_hidden_params_setter_preserves_identity() -> N
 
     assert response._hidden_params is replacement
     assert response.hidden_params["model_id"] == "replacement"
+
+
+@pytest.mark.parametrize("stream", (False, True))
+@pytest.mark.parametrize(
+    "supplied, expected",
+    (
+        ([TextChoices(index=2, text="Hello", finish_reason="length")], [(2, "Hello", "length")]),
+        ([{"index": 2, "text": "Hello", "finish_reason": "length"}], [(2, "Hello", "length")]),
+        (
+            [TextChoices(index=0, text="Hi"), {"index": 1, "text": "Hey", "finish_reason": "stop"}],
+            [(0, "Hi", None), (1, "Hey", "stop")],
+        ),
+        ([], []),
+        (None, [(0, None, None)]),
+    ),
+    ids=("instance", "dict", "several", "empty", "omitted"),
+)
+def test_text_completion_response_keeps_supplied_choices(
+    stream: bool,
+    supplied: list[TextChoices | dict[str, object]] | None,
+    expected: list[tuple[int, str | None, str | None]],
+) -> None:
+    response: Final = TextCompletionResponse(model="model", choices=supplied, stream=stream)
+
+    assert [(choice.index, choice.text, choice.finish_reason) for choice in response.choices] == expected
+    assert response.object == ("text_completion.chunk" if stream else "text_completion")
 
 
 def test_image_response_hidden_params_setter_preserves_identity() -> None:
