@@ -20769,8 +20769,8 @@
       "cacheWriteCostHint": "If left blank, known models use their cost map cache write rates, otherwise Input Cost.",
       "cacheWriteCostPlaceholder": "Defaults to the cost map cache write rate, else Input Cost",
       "cacheWriteCost1h": "Cache Write Cost (1 hour, per 1M tokens)",
-      "cacheWriteCost1hHint": "Rate for prompt cache writes with a 1 hour TTL (Anthropic's cache_control ttl 1h). If left blank, known models use their cost map 1 hour rate, otherwise Cache Write Cost.",
-      "cacheWriteCost1hPlaceholder": "Defaults to the cost map 1 hour rate, else Cache Write Cost",
+      "cacheWriteCost1hHint": "Rate for prompt cache writes with a 1 hour TTL (Anthropic's cache_control ttl 1h). If left blank, known models use their cost map 1 hour rate, otherwise the higher of twice Input Cost and 1.6 times Cache Write Cost, and 0 when Cache Write Cost is 0.",
+      "cacheWriteCost1hPlaceholder": "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
       "costPerSecond": "Cost Per Second",
       "useInPassThrough": "Use in pass-through routes",
       "useInPassThroughHint": "Allow using these credentials in pass-through routes. <docs>Learn more</docs>",
@@ -21942,8 +21942,8 @@
       },
       "cacheWriteCost1h": {
         "label": "Cache Write Cost (1 hour, per 1M tokens)",
-        "placeholder": "Defaults to the cost map 1 hour rate, else Cache Write Cost",
-        "description": "Rate for prompt cache writes with a 1 hour TTL. If left blank on save, known models use their cost map 1 hour rate, otherwise Cache Write Cost."
+        "placeholder": "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
+        "description": "Rate for prompt cache writes with a 1 hour TTL. If left blank on save, known models use their cost map 1 hour rate, otherwise the higher of twice Input Cost and 1.6 times Cache Write Cost, and 0 when Cache Write Cost is 0."
       },
       "apiBase": {
         "label": "API Base",
