@@ -13,7 +13,7 @@ from typing import Final, Literal, NoReturn
 import pytest
 from prisma import Prisma
 from prisma.client import QueryBuilder
-from prisma.engine.errors import EngineConnectionError
+from prisma.engine.errors import BinaryNotFoundError, EngineConnectionError
 from prisma.engine.query import QueryEngine
 from prisma.types import DatasourceOverride
 
@@ -210,6 +210,9 @@ class _EngineThatRecordsTheQuery:
     async def query(self, content: str, *, tx_id: object) -> NoReturn:
         raise _QuerySent(content)
 
+    def stop(self, timeout: object = None) -> None:
+        return None
+
 
 async def _graphql_sent(send: Callable[[Prisma], Awaitable[object]]) -> str:
     client: Final = Prisma()
@@ -227,7 +230,10 @@ async def _spend_update_batch(client: Prisma, user_id: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("line_break", ("\u0085", "\u2028", "\u2029"), ids=("U+0085", "U+2028", "U+2029"))
-async def test_a_value_holding_a_unicode_line_break_reaches_the_query_engine_unchanged(line_break: str) -> None:
+async def test_a_value_holding_a_unicode_line_break_reaches_the_query_engine_unchanged(
+    line_break: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(vars(sys.modules[QueryBuilder.__module__]), "indent", textwrap.indent)
     keep_unicode_line_breaks_in_query_values()
     user_id: Final = f"user{line_break}end"
 
@@ -243,17 +249,13 @@ async def test_a_value_holding_a_unicode_line_break_reaches_the_query_engine_unc
 
 @pytest.mark.asyncio
 async def test_connecting_through_the_wrapper_keeps_unicode_line_breaks_in_later_queries(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setitem(vars(sys.modules[QueryBuilder.__module__]), "indent", textwrap.indent)
-
-    def unavailable_engine(_: QueryEngine) -> NoReturn:
-        raise EngineConnectionError("engine startup failed")
-
-    monkeypatch.setattr(QueryEngine, "_ensure_file", unavailable_engine)
+    monkeypatch.setenv("PRISMA_QUERY_ENGINE_BINARY", str(tmp_path / "missing-query-engine"))
     client: Final = PrismaWrapper(Prisma(datasource={"url": "postgresql://unused@localhost/unused"}))
     try:
-        with pytest.raises(EngineConnectionError):
+        with pytest.raises(BinaryNotFoundError):
             await client.connect()
     finally:
         await client.disconnect()
