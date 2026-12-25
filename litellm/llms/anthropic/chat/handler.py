@@ -1621,7 +1621,6 @@ class ModelResponseIterator:
                 provider_specific_fields.update(stop_reason_fields)
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 provider_specific_fields.update(self._released_text_offsets())
-                thinking_blocks = self._released_offset_fragments()
                 if container:
                     provider_specific_fields["container"] = container
                     # Store container_id and re-emit code_interpreter_results
@@ -1685,7 +1684,11 @@ class ModelResponseIterator:
                             content=text,
                             tool_calls=[tool_use] if tool_use is not None else None,
                             provider_specific_fields=(provider_specific_fields if provider_specific_fields else None),
-                            thinking_blocks=(thinking_blocks if thinking_blocks else None),
+                            thinking_blocks=(
+                                thinking_blocks
+                                or (list(self._released_offset_fragments()) if type_chunk == "message_delta" else None)
+                                or None
+                            ),
                             reasoning_content=reasoning_content,
                             **refusal_fields,
                         ),
@@ -1812,7 +1815,9 @@ class ModelResponseIterator:
             ]
         }
 
-    def _released_offset_fragments(self) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
+    def _released_offset_fragments(
+        self,
+    ) -> Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
         """
         The same lengths as one more fragment of each thinking block, for a client
         that puts blocks together by ``index`` and sends back only the blocks.
@@ -1889,7 +1894,7 @@ class ModelResponseIterator:
                     delta=Delta(
                         content=text,
                         provider_specific_fields=dict(self._released_text_offsets()) or None,
-                        thinking_blocks=self._released_offset_fragments() or None,
+                        thinking_blocks=list(self._released_offset_fragments()) or None,
                     ),
                 )
             ],

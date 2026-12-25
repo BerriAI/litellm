@@ -258,7 +258,9 @@ def _with_text_offsets(
     block keeps it, so the turn can go back in the order it was written.
     """
     every_fragment: Final = tuple(chain.from_iterable(map(_thinking_fragments, chunks)))
-    placed_later: Final = {f["index"]: f["text_offset"] for f in every_fragment if _only_places_a_thinking_block(f)}
+    placed_later: Final = {
+        f.get("index"): f.get("text_offset") for f in every_fragment if _only_places_a_thinking_block(f)
+    }
     fragments: Final = tuple(f for f in every_fragment if not _only_places_a_thinking_block(f))
     ends: Final = tuple(index + 1 for index, fragment in enumerate(fragments) if _closes_a_thinking_block(fragment))
     if len(ends) != len(thinking_blocks):
