@@ -161,13 +161,40 @@ def cohere_embedding_response(
     )
 
 
+class _CohereImageUrl(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    url: str
+
+
+class _CohereContentPart(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: str | None = None
+    image_url: _CohereImageUrl | None = None
+
+
+class _CohereEmbedInput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: tuple[_CohereContentPart, ...] = ()
+
+
 class _CohereEmbedInputs(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
-    texts: tuple[object, ...] = ()
-    images: tuple[object, ...] = ()
-    inputs: tuple[object, ...] = ()
+    texts: tuple[str, ...] = ()
+    images: tuple[str, ...] = ()
+    inputs: tuple[_CohereEmbedInput, ...] = ()
     input_type: str | None = None
+
+
+def _content_values(embed_input: _CohereEmbedInput) -> Iterator[str]:
+    for part in embed_input.content:
+        if part.text is not None:
+            yield part.text
+        if part.image_url is not None:
+            yield part.image_url.url
 
 
 def embedding_request_from_cohere(body: Mapping[str, object]) -> Mapping[str, object]:
@@ -177,7 +204,7 @@ def embedding_request_from_cohere(body: Mapping[str, object]) -> Mapping[str, ob
         return MappingProxyType({"input": []})
     return MappingProxyType(
         {
-            "input": [*native.texts, *native.images, *native.inputs],
+            "input": [*native.texts, *native.images, *chain.from_iterable(map(_content_values, native.inputs))],
             **({"input_type": native.input_type} if native.input_type is not None else {}),
         }
     )

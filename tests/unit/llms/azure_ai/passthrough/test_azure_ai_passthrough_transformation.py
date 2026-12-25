@@ -794,8 +794,8 @@ _MIXED_INPUT: Final = {"content": [{"type": "text", "text": "a cat"}, {"type": "
         ),
         pytest.param({"images": [_IMAGE], "input_type": "image"}, {"input": [_IMAGE], "input_type": "image"}, id="images"),
         pytest.param(
-            {"inputs": [_MIXED_INPUT], "input_type": "search_document", "max_tokens": 512},
-            {"input": [_MIXED_INPUT], "input_type": "search_document"},
+            {"inputs": [_MIXED_INPUT, {"content": [{"type": "text", "text": "a dog"}]}], "max_tokens": 512},
+            {"input": ["a cat", _IMAGE, "a dog"]},
             id="inputs",
         ),
         pytest.param({"texts": "hello"}, {"input": []}, id="texts that are not a list"),

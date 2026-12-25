@@ -3023,12 +3023,17 @@ async def _admit_relay_call(
         "litellm_call_id": litellm_call_id,
         "metadata": dict(litellm_metadata),
     }
-    await proxy_logging_obj.pre_call_hook(
-        user_api_key_dict=user_api_key_dict,
-        data=admitted_request,
-        call_type=admission.call_type,
-        skip_guardrails=True,
-    )
+    try:
+        await proxy_logging_obj.pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            data=admitted_request,
+            call_type=admission.call_type,
+            skip_guardrails=True,
+        )
+    except Exception as refusal:  # noqa: BLE001  # every pre-call refusal is answered and logged as chat answers it
+        await ProxyBaseLLMRequestProcessing(
+            data=admitted_request, route_type=CallTypes.allm_passthrough_route.value
+        ).handle_llm_api_exception(e=refusal, user_api_key_dict=user_api_key_dict, proxy_logging_obj=proxy_logging_obj)
     return admitted_request
 
 
