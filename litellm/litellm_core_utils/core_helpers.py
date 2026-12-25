@@ -144,6 +144,20 @@ def as_str_mapping(value: object) -> Mapping[str, object] | None:
     return value if isinstance(value, (dict, Mapping)) else None
 
 
+def requests_audio_output(params: object) -> bool:
+    fields: Final = as_str_mapping(params)
+    if fields is None:
+        return False
+    extra_body: Final = as_str_mapping(fields.get("extra_body"))
+    return _names_audio(fields.get("modalities")) or (
+        extra_body is not None and _names_audio(extra_body.get("modalities"))
+    )
+
+
+def _names_audio(modalities: object) -> bool:
+    return isinstance(modalities, (list, tuple)) and "audio" in modalities
+
+
 _DECODED_JSON: Final = TypeAdapter(object)
 
 

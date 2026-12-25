@@ -59,6 +59,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     json_contains,
     provider_reported_usage_cost,
+    requests_audio_output,
     require_attributes,
     stamp_litellm_bill_on_usage,
     subscript,
@@ -397,7 +398,9 @@ def _tool_calling_choice_indices(upstream_choices: Sequence[object]) -> frozense
 
 def _closes_audio(audio: object) -> bool:
     fields: Final = as_str_mapping(audio)
-    return (fields.get("expires_at") if fields is not None else attribute_or_none(audio, "expires_at")) is not None
+    expires_at: Final = fields.get("expires_at") if fields is not None else attribute_or_none(audio, "expires_at")
+    data: Final = fields.get("data") if fields is not None else attribute_or_none(audio, "data")
+    return expires_at is not None and not data
 
 
 def _carries_upstream_token(chunk: object) -> bool:
@@ -411,15 +414,12 @@ def _delta_carries_token(delta: object) -> bool:
     return any(getattr(delta, field, None) for field in _TOKEN_DELTA_FIELDS)
 
 
-def _requests_audio_output(optional_params: object) -> bool:
-    params: Final = as_str_mapping(optional_params)
-    modalities: Final = params.get("modalities") if params is not None else None
-    return modalities is not None and "audio" in object_items(modalities)
+_PROVIDERS_OMITTING_AUDIO_FINISH_REASON: Final = frozenset({LlmProviders.OPENAI.value, LlmProviders.AZURE.value})
 
 
 def _ends_openai_chat_response(chunk: object) -> bool:
     """OpenAI and Azure audio output streams send no finish_reason, so their end shows as the audio's closing
-    expires_at delta, or as the usage-only chunk that is only sent once the whole response is done."""
+    delta, which carries only expires_at, or as the usage-only chunk that is only sent once the response is done."""
     choices: Final = object_items(attribute_or_none(chunk, "choices"))
     if not choices:
         return attribute_or_none(chunk, "usage") is not None
@@ -2315,8 +2315,10 @@ class CustomStreamWrapper:
             response_obj = self.handle_openai_chat_completion_chunk(chunk)
             if response_obj is None:
                 return _ProviderChunkEarlyReturn(None)
-            self.received_end_of_response = _requests_audio_output(
-                getattr(self.logging_obj, "optional_params", None)
+            self.received_end_of_response = (
+                (self._cached_logging_llm_provider or self.custom_llm_provider)
+                in _PROVIDERS_OMITTING_AUDIO_FINISH_REASON
+                and requests_audio_output(getattr(self.logging_obj, "optional_params", None))
             ) and (
                 _ends_openai_chat_response(chunk)
                 or (self.received_end_of_response and not _carries_upstream_token(chunk))

@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
+from types import MappingProxyType
 from typing import Final, Protocol
 
 import httpx
@@ -17,7 +18,7 @@ from pydantic import BaseModel
 
 import litellm
 from litellm.constants import DEFAULT_MAX_RETRIES
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import requests_audio_output, require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.logging_utils import (
@@ -94,6 +95,18 @@ def check_dynamic_azure_params(
 
 
 _check_dynamic_azure_params = check_dynamic_azure_params
+
+
+_NO_EXTRA_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_AUDIO_OUTPUT_USAGE: Final[Mapping[str, object]] = MappingProxyType({"stream_options": {"include_usage": True}})
+
+
+def _audio_output_usage_fields(data: Mapping[str, object]) -> Mapping[str, object]:
+    """LiteLLM asks Azure for no stream usage, yet an Azure audio output stream sends no finish_reason, so its
+    usage chunk is the only thing that marks its end and prices its audio. The caller still sees no usage chunk."""
+    if data.get("stream_options") is not None or not requests_audio_output(data):
+        return _NO_EXTRA_FIELDS
+    return _AUDIO_OUTPUT_USAGE
 
 
 class AzureChatCompletion(BaseAzureLLM, BaseLLM):
@@ -521,6 +534,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 status_code=500,
                 message="azure_client is not an instance of AzureOpenAI or OpenAI",
             )
+        upstream_data: Final = {**data, **_audio_output_usage_fields(data)}
         ## LOGGING
         logging_obj.pre_call(
             input=data["messages"],
@@ -532,11 +546,11 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 },
                 "api_base": api_base,
                 "acompletion": True,
-                "complete_input_dict": data,
+                "complete_input_dict": upstream_data,
             },
         )
         headers, response = self.make_sync_azure_openai_chat_completion_request(
-            azure_client=azure_client, data=data, timeout=timeout, logging_obj=logging_obj
+            azure_client=azure_client, data=upstream_data, timeout=timeout, logging_obj=logging_obj
         )
         logging_obj.model_call_details["response_headers"] = headers
         streamwrapper: Final = CustomStreamWrapper(
@@ -556,7 +570,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         api_key: str | None,
         api_version: str,
         dynamic_params: bool,
-        data: dict,
+        data: dict[str, object],
         model: str,
         timeout: float | httpx.Timeout,
         max_retries: int,
@@ -578,6 +592,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if not isinstance(azure_client, (AsyncAzureOpenAI, AsyncOpenAI)):
                 raise ValueError("Azure client is not an instance of AsyncAzureOpenAI or AsyncOpenAI")
 
+            upstream_data: Final = {**data, **_audio_output_usage_fields(data)}
             ## LOGGING
             logging_obj.pre_call(
                 input=data["messages"],
@@ -589,13 +604,13 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     },
                     "api_base": api_base,
                     "acompletion": True,
-                    "complete_input_dict": data,
+                    "complete_input_dict": upstream_data,
                 },
             )
 
             headers, response = await self.make_azure_openai_chat_completion_request(
                 azure_client=azure_client,
-                data=data,
+                data=upstream_data,
                 timeout=timeout,
                 logging_obj=logging_obj,
             )

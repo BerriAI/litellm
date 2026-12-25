@@ -3520,6 +3520,126 @@ async def _collect_text_stream(sync_mode: bool) -> list[ModelResponseStream]:
     return [chunk async for chunk in await litellm.acompletion(**request)]
 
 
+def _qwen_omni_audio_chunk(delta: Mapping[str, object]) -> Mapping[str, object]:
+    return {**_AUDIO_CHUNK, "model": "qwen3-omni-flash", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+
+
+_QWEN_OMNI_CUT_REPLY: Final = (
+    _qwen_omni_audio_chunk({"role": "assistant", "content": None}),
+    _qwen_omni_audio_chunk({"audio": {"id": "audio_1", "data": "AAAA", "expires_at": 1798176407}}),
+    _qwen_omni_audio_chunk({"audio": {"data": "BBBB", "expires_at": 1798176407}}),
+)
+
+
+async def _stream_request(request: Mapping[str, object], sync_mode: bool) -> list[ModelResponseStream]:
+    if sync_mode:
+        return list(litellm.completion(**request))
+    return [chunk async for chunk in await litellm.acompletion(**request)]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_audio_stream_whose_every_audio_chunk_carries_expires_at_still_fails_when_cut(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    """Qwen-Omni puts expires_at on every audio chunk, so only an audio delta with expires_at and no data closes."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _audio_stream_route(respx_mock, "openai", _QWEN_OMNI_CUT_REPLY)
+
+    with pytest.raises(MidStreamFallbackError, match="Stream ended before a finish_reason was received"):
+        await _stream_audio_reply("openai", sync_mode)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_audio_stream_from_a_provider_that_sends_finish_reasons_still_fails_when_cut(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://dashscope-audio.test/compatible-mode/v1"
+    respx_mock.post(url__startswith=api_base).mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_body((*_SPOKEN_REPLY, _USAGE_ONLY_CHUNK, _AUDIO_CLOSE_CHUNK)),
+        )
+    )
+    request: Final[Mapping[str, object]] = {
+        "model": "dashscope/qwen3-omni-flash",
+        "api_base": api_base,
+        "api_key": _AUDIO_API_KEY,
+        "messages": [{"role": "user", "content": "Say hello in five words."}],
+        "modalities": ["text", "audio"],
+        "audio": {"voice": "Cherry", "format": "wav"},
+        "stream": True,
+    }
+
+    with pytest.raises(MidStreamFallbackError, match="Stream ended before a finish_reason was received"):
+        await _stream_request(request, sync_mode)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_audio_reply_stays_finished_when_an_empty_chunk_follows_its_closing_delta(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    """Azure can send a content filter chunk with an empty delta after the audio closes."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _audio_stream_route(respx_mock, "azure", (*_SPOKEN_REPLY, _AUDIO_CLOSE_CHUNK, _audio_choice_chunk({})))
+
+    _, chunks = await _stream_audio_reply("azure", sync_mode)
+
+    assert _streamed_finish_reasons(chunks) == ["stop"]
+
+
+@pytest.mark.parametrize(
+    ("caller_stream_options", "upstream_stream_options"),
+    [
+        pytest.param(None, {"include_usage": True}, id="caller-sent-none"),
+        pytest.param({"include_usage": False}, {"include_usage": False}, id="caller-turned-usage-off"),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_azure_audio_stream_asks_for_usage_only_when_the_caller_sent_no_stream_options(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_stream_options: Mapping[str, object] | None,
+    upstream_stream_options: Mapping[str, object],
+    sync_mode: bool,
+) -> None:
+    """With usage on, a forced tool call with no audio still has an end, and its tokens are priced."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(
+        url__startswith=f"{_AZURE_AUDIO_API_BASE}/openai/deployments/gpt-audio-1.5/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_body((*_TOOL_CALL_REPLY, _USAGE_ONLY_CHUNK)),
+        )
+    )
+    request: Final[Mapping[str, object]] = {
+        "model": "azure/gpt-audio-1.5",
+        "api_base": _AZURE_AUDIO_API_BASE,
+        "api_version": "2025-04-01-preview",
+        "api_key": _AUDIO_API_KEY,
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        "modalities": ["text", "audio"],
+        "audio": {"voice": "alloy", "format": "pcm16"},
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        "tool_choice": "required",
+        "stream": True,
+        **({} if caller_stream_options is None else {"stream_options": caller_stream_options}),
+    }
+
+    chunks: Final = await _stream_request(request, sync_mode)
+
+    assert json.loads(route.calls.last.request.content)["stream_options"] == upstream_stream_options
+    assert _streamed_finish_reasons(chunks) == ["tool_calls"]
+    assert all(chunk.choices for chunk in chunks)
+
+
 class _DropsAfterFrames(httpx.AsyncByteStream):
     def __init__(self, frames: Sequence[Mapping[str, object]]) -> None:
         self.body: Final = b"".join(f"data: {json.dumps(frame)}\n\n".encode() for frame in frames)
