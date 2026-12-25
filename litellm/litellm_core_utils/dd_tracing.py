@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
+from pydantic import TypeAdapter
+
 from litellm.litellm_core_utils.core_helpers import has_attributes
 from litellm.secret_managers.main import get_secret_bool
 
@@ -168,7 +170,23 @@ class KeyQueryMaskTraceFilter:
         return trace
 
 
+_PROCESSORS: Final = TypeAdapter(tuple[object, ...])
+
+
+def _registered_trace_processors(dd_global_tracer: object) -> tuple[object, ...]:
+    registered: Final[object] = getattr(getattr(dd_global_tracer, "_span_aggregator", None), "user_processors", None)
+    if not isinstance(registered, (list, tuple)):
+        return ()
+    return tuple(
+        processor
+        for processor in _PROCESSORS.validate_python(registered)
+        if not isinstance(processor, KeyQueryMaskTraceFilter)
+    )
+
+
 def mask_key_queries_in_dd_traces() -> None:
     dd_global_tracer: Final[object] = getattr(importlib.import_module("ddtrace.trace"), "tracer", None)
     if has_attributes(dd_global_tracer, _TraceProcessorConfigurable, "configure"):
-        dd_global_tracer.configure(trace_processors=[KeyQueryMaskTraceFilter()])
+        dd_global_tracer.configure(
+            trace_processors=[*_registered_trace_processors(dd_global_tracer), KeyQueryMaskTraceFilter()]
+        )

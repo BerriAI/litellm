@@ -155,3 +155,35 @@ def test_dd_tracer_startup_masks_the_key_query_in_span_urls(monkeypatch: pytest.
         dd_global_tracer.configure(trace_processors=[])
 
     assert span.get_tag("http.url") == f"http://proxy.test{path}?alt=sse&key={REDACTED_HEADER_VALUE}"
+
+
+def test_dd_tracer_startup_keeps_the_trace_processors_already_registered(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ddtrace
+    from ddtrace.trace import tracer as dd_global_tracer
+
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    @dataclass
+    class _DropsHealthChecks:
+        seen: list[str]
+
+        def process_trace(self, trace):
+            self.seen.extend(span.name for span in trace)
+            return trace
+
+    operator_processor: Final = _DropsHealthChecks(seen=[])
+    monkeypatch.setenv("USE_DDTRACE", "true")
+    monkeypatch.setenv("DD_TRACE_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(ddtrace, "patch_all", lambda **_: None)
+    dd_global_tracer.configure(trace_processors=[operator_processor])
+    ProxyStartupEvent.init_dd_tracer()
+    ProxyStartupEvent.init_dd_tracer()
+    try:
+        with dd_global_tracer.trace("fastapi.request") as span:
+            span.set_tag("http.url", "http://proxy.test/v1beta/models/m:generateContent?key=query-key-of-the-caller")
+    finally:
+        dd_global_tracer.configure(trace_processors=[])
+
+    assert operator_processor.seen == ["fastapi.request"]
+    assert "query-key-of-the-caller" not in str(span.get_tag("http.url"))
+
