@@ -183,7 +183,7 @@ _INVOCATION_TOKEN_COUNTS_OR_OTHER: Final[TypeAdapter[_InvocationTokenCounts | ob
 
 def invocation_metrics_usage(event: Mapping[str, object]) -> Usage | None:
     counts: Final = _INVOCATION_TOKEN_COUNTS_OR_OTHER.validate_python(event.get("amazon-bedrock-invocationMetrics"))
-    if not isinstance(counts, _InvocationTokenCounts):
+    if not isinstance(counts, _InvocationTokenCounts) or counts.input_tokens == counts.output_tokens == 0:
         return None
     return Usage(
         prompt_tokens=counts.input_tokens,
@@ -361,14 +361,14 @@ class AmazonCohereChatConfig:
         return optional_params
 
 
-_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
+_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 
 
 def response_format_schema_from_request(data: str, json_mode: bool | None) -> ResponseFormatSchema | None:
     if not json_mode:
         return None
     try:
-        body: Final = _JSON_OBJECT.validate_python(json.loads(data))
+        body: Final = _REQUEST_BODY.validate_python(json.loads(data))
     except (json.JSONDecodeError, ValidationError):
         return None
     return JsonModeRequest.model_validate(body).tool_schema()
@@ -1005,8 +1005,6 @@ class AWSEventStreamDecoder:
         finish_reason = ""
         if "outputText" in chunk_data:
             text = chunk_data["outputText"]
-        elif "choices" in chunk_data:
-            return self._openai_chunk(_JSON_OBJECT.validate_python(chunk_data))
         # ai21 mapping
         elif "ai21" in self.model:  # fake ai21 streaming
             text = chunk_data["completions"][0]["data"]["text"]
@@ -1234,6 +1232,55 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
 
     def _stream_end_chunk(self) -> ModelResponseStream | None:
         return self.anthropic_model_response_iterator.cut_stream_chunk()
+
+
+_ANTHROPIC_STREAM_EVENT_TYPES: Final = frozenset(
+    {
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    }
+)
+_STREAM_CHOICES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _as_delta_choice(choice: Mapping[str, object]) -> Mapping[str, object]:
+    if "delta" in choice:
+        return choice
+    return {
+        "index": choice.get("index", 0),
+        "delta": object_mapping(choice.get("message")) or {"content": choice.get("text")},
+        "finish_reason": choice.get("finish_reason") or choice.get("stop_reason"),
+    }
+
+
+def _with_delta_choices(chunk_data: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **chunk_data,
+        "choices": [_as_delta_choice(choice) for choice in _STREAM_CHOICES.validate_python(chunk_data["choices"])],
+    }
+
+
+class AmazonUnmappedInvokeStreamDecoder(AWSEventStreamDecoder):
+    """Reads each event by its shape, since an invoke id that names no provider, such as an application inference
+    profile ARN, can front a Claude model or one that streams OpenAI-shaped chunks."""
+
+    def __init__(self, model: str) -> None:
+        super().__init__(model=model)
+        self._anthropic_chunks: Final = AmazonAnthropicClaudeStreamDecoder(model=model, sync_stream=True)
+
+    def chunk_parser(
+        self,
+        chunk_data: dict[str, object],  # mutable-ok: mirrors override contract
+    ) -> GChunk | ModelResponseStream | dict[str, object]:  # mutable-ok: mirrors override contract
+        if chunk_data.get("type") in _ANTHROPIC_STREAM_EVENT_TYPES:
+            return self._anthropic_chunks.chunk_parser(chunk_data)
+        if "choices" in chunk_data:
+            return self._openai_chunk(_with_delta_choices(chunk_data))
+        return super().chunk_parser(chunk_data)
 
 
 class AmazonDeepSeekR1StreamDecoder(AWSEventStreamDecoder):
