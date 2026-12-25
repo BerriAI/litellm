@@ -84,9 +84,10 @@ def _run_entrypoint(
     tmp_path: Path,
     use_ddtrace: str | None = None,
     *,
-    entrypoint: Path = DOCKER_ENTRYPOINT,
+    entrypoint: Path | None = None,
     **overrides: str | None,
 ) -> tuple[str, ...]:
+    entrypoint = entrypoint or _entrypoint_with_runtime_config(tmp_path)[0]
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True)
     _write_stubs(bin_dir, STUBBED_EXECUTABLES)
@@ -100,11 +101,11 @@ def _run_entrypoint(
 
 def _entrypoint_with_runtime_config(tmp_path: Path) -> tuple[Path, Path]:
     entrypoint: Final = tmp_path / "docker-entrypoint.sh"
-    entrypoint.write_text(DOCKER_ENTRYPOINT.read_text())
     hook: Final = tmp_path / "ui" / "docker-entrypoint.d" / "40-litellm-runtime-config.sh"
     hook.parent.mkdir(parents=True)
     runtime_dir: Final = tmp_path / "runtime"
     runtime_dir.mkdir()
+    entrypoint.write_text(DOCKER_ENTRYPOINT.read_text().replace("/tmp/litellm-ui", shlex.quote(str(runtime_dir))))
     hook.write_text(
         (REPO_ROOT / "litellm" / "ui" / "docker-entrypoint.d" / hook.name)
         .read_text()
@@ -158,43 +159,43 @@ def _entrypoint_argv(dockerfile: Path) -> tuple[str, ...]:
     return tuple(str(part) for part in json.loads(matches[-1]))
 
 
-_NGINX_DUPLICATE_STUB: Final = """#!/bin/sh
+_NGINX_STUB: Final = """#!/bin/sh
 echo "args=$*" >> "$RECORD"
-if [ "$1" = -t ]; then
+if [ "$1" = -t ] && grep -q server_tokens "$RUNTIME_DIR/server-tokens.conf" && [ -n "$OPERATOR_SERVER_TOKENS" ]; then
   echo 'nginx: [emerg] "server_tokens" directive is duplicate in /etc/nginx/nginx.conf:14' >&2
   exit 1
 fi
 """
 
 
-def test_ui_starts_without_the_shipped_server_tokens_when_nginx_reports_a_duplicate(tmp_path: Path) -> None:
-    shipped: Final = (REPO_ROOT / "litellm" / "ui" / "nginx.conf").read_text()
-    operator_conf: Final = tmp_path / "nginx.conf"
-    operator_conf.write_text(shipped.replace("http {\n", "http {\n  server_tokens on;\n", 1))
+@pytest.mark.parametrize(
+    "operator_server_tokens, shipped_default", [("", "server_tokens off;\n"), ("on", "")], ids=["shipped-config", "operator-set"]
+)
+def test_ui_starts_nginx_on_its_own_config_and_drops_the_default_server_tokens_only_on_a_duplicate(
+    tmp_path: Path, operator_server_tokens: str, shipped_default: str
+) -> None:
     runtime_dir: Final = tmp_path / "runtime"
     entrypoint, _ = _entrypoint_with_runtime_config(tmp_path)
-    entrypoint.write_text(
-        entrypoint.read_text()
-        .replace("/etc/nginx/nginx.conf", str(operator_conf))
-        .replace("/tmp/litellm-ui", str(runtime_dir))
-    )
     bin_dir: Final = tmp_path / "bin"
     bin_dir.mkdir()
     nginx: Final = bin_dir / "nginx"
-    nginx.write_text(_NGINX_DUPLICATE_STUB)
+    nginx.write_text(_NGINX_STUB)
     nginx.chmod(0o755)
     record: Final = tmp_path / "record.txt"
 
     result: Final = subprocess.run(
-        ["sh", str(entrypoint), "ui"], env=_entrypoint_env(bin_dir, record, {}), capture_output=True, text=True, check=False
+        ["sh", str(entrypoint), "ui"],
+        env=_entrypoint_env(
+            bin_dir, record, {"RUNTIME_DIR": str(runtime_dir), "OPERATOR_SERVER_TOKENS": operator_server_tokens}
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
     assert result.returncode == 0, f"stdout={result.stdout} stderr={result.stderr}"
-    assert record.read_text().splitlines() == ["args=-t", f"args=-g daemon off; -c {runtime_dir / 'nginx.conf'}"]
-    started_with: Final = (runtime_dir / "nginx.conf").read_text()
-    assert [line.strip() for line in started_with.splitlines() if "server_tokens" in line and not line.lstrip().startswith("#")] == [
-        "server_tokens on;"
-    ]
+    assert record.read_text().splitlines() == ["args=-t -g daemon off;", "args=-g daemon off;"]
+    assert (runtime_dir / "server-tokens.conf").read_text() == shipped_default
 
 
 @pytest.mark.parametrize(
