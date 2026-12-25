@@ -64,7 +64,8 @@ const OPENSEARCH: &str = "/opensearch";
 
 /// `LiteLLMRoutes.mapped_pass_through_routes` without `/langfuse`, which forwards observability
 /// traffic rather than inference, and `/opensearch`, which counts only an index search. A path
-/// below one of these counts under the prefix. The proxy's tests check this list against the enum.
+/// below one of these counts under the prefix unless it calls a batch, file, or tuning API. The
+/// proxy's tests check this list against the enum.
 pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
     "/backend-api/codex",
     "/bedrock",
@@ -98,9 +99,30 @@ pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
     "/fal_ai",
 ];
 
-/// `/openai_passthrough/{endpoint:path}` is registered ahead of `/{provider}/v1/files` and
-/// `/{provider}/v1/batches`, so its file and batch calls stay pass-through calls.
-const PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES: &str = "openai_passthrough";
+/// The resources of the provider batch, file, and fine-tuning APIs (OpenAI-shaped `files`,
+/// `uploads`, `batches`, `file_batches`, and `fine_tuning`, Cohere `datasets`, `embed-jobs`, and
+/// `finetuning`, and the Vertex, Bedrock, and Gemini batch and tuning jobs), matched as a path
+/// segment or a `:` method below a pass-through prefix. Like `/v1/files`, `/v1/batches`, and
+/// `/v1/fine_tuning/jobs`, they manage work rather than run it, so they never count.
+const PASSTHROUGH_BATCH_FILE_AND_TUNING_RESOURCES: [&str; 14] = [
+    "files",
+    "uploads",
+    "batches",
+    "file_batches",
+    "fine_tuning",
+    "datasets",
+    "embed-jobs",
+    "finetuning",
+    "batchPredictionJobs",
+    "tuningJobs",
+    "model-invocation-job",
+    "model-customization-jobs",
+    "batchGenerateContent",
+    "asyncBatchEmbedContent",
+];
+/// Mistral's batch API, `/v1/batch/jobs`, matched as a pair, since `batch` alone is a plausible
+/// deployment or model alias.
+const MISTRAL_BATCH_JOBS: (&str, &str) = ("batch", "jobs");
 const NATIVE_BATCH_CANCEL_PREFIX: &str = "v1/batches/";
 const NATIVE_BATCH_CANCEL_SUFFIX: &str = "/cancel";
 
@@ -138,7 +160,6 @@ fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(provider, route)| {
             !provider.is_empty()
-                && provider != PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES
                 && (route == "v1/files"
                     || route == "v1/batches"
                     || route
@@ -146,6 +167,19 @@ fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
                         .and_then(|batch| batch.strip_suffix(NATIVE_BATCH_CANCEL_SUFFIX))
                         .is_some())
         })
+}
+
+/// A dot segment is never a batch, file, or tuning call: the pass-through resolves it before
+/// forwarding, so `/anthropic/v1/files/../messages` reaches `/v1/messages` and has to count.
+fn calls_a_batch_file_or_tuning_api(below_prefix: &str) -> bool {
+    let parts = || below_prefix.split(['/', ':']);
+    let has_a_dot_segment = parts().any(|part| part == "." || part == "..");
+    let names_a_resource =
+        parts().any(|part| PASSTHROUGH_BATCH_FILE_AND_TUNING_RESOURCES.contains(&part));
+    let names_mistral_batch_jobs = parts()
+        .zip(parts().skip(1))
+        .any(|pair| pair == MISTRAL_BATCH_JOBS);
+    !has_a_dot_segment && (names_a_resource || names_mistral_batch_jobs)
 }
 
 fn mcp_route(path: &str) -> Option<&'static str> {
@@ -181,9 +215,9 @@ fn llm_route(path: &str) -> Option<&'static str> {
                 .find(|suffix| path.ends_with(suffix))
         })
         .or_else(|| {
-            PASSTHROUGH_PREFIXES
-                .into_iter()
-                .find(|prefix| below(path, prefix).is_some())
+            PASSTHROUGH_PREFIXES.into_iter().find(|prefix| {
+                below(path, prefix).is_some_and(|rest| !calls_a_batch_file_or_tuning_api(rest))
+            })
         })
 }
 
@@ -248,25 +282,90 @@ mod tests {
     #[case::provider_scoped_file_upload("/azure/v1/files", None)]
     #[case::provider_scoped_batch_create("/azure/v1/batches", None)]
     #[case::provider_scoped_batch_cancel("/openai/v1/batches/batch_abc/cancel", None)]
-    #[case::passthrough_with_trailing_slash(
-        "/openai/v1/batches/",
-        Some((Category::Llm, "/openai"))
-    )]
-    #[case::passthrough_below_provider_scoped_files(
-        "/anthropic/v1/files/file_abc",
-        Some((Category::Llm, "/anthropic"))
-    )]
+    #[case::passthrough_batch_create_with_trailing_slash("/openai/v1/batches/", None)]
+    #[case::passthrough_below_provider_scoped_files("/anthropic/v1/files/file_abc", None)]
     #[case::passthrough_below_provider_scoped_cancel(
         "/azure/v1/batches/batch_abc/cancel/extra",
-        Some((Category::Llm, "/azure"))
+        None
     )]
     #[case::mcp_scoped_file_upload("/mcp/v1/files", None)]
     #[case::mcp_scoped_batch_create("/mcp/v1/batches", None)]
     #[case::mcp_scoped_batch_cancel("/mcp/v1/batches/batch_abc/cancel", None)]
     #[case::mcp_below_scoped_files("/mcp/v1/files/", Some((Category::Mcp, "/mcp")))]
-    #[case::openai_passthrough_batch_create(
-        "/openai_passthrough/v1/batches",
-        Some((Category::Llm, "/openai_passthrough"))
+    #[case::openai_passthrough_batch_create("/openai_passthrough/v1/batches", None)]
+    #[case::openai_passthrough_file_upload("/openai_passthrough/v1/files", None)]
+    #[case::openai_passthrough_upload_part("/openai_passthrough/v1/uploads/upload_abc/parts", None)]
+    #[case::azure_file_upload("/azure/openai/files", None)]
+    #[case::azure_batch_create("/azure/openai/batches", None)]
+    #[case::azure_batch_cancel("/azure/openai/batches/batch_abc/cancel", None)]
+    #[case::azure_v1_file_upload("/azure/openai/v1/files", None)]
+    #[case::azure_ai_file_upload("/azure_ai/openai/files", None)]
+    #[case::anthropic_batch_create("/anthropic/v1/messages/batches", None)]
+    #[case::anthropic_batch_cancel("/anthropic/v1/messages/batches/msgbatch_abc/cancel", None)]
+    #[case::vertex_batch_create(
+        "/vertex_ai/v1/projects/p/locations/us-central1/batchPredictionJobs",
+        None
+    )]
+    #[case::vertex_batch_cancel(
+        "/vertex_ai/v1/projects/p/locations/us-central1/batchPredictionJobs/123:cancel",
+        None
+    )]
+    #[case::bedrock_batch_create("/bedrock/model-invocation-job", None)]
+    #[case::bedrock_batch_stop("/bedrock/model-invocation-job/job_abc/stop", None)]
+    #[case::gemini_batch_create(
+        "/gemini/v1beta/models/gemini-3.8-flash:batchGenerateContent",
+        None
+    )]
+    #[case::gemini_embedding_batch_create(
+        "/gemini/v1beta/models/gemini-embedding-001:asyncBatchEmbedContent",
+        None
+    )]
+    #[case::gemini_batch_cancel("/gemini/v1beta/batches/batch_abc:cancel", None)]
+    #[case::gemini_file_upload("/gemini/upload/v1beta/files", None)]
+    #[case::mistral_batch_create("/mistral/v1/batch/jobs", None)]
+    #[case::mistral_batch_cancel("/mistral/v1/batch/jobs/job_abc/cancel", None)]
+    #[case::cohere_dataset_upload("/cohere/v1/datasets", None)]
+    #[case::cohere_embed_job_create("/cohere/v1/embed-jobs", None)]
+    #[case::cohere_embed_job_cancel("/cohere/v1/embed-jobs/job_abc/cancel", None)]
+    #[case::openai_passthrough_vector_store_file_batch(
+        "/openai_passthrough/v1/vector_stores/vs_abc/file_batches",
+        None
+    )]
+    #[case::openai_passthrough_fine_tuning_create("/openai_passthrough/v1/fine_tuning/jobs", None)]
+    #[case::azure_fine_tuning_cancel("/azure/openai/fine_tuning/jobs/ftjob_abc/cancel", None)]
+    #[case::mistral_fine_tuning_create("/mistral/v1/fine_tuning/jobs", None)]
+    #[case::cohere_fine_tuning_create("/cohere/v1/finetuning/finetuned-models", None)]
+    #[case::vertex_tuning_create("/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs", None)]
+    #[case::vertex_tuning_cancel(
+        "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs/123:cancel",
+        None
+    )]
+    #[case::bedrock_customization_create("/bedrock/model-customization-jobs", None)]
+    #[case::inference_through_a_dot_segment_below_a_file_api(
+        "/anthropic/v1/files/../messages",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::inference_through_a_current_dir_segment(
+        "/cohere/v1/datasets/./../../v2/chat",
+        Some((Category::Llm, "/cohere"))
+    )]
+    #[case::model_alias_named_batch(
+        "/bedrock/model/team/batch/claude/converse",
+        Some((Category::Llm, "/bedrock"))
+    )]
+    #[case::batch_not_followed_by_jobs("/watsonx/ml/v1/deployments/batch/text/generation", Some((Category::Llm, "/watsonx")))]
+    #[case::gemini_sync_batch_embeddings(
+        "/gemini/v1beta/models/gemini-embedding-001:batchEmbedContents",
+        Some((Category::Llm, "/gemini"))
+    )]
+    #[case::vertex_predict(
+        "/vertex_ai/v1/projects/p/locations/us-central1/publishers/google/models/text-embedding-005:predict",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::cohere_chat("/cohere/v2/chat", Some((Category::Llm, "/cohere")))]
+    #[case::inference_suffix_below_a_resource_named_like_a_file_api(
+        "/azure/openai/deployments/files/chat/completions",
+        Some((Category::Llm, "/chat/completions"))
     )]
     #[case::passthrough_below_v1(
         "/anthropic/v1/messages",

@@ -122,6 +122,11 @@ def test_is_pure_asgi_not_base_http_middleware():
         ("/cohere/v2/chat", (BillableCategory.LLM, "/cohere")),
         # Passthrough inference bills under its provider prefix
         ("/anthropic/v1/messages", (BillableCategory.LLM, "/anthropic")),
+        ("/gemini/v1beta/models/gemini-embedding-001:batchEmbedContents", (BillableCategory.LLM, "/gemini")),
+        ("/azure/openai/deployments/files/chat/completions", (BillableCategory.LLM, "/chat/completions")),
+        # a dot segment is resolved before forwarding, so this reaches /v1/messages
+        ("/anthropic/v1/files/../messages", (BillableCategory.LLM, "/anthropic")),
+        ("/bedrock/model/team/batch/claude/converse", (BillableCategory.LLM, "/bedrock")),
         # Bare AWS-SDK-shaped route carries the operation in X-Amz-Target and writes SpendLogs
         ("/comprehendmedical", (BillableCategory.LLM, "/comprehendmedical")),
         ("/comprehendmedical/DetectEntitiesV2", (BillableCategory.LLM, "/comprehendmedical")),
@@ -210,6 +215,51 @@ def test_classify_non_billable_returns_none(path: str):
     assert classify_billable_request(path) is None
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/azure/openai/files",
+        "/azure/openai/batches",
+        "/azure/openai/batches/batch_abc/cancel",
+        "/azure/openai/v1/files",
+        "/azure/openai/v1/batches",
+        "/azure_ai/openai/files",
+        "/anthropic/v1/messages/batches",
+        "/anthropic/v1/messages/batches/msgbatch_abc/cancel",
+        "/vertex_ai/v1/projects/p/locations/us-central1/batchPredictionJobs",
+        "/vertex_ai/v1/projects/p/locations/us-central1/batchPredictionJobs/123:cancel",
+        "/bedrock/model-invocation-job",
+        "/bedrock/model-invocation-job/job_abc/stop",
+        "/gemini/v1beta/models/gemini-3.8-flash:batchGenerateContent",
+        "/gemini/v1beta/models/gemini-embedding-001:asyncBatchEmbedContent",
+        "/gemini/v1beta/batches/batch_abc:cancel",
+        "/gemini/upload/v1beta/files",
+        "/mistral/v1/batch/jobs",
+        "/mistral/v1/batch/jobs/job_abc/cancel",
+        "/cohere/v1/datasets",
+        "/cohere/v1/embed-jobs",
+        "/cohere/v1/embed-jobs/job_abc/cancel",
+        "/openai_passthrough/v1/files",
+        "/openai_passthrough/v1/batches",
+        "/openai_passthrough/v1/batches/batch_abc/cancel",
+        "/openai_passthrough/v1/uploads",
+        "/openai_passthrough/v1/uploads/upload_abc/parts",
+        "/openai_passthrough/v1/uploads/upload_abc/complete",
+        "/openai_passthrough/v1/vector_stores/vs_abc/file_batches",
+        "/openai_passthrough/v1/fine_tuning/jobs",
+        "/openai_passthrough/v1/fine_tuning/jobs/ftjob_abc/cancel",
+        "/azure/openai/fine_tuning/jobs",
+        "/mistral/v1/fine_tuning/jobs",
+        "/cohere/v1/finetuning/finetuned-models",
+        "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs",
+        "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs/123:cancel",
+        "/bedrock/model-customization-jobs",
+    ],
+)
+def test_pass_through_batch_file_and_tuning_calls_do_not_count(path: str) -> None:
+    assert classify_billable_request(path) is None
+
+
 @pytest.mark.usefixtures("configured_eu_jev_route")
 def test_a_pass_through_configured_at_the_eu_jev_decision_path_is_still_billed() -> None:
     assert classify_billable_request("/eu_jev/v1/systemone") == (BillableCategory.LLM, "/eu_jev/v1/systemone")
@@ -259,11 +309,7 @@ def test_classify_get_reads_are_not_billable(path: str):
 
 _PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
 _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
-    *(
-        (prefix, (BillableCategory.LLM, prefix))
-        for prefix in billable_route_passthrough_prefixes()
-        if prefix.count("/") == 1
-    ),
+    *((prefix, None) for prefix in billable_route_passthrough_prefixes() if prefix.count("/") == 1),
     ("/mcp", (BillableCategory.MCP, "/mcp")),
 )
 
@@ -283,7 +329,7 @@ async def _load_lazy_features_below(app: FastAPI, prefix: str) -> None:
 
 @pytest.mark.parametrize("prefix, catch_all_classification", _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS)
 def test_provider_scoped_routes_count_like_the_route_that_serves_them(
-    prefix: str, catch_all_classification: tuple[BillableCategory, str]
+    prefix: str, catch_all_classification: tuple[BillableCategory, str] | None
 ) -> None:
     from litellm.proxy.proxy_server import app as proxy_app
 
