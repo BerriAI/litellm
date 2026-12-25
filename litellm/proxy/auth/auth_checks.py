@@ -5192,6 +5192,8 @@ def check_model_access_helper(
     models: list[str],
     team_model_aliases: dict[str, str] | None = None,
     team_id: str | None = None,
+    *,
+    match_wildcards: bool = True,
 ) -> bool:
     ## check if model in allowed model names
     from collections import defaultdict
@@ -5218,7 +5220,7 @@ def check_model_access_helper(
     if _model_in_team_aliases(model=model, team_model_aliases=team_model_aliases):
         return True
 
-    if model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=filtered_models):
+    if match_wildcards and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=filtered_models):
         return True
 
     all_model_access: bool = False
@@ -5366,6 +5368,10 @@ def _can_object_call_model(
         )
     )
 
+    rerouted_name: Final = (
+        model if live_team_alias_target != model or global_or_router_alias_target not in (None, model) else None
+    )
+
     ## check model access for alias + underlying model - allow if either is in allowed models
     for m in potential_models:
         if check_model_access_helper(
@@ -5374,6 +5380,7 @@ def _can_object_call_model(
             models=models,
             team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
+            match_wildcards=m != rerouted_name,
         ):
             return True
     if any(
