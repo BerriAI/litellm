@@ -3282,6 +3282,7 @@ async def test_bucket_config_reload_keeps_sending_the_key_the_db_stores_for_a_cr
         }
         bucket: Final = _FakeBucket({"credential_list": [dict(_LUNA_CREDENTIAL)], "model_list": [vault_model]})
         proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
         monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
         monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
         stored_in_db: Final = _fake_prisma_with_encrypted_credential("luna-vault", "luna-db-key")
@@ -3296,6 +3297,41 @@ async def test_bucket_config_reload_keeps_sending_the_key_the_db_stores_for_a_cr
 
     assert authorizations == ["Bearer luna-db-key"]
     assert _model_names(router) == {"luna-vault", "luna-new"}
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_sends_the_files_key_for_a_name_the_api_created_while_db_credentials_are_not_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _luna_upstream() as (api_base, authorizations):
+        vault_model: Final = {
+            "model_name": "luna-vault",
+            "litellm_params": {
+                "model": "openai/gpt-6-luna",
+                "api_base": api_base,
+                "litellm_credential_name": "luna-vault",
+            },
+        }
+        bucket: Final = _FakeBucket({"model_list": [vault_model]})
+        proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+        from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+        CredentialAccessor.upsert_credentials(
+            [
+                CredentialItem(
+                    credential_name="luna-vault",
+                    credential_values={"api_key": "luna-api-created-key"},
+                    credential_info={"custom_llm_provider": "openai"},
+                    source="db",
+                )
+            ]
+        )
+        bucket.config = {"credential_list": [dict(_LUNA_CREDENTIAL)], "model_list": [vault_model]}
+
+        await proxy_config.reload_bucket_config_models()
+        await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == [f"Bearer {_LUNA_CREDENTIAL['credential_values']['api_key']}"]
 
 
 @pytest.mark.asyncio
@@ -4232,6 +4268,30 @@ async def test_bucket_config_reload_retries_only_the_refused_model_of_an_unchang
     assert [deployment.litellm_params.api_key for deployment in _deployments_named(router, "luna-0")] == [
         "fake-luna-key-rotated"
     ]
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_leaves_an_edited_auto_router_alone_while_retrying_another_refused_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    bucket: Final = _FakeBucket({"model_list": [*_LUNA_V1["model_list"], _luna_auto_router("luna-old")]})
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    counting: Final = _RouterCountingUpserts(router)
+    monkeypatch.setattr(proxy_server, "llm_router", counting)
+    unknown_provider: Final = {"model_name": "luna-typo", "litellm_params": {"model": "opneai/gpt-6-luna"}}
+    bucket.config = {"model_list": [*_LUNA_V1["model_list"], _luna_auto_router("luna-fast"), unknown_provider]}
+
+    await proxy_config.reload_bucket_config_models()
+    served_after_first_poll: Final = _deployments_named(router, "luna-smart")
+    first_poll: Final = counting.upserted
+    await proxy_config.reload_bucket_config_models()
+    second_poll: Final = counting.upserted - first_poll
+
+    assert second_poll == 1, f"the second poll of the same refused file upserted {second_poll} deployments"
+    assert _deployments_named(router, "luna-smart") == served_after_first_poll
+    assert _complex_tiers(router) == ("luna-old",)
 
 
 @pytest.mark.asyncio
