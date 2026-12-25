@@ -1796,6 +1796,7 @@ def _stored_api_key(owner: str) -> str:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry_names_a_stored_credential", (True, False), ids=("stored-credential", "inline-api-key"))
 @pytest.mark.parametrize(
     ("caller_metadata", "served_host", "key_owner"),
     (
@@ -1809,6 +1810,7 @@ async def test_dict_fallback_target_credential_is_sent_only_to_a_deployment_outs
     caller_metadata: dict[str, str],
     served_host: str,
     key_owner: str,
+    entry_names_a_stored_credential: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(
@@ -1850,7 +1852,15 @@ async def test_dict_fallback_target_credential_is_sent_only_to_a_deployment_outs
         fallbacks=[
             {
                 "chat-primary": [
-                    {"model": "chat-backup", "litellm_credential_name": "admin-credential", "temperature": 0.3}
+                    {
+                        "model": "chat-backup",
+                        **(
+                            {"litellm_credential_name": "admin-credential"}
+                            if entry_names_a_stored_credential
+                            else {"api_key": _stored_api_key("admin")}
+                        ),
+                        "temperature": 0.3,
+                    }
                 ]
             }
         ],

@@ -11,6 +11,8 @@ If given, generate a unique model_id for the deployment.
 Ensures cooldowns are applied correctly.
 """
 
+import hashlib
+import json
 from collections.abc import Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
@@ -87,28 +89,52 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
 
 _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_clear_on_base_override()
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
-CREDENTIAL_AND_ENDPOINT_PARAMS: Final = UPSTREAM_BOUND_PARAMS | frozenset(("headers", "litellm_credential_name"))
+CREDENTIAL_AND_ENDPOINT_PARAMS: Final = UPSTREAM_BOUND_PARAMS | frozenset(
+    (
+        "headers",
+        "litellm_credential_name",
+        "token",
+        "vertex_ai_credentials",
+        "watsonx_credentials",
+        "wx_credentials",
+        "zen_api_key",
+    )
+)
 FALLBACK_ENTRY_CREDENTIALS_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_entry_credentials"
-_FIELD_NAMES: Final = TypeAdapter(tuple[str, ...])
+_FIELD_FINGERPRINTS: Final = TypeAdapter(dict[str, str])
 
 
 def without_credential_and_endpoint_params(params: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in params.items() if key not in CREDENTIAL_AND_ENDPOINT_PARAMS})
 
 
+def _value_fingerprint(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def with_fallback_entry_credentials_marked(
     request: Mapping[str, object], entry: Mapping[str, object]
 ) -> Mapping[str, object]:
-    marked: Final = tuple(sorted(CREDENTIAL_AND_ENDPOINT_PARAMS.intersection(entry)))
+    marked: Final = {
+        name: _value_fingerprint(entry[name]) for name in CREDENTIAL_AND_ENDPOINT_PARAMS.intersection(entry)
+    }
     return {**request, **entry, FALLBACK_ENTRY_CREDENTIALS_KWARG: marked} if marked else {**request, **entry}
+
+
+def _still_the_entry_value(request: Mapping[str, object], name: str, fingerprint: str) -> bool:
+    return (
+        name in CREDENTIAL_AND_ENDPOINT_PARAMS and name in request and _value_fingerprint(request[name]) == fingerprint
+    )
 
 
 def without_fallback_entry_credentials(request: Mapping[str, object]) -> Mapping[str, object]:
     try:
-        marked: Final = _FIELD_NAMES.validate_python(request.get(FALLBACK_ENTRY_CREDENTIALS_KWARG, ()))
+        marked: Final = _FIELD_FINGERPRINTS.validate_python(request.get(FALLBACK_ENTRY_CREDENTIALS_KWARG, {}))
     except ValidationError:
         return request
-    dropped: Final = CREDENTIAL_AND_ENDPOINT_PARAMS.intersection(marked)
+    dropped: Final = frozenset(
+        name for name, fingerprint in marked.items() if _still_the_entry_value(request, name, fingerprint)
+    )
     return MappingProxyType({key: value for key, value in request.items() if key not in dropped})
 
 
