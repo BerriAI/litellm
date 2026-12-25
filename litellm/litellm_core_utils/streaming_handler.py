@@ -42,6 +42,7 @@ from litellm.constants import (
     STREAM_FINISH_CHOICE_FIELDS,
     STREAM_USAGE_METRICS_FIELD,
     VLLM_FINISH_CHOICE_FIELDS,
+    VLLM_PROMPT_CHOICE_FIELDS,
 )
 from litellm.cost.shared.guardrail_cost import object_items
 from litellm.cost.shared.response_usage import served_service_tier
@@ -339,17 +340,33 @@ def _non_null_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({field: value for field, value in fields.items() if value is not None})
 
 
-def _carries_chunk_choice_fields(choice: object) -> bool:
-    return any(attribute_or_none(choice, field) is not None for field in STREAM_CHUNK_CHOICE_FIELDS)
+def _chunk_choice_fields_released_now() -> tuple[str, ...]:
+    return VLLM_PROMPT_CHOICE_FIELDS if litellm.post_call_rules else STREAM_CHUNK_CHOICE_FIELDS
+
+
+def _released_chunk_choice_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    if not litellm.post_call_rules:
+        return fields
+    return MappingProxyType({field: value for field, value in fields.items() if field in VLLM_PROMPT_CHOICE_FIELDS})
+
+
+def _merged_carried_field(field: str, carried: Mapping[str, object], current: Mapping[str, object]) -> object:
+    if field in VLLM_PROMPT_CHOICE_FIELDS:
+        return carried.get(field, current.get(field))
+    return [*object_items(carried.get(field)), *object_items(current.get(field))]
+
+
+def _carries_chunk_choice_fields(choice: object, fields: Sequence[str]) -> bool:
+    return any(attribute_or_none(choice, field) is not None for field in fields)
 
 
 def _later_choice_indices_carrying_chunk_fields(upstream_chunk: object) -> frozenset[int]:
-    if litellm.post_call_rules:
-        return frozenset()
+    released_fields: Final = _chunk_choice_fields_released_now()
     return frozenset(
         index
         for choice in object_items(attribute_or_none(upstream_chunk, "choices"))[1:]
-        if isinstance(index := attribute_or_none(choice, "index"), int) and _carries_chunk_choice_fields(choice)
+        if isinstance(index := attribute_or_none(choice, "index"), int)
+        and _carries_chunk_choice_fields(choice, released_fields)
     )
 
 
@@ -1722,10 +1739,8 @@ class CustomStreamWrapper:
 
         response_fields: Final[Mapping[str, object]] = response_obj
         is_chunk_non_empty: Final = self.is_chunk_non_empty(completion_obj, model_response, response_obj)
-        upstream_chunk_choice_fields: Final[Mapping[str, object]] = (
-            _NO_UPSTREAM_CHOICE_FIELDS
-            if litellm.post_call_rules
-            else response_obj.get("chunk_choice_fields", _NO_UPSTREAM_CHOICE_FIELDS)
+        upstream_chunk_choice_fields: Final = _released_chunk_choice_fields(
+            as_str_mapping(response_fields.get("chunk_choice_fields")) or _NO_UPSTREAM_CHOICE_FIELDS
         )
         chunk_choice_fields: Final = self._take_carried_chunk_choice_fields(response_obj, upstream_chunk_choice_fields)
         sibling_finish_reason: Final[str | None] = response_obj.get("sibling_finish_reason")
@@ -2774,7 +2789,10 @@ class CustomStreamWrapper:
             upstream_chunk,
             index,
             self._take_carried_choice_fields_at(
-                index, _non_null_fields(_upstream_choice_fields_at(upstream_chunk, index, STREAM_CHUNK_CHOICE_FIELDS))
+                index,
+                _non_null_fields(
+                    _upstream_choice_fields_at(upstream_chunk, index, _chunk_choice_fields_released_now())
+                ),
             ),
         )
         gets_role: Final = (finishing or not self.is_delta_empty(sibling.delta)) and self._claim_role_for_choice(index)
@@ -2799,7 +2817,7 @@ class CustomStreamWrapper:
         )
         return MappingProxyType(
             {
-                field: [*object_items(carried.get(field)), *object_items(chunk_choice_fields.get(field))]
+                field: _merged_carried_field(field, carried, chunk_choice_fields)
                 for field in STREAM_CHUNK_CHOICE_FIELDS
                 if field in carried or field in chunk_choice_fields
             }

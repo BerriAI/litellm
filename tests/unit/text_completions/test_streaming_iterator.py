@@ -7,6 +7,7 @@ import httpx
 import pytest
 from openai.types.completion import Completion
 
+import litellm
 from litellm.exceptions import APIConnectionError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -268,6 +269,15 @@ _COUNT_PROMPT_IDS: Final = [2507, 311, 2326, 25]
             [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
         ),
         (
+            (
+                _completion_chunk(" What", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[12]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+        (
             (_completion_chunk(" What", None, token_ids=[3555]), _completion_chunk(" is", "length", token_ids=[374])),
             [],
         ),
@@ -278,6 +288,7 @@ _COUNT_PROMPT_IDS: Final = [2507, 311, 2326, 25]
         "token-only-first-chunk",
         "two-prompts-interleaved",
         "second-choice-starts-after-the-first-finishes",
+        "held-chunks-repeat-the-ids",
         "not-asked-for",
     ],
 )
@@ -291,6 +302,53 @@ def test_text_completion_stream_puts_vllm_prompt_token_ids_on_each_choices_first
         for choice in choices
         if choice.get("prompt_token_ids") is not None
     ) == list(expected)
+
+
+def _accepts_any_text(text: str) -> bool:
+    return True
+
+
+@pytest.mark.parametrize(
+    ("upstream", "expected"),
+    [
+        (
+            (
+                _completion_chunk(" What", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk(" is", "length", prompt_token_ids=None, token_ids=[374]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk("", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk(" 5", "stop", prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk(" What", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+    ],
+    ids=["first-text-chunk", "token-only-first-chunk", "second-choice-starts-after-the-first-finishes"],
+)
+def test_text_completion_stream_relays_vllm_prompt_token_ids_but_holds_back_token_ids_under_post_call_rules(
+    upstream: Sequence[Completion], expected: Sequence[tuple[int, Sequence[int]]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "post_call_rules", [_accepts_any_text])
+
+    choices: Final = tuple(chain.from_iterable(response.choices for response in _text_completion_stream(upstream)))
+
+    assert sorted(
+        (choice.index, choice.get("prompt_token_ids"))
+        for choice in choices
+        if choice.get("prompt_token_ids") is not None
+    ) == list(expected)
+    assert [choice.get("token_ids") for choice in choices if choice.get("token_ids") is not None] == []
 
 
 @pytest.mark.parametrize(
