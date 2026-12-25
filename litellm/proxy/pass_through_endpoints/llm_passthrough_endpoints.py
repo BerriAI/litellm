@@ -2045,7 +2045,7 @@ async def _bedrock_count_tokens(
                 HTTPException(
                     status_code=400,
                     detail={
-                        "error": f"{model} is not served by a Bedrock deployment, so Bedrock cannot count its tokens"
+                        "error": f"{model} has no Bedrock deployment this key may use, so Bedrock cannot count its tokens"
                     },
                 ),
                 litellm_call_id,
