@@ -4039,6 +4039,34 @@
     "default_model_placeholder": "lyceum/z-ai/glm-5.3-flash"
   },
   {
+    "provider": "VESELO",
+    "provider_display_name": "Veselo AI",
+    "litellm_provider": "veselo",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://veselo.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "veselo/deepseek/deepseek-v4.1-flash-1214"
+  },
+  {
     "provider": "Sail",
     "provider_display_name": "Sail",
     "litellm_provider": "sail",
