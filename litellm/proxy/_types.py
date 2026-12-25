@@ -1202,6 +1202,9 @@ class LiteLLMRoutes(enum.Enum):
     org_admin_allowed_routes = org_admin_only_routes + management_routes + self_managed_routes + admin_viewer_routes
 
 
+BUILTIN_OPENAI_ROUTES: Final = frozenset(LiteLLMRoutes.openai_routes.value)
+
+
 class LiteLLMPromptInjectionParams(LiteLLMPydanticObjectBase):
     heuristics_check: bool = False
     vector_db_check: bool = False

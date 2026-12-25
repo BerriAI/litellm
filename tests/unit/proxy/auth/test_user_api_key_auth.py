@@ -2,6 +2,7 @@
 ## Unit tests for user_api_key_auth helper functions
 
 
+import base64
 import contextlib
 import json
 import logging
@@ -49,12 +50,14 @@ from litellm.proxy.auth.user_api_key_auth import (
     _authorize_authenticated_request,
     get_api_key,
     get_api_key_from_custom_header,
+    pass_through_key,
     user_api_key_auth,
     user_api_key_auth_builder,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.proxy_server import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyAuth,
     CustomerRequestIdentity,
@@ -1411,6 +1414,76 @@ def _assert_api_key_from_custom_header(headers, custom_header_name, expected_api
     request.headers = headers
     api_key = get_api_key_from_custom_header(request=request, custom_litellm_key_header_name=custom_header_name)
     assert api_key == expected_api_key
+
+
+def _built_in_route_handler() -> None:
+    return None
+
+
+def _configured_pass_through_handler() -> None:
+    return None
+
+
+setattr(_configured_pass_through_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
+def _request_served_by(handler: object, route: str, headers: list[tuple[bytes, bytes]]) -> StarletteRequest:
+    return StarletteRequest(
+        scope={"type": "http", "method": "GET", "path": route, "headers": headers, "endpoint": handler}
+    )
+
+
+@pytest.mark.parametrize(
+    ("handler", "expected_key"),
+    [(_built_in_route_handler, ""), (_configured_pass_through_handler, "key-from-entry-header")],
+    ids=["built-in route", "configured pass-through"],
+)
+def test_an_entry_key_header_is_read_only_where_its_own_handler_serves(handler: object, expected_key: str) -> None:
+    entry: Final = {
+        "path": "/v1/models",
+        "target": "https://upstream.example/v1/models",
+        "auth": True,
+        "headers": {"litellm_user_api_key": "x-alt-key"},
+    }
+
+    api_key, _ = get_api_key(
+        custom_litellm_key_header=None,
+        api_key="",
+        azure_api_key_header=None,
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        pass_through_endpoints=[entry],
+        route="/v1/models",
+        request=_request_served_by(handler, "/v1/models", [(b"x-alt-key", b"key-from-entry-header")]),
+    )
+
+    assert api_key == expected_key
+
+
+@pytest.mark.parametrize(
+    ("handler", "sent_key", "expected_key"),
+    [
+        (_built_in_route_handler, "key-sent-as-bearer", "key-sent-as-bearer"),
+        (
+            _configured_pass_through_handler,
+            "Basic " + base64.b64encode(b"langfuse-public-key:langfuse-secret").decode(),
+            "langfuse-public-key",
+        ),
+    ],
+    ids=["built-in route", "configured pass-through"],
+)
+def test_an_entry_langfuse_key_parser_applies_only_where_its_own_handler_serves(
+    handler: object, sent_key: str, expected_key: str
+) -> None:
+    entry: Final = {
+        "path": "/models",
+        "target": "https://upstream.example/v1/models",
+        "auth": True,
+        "custom_auth_parser": "langfuse",
+    }
+
+    assert pass_through_key(_request_served_by(handler, "/models", []), "/models", [entry], sent_key) == expected_key
 
 
 def test_get_api_key_from_custom_header_bearer_token():

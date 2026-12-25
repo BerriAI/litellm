@@ -1913,7 +1913,7 @@ def get_api_key(
         passed_in_key = google_auth_key
         api_key = google_auth_key
     elif pass_through_endpoints is not None:
-        for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
+        for endpoint in _dispatched_pass_through_entries(pass_through_endpoints, route, request):
             headers = endpoint.get("headers")
             if isinstance(headers, dict):
                 header_key = _REQUEST_HEADERS_ADAPTER.validate_python(headers).get("litellm_user_api_key")
@@ -1921,6 +1921,14 @@ def get_api_key(
                     api_key = request.headers[header_key]
                     passed_in_key = api_key
     return api_key, passed_in_key
+
+
+def _dispatched_pass_through_entries(
+    endpoints: Sequence[object], route: str, request: Request
+) -> tuple[Mapping[str, object], ...]:
+    if not request_dispatched_to_pass_through_endpoint(request):
+        return ()
+    return pass_through_serving_entries(endpoints, route, request)
 
 
 def _route_pass_through_endpoints(
@@ -1966,7 +1974,7 @@ def pass_through_key(
     )
     return reduce(
         _endpoint_key,
-        pass_through_serving_entries(pass_through_endpoints or (), route, request),
+        _dispatched_pass_through_entries(pass_through_endpoints or (), route, request),
         api_key if mapped_header is None else mapped_header,
     )
 

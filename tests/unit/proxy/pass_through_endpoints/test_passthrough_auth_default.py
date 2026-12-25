@@ -50,6 +50,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     _register_pass_through_endpoint,
 )
 from litellm.proxy.proxy_server import openai_exception_handler
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 
 def test_passthrough_auth_defaults_to_true():
@@ -189,6 +190,13 @@ _MASTER_KEY_STUB: Final = "stub-master-key-a"
 _ENDPOINT_ID: Final = "auth-spelling"
 _ROUTE: Final = "/auth-spelling"
 _UPSTREAM: Final = "http://127.0.0.1:9/auth-spelling"
+
+
+def _configured_pass_through_handler() -> None:
+    return None
+
+
+setattr(_configured_pass_through_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
 
 
 def _endpoint(auth: object) -> dict[str, object]:
@@ -354,6 +362,7 @@ def test_the_key_header_is_read_from_the_entry_for_the_request_method(method: st
             "method": method,
             "path": _SPLIT_ROUTE,
             "headers": [(b"x-get-key", b"get-key-stub"), (b"x-post-key", b"post-key-stub")],
+            "endpoint": _configured_pass_through_handler,
         }
     )
 

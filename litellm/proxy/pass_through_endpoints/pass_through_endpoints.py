@@ -122,6 +122,7 @@ from litellm.llms.vertex_ai.common_utils import get_vertex_model_id_from_url
 from litellm.passthrough import BasePassthroughUtils
 from litellm.proxy._lazy_features import lazy_owned_routes
 from litellm.proxy._types import (
+    BUILTIN_OPENAI_ROUTES,
     ConfigFieldInfo,
     ConfigFieldUpdate,
     LiteLLMRoutes,
@@ -4646,7 +4647,24 @@ class SafeRouteAdder:
     def _is_path_registered(app: FastAPI, path: str, methods: list[str]) -> bool:
         """True when a route the app itself defines already serves the path with one of the methods."""
         lazy_owned: Final = lazy_owned_routes(app)
-        return any(id(route) not in lazy_owned for route in SafeRouteAdder._colliding_routes(app, path, methods))
+        return any(
+            id(route) not in lazy_owned and not isinstance(route, YieldsToConfiguredPassThroughRoute)
+            for route in SafeRouteAdder._colliding_routes(app, path, methods)
+        )
+
+    @staticmethod
+    def builtin_route_serves(app: FastAPI, path: str, methods: Sequence[str]) -> bool:
+        lazy_owned: Final = lazy_owned_routes(app)
+        return any(
+            id(route) not in lazy_owned and SafeRouteAdder._is_builtin_route(route)
+            for route in SafeRouteAdder._colliding_routes(app, path, methods)
+        )
+
+    @staticmethod
+    def _is_builtin_route(route: Route) -> bool:
+        return getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True and not isinstance(
+            route, YieldsToConfiguredPassThroughRoute
+        )
 
     @staticmethod
     def remove_unregistered_routes(app: FastAPI) -> None:
@@ -4759,8 +4777,8 @@ class InitPassThroughEndpointHelpers:
         *,
         preserve_trace_context: bool = False,
         strip_litellm_params: bool = True,
-    ):
-        """Add exact path route for pass-through endpoint"""
+    ) -> bool:
+        """Add exact path route for pass-through endpoint. False when a built-in route serves the path instead."""
         # Default to all methods if none specified (backward compatibility)
         if methods is None or len(methods) == 0:
             methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -4768,6 +4786,13 @@ class InitPassThroughEndpointHelpers:
         # Create route key that includes methods for uniqueness
         methods_str: Final = ",".join(sorted(methods))
         route_key: Final = f"{endpoint_id}:exact:{path}:{methods_str}"
+
+        if SafeRouteAdder.builtin_route_serves(app, path, methods):
+            verbose_proxy_logger.debug(
+                "Not registering pass through endpoint %s with methods %s: a built-in route serves it", path, methods
+            )
+            InitPassThroughEndpointHelpers.forget_route(route_key)
+            return False
 
         # Check if this exact route is already registered
         if route_key in _registered_pass_through_routes:
@@ -4827,6 +4852,7 @@ class InitPassThroughEndpointHelpers:
                 "timeout": timeout,
             },
         }
+        return True
 
     @staticmethod
     def add_subpath_route(
@@ -4848,8 +4874,8 @@ class InitPassThroughEndpointHelpers:
         *,
         preserve_trace_context: bool = False,
         strip_litellm_params: bool = True,
-    ):
-        """Add wildcard route for sub-paths"""
+    ) -> bool:
+        """Add wildcard route for sub-paths. False when a built-in route serves them instead."""
         # Default to all methods if none specified (backward compatibility)
         if methods is None or len(methods) == 0:
             methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -4857,6 +4883,15 @@ class InitPassThroughEndpointHelpers:
         wildcard_path: Final = f"{path}/{{subpath:path}}"
         methods_str: Final = ",".join(sorted(methods))
         route_key: Final = f"{endpoint_id}:subpath:{path}:{methods_str}"
+
+        if SafeRouteAdder.builtin_route_serves(app, wildcard_path, methods):
+            verbose_proxy_logger.debug(
+                "Not registering pass through endpoint %s with methods %s: a built-in route serves it",
+                wildcard_path,
+                methods,
+            )
+            InitPassThroughEndpointHelpers.forget_route(route_key)
+            return False
 
         # Check if this subpath route is already registered
         if route_key in _registered_pass_through_routes:
@@ -4917,27 +4952,31 @@ class InitPassThroughEndpointHelpers:
                 "timeout": timeout,
             },
         }
+        return True
+
+    @staticmethod
+    def forget_route(route_key: str) -> None:
+        forgotten: Final = _registered_pass_through_routes.pop(route_key, None)
+        if forgotten is not None:
+            InitPassThroughEndpointHelpers.drop_llm_api_routes(
+                frozenset(InitPassThroughEndpointHelpers._llm_api_routes_of_route(forgotten))
+                - InitPassThroughEndpointHelpers.auth_enforced_llm_api_routes()
+            )
 
     @staticmethod
     def remove_endpoint_routes(endpoint_id: str):
         """Remove all routes for a specific endpoint ID from the registry
-        and clean up corresponding entries from LiteLLMRoutes.openai_routes."""
+        and the LLM API routes no remaining auth-enforced route needs from LiteLLMRoutes.openai_routes."""
+        removed_llm_api_routes: Final = InitPassThroughEndpointHelpers.llm_api_routes_of_endpoint(endpoint_id)
         keys_to_remove: Final = [
             key for key, value in _registered_pass_through_routes.items() if value["endpoint_id"] == endpoint_id
         ]
         for key in keys_to_remove:
-            route_info = _registered_pass_through_routes[key]
-            path = route_info.get("path")
-            if isinstance(path, str):
-                openai_routes = LiteLLMRoutes.openai_routes.value
-                if path in openai_routes:
-                    openai_routes.remove(path)
-                if route_info.get("type") == "subpath":
-                    wildcard_path = path.rstrip("/") + "/*"
-                    if wildcard_path in openai_routes:
-                        openai_routes.remove(wildcard_path)
             del _registered_pass_through_routes[key]
             verbose_proxy_logger.debug("Removed pass-through route from registry: %s", key)
+        InitPassThroughEndpointHelpers.drop_llm_api_routes(
+            removed_llm_api_routes - InitPassThroughEndpointHelpers.auth_enforced_llm_api_routes()
+        )
 
     @staticmethod
     def _llm_api_routes_of_route(route_info: Mapping[str, object]) -> tuple[str, ...]:
@@ -5035,7 +5074,7 @@ class InitPassThroughEndpointHelpers:
     @staticmethod
     def drop_llm_api_routes(routes: frozenset[str]) -> None:
         openai_routes: Final = LiteLLMRoutes.openai_routes.value
-        for route in routes.intersection(openai_routes):
+        for route in routes.intersection(openai_routes) - BUILTIN_OPENAI_ROUTES:
             openai_routes.remove(route)
 
     @staticmethod
@@ -5061,6 +5100,17 @@ class InitPassThroughEndpointHelpers:
         return normalized_route if normalized_route is not None else route
 
     @staticmethod
+    def is_builtin_pass_through_route(route: str) -> bool:
+        normalized_route: Final = normalize_route_for_root_path(route)
+        if normalized_route is not None and any(
+            normalized_route.startswith(mapped_route) for mapped_route in LiteLLMRoutes.mapped_pass_through_routes.value
+        ):
+            return True
+        return RouteChecks.is_builtin_eu_jev_decision_route(
+            route=InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
+        )
+
+    @staticmethod
     def is_registered_pass_through_route(route: str) -> bool:
         """
         Check if route is a registered pass-through endpoint from DB
@@ -5074,16 +5124,10 @@ class InitPassThroughEndpointHelpers:
         Returns:
             bool: True if route is a registered pass-through endpoint, False otherwise
         """
-        ## CHECK IF MAPPED PASS THROUGH ENDPOINT
-        normalized_route: Final = normalize_route_for_root_path(route)
-        if normalized_route is not None:
-            for mapped_route in LiteLLMRoutes.mapped_pass_through_routes.value:
-                if normalized_route.startswith(mapped_route):
-                    return True
+        if InitPassThroughEndpointHelpers.is_builtin_pass_through_route(route):
+            return True
 
         comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
-        if RouteChecks.is_builtin_eu_jev_decision_route(route=comparison_route):
-            return True
 
         # Fast path: check if any registered route key contains this path
         # Keys are in format: "{endpoint_id}:exact:{path}:{methods}" or "{endpoint_id}:subpath:{path}:{methods}"
@@ -5245,8 +5289,6 @@ async def _register_pass_through_endpoint(
         # unless the operator had a license. The safe option must always be free,
         # and unauthenticated forwarding should require explicit opt-in.
         dependencies = [Depends(user_api_key_auth)]
-        if path not in LiteLLMRoutes.openai_routes.value:
-            LiteLLMRoutes.openai_routes.value.append(path)
 
     if target is None:
         return
@@ -5257,7 +5299,7 @@ async def _register_pass_through_endpoint(
     timeout: Final = endpoint_data.get("timeout")
 
     verbose_proxy_logger.debug("Initializing pass through endpoint: %s (ID: %s)", path, endpoint_id)
-    InitPassThroughEndpointHelpers.add_exact_path_route(
+    exact_route_registered: Final = InitPassThroughEndpointHelpers.add_exact_path_route(
         app=app,
         path=path,
         target=target,
@@ -5276,17 +5318,15 @@ async def _register_pass_through_endpoint(
         auth=auth_enforced,
         timeout=timeout,
     )
+    if auth_enforced and exact_route_registered and path not in LiteLLMRoutes.openai_routes.value:
+        LiteLLMRoutes.openai_routes.value.append(path)
 
     methods_for_key: Final = methods if methods else ["GET", "POST", "PUT", "DELETE", "PATCH"]
     methods_str: Final = ",".join(sorted(methods_for_key))
     visited_endpoints.add(f"{endpoint_id}:exact:{path}:{methods_str}")
 
     if endpoint_data.get("include_subpath", False) is True:
-        if auth_enforced:
-            wildcard_path: Final = path.rstrip("/") + "/*"
-            if wildcard_path not in LiteLLMRoutes.openai_routes.value:
-                LiteLLMRoutes.openai_routes.value.append(wildcard_path)
-        InitPassThroughEndpointHelpers.add_subpath_route(
+        subpath_route_registered: Final = InitPassThroughEndpointHelpers.add_subpath_route(
             app=app,
             path=path,
             target=target,
@@ -5305,6 +5345,9 @@ async def _register_pass_through_endpoint(
             auth=auth_enforced,
             timeout=timeout,
         )
+        wildcard_path: Final = path.rstrip("/") + "/*"
+        if auth_enforced and subpath_route_registered and wildcard_path not in LiteLLMRoutes.openai_routes.value:
+            LiteLLMRoutes.openai_routes.value.append(wildcard_path)
         visited_endpoints.add(f"{endpoint_id}:subpath:{path}:{methods_str}")
 
     verbose_proxy_logger.debug("Added new pass through endpoint: %s (ID: %s)", path, endpoint_id)
@@ -5482,11 +5525,9 @@ async def initialize_pass_through_endpoints(
     # Drop stale registry entries by their exact route key. registered_routes is keyed by route key
     # ("{id}:{type}:{path}:{methods}"), not endpoint id, so remove_endpoint_routes
     # (which matches on endpoint_id) never matched and left the registry growing every reload cycle.
-    # We pop the key directly and leave openai_routes alone: its append is path-deduped, and the path
-    # is still owned by the live endpoint that was just re-registered under a new id this same cycle.
     for endpoint_key in registered_routes:
         if endpoint_key not in kept_route_keys:
-            _registered_pass_through_routes.pop(endpoint_key, None)
+            InitPassThroughEndpointHelpers.forget_route(endpoint_key)
         elif endpoint_key not in visited_endpoints:
             _registered_pass_through_routes[endpoint_key] = _leaving_served_methods(
                 registered_routes[endpoint_key], served_methods
