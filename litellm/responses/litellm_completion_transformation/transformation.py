@@ -1423,6 +1423,13 @@ def _target_keeps_item_marks(
     return custom_llm_provider == "bedrock" and _bedrock_target_keeps_item_marks(model, drop_params, model_info)
 
 
+def _target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) -> bool:
+    """Only Claude models declare the flag, and looking it up for any other model can call its provider."""
+    return "claude" in model.lower() and AnthropicModelInfo.supports_model_capability(
+        model, "supports_thinking_block_binding", custom_llm_provider or ""
+    )
+
+
 def _refuses_marks_on_tool_blocks(model: str, custom_llm_provider: str | None) -> bool:
     return custom_llm_provider == "bedrock" and BaseAWSLLM.get_bedrock_invoke_provider(model) == "nova"
 
@@ -1933,9 +1940,7 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=chat_config_builds_anthropic_request(
                 _resolved_chat_config(model, custom_llm_provider)
             ),
-            target_binds_thinking_blocks=AnthropicModelInfo.supports_model_capability(
-                model, "supports_thinking_block_binding", custom_llm_provider or ""
-            ),
+            target_binds_thinking_blocks=_target_binds_thinking_blocks(model, custom_llm_provider),
         )
         converted_messages: Final = (
             input_messages
