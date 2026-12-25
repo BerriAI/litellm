@@ -2157,6 +2157,7 @@ class LiteLLMCompletionResponsesConfig:
         *,
         caller_input: str | ResponseInputParam | None = None,
         names_non_string_fields: bool = False,
+        replays_claude_code_steps: bool = True,
         **kwargs,
     ) -> dict:
         """
@@ -2214,7 +2215,9 @@ class LiteLLMCompletionResponsesConfig:
         builds_anthropic_request: Final = chat_config_builds_anthropic_request(
             _resolved_chat_config(model, custom_llm_provider)
         )
-        replayed_claude_tool_calls: Final = claude_tool_calls_to_replay(builds_anthropic_request, request_tools)
+        replayed_claude_tool_calls: Final = claude_tool_calls_to_replay(builds_anthropic_request, request_tools) - (
+            frozenset() if replays_claude_code_steps else frozenset({"code_interpreter_call"})
+        )
         native_compaction: Final = _replays_compaction_block(
             request_input, context_management
         ) and provider_takes_compaction_blocks(model, custom_llm_provider)

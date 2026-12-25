@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Callable, Mapping, Sequence
 from itertools import accumulate, chain
@@ -4691,3 +4692,66 @@ async def test_a_previous_response_id_turn_after_thinking_around_a_code_step_rea
     assert [(block["type"], block.get("signature"), block.get("text")) for block in resent] == [
         (block["type"], block.get("signature"), block.get("text")) for block in written
     ]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_resent_reply_whose_thinking_was_signed_without_its_code_steps_is_sent_again_without_them(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    written: Final = (
+        _thinking("sig-1"),
+        {"type": "text", "text": "Let me run it."},
+        _CODE_EXECUTION_USE,
+        _CODE_EXECUTION_RESULT,
+        _thinking("sig-2"),
+        _CODE_EXECUTION_ANSWER,
+    )
+    signature_rejection: Final = httpx.Response(
+        400,
+        json={
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "messages.1.content.4: Invalid `signature` in `thinking` block",
+            },
+        },
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(*written),
+            signature_rejection,
+            _anthropic_message({"type": "text", "text": "Yes."}),
+        ]
+    )
+    asked: Final = {"role": "user", "content": "Compute 2**100 and check it."}
+    request: Final = {
+        "model": _MODEL,
+        "tools": [_CODE_INTERPRETER],
+        "reasoning": {"effort": "high"},
+        "include": ["reasoning.encrypted_content"],
+        "api_key": "mock_api_key",
+    }
+
+    first: Final = litellm.responses(input=[asked], **request)
+    resent_input: Final = [
+        asked,
+        *(item.model_dump(exclude_none=True) for item in first.output),
+        {"role": "user", "content": "Is that right?"},
+    ]
+    second: Final = (
+        asyncio.run(litellm.aresponses(input=resent_input, **request))
+        if is_async
+        else litellm.responses(input=resent_input, **request)
+    )
+
+    resent: Final = [json.loads(call.request.content)["messages"] for call in route.calls[1:]]
+    assert [_server_tool_use_count(messages) for messages in resent] == [1, 0]
+    assert second.output[-1].content[0].text == "Yes."
+
+
+def _server_tool_use_count(messages: Sequence[Mapping[str, object]]) -> int:
+    blocks: Final = chain.from_iterable(
+        message["content"] if isinstance(message["content"], list) else () for message in messages
+    )
+    return sum(1 for block in blocks if block.get("type") == "server_tool_use")
