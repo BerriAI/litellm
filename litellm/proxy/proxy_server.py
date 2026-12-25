@@ -9762,11 +9762,13 @@ class ProxyConfig:
         A variable only the DB sets is out of the environment while an upload is prepared, so it is read from the copy.
 
         None when that variable does not turn JWT auth on: the running value stays, as it did before the copy was read.
+        The same answer holds once the variable is back in the environment, when the upload is applied.
         """
         if isinstance(flag, str) and flag.startswith(_SECRET_REFERENCE_PREFIX):
             name: Final = flag.removeprefix(_SECRET_REFERENCE_PREFIX)
-            if name in self._db_environment_set_aside and name not in set_by_the_file:
-                return True if str_to_bool(self._db_environment_set_aside[name]) is True else None
+            if name not in set_by_the_file and name in (*self._db_environment_set_aside, *self._db_environment_keys):
+                stored: Final = self._db_environment_set_aside.get(name, os.environ.get(name))
+                return True if str_to_bool(stored) is True else None
         return _turns_jwt_auth_on(flag)
 
     def _restricts_jwt_auth_as_at_start(self, uploaded: Mapping[str, object]) -> bool:
