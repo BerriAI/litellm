@@ -41,7 +41,6 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
     is_blank_credential,
-    is_whitespace_only,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
@@ -912,8 +911,34 @@ def _resolve_opt_in_groups(
         every=every,
         vertex_target=tuple(group for group in every if _model_group_reads_vertex_target(group, llm_router, team_id)),
         team_id=team_id,
-        reachable=tuple(sorted(reachable)),
+        reachable=tuple(sorted(reachable | _silent_model_groups(reachable, llm_router, team_id))),
     )
+
+
+def _deployment_silent_models(litellm_params: Mapping[str, object]) -> tuple[str, ...]:
+    match litellm_params:
+        case {"silent_model": str(name)}:
+            return (name,)
+        case {"silent_model": list() | tuple()}:
+            names: Final = _LIST_ENTRIES.validate_python(litellm_params["silent_model"])
+            return tuple(name for name in names if isinstance(name, str))
+        case _:
+            return ()
+
+
+def _silent_model_groups(
+    model_groups: frozenset[str], llm_router: Router | None, team_id: str | None
+) -> frozenset[str]:
+    if llm_router is None:
+        return frozenset()
+    registry: Final = llm_router.registry()
+    deployments: Final = chain.from_iterable(
+        _model_group_deployments(group, llm_router, team_id) for group in model_groups
+    )
+    silent_models: Final = chain.from_iterable(
+        _deployment_silent_models(deployment["litellm_params"]) for deployment in deployments
+    )
+    return frozenset(registry.resolve(name, kind="alias") or name for name in silent_models)
 
 
 _ClientSideAllowlistSetting: TypeAlias = Literal[
@@ -1001,6 +1026,7 @@ def reject_unopted_credential_document(api_key: object, general_settings: Mappin
 
 
 _CALLER_ENDPOINT_PARAMS: Final[tuple[str, ...]] = ("api_base", "base_url")
+_CALLER_ENDPOINT_CONFIG_KEYS: Final[tuple[str, ...]] = ("litellm_embedding_config",)
 _PIN_EXAMPLE: Final = '{"api_base": "^https://your-host\\.example/v1$"}'
 
 
@@ -1015,7 +1041,13 @@ def _caller_endpoint_without_own_key_error(param: str) -> ValueError:
 
 def _sends_caller_key(params: Mapping[str, object]) -> bool:
     api_key: Final = params.get("api_key")
-    return not is_blank_credential(api_key) and not is_whitespace_only(api_key)
+    match api_key:
+        case str():
+            return bool(api_key.strip())
+        case Mapping() if api_key:
+            return True
+        case _:
+            return False
 
 
 def _admin_chose_endpoint(
@@ -1029,15 +1061,33 @@ def _admin_chose_endpoint(
     )
 
 
+def _sets_caller_endpoint(params: Mapping[str, object]) -> bool:
+    return any(not is_blank_credential(params.get(param)) for param in _CALLER_ENDPOINT_PARAMS)
+
+
+def _fallback_attempt_level(
+    target: Mapping[str, object], root_body: Mapping[str, object], root_key: bool
+) -> tuple[Mapping[str, object], bool]:
+    endpoints: Final = MappingProxyType(
+        {param: target[param] if param in target else root_body.get(param) for param in _CALLER_ENDPOINT_PARAMS}
+    )
+    own_key: Final = _sends_caller_key(target)
+    if _sets_caller_endpoint(target):
+        return endpoints, own_key
+    return endpoints, own_key if "api_key" in target else root_key
+
+
 def _caller_endpoint_levels(
     request_body: Mapping[str, object], root_body: Mapping[str, object]
 ) -> Iterator[tuple[Mapping[str, object], bool]]:
     root_key: Final = _sends_caller_key(request_body)
     yield root_body, root_key
-    nested_levels: Final = (_coerce_metadata_to_dict(request_body.get(key)) for key in _NESTED_CONFIG_KEYS)
+    nested_levels: Final = (_coerce_metadata_to_dict(request_body.get(key)) for key in _CALLER_ENDPOINT_CONFIG_KEYS)
     yield from ((level, root_key or _sends_caller_key(level)) for level in nested_levels if level is not None)
     fallback_targets: Final = iter_request_fallback_targets(request_body)
-    yield from ((target, _sends_caller_key(target)) for target in fallback_targets if isinstance(target, dict))
+    yield from (
+        _fallback_attempt_level(target, root_body, root_key) for target in fallback_targets if isinstance(target, dict)
+    )
 
 
 def _unkeyed_caller_endpoints(

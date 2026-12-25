@@ -4378,7 +4378,10 @@ def test_only_an_admin_pinned_api_base_gets_the_deployment_key(
 @pytest.mark.parametrize(
     ("request_fields", "is_allowed"),
     [
-        pytest.param({"extra_body": {"api_base": _CALLER_HOST}}, False, id="extra_body_without_api_key"),
+        pytest.param({"extra_body": {"api_base": _CALLER_HOST}}, True, id="extra_body_that_never_routes"),
+        pytest.param(
+            {"extra_body": {"base_url": _CALLER_HOST, "api_key": ""}}, True, id="extra_body_base_url_that_never_routes"
+        ),
         pytest.param(
             {"api_key": "caller-key", "extra_body": {"api_base": _CALLER_HOST}}, True, id="extra_body_with_root_api_key"
         ),
@@ -4406,6 +4409,20 @@ def test_only_an_admin_pinned_api_base_gets_the_deployment_key(
             {"fallbacks": [{"model": "gpt-5.6-mini", "api_base": _CALLER_HOST, "api_key": "caller-key"}]},
             True,
             id="fallback_target_with_own_api_key",
+        ),
+        *(
+            pytest.param(
+                {"api_key": "caller-key", "api_base": _CALLER_HOST, "fallbacks": [{"model": "gpt-5.6-mini", **target}]},
+                is_allowed,
+                id=f"root_api_base_with_a_fallback_target_{name}",
+            )
+            for name, target, is_allowed in (
+                ("blanking_the_api_key", {"api_key": ""}, False),
+                ("nulling_the_api_key", {"api_key": None}, False),
+                ("setting_api_key_false", {"api_key": False}, False),
+                ("sending_its_own_api_key", {"api_key": "fallback-caller-key"}, True),
+                ("without_an_api_key", {}, True),
+            )
         ),
     ],
 )
@@ -4476,6 +4493,85 @@ def test_a_fallback_groups_own_api_base_does_not_carry_the_requested_groups_key(
         llm_router=router,
         model="gpt-a",
     )
+
+
+@pytest.mark.parametrize(
+    ("api_key", "is_allowed"),
+    [
+        pytest.param(False, False, id="false"),
+        pytest.param(0, False, id="zero"),
+        pytest.param([], False, id="empty_list"),
+        pytest.param({}, False, id="empty_credential_document"),
+        pytest.param({"type": "service_account", "project_id": "caller-project"}, True, id="credential_document"),
+    ],
+)
+def test_only_a_string_or_a_credential_document_counts_as_the_callers_own_api_key(
+    api_key: object, is_allowed: bool
+) -> None:
+    _assert_gpt_request(
+        {"api_base": _CALLER_HOST, "api_key": api_key}, _PROXY_WIDE, None, None if is_allowed else _NEEDS_OWN_KEY
+    )
+
+
+@pytest.mark.parametrize(
+    ("silent_model", "shadow_api_base", "error"),
+    [
+        pytest.param("gpt-5.6-shadow", _CALLER_HOST, _NEEDS_OWN_KEY, id="shadow_on_another_api_base"),
+        pytest.param(["gpt-5.6-shadow"], _CALLER_HOST, _NEEDS_OWN_KEY, id="listed_shadow_on_another_api_base"),
+        pytest.param(("gpt-5.6-shadow",), _CALLER_HOST, _NEEDS_OWN_KEY, id="tupled_shadow_on_another_api_base"),
+        pytest.param("gpt-5.6-shadow", _CONFIGURED_HOST, None, id="shadow_on_the_same_api_base"),
+        pytest.param("shadow-alias", _CONFIGURED_HOST, None, id="aliased_shadow_on_the_same_api_base"),
+        pytest.param("shadow-alias", _CALLER_HOST, _NEEDS_OWN_KEY, id="aliased_shadow_on_another_api_base"),
+    ],
+)
+def test_a_silent_model_on_another_api_base_makes_the_own_api_base_need_a_caller_key(
+    silent_model: str | list[str] | tuple[str, ...], shadow_api_base: str, error: str | None
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "server-held-key",
+                    "api_base": _CONFIGURED_HOST,
+                    "configurable_clientside_auth_params": ["api_base"],
+                    "silent_model": silent_model,
+                },
+            },
+            {
+                "model_name": "gpt-5.6-shadow",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "shadow-server-key",
+                    "api_base": shadow_api_base,
+                },
+            },
+        ],
+        model_group_alias={"shadow-alias": "gpt-5.6-shadow"},
+    )
+    _assert_gpt_request({"api_base": _CONFIGURED_HOST}, {}, router, error)
+
+
+def test_a_fallback_target_that_sets_only_base_url_still_answers_for_the_inherited_api_base() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": f"{name}-server-key",
+                    "api_base": f"https://{name}.example/v1",
+                    "configurable_clientside_auth_params": ["api_base", "base_url"],
+                },
+            }
+            for name in ("gpt-5.6", "gpt-5.6-mini")
+        ]
+    )
+    target: Final = {"model": "gpt-5.6-mini", "base_url": "https://gpt-5.6-mini.example/v1"}
+    request: Final = {"api_key": "caller-key", "api_base": _CALLER_HOST}
+    _assert_gpt_request({**request, "fallbacks": [{**target, "api_key": ""}]}, {}, router, _NEEDS_OWN_KEY)
+    _assert_gpt_request({**request, "fallbacks": [{**target, "api_key": "caller-key"}]}, {}, router, None)
 
 
 def test_the_deferred_body_check_leaves_the_api_key_check_to_the_second_pass() -> None:
