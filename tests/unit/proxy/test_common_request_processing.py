@@ -16159,18 +16159,41 @@ def test_ttft_keepalive_ends_a_late_responses_failure_with_an_error_event_and_no
 
 
 @pytest.mark.parametrize(
-    "error_response",
+    "error_response,expected_type,expected_message",
     [
-        JSONResponse(
-            status_code=500,
-            content={"type": "error", "error": {"type": "api_error", "message": "upstream hung up before its first byte"}},
+        (
+            JSONResponse(
+                status_code=529,
+                content={"type": "error", "error": {"type": "overloaded_error", "message": "upstream is busy"}},
+            ),
+            "overloaded_error",
+            "upstream is busy",
         ),
-        Response(status_code=500, content="upstream hung up before its first byte", media_type="text/plain"),
+        (
+            Response(status_code=500, content="upstream hung up before its first byte", media_type="text/plain"),
+            "api_error",
+            "upstream hung up before its first byte",
+        ),
+        (
+            StreamingResponse(
+                iter(
+                    [
+                        b'data: {"error": {"message": "Violated content policy", "type": "invalid_request_error",'
+                        b' "code": "400"}}\n\n',
+                        b"data: [DONE]\n\n",
+                    ]
+                ),
+                status_code=400,
+                media_type="text/event-stream",
+            ),
+            "invalid_request_error",
+            "Violated content policy",
+        ),
     ],
-    ids=["anthropic_error_body", "plain_text_body"],
+    ids=["anthropic_error_body", "plain_text_body", "guardrail_refusal_error_stream"],
 )
 def test_ttft_keepalive_ends_a_late_anthropic_error_body_with_an_error_event_and_no_done(
-    error_response: Response,
+    error_response: Response, expected_type: str, expected_message: str
 ) -> None:
     async def slow_error_body() -> Response:
         await asyncio.sleep(0.2)
@@ -16188,8 +16211,7 @@ def test_ttft_keepalive_ends_a_late_anthropic_error_body_with_an_error_event_and
         event: Final = json.loads(data_line.removeprefix("data: "))
         assert event_line == "event: error"
         assert event["type"] == "error"
-        assert event["error"]["type"] == "api_error"
-        assert event["error"]["message"] == "upstream hung up before its first byte"
+        assert (event["error"]["type"], event["error"]["message"]) == (expected_type, expected_message)
 
     loop: Final = AutojumpClockLoop()
     try:

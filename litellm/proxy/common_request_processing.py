@@ -53,7 +53,11 @@ from typing_extensions import Never
 import litellm
 from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
 from litellm._uuid import uuid
-from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
+from litellm.anthropic_interface.exceptions import (
+    AnthropicErrorResponse,
+    AnthropicErrorSseFrame,
+    anthropic_error_sse_frame,
+)
 from litellm.constants import (
     CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
     CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS,
@@ -2196,12 +2200,28 @@ def _anthropic_late_failure_frames(exc: Exception) -> tuple[str, ...]:
     )
 
 
+_ANTHROPIC_ERROR_RESPONSE: Final = TypeAdapter(AnthropicErrorResponse)
+
+
+def _anthropic_late_error_frame(status_code: int, body: bytes) -> AnthropicErrorSseFrame:
+    first_frame: Final = body.split(b"\n\n", 1)[0]
+    payload: Final = _responses_event_data_payload(first_frame) or body.decode(errors="replace")
+    try:
+        return AnthropicErrorSseFrame(status_code, _ANTHROPIC_ERROR_RESPONSE.validate_json(payload))
+    except ValidationError:
+        error_object: Final = sse_error_object(payload)
+        message: Final = None if error_object is None else error_object.get("message")
+        return anthropic_error_sse_frame(
+            status_code=status_code, raw_message=message if isinstance(message, str) else payload
+        )
+
+
 def _anthropic_late_body_frames(produced: object) -> tuple[bytes, ...]:
     status_code: Final = require_attributes(produced, _CarriesStatusCode, "status_code").status_code
     if status_code < HTTPStatus.BAD_REQUEST:
         return _openai_late_body_frames(produced)
     body: Final = bytes(require_attributes(produced, _RenderedBody, "body").body)
-    return (anthropic_error_sse_frame(status_code=status_code, raw_message=body.decode(errors="replace")).encode(),)
+    return (_anthropic_late_error_frame(status_code, body).encode(),)
 
 
 def _stream_failure_frame(
@@ -2301,7 +2321,7 @@ def _google_late_body_frames(produced: object) -> tuple[bytes, ...]:
 
 OPENAI_LATE_SSE_FRAMING: Final = LateSseFraming(failure=_openai_late_failure_frames, body=_openai_late_body_frames)
 ANTHROPIC_LATE_SSE_FRAMING: Final = LateSseFraming(
-    failure=_anthropic_late_failure_frames, body=_anthropic_late_body_frames
+    failure=_anthropic_late_failure_frames, body=_anthropic_late_body_frames, frames_error_status_streams=True
 )
 RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_responses_late_failure_frames, body=_responses_late_body_frames
