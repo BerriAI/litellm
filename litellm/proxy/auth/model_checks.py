@@ -42,7 +42,7 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
 from litellm.llms.ollama.common_utils import server_reported_model_info
-from litellm.llms.vertex_ai.common_utils import uses_vertex_gemini_api
+from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, uses_vertex_gemini_api
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
@@ -975,11 +975,22 @@ def _provider_base_url_is_set_in_env(provider: str) -> bool:
     )
 
 
-def _endpoint_serves_the_provider_catalog(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
-    if provider in _PROVIDERS_CHECKED_AGAINST_THE_CATALOG_BEHIND_AN_API_BASE:
-        return True
+@dataclass(frozen=True, slots=True)
+class _DeploymentEndpoint:
+    serves_the_provider_catalog: bool
+    is_the_providers_own: bool
+
+
+def _deployment_endpoint(provider: str, litellm_params: LiteLLM_Params | None) -> _DeploymentEndpoint:
     deployment_api_base: Final = configured_api_base(litellm_params) if litellm_params is not None else None
-    return not (deployment_api_base or litellm.api_base or _provider_base_url_is_set_in_env(provider))
+    is_the_providers_own: Final = not (
+        deployment_api_base or litellm.api_base or _provider_base_url_is_set_in_env(provider)
+    )
+    return _DeploymentEndpoint(
+        serves_the_provider_catalog=is_the_providers_own
+        or provider in _PROVIDERS_CHECKED_AGAINST_THE_CATALOG_BEHIND_AN_API_BASE,
+        is_the_providers_own=is_the_providers_own,
+    )
 
 
 def _bedrock_routing_segments() -> Iterable[str]:
@@ -1018,9 +1029,17 @@ def _known_routing_segments(provider: str) -> frozenset[str]:
     return frozenset(routing_segments()) if routing_segments is not None else frozenset()
 
 
+_VERTEX_ROUTES_A_CALL_STRIPS: Final = frozenset(
+    (f"{VertexAIModelRoute.MODEL_GARDEN.value}/", f"{VertexAIModelRoute.PARTNER_MODELS.value}/")
+)
+
+
 def _call_strips_routing_prefix(provider: str, routing_prefix: str) -> bool:
     if provider == LlmProviders.VERTEX_AI.value:
-        return VertexGeminiConfig.is_model_gemini_spec_model(routing_prefix)
+        return (
+            VertexGeminiConfig.is_model_gemini_spec_model(routing_prefix)
+            or routing_prefix in _VERTEX_ROUTES_A_CALL_STRIPS
+        )
     return frozenset(routing_prefix.removesuffix("/").split("/")) <= _known_routing_segments(provider)
 
 
@@ -1078,11 +1097,11 @@ _PROVIDERS_WHOSE_ROUTED_CALLS_SEND_A_LATEST_ALIAS_UNRESOLVED: Final = frozenset(
 
 
 def _ids_a_routed_call_resolves(
-    provider: str, routing_prefix: str, provider_model_ids: tuple[str, ...], endpoint_serves_the_catalog: bool
+    provider: str, routing_prefix: str, provider_model_ids: tuple[str, ...], endpoint: _DeploymentEndpoint
 ) -> tuple[str, ...]:
     if (
         not routing_prefix
-        or not endpoint_serves_the_catalog
+        or not endpoint.is_the_providers_own
         or provider not in _PROVIDERS_WHOSE_ROUTED_CALLS_SEND_A_LATEST_ALIAS_UNRESOLVED
     ):
         return provider_model_ids
@@ -1117,11 +1136,11 @@ def _ids_routing_to_catalog_models(
     provider: str,
     catalog_ids: Sequence[str],
     routes_to_model: Callable[[str, str], bool],
-    endpoint_serves_the_catalog: bool,
+    endpoint: _DeploymentEndpoint,
 ) -> tuple[str, ...]:
     if name_pattern.count("*") > deployment_pattern.count("*"):
         return _catalog_ids_a_wider_name_matches(
-            name_pattern, deployment_pattern, provider, catalog_ids, routes_to_model, endpoint_serves_the_catalog
+            name_pattern, deployment_pattern, provider, catalog_ids, routes_to_model, endpoint
         )
     if name_pattern.count("*") != deployment_pattern.count("*") or _lists_name_fragments(
         name_pattern, deployment_pattern
@@ -1136,7 +1155,9 @@ def _ids_routing_to_catalog_models(
     routing_prefix: Final = deployment_model_pattern_without_provider.removesuffix(catalog_pattern)
     reaches_catalog_model: Final = (
         _routes_to_catalog_model(routes_to_model, provider, frozenset(provider_model_ids))
-        if routing_prefix and endpoint_serves_the_catalog and _catalog_lookup_parses_route(provider, routing_prefix)
+        if routing_prefix
+        and endpoint.serves_the_provider_catalog
+        and _catalog_lookup_parses_route(provider, routing_prefix)
         else routes_to_model
     )
     deployment_model_pattern: Final = f"{provider_id_prefix}{catalog_pattern}"
@@ -1147,7 +1168,7 @@ def _ids_routing_to_catalog_models(
         for model_id in _model_ids_a_route_can_reach(
             provider,
             routing_prefix,
-            _ids_a_routed_call_resolves(provider, routing_prefix, provider_model_ids, endpoint_serves_the_catalog),
+            _ids_a_routed_call_resolves(provider, routing_prefix, provider_model_ids, endpoint),
         )
     )
     listed_ids: Final = (
@@ -1260,13 +1281,13 @@ def _catalog_ids_a_wider_name_matches(
     provider: str,
     catalog_ids: Sequence[str],
     routes_to_model: Callable[[str, str], bool],
-    endpoint_serves_the_catalog: bool,
+    endpoint: _DeploymentEndpoint,
 ) -> tuple[str, ...]:
     name_regex: Final = _wildcard_name_regex(name_pattern)
     return tuple(
         catalog_id
         for catalog_id in _ids_routing_to_catalog_models(
-            deployment_pattern, deployment_pattern, provider, catalog_ids, routes_to_model, endpoint_serves_the_catalog
+            deployment_pattern, deployment_pattern, provider, catalog_ids, routes_to_model, endpoint
         )
         if name_regex.fullmatch(catalog_id)
     )
@@ -1480,7 +1501,7 @@ def _known_models_from_wildcard(
             provider=provider,
             catalog_ids=wildcard_models if has_provider_prefix else _without_azure_placeholder(wildcard_models),
             routes_to_model=routes_to_model,
-            endpoint_serves_the_catalog=_endpoint_serves_the_provider_catalog(provider, litellm_params),
+            endpoint=_deployment_endpoint(provider, litellm_params),
         )
     if wildcard_suffix != "*":
         model_prefix: Final = wildcard_suffix.replace("*", "")

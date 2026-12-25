@@ -2107,6 +2107,8 @@ def test_partial_wildcard_lists_catalog_ids_stored_with_the_provider_prefix(
         ("azure_ai", "model_router"),
         ("azure_ai", "model-router"),
         ("azure_ai", "speech"),
+        ("vertex_ai", "model_garden"),
+        ("vertex_ai", "partner_models"),
     ],
 )
 def test_routing_segment_lists_the_same_catalog_ids_as_the_bare_provider_wildcard(
@@ -2122,7 +2124,9 @@ def test_routing_segment_lists_the_same_catalog_ids_as_the_bare_provider_wildcar
 
     assert bare_listing
     assert sorted(routed_listing) == (
-        _without_latest_aliases(provider, bare_listing) if provider == "bedrock" else sorted(bare_listing)
+        _without_latest_aliases(provider, bare_listing)
+        if provider in ("bedrock", "vertex_ai")
+        else sorted(bare_listing)
     )
 
 
@@ -2176,9 +2180,8 @@ def test_wildcard_over_an_org_the_catalog_lacks_lists_no_catalog_id(provider: st
         ("vertex_ai", "agent_engine"),
         ("vertex_ai", "bge"),
         ("vertex_ai", "gemma"),
-        ("vertex_ai", "partner_models"),
-        ("vertex_ai", "model_garden"),
         ("vertex_ai", "us-central1"),
+        ("vertex_ai", "model_garden/unknown-org-route-missing-org"),
         ("azure", "unknown-org-route-missing-org"),
     ],
 )
@@ -2424,9 +2427,7 @@ def test_routing_segment_behind_the_providers_own_api_base_lists_the_bare_wildca
     )
 
     assert bare_listing
-    assert sorted(routed_listing) == (
-        _without_latest_aliases(provider, bare_listing) if provider == "bedrock" else sorted(bare_listing)
-    )
+    assert sorted(routed_listing) == sorted(bare_listing)
 
 
 @pytest.mark.parametrize(
