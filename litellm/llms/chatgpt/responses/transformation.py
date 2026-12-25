@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
@@ -88,9 +88,7 @@ def _json_object_caller_instructions(request: object, base_instructions: str) ->
 
 def _input_items(request_input: object) -> tuple[object, ...] | None:
     match request_input:
-        case str() if request_input:
-            return ({"role": "user", "content": request_input},)
-        case Sequence() if request_input:
+        case list() | tuple() if request_input:
             return tuple(_OBJECT_LIST.validate_python(request_input))
         case _:
             return None
@@ -106,6 +104,10 @@ def _codex_json_object_request(request: Mapping[str, object], base_instructions:
         "instructions": base_instructions,
         "input": [{"role": "developer", "content": caller_instructions}, *items],
     }
+
+
+def _is_compact_endpoint(api_base: str) -> bool:
+    return httpx.URL(api_base).path.endswith("/compact")
 
 
 def _httpx_json_body(request: Mapping[str, object]) -> bytes | None:
@@ -267,8 +269,10 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         The Codex backend looks for JSON mode's required "json" only in input messages, so a json_object request's
         instructions go out as a leading developer item. Only the sent bytes change, so logging, redaction and the
         reply's instructions keep the request as the caller made it. A body httpx's own JSON encoding rejects goes out
-        unsigned, so httpx fails on it exactly as it does for every other request.
+        unsigned, so httpx fails on it exactly as it does for every other request. Compact requests go out as on main.
         """
+        if _is_compact_endpoint(api_base):
+            return headers, None
         codex_request: Final = _codex_json_object_request(request_data, get_chatgpt_default_instructions())
         if codex_request is None:
             return headers, None
