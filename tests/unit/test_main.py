@@ -1119,7 +1119,7 @@ def test_drop_params_sends_no_tool_fields_when_the_hosted_mcp_tool_was_the_only_
         pytest.param("xai/grok-4.7-latest", "xai", {"web_search_options": {}}, id="xai-bridged-to-responses"),
     ],
 )
-def test_drop_params_keeps_the_400_for_a_forced_hosted_mcp_server_on_routes_that_drop_an_unforced_one(
+def test_drop_params_keeps_the_400_for_a_forced_hosted_mcp_server_on_more_routes_that_cannot_run_it(
     model: str, route: str, route_kwargs: Mapping[str, object]
 ):
     requests: Final[queue.SimpleQueue[httpx.Request]] = queue.SimpleQueue()
