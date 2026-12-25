@@ -131,6 +131,8 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route,
     get_request_route_template,
     reject_unopted_credential_document,
+    request_dispatched_to_pass_through_endpoint,
+    request_dispatched_to_provider_pass_through,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, is_system_tag
@@ -2473,12 +2475,16 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     }
 
 
-def redact_pass_through_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+def _with_caller_key_headers_masked(headers: Mapping[str, str]) -> Mapping[str, str]:
     key_headers: Final = caller_key_header_names()
     return {
         header: REDACTED_HEADER_VALUE if _is_caller_key_header(header, key_headers) else value
-        for header, value in redact_credential_headers(headers).items()
+        for header, value in headers.items()
     }
+
+
+def redact_pass_through_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    return _with_caller_key_headers_masked(redact_credential_headers(headers))
 
 
 def _without_subprotocol_api_keys(protocols: str) -> str:
@@ -3774,20 +3780,29 @@ def _logging_safe_headers_from(headers: Mapping[str, str]) -> Mapping[str, str]:
     )
 
 
+def _logging_safe_headers_of_request(request: Request, headers: Mapping[str, str]) -> Mapping[str, str]:
+    logged: Final = _logging_safe_headers_from(headers)
+    dispatched_to_pass_through: Final = request_dispatched_to_provider_pass_through(
+        request
+    ) or request_dispatched_to_pass_through_endpoint(request)
+    return _with_caller_key_headers_masked(logged) if dispatched_to_pass_through else logged
+
+
 def logging_safe_request_headers(
     request: Request,
     general_settings: Mapping[str, object] | None,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> Mapping[str, str]:
     """The caller's headers as logging callbacks may see them, with proxy and provider credentials removed or masked."""
-    return _logging_safe_headers_from(
+    return _logging_safe_headers_of_request(
+        request,
         _cleaned_request_headers(
             request,
             general_settings,
             allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(
                 user_api_key_dict
             ),
-        )
+        ),
     )
 
 
@@ -3905,7 +3920,7 @@ async def add_litellm_data_to_request(
         ),
         general_settings_view or {},
     )
-    _logging_safe_headers: Final = _logging_safe_headers_from(_headers)
+    _logging_safe_headers: Final = _logging_safe_headers_of_request(request, _headers)
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 

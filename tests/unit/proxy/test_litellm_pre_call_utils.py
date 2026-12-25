@@ -9626,6 +9626,35 @@ async def test_chat_logs_keep_a_header_that_only_shares_its_name_with_a_pass_thr
 
 
 @pytest.mark.asyncio
+async def test_a_router_model_pass_through_call_logs_its_litellm_user_api_key_header_masked(monkeypatch):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    caller_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/bedrock/model/bedrock-haiku/converse",
+            "path_params": {"endpoint": "model/bedrock-haiku/converse"},
+            "headers": [(b"litellm_user_api_key", caller_key.encode()), (b"x-request-tag", b"kept")],
+        }
+    )
+
+    result: Final = await add_litellm_data_to_request(
+        data={"model": "bedrock-haiku", "messages": []},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+        proxy_config=MagicMock(),
+        general_settings={},
+    )
+
+    logged: Final = result["proxy_server_request"]["headers"]
+    assert logged["litellm_user_api_key"] == "***REDACTED***"
+    assert logged["x-request-tag"] == "kept"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", ["", "Bearer "], ids=["bare", "bearer"])
 async def test_iap_provider_forwarding_removes_proxy_credentials(prefix: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy import proxy_server
