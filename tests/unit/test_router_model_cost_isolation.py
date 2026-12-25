@@ -4438,76 +4438,6 @@ async def test_a_team_models_rate_limits_leave_another_group_on_its_backend_mode
         litellm.get_model_info.cache_clear()
 
 
-_UNMAPPED_CHAT_MODEL: Final = "somelab-unmapped-chat-model"
-
-
-@pytest.mark.parametrize("pinned_first", [True, False], ids=["pinned-first", "pinned-last"])
-def test_a_responses_pin_on_an_unmapped_model_routes_only_its_own_deployment(pinned_first: bool) -> None:
-    from litellm.responses.bridge_check import responses_api_bridge_check
-
-    pinned: Final = {
-        "model_name": "checkpoint-pinned",
-        "litellm_params": {"model": f"openai/{_UNMAPPED_CHAT_MODEL}", "api_key": "fake-key"},
-        "model_info": {"id": "checkpoint-pinned-deployment", "mode": "responses"},
-    }
-    plain: Final = {
-        "model_name": "checkpoint-plain",
-        "litellm_params": {"model": f"openai/{_UNMAPPED_CHAT_MODEL}", "api_key": "fake-key"},
-        "model_info": {"id": "checkpoint-plain-deployment"},
-    }
-    model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key))
-        for key in (f"openai/{_UNMAPPED_CHAT_MODEL}", "checkpoint-pinned-deployment", "checkpoint-plain-deployment")
-    }
-    try:
-        Router(model_list=[pinned, plain] if pinned_first else [plain, pinned])
-        litellm.get_model_info.cache_clear()
-
-        def routed_mode(deployment_model_info: Mapping[str, object]) -> object:
-            return responses_api_bridge_check(
-                model=_UNMAPPED_CHAT_MODEL,
-                custom_llm_provider="openai",
-                deployment_model_info=deployment_model_info,
-            )[0].get("mode")
-
-        assert routed_mode(pinned["model_info"]) == "responses"
-        assert routed_mode(plain["model_info"]) != "responses"
-    finally:
-        _restore_model_cost_entries(model_keys)
-        litellm.get_model_info.cache_clear()
-
-
-def test_a_mode_pin_on_one_deployment_leaves_its_siblings_health_check_on_the_catalog_mode() -> None:
-    from litellm.proxy.health_check import resolve_health_check_mode
-
-    backend_model: Final = "openai/whisper-1"
-    catalog_mode: Final = litellm.get_model_info(backend_model)["mode"]
-    pinned: Final = {
-        "model_name": "whisper-realtime",
-        "litellm_params": {"model": backend_model, "api_key": "fake-key"},
-        "model_info": {"id": "whisper-realtime-deployment", "mode": "realtime"},
-    }
-    plain: Final = {
-        "model_name": "whisper-plain",
-        "litellm_params": {"model": backend_model, "api_key": "fake-key"},
-        "model_info": {"id": "whisper-plain-deployment"},
-    }
-    model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key))
-        for key in (backend_model, "whisper-1", "whisper-realtime-deployment", "whisper-plain-deployment")
-    }
-    try:
-        Router(model_list=[pinned, plain])
-        litellm.get_model_info.cache_clear()
-
-        assert resolve_health_check_mode(plain["model_info"], plain["litellm_params"]) == catalog_mode
-        assert resolve_health_check_mode(pinned["model_info"], pinned["litellm_params"]) == "realtime"
-        assert litellm.get_model_info(backend_model)["mode"] == catalog_mode
-    finally:
-        _restore_model_cost_entries(model_keys)
-        litellm.get_model_info.cache_clear()
-
-
 def test_wildcard_zero_cost_request_does_not_poison_named_deployment_pricing():
     """LIT-3991 end to end: a proxy has a named text-embedding-3-small
     deployment relying on built-in pricing plus an ``openai/*`` wildcard with
@@ -5019,12 +4949,12 @@ def test_a_served_id_deployments_window_stays_off_the_wildcard_request_for_that_
     )
 
 
-@pytest.mark.parametrize("pins", [("chat", "responses"), ("responses", "chat")], ids=["chat first", "responses first"])
-def test_an_unmapped_model_routes_the_same_whichever_pin_registers_first(
-    monkeypatch: pytest.MonkeyPatch, pins: tuple[str, str]
+@pytest.mark.parametrize("pins", list(itertools.permutations(("chat", "responses", None))), ids=str)
+def test_an_unmapped_model_routes_each_deployment_by_its_own_pin_whichever_registers_first(
+    monkeypatch: pytest.MonkeyPatch, pins: tuple[str | None, ...]
 ) -> None:
-    """A model missing from the cost map gets its shared row from the router, so conflicting pins must not
-    leave a row that depends on deployment order, and a ``responses`` pin keeps opting the model in."""
+    """A model missing from the cost map takes no routing mode from any deployment's pin, so each deployment
+    routes by its own pin and one with no pin stays off the Responses API, in any registration order."""
     from litellm.main import responses_api_bridge_check
 
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
@@ -5033,14 +4963,23 @@ def test_an_unmapped_model_routes_the_same_whichever_pin_registers_first(
             {
                 "model_name": f"pinned-{mode}",
                 "litellm_params": {"model": "openai/unmapped-routing-test-model", "api_key": "sk-test"},
-                "model_info": {"id": f"pinned-{mode}", "mode": mode},
+                "model_info": {"id": f"pinned-{mode}"} if mode is None else {"id": f"pinned-{mode}", "mode": mode},
             }
             for mode in pins
         ]
     )
 
-    shared_info, _ = responses_api_bridge_check(model="unmapped-routing-test-model", custom_llm_provider="openai")
-    assert shared_info.get("mode") == "responses"
+    def routed_to_responses(pin: str | None) -> bool:
+        return (
+            responses_api_bridge_check(
+                model="unmapped-routing-test-model",
+                custom_llm_provider="openai",
+                deployment_model_info=None if pin is None else {"mode": pin},
+            )[0].get("mode")
+            == "responses"
+        )
+
+    assert {pin: routed_to_responses(pin) for pin in pins} == {"chat": False, "responses": True, None: False}
 
 
 _FINE_TUNE: Final = "openai/ft:gpt-4o-mini-2024-07-18:routing-test::abc123"
@@ -5085,22 +5024,28 @@ def test_a_fine_tune_routes_the_same_whichever_deployment_registers_first(
     )
 
 
-def test_a_non_routing_mode_pin_still_reaches_the_shared_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only ``chat`` and ``responses`` pins are per-deployment routing. Other modes, such as a realtime
-    model pinned to ``audio_transcription``, are still read from the shared row by name."""
+def test_a_non_routing_mode_pin_probes_only_its_own_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mode pin other than ``chat`` or ``responses``, such as a realtime model pinned to ``audio_transcription``,
+    probes and describes only its own deployment, so a sibling's health check and the SDK keep the row's mode."""
+    from litellm.proxy.health_check import resolve_health_check_mode
+
     _register_routing_test_row(monkeypatch, "chat")
+    transcriber: Final = {
+        "model_name": "transcriber",
+        "litellm_params": {"model": "openai/routing-test-model", "api_key": "sk-test"},
+        "model_info": {"id": "transcriber-id", "mode": "audio_transcription"},
+    }
+    plain: Final = {
+        "model_name": "plain",
+        "litellm_params": {"model": "openai/routing-test-model", "api_key": "sk-test"},
+        "model_info": {"id": "plain-id"},
+    }
+    Router(model_list=[transcriber, plain])
+    litellm.get_model_info.cache_clear()
 
-    Router(
-        model_list=[
-            {
-                "model_name": "transcriber",
-                "litellm_params": {"model": "openai/routing-test-model", "api_key": "sk-test"},
-                "model_info": {"id": "transcriber-id", "mode": "audio_transcription"},
-            }
-        ]
-    )
-
-    assert litellm.get_model_info(model="routing-test-model", custom_llm_provider="openai")["mode"] == (
+    assert litellm.get_model_info(model="routing-test-model", custom_llm_provider="openai")["mode"] == "chat"
+    assert resolve_health_check_mode(plain["model_info"], plain["litellm_params"]) == "chat"
+    assert resolve_health_check_mode(transcriber["model_info"], transcriber["litellm_params"]) == (
         "audio_transcription"
     )
 
