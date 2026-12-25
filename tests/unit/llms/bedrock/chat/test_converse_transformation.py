@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import struct
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal, TypeAlias, cast
 from unittest.mock import MagicMock, Mock, patch
@@ -4552,9 +4552,13 @@ async def _messages_body_sent_to_converse(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("toolset", [_COMPUTER_TOOLSET, _BROWSER_TOOLSET], ids=["computer", "browser"])
+@pytest.mark.parametrize(
+    ("toolset", "toolset_name"),
+    [(_COMPUTER_TOOLSET, "computer"), (_BROWSER_TOOLSET, "browser")],
+    ids=["computer", "browser"],
+)
 async def test_anthropic_messages_on_converse_sends_claude_toolset_as_sent(
-    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, toolset: dict[str, object]
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, toolset: dict[str, object], toolset_name: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
@@ -4563,7 +4567,99 @@ async def test_anthropic_messages_on_converse_sends_claude_toolset_as_sent(
     fields: Final = body["additionalModelRequestFields"]
     assert fields["tools"] == [toolset]
     assert not any("computer-use" in beta for beta in fields.get("anthropic_beta", []))
-    assert [block["name"] for block in response["content"] if block["type"] == "tool_use"] == ["screenshot"]
+    assert [
+        (block["name"], block.get("toolset_name")) for block in response["content"] if block["type"] == "tool_use"
+    ] == [("screenshot", toolset_name)]
+
+
+def _converse_stream_screenshot(request: httpx.Request) -> httpx.Response:
+    events: Final = (
+        ("messageStart", {"role": "assistant"}),
+        (
+            "contentBlockStart",
+            {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tooluse_shot", "name": "screenshot"}}},
+        ),
+        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{}"}}}),
+        ("contentBlockStop", {"contentBlockIndex": 0}),
+        ("messageStop", {"stopReason": "tool_use"}),
+        ("metadata", {"usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}, "metrics": {"latencyMs": 1}}),
+    )
+    return httpx.Response(
+        200,
+        content=b"".join(_build_event_stream_frame(event_type, payload) for event_type, payload in events),
+        headers={"content-type": "application/vnd.amazon.eventstream"},
+        request=request,
+    )
+
+
+async def _sse_events(stream: AsyncIterator[bytes]) -> list[dict[str, object]]:
+    chunks: Final = [chunk async for chunk in stream]
+    lines: Final = b"".join(chunks).decode().splitlines()
+    return [json.loads(line.removeprefix("data:")) for line in lines if line.startswith("data:")]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_on_converse_streams_the_toolset_name_of_a_toolset_call(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=r"https://.*/converse-stream$").mock(side_effect=_converse_stream_screenshot)
+
+    stream: Final = await litellm.anthropic_messages(
+        model=_CLAUDE_ON_CONVERSE,
+        max_tokens=256,
+        messages=list(_SCREENSHOT_HISTORY[:1]),
+        tools=[_BROWSER_TOOLSET],
+        stream=True,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+    )
+
+    started_tools: Final = [
+        event["content_block"]
+        for event in await _sse_events(stream)
+        if event.get("type") == "content_block_start" and event["content_block"]["type"] == "tool_use"
+    ]
+    assert [(block["name"], block.get("toolset_name")) for block in started_tools] == [("screenshot", "browser")]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_on_converse_names_no_toolset_on_a_call_to_the_callers_own_tool(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"toolUse": {"toolUseId": "tooluse_wx", "name": "get_weather", "input": {"city": "Paris"}}}
+                        ],
+                    }
+                },
+                "stopReason": "tool_use",
+                "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+            },
+        )
+    )
+
+    response: Final = await litellm.anthropic_messages(
+        model=_CLAUDE_ON_CONVERSE,
+        max_tokens=256,
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[_COMPUTER_TOOLSET, _ANTHROPIC_WEATHER_TOOL],
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+    )
+
+    assert [
+        (block["name"], block.get("toolset_name")) for block in dict(response)["content"] if block["type"] == "tool_use"
+    ] == [("get_weather", None)]
 
 
 @pytest.mark.asyncio

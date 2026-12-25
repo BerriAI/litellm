@@ -536,6 +536,21 @@ def tools_without_claude_toolsets(
     return [tool for tool in tools if _claude_toolset_type(tool) is None]
 
 
+def tools_with_one_claude_toolset(tools: Sequence[_ToolT], model: str, route: str) -> Sequence[_ToolT]:
+    toolset_types: Final = tuple(tool_type for tool_type in map(_claude_toolset_type, tools) if tool_type is not None)
+    if len(toolset_types) < 2:
+        return tools
+    named_toolsets: Final = ", ".join(f"`{tool_type}`" for tool_type in toolset_types)
+    raise UnsupportedParamsError(
+        message=f"{model} on {route} answers a Claude toolset call without its `toolset_name`, and the toolsets "
+        f"{named_toolsets} share member names, so LiteLLM cannot tell which one a call belongs to. Send one toolset "
+        "per request, or use the `bedrock/invoke/` route, which returns `toolset_name`.",
+        model=model,
+        llm_provider=route,
+        status_code=400,
+    )
+
+
 _TOOL_SELECTION_PARAMS: Final = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
 _ParamsT = TypeVar("_ParamsT", bound=dict[str, object])
 

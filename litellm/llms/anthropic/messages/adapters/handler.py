@@ -7,6 +7,7 @@ from typing import (
     TYPE_CHECKING,
     Final,
     TypeAlias,
+    TypeVar,
     cast,
 )
 
@@ -33,6 +34,7 @@ from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
     drop_policy,
     drops_mcp_servers,
+    tools_with_one_claude_toolset,
     tools_without_claude_toolsets,
     tools_without_mcp_servers,
 )
@@ -159,6 +161,26 @@ def _is_claude_on_bedrock_converse(
                 model, None if deployment_model_info is None else deployment_model_info.get("base_model")
             )
         ).startswith("anthropic.claude")
+    )
+
+
+_ToolT = TypeVar("_ToolT")
+
+
+def _tools_with_claude_toolsets_checked(
+    tools: Sequence[_ToolT] | None,
+    model: str,
+    route: str,
+    *,
+    drop_params: bool,
+    carries_claude_toolsets: bool,
+) -> Sequence[_ToolT] | None:
+    if tools is None:
+        return None
+    if carries_claude_toolsets:
+        return tools_with_one_claude_toolset(tools, model=model, route="bedrock")
+    return tools_without_claude_toolsets(
+        tools, model=model, route=route, drop_params=drop_params, remedy=claude_toolset_remedy(model)
     )
 
 
@@ -958,16 +980,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             if strips_mcp_servers
             else tools
         )
-        request_tools: Final = (
-            mcp_checked_tools
-            if mcp_checked_tools is None or is_claude_on_bedrock_converse
-            else tools_without_claude_toolsets(
-                mcp_checked_tools,
-                model=model,
-                route=str(target_provider),
-                drop_params=drop_params,
-                remedy=claude_toolset_remedy(model),
-            )
+        request_tools: Final = _tools_with_claude_toolsets_checked(
+            mcp_checked_tools,
+            model,
+            str(target_provider),
+            drop_params=drop_params,
+            carries_claude_toolsets=is_claude_on_bedrock_converse,
         )
 
         request_data: Final[dict[str, object]] = {
@@ -1340,6 +1358,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 cast(ModelResponse, completion_response),
                 tool_name_mapping=tool_name_mapping,
                 polyfill_result=polyfill_result,
+                completion_request=completion_kwargs,
             )
             if anthropic_response is not None:
                 return await with_safeguard_results(anthropic_response, safeguards_evaluator)
@@ -1490,6 +1509,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 cast(ModelResponse, completion_response),
                 tool_name_mapping=tool_name_mapping,
                 polyfill_result=polyfill_result,
+                completion_request=completion_kwargs,
             )
             if anthropic_response is not None:
                 return anthropic_response

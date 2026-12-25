@@ -401,15 +401,31 @@ def test_claude_toolsets_on_an_application_profile_without_base_model_answer_400
     ],
     ids=["converse", "provider-prefixed", "application-profile"],
 )
-def test_claude_on_bedrock_converse_gets_claude_toolsets_as_sent(
+def test_claude_on_bedrock_converse_gets_a_claude_toolset_as_sent(
     monkeypatch: pytest.MonkeyPatch, extra_kwargs: dict[str, object], model: str
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     completion_kwargs, _ = _call_prepare(
-        extra_kwargs=extra_kwargs, model=model, tools=[_COMPUTER_TOOLSET, _BROWSER_TOOLSET]
+        extra_kwargs=extra_kwargs, model=model, tools=[_BROWSER_TOOLSET, _WEATHER_TOOL]
     )
 
-    assert completion_kwargs["tools"] == [_COMPUTER_TOOLSET, _BROWSER_TOOLSET]
+    assert completion_kwargs["tools"][0] == _BROWSER_TOOLSET
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_two_claude_toolsets_on_bedrock_converse_answer_400_since_replies_name_no_toolset(
+    monkeypatch: pytest.MonkeyPatch, drop_params: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_params)
+    with pytest.raises(litellm.UnsupportedParamsError) as raised:
+        _call_prepare(
+            extra_kwargs={"custom_llm_provider": "bedrock"},
+            model="converse/us.anthropic.claude-sonnet-5-5",
+            tools=[_COMPUTER_TOOLSET, _BROWSER_TOOLSET],
+        )
+
+    assert raised.value.status_code == 400
+    assert "`computer_toolset_20260801`, `browser_toolset_20260801` share member names" in str(raised.value)
 
 
 @pytest.mark.parametrize(

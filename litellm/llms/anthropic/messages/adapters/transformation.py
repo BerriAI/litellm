@@ -494,6 +494,52 @@ def _chat_tool_param(
     return tool_param
 
 
+@dataclass(frozen=True, slots=True)
+class ToolsetAttribution:
+    toolset_name: str
+    declared_tool_names: frozenset[str]
+
+    def toolset_of(self, tool_name: str) -> str | None:
+        return None if tool_name in self.declared_tool_names else self.toolset_name
+
+
+def toolset_name_field(toolset_attribution: ToolsetAttribution | None, tool_name: str) -> Mapping[str, str]:
+    toolset_name: Final = None if toolset_attribution is None else toolset_attribution.toolset_of(tool_name)
+    return {} if toolset_name is None else {"toolset_name": toolset_name}
+
+
+def _claude_toolset_name(tool: Mapping[str, object]) -> str | None:
+    tool_type: Final = tool.get("type")
+    if isinstance(tool_type, str) and tool_type.startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES):
+        return tool_type.split("_toolset_", 1)[0]
+    return None
+
+
+def _declared_tool_name(tool: Mapping[str, object]) -> str | None:
+    match tool:
+        case {"function": {"name": str() as name}}:
+            return name
+        case {"name": str() as name}:
+            return name
+        case _:
+            return None
+
+
+def single_toolset_attribution(
+    completion_request: Mapping[str, object] | None, tool_name_mapping: Mapping[str, str]
+) -> ToolsetAttribution | None:
+    sent_tools: Final = tuple(
+        tool
+        for tool in map(as_str_mapping, as_object_list((completion_request or {}).get("tools")) or ())
+        if tool is not None
+    )
+    toolset_names: Final = tuple(name for name in map(_claude_toolset_name, sent_tools) if name is not None)
+    if len(toolset_names) != 1:
+        return None
+    declared_tool_names: Final = frozenset(name for name in map(_declared_tool_name, sent_tools) if name is not None)
+    return ToolsetAttribution(toolset_names[0], declared_tool_names | frozenset(tool_name_mapping.values()))
+
+
 class AnthropicAdapter:
     def __init__(self) -> None:
         pass
@@ -598,6 +644,7 @@ class AnthropicAdapter:
         response: ModelResponse,
         tool_name_mapping: dict[str, str] | None = None,
         polyfill_result: PolyfillResult | None = None,
+        completion_request: Mapping[str, object] | None = None,
     ) -> AnthropicMessagesResponse | None:
         """
         Translate OpenAI response to Anthropic format.
@@ -608,11 +655,14 @@ class AnthropicAdapter:
                               Used to restore original names for tools that exceeded
                               OpenAI's 64-char limit.
             polyfill_result: PolyfillResult from context_management polyfill.
+            completion_request: The chat completion request sent, whose tools name the Claude toolset a call
+                                belongs to when the provider leaves ``toolset_name`` off.
         """
         return LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(
             response=response,
             tool_name_mapping=tool_name_mapping,
             polyfill_result=polyfill_result,
+            toolset_attribution=single_toolset_attribution(completion_request, tool_name_mapping or {}),
         )
 
     def translate_completion_output_params_streaming(
@@ -1994,6 +2044,7 @@ class LiteLLMAnthropicMessagesAdapter:
         self,
         choices: list[Choices],
         tool_name_mapping: dict[str, str] | None = None,
+        toolset_attribution: ToolsetAttribution | None = None,
     ) -> list[dict[str, object]]:
         new_content: Final[list[dict[str, object]]] = []
         for choice, compaction_blocks in (
@@ -2030,6 +2081,7 @@ class LiteLLMAnthropicMessagesAdapter:
                                 tool_name=original_name,
                                 context="Anthropic pass-through adapter",
                             ),
+                            **toolset_name_field(toolset_attribution, f"{original_name}"),
                         }
                     )
                     # Add provider_specific_fields if signature is present
@@ -2150,6 +2202,7 @@ class LiteLLMAnthropicMessagesAdapter:
         response: ModelResponse,
         tool_name_mapping: dict[str, str] | None = None,
         polyfill_result: PolyfillResult | None = None,
+        toolset_attribution: ToolsetAttribution | None = None,
     ) -> AnthropicMessagesResponse:
         """
         Translate OpenAI response to Anthropic format.
@@ -2160,11 +2213,14 @@ class LiteLLMAnthropicMessagesAdapter:
                               Used to restore original names for tools that exceeded
                               OpenAI's 64-char limit.
             polyfill_result: PolyfillResult from context_management polyfill.
+            toolset_attribution: The one Claude toolset the request sent, which names the toolset of a call
+                                 to any tool the request did not declare by name.
         """
         ## translate content block
         anthropic_content: Final = self._translate_openai_content_to_anthropic(
             choices=response.choices,
             tool_name_mapping=tool_name_mapping,
+            toolset_attribution=toolset_attribution,
         )
         refusal_text: Final = next(
             (text for choice in response.choices if (text := refusal_reply_text(choice.message)) is not None),
@@ -2243,7 +2299,9 @@ class LiteLLMAnthropicMessagesAdapter:
         return translated_obj
 
     def translate_streaming_openai_chunk_to_anthropic_content_block(
-        self, choices: list[OpenAIStreamingChoice | StreamingChoices]
+        self,
+        choices: list[OpenAIStreamingChoice | StreamingChoices],
+        toolset_attribution: ToolsetAttribution | None = None,
     ) -> tuple[
         Literal["text", "tool_use", "thinking", "redacted_thinking"],
         "ContentBlockContentBlockDict",
@@ -2264,6 +2322,7 @@ class LiteLLMAnthropicMessagesAdapter:
                     "id": _tool_use_id(raw_id),
                     "name": tool_name,
                     "input": {},
+                    **toolset_name_field(toolset_attribution, f"{tool_name}"),
                 }
                 if thought_sig:
                     tool_block["provider_specific_fields"] = {
