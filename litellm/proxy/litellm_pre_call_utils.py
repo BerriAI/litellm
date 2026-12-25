@@ -1113,8 +1113,8 @@ def strip_client_callback_credentials(
     cannot pair its own ``dd_site``/``dd_agent_host`` with the team's admin-configured
     ``dd_api_key`` and have the resulting logs shipped to a host it controls.
 
-    ``TRUSTED_CALLBACK_VARS_FIELD`` is proxy-owned; it is cleared here and repopulated
-    from team/key callback settings in ``add_litellm_data_to_request``.
+    ``TRUSTED_CALLBACK_VARS_FIELD`` is proxy-owned; it is cleared here, and only
+    ``add_litellm_data_to_request`` repopulates it from team/key callback settings.
     """
     containers: Final = (("body", data), *iter_client_callback_metadata_dicts(data))
     stripped: Final = tuple(
