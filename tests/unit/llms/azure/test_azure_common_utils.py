@@ -3314,13 +3314,14 @@ def _v1_files_reply(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.mark.parametrize(
-    ("api_base", "api_version", "env_api_version", "files_url"),
+    ("api_base", "api_version", "env_api_version", "files_url", "auth_header"),
     [
         pytest.param(
             f"{_FOUNDRY_PROJECT_ROOT}/openai/v1",
             "2025-04-01-preview",
             None,
             f"{_FOUNDRY_PROJECT_ROOT}/openai/v1/files",
+            ("authorization", "Bearer files-key"),
             id="project-v1-dated",
         ),
         pytest.param(
@@ -3328,6 +3329,7 @@ def _v1_files_reply(request: httpx.Request) -> httpx.Response:
             None,
             None,
             f"{_FOUNDRY_PROJECT_ROOT}/openai/v1/files?tenant=example",
+            ("authorization", "Bearer files-key"),
             id="project-v1-default-with-query",
         ),
         pytest.param(
@@ -3335,6 +3337,7 @@ def _v1_files_reply(request: httpx.Request) -> httpx.Response:
             "none",
             None,
             "https://apim.example.com/my-foundry/openai/v1/files",
+            ("authorization", "Bearer files-key"),
             id="gateway-opt-out",
         ),
         pytest.param(
@@ -3342,6 +3345,7 @@ def _v1_files_reply(request: httpx.Request) -> httpx.Response:
             None,
             None,
             "https://r.openai.azure.com/openai/v1/files",
+            ("authorization", "Bearer files-key"),
             id="resource-v1-default",
         ),
         pytest.param(
@@ -3349,6 +3353,7 @@ def _v1_files_reply(request: httpx.Request) -> httpx.Response:
             None,
             "2024-10-21",
             "https://r.openai.azure.com/openai/v1/files",
+            ("authorization", "Bearer files-key"),
             id="resource-v1-default-with-dated-env-as-the-proxy-sets",
         ),
         pytest.param(
@@ -3356,12 +3361,19 @@ def _v1_files_reply(request: httpx.Request) -> httpx.Response:
             "2025-04-01-preview",
             None,
             "https://r.openai.azure.com/openai/files?api-version=2025-04-01-preview",
+            ("api-key", "files-key"),
             id="resource-root-dated",
         ),
     ],
 )
 async def test_azure_file_calls_reach_the_v1_files_route_on_v1_bases(
-    respx_mock, monkeypatch, api_base: str, api_version: str | None, env_api_version: str | None, files_url: str
+    respx_mock,
+    monkeypatch,
+    api_base: str,
+    api_version: str | None,
+    env_api_version: str | None,
+    files_url: str,
+    auth_header: tuple[str, str],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     if env_api_version is None:
@@ -3388,6 +3400,8 @@ async def test_azure_file_calls_reach_the_v1_files_route_on_v1_bases(
         ("GET", file.copy_with(path=f"{file.path}/content")),
         ("DELETE", file),
     ]
+    header_name, header_value = auth_header
+    assert [sent.request.headers.get(header_name) for sent in route.calls] == [header_value] * 5
     assert (created.id, [f.id for f in listed.data], retrieved.status, content.content, deleted.deleted) == (
         "file-abc123",
         ["file-abc123"],
