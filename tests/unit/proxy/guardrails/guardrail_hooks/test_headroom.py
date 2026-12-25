@@ -24,7 +24,7 @@ Tests cover:
 import asyncio
 import datetime
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -35,6 +35,7 @@ from fastapi import HTTPException
 from pydantic import SecretStr
 
 import litellm
+from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
 from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -4515,9 +4516,13 @@ def _row_compressing_headroom(ccr_hashes: list[str], **config: object) -> Headro
 
 
 async def _apply_with_tool_choice(
-    guardrail: HeadroomGuardrail, tool_choice: object
+    guardrail: HeadroomGuardrail, tool_choice: object, request_fields: Mapping[str, object] | None = None
 ) -> tuple[GenericGuardrailAPIInputs, dict[str, object]]:
-    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "tool_choice": json.loads(json.dumps(tool_choice))}
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-5.6",
+        "tool_choice": json.loads(json.dumps(tool_choice)),
+        **(request_fields or {}),
+    }
     result: Final = await guardrail.apply_guardrail(
         inputs=GenericGuardrailAPIInputs(
             texts=["A" * 5000], structured_messages=json.loads(json.dumps(ORIGINAL_MESSAGES))
@@ -4621,6 +4626,25 @@ async def test_allowed_tools_request_goes_upstream_allowing_the_retrieve_tool_it
     assert has_headroom_retrieve_tool(result["tools"])
     assert result["tool_choice"] == expected
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_choice", [_CHAT_ALLOWED_TOOLS_CHOICE, _RESPONSES_ALLOWED_TOOLS_CHOICE])
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        pytest.param({"background": True}, id="background_response"),
+        pytest.param(guardrail_request_data_with_streaming({}, is_streaming=True), id="responses_websocket_frame"),
+    ],
+)
+async def test_request_with_no_retrieve_loop_keeps_the_allowed_tools_choice(
+    tool_choice: object, request_fields: Mapping[str, object]
+) -> None:
+    _, request_data = await _apply_with_tool_choice(
+        _row_compressing_headroom([CCR_HASH]), tool_choice, request_fields=request_fields
+    )
+
+    assert request_data["tool_choice"] == tool_choice
 
 _REQUIRED_CHOICE_WITH_RETRIEVE: Final = {
     "type": "allowed_tools",

@@ -36,6 +36,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import PRE_CALL_EXECUTED_GUARDRAILS_KEY
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
+    is_server_classified_stream,
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
@@ -335,6 +336,12 @@ def _merge_retrieve_tool(existing_tools: object) -> list[object] | None:
     if has_compresr_retrieve_tool(existing_tools):
         return list(existing_tools)
     return list(existing_tools) + [retrieve_tool]
+
+
+def _retrieve_calls_are_answered(request_data: Mapping[str, object]) -> bool:
+    return not (
+        request_data.get("stream") or request_data.get("background") or is_server_classified_stream(request_data)
+    )
 
 
 def _extract_compresr_tool_calls(response: object) -> list[dict[str, object]]:
@@ -1072,7 +1079,7 @@ class CompresrGuardrail(CustomGuardrail):
         merged_tools: Final = _merge_retrieve_tool(inputs.get("tools"))
         if merged_tools is not None:
             compressed_inputs["tools"] = merged_tools
-            if "tool_choice" in request_data and not request_data.get("stream"):
+            if "tool_choice" in request_data and _retrieve_calls_are_answered(request_data):
                 request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
                     request_data["tool_choice"], COMPRESR_RETRIEVE_TOOL_NAME
                 )

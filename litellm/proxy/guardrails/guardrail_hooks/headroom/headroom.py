@@ -20,6 +20,7 @@ from litellm.compression.compress import get_protected_indices
 from litellm.constants import HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
+    is_server_classified_stream,
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
@@ -1145,7 +1146,7 @@ class HeadroomGuardrail(CustomGuardrail):
         else:
             merged_tools = list(existing_tools) if isinstance(existing_tools, list) else [retrieve_tool]
 
-        if "tool_choice" in request_data:
+        if "tool_choice" in request_data and not is_server_classified_stream(request_data):
             request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
                 request_data["tool_choice"], HEADROOM_RETRIEVE_TOOL_NAME
             )

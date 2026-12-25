@@ -18,6 +18,7 @@ Tests cover:
 import datetime
 import hashlib
 import json
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -28,6 +29,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.constants import PRE_CALL_EXECUTED_GUARDRAILS_KEY
+from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.guardrails.guardrail_hooks.compresr.compresr import (
     COMPRESR_RETRIEVE_TOOL_NAME,
@@ -1103,12 +1105,12 @@ async def _apply_with_tool_choice(
     logging_obj: object,
     compressed_context: str = "compressed summary",
     tools: object = None,
-    stream: bool = False,
+    request_fields: Mapping[str, object] | None = None,
 ) -> tuple[GenericGuardrailAPIInputs, dict[str, object]]:
     request_data: Final[dict[str, object]] = {
         "model": "gpt-5.6",
         "tool_choice": json.loads(json.dumps(tool_choice)),
-        **({"stream": True} if stream else {}),
+        **(request_fields or {}),
     }
     inputs: Final = GenericGuardrailAPIInputs(
         structured_messages=[dict(m) for m in AGENT_MESSAGES], **({} if tools is None else {"tools": tools})
@@ -1216,10 +1218,20 @@ async def test_allowed_tools_choice_is_untouched_when_no_retrieve_tool_goes_out(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_choice", [CHAT_ALLOWED_TOOLS_CHOICE, RESPONSES_ALLOWED_TOOLS_CHOICE])
-async def test_streamed_request_keeps_the_allowed_tools_choice_since_no_retrieve_call_is_answered(
-    guardrail: CompresrGuardrail, tool_choice: object
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        pytest.param({"stream": True}, id="stream"),
+        pytest.param({"background": True}, id="background_response"),
+        pytest.param(guardrail_request_data_with_streaming({}, is_streaming=True), id="responses_websocket_frame"),
+    ],
+)
+async def test_request_with_no_retrieve_loop_keeps_the_allowed_tools_choice(
+    guardrail: CompresrGuardrail, tool_choice: object, request_fields: Mapping[str, object]
 ):
-    _, request_data = await _apply_with_tool_choice(guardrail, tool_choice, _logging_obj("call-id-1"), stream=True)
+    _, request_data = await _apply_with_tool_choice(
+        guardrail, tool_choice, _logging_obj("call-id-1"), request_fields=request_fields
+    )
 
     assert request_data["tool_choice"] == tool_choice
 

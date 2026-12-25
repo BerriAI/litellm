@@ -442,6 +442,10 @@ def without_server_streaming_classification(data: Mapping[str, object]) -> dict[
     }
 
 
+def is_server_classified_stream(data: Mapping[str, object]) -> bool:
+    return data.get(SERVER_STREAMING_CLASSIFICATION_KEY) is SERVER_STREAMING_CLASSIFICATION_MARKER
+
+
 def guardrail_request_data_with_streaming(
     data: Mapping[str, object],
     *,
