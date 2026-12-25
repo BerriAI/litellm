@@ -23,6 +23,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 chrono.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 url.workspace = true
 veil.workspace = true
 
@@ -36,6 +37,7 @@ aws-smithy-runtime-api = "1.13.0"
 
 [dev-dependencies]
 litellm-secrets.workspace = true
+litellm-tracing.workspace = true
 aws-smithy-types = "1.6.4"
 rstest.workspace = true
 tempfile = "3"

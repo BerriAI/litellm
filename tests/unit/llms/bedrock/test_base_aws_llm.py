@@ -2645,6 +2645,42 @@ def test_irsa_same_account_assume_role_sends_session_tags(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    ("aws_session_tags", "expected_warnings"),
+    [(list(_SESSION_TAGS), 1), (None, 0), ([], 0)],
+    ids=["tags", "no-tags", "empty-tags"],
+)
+def test_web_identity_login_warns_that_session_tags_are_not_sent(
+    aws_session_tags, expected_warnings, caplog, monkeypatch
+):
+    """AssumeRoleWithWebIdentity has no Tags parameter, so configured tags are reported instead of dropped silently."""
+    monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
+    sts = MagicMock()
+    sts.assume_role_with_web_identity.return_value = {
+        "Credentials": {"AccessKeyId": "ASIAWEBIDENTITY", "SecretAccessKey": "secret", "SessionToken": "token"},
+        "PackedPolicySize": 1,
+    }
+
+    with patch("boto3.client", return_value=sts), caplog.at_level("WARNING", logger="LiteLLM"):
+        credentials = BaseAWSLLM().get_credentials(
+            aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+            aws_role_name=_TAGGED_ROLE_ARN,
+            aws_session_name="web-identity-session",
+            aws_region_name="us-east-1",
+            aws_session_tags=aws_session_tags,
+        )
+
+    assert credentials.access_key == "ASIAWEBIDENTITY"
+    assert "Tags" not in sts.assume_role_with_web_identity.call_args.kwargs
+    unapplied = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and "aws_session_tags" in record.getMessage()
+    ]
+    assert len(unapplied) == expected_warnings
+    assert all(_TAGGED_ROLE_ARN in message and "'env'" in message and "'team'" in message for message in unapplied)
+
+
 def test_get_credentials_canonicalizes_session_tag_order_for_the_cache():
     """Two deployments listing the same tags in a different order share one STS session."""
     base_aws_llm = BaseAWSLLM()

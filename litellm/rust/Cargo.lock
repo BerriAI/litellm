@@ -3563,6 +3563,7 @@ dependencies = [
  "litellm-llms-types",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-tracing",
  "moka",
  "reqwest",
  "rstest",
@@ -3571,6 +3572,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "url",
  "veil",
 ]

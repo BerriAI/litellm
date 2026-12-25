@@ -475,6 +475,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
                     aws_region_name=aws_region_name,
                     aws_sts_endpoint=aws_sts_endpoint,
                     aws_external_id=aws_external_id,
+                    aws_session_tags=session_tags,
                     ssl_verify=ssl_verify,
                 ),
             )
@@ -1062,6 +1063,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         aws_region_name: str | None,
         aws_sts_endpoint: str | None,
         aws_external_id: str | None = None,
+        aws_session_tags: Sequence[AwsSessionTag] | None = None,
         ssl_verify: bool | str | None = None,
     ) -> tuple[Credentials, int | None]:
         """
@@ -1125,6 +1127,15 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         # Add ExternalId parameter if provided
         if aws_external_id is not None:
             assume_role_params["ExternalId"] = aws_external_id
+
+        if aws_session_tags:
+            verbose_logger.warning(
+                "aws_session_tags %s are not applied to role %s: STS AssumeRoleWithWebIdentity takes no Tags "
+                "parameter, so these credentials carry no session tags. Put the tags in the web identity token's "
+                "https://aws.amazon.com/tags claim instead.",
+                [tag["Key"] for tag in aws_session_tags],
+                aws_role_name,
+            )
 
         try:
             sts_response: Final = sts_client.assume_role_with_web_identity(**assume_role_params)
