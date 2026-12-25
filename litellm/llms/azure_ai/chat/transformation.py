@@ -436,8 +436,16 @@ class AzureAIStudioConfig(OpenAIConfig):
             return {}
         for param in requested:
             non_default_params.pop(param)
+        sendable: Final = {
+            param: value
+            for param, value in requested.items()
+            if param != _REASONING_EFFORT
+            or not isinstance(_foundry_reasoning_effort(value, None), _LeaveReasoningEffortToModel)
+        }
+        if not sendable:
+            return {}
         return azureAIGPT5Config.map_openai_params(
-            non_default_params=dict(requested),
+            non_default_params=dict(sendable),
             optional_params={},
             model=gpt_5_name,
             drop_params=drop_params,

@@ -3080,6 +3080,19 @@ def test_a_known_foundry_deployment_name_maps_its_gpt_5_base_models_params_like_
 
 @pytest.mark.parametrize("model", _KNOWN_NAMES)
 @pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
+@pytest.mark.parametrize("reasoning_effort", ["auto", "default", {"effort": "auto", "summary": "detailed"}])
+def test_a_known_foundry_deployment_name_leaves_an_auto_or_default_effort_to_the_model(
+    local_model_cost_map: None, model: str, base_model: str, reasoning_effort: object
+) -> None:
+    outcome: Final = _foundry_outcome(
+        model, base_model, MappingProxyType({"reasoning_effort": reasoning_effort}), drop_params=False
+    )
+
+    assert isinstance(outcome, dict) and "reasoning_effort" not in outcome
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
 @pytest.mark.parametrize("level", _REASONING_EFFORT_LEVELS)
 def test_the_router_judges_a_known_foundry_names_reasoning_effort_like_a_custom_name(
     local_model_cost_map: None, model: str, base_model: str, level: str
