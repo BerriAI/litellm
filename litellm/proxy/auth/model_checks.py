@@ -1072,10 +1072,19 @@ def _names_a_gemini_api_model(model_id: str) -> bool:
     return "/" not in model_id and uses_vertex_gemini_api(model_id)
 
 
+_PROVIDERS_WHOSE_ROUTED_CALLS_SEND_A_LATEST_ALIAS_UNRESOLVED: Final = frozenset(
+    (LlmProviders.BEDROCK.value, LlmProviders.VERTEX_AI.value)
+)
+
+
 def _ids_a_routed_call_resolves(
     provider: str, routing_prefix: str, provider_model_ids: tuple[str, ...], endpoint_serves_the_catalog: bool
 ) -> tuple[str, ...]:
-    if not routing_prefix or not endpoint_serves_the_catalog:
+    if (
+        not routing_prefix
+        or not endpoint_serves_the_catalog
+        or provider not in _PROVIDERS_WHOSE_ROUTED_CALLS_SEND_A_LATEST_ALIAS_UNRESOLVED
+    ):
         return provider_model_ids
     return tuple(model_id for model_id in provider_model_ids if not is_model_latest_alias(model_id, provider))
 

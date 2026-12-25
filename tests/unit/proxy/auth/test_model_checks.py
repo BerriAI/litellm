@@ -2121,7 +2121,9 @@ def test_routing_segment_lists_the_same_catalog_ids_as_the_bare_provider_wildcar
     )
 
     assert bare_listing
-    assert sorted(routed_listing) == _without_latest_aliases(provider, bare_listing)
+    assert sorted(routed_listing) == (
+        _without_latest_aliases(provider, bare_listing) if provider == "bedrock" else sorted(bare_listing)
+    )
 
 
 @pytest.mark.parametrize(
@@ -2422,7 +2424,9 @@ def test_routing_segment_behind_the_providers_own_api_base_lists_the_bare_wildca
     )
 
     assert bare_listing
-    assert sorted(routed_listing) == _without_latest_aliases(provider, bare_listing)
+    assert sorted(routed_listing) == (
+        _without_latest_aliases(provider, bare_listing) if provider == "bedrock" else sorted(bare_listing)
+    )
 
 
 @pytest.mark.parametrize(
@@ -2463,8 +2467,8 @@ def test_fireworks_router_wildcard_lists_the_bare_wildcard_ids_except_full_resou
         )
 
     assert {resource_path_id, short_id} <= set(bare_listing)
-    assert sorted(router_listing) == _without_latest_aliases(
-        "fireworks_ai", [listed_id for listed_id in bare_listing if not listed_id.startswith("fireworks_ai/accounts/")]
+    assert sorted(router_listing) == sorted(
+        listed_id for listed_id in bare_listing if not listed_id.startswith("fireworks_ai/accounts/")
     )
 
 
