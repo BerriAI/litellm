@@ -8082,6 +8082,73 @@ async def test_raw_model_name_strips_the_provider_prefix_from_every_streamed_mod
     assert streamed_models == {served_model}
 
 
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "deployment_params"),
+    [({"complete_response": True}, {}), ({}, {"complete_response": True})],
+    ids=["client_flag", "deployment_flag"],
+)
+async def test_a_streaming_client_gets_a_stream_when_complete_response_assembles_the_answer(
+    request_fields: dict[str, object], deployment_params: dict[str, object]
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "public-alias",
+                "litellm_params": {
+                    "model": "deepinfra/my-endpoint",
+                    "api_base": "https://upstream.example/v1",
+                    "api_key": "<API_KEY>",
+                    **deployment_params,
+                },
+            }
+        ]
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        upstream: Final = mock.route(host="upstream.example").mock(
+            return_value=_upstream_chat_stream_reply(_UPSTREAM_SERVED_MODEL)
+        )
+        response: Final = await ProxyBaseLLMRequestProcessing(
+            data={"model": "public-alias", "stream": True, "messages": list(_SAY_OK_MESSAGES), **request_fields}
+        ).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+            route_type="acompletion",
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings={},
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+            select_data_generator=proxy_server.select_data_generator,
+            model="public-alias",
+        )
+        assert isinstance(response, StreamingResponse)
+        frames: Final = [
+            frame.decode() if isinstance(frame, bytes) else str(frame) async for frame in response.body_iterator
+        ]
+
+    data_lines: Final = [
+        line.removeprefix("data: ") for line in "".join(frames).splitlines() if line.startswith("data: ")
+    ]
+    choices: Final = [choice for line in data_lines[:-1] for choice in json.loads(line)["choices"]]
+
+    assert upstream.call_count == 1
+    assert data_lines[-1] == "[DONE]", frames
+    assert [(choice["delta"].get("content"), choice["finish_reason"]) for choice in choices] == [("OK", "stop")], frames
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("return_raw_model_name", [False, True])
 async def test_messages_stream_start_keeps_the_upstream_model_when_the_global_opt_out_is_on(

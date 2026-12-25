@@ -1472,11 +1472,23 @@ def _guardrail_view_of_requested_stream(call_kwargs: Mapping[str, object]) -> di
     return guardrail_request_data_with_streaming(call_kwargs, is_streaming=True)
 
 
-_ASYNC_COMPLETE_RESPONSE_CALL_TYPES: Final = frozenset({CallTypes.acompletion.value, CallTypes.atext_completion.value})
+_ASYNC_COMPLETE_RESPONSE_CALL_TYPES: Final = frozenset({CallTypes.acompletion.value})
 
 
 def _is_async_stream_to_assemble(result: object, call_type: str) -> bool:
     return isinstance(result, AsyncIterable) and call_type in _ASYNC_COMPLETE_RESPONSE_CALL_TYPES
+
+
+def _assembly_chunks(result: object, streamed_chunks: Sequence[object]) -> Sequence[object]:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    if (
+        isinstance(result, CustomStreamWrapper)
+        and result.custom_llm_provider == LlmProviders.BEDROCK.value
+        and any(chunk.choices for chunk in result.chunks)
+    ):
+        return result.chunks
+    return streamed_chunks
 
 
 async def _complete_response_of_retried_stream(result: object, kwargs: Mapping[str, object]) -> object:
@@ -1485,7 +1497,7 @@ async def _complete_response_of_retried_stream(result: object, kwargs: Mapping[s
     if kwargs.get("complete_response") is not True or not isinstance(result, CustomStreamWrapper):
         return result
     return litellm.stream_chunk_builder(
-        [chunk async for chunk in result],
+        list(_assembly_chunks(result, [chunk async for chunk in result])),
         messages=kwargs.get("messages"),  # pyright: ignore[reportArgumentType]  # the untyped request messages
     )
 
@@ -3101,25 +3113,13 @@ def client(original_function):
                     and kwargs["complete_response"] is True
                     and not isinstance(result, (ModelResponse, TextCompletionResponse))
                 ):
-                    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-
-                    bedrock_stream: Final = (
-                        result
-                        if isinstance(result, CustomStreamWrapper)
-                        and result.custom_llm_provider == LlmProviders.BEDROCK.value
-                        else None
-                    )
                     streamed_chunks: Final = (
                         [chunk async for chunk in result]
                         if _is_async_stream_to_assemble(result, call_type)
                         else list(result)
                     )
-                    assembly_chunks: Final = (
-                        bedrock_stream.chunks
-                        if bedrock_stream is not None and any(chunk.choices for chunk in bedrock_stream.chunks)
-                        else streamed_chunks
-                    )
-                    return litellm.stream_chunk_builder(assembly_chunks, messages=kwargs.get("messages", None))
+                    assembly_chunks: Final = _assembly_chunks(result, streamed_chunks)  # pyright: ignore[reportUnknownArgumentType]  # the untyped llm result
+                    return litellm.stream_chunk_builder(list(assembly_chunks), messages=kwargs.get("messages", None))
                 else:
                     if call_type == CallTypes.atranscription.value and isinstance(result, openai.AsyncStream):
                         from litellm.litellm_core_utils.audio_utils.transcription_streaming import (

@@ -426,6 +426,7 @@ from litellm.litellm_core_utils.total_deadline import (
     total_deadline,
     total_timeout_from_request,
 )
+from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.proxy.anthropic_endpoints.answered_status import with_answered_status
 from litellm.proxy.anthropic_endpoints.streaming_model_restamp import (
     AnthropicStreamModelRestamper,
@@ -3741,6 +3742,10 @@ def _stream_chunk_text(proxy_logging_obj: ProxyLogging, chunk: object) -> str:
     return ""
 
 
+def _as_stream(response: object) -> object:
+    return MockResponseIterator(model_response=response) if isinstance(response, ModelResponse) else response
+
+
 class ProxyBaseLLMRequestProcessing:
     def __init__(self, data: dict, served_model: str | None = None, route_type: str | None = None):
         self.data = data
@@ -5082,7 +5087,7 @@ class ProxyBaseLLMRequestProcessing:
                     # Non-streaming response - fall through to normal response handling
                 elif select_data_generator:
                     produced_generator: Final[AsyncGenerator[str, None]] = select_data_generator(
-                        response=response,
+                        response=_as_stream(response),  # pyright: ignore[reportUnknownArgumentType]  # the untyped llm response
                         user_api_key_dict=user_api_key_dict,
                         request_data=self.data,
                         request=request,
