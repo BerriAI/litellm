@@ -252,6 +252,11 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
         """
         return False
 
+    def takes_thinking_block_binding(self) -> bool:
+        """No Copilot plan we can test serves Claude, so its upstream's handling of ``thinking.block_binding`` and
+        its beta is unverified, and LiteLLM-built calls keep main's request."""
+        return False
+
     def should_filter_anthropic_beta_headers(self) -> bool:
         """
         Copilot's /v1/messages is a native Anthropic Messages passthrough, so

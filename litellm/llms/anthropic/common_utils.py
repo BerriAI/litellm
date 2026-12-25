@@ -3134,7 +3134,7 @@ def _sent_on_native_messages(model: str, custom_llm_provider: str, api_base: str
     from litellm.llms.anthropic.messages.native.utils import provider_messages_config
 
     config: Final = provider_messages_config(model, custom_llm_provider or inferred_provider(model), api_base)
-    return config is not None and config.is_native_messages_route()
+    return config is not None and config.is_native_messages_route() and config.takes_thinking_block_binding()
 
 
 def anthropic_request_dropping_mismatched_thinking(

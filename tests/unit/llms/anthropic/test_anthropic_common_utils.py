@@ -5628,6 +5628,7 @@ async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_m
             {"type": "adaptive", "block_binding": _DROP_BLOCK},
         ),
         ("databricks/databricks-claude-sonnet-5", "databricks", {"api_base": "https://gateway.example.com"}, None),
+        ("claude-opus-5.5", "github_copilot", {"thinking": {"type": "adaptive"}}, {"type": "adaptive"}),
     ],
     ids=[
         "effort_on_model_thinking_by_default",
@@ -5639,6 +5640,7 @@ async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_m
         "adaptive_through_a_chat_adapter",
         "omitted_on_a_workspace_route",
         "omitted_on_a_gateway_route",
+        "adaptive_on_github_copilot",
     ],
 )
 async def test_send_dropping_mismatched_thinking_drops_on_the_thinking_the_call_sends(
