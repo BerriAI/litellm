@@ -12,7 +12,10 @@ prompts in a worker thread.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
+import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
@@ -29,7 +32,7 @@ from litellm.google_genai.adapters.transformation import (
     genai_media_part,
     generate_content_body_to_completion,
 )
-from litellm.litellm_core_utils.audio_utils.utils import audio_duration_tokens
+from litellm.litellm_core_utils.audio_utils.utils import audio_duration_tokens, audio_token_rate
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import (
     deployment_backend_models,
@@ -39,11 +42,14 @@ from litellm.litellm_core_utils.deployment_pricing import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
+    inline_pdf_page_text_tokens,
     messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
     unresolved_tokenizer_model,
 )
+from litellm.litellm_core_utils.video_utils import mp4_duration_seconds
+from litellm.llms.vertex_ai.common_utils import gemini_supports_part_media_resolution
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     billable_input_since_newest_compaction,
     holds_compaction_summary,
@@ -321,7 +327,11 @@ def _count_contents_tokens(request_body: Mapping[str, object], model: str, serve
         return _count_adapted_gemini_tokens(request_body=request_body, model=model)
     gemini_tokens: Final = _count_gemini_tokens(
         request_body=request_body,
-        counter=_GeminiCounter(model=model, audio_models=tuple(served_models) or (model,)),
+        counter=_GeminiCounter(
+            model=model,
+            served_models=tuple(served_models) or (model,),
+            media_resolutions=_gemini_config_media_resolutions(request_body),
+        ),
     )
     if True not in adapter_served:
         return gemini_tokens
@@ -390,8 +400,17 @@ _GEMINI_INLINE_DATA_FIELDS: Final = ("inlineData", "inline_data")
 _GEMINI_FILE_DATA_FIELDS: Final = ("fileData", "file_data")
 _GEMINI_FUNCTION_RESPONSE_FIELDS: Final = ("functionResponse", "function_response")
 _GEMINI_THOUGHT_SIGNATURE_FIELDS: Final = ("thoughtSignature", "thought_signature")
+_GEMINI_MIME_TYPE_FIELDS: Final = ("mimeType", "mime_type")
+_GEMINI_MEDIA_RESOLUTION_FIELDS: Final = ("mediaResolution", "media_resolution")
+_GEMINI_VIDEO_METADATA_FIELDS: Final = ("videoMetadata", "video_metadata")
 _GEMINI_SEPARATELY_COUNTED_PART_FIELDS: Final = frozenset(
-    (*_GEMINI_THOUGHT_SIGNATURE_FIELDS, *_GEMINI_INLINE_DATA_FIELDS)
+    (
+        *_GEMINI_THOUGHT_SIGNATURE_FIELDS,
+        *_GEMINI_INLINE_DATA_FIELDS,
+        *_GEMINI_FILE_DATA_FIELDS,
+        *_GEMINI_MEDIA_RESOLUTION_FIELDS,
+        *_GEMINI_VIDEO_METADATA_FIELDS,
+    )
 )
 _GEMINI_RESPONSE_SCHEMA_FIELDS: Final = (
     "responseSchema",
@@ -404,7 +423,39 @@ _GEMINI_RESPONSE_SCHEMA_FIELDS: Final = (
 @dataclass(frozen=True, slots=True)
 class _GeminiCounter:
     model: str
-    audio_models: tuple[str, ...]
+    served_models: tuple[str, ...]
+    media_resolutions: tuple[str | None, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolutionTokens:
+    """The most tokens Gemini 3 and newer bill for one image, PDF page or video frame at each media resolution
+    level, per https://aistudio.google.com/docs/media-resolution. A level Google does not list for the media holds
+    the media's largest count."""
+
+    levels: Mapping[str, int]
+    default: str
+
+    def at(self, level: str | None) -> int:
+        return self.levels[self.default] if level is None else self.levels.get(level, max(self.levels.values()))
+
+
+_GEMINI_IMAGE_TOKENS: Final = _ResolutionTokens(
+    MappingProxyType({"LOW": 280, "MEDIUM": 560, "HIGH": 1120, "ULTRA_HIGH": 2240}), default="HIGH"
+)
+_GEMINI_PDF_PAGE_TOKENS: Final = _ResolutionTokens(
+    MappingProxyType({"LOW": 280, "MEDIUM": 560, "HIGH": 1120}), default="MEDIUM"
+)
+_GEMINI_VIDEO_FRAME_TOKENS: Final = _ResolutionTokens(
+    MappingProxyType({"LOW": 70, "MEDIUM": 70, "HIGH": 280}), default="LOW"
+)
+_GEMINI_MEDIA_PART_MARGIN_TOKENS: Final = 64
+_GEMINI_VIDEO_FRAME_MARGIN_TOKENS: Final = 32
+_GEMINI_DEFAULT_VIDEO_FPS: Final = 1.0
+_GEMINI_IMAGE_MIME_TYPES: Final = frozenset(
+    {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/heic", "image/heif"}
+)
+_GEMINI_PDF_MIME_TYPE: Final = "application/pdf"
 
 
 def _count_gemini_tokens(request_body: Mapping[str, object], counter: _GeminiCounter) -> int | None:
@@ -423,8 +474,8 @@ def _gemini_body_parts(request_body: Mapping[str, object]) -> Iterator[object]:
 
 
 def gemini_body_has_inline_audio(request_body: Mapping[str, object]) -> bool:
-    """Whether a Gemini `generateContent` body carries inline audio anywhere, nested function responses included,
-    read from each part's MIME type without decoding the audio."""
+    """Whether a Gemini `generateContent` body carries inline audio anywhere, a video's soundtrack and nested function
+    responses included, read from each part's MIME type without decoding the media."""
     return "contents" in request_body and any(map(_holds_inline_audio, _gemini_body_parts(request_body)))
 
 
@@ -435,7 +486,9 @@ def _holds_inline_audio(part: object) -> bool:
     inline: Final = _first_mapping(fields, _GEMINI_INLINE_DATA_FIELDS)
     mime: Final = inline.get("mimeType") or inline.get("mime_type")
     nested_parts: Final = _gemini_items(_first_mapping(fields, _GEMINI_FUNCTION_RESPONSE_FIELDS).get("parts"))
-    return (isinstance(mime, str) and mime.lower().startswith("audio/")) or any(map(_holds_inline_audio, nested_parts))
+    return (isinstance(mime, str) and mime.lower().startswith(("audio/", "video/"))) or any(
+        map(_holds_inline_audio, nested_parts)
+    )
 
 
 def _first_mapping(part: Mapping[str, object], fields: Sequence[str]) -> Mapping[str, object]:
@@ -487,9 +540,7 @@ def _gemini_part_tokens(part: object, counter: _GeminiCounter) -> int | None:
     fields: Final = as_str_mapping(part)
     if fields is None:
         return _count_text_tokens(model=counter.model, text=part)
-    if any(field in fields for field in _GEMINI_FILE_DATA_FIELDS):
-        return None
-    has_inline_data: Final = any(field in fields for field in _GEMINI_INLINE_DATA_FIELDS)
+    has_media: Final = any(field in fields for field in (*_GEMINI_INLINE_DATA_FIELDS, *_GEMINI_FILE_DATA_FIELDS))
     text: Final = fields.get("text")
     billed: Final = {
         key: value
@@ -498,7 +549,7 @@ def _gemini_part_tokens(part: object, counter: _GeminiCounter) -> int | None:
     }
     return _sum_if_all_sized(
         (
-            _gemini_inline_audio_tokens(fields, counter.audio_models) if has_inline_data else 0,
+            _gemini_media_tokens(fields, counter) if has_media else 0,
             _count_text_tokens(model=counter.model, text=text) if isinstance(text, str) else 0,
             _gemini_structured_part_tokens(billed, counter) if billed else 0,
             _thought_signature_tokens(fields),
@@ -511,6 +562,114 @@ def _thought_signature_tokens(part: Mapping[str, object]) -> int:
     length as an upper bound."""
     signatures: Final = (part.get(field) for field in _GEMINI_THOUGHT_SIGNATURE_FIELDS)
     return sum(len(signature) * 3 // 4 for signature in signatures if isinstance(signature, str))
+
+
+def _gemini_media_tokens(part: Mapping[str, object], counter: _GeminiCounter) -> int | None:
+    """The input tokens of a part's inline or file media. Audio counts by its duration. An image, an inline PDF and
+    an inline MP4 or MOV video count at the most Gemini bills them for the part's media resolution, on models that
+    take a per-part media resolution, since those bill each image, page and frame up to a fixed count whatever its
+    pixels. Anything else stays unsized."""
+    inline: Final = _first_mapping(part, _GEMINI_INLINE_DATA_FIELDS)
+    media: Final = inline or _first_mapping(part, _GEMINI_FILE_DATA_FIELDS)
+    mime: Final = _first_str(media, _GEMINI_MIME_TYPE_FIELDS).lower()
+    if mime.startswith("audio/"):
+        return _gemini_inline_audio_tokens(part, counter.served_models) if inline else None
+    if not all(map(_bills_media_by_resolution, counter.served_models)):
+        return None
+    level: Final = _part_media_resolution(part, counter)
+    data: Final = inline.get("data")
+    if mime in _GEMINI_IMAGE_MIME_TYPES:
+        return _GEMINI_MEDIA_PART_MARGIN_TOKENS + max(map(_GEMINI_IMAGE_TOKENS.at, level))
+    if not isinstance(data, str):
+        return None
+    if mime == _GEMINI_PDF_MIME_TYPE:
+        return _gemini_pdf_tokens(data, max(map(_GEMINI_PDF_PAGE_TOKENS.at, level)), counter.model)
+    if mime.startswith("video/"):
+        return _gemini_video_tokens(data, part, max(map(_GEMINI_VIDEO_FRAME_TOKENS.at, level)), counter)
+    return None
+
+
+def _bills_media_by_resolution(model: str) -> bool:
+    try:
+        name, provider, _, _ = litellm.get_llm_provider(model=model)
+    except (litellm.exceptions.BadRequestError, ValueError):
+        return False
+    return gemini_supports_part_media_resolution(name, provider)
+
+
+def _gemini_config_media_resolutions(request_body: Mapping[str, object]) -> tuple[str | None, ...]:
+    """The media resolution each config name of the body sets for every part, read like a part's own setting."""
+    configs: Final = (as_str_mapping(request_body.get(field)) for field in GOOGLE_GENAI_CONFIG_FIELDS)
+    values: Final = (_first_value(config, _GEMINI_MEDIA_RESOLUTION_FIELDS) for config in configs if config)
+    return tuple(_media_resolution_level(value) for value in values if value is not None)
+
+
+def _part_media_resolution(part: Mapping[str, object], counter: _GeminiCounter) -> tuple[str | None, ...]:
+    """The levels a part may be read at: its own, else those of the body's configs, else Google's default."""
+    own: Final = _first_value(part, _GEMINI_MEDIA_RESOLUTION_FIELDS)
+    if own is not None:
+        return (_media_resolution_level(own),)
+    return counter.media_resolutions or (None,)
+
+
+def _media_resolution_level(value: object) -> str | None:
+    fields: Final = as_str_mapping(value)
+    level: Final = fields.get("level") if fields is not None else value
+    name: Final = str(level).upper().removeprefix("MEDIA_RESOLUTION_")
+    return None if level is None or name == "UNSPECIFIED" else name
+
+
+def _gemini_pdf_tokens(data: str, page_tokens: int, model: str) -> int | None:
+    """Every page's image at `page_tokens` plus its extracted text, which some Gemini models also bill."""
+    pages: Final = inline_pdf_page_text_tokens(f"{PDF_DATA_URL_PREFIX}{data}", model)
+    if pages is None:
+        return None
+    return _GEMINI_MEDIA_PART_MARGIN_TOKENS + sum(page_tokens + text_tokens for text_tokens in pages)
+
+
+def _gemini_video_tokens(
+    data: str, part: Mapping[str, object], frame_tokens: int, counter: _GeminiCounter
+) -> int | None:
+    """Each frame sampled at the part's frame rate plus the soundtrack for the whole video, since a clip's offsets
+    only ever bill less."""
+    seconds: Final = _mp4_seconds(data)
+    fps: Final = _video_fps(_first_value(part, _GEMINI_VIDEO_METADATA_FIELDS))
+    if seconds is None or fps is None:
+        return None
+    frames: Final = math.floor(seconds * fps) + 1
+    soundtrack: Final = math.ceil(seconds * audio_token_rate(counter.served_models, counter.model))
+    return _GEMINI_MEDIA_PART_MARGIN_TOKENS + frames * (frame_tokens + _GEMINI_VIDEO_FRAME_MARGIN_TOKENS) + soundtrack
+
+
+def _mp4_seconds(data: str) -> float | None:
+    try:
+        content: Final = base64.b64decode(data, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    return mp4_duration_seconds(content)
+
+
+def _video_fps(metadata: object) -> float | None:
+    fields: Final = as_str_mapping(metadata)
+    fps: Final = fields.get("fps") if fields is not None else None
+    if fps is None:
+        return _GEMINI_DEFAULT_VIDEO_FPS
+    if isinstance(fps, bool) or not isinstance(fps, int | float | str):
+        return None
+    try:
+        rate: Final = float(fps)
+    except ValueError:
+        return None
+    return rate if math.isfinite(rate) and rate > 0 else None
+
+
+def _first_value(fields: Mapping[str, object], names: Sequence[str]) -> object:
+    return next((fields[name] for name in names if name in fields), None)
+
+
+def _first_str(fields: Mapping[str, object], names: Sequence[str]) -> str:
+    value: Final = _first_value(fields, names)
+    return value if isinstance(value, str) else ""
 
 
 def _gemini_inline_audio_tokens(part: Mapping[str, object], audio_models: Sequence[str]) -> int | None:

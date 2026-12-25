@@ -6,7 +6,9 @@ import asyncio
 import base64
 import io
 import json
+import struct
 import wave
+from collections.abc import Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -621,17 +623,6 @@ def test_a_gemini_part_carrying_several_fields_counts_each_like_its_own_part(fie
     assert merged == _gemini_tokens(_user(*({key: value} for key, value in fields.items())))
 
 
-def test_media_nested_in_a_gemini_function_response_counts_like_a_top_level_part() -> None:
-    audio: Final = {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}}
-    response: Final = {"name": "record", "response": {"status": "ok"}}
-
-    nested: Final = _gemini_tokens(_user({"functionResponse": {**response, "parts": [audio]}}))
-    top_level: Final = _gemini_tokens(_user({"functionResponse": {**response, "parts": []}}, audio))
-
-    assert nested is not None
-    assert nested == top_level
-
-
 _PNG_PIXEL: Final = base64.b64encode(
     bytes.fromhex(
         "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
@@ -641,9 +632,244 @@ _PNG_PIXEL: Final = base64.b64encode(
 
 
 @pytest.mark.parametrize(
+    "media",
+    [
+        pytest.param({"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}}, id="audio"),
+        pytest.param({"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}, id="image"),
+    ],
+)
+def test_media_nested_in_a_gemini_function_response_counts_like_a_top_level_part(media: dict[str, object]) -> None:
+    response: Final = {"name": "record", "response": {"status": "ok"}}
+
+    nested: Final = _gemini_tokens(_user({"functionResponse": {**response, "parts": [media]}}))
+    top_level: Final = _gemini_tokens(_user({"functionResponse": {**response, "parts": []}}, media))
+
+    assert nested is not None
+    assert nested == top_level
+
+
+# Text tokens gemini-4-neon added to a request that carries media, read from its usageMetadata on AI Studio on
+# 2026-12-25 (41 TEXT tokens for a 6-token prompt beside one image)
+_GEMINI_MEDIA_PREAMBLE_TOKENS: Final = 35
+
+
+def _gemini_media_tokens(media: dict[str, object], **fields: object) -> int:
+    question: Final = {"text": "Describe it."}
+    with_media: Final = _gemini_tokens(_user(question, media), **fields)
+    text_only: Final = _gemini_tokens(_user(question), **fields)
+    assert with_media is not None and text_only is not None
+    return with_media - text_only
+
+
+_IMAGE_FIELDS: Final = MappingProxyType(
+    {
+        "inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL},
+        "inline_data": {"mime_type": "image/png", "data": _PNG_PIXEL},
+        "fileData": {"mimeType": "image/png", "fileUri": "gs://b/cat.png"},
+        "file_data": {"mime_type": "image/png", "file_uri": "gs://b/cat.png"},
+    }
+)
+
+
+def _image(field: str = "inlineData", resolution: object = None) -> dict[str, object]:
+    image: Final = {field: _IMAGE_FIELDS[field]}
+    return image if resolution is None else image | {"mediaResolution": {"level": resolution}}
+
+
+@pytest.mark.parametrize("field", list(_IMAGE_FIELDS))
+@pytest.mark.parametrize(
+    ("resolution", "billed"),
+    [
+        # IMAGE tokens Vertex AI (gemini-3.8-flash) and AI Studio (gemini-3.8-flash, gemini-4-neon, gemini-4-carbon,
+        # gemini-helium) billed for a 2400x1600 PNG at each level on 2026-12-25
+        pytest.param(None, 1080, id="unspecified"),
+        pytest.param("MEDIA_RESOLUTION_LOW", 260, id="low"),
+        pytest.param("MEDIA_RESOLUTION_MEDIUM", 532, id="medium"),
+        pytest.param("MEDIA_RESOLUTION_HIGH", 1080, id="high"),
+        pytest.param("MEDIA_RESOLUTION_ULTRA_HIGH", 2166, id="ultra-high"),
+    ],
+)
+def test_a_gemini_image_counts_at_least_what_gemini_bills_for_it_at_its_media_resolution(
+    field: str, resolution: str | None, billed: int
+) -> None:
+    assert _gemini_media_tokens(_image(field, resolution)) >= billed + _GEMINI_MEDIA_PREAMBLE_TOKENS
+
+
+def test_a_gemini_image_counts_more_at_each_higher_media_resolution() -> None:
+    levels: Final = ("LOW", "MEDIUM", "HIGH", "ULTRA_HIGH")
+    counts: Final = tuple(_gemini_media_tokens(_image(resolution=f"MEDIA_RESOLUTION_{level}")) for level in levels)
+
+    assert counts == tuple(sorted(set(counts)))
+    assert _gemini_media_tokens(_image()) == counts[2]
+
+
+@pytest.mark.parametrize("config_field", ["generationConfig", "generation_config", "config"])
+def test_a_gemini_part_media_resolution_wins_over_the_config_one(config_field: str) -> None:
+    low_config: Final = {config_field: {"mediaResolution": "MEDIA_RESOLUTION_LOW"}}
+    low_by_config: Final = _gemini_media_tokens(_image(), **low_config)
+
+    assert low_by_config == _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_LOW"))
+    assert low_by_config < _gemini_media_tokens(_image())
+    assert _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_HIGH"), **low_config) == (
+        _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_HIGH"))
+    )
+
+
+def test_a_gemini_body_setting_media_resolution_under_two_config_names_counts_the_larger() -> None:
+    both: Final = _gemini_media_tokens(
+        _image(),
+        generationConfig={"mediaResolution": "MEDIA_RESOLUTION_LOW"},
+        generation_config={"media_resolution": "MEDIA_RESOLUTION_HIGH"},
+    )
+
+    assert both == _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_HIGH"))
+
+
+def _pdf_base64(pages: Sequence[str]) -> str:
+    page_ids: Final = range(4, 4 + 2 * len(pages), 2)
+    kids: Final = " ".join(f"{page_id} 0 R" for page_id in page_ids)
+    page_objects: Final = tuple(
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+            + f"/Contents {page_id + 1} 0 R >>".encode(),
+            f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream",
+        )
+        for page_id, stream in zip(page_ids, (f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode() for text in pages))
+    )
+    bodies: Final = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Count {len(pages)} /Kids [ {kids} ] >>".encode(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        *(body for page in page_objects for body in page),
+    )
+    objects: Final = tuple(f"{n} 0 obj\n".encode() + body + b"\nendobj\n" for n, body in enumerate(bodies, start=1))
+    header: Final = b"%PDF-1.4\n"
+    offsets: Final = tuple(len(header) + sum(len(obj) for obj in objects[:index]) for index in range(len(objects)))
+    xref: Final = f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode() + b"".join(
+        f"{offset:010d} 00000 n \n".encode() for offset in offsets
+    )
+    trailer: Final = (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{offsets[-1] + len(objects[-1])}\n%%EOF\n"
+    ).encode()
+    return base64.b64encode(header + b"".join(objects) + xref + trailer).decode()
+
+
+def _pdf_part(pages: Sequence[str], resolution: object = None) -> dict[str, object]:
+    pdf: Final = {"inlineData": {"mimeType": "application/pdf", "data": _pdf_base64(pages)}}
+    return pdf if resolution is None else pdf | {"mediaResolution": {"level": resolution}}
+
+
+_REPORT_PAGES: Final = (
+    "Revenue grew eleven percent while churn fell to two percent.",
+    "Operating margin held at thirty one percent for the third quarter.",
+    "Headcount rose by forty engineers across the platform teams.",
+)
+
+
+@pytest.mark.parametrize(
+    ("resolution", "billed_page_image"),
+    [
+        # IMAGE tokens per page Vertex AI and AI Studio billed gemini-3.8-flash and gemini-4-neon for a 5-page text PDF
+        # on 2026-12-25 (2,600, 1,330 and 5,510 for the document)
+        pytest.param(None, 520, id="unspecified"),
+        pytest.param("MEDIA_RESOLUTION_LOW", 266, id="low"),
+        pytest.param("MEDIA_RESOLUTION_HIGH", 1102, id="high"),
+    ],
+)
+def test_an_inline_gemini_pdf_counts_each_page_image_and_its_text(
+    resolution: str | None, billed_page_image: int
+) -> None:
+    page_text: Final = sum(litellm.token_counter(model=GEMINI_MODEL, text=page) for page in _REPORT_PAGES)
+
+    assert _gemini_media_tokens(_pdf_part(_REPORT_PAGES, resolution)) >= (
+        len(_REPORT_PAGES) * billed_page_image + page_text + _GEMINI_MEDIA_PREAMBLE_TOKENS
+    )
+
+
+def test_each_page_of_an_inline_gemini_pdf_adds_its_page_image_and_its_text() -> None:
+    two_pages: Final = _gemini_media_tokens(_pdf_part(_REPORT_PAGES[:2]))
+    three_pages: Final = _gemini_media_tokens(_pdf_part(_REPORT_PAGES))
+
+    assert three_pages - two_pages >= 520 + litellm.token_counter(model=GEMINI_MODEL, text=_REPORT_PAGES[2])
+
+
+@pytest.mark.parametrize("level", ["MEDIA_RESOLUTION_SUPER_HIGH", 7])
+def test_a_gemini_media_resolution_level_gemini_does_not_list_counts_the_largest(level: object) -> None:
+    assert _gemini_media_tokens(_image(resolution=level)) == (
+        _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_ULTRA_HIGH"))
+    )
+    assert _gemini_media_tokens(_pdf_part(_REPORT_PAGES[:1], level)) == (
+        _gemini_media_tokens(_pdf_part(_REPORT_PAGES[:1], "MEDIA_RESOLUTION_HIGH"))
+    )
+
+
+def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+
+def _mp4_base64(seconds: int) -> str:
+    times: Final = struct.pack(">IIIII", 0, 0, 0, 1000, seconds * 1000)
+    movie: Final = _mp4_box(b"moov", _mp4_box(b"mvhd", times + b"\x00" * 80))
+    return base64.b64encode(_mp4_box(b"ftyp", b"isom\x00\x00\x02\x00") + movie).decode()
+
+
+def _video(seconds: int, **fields: object) -> dict[str, object]:
+    return {"inlineData": {"mimeType": "video/mp4", "data": _mp4_base64(seconds)}} | fields
+
+
+@pytest.mark.parametrize(
+    ("fields", "billed"),
+    [
+        # Input tokens a 20 s 640x360 MP4 with a soundtrack added on 2026-12-25: gemini-3.8-flash billed 1,320 VIDEO and
+        # 500 AUDIO on Vertex AI, and gemini-4-neon on AI Studio 2,020 VIDEO and 113 timestamp TEXT tokens at the
+        # default, 3,680 and 153 at 2 fps, and 5,980 and 113 at HIGH
+        pytest.param({}, 2133, id="defaults"),
+        pytest.param({"videoMetadata": {"fps": 2}}, 3833, id="two-fps"),
+        pytest.param({"video_metadata": {"fps": "2"}}, 3833, id="two-fps-as-a-string"),
+        pytest.param({"mediaResolution": {"level": "MEDIA_RESOLUTION_HIGH"}}, 6093, id="high"),
+    ],
+)
+def test_an_inline_gemini_video_counts_at_least_what_gemini_bills_for_its_frames_and_soundtrack(
+    fields: dict[str, object], billed: int
+) -> None:
+    assert _gemini_media_tokens(_video(20, **fields)) >= billed
+
+
+def test_a_longer_gemini_video_counts_more() -> None:
+    assert _gemini_media_tokens(_video(40)) > _gemini_media_tokens(_video(20)) > _gemini_media_tokens(_video(3))
+
+
+@pytest.mark.parametrize("fps", [0, -1, "fast", True])
+def test_a_gemini_video_frame_rate_gemini_rejects_leaves_the_body_unsized(fps: object) -> None:
+    assert _gemini_tokens(_user({"text": "Describe it."}, _video(20, videoMetadata={"fps": fps}))) is None
+
+
+@pytest.mark.parametrize(
+    "media",
+    [
+        pytest.param(_image(), id="image"),
+        pytest.param(_pdf_part(_REPORT_PAGES[:1]), id="pdf"),
+        pytest.param(_video(3), id="video"),
+    ],
+)
+def test_media_for_a_gemini_model_that_takes_no_part_media_resolution_is_unsized(
+    monkeypatch: pytest.MonkeyPatch, media: dict[str, object]
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "gemini/gemini-tiled-vision", {"supports_part_media_resolution": False})
+
+    counted: Final = count_input_tokens_for_model(
+        request_body={"contents": [_user({"text": "Describe it."}, media)]},
+        model="gemini-tiled-vision",
+        served_models=("gemini/gemini-tiled-vision",),
+    )
+
+    assert counted is None
+
+
+@pytest.mark.parametrize(
     ("part", "fields"),
     [
-        pytest.param({"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}, {}, id="inline-image"),
+        pytest.param({"inlineData": {"mimeType": "image/gif", "data": _PNG_PIXEL}}, {}, id="inline-gif"),
         pytest.param(
             {"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(b"%PDF-1.4").decode()}},
             {},
@@ -657,13 +883,14 @@ _PNG_PIXEL: Final = base64.b64encode(
             {},
             id="audio-without-a-readable-duration",
         ),
-        pytest.param({"fileData": {"mimeType": "image/png", "fileUri": "gs://b/cat.png"}}, {}, id="file-image"),
         pytest.param({"file_data": {"mime_type": "video/mp4", "file_uri": "gs://b/clip.mp4"}}, {}, id="file-video"),
+        pytest.param({"fileData": {"mimeType": "application/pdf", "fileUri": "gs://b/r.pdf"}}, {}, id="file-pdf"),
+        pytest.param({"inlineData": {"mimeType": "video/webm", "data": "GkXfow=="}}, {}, id="video-without-a-duration"),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, {}, id="file-without-mime"),
         pytest.param(
-            {"functionResponse": {"name": "snap", "response": {}, "parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}]}},
+            {"functionResponse": {"name": "snap", "response": {}, "parts": [{"fileData": {"mimeType": "video/mp4", "fileUri": "gs://b/a.mp4"}}]}},
             {},
-            id="image-in-function-response",
+            id="file-video-in-function-response",
         ),
         pytest.param({"text": "Search it."}, {"tools": [{"googleSearch": {}}]}, id="google-search-tool"),
         pytest.param({"text": "Read it."}, {"tools": [{"urlContext": {}}]}, id="url-context-tool"),

@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import struct
 import wave
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -1053,10 +1054,99 @@ def test_a_named_cached_content_holds_and_floors_the_rest_of_the_window_at_the_c
     )
 
 
+def _gemini_media_body(part: dict[str, object]) -> dict[str, object]:
+    return {
+        "contents": [{"role": "user", "parts": [part, {"text": "Describe it."}]}],
+        "generationConfig": {"maxOutputTokens": 64},
+    }
+
+
+def _mp4_base64(seconds: int) -> str:
+    def box(box_type: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+    times: Final = struct.pack(">IIIII", 0, 0, 0, 1000, seconds * 1000)
+    return base64.b64encode(box(b"ftyp", b"isom") + box(b"moov", box(b"mvhd", times + b"\x00" * 80))).decode()
+
+
+def _gemini_media_part(kind: str) -> dict[str, object]:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _one_page_pdf_base64
+
+    match kind:
+        case "inline-image":
+            return {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+        case "file-image":
+            return {"fileData": {"mimeType": "image/jpeg", "fileUri": "gs://b/cat.jpg"}}
+        case "inline-pdf":
+            return {"inlineData": {"mimeType": "application/pdf", "data": _one_page_pdf_base64()}}
+        case _:
+            return {"inlineData": {"mimeType": "video/mp4", "data": _mp4_base64(20)}}
+
+
+@pytest.mark.parametrize("route", GEMINI_ROUTES)
+@pytest.mark.parametrize("kind", ["inline-image", "file-image", "inline-pdf", "inline-video"])
+def test_a_gemini_media_body_reserves_its_counted_media_not_the_context_window(route: str, kind: str) -> None:
+    body: Final = _gemini_media_body(_gemini_media_part(kind))
+    counted: Final = count_input_tokens_for_model(request_body=body, model=GEMINI_MODEL)
+
+    reserved: Final = estimate_request_max_cost(request_body=body, route=route, llm_router=None)
+
+    assert counted is not None and reserved is not None
+    assert counted < _gemini_window() // 100
+    assert reserved == pytest.approx(counted * _gemini_rate("input_cost_per_token") + 64 * _gemini_output_rate())
+
+
+def test_an_inline_gemini_video_is_held_at_the_audio_rate_when_its_soundtrack_bills_more_than_text() -> None:
+    video_body: Final = _gemini_media_body(_gemini_media_part("inline-video"))
+    image_body: Final = _gemini_media_body(_gemini_media_part("inline-image"))
+    model_info: Final = {"input_cost_per_token": 5e-07, "input_cost_per_audio_token": 1e-06, "output_cost_per_token": 3e-06}
+
+    def reserved(body: dict[str, object]) -> float | None:
+        return max_cost_for_cost_info(
+            request_body=body,
+            route=GEMINI_ROUTES[0],
+            model_info=model_info,
+            requested_output_tokens=64,
+            output_multiplier=1,
+            input_tokens=2_000,
+        )
+
+    assert reserved(video_body) == pytest.approx(2_000 * 1e-06 + 64 * 3e-06)
+    assert reserved(image_body) == pytest.approx(2_000 * 5e-07 + 64 * 3e-06)
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_image_body_on_a_deployment_with_no_context_window_still_reserves_its_image() -> None:
+    group: Final = "gemini-unlisted-eap"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": f"gemini/{group}",
+                    "api_key": "unused",
+                    "input_cost_per_token": 7.5e-07,
+                    "output_cost_per_token": 3.75e-06,
+                },
+            }
+        ]
+    )
+    body: Final = _gemini_media_body(_gemini_media_part("inline-image"))
+    route: Final = f"/v1beta/models/{group}:generateContent"
+    counts: Final = await count_request_input_tokens(request_body=body, route=route, llm_router=router, team_id=None)
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=body, route=route, llm_router=router, input_token_counts=counts
+    )
+
+    assert counts[group] is not None
+    assert reserved == pytest.approx(counts[group] * 7.5e-07 + 64 * 3.75e-06)
+
+
 @pytest.mark.parametrize(
     "unsized",
     [
-        {"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]}]},
+        {"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/gif", "data": "R0lGODlh"}}]}]},
         {"contents": [{"role": "user", "parts": [{"fileData": {"mimeType": "video/mp4", "fileUri": "gs://b/a.mp4"}}]}]},
         {
             "contents": [
@@ -1065,7 +1155,7 @@ def test_a_named_cached_content_holds_and_floors_the_rest_of_the_window_at_the_c
         },
         GEMINI_QUESTION | {"tools": [{"googleSearch": {}}]},
     ],
-    ids=["inline-image", "file-video", "file-pdf", "google-search"],
+    ids=["inline-gif", "file-video", "file-pdf", "google-search"],
 )
 def test_a_gemini_body_whose_input_google_sizes_on_its_side_reserves_the_whole_window(
     unsized: dict[str, object],
@@ -1200,12 +1290,12 @@ def test_a_gemini_prompt_past_a_price_threshold_is_held_at_the_higher_rates() ->
 
 
 def test_a_gemini_body_held_at_the_whole_window_it_could_not_count_keeps_the_base_rates() -> None:
-    image_body: Final = {
-        "contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]}],
+    file_body: Final = {
+        "contents": [{"role": "user", "parts": [{"fileData": {"mimeType": "application/pdf", "fileUri": "gs://b/r.pdf"}}]}],
         "generationConfig": {"maxOutputTokens": 100},
     }
     model_info: Final = _THRESHOLD_PRICED | {"max_input_tokens": 300_000}
-    cost_inputs: Final = {"request_body": image_body, "route": GEMINI_ROUTES[0], "input_tokens": None}
+    cost_inputs: Final = {"request_body": file_body, "route": GEMINI_ROUTES[0], "input_tokens": None}
 
     reserved: Final = max_cost_for_cost_info(
         **cost_inputs, model_info=model_info, requested_output_tokens=100, output_multiplier=1

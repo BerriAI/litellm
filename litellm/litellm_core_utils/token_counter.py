@@ -2218,6 +2218,13 @@ def _read_pdf_pages(data_url: str, count_function: TokenCounterFunction) -> tupl
     return _pdf_or_none(lambda: tuple(_read_pdf_page(page, count_function) for page in reader.pages))
 
 
+def inline_pdf_page_text_tokens(data_url: str, model: str) -> tuple[int, ...] | None:
+    """Each page's extracted text in an inline PDF data URL, counted with `model`'s tokenizer, or None when the PDF
+    cannot be read."""
+    pages: Final = _read_pdf_pages(data_url, _get_count_function(model))
+    return None if pages is None else tuple(page.text_tokens for page in pages)
+
+
 def _read_claude_page_tokens(page: _ReadPdfPage) -> int:
     return page.text_tokens + _anthropic_rendered_page_image_tokens(
         float(page.page.mediabox.width), float(page.page.mediabox.height)
