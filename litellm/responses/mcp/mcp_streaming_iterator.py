@@ -838,7 +838,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
 
             # Make the initial response API call - but avoid the MCP wrapper
             params: Final[dict[str, object]] = dict(
-                LiteLLM_Proxy_MCP_Handler.without_caller_cache_key(self.original_request_params)
+                LiteLLM_Proxy_MCP_Handler.gateway_round_params(self.original_request_params)
                 if self.should_auto_execute
                 else self.original_request_params
             )
@@ -1072,13 +1072,13 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 )
 
                 # Make follow-up call with streaming
-                follow_up_params: Final = dict(
-                    LiteLLM_Proxy_MCP_Handler.without_caller_cache_key(self.original_request_params)
-                )
+                follow_up_params: Final = self.original_request_params.copy()
+                follow_up_params.pop("cache_key", None)
                 follow_up_params.update(
                     {
                         "input": follow_up_input,
                         "stream": True,
+                        **LiteLLM_Proxy_MCP_Handler.round_cache_controls(self.original_request_params),
                     }
                 )
             else:

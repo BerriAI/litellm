@@ -195,6 +195,7 @@ class _LabelScope:
 
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
+_STR_OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 def _listed_allowed_tools(tool: Mapping[str, object]) -> frozenset[str] | None:
@@ -1709,7 +1710,7 @@ class LiteLLM_Proxy_MCP_Handler:
         so we can process the tool calls before streaming the final response.
         """
         initial_params: Final = _AresponsesOptions(
-            **(LiteLLM_Proxy_MCP_Handler.without_caller_cache_key(call_params) if should_auto_execute else call_params)
+            **(LiteLLM_Proxy_MCP_Handler.gateway_round_params(call_params) if should_auto_execute else call_params)
         )
 
         if should_auto_execute:
@@ -1721,8 +1722,29 @@ class LiteLLM_Proxy_MCP_Handler:
     _prepare_initial_call_params = prepare_initial_call_params
 
     @staticmethod
-    def without_caller_cache_key(params: Mapping[str, _V]) -> Mapping[str, _V]:
-        return MappingProxyType({key: value for key, value in params.items() if key != "cache_key"})
+    def round_cache_controls(params: Mapping[str, object]) -> Mapping[str, Mapping[str, object]]:
+        """A keyed request's rounds skip the response cache, so only the client's own call reads and writes its key."""
+        if "cache_key" not in params:
+            return MappingProxyType({})
+        caller_cache: Final = params.get("cache")
+        return MappingProxyType(
+            {
+                "cache": {
+                    **(_STR_OBJECT_MAPPING.validate_python(caller_cache) if isinstance(caller_cache, Mapping) else {}),
+                    "no-cache": True,
+                    "no-store": True,
+                }
+            }
+        )
+
+    @staticmethod
+    def gateway_round_params(params: Mapping[str, _V]) -> Mapping[str, _V | Mapping[str, object]]:
+        return MappingProxyType(
+            {
+                **{key: value for key, value in params.items() if key != "cache_key"},
+                **LiteLLM_Proxy_MCP_Handler.round_cache_controls(params),
+            }
+        )
 
     @staticmethod
     def prepare_follow_up_call_params(
@@ -1730,7 +1752,11 @@ class LiteLLM_Proxy_MCP_Handler:
     ) -> _AresponsesOptions:
         """Prepare call parameters for the follow-up LLM call after tool execution."""
         return _AresponsesOptions(
-            **{key: value for key, value in call_params.items() if key not in ("stream", "tool_choice", "cache_key")},
+            **{
+                key: value
+                for key, value in LiteLLM_Proxy_MCP_Handler.gateway_round_params(call_params).items()
+                if key not in ("stream", "tool_choice")
+            },
             **allowed_tools_tool_choice_kept_on_follow_up(call_params.get("tool_choice")),
             stream=original_stream_setting,
         )

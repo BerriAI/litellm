@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+from collections.abc import Awaitable, Callable, Sequence
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,6 +10,7 @@ from fakeredis.aioredis import FakeRedis as AsyncFakeRedis
 import litellm
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -27,13 +29,23 @@ def response_cache(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPat
     return cache
 
 
+async def _settle_cache_writes() -> None:
+    for _ in range(50):
+        await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+    await asyncio.wait_for(asyncio.gather(*_PENDING_CACHE_WRITES), timeout=10)
+
+
 @pytest.fixture
-def echo_tool_run_after_round_one_is_cached() -> AsyncMock:
-    async def run_echo(**_: object) -> list[dict[str, str]]:
-        for _ in range(50):
-            await asyncio.sleep(0)
-        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
-        await asyncio.wait_for(asyncio.gather(*_PENDING_CACHE_WRITES), timeout=10)
-        return [{"tool_call_id": "call_echo", "result": "PING", "name": "echo"}]
+def cache_writes_settled() -> Callable[[], Awaitable[None]]:
+    return _settle_cache_writes
+
+
+@pytest.fixture
+def echo_tool_run_after_the_round_is_cached() -> AsyncMock:
+    async def run_echo(*, tool_calls: Sequence[object], **_: object) -> list[dict[str, str]]:
+        await _settle_cache_writes()
+        details = [LiteLLM_Proxy_MCP_Handler.extract_tool_call_details(call) for call in tool_calls]
+        return [{"tool_call_id": call_id or "", "result": "PING", "name": name or ""} for name, _, call_id in details]
 
     return AsyncMock(side_effect=run_echo)

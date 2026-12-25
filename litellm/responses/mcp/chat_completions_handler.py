@@ -210,7 +210,7 @@ async def acompletion_with_mcp(
     # For auto-execute: handle streaming vs non-streaming differently
     stream: Final[object] = kwargs.get("stream", False)
     mock_tool_calls: Final = base_call_args.pop("mock_tool_calls", None)
-    round_call_args: Final = LiteLLM_Proxy_MCP_Handler.without_caller_cache_key(base_call_args)
+    round_call_args: Final = LiteLLM_Proxy_MCP_Handler.gateway_round_params(base_call_args)
 
     if stream:
         # Streaming mode: make initial call with streaming, collect chunks, detect tool calls

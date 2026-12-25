@@ -7,7 +7,7 @@ import threading
 import types
 import uuid
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -3363,46 +3363,91 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
     assert len(respx_mock.calls) == 2
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_a_keyed_auto_execute_request_answers_after_running_its_tool_once(
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-    response_cache: litellm.Cache,
-    echo_tool_run_after_round_one_is_cached: AsyncMock,
-    stream: bool,
-):
-    rounds: Final = (_streamed if stream else _ok)(_CHAT_ROUND_ONE), (_streamed if stream else _ok)(_CHAT_ROUND_TWO)
-    _serve_chat_rounds(respx_mock, monkeypatch, rounds)
+def _chat_answer(text: str) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            **_CHAT_ROUND_TWO,
+            "id": f"chatcmpl-{text.replace(' ', '-')}",
+            "choices": (
+                MappingProxyType(
+                    {"index": 0, "finish_reason": "stop", "message": MappingProxyType({"role": "assistant", "content": text})}
+                ),
+            ),
+        }
+    )
+
+
+@contextmanager
+def _echo_tool_served_by(execute: AsyncMock) -> Iterator[None]:
     echo_tool: Final = MCPTool.model_validate(
         {"name": "echo", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}},
         by_name=False,
     )
-
     with (
         patch.object(
             LiteLLM_Proxy_MCP_Handler,
             "process_mcp_tools_without_openai_transform",
             AsyncMock(return_value=([echo_tool], {"echo": "demo"})),
         ),
-        patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", echo_tool_run_after_round_one_is_cached),
+        patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", execute),
     ):
-        response: Final = await litellm.acompletion(
-            model="openai/gpt-5.6",
-            messages=[{"role": "user", "content": "Call echo with PING"}],
-            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
-            api_key="sk-mcp-chat-rounds",
-            api_base="https://mcp-chat-rounds.example.com/v1",
-            cache_key=f"caller-key-{uuid.uuid4().hex}",
-            stream=stream,
-        )
-        answer: Final = (
-            "".join(
-                [chunk.choices[0].delta.content or "" async for chunk in cast(CustomStreamWrapper, response) if chunk.choices]
-            )
-            if stream
-            else cast(ModelResponse, response).choices[0].message.content
-        )
+        yield
+
+
+async def _keyed_echo_answer(cache_key: str, stream: bool) -> str | None:
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+        cache_key=cache_key,
+        stream=stream,
+    )
+    if not stream:
+        return cast(ModelResponse, response).choices[0].message.content
+    return "".join(
+        [chunk.choices[0].delta.content or "" async for chunk in cast(CustomStreamWrapper, response) if chunk.choices]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_keyed_auto_execute_request_answers_after_running_its_tool_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    response_cache: litellm.Cache,
+    echo_tool_run_after_the_round_is_cached: AsyncMock,
+    stream: bool,
+):
+    respond: Final = _streamed if stream else _ok
+    _serve_chat_rounds(respx_mock, monkeypatch, (respond(_CHAT_ROUND_ONE), respond(_CHAT_ROUND_TWO)))
+
+    with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
+        answer: Final = await _keyed_echo_answer(f"caller-key-{uuid.uuid4().hex}", stream)
 
     assert answer == "PING", "The follow-up round must not read the first round's tool call back from the caller's key"
-    assert echo_tool_run_after_round_one_is_cached.await_count == 1
+    assert echo_tool_run_after_the_round_is_cached.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_keyed_auto_execute_requests_under_different_keys_each_get_their_own_answer(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    response_cache: litellm.Cache,
+    echo_tool_run_after_the_round_is_cached: AsyncMock,
+    cache_writes_settled: Callable[[], Awaitable[None]],
+    stream: bool,
+):
+    respond: Final = _streamed if stream else _ok
+    _serve_chat_rounds(
+        respx_mock, monkeypatch, (respond(_chat_answer("first caller")), respond(_chat_answer("second caller")))
+    )
+
+    with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
+        first: Final = await _keyed_echo_answer(f"caller-a-{uuid.uuid4().hex}", stream)
+        await cache_writes_settled()
+        second: Final = await _keyed_echo_answer(f"caller-b-{uuid.uuid4().hex}", stream)
+
+    assert (first, second) == ("first caller", "second caller"), "A different cache_key must not reuse another key's round"
