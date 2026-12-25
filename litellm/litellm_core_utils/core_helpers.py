@@ -144,6 +144,28 @@ def as_str_mapping(value: object) -> Mapping[str, object] | None:
     return value if isinstance(value, (dict, Mapping)) else None
 
 
+def _concrete_sequence(value: object) -> Sequence[object] | None:
+    if not isinstance(value, (list, tuple)):
+        return None
+    return cast(Sequence[object], value)  # cast-ok: isinstance leaves the item type unknown
+
+
+def _str_key_pair(item: object) -> tuple[str, object] | None:
+    pair: Final = item if isinstance(item, str) else _concrete_sequence(item)
+    if pair is None or len(pair) != 2:
+        return None
+    key: Final = pair[0]
+    return (key, pair[1]) if isinstance(key, str) else None
+
+
+def str_mapping_from_pairs(value: object) -> Mapping[str, object] | None:
+    items: Final = _concrete_sequence(value)
+    if items is None:
+        return None
+    pairs: Final = tuple(pair for pair in map(_str_key_pair, items) if pair is not None)
+    return dict(pairs) if len(pairs) == len(items) else None
+
+
 _DECODED_JSON: Final = TypeAdapter(object)
 
 

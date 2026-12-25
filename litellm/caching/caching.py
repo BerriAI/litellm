@@ -40,7 +40,12 @@ from litellm.constants import (
     SEMANTIC_CACHE_POLICY_KEY,
 )
 from litellm.integrations.otel.runtime import phase_span
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    has_attributes,
+    require_attributes,
+    str_mapping_from_pairs,
+)
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
@@ -138,31 +143,9 @@ def _extra_body_mapping(raw_extra_body: object) -> Mapping[str, object] | None:
     return mapping if isinstance(raw_extra_body, dict) else None
 
 
-def _concrete_sequence(value: object) -> Sequence[object] | None:
-    if not isinstance(value, (list, tuple)):
-        return None
-    return cast(Sequence[object], value)  # cast-ok: isinstance leaves the item type unknown
-
-
-def _extra_body_pair(item: object) -> tuple[str, object] | None:
-    pair: Final = item if isinstance(item, str) else _concrete_sequence(item)
-    if pair is None or len(pair) != 2:
-        return None
-    key: Final = pair[0]
-    return (key, pair[1]) if isinstance(key, str) else None
-
-
-def _extra_body_from_pairs(raw_extra_body: object) -> Mapping[str, object] | None:
-    items: Final = _concrete_sequence(raw_extra_body)
-    if items is None:
-        return None
-    pairs: Final = tuple(pair for pair in map(_extra_body_pair, items) if pair is not None)
-    return dict(pairs) if len(pairs) == len(items) else None
-
-
 def _extra_body_beyond_always_keyed_params(raw_extra_body: object) -> Mapping[str, object]:
     mapping: Final = as_str_mapping(raw_extra_body)
-    extra_body: Final = mapping if mapping is not None else _extra_body_from_pairs(raw_extra_body)
+    extra_body: Final = mapping if mapping is not None else str_mapping_from_pairs(raw_extra_body)
     if extra_body is None:
         return {}
     token_ids_keyed_separately: Final = isinstance(raw_extra_body, dict)

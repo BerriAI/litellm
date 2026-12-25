@@ -3899,7 +3899,7 @@ def test_completion_keeps_vector_store_routing_keys_out_of_provider_requests(
         ),
     ),
 )
-@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', "", [["top_k", 5]], 5))
+@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', ["top_k", 5], 5))
 def test_a_non_object_extra_body_answers_400_naming_it_before_any_provider_call(
     model: str, provider_kwargs: Mapping[str, str], extra_body: object, respx_mock: respx.MockRouter
 ) -> None:
@@ -3967,6 +3967,22 @@ def test_a_non_object_extra_body_is_dropped_when_the_caller_drops_it(
     assert response.choices[0].message.content == "ok"
     assert "top_k" not in sent
     assert "extra_body" not in sent
+
+
+@pytest.mark.parametrize("pairs", ([["top_k", 5]], (("top_k", 5),)))
+def test_a_key_value_pair_extra_body_still_reaches_an_openai_compatible_provider_as_an_object(
+    pairs: object, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(200, json=dict(_OPENAI_REPLY))
+
+    litellm.completion(
+        model="openai/gpt-6.1-terra",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_key="test-key",
+        extra_body=pairs,
+    )
+
+    assert json.loads(upstream.calls.last.request.content)["top_k"] == 5
 
 
 class TestExtraBodyCannotOverrideModel:

@@ -116,6 +116,7 @@ from litellm.litellm_core_utils.core_helpers import (
     json_contains,
     normalize_drop_params,
     require_attributes,
+    str_mapping_from_pairs,
     subscript,
     unbind_budget_reservation_from_callbacks,
 )
@@ -7364,8 +7365,17 @@ def header_auth_params(custom_llm_provider: str) -> frozenset[str]:
     return AZURE_ENTRA_CREDENTIAL_PARAM_KEYS
 
 
-def _drops_a_non_object_extra_body(extra_body: object, custom_llm_provider: str, drop_params: bool | None) -> bool:
-    if extra_body is None or isinstance(extra_body, Mapping):
+def _extra_body_fields(extra_body: object, reads_key_value_pairs: bool) -> Mapping[str, object] | None:
+    mapping: Final = as_str_mapping(extra_body)
+    if mapping is not None or not reads_key_value_pairs:
+        return mapping
+    return str_mapping_from_pairs(extra_body) if extra_body else MappingProxyType({})
+
+
+def _drops_a_non_object_extra_body(
+    extra_body: object, fields: Mapping[str, object] | None, custom_llm_provider: str, drop_params: bool | None
+) -> bool:
+    if extra_body is None or fields is not None:
         return False
     if drop_params is True or litellm.drop_params is True:
         verbose_logger.warning(
@@ -7398,10 +7408,6 @@ def add_provider_specific_params_to_optional_params(
     """
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
-    if not _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params) and (
-        _drops_a_non_object_extra_body(passed_params.get("extra_body"), custom_llm_provider, drop_params)
-    ):
-        passed_params.pop("extra_body")
     calls_through_openai_sdk: Final = custom_llm_provider in [
         "openai",
         "azure",
@@ -7409,11 +7415,18 @@ def add_provider_specific_params_to_optional_params(
         "bigmodel",
         *litellm.openai_compatible_providers,
     ] or JSONProviderRegistry.exists(custom_llm_provider)
+    callers_extra_body: Final = passed_params.get("extra_body")
+    extra_body_fields: Final = _extra_body_fields(callers_extra_body, calls_through_openai_sdk)
+    if not _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params) and (
+        _drops_a_non_object_extra_body(callers_extra_body, extra_body_fields, custom_llm_provider, drop_params)
+    ):
+        passed_params.pop("extra_body")
     vector_store_params_withheld: Final = vector_store_params_withheld_from(custom_llm_provider)
     if calls_through_openai_sdk:
         # for openai, azure we should pass the extra/passed params within `extra_body` https://github.com/openai/openai-python/blob/ac33853ba10d13ac149b1fa3ca6dba7d613065c9/src/openai/resources/models.py#L46
         if _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params) is False:
-            extra_body: Final = dict(as_str_mapping(passed_params.pop("extra_body", None)) or {})
+            passed_params.pop("extra_body", None)
+            extra_body: Final = dict(extra_body_fields or {})
             withheld_params: Final = (
                 frozenset[str]()
                 if custom_llm_provider == "litellm_proxy"
