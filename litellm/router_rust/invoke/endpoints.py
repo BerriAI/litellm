@@ -40,7 +40,11 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
-from litellm.litellm_core_utils.routing_common_utils import get_request_team_id, without_router_only_kwargs
+from litellm.litellm_core_utils.routing_common_utils import (
+    DEPLOYMENT_PROVIDER_PARAMS_KWARG,
+    get_request_team_id,
+    without_router_only_kwargs,
+)
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.retrieve_stream_query import without_retrieve_stream_defaults
 from litellm.router_api import RoutingContext
@@ -1210,6 +1214,25 @@ def _deployment_call_params(
     return without(params, *caller_only_keys) if caller_only_keys else params
 
 
+_GENERATE_CONTENT_ENDPOINTS: Final = frozenset(
+    {"agenerate_content", "agenerate_content_stream", "generate_content", "generate_content_stream"}
+)
+
+
+def _generate_content_deployment_params(
+    endpoint: str, data: Mapping[str, object], kwargs: Mapping[str, object]
+) -> Mapping[str, object]:
+    if endpoint not in _GENERATE_CONTENT_ENDPOINTS:
+        return {}
+    from litellm.utils import get_non_default_completion_params
+
+    return {
+        DEPLOYMENT_PROVIDER_PARAMS_KWARG: get_non_default_completion_params(
+            _deployment_call_params(endpoint, data, kwargs)
+        )
+    }
+
+
 def _passthrough_route_model_id(
     core: EndpointCore, model_name: str, provider: str | None, kwargs: Mapping[str, object]
 ) -> str:
@@ -1317,6 +1340,7 @@ def _generic_attempt(
         "caching": core.shaping.cache_responses,
         **kwargs,
         **shadow_extras,
+        **_generate_content_deployment_params(plan.endpoint, data, kwargs),
         "model": model_name,
         **_session_with_model(kwargs.get("session"), model_name),
         **(

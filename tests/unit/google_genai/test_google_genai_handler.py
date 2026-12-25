@@ -969,3 +969,60 @@ async def test_generate_content_through_the_router_keeps_the_deployment_model_id
         )
 
     assert "application-inference-profile" in route.calls.last.request.url.path
+
+
+@pytest.mark.parametrize(
+    "caller_guardrail",
+    [None, "anything", _GUARDRAIL_CONFIG, {"guardrailIdentifier": "another-guardrail", "guardrailVersion": "1"}],
+    ids=["null", "string", "same-as-deployment", "another-guardrail"],
+)
+@pytest.mark.parametrize(
+    ("model", "upstream_path", "upstream_body"),
+    [
+        (
+            "bedrock/invoke/us.meta.llama4-maverick-17b-instruct-v1:0",
+            "/model/us.meta.llama4-maverick-17b-instruct-v1:0/invoke",
+            _LLAMA_INVOKE_BODY,
+        ),
+        ("bedrock/converse/us.anthropic.claude-haiku-5-5", "/model/us.anthropic.claude-haiku-5-5/converse", _CONVERSE_BODY),
+    ],
+    ids=["invoke", "converse"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_keeps_the_deployment_guardrail_whatever_the_caller_sends(
+    _httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    upstream_path: str,
+    upstream_body: dict[str, object],
+    caller_guardrail: object,
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "guarded",
+                "litellm_params": {"model": model, "aws_region_name": "us-east-1", "guardrailConfig": _GUARDRAIL_CONFIG},
+            }
+        ]
+    )
+    caller_body: Final = {
+        "contents": [{"role": "user", "parts": [{"text": "Tell me about pineapple"}]}],
+        "guardrailConfig": caller_guardrail,
+    }
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"https://bedrock-runtime.us-east-1.amazonaws.com{upstream_path}").mock(
+            return_value=httpx.Response(200, json=upstream_body)
+        )
+        await router.agenerate_content(
+            model="guarded",
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": caller_body},
+            **caller_body,
+        )
+
+    sent: Final = _sent_guardrail(route.calls.last.request)
+    assert isinstance(sent, dict)
+    assert sent["guardrailIdentifier"] == "word-block"
+    assert sent["guardrailVersion"] == "DRAFT"

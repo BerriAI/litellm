@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Coroutine, Mapping
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
 from typing import Final, cast
 
 from openai.types.chat import ChatCompletionStreamOptionsParam
@@ -12,7 +12,7 @@ from litellm.litellm_core_utils.hidden_params import (
     fireworks_provider_headers_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.routing_common_utils import ROUTER_ONLY_CALL_KWARGS
+from litellm.litellm_core_utils.routing_common_utils import DEPLOYMENT_PROVIDER_PARAMS_KWARG, ROUTER_ONLY_CALL_KWARGS
 from litellm.llms.base_llm.google_genai.transformation import GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
@@ -76,16 +76,33 @@ def _caller_request_fields(extra_kwargs: Mapping[str, object]) -> Mapping[str, o
     return body if body is not None else {}
 
 
+def _deployment_provider_params(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = object_mapping(extra_kwargs.get(DEPLOYMENT_PROVIDER_PARAMS_KWARG))
+    return params if params is not None else {}
+
+
+def _params_the_caller_did_not_set(
+    merged: Mapping[str, object], caller_fields: Mapping[str, object], deployment: Mapping[str, object]
+) -> Iterator[tuple[str, object]]:
+    for key, value in merged.items():
+        if caller_fields.get(key, _ABSENT) != value:
+            yield key, value
+        elif key in deployment:
+            yield key, deployment[key]
+
+
 def _provider_specific_params(
     extra_kwargs: Mapping[str, object], translated: Mapping[str, object]
 ) -> Mapping[str, object]:
-    kept_out: Final = _GENERATE_CONTENT_ONLY_KWARGS | ROUTER_ONLY_CALL_KWARGS | translated.keys()
-    caller_fields: Final = _caller_request_fields(extra_kwargs)
-    return {
-        key: value
-        for key, value in get_non_default_completion_params(extra_kwargs).items()
-        if key not in kept_out and caller_fields.get(key, _ABSENT) != value
-    }
+    kept_out: Final = (
+        _GENERATE_CONTENT_ONLY_KWARGS | ROUTER_ONLY_CALL_KWARGS | {DEPLOYMENT_PROVIDER_PARAMS_KWARG} | translated.keys()
+    )
+    forwarded: Final = _params_the_caller_did_not_set(
+        get_non_default_completion_params(extra_kwargs),
+        _caller_request_fields(extra_kwargs),
+        _deployment_provider_params(extra_kwargs),
+    )
+    return {key: value for key, value in forwarded if key not in kept_out}
 
 
 def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsParam | None:
