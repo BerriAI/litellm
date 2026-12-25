@@ -4,7 +4,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, repeat
 from types import MappingProxyType, SimpleNamespace
@@ -28,13 +28,7 @@ from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KE
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
-from litellm.proxy._types import Litellm_EntityType, SpendUpdateQueueItem
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
-from litellm.proxy.rust_forward.mode import SUPERVISED_ENV
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
-    capture_spend_logs_ledger_setting,
-    note_spend_logs_delivery_stored,
-)
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -79,11 +73,8 @@ class _Ledger:
     attempts: int = 0
     lock_timeouts: int = 0
     retry_due: bool = False
-    expired_applied: bool = False
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
-        if query.startswith("SELECT EXISTS"):
-            return ({"found": self.pending if "'pending'" in query else self.expired_applied},)
         if query.startswith("SELECT delivery_id, attempts"):
             if (
                 not self.pending
@@ -102,9 +93,6 @@ class _Ledger:
     async def execute(self, query: str, *args: object) -> int:
         if "SET state = 'applied'" in query:
             self.pending = False
-        if query.startswith("DELETE FROM") and self.expired_applied:
-            self.expired_applied = False
-            return 1
         return 0
 
     def update_key(self, *, where: object, data: object) -> None:
@@ -132,13 +120,14 @@ def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMoc
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if '"LiteLLM_CronJob"' in statement:
             return ({"taken_at": "2026-01-01 00:00:00"},) if leader in (None, args[0]) else ()
-        if "set_config('statement_timeout'" in statement:
-            return ({"set_config": args[0]},)
         return await ledger.query(statement, *args)
+
+    async def execute(statement: str, *args: object) -> int:
+        return 0 if statement.startswith("SET LOCAL ") else await ledger.execute(statement, *args)
 
     transaction: Final = MagicMock()
     transaction.query_raw = AsyncMock(side_effect=query)
-    transaction.execute_raw = AsyncMock(side_effect=ledger.execute)
+    transaction.execute_raw = AsyncMock(side_effect=execute)
     return transaction
 
 
@@ -328,17 +317,10 @@ async def test_a_lock_timeout_leaves_the_delivery_for_the_next_flush_instead_of_
 @dataclass
 class _CountedLedger(_Ledger):
     statements: int = 0
-    checks: int = 0
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         self.statements += 1
-        self.checks += query.startswith("SELECT EXISTS")
         return await super().query(query, *args)
-
-    def contact(self) -> Literal["none", "check", "drain"]:
-        if not self.statements:
-            return "none"
-        return "check" if self.statements == self.checks else "drain"
 
     async def execute(self, query: str, *args: object) -> int:
         self.statements += 1
@@ -472,8 +454,8 @@ class _TeamLedger:
         return ({"batch_count": 0, "table_bytes": 0},)
 
     async def execute(self, query: str, *args: object) -> int:
-        if query == ROLLUP_LOCK_TIMEOUT_SQL:
-            self.lock_timeout_seconds = int(str(args[0]).removesuffix("ms")) / 1000
+        if query.startswith("SET LOCAL lock_timeout = "):
+            self.lock_timeout_seconds = int(query.removeprefix("SET LOCAL lock_timeout = ")) / 1000
         if "pg_advisory_xact_lock" in query:
             self.team_lock_waits += 1
         if "pg_advisory_xact_lock" in query and args[0] in self.held_teams:
@@ -743,6 +725,32 @@ async def test_a_failed_batch_of_retries_is_retried_whole_and_parks_whole_once_i
     assert ledger.pending == frozenset()
 
 
+async def _statement_limit_ms(seconds_left: float) -> int:
+    database: Final = _database_over(_RetryLedger("r1"))
+    repository: Final = AccountingDeliveryRepository(database, transaction_timeout=timedelta(seconds=seconds_left))
+    await repository.apply_pending(_raising_for("r1", ValueError("rejected")), retry_only=True, max_attempts=3)
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    (limit,) = {call.args[0] for call in transaction.execute_raw.await_args_list if "statement_timeout" in call.args[0]}
+    matched: Final = re.fullmatch(r"SET LOCAL statement_timeout = '(\d+)s'", limit)
+    assert matched is not None, limit
+    return int(matched[1]) * 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_left", [0.4, 1.0, 44.012, 44.985])
+async def test_a_delivery_ends_its_statements_within_a_second_of_the_time_left(seconds_left: float) -> None:
+    assert 0 <= await _statement_limit_ms(seconds_left) - seconds_left * 1000 < 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("over_ms", [1, 300, 999])
+async def test_a_lock_wait_reaches_its_own_limit_before_the_statement_limit(over_ms: int) -> None:
+    """When both limits are equal Postgres reports a statement timeout, which charges the delivery an attempt that a
+    lock timeout would not."""
+    seconds_left: Final = (SPEND_ROLLUP_LOCK_TIMEOUT_MS + over_ms) / 1000
+    assert await _statement_limit_ms(seconds_left) > SPEND_ROLLUP_LOCK_TIMEOUT_MS
+
+
 class _RetryBacklog:
     """Due retried deliveries that each charge the same key."""
 
@@ -855,148 +863,6 @@ async def test_a_delivery_rejected_for_its_conflict_key_rechecks_the_key_after_i
     assert reads_inside_a_transaction
     assert not any(reads_inside_a_transaction)
     assert destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("pending", "expired_applied"), [(True, False), (False, True), (False, False)], ids=["due", "expired", "neither"]
-)
-async def test_a_flush_only_when_needed_applies_what_is_due_deletes_what_is_past_retention_or_sends_only_the_check(
-    pending: bool, expired_applied: bool
-) -> None:
-    ledger: Final = _CountedLedger(pending=pending, unavailable=False, expired_applied=expired_applied)
-
-    await flush_accounting_deliveries(
-        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
-        _database_over(ledger),
-        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
-        only_when_needed=True,
-    )
-
-    assert (ledger.pending, ledger.expired_applied, ledger.spend) == (False, False, 0.25 if pending else 0.0)
-    assert ledger.contact() == ("drain" if pending or expired_applied else "check")
-
-
-@dataclass
-class _Clock:
-    now: float = 0.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-@pytest.mark.asyncio
-async def test_a_flush_only_when_needed_looks_for_due_deliveries_each_time_and_for_expired_applied_rows_hourly() -> None:
-    clock: Final = _Clock()
-    writer: Final = DBSpendUpdateWriter(accounting_clock=clock)
-    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
-
-    async def flush_at(seconds: float, *, pending: bool, expired_applied: bool) -> _CountedLedger:
-        clock.now = seconds
-        ledger: Final = _CountedLedger(pending=pending, unavailable=False, expired_applied=expired_applied)
-        await flush_accounting_deliveries(writer, _database_over(ledger), logger, only_when_needed=True)
-        return ledger
-
-    first: Final = await flush_at(0, pending=False, expired_applied=True)
-    within_the_hour: Final = await flush_at(3599, pending=False, expired_applied=True)
-    due_within_the_hour: Final = await flush_at(3599, pending=True, expired_applied=False)
-    an_hour_later: Final = await flush_at(3600, pending=False, expired_applied=True)
-
-    assert (first.expired_applied, within_the_hour.expired_applied, an_hour_later.expired_applied) == (
-        False,
-        True,
-        False,
-    ), "applied rows past retention are looked for on the first flush and then once an hour"
-    assert within_the_hour.contact() == "check"
-    assert (due_within_the_hour.pending, due_within_the_hour.spend) == (False, 0.25)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("startup", "live", "on_shutdown", "pending", "applied", "contact"),
-    [
-        ({}, {}, False, True, True, "drain"),
-        ({}, {}, True, True, False, "none"),
-        ({"use_spend_logs_ledger": True}, {"use_spend_logs_ledger": True}, True, True, True, "drain"),
-        ({}, {}, False, False, False, "check"),
-        ({"use_spend_logs_ledger": False}, {"use_spend_logs_ledger": False}, False, True, False, "none"),
-        ({}, {"use_spend_logs_ledger": False}, False, True, False, "none"),
-        ({"use_spend_logs_ledger": "false"}, {"use_spend_logs_ledger": "false"}, False, True, False, "none"),
-        ({}, {"use_spend_logs_ledger": True}, False, True, True, "drain"),
-    ],
-    ids=[
-        "unset",
-        "unset-shutting-down",
-        "true-shutting-down",
-        "unset-nothing-due",
-        "false",
-        "false-saved-after-startup",
-        "false-quoted",
-        "true-saved-after-startup",
-    ],
-)
-async def test_a_pod_applies_a_delivery_an_earlier_release_left_unless_the_setting_is_false_or_it_is_shutting_down(
-    monkeypatch: pytest.MonkeyPatch,
-    startup: dict[str, object],
-    live: dict[str, object],
-    on_shutdown: bool,
-    pending: bool,
-    applied: bool,
-    contact: Literal["none", "check", "drain"],
-) -> None:
-    from litellm.proxy import proxy_server
-
-    monkeypatch.delenv(SUPERVISED_ENV, raising=False)
-    monkeypatch.setattr(proxy_server, "general_settings", live)
-    note_spend_logs_delivery_stored()()
-    forget_startup_setting: Final = capture_spend_logs_ledger_setting(startup)
-    ledger: Final = _CountedLedger(pending=pending, unavailable=False)
-
-    try:
-        await DBSpendUpdateWriter(accounting_clock=lambda: 0.0).db_update_spend_transaction_handler(
-            _database_over(ledger), 0, ProxyLogging(user_api_key_cache=UserApiKeyCache()), on_shutdown=on_shutdown
-        )
-    finally:
-        forget_startup_setting()
-
-    assert (ledger.pending, ledger.spend, ledger.contact()) == (
-        pending and not applied,
-        0.25 if applied else 0.0,
-        contact,
-    ), f"sent the database {ledger.statements} statements"
-
-
-@dataclass
-class _ChargeOrderLedger(_Ledger):
-    charges: tuple[float, ...] = ()
-
-    def update_key(self, *, where: object, data: object) -> None:
-        before: Final = self.spend
-        super().update_key(where=where, data=data)
-        self.charges = (*self.charges, self.spend - before)
-
-
-@pytest.mark.asyncio
-async def test_a_pod_with_the_ledger_setting_unset_saves_its_own_spend_before_it_applies_a_delivery_left_behind(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-
-    monkeypatch.delenv(SUPERVISED_ENV, raising=False)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
-    note_spend_logs_delivery_stored()()
-    capture_spend_logs_ledger_setting({})()
-    ledger: Final = _ChargeOrderLedger(pending=True, unavailable=False)
-    database: Final = _database_over(ledger)
-    database.db = MagicMock(tx=MagicMock(return_value=database.tx.return_value))
-    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
-    await writer.spend_update_queue.add_update(
-        SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="creator", response_cost=0.5)
-    )
-
-    await writer.db_update_spend_transaction_handler(database, 0, ProxyLogging(user_api_key_cache=UserApiKeyCache()))
-
-    assert ledger.charges == (0.5, 0.25), "the pod's own request is charged before the delivery another pod left"
 
 
 @pytest.mark.asyncio

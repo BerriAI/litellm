@@ -57,6 +57,7 @@ from litellm.types.utils import (
     Function,
     ModelResponse,
     ModelResponseStream,
+    ServerToolUse,
     StreamingChoices,
     Usage,
 )
@@ -81,7 +82,7 @@ from ..common_utils import (
 )
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
-from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig, is_nova_grounding_tool_use
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
@@ -661,6 +662,7 @@ class AWSEventStreamDecoder:
         self.response_id: str | None = None
         self.json_mode = json_mode
         self._current_tool_name: str | None = None
+        self._used_nova_grounding = False
         self._thinking_ran = False
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
@@ -716,6 +718,7 @@ class AWSEventStreamDecoder:
 
         thinking_blocks_list: Final[list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = []
         _thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock | None = None
+        starts_block: Final = self._thinking_content_block_index != content_block_index
         index: Final = self._thinking_block_index_for(content_block_index)
 
         if "text" in thinking_block:
@@ -732,7 +735,14 @@ class AWSEventStreamDecoder:
                 index=index,
             )
         if _thinking_block is not None:
-            thinking_blocks_list.append(_thinking_block)
+            # A thinking block is signed over the text written before it, so a block
+            # that follows text carries the length of that text on its first fragment.
+            if not (starts_block and self._streamed_content_length):
+                thinking_blocks_list.append(_thinking_block)
+            elif _thinking_block["type"] == "thinking":
+                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
+            else:
+                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
         return thinking_blocks_list
 
     def _initialize_converse_response_id(self, chunk_data: dict):
@@ -767,6 +777,9 @@ class AWSEventStreamDecoder:
                 _response_tool_name: Final = start_obj["toolUse"]["name"]
                 response_tool_name: Final = get_bedrock_tool_name(response_tool_name=_response_tool_name)
                 self._current_tool_name = response_tool_name
+                self._used_nova_grounding = self._used_nova_grounding or is_nova_grounding_tool_use(
+                    start_obj["toolUse"]
+                )
 
                 # When json_mode is True, suppress the internal json_tool_call
                 # and convert its content to text in delta events instead
@@ -939,6 +952,8 @@ class AWSEventStreamDecoder:
                     thinking_ran=self._thinking_ran,
                     provider_reasoning_tokens=self._provider_reasoning_tokens,
                 )
+                if self._used_nova_grounding:
+                    usage.server_tool_use = ServerToolUse(web_search_requests=1)
             if thinking_blocks:
                 self._thinking_ran = True
             self._streamed_content_length += len(text)

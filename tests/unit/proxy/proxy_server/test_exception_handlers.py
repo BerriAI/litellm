@@ -36,8 +36,14 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
-from litellm.proxy._types import AwsErrorTypeProxyException, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    AwsErrorTypeProxyException,
+    ModelAccessDeniedProxyException,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.openai_error_payload import OverloadedProxyException
 from litellm.proxy.proxy_server import (
     ProxyConfig,
     _close_dangling_otel_server_span,
@@ -184,20 +190,8 @@ async def test_openai_exception_handler_returns_mapped_payload():
 
 
 @pytest.mark.asyncio
-async def test_openai_exception_handler_invalid_empty_code_defaults_to_500():
-    """openai_exception_handler falls back to 500 when ``code`` is falsy.
-
-    Constructing via __new__ bypasses __init__ — the production __init__ always
-    coerces None to the string "None", which is truthy. To exercise the falsy
-    fallback branch we hand-craft an exception with an empty code."""
-    exc = ProxyException.__new__(ProxyException)
-    exc.message = "boom"
-    exc.type = "server_error"
-    exc.param = None
-    exc.openai_code = None
-    exc.code = ""
-    exc.headers = {}
-    exc.provider_specific_fields = None
+async def test_openai_exception_handler_answers_an_error_raised_without_a_status_as_json_500():
+    exc = ProxyException(message="guardrail rejected the prompt", type="server_error", param=None)
     request = _make_request()
 
     response = await openai_exception_handler(request=request, exc=exc)
@@ -206,12 +200,63 @@ async def test_openai_exception_handler_invalid_empty_code_defaults_to_500():
     assert response.status_code == 500
     assert body == {
         "error": {
-            "message": "boom",
+            "message": "guardrail rejected the prompt",
             "type": "server_error",
             "param": None,
-            "code": "",
+            "code": "500",
         }
     }
+
+
+@pytest.mark.asyncio
+async def test_openai_exception_handler_keeps_a_redirect_a_guardrail_raised():
+    exc = ProxyException(
+        message="sign in first",
+        type="auth_error",
+        param=None,
+        code=302,
+        headers={"location": "https://sso.example.com/login"},
+    )
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://sso.example.com/login"
+    assert json.loads(response.body)["error"]["code"] == "302"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [102, 204, 205, 304])
+async def test_openai_exception_handler_answers_500_for_a_code_no_error_body_can_carry(code):
+    exc = ProxyException(message="still working", type="server_error", param=None, code=code)
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 500
+    assert json.loads(response.body)["error"]["code"] == "500"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [" 429", "+429", "4_29", "429\n"])
+async def test_openai_exception_handler_reads_a_padded_code_the_way_int_does(code):
+    exc = ProxyException(message="slow down", type="rate_limit_error", param=None, code=code)
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 429
+    assert json.loads(response.body)["error"]["code"] == code
+
+
+@pytest.mark.asyncio
+async def test_openai_exception_handler_keeps_an_overloaded_errors_own_code():
+    exc = OverloadedProxyException(message="Overloaded", headers=None, provider_specific_fields=None)
+    request = _make_request()
+
+    response = await openai_exception_handler(request=request, exc=exc)
+    body = json.loads(response.body)
+
+    assert response.status_code == 503
+    assert body["error"]["code"] == "server_is_overloaded"
 
 
 def _call_id_exception(headers):
@@ -279,9 +324,10 @@ async def test_openai_exception_handler_never_fabricates_a_call_id(monkeypatch):
     assert "litellm_call_id" not in body["error"]
 
 
-def _model_access_denied_exception() -> ProxyException:
-    return ProxyException(
+def _model_access_denied_exception() -> ModelAccessDeniedProxyException:
+    return ModelAccessDeniedProxyException(
         message="Team not allowed to access model. Tried to access gpt-5.6",
+        internal_message="Team not allowed to access model. This team can only access models=['gpt-5.5']",
         type="team_model_access_denied",
         param="model",
         code=403,
@@ -303,17 +349,17 @@ _ANTHROPIC_PASS_THROUGH_ROUTES: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", (*_MESSAGES_ROUTES, *_ANTHROPIC_PASS_THROUGH_ROUTES))
-async def test_openai_exception_handler_answers_the_anthropic_envelope_on_the_messages_routes(path: str) -> None:
+async def test_a_model_access_denial_answers_the_anthropic_not_found_error_on_the_messages_routes(path: str) -> None:
     response: Final = await openai_exception_handler(
         request=_make_request(path=path), exc=_model_access_denied_exception()
     )
     body: Final = json.loads(response.body)
 
-    assert response.status_code == 403
+    assert response.status_code == 404
     assert body == {
         "type": "error",
         "error": {
-            "type": "permission_error",
+            "type": "not_found_error",
             "message": "Team not allowed to access model. Tried to access gpt-5.6",
             "litellm_error_type": "team_model_access_denied",
         },
@@ -408,27 +454,69 @@ async def test_openai_exception_handler_keeps_the_openai_envelope_off_the_messag
     }
 
 
+_ANTHROPIC_VERSION: Final = ((b"anthropic-version", b"2023-06-01"),)
+_ANTHROPIC_VERSION_GATED_MODEL_LIST_PATHS: Final = ("/v1/models", "/models", "/claude_code_gateway/v1/models")
+_ANTHROPIC_VERSION_GATED_LOOKUP_PATHS: Final = (
+    "/v1/models/claude-haiku-5-5",
+    "/models/claude-haiku-5-5",
+    "/v1/models/anthropic.claude-haiku-5-5-v1:0",
+    "/v1/models/anthropic/claude-haiku-5-5",
+    "/v1/skills",
+    "/v1/skills/skill_01AbCdEf",
+    "/v1/skills/skill_01AbCdEf/versions",
+)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ("/v1/models", "/models", "/claude_code_gateway/v1/models"))
-async def test_a_model_list_request_answers_errors_in_the_shape_its_listing_takes(path: str) -> None:
+@pytest.mark.parametrize(
+    ("path", "anthropic_status", "anthropic_type"),
+    (
+        *((path, 404, "not_found_error") for path in _ANTHROPIC_VERSION_GATED_MODEL_LIST_PATHS),
+        *((path, 403, "permission_error") for path in _ANTHROPIC_VERSION_GATED_LOOKUP_PATHS),
+    ),
+)
+async def test_an_anthropic_sdk_route_answers_errors_in_the_shape_its_caller_asked_for(
+    path: str, anthropic_status: int, anthropic_type: str
+) -> None:
     anthropic: Final = await openai_exception_handler(
-        request=_make_request(path=path, headers=[(b"anthropic-version", b"2023-06-01")]),
-        exc=_model_access_denied_exception(),
+        request=_make_request(path=path, headers=_ANTHROPIC_VERSION), exc=_model_access_denied_exception()
     )
     openai: Final = await openai_exception_handler(
         request=_make_request(path=path), exc=_model_access_denied_exception()
     )
 
-    assert json.loads(anthropic.body)["error"]["type"] == "permission_error"
-    assert json.loads(anthropic.body)["type"] == "error"
+    assert (anthropic.status_code, openai.status_code) == (anthropic_status, 403)
+    assert json.loads(anthropic.body) == {
+        "type": "error",
+        "error": {
+            "type": anthropic_type,
+            "message": "Team not allowed to access model. Tried to access gpt-5.6",
+            "litellm_error_type": "team_model_access_denied",
+        },
+    }
     assert json.loads(openai.body)["error"]["type"] == "team_model_access_denied"
     assert "type" not in json.loads(openai.body)
 
 
 @pytest.mark.asyncio
-async def test_openai_exception_handler_keeps_the_openai_envelope_on_other_anthropic_routes() -> None:
+@pytest.mark.parametrize(
+    "path",
+    (
+        "/v1/skillsets",
+        "/v1/skills/skill_01AbCdEf/archive",
+        "/v1/model/info",
+        "/v1/chat/completions",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        "/v1/models/gemini-2.5-flash:streamGenerateContent",
+        "/models/gemini-2.5-flash:countTokens",
+        "/v1/models/bedrock/claude-haiku-5-5:generateContent",
+    ),
+)
+async def test_a_route_outside_the_anthropic_sdk_surface_keeps_the_openai_envelope_with_anthropic_version(
+    path: str,
+) -> None:
     response: Final = await openai_exception_handler(
-        request=_make_request(path="/v1/skills"), exc=_model_access_denied_exception()
+        request=_make_request(path=path, headers=_ANTHROPIC_VERSION), exc=_model_access_denied_exception()
     )
     body: Final = json.loads(response.body)
 
@@ -595,6 +683,28 @@ async def test_otel_request_validation_exception_handler_returns_422_detail():
     assert body == {"detail": [{"type": "missing", "loc": ["body", "model"], "msg": "field required"}]}
 
 
+@pytest.mark.asyncio
+async def test_a_bad_query_value_from_an_anthropic_client_answers_the_anthropic_invalid_request_error() -> None:
+    errors: Final = [
+        {"type": "int_parsing", "loc": ["query", "limit"], "msg": "Input should be a valid integer", "input": "abc"}
+    ]
+    request: Final = _make_request(path="/v1/skills", headers=_ANTHROPIC_VERSION)
+
+    anthropic: Final = await otel_request_validation_exception_handler(request, RequestValidationError(errors))
+    openai: Final = await otel_request_validation_exception_handler(
+        _make_request(path="/v1/skills"), RequestValidationError(errors)
+    )
+
+    assert (anthropic.status_code, openai.status_code) == (422, 422)
+    assert json.loads(anthropic.body) == {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "query.limit: Input should be a valid integer"},
+    }
+    assert json.loads(openai.body) == {
+        "detail": [{"type": "int_parsing", "loc": ["query", "limit"], "msg": "Input should be a valid integer"}]
+    }
+
+
 _SUBMITTED_PASSWORD: Final = "hunter2-Sup3rSecret!"
 _PASSWORD_LEAKING_ERRORS: Final = (
     {
@@ -628,6 +738,21 @@ async def test_otel_request_validation_exception_handler_never_echoes_the_submit
 
     assert response.status_code == 422
     assert json.loads(response.body) == {"detail": list(_PUBLIC_ERRORS)}
+    assert _SUBMITTED_PASSWORD.encode() not in response.body
+
+
+@pytest.mark.asyncio
+async def test_a_validation_error_to_an_anthropic_client_never_echoes_the_submitted_body() -> None:
+    request: Final = _make_request(path="/v1/models", headers=_ANTHROPIC_VERSION)
+
+    response: Final = await otel_request_validation_exception_handler(
+        request, RequestValidationError(list(_PASSWORD_LEAKING_ERRORS))
+    )
+
+    assert response.status_code == 422
+    assert json.loads(response.body)["error"]["message"] == (
+        "body.new_password: Field required; body.password: Value error, password cannot be set via /user/new"
+    )
     assert _SUBMITTED_PASSWORD.encode() not in response.body
 
 
@@ -1024,6 +1149,49 @@ async def test_http_exception_on_a_plain_http_request_keeps_the_default_json_bod
     assert response is not None
     assert response.status_code == 404
     assert json.loads(bytes(response.body)) == {"detail": "not found"}
+
+
+@pytest.mark.asyncio
+async def test_a_missing_model_looked_up_by_an_anthropic_client_answers_the_anthropic_not_found_error() -> None:
+    message: Final = "The model `no-such-model` does not exist or is not accessible"
+    request: Final = _make_request(path="/v1/models/no-such-model", headers=_ANTHROPIC_VERSION)
+
+    response: Final = await otlp_http_exception_handler(request, HTTPException(404, message))
+
+    assert response is not None
+    assert response.status_code == 404
+    assert json.loads(bytes(response.body)) == {"type": "error", "error": {"type": "not_found_error", "message": message}}
+
+
+@pytest.mark.asyncio
+async def test_a_model_lookup_refusal_keeps_its_raised_status_whatever_its_message_says() -> None:
+    message: Final = "The model `No deployments available` does not exist or is not accessible"
+    request: Final = _make_request(path="/v1/models/No deployments available", headers=_ANTHROPIC_VERSION)
+
+    response: Final = await otlp_http_exception_handler(request, HTTPException(404, message))
+
+    assert response is not None
+    assert response.status_code == 404
+    assert json.loads(bytes(response.body)) == {"type": "error", "error": {"type": "not_found_error", "message": message}}
+
+
+@pytest.mark.asyncio
+async def test_a_skill_search_refusal_to_an_anthropic_client_reads_its_reason_and_keeps_its_error_code() -> None:
+    detail: Final = {"error": "skill_search_not_configured", "message": "Skill search needs an embedding model"}
+    request: Final = _make_request(path="/v1/skills", headers=_ANTHROPIC_VERSION)
+
+    response: Final = await otlp_http_exception_handler(request, HTTPException(400, detail))
+
+    assert response is not None
+    assert response.status_code == 400
+    assert json.loads(bytes(response.body)) == {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Skill search needs an embedding model",
+            "provider_specific_fields": detail,
+        },
+    }
 
 
 @pytest.mark.asyncio

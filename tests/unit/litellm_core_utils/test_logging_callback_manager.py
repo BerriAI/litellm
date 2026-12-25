@@ -1,7 +1,8 @@
 import asyncio
+import functools
 import os
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -58,6 +59,59 @@ def test_add_function_callback():
 
     manager.add_litellm_callback(test_func)
     assert litellm.callbacks.count(test_func) == 1
+
+
+def _named_callback(kwargs: Mapping[str, object]) -> None:
+    return None
+
+
+class _CallableCallback:
+    def __call__(self, kwargs: Mapping[str, object]) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    "callback",
+    (
+        pytest.param(_CallableCallback(), id="callable-object"),
+        pytest.param(functools.partial(_named_callback), id="partial"),
+    ),
+)
+def test_registering_a_callable_without_a_name_twice_keeps_one_copy(callback: Callable[..., object]) -> None:
+    manager: Final = LoggingCallbackManager()
+
+    manager.add_litellm_callback(callback)
+    manager.add_litellm_callback(callback)
+
+    assert litellm.callbacks.count(callback) == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_completions_reuse_an_async_callable_object_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Metrics:
+        async def __call__(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+            return None
+
+    metrics: Final = Metrics()
+    monkeypatch.setattr(litellm, "callbacks", [metrics])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "_async_input_callback", [])
+
+    replies: Final = [
+        (
+            await litellm.acompletion(
+                model="openai/gpt-6.2-sol",
+                messages=[{"role": "user", "content": "Reply OK"}],
+                mock_response=reply,
+            )
+        )
+        .choices[0]
+        .message.content
+        for reply in ("first", "second", "third")
+    ]
+
+    assert replies == ["first", "second", "third"]
+    assert litellm._async_input_callback == [metrics]  # pyright: ignore[reportPrivateUsage]  # no public accessor
 
 
 def test_add_custom_logger(mock_custom_logger):

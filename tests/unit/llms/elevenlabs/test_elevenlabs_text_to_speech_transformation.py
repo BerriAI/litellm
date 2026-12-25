@@ -57,6 +57,43 @@ def test_speech_keeps_an_internal_prefixed_kwarg_out_of_the_elevenlabs_request(r
     assert sent["text"] == "hi"
 
 
+def test_speech_sends_the_elevenlabs_key_and_never_the_openai_key_to_elevenlabs(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", "openai-only-value")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "elevenlabs-only-value")
+    api_base: Final = "http://localhost:12346"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/v1/text-to-speech/.*").mock(
+        return_value=httpx.Response(status_code=200, content=b"audio", headers={"content-type": "audio/mpeg"})
+    )
+
+    litellm.speech(
+        model="elevenlabs/eleven_multilingual_v2", input="hi", voice="21m00Tcm4TlvDq8ikWAM", api_base=api_base
+    )
+
+    assert [call.request.headers.get_list("xi-api-key") for call in route.calls] == [["elevenlabs-only-value"]]
+
+
+def test_speech_to_elevenlabs_fails_before_sending_when_only_the_openai_key_is_set(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", "openai-only-value")
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(status_code=200, content=b"audio"))
+
+    with pytest.raises(Exception, match="ElevenLabs API key is required"):
+        litellm.speech(
+            model="elevenlabs/eleven_multilingual_v2",
+            input="hi",
+            voice="21m00Tcm4TlvDq8ikWAM",
+            api_base="http://localhost:12346",
+        )
+
+    assert route.call_count == 0
+
+
 @pytest.mark.parametrize(
     ("stream", "expected_path"),
     [

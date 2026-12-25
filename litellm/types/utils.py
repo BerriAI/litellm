@@ -14,6 +14,7 @@ from typing import (
     Literal,
     TypeAlias,
     get_args,
+    overload,
 )
 from urllib.parse import urlsplit
 
@@ -178,7 +179,20 @@ class LiteLLMCommonStrings(Enum):
 
 
 def is_decisions_model_mode(mode: str | None) -> bool:
-    return mode in ("decisions", "evaluation")
+    return mode == "decisions"
+
+
+@overload
+def normalize_legacy_decisions_mode(mode: str) -> str: ...
+@overload
+def normalize_legacy_decisions_mode(mode: None) -> None: ...
+def normalize_legacy_decisions_mode(mode: str | None) -> str | None:
+    """Map the legacy "evaluation" spelling to "decisions".
+
+    Only health checks and the decisions media capability gate use this, so a proxy on a pinned
+    older cost map or an old deployment config keeps working. Everything else is decisions only.
+    """
+    return "decisions" if mode == "evaluation" else mode
 
 
 SupportedCacheControls: Final = ["ttl", "s-maxage", "no-cache", "no-store"]
@@ -220,6 +234,8 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_embedding_dimensions: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
+    gemini_supports_global_media_resolution: ReadOnly[bool | None]
+    gemini_supports_media_resolution: ReadOnly[bool | None]
     supports_part_media_resolution: ReadOnly[bool | None]
     supports_media_in_tool_response: ReadOnly[bool | None]
     supports_speech_metadata: ReadOnly[bool | None]
@@ -229,15 +245,18 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
+    supports_service_tier: ReadOnly[bool | None]
     supports_reasoning: bool | None
     supports_sampling_params: ReadOnly[bool | None]
     supports_adaptive_thinking: bool | None
     supports_legacy_thinking: ReadOnly[bool | None]
     thinking_always_on: ReadOnly[bool | None]
     supports_between_tools_thinking: ReadOnly[bool | None]
+    supports_thinking_block_binding: ReadOnly[bool | None]
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
+    supports_thinking_token_count: ReadOnly[bool | None]
     supports_per_turn_effort: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
     supports_server_side_fallback: ReadOnly[bool | None]
@@ -249,6 +268,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_low_reasoning_effort: bool | None
     supports_xhigh_reasoning_effort: bool | None
     supports_max_reasoning_effort: bool | None
+    supports_persistent_reasoning: ReadOnly[bool | None]
     reasoning_effort_levels: ReadOnly[Sequence[str] | None]
     reasoning_modes: ReadOnly[Sequence[str] | None]
     reasoning_contexts: ReadOnly[Sequence[str] | None]
@@ -453,6 +473,12 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     fedramp_uplift_multiplier: ReadOnly[
         float | None
     ]  # OpenAI FedRAMP endpoint (gov.api.openai.com) uplift multiplier applied to all token costs (e.g. 1.10 = +10%)
+    background_completion_window_discount_multiplier_2h: ReadOnly[
+        float | None
+    ]  # OpenAI background 2-hour completion window multiplier applied to all token costs (e.g. 0.70 = -30%)
+    background_completion_window_discount_multiplier_8h: ReadOnly[
+        float | None
+    ]  # OpenAI background 8-hour completion window multiplier applied to all token costs (e.g. 0.60 = -40%)
     regional_endpoint_uplift_multiplier: ReadOnly[
         float | None
     ]  # Vertex AI non-global (regional) endpoint uplift multiplier applied to all token costs (e.g. 1.10 = +10%)
@@ -523,7 +549,6 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
             "audio_speech",
             "responses",
             "decisions",
-            "evaluation",
             "extraction",
             "ocr",
             "realtime",
@@ -545,6 +570,8 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_chat_completions_minimal_reasoning_effort: ReadOnly[bool | None]
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
+    bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
+    bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
     supports_bedrock_invoke_prompt: ReadOnly[bool | None]
     supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
@@ -558,9 +585,11 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_image_input: ReadOnly[bool | None]
     supports_logit_bias: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
+    supports_max_completion_tokens: ReadOnly[bool | None]
     supports_multimodal: ReadOnly[bool | None]
     supports_parallel_tool_use_config: ReadOnly[bool | None]
     supports_search_tools_with_functions: ReadOnly[bool | None]
+    supports_stream_options: ReadOnly[bool | None]
     supports_speed: ReadOnly[bool | None]
     supports_stop_sequences: ReadOnly[bool | None]
     supports_tool_schema_defs: ReadOnly[bool | None]
@@ -572,6 +601,7 @@ class ModelInfo(ModelInfoBase, CostMapCapabilityInfo, total=False):
     """
 
     supported_openai_params: Required[list[str] | None]
+    batch_pricing_from_base_model: ReadOnly[bool]
 
 
 class GenericStreamingChunk(TypedDict, total=False):
@@ -629,6 +659,7 @@ class CallTypes(str, Enum):
     retrieve_batch = "retrieve_batch"
     acancel_batch = "acancel_batch"
     cancel_batch = "cancel_batch"
+    alist_batches = "alist_batches"
     pass_through = "pass_through_endpoint"
     anthropic_messages = "anthropic_messages"
     aanthropic_messages = "aanthropic_messages"
@@ -699,6 +730,9 @@ class CallTypes(str, Enum):
     #########################################################
     create_interaction = "create_interaction"
     acreate_interaction = "acreate_interaction"
+    aget_interaction = "aget_interaction"
+    adelete_interaction = "adelete_interaction"
+    acancel_interaction = "acancel_interaction"
 
     #########################################################
     # Container Call Types
@@ -815,6 +849,7 @@ CallTypesLiteral = Literal[
     "aanthropic_messages",
     "aretrieve_batch",
     "retrieve_batch",
+    "alist_batches",
     "generate_content",
     "agenerate_content",
     "generate_content_stream",
@@ -846,6 +881,10 @@ CallTypesLiteral = Literal[
     "compact_responses",
     "acompact_responses",
     "acreate_skill",
+    "acreate_interaction",
+    "aget_interaction",
+    "adelete_interaction",
+    "acancel_interaction",
     "acreate_realtime_client_secret",
     "arealtime_calls",
     "acreate_realtime_transcription_session",
@@ -924,6 +963,7 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     "/v1/decisions": [CallTypes.adecisions, CallTypes.decisions],
     "/systemone": [CallTypes.asystemone, CallTypes.systemone],
     "/v1/systemone": [CallTypes.asystemone, CallTypes.systemone],
+    "/v1beta/decisions": [CallTypes.asystemone, CallTypes.systemone],
     "/extraction": [CallTypes.aextraction, CallTypes.extraction],
     "/v1/extraction": [CallTypes.aextraction, CallTypes.extraction],
     # Batches
@@ -1158,6 +1198,14 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
         CallTypes.generate_content,
     ),
     "/v1beta/models/{model}:streamGenerateContent": (
+        CallTypes.agenerate_content_stream,
+        CallTypes.generate_content_stream,
+    ),
+    "/v1/models/{model}:generateContent": (
+        CallTypes.agenerate_content,
+        CallTypes.generate_content,
+    ),
+    "/v1/models/{model}:streamGenerateContent": (
         CallTypes.agenerate_content_stream,
         CallTypes.generate_content_stream,
     ),
@@ -2320,9 +2368,10 @@ class ModelResponseStream(ModelResponseBase):
         provider_specific_fields: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
-        if choices is not None and isinstance(choices, list):
+        choice_list: Final = [choices] if isinstance(choices, (dict, BaseModel)) else choices
+        if isinstance(choice_list, list):
             new_choices: Final = []
-            for choice in choices:
+            for choice in choice_list:
                 _new_choice = None
                 if isinstance(choice, StreamingChoices):
                     _new_choice = choice
@@ -3129,11 +3178,6 @@ class GenericImageParsingChunk(TypedDict):
     data: str
 
 
-class ResponseFormatChunk(TypedDict, total=False):
-    type: Required[Literal["json_object", "text"]]
-    response_schema: dict
-
-
 class LoggedLiteLLMParams(TypedDict, total=False):
     force_timeout: float | None
     custom_llm_provider: str | None
@@ -3240,6 +3284,12 @@ class StandardLoggingMCPToolCall(TypedDict, total=False):
     mcp_server_name: str | None
     """
     Name of the MCP server that the tool call was made to
+    """
+
+    mcp_server_id: ReadOnly[str | None]
+    """
+    Id of the MCP server that the tool call was made to. Unlike the name, it survives a rename, except
+    for a config.yaml server with no pinned server_id, whose id is derived from its name and url
     """
 
     mcp_server_logo_url: str | None
@@ -3717,6 +3767,7 @@ class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_budget_spend: float | None
     error_cooldown_deployments: ReadOnly[tuple[CooldownDeploymentInfo, ...] | None]
     normalized_error: ReadOnly[str | None]
+    provider_specific_fields: ReadOnly[Mapping[str, object] | None]
 
 
 class GuardrailMode(TypedDict, total=False):
@@ -3944,9 +3995,9 @@ class CostBreakdown(TypedDict, total=False):
     service_tier: str | None
     data_residency: str | None
     vertex_location: ReadOnly[str | None]
-    input_cost: float  # Cost of raw (non-cached) input tokens only
-    cache_read_cost: float  # Cost of cache-read tokens (discounted rate)
-    cache_creation_cost: float  # Cost of cache-write tokens (premium rate)
+    input_cost: float  # Cost of all input tokens (includes cache_read_cost and cache_creation_cost)
+    cache_read_cost: float  # Cost of cache-read tokens (subset of input_cost)
+    cache_creation_cost: float  # Cost of cache-write tokens (subset of input_cost)
     output_cost: float  # Cost of output/completion tokens (includes reasoning if applicable)
     reasoning_cost: float  # Cost of reasoning tokens (subset of output_cost)
     total_cost: ReadOnly[float]  # Total cost (input + output + tool usage + guardrail)
@@ -4186,6 +4237,7 @@ class StandardCallbackDynamicParams(TypedDict, total=False):
     arize_success_sampling_rate: ReadOnly[float | None]
     arize_error_sampling_rate: ReadOnly[float | None]
     arize_otlp_protocol: ReadOnly[ArizeOtlpProtocol | None]
+    arize_project_name: ReadOnly[str | None]
 
     # PostHog dynamic params
     posthog_api_key: str | None
@@ -4394,6 +4446,8 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     regional_processing_uplift_multiplier_eu: float | None = None
     regional_processing_uplift_multiplier_us: float | None = None
     fedramp_uplift_multiplier: float | None = None
+    background_completion_window_discount_multiplier_2h: float | None = None
+    background_completion_window_discount_multiplier_8h: float | None = None
     regional_endpoint_uplift_multiplier: float | None = None
 
     @classmethod
@@ -4428,14 +4482,19 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_assistant_prefill",
         "supports_bedrock_native_structured_output",
         "supports_bedrock_native_structured_output_by_default",
+        "bedrock_supports_native_structured_output_by_default_v2",
         "supports_per_turn_control",
+        "supports_thinking_token_count",
         "supports_per_turn_effort",
         "supports_logprobs",
         "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",
+        "gemini_supports_media_resolution",
+        "gemini_supports_global_media_resolution",
         "reasoning_modes",
         "reasoning_contexts",
+        "supports_persistent_reasoning",
     }
 )
 
@@ -4461,7 +4520,9 @@ SHARED_BACKEND_MODEL_INFO_FIELDS: Final[frozenset[str]] = (
     - DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS
 )
 
-SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset({"supports_box_questions"})
+SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
+    {"supports_box_questions", "supports_thinking_block_binding"}
+)
 
 
 def _belongs_on_shared_backend_key(field: str, value: object) -> bool:
@@ -4705,7 +4766,7 @@ server_owned_wif_litellm_params: Final = (
     + oauth_token_exchange_litellm_params
     + github_copilot_oauth_litellm_params
     + provider_oauth_litellm_params
-    + ("chatgpt_auth_file",)
+    + ("anthropic_auth_type", "chatgpt_auth_file")
 )
 secret_bearing_wif_litellm_params: Final = tuple(
     sorted(
@@ -4769,6 +4830,7 @@ GenericBudgetConfigType = dict[str, BudgetConfig]
 
 
 class LlmProviders(str, Enum):
+    OATHBREAKER = "oathbreaker"
     REFUSELESS = "refuseless"
     OPENAI = "openai"
     CHATGPT = "chatgpt"
@@ -4784,6 +4846,7 @@ class LlmProviders(str, Enum):
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
     ANTHROPIC_TEXT = "anthropic_text"
+    ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"
     REPLICATE = "replicate"
     REDUCTO = "reducto"
@@ -4826,6 +4889,8 @@ class LlmProviders(str, Enum):
     STRANDS_DECIDER = "strands_decider"
     LAYA = "laya"
     BESPOKE = "bespoke"
+    EEVO = "eevo"
+    BIVIA = "bivia"
     EMPIRIOLABS = "empiriolabs"
     EU_JEV = "eu_jev"
     MISTRAL = "mistral"
@@ -4953,6 +5018,7 @@ class LlmProviders(str, Enum):
     PRISM = "prism"
     OPENINFER = "openinfer"
     INFERENCEAPIS = "inferenceapis"
+    CYSUO = "cysuo"
     HOSTINGER_ROUTER = "hostinger_router"
     ZEROGPU = "zerogpu"
     DARKBLOOM = "darkbloom"
@@ -4963,6 +5029,7 @@ class LlmProviders(str, Enum):
     WALLY = "wally"
     HUAWEI_MAAS = "huawei_maas"
     LYCEUM = "lyceum"
+    COREWEAVE = "coreweave"
     SARVAM = "sarvam"
     LITELLM_AGENT = "litellm_agent"
     CURSOR = "cursor"

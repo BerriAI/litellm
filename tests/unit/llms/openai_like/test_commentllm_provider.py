@@ -19,13 +19,14 @@ COMMENTLLM_MODELS: Final = (
     "commentllm/comment-ergo-1.0-cyber",
     "commentllm/comment-glm-5.3",
     "commentllm/comment-glm-5.3-flash",
+    "commentllm/comment-glm-5.4",
     "commentllm/comment-hy4",
     "commentllm/comment-kimi-k3.1-pro",
     "commentllm/comment-qwen3.8-27b",
     "commentllm/comment-qwen4-35b",
 )
 # Models that can answer without reasoning (reasoning effort none), from https://commentllm.com/docs
-# (Reasoning) and https://commentllm.com/models/comment-ergo-1.0-cyber, read on 2026-12-16.
+# (Reasoning) and https://commentllm.com/models/comment-ergo-1.0-cyber, read on 2026-12-25.
 COMMENTLLM_REASONING_OFF_MODELS: Final = frozenset(
     {
         "commentllm/comment-deepseek-v4.1-flash",

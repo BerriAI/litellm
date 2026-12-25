@@ -2764,6 +2764,46 @@ class TestHandleInvalidParallelToolCalls:
         assert result[1].function.name == "get_time"
         assert result[1].id == "call_1_1"
 
+    def test_every_multi_tool_use_parallel_call_is_expanded(self):
+        from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+            handle_invalid_parallel_tool_calls,
+        )
+        from litellm.types.utils import ChatCompletionMessageToolCall, Function
+
+        def parallel_call(call_id: str, names: list[str]) -> ChatCompletionMessageToolCall:
+            return ChatCompletionMessageToolCall(
+                id=call_id,
+                type="function",
+                function=Function(
+                    name="multi_tool_use.parallel",
+                    arguments=json.dumps(
+                        {"tool_uses": [{"recipient_name": f"functions.{name}", "parameters": {}} for name in names]}
+                    ),
+                ),
+            )
+
+        def plain_call(call_id: str, name: str) -> ChatCompletionMessageToolCall:
+            return ChatCompletionMessageToolCall(
+                id=call_id, type="function", function=Function(name=name, arguments="{}")
+            )
+
+        result = handle_invalid_parallel_tool_calls(
+            [
+                parallel_call("p1", ["get_weather", "get_time"]),
+                plain_call("c1", "get_news"),
+                parallel_call("p2", ["search"]),
+                plain_call("c2", "get_forecast"),
+            ]
+        )
+
+        assert [(tool_call.id, tool_call.function.name) for tool_call in result] == [
+            ("p1_0", "get_weather"),
+            ("p1_1", "get_time"),
+            ("c1", "get_news"),
+            ("p2_0", "search"),
+            ("c2", "get_forecast"),
+        ]
+
     def test_invalid_json_returns_original(self):
         from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
             handle_invalid_parallel_tool_calls,
@@ -3535,3 +3575,38 @@ def test_url_citation_annotations_keep_provider_keys() -> None:
 )
 def test_json_mode_tool_call_detection_reads_models_and_dicts_alike(tool_calls: list[object], expected: bool) -> None:
     assert should_convert_tool_call_to_json_mode(tool_calls, convert_tool_call_to_json_mode=True) is expected
+
+
+_ZERO_USAGE: Final = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+@pytest.mark.parametrize(
+    ("usage_fields", "expected_usage_missing"),
+    [
+        pytest.param({}, True, id="usage omitted"),
+        pytest.param({"usage": None}, True, id="usage null"),
+        pytest.param({"usage": _ZERO_USAGE}, None, id="usage reported as zero"),
+        pytest.param({"usage": {**_ZERO_USAGE, "prompt_tokens": 3, "total_tokens": 3}}, None, id="usage reported"),
+    ],
+)
+def test_completion_response_without_provider_usage_is_marked_usage_missing(
+    usage_fields: dict[str, object], expected_usage_missing: bool | None
+) -> None:
+    model_response: Final = ModelResponse()
+    setattr(model_response, "usage", Usage())
+
+    result: Final = convert_to_model_response_object(
+        response_object={
+            "id": "chatcmpl-usage-check",
+            "object": "chat.completion",
+            "created": 1784657740,
+            "model": "mistral-small-latest",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hi."}}],
+            **usage_fields,
+        },
+        model_response_object=model_response,
+        response_type="completion",
+    )
+
+    assert isinstance(result, ModelResponse)
+    assert result.hidden_params.get("usage_missing") is expected_usage_missing

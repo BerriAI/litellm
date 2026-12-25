@@ -152,7 +152,7 @@ class ExceptionCheckers:
         """
         Check if an error string indicates a content policy violation error.
         """
-        _lower: Final = error_str.lower()
+        _lower: Final = error_str.lower().replace("\u2019", "'").replace("\\u2019", "'")
         known_exception_substrings: Final = [
             "content_policy_violation",
             "responsibleaipolicyviolation",
@@ -338,7 +338,7 @@ def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object
     return error if error is not None and error.get("code") == "cyber_policy" else None
 
 
-_OPENAI_IMAGE_CALL_TYPES: Final = frozenset(
+_IMAGE_CALL_TYPES: Final = frozenset(
     {
         CallTypes.image_generation.value,
         CallTypes.aimage_generation.value,
@@ -346,9 +346,10 @@ _OPENAI_IMAGE_CALL_TYPES: Final = frozenset(
         CallTypes.aimage_edit.value,
     }
 )
+_IMAGE_MODERATION_PROVIDERS: Final = frozenset({"openai", "azure"})
 
 
-def _openai_moderation_blocked(
+def _image_moderation_blocked(
     original_exception: object,
     response: httpx.Response | None,
     custom_llm_provider: str,
@@ -357,7 +358,7 @@ def _openai_moderation_blocked(
     call_type: Final[object] = getattr(
         request_kwargs.get("litellm_logging_obj"), "call_type", None
     ) or request_kwargs.get("call_type")
-    if custom_llm_provider != "openai" or call_type not in _OPENAI_IMAGE_CALL_TYPES:
+    if custom_llm_provider not in _IMAGE_MODERATION_PROVIDERS or call_type not in _IMAGE_CALL_TYPES:
         return False
     if getattr(original_exception, "status_code", None) != 400:
         return False
@@ -597,7 +598,7 @@ def _map_openai_exception(
         ("invalid_request_error" in error_str and "content_policy_violation" in error_str)
         or ("Invalid prompt" in error_str and "violating our usage policy" in error_str)
         or ("request was rejected as a result of the safety system" in error_str.lower())
-        or _openai_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs)
+        or _image_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs)
     ):
         raise ContentPolicyViolationError(
             message=f"ContentPolicyViolationError: {exception_provider} - {message}",
@@ -2340,6 +2341,34 @@ def _map_vllm_exception(
             )
 
 
+_AZURE_CONTENT_POLICY_ERROR_CODES: Final = frozenset({"content_policy_violation", "content_filter"})
+_AZURE_CONTENT_POLICY_INNER_ERROR_CODES: Final = frozenset({"ResponsibleAIPolicyViolation", "ContentFiltered"})
+
+
+def _json_object(value: object) -> Mapping[str, object] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _azure_error_code(body: object) -> str | None:
+    """
+    Azure's error code, with every content filter code reported as "content_policy_violation".
+
+    `body` is either the provider's whole JSON body or its "error" object, depending on the HTTP client.
+    """
+    fields: Final = _json_object(body)
+    if fields is None:
+        return None
+    error: Final = _json_object(fields.get("error")) or fields
+    code: Final = error.get("code")
+    inner: Final = _json_object(error.get("inner_error")) or _json_object(error.get("innererror")) or {}
+    inner_code: Final = inner.get("code")
+    if isinstance(inner_code, str) and inner_code in _AZURE_CONTENT_POLICY_INNER_ERROR_CODES:
+        return "content_policy_violation"
+    if not isinstance(code, str):
+        return None
+    return "content_policy_violation" if code in _AZURE_CONTENT_POLICY_ERROR_CODES else code
+
+
 def _map_azure_exception(
     *,
     model: str,
@@ -2349,6 +2378,7 @@ def _map_azure_exception(
     exception_type: str,
     exception_provider: str,
     extra_information: str,
+    request_kwargs: Mapping[str, object],
 ) -> None:
     response: Final = _without_credentials(getattr(original_exception, "response", None))
     message = get_error_message(error_obj=original_exception)
@@ -2358,27 +2388,7 @@ def _map_azure_exception(
         else:
             message = str(original_exception)
 
-    # Azure OpenAI (especially Images) often nests error details under
-    # body["error"]. Detect content policy violations using the structured
-    # payload in addition to string matching.
-    azure_error_code: str | None = None
-    try:
-        body_dict: Final[object] = getattr(original_exception, "body", None) or {}
-        if isinstance(body_dict, dict):
-            if isinstance(body_dict.get("error"), dict):
-                azure_error_code = body_dict["error"].get("code")
-                # Also check inner_error for
-                # ResponsibleAIPolicyViolation which indicates a
-                # content policy violation even when the top-level
-                # code is generic (e.g. "invalid_request_error").
-                if azure_error_code != "content_policy_violation":
-                    _inner: Final = body_dict["error"].get("inner_error") or body_dict["error"].get("innererror")
-                    if isinstance(_inner, dict) and _inner.get("code") == "ResponsibleAIPolicyViolation":
-                        azure_error_code = "content_policy_violation"
-            else:
-                azure_error_code = body_dict.get("code")
-    except Exception:
-        azure_error_code = None
+    azure_error_code: Final = _azure_error_code(getattr(original_exception, "body", None))
 
     if "Internal server error" in error_str:
         raise litellm.InternalServerError(
@@ -2465,6 +2475,15 @@ def _map_azure_exception(
             llm_provider=custom_llm_provider,
             model=model,
             litellm_debug_info=extra_information,
+        )
+    elif _image_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs):
+        raise ContentPolicyViolationError(
+            message=f"AzureException - {message}",
+            llm_provider="azure",
+            model=model,
+            litellm_debug_info=extra_information,
+            response=response,
+            body=getattr(original_exception, "body", None),
         )
     elif hasattr(original_exception, "status_code"):
         if original_exception.status_code == 400:
@@ -3094,7 +3113,7 @@ def exception_type(
                     extra_information=extra_information,
                     request_kwargs=as_str_mapping(extra_kwargs) or _NO_LITELLM_PARAMS,
                 )
-            elif custom_llm_provider == "anthropic" or custom_llm_provider == "anthropic_text":  # one of the anthropics
+            elif custom_llm_provider in ("anthropic", "anthropic_text", "anthropic_google_cloud"):
                 _map_anthropic_exception(
                     model=model,
                     original_exception=mappable_exception,
@@ -3257,6 +3276,7 @@ def exception_type(
                     exception_type=exception_type,
                     exception_provider=exception_provider,
                     extra_information=extra_information,
+                    request_kwargs=as_str_mapping(extra_kwargs) or _NO_LITELLM_PARAMS,
                 )
             if custom_llm_provider == "bigmodel":
                 raise_bigmodel_business_error(model, f"{exception_provider} - {error_str}", original_exception)  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters

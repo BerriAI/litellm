@@ -2,7 +2,7 @@ import math
 from collections.abc import Iterator, Mapping, Sequence
 from functools import partial
 from itertools import chain
-from typing import Annotated, Final
+from typing import Annotated, Final, cast  # noqa: TID251  # types a marked dict copy as its TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
@@ -229,7 +229,7 @@ def native_bedrock_guardrail_information(
     priced: Final[StandardLoggingGuardrailInformation] = (
         {"guardrail_cost_by_unit": cost_by_unit} if cost_by_unit is not None else {}
     )
-    return {
+    entry: Final[StandardLoggingGuardrailInformation] = {
         "guardrail_name": name,
         "guardrail_id": name,
         "guardrail_provider": "bedrock",
@@ -240,12 +240,26 @@ def native_bedrock_guardrail_information(
         "guardrail_cost": guardrail_cost_total(cost_by_unit),
         **priced,
     }
+    return proxy_recorded(entry)
 
 
 def guardrail_entries(raw: object) -> tuple[object, ...]:
     """The entries under ``standard_logging_guardrail_information``, which older writers stored as one dict."""
     single: Final = object_mapping(raw)
     return (single,) if single is not None else object_items(raw)
+
+
+class ProxyRecordedGuardrailInformation(dict[str, object]):
+    """A guardrail entry the proxy built itself. Request JSON can never construct one."""
+
+
+def proxy_recorded(entry: StandardLoggingGuardrailInformation) -> StandardLoggingGuardrailInformation:
+    return cast(StandardLoggingGuardrailInformation, ProxyRecordedGuardrailInformation(entry))  # cast-ok: a marked copy
+
+
+def proxy_recorded_entries(value: object) -> tuple[ProxyRecordedGuardrailInformation, ...]:
+    items: Final = (value,) if isinstance(value, ProxyRecordedGuardrailInformation) else object_items(value)
+    return tuple(item for item in items if isinstance(item, ProxyRecordedGuardrailInformation))
 
 
 def with_guardrail_entry(
