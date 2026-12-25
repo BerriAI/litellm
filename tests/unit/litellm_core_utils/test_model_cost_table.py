@@ -996,22 +996,25 @@ def test_a_lookup_that_cannot_be_sent_is_unanswered_instead_of_an_error() -> Non
 
 def test_more_unanswered_lookups_than_the_limit_are_unanswered_without_being_sent() -> None:
     answered: Final = Event()
+    keys: Final = [f"silent-{i}" for i in range(RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING)]
+    started: Final = {key: Event() for key in (*keys, "one-more")}
     # Written by each lookup's own thread: only the thread can say it ran, and the test joins it before returning
     sent: Final = dict[str, Thread]()
 
     def never_answered(key: str) -> int:
         sent[key] = current_thread()
+        started[key].set()
         assert answered.wait(timeout=60), "Lookup was not released"
         return 0
 
     lookups: Final = AnsweredLate[int](0.0)
-    keys: Final = [f"silent-{i}" for i in range(RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING)]
     try:
         unanswered: Final = [_unanswered(lookups, key, partial(never_answered, key)) for key in keys]
+        all_sent: Final = [started[key].wait(timeout=60) for key in keys]
         over_the_limit: Final = _unanswered(AnsweredLate[int](30.0), "one-more", partial(never_answered, "one-more"))
     finally:
         answered.set()
         for thread in list(sent.values()):
             thread.join()
 
-    assert (all(unanswered), over_the_limit, sorted(sent)) == (True, True, sorted(keys))
+    assert (all(unanswered), all(all_sent), over_the_limit, sorted(sent)) == (True, True, True, sorted(keys))
