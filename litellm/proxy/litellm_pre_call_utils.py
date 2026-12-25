@@ -3751,11 +3751,14 @@ def caller_request_headers(
     request: Request,
     general_settings: Mapping[str, object] | None,
     user_api_key_dict: UserAPIKeyAuth,
+    *,
+    iap_authenticated: bool = False,
 ) -> Mapping[str, str]:
     return _cleaned_request_headers(
         request,
         general_settings,
         allow_client_message_redaction_opt_out=key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
+        iap_authenticated=iap_authenticated,
     )
 
 

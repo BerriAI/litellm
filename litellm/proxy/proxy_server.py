@@ -574,6 +574,7 @@ from litellm.proxy.auth.model_checks import (
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
     fetch_global_spend_with_event_coordination,
+    is_iap_authenticated,
     user_api_key_auth,
     user_api_key_auth_accepted_websocket_for_model,
     user_api_key_auth_live_websocket,
@@ -857,6 +858,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     caller_request_headers,
     drop_client_set_user_api_key_fields,
+    filter_iap_provider_headers,
     key_or_team_allows_client_message_redaction_opt_out,
     logging_safe_headers_from,
     parse_litellm_settings_drop_params,
@@ -21678,7 +21680,14 @@ async def async_queue_request(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )
 
-        caller_headers: Final = caller_request_headers(request, general_settings_view(), user_api_key_dict)
+        queue_settings: Final = general_settings_view()
+        caller_headers: Final = await filter_iap_provider_headers(
+            request,
+            caller_request_headers(
+                request, queue_settings, user_api_key_dict, iap_authenticated=is_iap_authenticated(request)
+            ),
+            queue_settings,
+        )
         logged_headers: Final = dict(logging_safe_headers_from(caller_headers))
         data["proxy_server_request"] = {
             "url": str(request.url),

@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import litellm
 import pytest
-from fastapi import HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect
@@ -29,9 +29,12 @@ from litellm.exceptions import BadRequestError, ServiceUnavailableError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import UserAPIKeyAuth, hash_token
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
+
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 from .conftest import normalize  # type: ignore[import-not-found]
 
@@ -545,6 +548,38 @@ def test_a_queued_call_logs_the_caller_headers_without_their_credentials(
     }
 
 
+def test_an_iap_queued_call_logs_no_litellm_key_sent_under_another_header_name(
+    app: FastAPI,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    key: Final = "-".join(("sk", secrets.token_hex(16)))
+    rust_auth_stores.key.rows[hash_token(key)] = {"token": hash_token(key)}
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"enable_jwt_auth": True, "litellm_key_header_name": "x-iap-assertion"}
+    )
+    _queue_router(monkeypatch, default_priority=0)
+    logger: Final = _QueueRequestLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    async def iap_caller(request: Request) -> UserAPIKeyAuth:
+        request.state.iap_authenticated = True
+        return UserAPIKeyAuth(user_id="iap-caller")
+
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, iap_caller)
+    response: Final = client.post(
+        "/queue/chat/completions",
+        json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+        headers={"x-provider-control": key, "x-safe": "value"},
+    )
+    assert response.status_code == 200, response.text
+    logged: Final = logger.requests.get_nowait()["litellm_params"]["proxy_server_request"]["headers"]
+    assert key not in json.dumps(logged)
+    assert logged.get("x-safe") == "value"
+
+
 def test_a_queued_call_logs_the_request_body_without_the_caller_provider_key(
     client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -558,8 +593,13 @@ def test_a_queued_call_logs_the_request_body_without_the_caller_provider_key(
 
 @pytest.mark.parametrize(
     ("opt_out", "body"),
-    [({"litellm-disable-message-redaction": "true"}, {}), ({}, {"turn_off_message_logging": False})],
-    ids=["header", "body"],
+    [
+        ({"litellm-disable-message-redaction": "true"}, {}),
+        ({}, {"turn_off_message_logging": False}),
+        ({}, {"metadata": {"turn_off_message_logging": False}}),
+        ({}, {"litellm_metadata": {"turn_off_message_logging": False}}),
+    ],
+    ids=["header", "body", "metadata", "litellm_metadata"],
 )
 @pytest.mark.parametrize(("key_allows_opt_out", "redacted"), [(False, True), (True, False)])
 def test_a_queued_call_honors_a_message_redaction_opt_out_only_when_its_key_allows_it(
