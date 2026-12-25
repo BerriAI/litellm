@@ -6,14 +6,14 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, get_args
 
 # third party imports
 import click
 import rich
 import yaml
-from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from pydantic import AllowInfNan, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, TypeAliasType, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
@@ -346,12 +346,18 @@ _DECIMAL: Final = re.compile(r"-?(0|[1-9]\d*)\.\d+")
 _PARAM_HELP: Final = (
     "Model parameters in key=value format (can be specified multiple times). "
     "A number, true/false, or JSON list or object is sent as that type unless the parameter takes text. "
+    "A JSON list or object still goes out parsed for a chat parameter that also takes one, like tool_choice. "
     "Digits with a leading zero, like 0042, stay text, "
     """and so does any value in JSON quotes, like -p guardrailVersion='"1"'"""
 )
+_ADD_PARAM_HELP: Final = f"-p model=<provider>/<model>, the upstream model, is required. {_PARAM_HELP}"
 
 
-_JSON: Final = TypeAdapter[JsonValue](JsonValue)
+FiniteJsonValue = TypeAliasType(
+    "FiniteJsonValue",
+    "list[FiniteJsonValue] | dict[str, FiniteJsonValue] | str | bool | int | Annotated[float, AllowInfNan(False)] | None",
+)
+_JSON: Final = TypeAdapter[JsonValue](FiniteJsonValue)
 
 
 def _json_container(value: str) -> JsonValue | None:
@@ -363,11 +369,18 @@ def _json_container(value: str) -> JsonValue | None:
         return None
 
 
-def _container_or_text(annotation: object, value: str) -> JsonValue:
-    if annotation is str or str in get_args(annotation):
-        return value
+def _container_or_text(value: str) -> JsonValue:
     container: Final = _json_container(value)
     return value if container is None else container
+
+
+def _admits_text(annotation: object) -> bool:
+    return annotation is str or str in get_args(annotation)
+
+
+def _takes_only_text(annotation: object) -> bool:
+    kinds: Final = frozenset[object](get_args(annotation)) - {type(None)}
+    return kinds <= {str} if kinds else annotation is str
 
 
 def _undeclared_value(value: str) -> JsonValue:
@@ -377,8 +390,7 @@ def _undeclared_value(value: str) -> JsonValue:
         return int(value)
     if _DECIMAL.fullmatch(value):
         return float(value)
-    container: Final = _json_container(value)
-    return value if container is None else container
+    return _container_or_text(value)
 
 
 def _typed_param_value(name: str, value: str) -> JsonValue:
@@ -391,14 +403,14 @@ def _typed_param_value(name: str, value: str) -> JsonValue:
 
     declared: Final = updateLiteLLMParams.model_fields.get(name)
     if declared is not None:
-        return _container_or_text(declared.annotation, value)
+        return value if _admits_text(declared.annotation) else _container_or_text(value)
     chat_params: Final = _chat_params()
     if name not in chat_params:
         return _undeclared_value(value)
     annotation: Final = chat_params[name]
     kind: Final = _scalar_type(annotation)
     if kind is None:
-        return _container_or_text(annotation, value)
+        return value if _takes_only_text(annotation) else _container_or_text(value)
     try:
         return _scalar_adapter(kind).validate_python(value)
     except ValidationError:
@@ -415,7 +427,7 @@ def _typed_params(param: tuple[str, ...]) -> Mapping[str, JsonValue]:
     "--param",
     "-p",
     multiple=True,
-    help=_PARAM_HELP,
+    help=_ADD_PARAM_HELP,
 )
 @click.option(
     "--info",

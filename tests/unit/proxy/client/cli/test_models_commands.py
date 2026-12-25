@@ -615,3 +615,67 @@ def test_models_update_refuses_a_chat_param_value_of_the_wrong_type(mock_client,
     assert result.exit_code == 2, result.output
     assert f"--param temperature={value} is not a valid value for temperature" in result.output
     mock_client.return_value.models.update.assert_not_called()
+
+
+_TOOL_CHOICE: Final = {"type": "function", "function": {"name": "get_weather"}}
+
+
+@pytest.mark.parametrize(
+    ("command", "sender"),
+    [
+        (["add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol"], "new"),
+        (["update", "model-123"], "update"),
+    ],
+)
+def test_models_json_params_go_out_parsed_unless_the_param_takes_only_text_or_is_an_encrypted_credential(
+    mock_client, cli_runner, command, sender
+):
+    getattr(mock_client.return_value.models, sender).return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        [
+            "models",
+            *command,
+            "-p",
+            f"tool_choice={json.dumps(_TOOL_CHOICE)}",
+            "-p",
+            'stop=["END"]',
+            "-p",
+            'user={"id": 1}',
+            "-p",
+            'vertex_credentials={"type": "service_account"}',
+            "-p",
+            'api_key={"secret_name": "openai"}',
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = getattr(mock_client.return_value.models, sender).call_args.kwargs["model_params"]
+    assert {name: value for name, value in sent.items() if name != "model"} == {
+        "tool_choice": _TOOL_CHOICE,
+        "stop": ["END"],
+        "user": '{"id": 1}',
+        "vertex_credentials": '{"type": "service_account"}',
+        "api_key": '{"secret_name": "openai"}',
+    }
+
+
+@pytest.mark.parametrize("value", ['{"a": NaN}', "[Infinity]", "[1e400]"])
+def test_models_add_sends_a_json_value_holding_a_non_finite_number_as_text(mock_client, cli_runner, value):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", f"custom={value}"]
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = mock_client.return_value.models.new.call_args.kwargs["model_params"]
+    assert json.loads(json.dumps(sent, allow_nan=False)) == {"model": "openai/gpt-6.1-sol", "custom": value}
+
+
+def test_models_add_help_says_the_upstream_model_param_is_required(cli_runner):
+    result = cli_runner.invoke(cli, ["models", "add", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "-p model=<provider>/<model>" in " ".join(result.output.split())

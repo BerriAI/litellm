@@ -156,7 +156,7 @@ lite models update <model-id> [options]
 
 Options:
 
-- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). A value that reads as a number, as `true` or `false`, or as a JSON list or object is sent as that type, so `-p temperature=0.7` and `-p top_k=40` store numbers and `-p tags='["prod"]'` stores a list. A parameter that takes text, such as `user`, `stop`, or `vertex_ai_project`, keeps the text you typed, and so do digits with a leading zero, such as `-p aws_account_id=012345678901`. To send text that looks like a number for any other parameter, wrap the value in JSON quotes, like `-p guardrailVersion='"1"'`
+- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). A value that reads as a number, as `true` or `false`, or as a JSON list or object is sent as that type, so `-p temperature=0.7` and `-p top_k=40` store numbers and `-p tags='["prod"]'` stores a list. A parameter that takes text, such as `user`, `stop`, or `vertex_ai_project`, keeps a number or `true` you typed as text, and so do digits with a leading zero, such as `-p aws_account_id=012345678901`. A JSON list or object stays text only for a parameter that takes nothing else, like `user`, or for a router setting that also takes text, like `vertex_credentials` or `api_key`, since the proxy encrypts only text values. So `-p stop='["END"]'` and `-p tool_choice='{"type": "function", "function": {"name": "get_weather"}}'` go out parsed. To send text that looks like a number for any other parameter, wrap the value in JSON quotes, like `-p guardrailVersion='"1"'`
 - `--info`, `-i`: Model info in key=value format (can be specified multiple times). An `id` here has to match `<model-id>`
 
 #### Import Models
