@@ -2877,7 +2877,9 @@ async def _bridged_count(
     import litellm.proxy.proxy_server as proxy_server
 
     monkeypatch.setattr(
-        proxy_server, "llm_router", Router(model_list=[{"model_name": "role-count", "litellm_params": dict(litellm_params)}])
+        proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "role-count", "litellm_params": dict(litellm_params)}]),
     )
     monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)

@@ -18030,9 +18030,7 @@ async def _count_request_tokens(
         if messages is not None and messages_format == "anthropic"
         else None
     )
-    sent_messages: Final = _counted_request_messages(
-        messages, messages_format, count_deployment, route, request.model
-    )
+    sent_messages: Final = _counted_request_messages(messages, messages_format, count_deployment, route, request.model)
     continues_conversation: Final = bool(_responses_routing_kwargs(responses_request).get("previous_response_id"))
     readable_messages: Final = (
         None
