@@ -1724,7 +1724,7 @@ class LiteLLM_Proxy_MCP_Handler:
     @staticmethod
     def round_cache_controls(params: Mapping[str, object]) -> Mapping[str, Mapping[str, object]]:
         """A keyed request's rounds skip the response cache, so only the client's own call reads and writes its key."""
-        if "cache_key" not in params:
+        if params.get("cache_key") is None:
             return MappingProxyType({})
         caller_cache: Final = params.get("cache")
         return MappingProxyType(
@@ -1745,6 +1745,14 @@ class LiteLLM_Proxy_MCP_Handler:
                 **LiteLLM_Proxy_MCP_Handler.round_cache_controls(params),
             }
         )
+
+    @staticmethod
+    def streamed_first_round_params(params: Mapping[str, _V]) -> Mapping[str, _V | str]:
+        """A streamed client call never stores its answer, so its first round caches under a key of its own."""
+        caller_key: Final = params.get("cache_key")
+        if caller_key is None:
+            return params
+        return MappingProxyType({**params, "cache_key": f"{caller_key}:mcp-streamed-first-round"})
 
     @staticmethod
     def prepare_follow_up_call_params(

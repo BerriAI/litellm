@@ -3775,7 +3775,9 @@ def _echo_tool_served_by(execute: AsyncMock) -> Iterator[None]:
         yield
 
 
-async def _keyed_echo_response(cache_key: str | None, stream: bool) -> ResponsesAPIResponse:
+async def _keyed_echo_response(
+    cache_key: str | None, stream: bool, send_null_key: bool = False
+) -> ResponsesAPIResponse:
     response: Final = await litellm.aresponses(
         model="openai/gpt-5.6",
         input="Call echo with PING",
@@ -3783,7 +3785,7 @@ async def _keyed_echo_response(cache_key: str | None, stream: bool) -> Responses
         api_key="sk-mcp-rounds",
         api_base="https://mcp-rounds.example.com/v1",
         stream=stream,
-        **({} if cache_key is None else {"cache_key": cache_key}),
+        **({"cache_key": cache_key} if cache_key is not None or send_null_key else {}),
     )
     final: Final = _final_response(await _drain(response)) if stream else response
     assert isinstance(final, ResponsesAPIResponse)
@@ -3928,4 +3930,43 @@ async def test_a_keyed_streamed_request_leaves_no_round_behind_its_key(
     assert (streamed.output_text, unstreamed.output_text) == ("PING", "second caller"), (
         "The streamed round's tool call must not sit under the caller's key"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_streamed_request_the_model_answers_directly_is_served_from_the_cache_on_repeat(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    response_cache: litellm.Cache,
+    echo_tool_run_after_the_round_is_cached: AsyncMock,
+    cache_writes_settled: Callable[[], Awaitable[None]],
+) -> None:
+    upstream: Final = _serve_responses(respx_mock, monkeypatch, (_streamed(_answer_round("only answer")),))
+    caller_key: Final = f"caller-{uuid.uuid4().hex}"
+
+    with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
+        first: Final = await _keyed_echo_response(caller_key, stream=True)
+        await cache_writes_settled()
+        repeat: Final = await _keyed_echo_response(caller_key, stream=True)
+
+    assert (first.output_text, repeat.output_text) == ("only answer", "only answer")
+    assert upstream.call_count == 1, "The repeat under the same cache_key must come from the cache"
+
+
+@pytest.mark.asyncio
+async def test_a_null_cache_key_reuses_a_keyless_requests_streamed_first_round(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    response_cache: litellm.Cache,
+    echo_tool_run_after_the_round_is_cached: AsyncMock,
+    cache_writes_settled: Callable[[], Awaitable[None]],
+) -> None:
+    upstream: Final = _serve_responses(respx_mock, monkeypatch, (_streamed(_answer_round("only answer")),))
+
+    with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
+        keyless: Final = await _keyed_echo_response(None, stream=True)
+        await cache_writes_settled()
+        null_key: Final = await _keyed_echo_response(None, stream=True, send_null_key=True)
+
+    assert (keyless.output_text, null_key.output_text) == ("only answer", "only answer")
+    assert upstream.call_count == 1, "A null cache_key must behave like no key"
 

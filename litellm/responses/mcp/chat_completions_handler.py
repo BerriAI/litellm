@@ -214,7 +214,7 @@ async def acompletion_with_mcp(
 
     if stream:
         # Streaming mode: make initial call with streaming, collect chunks, detect tool calls
-        initial_call_args = dict(round_call_args)
+        initial_call_args = dict(LiteLLM_Proxy_MCP_Handler.streamed_first_round_params(base_call_args))
         initial_call_args["stream"] = True
         if mock_tool_calls is not None:
             initial_call_args["mock_tool_calls"] = mock_tool_calls
