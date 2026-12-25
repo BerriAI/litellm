@@ -5045,6 +5045,37 @@ async def test_health_endpoint_probes_only_the_access_groups_deployments_of_a_sh
     assert probed == {"id-mini-premium"}
 
 
+def _caller_held_to(scope: tuple[str, ...], key_models: Sequence[str] = ()) -> UserAPIKeyAuth:
+    caller: Final = UserAPIKeyAuth(api_key="hashed-test-key", models=list(key_models))
+    caller.apply_object_model_scopes((scope,))
+    return caller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "expected"),
+    [
+        pytest.param(_caller_held_to(("premium",)), {"id-mini-premium"}, id="owner-limited-to-a-group"),
+        pytest.param(
+            _caller_held_to(("premium",), key_models=["gpt-5.4-mini"]),
+            {"id-mini-premium"},
+            id="team-limited-to-a-group-under-a-key-naming-the-model",
+        ),
+        pytest.param(
+            _caller_held_to(("premium", "gpt-5.4-mini")),
+            {"id-mini-premium", "id-mini-standard"},
+            id="limit-naming-the-model",
+        ),
+    ],
+)
+async def test_health_endpoint_probes_only_the_deployments_the_callers_model_limits_reach(
+    caller: UserAPIKeyAuth, expected: set[str]
+) -> None:
+    probed: Final = await _live_probed_model_ids(_ACCESS_GROUP_SPLIT_MODEL_LIST, caller, model="gpt-5.4-mini")
+
+    assert probed == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("direct_grant", ["gpt-5.4-mini", "*", "all-proxy-models"])
 async def test_health_endpoint_probes_every_deployment_of_a_name_the_key_also_holds_directly(direct_grant: str) -> None:

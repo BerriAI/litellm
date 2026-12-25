@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from litellm.router_api import RouterRegistry
 
 _NAMES: Final = TypeAdapter(tuple[object, ...])
+MODEL_ACCESS_DENIED_TYPE: Final = "key_model_access_denied"
 _SCOPES: Final = TypeAdapter(tuple[tuple[str, ...], ...])
 
 
@@ -174,6 +175,7 @@ def selection_refusal(step: Mapping[str, object], model: str, request: Mapping[s
             model=named,
             llm_provider="",
             response=httpx.Response(status_code=403, request=httpx.Request("POST", "https://litellm.invalid")),
+            body={"type": MODEL_ACCESS_DENIED_TYPE, "param": "model"},
         )
     if kind == "reserved":
         return litellm_exceptions.BadRequestError(
@@ -186,3 +188,10 @@ def selection_refusal(step: Mapping[str, object], model: str, request: Mapping[s
     if kind == "non_numeric_weight":
         return TypeError(f"Deployment {step.get('error_detail')} must be numeric")
     return None
+
+
+def is_model_access_refusal(error: BaseException) -> bool:
+    """A pick the caller's model limits refused: no fallback entry would change it, so it names none."""
+    import litellm.exceptions as litellm_exceptions
+
+    return isinstance(error, litellm_exceptions.PermissionDeniedError) and error.type == MODEL_ACCESS_DENIED_TYPE

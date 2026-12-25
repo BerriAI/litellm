@@ -4985,14 +4985,8 @@ async def test_centralized_common_checks_carry_the_model_lists_routing_narrows_b
     }
 
 
-async def _routed_after_centralized_checks(user_api_key_cache: UserApiKeyCache, token: UserAPIKeyAuth) -> set[str]:
-    """The deployments ``gpub`` routes to for ``token`` once the centralized checks admitted it, one of them in G."""
-    from starlette.datastructures import URL
-
-    import litellm.proxy.proxy_server as _proxy_server_mod
-    from litellm.proxy.utils import ProxyLogging
-
-    router: Final = litellm.Router(
+def _grouped_gpub_router() -> litellm.Router:
+    return litellm.Router(
         model_list=[
             {"model_name": "gpub", "litellm_params": {"model": "openai/gpt-6.3-astra"}, "model_info": {"id": "open"}},
             {
@@ -5002,6 +4996,20 @@ async def _routed_after_centralized_checks(user_api_key_cache: UserApiKeyCache, 
             },
         ]
     )
+
+
+async def _run_centralized_checks(
+    user_api_key_cache: UserApiKeyCache,
+    token: UserAPIKeyAuth,
+    router: litellm.Router,
+    route: str,
+    request_data: dict[str, object],
+) -> None:
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from litellm.proxy.utils import ProxyLogging
+
     attrs: Final = {
         **_proxy_attrs_for_centralized_checks(),
         "general_settings": {"disable_budget_reservation": True},
@@ -5013,24 +5021,67 @@ async def _routed_after_centralized_checks(user_api_key_cache: UserApiKeyCache, 
         "proxy_logging_obj": ProxyLogging(user_api_key_cache=user_api_key_cache),
     }
     originals: Final = {attribute: getattr(_proxy_server_mod, attribute, None) for attribute in attrs}
-    request: Final = Request(scope={"type": "http", "path_params": {}, "headers": []})
-    request._url = URL(url="/v1/chat/completions")
+    request: Final = Request(scope={"type": "http", "path_params": {}, "headers": [], "query_string": b""})
+    request._url = URL(url=route)
     try:
         for attribute, value in attrs.items():
             setattr(_proxy_server_mod, attribute, value)
         await run_centralized_common_checks(
-            user_api_key_auth_obj=token,
-            request=request,
-            request_data={"model": "gpub", "messages": [{"role": "user", "content": "hi"}]},
-            route="/v1/chat/completions",
+            user_api_key_auth_obj=token, request=request, request_data=request_data, route=route
         )
     finally:
         for attribute, value in originals.items():
             setattr(_proxy_server_mod, attribute, value)
+
+
+async def _routed_after_centralized_checks(user_api_key_cache: UserApiKeyCache, token: UserAPIKeyAuth) -> set[str]:
+    """The deployments ``gpub`` routes to for ``token`` once the centralized checks admitted it, one of them in G."""
+    router: Final = _grouped_gpub_router()
+    await _run_centralized_checks(
+        user_api_key_cache,
+        token,
+        router,
+        "/v1/chat/completions",
+        {"model": "gpub", "messages": [{"role": "user", "content": "hi"}]},
+    )
     healthy: Final = await router.select(
         "gpub", {"model": "gpub", "metadata": {"user_api_key_auth": token}}, kind="healthy"
     )
     return {deployment["model_info"]["id"] for deployment in healthy}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "key_models"),
+    [
+        pytest.param(None, [], id="personal-key-whose-owner-is-limited"),
+        pytest.param("t1", ["gpub"], id="team-key-naming-the-model"),
+    ],
+)
+async def test_a_request_naming_no_model_still_carries_the_team_and_owner_lists(
+    team_id: str | None, key_models: list[str]
+) -> None:
+    user_api_key_cache: Final = UserApiKeyCache()
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team("t1"),
+        value=LiteLLM_TeamTableCachedObj(team_id="t1", models=["G"]),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team_membership_reservation(user_id="u1", team_id="t1"),
+        value=LiteLLM_TeamMembership(user_id="u1", team_id="t1"),
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(user_id="u1", models=["G"] if team_id is None else []),
+        model_type=LiteLLM_UserTable,
+    )
+    token: Final = UserAPIKeyAuth(api_key="sk-test", token="hashed", models=key_models, team_id=team_id, user_id="u1")
+
+    await _run_centralized_checks(user_api_key_cache, token, _grouped_gpub_router(), "/health", {})
+
+    assert {frozenset(scope) for scope in token.model_scopes} == {frozenset({"G"})}
 
 
 @pytest.mark.asyncio

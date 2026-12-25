@@ -185,6 +185,7 @@ from litellm.router_rust.routing_stores import (
 )
 from litellm.router_rust.steps.access import (
     caller_fields,
+    is_model_access_refusal,
     pinned_deployment_wildcard_grant,
     selection_refusal,
 )
@@ -6668,7 +6669,7 @@ class _Driver:
     def _explanation(self, primary: BaseException, model: str, failed_hop: BaseException | None = None) -> str:
         """What ``async_function_with_fallbacks_common_utils`` appends to the error it re-raises
         under ``expose_router_debug_in_errors``, from the resolved settings and what the call did."""
-        if _answered_without_an_image(primary):
+        if _answered_without_an_image(primary) or is_model_access_refusal(primary):
             return ""
         import litellm.exceptions as litellm_exceptions
         from litellm.router_utils.fallback_event_handlers import (

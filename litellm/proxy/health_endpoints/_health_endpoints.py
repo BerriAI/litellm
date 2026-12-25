@@ -9,7 +9,7 @@ import traceback
 from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from itertools import chain, groupby
+from itertools import chain, groupby, product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict
 
@@ -1352,6 +1352,52 @@ def _access_group_grants(llm_model_list: Sequence[object], user_api_key_dict: Us
     return _AccessGroupGrants(granted, _ids_of(in_granted_groups))
 
 
+_EVERY_MODEL: Final = frozenset({"*", SpecialModelNames.all_proxy_models.value})
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopeLimits:
+    """The model lists routing holds the caller to besides the key's and team's, read as routing reads them: a list
+    naming one of a deployment's names (or reaching it by a pattern) reaches it, and one granting some of its model's
+    access groups keeps only the deployments in them."""
+
+    scopes: tuple[frozenset[str], ...]
+    groups_by_name: Mapping[str, frozenset[str]]
+
+    def reach(self, deployment: object, team_id: str | None) -> bool:
+        model_id: Final = _deployment_id(deployment)
+        names: Final = _names_caller_may_request(deployment, team_id) | frozenset(
+            () if model_id is None else (model_id,)
+        )
+        return all(self._reaches(scope, names, _access_groups_of(deployment)) for scope in self.scopes)
+
+    def _reaches(self, scope: frozenset[str], names: frozenset[str], own_groups: frozenset[str]) -> bool:
+        if not scope or not scope.isdisjoint(names | _EVERY_MODEL):
+            return True
+        if any(model_matches_any_wildcard_pattern_in_list(name, tuple(scope)) for name in names):
+            return True
+        model_groups: Final = frozenset[str]().union(*(self.groups_by_name.get(name, frozenset()) for name in names))
+        granted: Final = scope & model_groups
+        return not granted or not own_groups.isdisjoint(granted)
+
+
+def _scope_limits(
+    llm_model_list: Sequence[object], user_api_key_dict: UserAPIKeyAuth, team_id: str | None
+) -> _ScopeLimits:
+    pairs: Final = sorted(
+        chain.from_iterable(
+            product(_names_caller_may_request(deployment, team_id), _access_groups_of(deployment))
+            for deployment in llm_model_list
+        )
+    )
+    return _ScopeLimits(
+        tuple(frozenset(scope) for scope in user_api_key_dict.model_scopes),
+        MappingProxyType(
+            {name: frozenset(group for _, group in named) for name, named in groupby(pairs, key=lambda pair: pair[0])}
+        ),
+    )
+
+
 def _ids_serving_group(
     group: str,
     ids_by_name: Mapping[str, frozenset[str]],
@@ -1457,9 +1503,16 @@ async def _deployments_key_may_reach(
         llm_router,
     )
     id_groups: Final = frozenset(_served_group(model_id, aliases, llm_router) for model_id in admitted_ids)
-    return _ReachableDeployments(
-        reached_ids | _ids_serving(id_groups, ids_by_name, user_api_key_dict, llm_router, access_group_grants), groups
+    served_ids: Final = reached_ids | _ids_serving(
+        id_groups, ids_by_name, user_api_key_dict, llm_router, access_group_grants
     )
+    limits: Final = _scope_limits(llm_model_list, user_api_key_dict, user_api_key_dict.team_id)
+    within_limits: Final = _ids_of(
+        deployment
+        for deployment in llm_model_list
+        if _deployment_id(deployment) in served_ids and limits.reach(deployment, user_api_key_dict.team_id)
+    )
+    return _ReachableDeployments(within_limits, groups)
 
 
 def _model_param_target(
@@ -1714,7 +1767,9 @@ async def health_endpoint(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"error": "Model list not initialized"},
             )
-        restrict_to_allowed_models: Final = not is_admin or not _key_models_unrestricted(user_api_key_dict)
+        restrict_to_allowed_models: Final = (
+            not is_admin or not _key_models_unrestricted(user_api_key_dict) or bool(user_api_key_dict.model_scopes)
+        )
         aliases: Final = await _caller_aliases(user_api_key_dict) if restrict_to_allowed_models else None
         reachable: Final = (
             await _deployments_key_may_reach(

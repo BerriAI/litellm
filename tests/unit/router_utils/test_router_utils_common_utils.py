@@ -614,8 +614,9 @@ async def test_an_auth_object_carrying_only_key_models_still_routes_by_them() ->
     assert [deployment["model_info"]["id"] for deployment in healthy] == ["grouped"]
 
 
-def _disjoint_groups_router() -> Router:
+def _disjoint_groups_router(fallbacks: list[dict[str, list[str]]] | None = None) -> Router:
     return Router(
+        fallbacks=fallbacks,
         model_list=[
             {
                 "model_name": "inter",
@@ -646,8 +647,23 @@ async def test_model_limits_sharing_no_deployment_of_the_model_refuse_with_a_mod
         )
 
     assert refused.value.status_code == 403
+    assert (refused.value.type, refused.value.param) == ("key_model_access_denied", "model")
     assert "model limits" in refused.value.message
     assert "'inter'" in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_a_model_limits_refusal_names_no_fallback_to_configure() -> None:
+    router: Final = _disjoint_groups_router(fallbacks=[{"solo": ["inter"]}])
+
+    with pytest.raises(litellm.PermissionDeniedError) as refused:
+        await router.acompletion(
+            model="inter",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"user_api_key_auth": _auth_held_to(("G",), key_models=["H"])},
+        )
+
+    assert "fallback" not in refused.value.message.lower()
 
 
 @pytest.mark.asyncio

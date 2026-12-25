@@ -1548,6 +1548,8 @@ async def common_checks(
                 _model, team_object, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
             )
             if _model and team_object
+            else await team_list_scope(team_object, prisma_client, user_api_key_cache, proxy_logging_obj)
+            if team_object
             else ()
         )
 
@@ -1733,13 +1735,16 @@ async def common_checks(
 
         valid_token.apply_object_model_scopes(
             _non_empty_scopes(
-                team_scope,
-                member_scope,
+                *(() if personal_key_team_model_access_applies(valid_token) else (team_scope, member_scope)),
                 personal_key_scope,
                 *agent_scopes,
                 tuple(end_user_object.models) if end_user_object is not None else (),
                 tuple(project_object.models) if project_object is not None else (),
-                user_models(user_object) if user_limit_applies and user_object is not None else (),
+                (
+                    user_models(user_object)
+                    if user_object is not None and user_model_limit_applies(valid_token, team_object)
+                    else ()
+                ),
             )
         )
 
