@@ -114,6 +114,7 @@ IGNORE_FUNCTIONS = [
     "_redact_agent_params_tree",  # max depth set (default 10), same shape as _redact_sensitive_litellm_params.
     "_stored_unless_changed",  # DEFAULT_MAX_RECURSE_DEPTH bound, mirrors get_masked_values on the guardrail write side.
     "_with_secrets_replaced",  # DEFAULT_MAX_RECURSE_DEPTH bound, walks a search tool's nested litellm_params for secrets.
+    "_with_secret_replaced",  # DEFAULT_MAX_RECURSE_DEPTH bound, the per-value half of _with_secrets_replaced.
     "_with_each_string",  # DEFAULT_MAX_RECURSE_DEPTH bound, encrypts or decrypts a search tool's nested string values.
     "_restore_redacted_nested_value",  # max depth set (default 10), mirrors _redact_agent_params_tree on the write side.
     "_unqualified",  # bounded by the qualifier depth of a static TypedDict annotation (Annotated, Required/NotRequired, ReadOnly around one type, no cycles possible).

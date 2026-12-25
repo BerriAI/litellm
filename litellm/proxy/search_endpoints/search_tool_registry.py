@@ -11,7 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
@@ -76,9 +76,12 @@ def _stored_litellm_params(row: SearchToolRecord) -> Mapping[str, object] | None
 
 def _with_each_string(value: object, transform: Callable[[object], object], depth: int = 0) -> object:
     nested: Final = as_str_mapping(value)
-    if nested is None or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+    items: Final = as_object_list(value)
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH or (nested is None and items is None):
         return transform(value)
-    return {key: _with_each_string(inner, transform, depth + 1) for key, inner in nested.items()}
+    if nested is not None:
+        return {key: _with_each_string(inner, transform, depth + 1) for key, inner in nested.items()}
+    return [_with_each_string(item, transform, depth + 1) for item in items or ()]
 
 
 def _encrypted_search_tool_value(value: object) -> object:
@@ -93,7 +96,7 @@ def _encrypted_search_tool_value(value: object) -> object:
 
 
 def encrypt_search_tool_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
-    """Encrypt every string value of a search tool's litellm_params for storage, nested dict values included."""
+    """Encrypt every string value of a search tool's litellm_params for storage, nested dicts and lists included."""
     return {key: _with_each_string(value, _encrypted_search_tool_value) for key, value in litellm_params.items()}
 
 

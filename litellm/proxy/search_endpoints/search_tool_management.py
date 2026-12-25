@@ -14,7 +14,7 @@ from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, UI_SESSION_TOKEN_TEAM_ID
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.proxy._types import (
     LiteLLM_TeamTable,
     LitellmUserRoles,
@@ -65,25 +65,34 @@ def _with_secrets_replaced(
     params: Mapping[str, object],
     replace: Callable[[SecretPath, object], object],
     path: SecretPath = (),
+    inside_secret: bool = False,
 ) -> Mapping[str, object]:
     from litellm.litellm_core_utils.litellm_logging import has_sensitive_keyword
 
     return {
-        key: (
-            replace((*path, key), value)
-            if has_sensitive_keyword(key)
-            else _with_secrets_replaced(nested, replace, (*path, key))
-            if (nested := as_str_mapping(value)) is not None and len(path) < DEFAULT_MAX_RECURSE_DEPTH
-            else value
-        )
+        key: _with_secret_replaced((*path, key), value, replace, inside_secret or has_sensitive_keyword(key))
         for key, value in params.items()
     }
 
 
-def _masked_secret(path: SecretPath, value: object) -> object:
+def _with_secret_replaced(
+    path: SecretPath, value: object, replace: Callable[[SecretPath, object], object], is_secret: bool
+) -> object:
+    nested: Final = as_str_mapping(value)
+    if nested is not None and len(path) < DEFAULT_MAX_RECURSE_DEPTH:
+        return _with_secrets_replaced(nested, replace, path, is_secret)
+    return replace(path, value) if is_secret else value
+
+
+def _masked_secret(_path: SecretPath, value: object) -> object:
     from litellm.litellm_core_utils.litellm_logging import get_masked_values
 
-    return get_masked_values({path[-1]: value}, unmasked_length=4, number_of_asterisks=4)[path[-1]]
+    items: Final = as_object_list(value)
+    return (
+        get_masked_values({"secret": value}, unmasked_length=4, number_of_asterisks=4)["secret"]
+        if items is None
+        else [get_masked_values({"secret": item}, unmasked_length=4, number_of_asterisks=4)["secret"] for item in items]
+    )
 
 
 def _shown_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:

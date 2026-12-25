@@ -1848,19 +1848,39 @@ async def test_an_edit_of_a_setting_that_does_not_move_the_keys_keeps_the_stored
 async def test_nested_secrets_are_masked_where_shown_encrypted_at_rest_and_kept_across_a_dashboard_edit(salt_key):
     authorization: Final = " ".join(("Bearer", _generated("header")))
     client_secret: Final = _generated("client")
+    private_key: Final = _generated("private")
+    tokens: Final = [_generated("first"), _generated("second")]
     sent_params: Final = {
         "search_provider": "tavily",
         "api_key": _generated("tvly"),
         "extra_headers": {"Authorization": authorization, "x-search-team": "research"},
-        "extra_body": {"auth": {"client_secret": client_secret, "audience": "search"}},
+        "extra_body": {
+            "auth": {"client_secret": client_secret, "audience": "search"},
+            "credentials": {"client_id": "search-app", "private_key": private_key},
+        },
+        "session_tokens": tokens,
     }
 
-    outcome: Final = _create_then_edit(sent_params, lambda listed: listed)
+    def edit_client_id(listed: dict[str, object]) -> dict[str, object]:
+        extra_body: Final = listed["extra_body"]
+        assert isinstance(extra_body, dict)
+        return {**listed, "extra_body": {**extra_body, "credentials": {**extra_body["credentials"], "client_id": "new-app"}}}
+
+    outcome: Final = _create_then_edit(sent_params, edit_client_id)
 
     assert outcome.shown_params["extra_headers"] == {"Authorization": _masked(authorization), "x-search-team": "research"}
-    assert outcome.shown_params["extra_body"] == {"auth": {"client_secret": _masked(client_secret), "audience": "search"}}
-    assert (outcome.edit_status, outcome.loaded_params) == (200, sent_params)
-    assert [secret for secret in (authorization, client_secret) if secret in json.dumps(outcome.stored_params)] == []
+    assert outcome.shown_params["extra_body"] == {
+        "auth": {"client_secret": _masked(client_secret), "audience": "search"},
+        "credentials": {"client_id": _masked("search-app"), "private_key": _masked(private_key)},
+    }
+    assert outcome.shown_params["session_tokens"] == [_masked(token) for token in tokens]
+    assert outcome.edit_status == 200
+    assert outcome.loaded_params == {
+        **sent_params,
+        "extra_body": {**sent_params["extra_body"], "credentials": {"client_id": "new-app", "private_key": private_key}},
+    }
+    secrets_sent: Final = (authorization, client_secret, private_key, *tokens)
+    assert [secret for secret in secrets_sent if secret in json.dumps(outcome.stored_params)] == []
 
 
 def test_test_connection_on_a_proxy_search_tool_calls_the_downstream_tool_it_names(

@@ -1,5 +1,6 @@
 import datetime
 import json
+import secrets
 from collections.abc import Mapping
 from typing import Final
 
@@ -9,6 +10,7 @@ import respx
 
 import litellm
 from litellm.cost.search.calculator import search_provider_cost_per_query
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import Logging
 
@@ -718,3 +720,39 @@ def test_exa_estimate_uses_the_catalog_surcharges_for_deep_search(monkeypatch: p
     assert search_provider_cost_per_query(
         "exa_ai/search", "exa_ai", optional_params={"type": "deep", "max_results": 12, "contents": {"summary": {}}}
     ) == pytest.approx((base + 2 * 0.002 + 12 * 0.003, 0))
+
+
+class _PreCallRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.optional_params: list[object] = []  # mutable-ok: test recorder of hook calls
+
+    def log_pre_api_call(self, model, messages, kwargs) -> None:
+        self.optional_params.append(kwargs.get("optional_params"))
+
+
+def test_a_search_tools_aws_keys_sign_the_request_but_never_reach_logging_callbacks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway: Final = "https://web.gateway.bedrock-agentcore.us-west-2.amazonaws.com/mcp"
+    access_key_id: Final = "-".join(("access", secrets.token_hex(8)))
+    secret_access_key: Final = "-".join(("secret", secrets.token_hex(16)))
+    route: Final = respx_mock.post(gateway).respond(
+        json={"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "[]"}]}}
+    )
+    recorder: Final = _PreCallRecorder()
+    monkeypatch.delenv("AGENTCORE_GATEWAY_TOKEN", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    litellm.search(
+        query="litellm budgets",
+        search_provider="agentcore",
+        api_base=gateway,
+        aws_region_name="us-west-2",
+        aws_access_key_id=access_key_id,
+        aws_secret_access_key=secret_access_key,
+    )
+
+    assert f"Credential={access_key_id}/" in route.calls.last.request.headers["authorization"]
+    logged: Final = json.dumps(recorder.optional_params, default=str)
+    assert (logged.count("us-west-2"), access_key_id in logged, secret_access_key in logged) == (1, False, False)

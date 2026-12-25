@@ -9,9 +9,14 @@ describe("search tool types", () => {
     expectTypeOf<SearchToolLiteLLMParams>().toEqualTypeOf<components["schemas"]["SearchToolLiteLLMParams"]>();
   });
 
-  test("a param the backend has not declared does not type-check", () => {
-    // @ts-expect-error search_engine_id type-checks only once litellm/types/search.py declares it
-    const params: SearchToolLiteLLMParams = { search_provider: "google_pse", search_engine_id: "cx-123" };
+  test("a provider-specific param type-checks next to the declared ones", () => {
+    const params: SearchToolLiteLLMParams = { search_provider: "agentcore", aws_region_name: "us-west-2" };
+    expectTypeOf(params).toExtend<{ search_provider: string }>();
+  });
+
+  test("a declared param still has to carry its declared type", () => {
+    // @ts-expect-error timeout is a number of seconds, not a string
+    const params: SearchToolLiteLLMParams = { search_provider: "tavily", timeout: "fast" };
     expectTypeOf(params).toExtend<{ search_provider: string }>();
   });
 
