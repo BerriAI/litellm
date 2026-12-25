@@ -28733,6 +28733,7 @@ export interface components {
         };
         /** AdminNewMCPServerRequest */
         AdminNewMCPServerRequest: {
+            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -45509,6 +45510,7 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
+            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -57208,6 +57210,7 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
+            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -100881,7 +100884,10 @@ export interface operations {
     };
     list_guardrails_v2_v2_guardrails_list_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description List only the guardrails that run for you, leaving out those you can only read */
+                usable_only?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -100895,6 +100901,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListGuardrailsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

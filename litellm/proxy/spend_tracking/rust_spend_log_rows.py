@@ -29,7 +29,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import COMBINED_USAGE_BILLING_KWARGS, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.ptu_pricing import AZURE_SPILLOVER_FROM_HEADER, AZURE_SPILLOVER_HEADER
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS, spend_row_litellm_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_json_structure
@@ -272,7 +272,7 @@ def _usage(
 
 def _final_usage(kwargs: Mapping[str, object], usage: Mapping[str, object]) -> Mapping[str, object]:
     combined: Final = kwargs.get("combined_usage_object")
-    replaced: Final = not usage or "continued_partial_usage" in kwargs or "failed_attempts_billed_on_success" in kwargs
+    replaced: Final = not usage or not COMBINED_USAGE_BILLING_KWARGS.isdisjoint(kwargs)
     if replaced and isinstance(combined, litellm.Usage):
         return combined.model_dump()
     return usage

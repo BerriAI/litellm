@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
+    only,
     without,
 )
 from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
@@ -1675,20 +1676,61 @@ def _opts_out_of_storage(
     return as_dict(sent.get("extra_body")).get("store", sent.get("store")) is False
 
 
+def _mirror_safe_headers(headers: object) -> dict[str, str]:  # mutable-ok: a fresh dict of request headers
+    return {
+        name.lower(): value
+        for name, value in as_dict(headers).items()
+        if name.lower() in _GENERIC_MIRROR_SAFE_HEADERS and isinstance(value, str)
+    }
+
+
+def _mirror_provider_specific_header(scoped: object) -> tuple[Mapping[str, object], ...]:
+    single: Final = as_dict(scoped)
+    try:
+        entries: Final[tuple[object, ...]] = (single,) if single else _SILENT_TOOL_LIST_ADAPTER.validate_python(scoped)
+    except ValidationError:
+        return ()
+    return tuple(
+        {**as_dict(entry), "extra_headers": safe_headers}
+        for entry in entries
+        if (safe_headers := _mirror_safe_headers(as_dict(entry).get("extra_headers")))
+    )
+
+
+def _mirror_logged_request(proxy_server_request: object) -> Mapping[str, object]:
+    """The parts of the caller's request that spend logs and request tags read, without its credentials."""
+    import litellm
+
+    logged_headers: Final = _GENERIC_MIRROR_SAFE_HEADERS.union(
+        ("user-agent",), (name.lower() for name in litellm.extra_spend_tag_headers or ())
+    )
+    request: Final = as_dict(proxy_server_request)
+    headers: Final = {
+        name: value for name, value in as_dict(request.get("headers")).items() if name.lower() in logged_headers
+    }
+    return {**only(request, "url", "method", "body"), "headers": headers} if request else {}
+
+
 def _generic_silent_snapshot(
     kwargs: Mapping[str, object], extra_body: Mapping[str, JsonValue] | None
 ) -> Mapping[str, object]:
     # Custom header names can carry credentials for the primary provider.
-    supplied_headers: Final = {**as_dict(kwargs.get("headers")), **as_dict(kwargs.get("extra_headers"))}
-    safe_headers: Final = {
-        name.lower(): value
-        for name, value in supplied_headers.items()
-        if name.lower() in _GENERIC_MIRROR_SAFE_HEADERS and isinstance(value, str)
-    }
+    safe_headers: Final = _mirror_safe_headers(
+        {**as_dict(kwargs.get("headers")), **as_dict(kwargs.get("extra_headers"))}
+    )
     request: Final = without(kwargs, *_GENERIC_MIRROR_PRIMARY_ONLY, *_GENERIC_MIRROR_UPSTREAM_OVERRIDES, "extra_body")
     body: Final = without(extra_body, "stream") if extra_body else {}
+    provider_specific_header: Final = _mirror_provider_specific_header(kwargs.get("provider_specific_header"))
+    logged_request: Final = _mirror_logged_request(kwargs.get("proxy_server_request"))
     copied: Final = as_dict(
-        independent_snapshot({**request, **({"extra_body": body} if body else {})})  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
+        independent_snapshot(  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
+            {
+                **request,
+                **({"extra_body": body} if body else {}),
+                **({"provider_specific_header": provider_specific_header} if provider_specific_header else {}),
+                **({"proxy_server_request": logged_request} if logged_request else {}),
+            }
+        )
     )
     metadata: Final = without_budget_reservation(as_dict(copied.get("litellm_metadata")))
     metadata.pop("litellm_parent_otel_span", None)
