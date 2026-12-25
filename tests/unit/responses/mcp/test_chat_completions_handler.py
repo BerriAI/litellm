@@ -3523,26 +3523,6 @@ async def test_a_keyed_streamed_request_leaves_no_round_behind_its_key(
 
 
 @pytest.mark.asyncio
-async def test_a_keyed_streamed_request_the_model_answers_directly_is_served_from_the_cache_on_repeat(
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-    response_cache: litellm.Cache,
-    echo_tool_run_after_the_round_is_cached: AsyncMock,
-    cache_writes_settled: Callable[[], Awaitable[None]],
-):
-    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_chat_answer("only answer")),))
-    caller_key: Final = f"caller-{uuid.uuid4().hex}"
-
-    with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
-        first: Final = await _keyed_echo_answer(caller_key, stream=True)
-        await cache_writes_settled()
-        repeat: Final = await _keyed_echo_answer(caller_key, stream=True)
-
-    assert (first, repeat) == ("only answer", "only answer")
-    assert len(respx_mock.calls) == 1, "The repeat under the same cache_key must come from the cache"
-
-
-@pytest.mark.asyncio
 async def test_a_null_cache_key_reuses_a_keyless_requests_streamed_first_round(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,

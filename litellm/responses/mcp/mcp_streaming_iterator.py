@@ -838,7 +838,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
 
             # Make the initial response API call - but avoid the MCP wrapper
             params: Final[dict[str, object]] = dict(
-                LiteLLM_Proxy_MCP_Handler.streamed_first_round_params(self.original_request_params)
+                LiteLLM_Proxy_MCP_Handler.gateway_round_params(self.original_request_params)
                 if self.should_auto_execute
                 else self.original_request_params
             )

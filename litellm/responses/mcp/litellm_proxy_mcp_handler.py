@@ -1747,14 +1747,6 @@ class LiteLLM_Proxy_MCP_Handler:
         )
 
     @staticmethod
-    def streamed_first_round_params(params: Mapping[str, _V]) -> Mapping[str, _V | str]:
-        """A streamed client call never stores its answer, so its first round caches under a key of its own."""
-        caller_key: Final = params.get("cache_key")
-        if caller_key is None:
-            return params
-        return MappingProxyType({**params, "cache_key": f"{caller_key}:mcp-streamed-first-round"})
-
-    @staticmethod
     def prepare_follow_up_call_params(
         call_params: Mapping[str, object], original_stream_setting: bool
     ) -> _AresponsesOptions:
