@@ -116,13 +116,13 @@ lite models add <model-name> [options]
 
 Options:
 
-- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times)
+- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). The proxy needs `-p model=<provider>/<model>`, the upstream model the name routes to. Values are typed the same way as on `lite models update`, so `-p max_tokens=2048` stores a number
 - `--info`, `-i`: Model info in key=value format (can be specified multiple times)
 
 Example:
 
 ```bash
-lite models add gpt-4 -p api_key=sk-123 -p api_base=https://api.openai.com -i description="GPT-4 model"
+lite models add gpt-5.6 -p model=openai/gpt-5.6 -p api_key="$OPENAI_API_KEY" -i description="GPT-5.6 model"
 ```
 
 #### Get Model Info
@@ -744,7 +744,7 @@ lite models list
 2. Add a new model with parameters:
 
 ```bash
-lite models add gpt-4 -p api_key=sk-123 -p max_tokens=2048
+lite models add gpt-5.6 -p model=openai/gpt-5.6 -p api_key="$OPENAI_API_KEY" -p max_tokens=2048
 ```
 
 3. Get model information in JSON format:

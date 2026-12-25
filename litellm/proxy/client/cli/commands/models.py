@@ -186,36 +186,6 @@ def list_models(ctx: click.Context, output_format: Literal["table", "json"], sor
         rich.print(table)
 
 
-@models.command("add")
-@click.argument("model-name")
-@click.option(
-    "--param",
-    "-p",
-    multiple=True,
-    help="Model parameters in key=value format (can be specified multiple times)",
-)
-@click.option(
-    "--info",
-    "-i",
-    multiple=True,
-    help="Model info in key=value format (can be specified multiple times)",
-)
-@click.pass_context
-def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
-    """Add a new model to the proxy"""
-    # Convert parameters from key=value format to dict
-    model_params: Final = dict(p.split("=", 1) for p in param)
-    model_info: Final = dict(i.split("=", 1) for i in info) if info else None
-
-    client: Final = create_client(ctx)
-    result: Final = client.models.new(
-        model_name=model_name,
-        model_params=model_params,
-        model_info=model_info,
-    )
-    rich.print_json(data=result)
-
-
 @models.command("delete")
 @click.argument("model-id")
 @click.pass_context
@@ -405,6 +375,39 @@ def _typed_param_value(name: str, value: str) -> str | int | float | bool:
         raise click.UsageError(f"--param {name}={value} is not a valid value for {name}") from None
 
 
+def _typed_params(param: tuple[str, ...]) -> Mapping[str, str | int | float | bool]:
+    return {name: _typed_param_value(name, value) for name, value in (p.split("=", 1) for p in param)}
+
+
+@models.command("add")
+@click.argument("model-name")
+@click.option(
+    "--param",
+    "-p",
+    multiple=True,
+    help=_PARAM_HELP,
+)
+@click.option(
+    "--info",
+    "-i",
+    multiple=True,
+    help="Model info in key=value format (can be specified multiple times)",
+)
+@click.pass_context
+def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
+    """Add a new model to the proxy"""
+    model_params: Final = _typed_params(param)
+    model_info: Final = dict(i.split("=", 1) for i in info) if info else None
+
+    client: Final = create_client(ctx)
+    result: Final = client.models.new(
+        model_name=model_name,
+        model_params=model_params,
+        model_info=model_info,
+    )
+    rich.print_json(data=result)
+
+
 @models.command("update")
 @click.argument("model-id")
 @click.option(
@@ -422,7 +425,7 @@ def _typed_param_value(name: str, value: str) -> str | int | float | bool:
 @click.pass_context
 def update_model(ctx: click.Context, model_id: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Update an existing model's configuration"""
-    model_params: Final = {name: _typed_param_value(name, value) for name, value in (p.split("=", 1) for p in param)}
+    model_params: Final = _typed_params(param)
     model_info: Final = dict(i.split("=", 1) for i in info) if info else None
 
     info_id: Final = (model_info or {}).get("id")

@@ -18,7 +18,7 @@ from litellm.proxy.client.cli.commands.models import (
     format_iso_datetime_str,
     format_timestamp,
 )
-from litellm.types.router import updateDeployment
+from litellm.types.router import Deployment, updateDeployment
 
 
 @pytest.fixture
@@ -534,6 +534,49 @@ def test_models_update_sends_params_the_proxy_stores_with_their_json_type(mock_c
         "use_cache": True,
         "region": "us-east-1",
         "api_version": "2024",
+        "rpm": 9,
+    }
+
+
+def test_models_add_sends_params_the_proxy_stores_with_their_json_type(mock_client, cli_runner):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        [
+            "models",
+            "add",
+            "gpt-5.6",
+            "-p",
+            "model=openai/gpt-5.6",
+            "-p",
+            "api_key=12345",
+            "-p",
+            "max_tokens=2048",
+            "-p",
+            "temperature=0.7",
+            "-p",
+            "stream=false",
+            "-p",
+            "stop=123",
+            "-p",
+            "top_k=40",
+            "-p",
+            "rpm=9",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = mock_client.return_value.models.new.call_args.kwargs["model_params"]
+    stored = Deployment(model_name="gpt-5.6", litellm_params=sent).litellm_params
+    assert stored.model_dump(exclude_unset=True) == {
+        "model": "openai/gpt-5.6",
+        "api_key": "12345",
+        "max_tokens": 2048,
+        "temperature": 0.7,
+        "stream": False,
+        "stop": "123",
+        "top_k": 40,
         "rpm": 9,
     }
 
