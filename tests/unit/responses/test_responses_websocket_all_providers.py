@@ -6443,6 +6443,52 @@ class TestNativeWebSocketDeploymentDefaults:
         assert "previous_response_id" not in call_kwargs
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
+    async def test_native_relay_keeps_the_client_s_request_headers_out_of_the_provider_frames(
+        self, monkeypatch: pytest.MonkeyPatch, nested: bool
+    ) -> None:
+        from unittest.mock import patch
+
+        from litellm import Router
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        provider: Final = _ProviderResponsesSocket()
+        codex_metadata: Final = {"x-codex-turn-metadata": "{}", "session_id": "thread-1"}
+        client_metadata: Final = {
+            **codex_metadata,
+            "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+            "ws_request_header_openai_beta": "responses_websockets=2026-02-06",
+        }
+
+        def frame(word: str) -> str:
+            request = {"model": "gpt-6.1-terra", "input": word, "client_metadata": client_metadata}
+            return json.dumps(
+                {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
+            )
+
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "oa-target",
+                    "litellm_params": {"model": "openai/gpt-5.5", "api_key": "<API_KEY>"},
+                    "model_info": {"id": "ws-dep"},
+                }
+            ]
+        )
+
+        with patch("websockets.connect", provider.connect):
+            await router._aresponses_websocket(
+                model="oa-target", websocket=_ClientSocket(frame("two")), first_message=frame("one")
+            )
+
+        sent_requests: Final = [sent["response"] if nested else sent for sent in provider.sent]
+        assert [(request["input"], request["client_metadata"]) for request in sent_requests] == [
+            ("one", codex_metadata),
+            ("two", codex_metadata),
+        ]
+
+
 class TestNativeWebSocketGuardrails:
     @pytest.mark.asyncio
     async def test_response_create_injects_authorized_model(self):

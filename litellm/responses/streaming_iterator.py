@@ -238,6 +238,7 @@ _UNMASK_PII_TEXT_ATTR: Final = "_unmask_pii_text"
 _DECODED_JSON: Final = TypeAdapter(object)
 _HIDDEN_PARAMS: Final = TypeAdapter(dict[str, object])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_WS_REQUEST_HEADER_PREFIX: Final = "ws_request_header_"
 
 
 def _required_attribute(source: object, name: str) -> object:
@@ -3443,12 +3444,13 @@ def _replayable_input_items(items: Sequence[object], model: str, custom_llm_prov
     )
 
 
-def _restored_container_fields(
+def _upstream_container_fields(
     container: Mapping[str, object], model: str, custom_llm_provider: str | None
 ) -> Mapping[str, object]:
     input_items: Final = container.get("input")
     previous_response_id: Final = container.get("previous_response_id")
-    restored: Final = {
+    client_metadata: Final = container.get("client_metadata")
+    upstream: Final = {
         "input": (
             _replayable_input_items(input_items, model, custom_llm_provider)
             if _is_json_array(input_items)
@@ -3459,24 +3461,29 @@ def _restored_container_fields(
             if isinstance(previous_response_id, str)
             else previous_response_id
         ),
+        "client_metadata": (
+            {key: value for key, value in client_metadata.items() if not key.startswith(_WS_REQUEST_HEADER_PREFIX)}
+            if _is_json_object(client_metadata)
+            else client_metadata
+        ),
     }
-    return MappingProxyType({key: value for key, value in restored.items() if value != container.get(key)})
+    return MappingProxyType({key: value for key, value in upstream.items() if value != container.get(key)})
 
 
-def _restore_wrapped_ids_in_response_create(
+def _upstream_response_create(
     msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None
 ) -> dict[str, object] | None:
     nested: Final = msg_obj.get("response")
     nested_fields: Final = (
-        _restored_container_fields(nested, model, custom_llm_provider) if _is_json_object(nested) else EMPTY_MAPPING
+        _upstream_container_fields(nested, model, custom_llm_provider) if _is_json_object(nested) else EMPTY_MAPPING
     )
-    top_fields: Final = _restored_container_fields(msg_obj, model, custom_llm_provider)
+    top_fields: Final = _upstream_container_fields(msg_obj, model, custom_llm_provider)
     if not nested_fields and not top_fields:
         return None
-    restored_nested: Final = (
+    upstream_nested: Final = (
         {"response": {**nested, **nested_fields}} if _is_json_object(nested) and nested_fields else EMPTY_MAPPING
     )
-    return {**msg_obj, **top_fields, **restored_nested}
+    return {**msg_obj, **top_fields, **upstream_nested}
 
 
 class ResponsesWebSocketStreaming:
@@ -3889,6 +3896,9 @@ class ResponsesWebSocketStreaming:
           win, ``extra_body`` entries override.
         - Overwrites any ``model`` field with the connection-authorized model
           to prevent deployment-substitution attacks (always applied).
+        - Drops the ``ws_request_header_*`` entries of ``client_metadata``,
+          which OpenAI reads as that turn's request headers, since the HTTP
+          path forwards no client header unless the operator turns it on.
         - Walks the ``input`` and ``instructions`` fields, calls ``check_pii``
           on every text block, and stores the resulting ``pii_tokens`` map in
           ``self.request_data["metadata"]`` for later unmasking.
@@ -3908,11 +3918,11 @@ class ResponsesWebSocketStreaming:
 
         # Always enforce the authorized model, even when PII masking is off.
         model_modified: Final = self._enforce_authorized_model(authorized_obj)
-        restored_obj: Final = _restore_wrapped_ids_in_response_create(
+        upstream_obj: Final = _upstream_response_create(
             authorized_obj, self.authorized_model or "", self.custom_llm_provider
         )
-        msg_obj: Final = authorized_obj if restored_obj is None else restored_obj
-        frame_modified: Final = model_modified or restored_obj is not None or defaults_applied
+        msg_obj: Final = authorized_obj if upstream_obj is None else upstream_obj
+        frame_modified: Final = model_modified or upstream_obj is not None or defaults_applied
 
         if not self.guardrail_callbacks:
             return json.dumps(msg_obj) if frame_modified else message
