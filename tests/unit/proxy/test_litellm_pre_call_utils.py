@@ -398,14 +398,19 @@ async def test_stamped_auth_object_reflects_header_derived_identity():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("header_user", "expected_end_user_id"),
-    [("unknown-end-user", None), ("known-end-user", "known-end-user")],
+    ("header_user", "key_metadata", "expected_end_user_id"),
+    [
+        ("unknown-end-user", {}, None),
+        ("known-end-user", {}, "known-end-user"),
+        ("unknown-end-user", {"end_user_budget_id": "key-default-budget"}, "unknown-end-user"),
+    ],
 )
 async def test_user_header_end_user_is_validated_when_validation_is_on(
-    monkeypatch, header_user, expected_end_user_id
+    monkeypatch, header_user, key_metadata, expected_end_user_id
 ):
     """With validate_end_user_id_in_db on, an end user that auth found unknown in the DB must not come back
-    through user_header_name and get billed, while a known one still does."""
+    through user_header_name and get billed, while a known one, or one the key's default end-user budget
+    covers, still does."""
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
     from litellm.redis.stores.auth_cache import AuthObject
@@ -428,7 +433,7 @@ async def test_user_header_end_user_is_validated_when_validation_is_on(
     request_mock.headers = {"Content-Type": "application/json", "x-end-user": header_user}
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
-    user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={})
+    user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata, team_metadata={})
 
     updated_data = await add_litellm_data_to_request(
         data={"model": "gpt-5.4-mini"},
