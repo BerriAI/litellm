@@ -13807,6 +13807,43 @@
     }
   },
   "mcpServers": {
+    "authProfileEditor": {
+      "empty": "没有命名账户。",
+      "account": "账户 {{number}}",
+      "add": "添加账户",
+      "remove": "删除账户 {{number}}",
+      "id": "账户 ID",
+      "authType": "认证类型",
+      "authentication_token": "令牌",
+      "token_url": "Token URL",
+      "client_id": "Client ID",
+      "client_secret": "Client Secret",
+      "scopes": "Scopes（用空格分隔）",
+      "secretSet": "已设置。留空则保持不变。",
+      "unreadableSet": "无法读取已存储的账户。",
+      "errors": {
+        "required": "必填。",
+        "retype": "认证类型或 Token URL 已更改，请重新输入。",
+        "unreadable": "无法读取已存储的值，请重新输入。",
+        "idFormat": "最多 64 个字符，只能使用字母、数字、- 或 _。",
+        "idReserved": "名称“default”为保留名称。",
+        "idRepeated": "另一个账户已使用此 ID。",
+        "tokenUrl": "请输入 http 或 https URL。"
+      }
+    },
+    "serverAccounts": {
+      "title": "命名账户",
+      "lostOnSignIn": "登录会重新加载页面，尚未保存的账户将丢失。请在登录后再添加。",
+      "invalid": "保存前请先修正“命名账户”下的错误。",
+      "kept": "此类服务器无法使用命名账户。已存储的命名账户会保留，请先切回原类型，移除账户并保存后再更改类型。",
+      "stillAssigned": "仍分配到已删除账户的对象：{{total}}。它们对此服务器的调用现在会失败。",
+      "more": "另有 {{total}} 个",
+      "holder": {
+        "key": "密钥",
+        "team": "团队",
+        "agent": "智能体"
+      }
+    },
     "duplicateServerCheck": {
       "duplicateIdentifier": "已存在使用此名称/别名的 MCP 服务器。"
     },

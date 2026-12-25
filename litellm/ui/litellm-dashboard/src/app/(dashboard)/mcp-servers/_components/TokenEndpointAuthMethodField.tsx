@@ -8,10 +8,10 @@ import { SimpleTooltip } from "@/components/ui/tooltip";
 import { MountedFormField } from "@/components/common_components/MountedFormField";
 import { selectControl, selectTriggerControl } from "./mcpFieldRules";
 
-const TOKEN_ENDPOINT_AUTH_METHOD_OPTIONS: ReadonlyArray<{ value: string; labelKey: ParseKeys }> = [
+export const TOKEN_ENDPOINT_AUTH_METHOD_OPTIONS = [
   { value: "client_secret_basic", labelKey: "mcpServers.tokenEndpointAuthMethodField.methods.clientSecretBasic" },
   { value: "client_secret_post", labelKey: "mcpServers.tokenEndpointAuthMethodField.methods.clientSecretPost" },
-];
+] as const satisfies ReadonlyArray<{ value: string; labelKey: ParseKeys }>;
 
 interface TokenEndpointAuthMethodFieldProps {
   isEditing?: boolean;

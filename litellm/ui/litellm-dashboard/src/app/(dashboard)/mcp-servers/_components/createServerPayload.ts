@@ -8,6 +8,7 @@ import {
   isClientForwardedTokenMode,
   preservedAdminCredentials,
 } from "@/components/mcp_tools/types";
+import type { AuthProfileInput } from "./AuthProfileEditor";
 import { TOOL_DISPLAY_NAME_PATTERN, normalizeEnvVars } from "./utils";
 
 export const AUTH_TYPES_REQUIRING_AUTH_VALUE = [
@@ -33,7 +34,12 @@ export interface DcrClient {
   readonly client_secret?: string | null;
 }
 
+// A true_passthrough server never checks a key sent in Authorization, so it could not apply that key's account.
+export const takesAccounts = (transport: unknown, authType: unknown): boolean =>
+  (transport === TRANSPORT.HTTP || transport === TRANSPORT.SSE) && authType !== AUTH_TYPE.TRUE_PASSTHROUGH;
+
 export interface CreateServerUiState {
+  readonly additionalAuth?: readonly AuthProfileInput[];
   readonly transportType: string;
   readonly costConfig: MCPServerCostInfo;
   readonly allowedTools: readonly string[];
@@ -229,6 +235,7 @@ export const buildCreateServerPayload = (
       env_vars: normalizeEnvVars(envVarsList),
       ...(tokenValidation !== null && { token_validation: tokenValidation }),
       ...(credentials === undefined ? {} : { credentials }),
+      ...(ui.additionalAuth && { additional_auth: ui.additionalAuth }),
     },
   };
 };

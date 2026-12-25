@@ -57,7 +57,9 @@ import { EditableGroupsProvider, LockableSection } from "./LockableSection";
 import { EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import EnvVarsSection from "./EnvVarsSection";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
-import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
+import { AUTH_TYPES_REQUIRING_AUTH_VALUE, takesAccounts } from "./createServerPayload";
+import { ServerAccounts, type AccountsEdit } from "./AuthProfileEditor";
+import { accountsToSend } from "./accountsToSend";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
 import { buildPartialViewPayload } from "./editServerChanges";
 import { toolsFromRole } from "./toolsFromRole";
@@ -114,6 +116,8 @@ interface MCPServerEditProps {
 
 export const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 
+type ErrorBody = { detail?: { unreadable_accounts?: string[] } } | undefined;
+
 const ServerEditForm: React.FC<MCPServerEditProps> = ({
   mcpServer: latest,
   showsPartialView = false,
@@ -138,6 +142,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
   const registry = useMountRegistry();
   const mountedValues = useMountedValues(form, registry);
   const [costConfig, setCostConfig] = useState<MCPServerCostInfo>({});
+  const [accounts, setAccounts] = useState<AccountsEdit>(null);
+  const [unreadableAccounts, setUnreadableAccounts] = useState<readonly string[]>([]);
   const [tools, setTools] = useState<any[]>([]);
   const [isLoadingTools, setIsLoadingTools] = useState(false);
   const [toolsError, setToolsError] = useState<string | null>(null);
@@ -157,6 +163,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
   const transportType = mountedValues.transport as string | undefined;
   const isStdioTransport = transportType === "stdio";
   const isOpenAPITransport = transportType === TRANSPORT.OPENAPI;
+  const showAccounts = !showsPartialView && takesAccounts(transportType, authType) && !mcpServer.is_byok;
+  const keepsAccounts = !showsPartialView && !!mcpServer.additional_auth?.length;
   const isMCPTransport = !isStdioTransport && !isOpenAPITransport;
   const shouldShowAuthValueField = authType ? AUTH_TYPES_REQUIRING_AUTH_VALUE.includes(authType) : false;
   const isOAuthAuthType = authType === AUTH_TYPE.OAUTH2;
@@ -718,7 +726,14 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
   // A partial view holds a shortened URL and hidden headers, so it offers no sign-in.
   const oauthFlow = showsPartialView
     ? undefined
-    : { startOAuthFlow, status: oauthStatus, error: oauthError, tokenResponse: oauthTokenResponse };
+    : {
+        startOAuthFlow,
+        status: oauthStatus,
+        error: oauthError,
+        tokenResponse: oauthTokenResponse,
+        // The sign-in draft holds no accounts, so no secret is kept in the browser.
+        notice: showAccounts && accounts !== null ? t("mcpServers.serverAccounts.lostOnSignIn") : undefined,
+      };
   const hasSignIn = (isOAuthAuthType && !isM2MFlow) || isClientForwardedTokenMode(authType);
   const saysWhoCanAuthorize = showsPartialView && !isStdioTransport && hasSignIn;
 
@@ -726,6 +741,20 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
     window.sessionStorage.removeItem(EDIT_OAUTH_UI_STATE_KEY);
     resetOAuthFlow();
     onCancel();
+  };
+
+  // The calls of a holder still assigned to a removed account now fail, so the admin is told who.
+  const warnBrokenAssignments = (broken: MCPServer["broken_assignments"]) => {
+    if (!broken) return;
+    const listed = broken.holders.map(({ kind, id }) => `${t(`mcpServers.serverAccounts.holder.${kind}`)} ${id}`);
+    const rest = broken.total - listed.length;
+    const lines = rest > 0 ? [...listed, t("mcpServers.serverAccounts.more", { total: rest })] : listed;
+    toast.warning(t("mcpServers.serverAccounts.stillAssigned", { total: broken.total }), {
+      description: (
+        <pre className="max-h-48 overflow-auto text-xs break-all whitespace-pre-wrap">{lines.join("\n")}</pre>
+      ),
+      durationMs: 60000,
+    });
   };
 
   const submitForm = async () => {
@@ -758,8 +787,14 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       toast.fromError(t(DUPLICATE_IDENTIFIER_MESSAGE_KEY));
       return;
     }
+    const sentAccounts = accountsToSend(accounts, showAccounts);
+    if (sentAccounts === "invalid") {
+      toast.fromError(t("mcpServers.serverAccounts.invalid"));
+      return;
+    }
     try {
       const uiState = {
+        additionalAuth: sentAccounts,
         dcrClient: dcrClientRef.current,
         mcpServer,
         logoUrl,
@@ -788,6 +823,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       }
 
       const updated = nothingToSave ? mcpServer : await updateMCPServer(accessToken, built.payload);
+      // Here, so a sign-in token that then fails to store can't swallow the warning.
+      if (!nothingToSave) warnBrokenAssignments(updated.broken_assignments);
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
       // commit-on-submit): OBO writes the per-user token to the DB; legacy passthrough and the
@@ -838,6 +875,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
         toast.error(t("mcpServers.serverEdit.toasts.conflict"));
         return;
       }
+      const unreadable = error instanceof ApiError ? (error.body as ErrorBody)?.detail?.unreadable_accounts : undefined;
+      if (unreadable) setUnreadableAccounts(unreadable);
       const reason = mcpSubmitErrorReason(error);
       toast.fromError(
         reason
@@ -1317,6 +1356,21 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
                       )}
                     </MountedFormField>
                   </>
+                )}
+
+                {/* Hidden, not unmounted: an edit survives a detour through a server kind without accounts. */}
+                {(showAccounts || accounts !== null) && (
+                  <div className="mt-6" hidden={!showAccounts}>
+                    <ServerAccounts
+                      accounts={mcpServer.additional_auth}
+                      unreadable={unreadableAccounts}
+                      onChange={(list, isValid) => setAccounts({ list, isValid })}
+                    />
+                  </div>
+                )}
+
+                {!showAccounts && keepsAccounts && (
+                  <p className="mt-6 text-sm text-muted-foreground">{t("mcpServers.serverAccounts.kept")}</p>
                 )}
 
                 {/* Environment Variables Section */}

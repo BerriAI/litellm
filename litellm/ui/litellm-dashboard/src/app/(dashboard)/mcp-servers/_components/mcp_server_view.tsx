@@ -14,6 +14,7 @@ import { MCPToolsViewer } from ".";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import MCPServerEdit, { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
+import { ServerAccounts } from "./AuthProfileEditor";
 import { MCPServerUserCredentialsPanel } from "./MCPServerUserCredentialsPanel";
 import { getSecureItem } from "@/utils/secureStorage";
 import { isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
@@ -350,6 +351,16 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                   </p>
                   <div className="col-span-2">{getAuthBadge(handleAuth(mcpServer.auth_type))}</div>
                 </div>
+                {mcpServer.additional_auth && (
+                  <div className="py-3">
+                    <ServerAccounts
+                      key={mcpServer.updated_at}
+                      accounts={mcpServer.additional_auth}
+                      onChange={() => {}}
+                      readOnly
+                    />
+                  </div>
+                )}
                 <div className="grid grid-cols-3 gap-4 py-3">
                   <p className="text-sm font-medium text-muted-foreground">
                     {t("mcpServers.serverView.settings.fields.extraHeaders")}

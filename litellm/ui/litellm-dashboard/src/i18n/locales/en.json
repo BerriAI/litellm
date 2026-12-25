@@ -14113,6 +14113,43 @@
     }
   },
   "mcpServers": {
+    "authProfileEditor": {
+      "empty": "No named accounts.",
+      "account": "Account {{number}}",
+      "add": "Add account",
+      "remove": "Remove account {{number}}",
+      "id": "Account ID",
+      "authType": "Auth type",
+      "authentication_token": "Token",
+      "token_url": "Token URL",
+      "client_id": "Client ID",
+      "client_secret": "Client secret",
+      "scopes": "Scopes (space separated)",
+      "secretSet": "Set. Leave blank to keep it.",
+      "unreadableSet": "The stored accounts can't be read.",
+      "errors": {
+        "required": "Required.",
+        "retype": "Type this again: the auth type or token URL changed.",
+        "unreadable": "The stored value can't be read. Type it again.",
+        "idFormat": "Use up to 64 letters, numbers, - or _.",
+        "idReserved": "The name \"default\" is reserved.",
+        "idRepeated": "Another account already uses this ID.",
+        "tokenUrl": "Enter an http or https URL."
+      }
+    },
+    "serverAccounts": {
+      "title": "Named accounts",
+      "lostOnSignIn": "Signing in reloads the page, so accounts you haven't saved are lost. Add them after you sign in.",
+      "invalid": "Fix the errors under Named accounts before saving.",
+      "kept": "This kind of server can't use named accounts. Its stored named accounts are kept, so switch back, remove them and save before changing the kind.",
+      "stillAssigned": "Still assigned to a removed account: {{total}}. Their calls to this server now fail.",
+      "more": "and {{total}} more",
+      "holder": {
+        "key": "Key",
+        "team": "Team",
+        "agent": "Agent"
+      }
+    },
     "duplicateServerCheck": {
       "duplicateIdentifier": "An MCP server with this name/alias already exists."
     },
