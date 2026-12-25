@@ -905,6 +905,7 @@ impl MessagesReply for BedrockMantleMessagesConfig {
     fn transform_unchecked_response(
         &self,
         mut body: Map<String, Value>,
+        _headers: &[(String, String)],
     ) -> Result<Map<String, Value>, Error> {
         let usage = usage_value(billed_usage(body.remove("usage"))?)?;
         body.insert("usage".to_string(), usage);

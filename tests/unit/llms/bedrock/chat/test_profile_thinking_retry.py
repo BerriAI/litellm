@@ -324,7 +324,7 @@ def test_profile_that_rejects_budget_thinking_is_retried_as_the_claude_model_it_
         pytest.param({"thinking": {"type": "enabled", "budget_tokens": 2048}}, 2048, id="enabled_2048"),
     ],
 )
-def test_profile_fronting_a_model_that_takes_budget_thinking_sends_it_once_with_no_lookup(
+def test_profile_fronting_a_model_that_takes_budget_thinking_sends_it_once_and_looks_it_up_only_to_price_it(
     router: respx.MockRouter, thinking_params: Mapping[str, object], budget: int, asynchronous: bool
 ) -> None:
     bedrock: Final = _bedrock(router)
@@ -333,7 +333,7 @@ def test_profile_fronting_a_model_that_takes_budget_thinking_sends_it_once_with_
 
     (body,) = bedrock.bodies()
     assert _model_fields(body) == {"thinking": {"type": "enabled", "budget_tokens": budget}}
-    assert (answer, bedrock.statuses(), bedrock.lookups.call_count) == ("hi", (200,), 0)
+    assert (answer, bedrock.statuses(), bedrock.lookups.call_count) == ("hi", (200,), 1)
 
 
 @pytest.mark.parametrize(
@@ -764,7 +764,7 @@ def test_later_request_on_a_profile_that_rejected_budget_thinking_skips_the_doom
     ids=["fresh_profile", "after_a_rejection_and_a_found_model", "after_a_rejection_and_a_denied_lookup"],
 )
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_request_without_budget_thinking_goes_out_once_unchanged_and_makes_no_lookup(
+def test_request_without_budget_thinking_goes_out_once_unchanged_and_each_profile_is_looked_up_once(
     router: respx.MockRouter,
     params: Mapping[str, object],
     earlier_lookup: Callable[[httpx.Request], httpx.Response] | None,
@@ -774,7 +774,6 @@ def test_request_without_budget_thinking_goes_out_once_unchanged_and_makes_no_lo
     if earlier_lookup is not None:
         _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"reasoning_effort": "high"}, asynchronous=asynchronous)
     calls_before: Final = bedrock.runtime.call_count
-    lookups_before: Final = bedrock.lookups.call_count
 
     answer: Final = _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", params, asynchronous=asynchronous)
     _complete(f"bedrock/converse/{SONNET_PROFILE_ARN}", params)
@@ -782,7 +781,9 @@ def test_request_without_budget_thinking_goes_out_once_unchanged_and_makes_no_lo
     sent, on_an_untouched_profile = bedrock.bodies()[calls_before:]
     assert (answer, sent) == ("hi", on_an_untouched_profile)
     assert bedrock.statuses()[calls_before:] == (200, 200)
-    assert bedrock.lookups.call_count == lookups_before
+    assert sorted(_raw_path(call.request) for call in bedrock.lookups.calls) == sorted(
+        _profile_path(profile) for profile in (HAIKU_PROFILE_ARN, SONNET_PROFILE_ARN)
+    )
 
 
 def test_concurrent_async_rejections_on_one_profile_share_one_lookup(router: respx.MockRouter) -> None:
@@ -837,7 +838,7 @@ def test_concurrent_async_rejections_on_one_profile_share_one_lookup(router: res
     ],
 )
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_failure_other_than_the_budget_thinking_rejection_reaches_the_caller_with_no_retry_or_lookup(
+def test_failure_other_than_the_budget_thinking_rejection_reaches_the_caller_with_no_retry_and_one_price_lookup(
     router: respx.MockRouter, status: int, body: bytes, error_type: type[Exception], asynchronous: bool
 ) -> None:
     bedrock: Final = _bedrock(router, runtime_answer=lambda request: httpx.Response(status, content=body))
@@ -846,7 +847,7 @@ def test_failure_other_than_the_budget_thinking_rejection_reaches_the_caller_wit
         _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"reasoning_effort": "high"}, asynchronous=asynchronous)
 
     assert body.decode() in str(raised.value)
-    assert (bedrock.runtime.call_count, bedrock.lookups.call_count) == (1, 0)
+    assert (bedrock.runtime.call_count, bedrock.lookups.call_count) == (1, 1)
 
 
 @pytest.mark.parametrize(

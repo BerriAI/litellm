@@ -277,16 +277,21 @@ fn reject_unsupported_web_search_tools(body: &Body, model: &str) -> Result<(), E
     }
 }
 
+pub(crate) fn names_legacy_extended_thinking_model(model: &str) -> bool {
+    let lowered = model.to_lowercase();
+    EXTENDED_THINKING_PATTERNS
+        .iter()
+        .any(|pattern| lowered.contains(pattern))
+}
+
 /// Port of Python's `_supports_extended_thinking_on_bedrock`.
 pub(super) fn supports_extended_thinking_on_bedrock(
     model: &str,
     capabilities: &MessagesModelCapabilities,
 ) -> bool {
-    let lowered = model.to_lowercase();
     capabilities.bedrock.supports_adaptive_thinking
-        || EXTENDED_THINKING_PATTERNS
-            .iter()
-            .any(|pattern| lowered.contains(pattern))
+        || capabilities.bedrock.legacy_extended_thinking
+        || names_legacy_extended_thinking_model(model)
 }
 
 /// Port of Python's `_effort_from_thinking_budget`.

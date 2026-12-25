@@ -60,9 +60,11 @@ from litellm.litellm_core_utils.litellm_logging import (
     resolve_mantle_region_for_cost,
     resolve_vertex_location_for_cost,
     router_pricing_provider,
+    sets_custom_rates_for_model,
     use_custom_pricing_for_model,
 )
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.provider_affinity import (
     ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
     add_provider_affinity_header,
@@ -120,12 +122,18 @@ from litellm.llms.anthropic.messages.safeguards import (
     native_route_classifies,
     with_safeguard_results,
 )
-from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
+from litellm.llms.anthropic.messages.utils import (
+    current_messages_key_hash_stamp,
+    is_reasoning_auto_summary_enabled,
+    request_base_model,
+)
 from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.bedrock.chat.inference_profile_pricing import ApplicationProfilePricing, request_profile_pricing
 from litellm.llms.bedrock.common_utils import (
+    bedrock_capability_model,
     bedrock_price_region,
     bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -281,7 +289,7 @@ def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicM
         str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
     return str(provider), native_messages_config(
-        model, provider, request.get("model_info"), optional_str(request.get("api_base"))
+        model, provider, request.get("model_info"), optional_str(request.get("api_base")), request.get("base_model")
     )
 
 
@@ -414,7 +422,13 @@ def body_params(
     own tool dicts in place."""
     fields: Final = _with_native_advisor_models(_body_fields(request), request)
     if shapes_invoke_tools:
-        _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
+        _shape_bedrock_tools(
+            fields.get("tools"),
+            bedrock_capability_model(
+                str(request["model"]).removeprefix("bedrock/"),
+                request_base_model(request.get("base_model"), request.get("model_info")),
+            ),
+        )
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
         return {**fields, "messages": request["messages"]} if hooked else fields
     messages, system, tools = _prompt_cached(request, asynchronous, hooked)
@@ -625,7 +639,11 @@ async def pre_request_hooks(request: Mapping[str, object]) -> Mapping[str, objec
     _python_handler_params({**named, **kwargs}, hooked_provider)
     if hooked_provider != requested_provider:
         raise _unsupported(requested_provider, model, f"a pre-request hook routing the call to {hooked_provider}")
-    return {**named, **kwargs}
+    hooked_request: Final = {**named, **kwargs}
+    lookup: Final = _profile_lookup(hooked_request)
+    if lookup is not None:
+        await lookup
+    return hooked_request
 
 
 def _intercepted_provider(request: Mapping[str, object]) -> str | None:
@@ -959,7 +977,7 @@ def _provider_call(request: Mapping[str, object]) -> _ProviderCall | None:
         str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
     config: Final = native_messages_config(
-        model, provider, request.get("model_info"), optional_str(request.get("api_base"))
+        model, provider, request.get("model_info"), optional_str(request.get("api_base")), request.get("base_model")
     )
     if config is None:
         return None
@@ -1247,6 +1265,7 @@ def _config_error(
         request_provider,
         request.get("model_info"),
         api_base if isinstance(api_base, str) else None,
+        request.get("base_model"),
     )
     if config is None:
         return AnthropicError(status_code=status, message=text, headers=httpx.Headers(headers))
@@ -1297,10 +1316,16 @@ def log_resolved_call(request: Mapping[str, object], request_provider: str, mode
         logger,
         kwargs={name: value for name, value in request.items() if name != "metadata"},
         model=model if model is not None else str(request["model"]).removeprefix(f"{request_provider}/"),
-        optional_params=dict(_body_fields(request)),
+        optional_params=dict(_logged_optional_params(request)),
         litellm_params={"model_info": request.get("model_info"), **_body_fields(request)},
         custom_llm_provider=request_provider,
     )
+
+
+def _logged_optional_params(request: Mapping[str, object]) -> Mapping[str, object]:
+    model_id: Final = optional_str(request.get("model_id"))
+    fields: Final = _body_fields(request)
+    return fields if model_id is None else {**fields, "model_id": model_id}
 
 
 def _with_deployment_debug_info(error: Exception, request: Mapping[str, object], request_provider: str) -> Exception:
@@ -1494,10 +1519,12 @@ def failure_provider(request: Mapping[str, object]) -> str:
     return _resolved_provider(request) or "anthropic"
 
 
-def filters_beta_headers(model: str, custom_llm_provider: str | None, api_base: str | None) -> bool:
+def filters_beta_headers(
+    model: str, custom_llm_provider: str | None, api_base: str | None, base_model: str | None
+) -> bool:
     """Whether the call's provider config filters the caller's `anthropic-beta` before Python's client encodes it."""
     config: Final = native_messages_config(
-        model.removeprefix(f"{custom_llm_provider}/"), custom_llm_provider, None, api_base
+        model.removeprefix(f"{custom_llm_provider}/"), custom_llm_provider, None, api_base, base_model
     )
     return config is not None and config.should_filter_anthropic_beta_headers()
 
@@ -1731,15 +1758,21 @@ def _with_call_settings(
     mock: Final = _mock(request, logger, asynchronous=True)
     if mock is not None:
         return replace(configured, model=model, mock_response=mock)
+    model_id: Final = _invoked_model_id(request)
+    profile: Final = _profile_pricing(request) if isinstance(logger, LiteLLMLoggingObj) else None
+    profile_model: Final = None if profile is None else profile.settled_model_id()
     if isinstance(logger, LiteLLMLoggingObj):
         logger.set_price_region(_bedrock_price_region(request))
+        _price_like_chat(request, logger, model_id, profile_model)
     return replace(
         configured,
         model=model,
         stream_cost_model=_stream_cost_model(request),
         extra_headers=_affinity_extra_headers(request, model, explicit_provider),
         mcp_gateway=_takes_mcp_gateway(request),
-        pricing=_pricing_identity(request, logger),
+        pricing=_pricing_identity(
+            request, logger, profile_model, profile_pending=profile is not None and profile_model is None
+        ),
     )
 
 
@@ -1752,25 +1785,101 @@ def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
     )
 
 
-def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:
+def _invoked_model_id(request: Mapping[str, object]) -> str | None:
+    model_id: Final = request.get("model_id")
+    if model_id is None or isinstance(model_id, str):
+        return model_id
+    if _resolved_provider(request) != "bedrock":
+        return None
+    raise litellm.BadRequestError(
+        message=f"model_id must be a string naming the Bedrock model or profile to call, got {type(model_id).__name__}",
+        model=str(request["model"]),
+        llm_provider="bedrock",
+    )
+
+
+def _price_like_chat(
+    request: Mapping[str, object], logger: LiteLLMLoggingObj, model_id: str | None, profile_model: str | None
+) -> None:
+    provider: Final = _resolved_provider(request)
+    logger.set_per_call_pricing(
+        None if provider is None else per_call_model_info(_requested_model(request), provider, request, "chat"),
+        request_set_prices(request),
+    )
+    if model_id is not None:
+        logger.price_as_invoked_model(model_id)
+    if profile_model is not None:
+        logger.price_as_base_model(profile_model)
+
+
+def _priced_by_rates(request: Mapping[str, object]) -> bool:
+    return use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None
+
+
+def _priced_another_way(request: Mapping[str, object]) -> bool:
+    return _invoked_model_id(request) is not None or _priced_by_rates(request)
+
+
+def _configured_base_model(request: Mapping[str, object]) -> str | None:
+    return get_base_model_from_metadata(model_call_details={"litellm_params": request})
+
+
+def _with_named_credential(request: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    name: Final = request.get("litellm_credential_name")
+    return {**CredentialAccessor.get_credential_values(name), **request} if isinstance(name, str) and name else request
+
+
+def profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, str | None] | None:
+    return None if runs_pre_request_hooks() else _profile_lookup(request)
+
+
+def _profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, str | None] | None:
+    pricing: Final = _profile_pricing(request)
+    return None if pricing is None else pricing.amodel_id()
+
+
+def _profile_pricing(request: Mapping[str, object]) -> ApplicationProfilePricing | None:
+    resolved: Final = _with_named_credential(request)
+    if (
+        resolved.get("mock_response") is not None
+        or sets_custom_rates_for_model(litellm_params=resolved)
+        or _configured_base_model(resolved) is not None
+    ):
+        return None
+    return request_profile_pricing(str(resolved["model"]), _resolved_provider(resolved), resolved)
+
+
+def price_if_settled(request: Mapping[str, object]) -> None:
+    logger: Final = request.get("litellm_logging_obj")
+    pricing: Final = _profile_pricing(request) if isinstance(logger, LiteLLMLoggingObj) else None
+    model_id: Final = None if pricing is None else pricing.settled_model_id()
+    if isinstance(logger, LiteLLMLoggingObj) and model_id is not None:
+        logger.price_as_base_model(model_id)
+
+
+def _pricing_identity(
+    request: Mapping[str, object], logger: object, profile_model: str | None, profile_pending: bool
+) -> PricingIdentity | None:
     """What the Rust route prices the call with, or ``None`` for a call ``completion_cost`` prices another way: custom
-    pricing, a pricing provider override or an invoked Bedrock model id. The deployment facts come from this attempt's
-    routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
+    pricing, a pricing provider override, an invoked Bedrock model id, or a profile lookup still running, whose model
+    ``price_if_settled`` hands the logger once Bedrock answers. The deployment facts come from this attempt's routed
+    request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
     fallback."""
-    if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
+    if not isinstance(logger, LiteLLMLoggingObj) or profile_pending or _priced_another_way(request):
         return None
     # Let the same logger price stream events and final spend. The native meter only
     # knows token rates and cannot tell covered usage from paid overage.
     if request.get("anthropic_auth_type") == "claude_subscription":
         return None
-    if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
-        return None
     provider: Final = _resolved_provider(request)
     data_residency: Final = request.get("data_residency")
     model: Final = _requested_model(request)
+    configured_base_model: Final = _configured_base_model(request)
     return PricingIdentity(
         deployment_id=priced_router_model_id(request),
-        base_model=get_base_model_from_metadata(model_call_details={"litellm_params": request}),
+        base_model=configured_base_model if configured_base_model is not None else profile_model,
         region=resolve_mantle_region_for_cost(custom_llm_provider=provider, litellm_params=request, model=model)
         or (logger.price_region if provider == "bedrock" else None),
         vertex_location=resolve_vertex_location_for_cost(
@@ -2225,6 +2334,7 @@ def map_transport_failure(error: Exception, request: Mapping[str, object], reque
         request_provider,
         request.get("model_info"),
         api_base if isinstance(api_base, str) else None,
+        request.get("base_model"),
     )
     try:
         handler.base_llm_http_handler._handle_error(e=error, provider_config=config)  # pyright: ignore[reportPrivateUsage, reportArgumentType]  # the handler's own error mapping, which always raises
@@ -2314,7 +2424,9 @@ def _agentic_call(
 ) -> _AgenticCall:
     logger: Final = _logger(request)
     api_base: Final = optional_str(request.get("api_base"))
-    config: Final = native_messages_config(model, custom_llm_provider, request.get("model_info"), api_base)
+    config: Final = native_messages_config(
+        model, custom_llm_provider, request.get("model_info"), api_base, request.get("base_model")
+    )
     if logger is None or config is None:
         raise ValueError("an agentic Messages call needs its logger and provider config")
     kwargs: Final = {

@@ -88,6 +88,12 @@ pub struct BedrockCapabilities {
     pub supports_per_turn_effort: bool,
     #[serde(default)]
     pub supports_server_side_fallback: bool,
+    /// Python's `_supports_extended_thinking_on_bedrock` name match, read off the model these describe.
+    #[serde(default)]
+    pub legacy_extended_thinking: bool,
+    /// The Opus 4.5 name check of Python's `is_effort_used`, read off the model these describe.
+    #[serde(default)]
+    pub opus_4_5_effort: bool,
     #[serde(default)]
     pub native_output: NativeOutputSupport,
 }

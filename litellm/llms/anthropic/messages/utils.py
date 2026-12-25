@@ -832,6 +832,10 @@ def deployment_base_model(deployment_model_info: object) -> str | None:
     return base_model if isinstance(base_model, str) and base_model else None
 
 
+def request_base_model(base_model: object, deployment_model_info: object) -> str | None:
+    return base_model if isinstance(base_model, str) and base_model else deployment_base_model(deployment_model_info)
+
+
 def _cost_map_model(model: str, deployment_model_info: object) -> str:
     return deployment_base_model(deployment_model_info) or model
 

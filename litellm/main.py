@@ -178,6 +178,10 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
+from litellm.llms.bedrock.chat.inference_profile_pricing import (
+    application_profile_pricing,
+    waits_for_profile_lookup,
+)
 from litellm.llms.bedrock.chat.profile_thinking_retry import complete_with_profile_thinking_retry
 from litellm.llms.bedrock.chat.signed_thinking_retry import call_with_signed_thinking_retry
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
@@ -191,8 +195,10 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
+    invoke_model_with_base_model_provider,
     is_bedrock_service_tier_rejection,
     requests_native_output,
+    with_prompt_template_for_routed_model,
     without_bedrock_route_prefix,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
@@ -3878,7 +3884,6 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     model = ctx.model
     model_response: Final = ctx.model_response
     optional_params: Final = ctx.unnarrowed_optional_params
-    provider_config = ctx.provider_config
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
@@ -3917,8 +3922,24 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         if "aws_region_name" not in optional_params or optional_params["aws_region_name"] is None:
             optional_params["aws_region_name"] = aws_bedrock_client.meta.region_name
 
+    profile_pricing: Final = (
+        application_profile_pricing(
+            model,
+            optional_params,
+            litellm_params,
+            api_key,
+            api_base,
+            client,
+            waits_for_lookup=waits_for_profile_lookup(stream, _REQUEST_KWARGS_ADAPTER.validate_python(ctx.kwargs)),
+        )
+        if bedrock_route in ("invoke", "converse") and not logging.has_configured_pricing()
+        else None
+    )
+    if profile_pricing is not None and not acompletion:
+        profile_pricing.price(logging)
+
     if bedrock_route == "claude_platform":
-        provider_config = ProviderConfigManager.get_provider_chat_config(
+        provider_config: Final = ProviderConfigManager.get_provider_chat_config(
             model=model,
             provider=LlmProviders.BEDROCK,
         )
@@ -4023,17 +4044,25 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
             converse_like_model, litellm_params.get("base_model"), converse_like_attempt
         )
     else:
+        deployment_base_model: Final = litellm_params.get("base_model")
+        invoke_model: Final = invoke_model_with_base_model_provider(model, deployment_base_model)
+        invoke_litellm_params: Final = with_prompt_template_for_routed_model(litellm_params, model, invoke_model)
+        invoke_config: Final = ProviderConfigManager.get_provider_chat_config(
+            model=invoke_model,
+            provider=LlmProviders.BEDROCK,
+            base_model=deployment_base_model if isinstance(deployment_base_model, str) else None,
+        )
 
         def invoke_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
             return base_llm_http_handler.completion(
-                model=model,
+                model=invoke_model,
                 stream=stream,
                 messages=messages,
                 acompletion=acompletion,
                 api_base=api_base,
                 model_response=model_response,
                 optional_params=optional_params if fallback is None else dict(fallback.optional_params),
-                litellm_params=litellm_params if fallback is None else dict(fallback.litellm_params),
+                litellm_params=invoke_litellm_params if fallback is None else dict(fallback.litellm_params),
                 custom_llm_provider="bedrock",
                 timeout=_native_output_attempt_timeout(ctx, fallback),
                 headers=headers,
@@ -4041,27 +4070,34 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 api_key=api_key,
                 logging_obj=logging,
                 client=client,
+                provider_config=invoke_config,
             )
 
         invoke_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
         invoke_uses_native_output: Final = isinstance(
-            provider_config, AmazonAnthropicClaudeConfig
-        ) and provider_config.uses_native_output(model, invoke_params, litellm_params)
+            invoke_config, AmazonAnthropicClaudeConfig
+        ) and invoke_config.uses_native_output(invoke_model, invoke_params, invoke_litellm_params)
         response = call_with_native_output_fallback(
             invoke_attempt,
-            partial(_native_output_fallback, ctx, invoke_params, dict(litellm_params))
+            partial(_native_output_fallback, ctx, invoke_params, dict(invoke_litellm_params))
             if invoke_uses_native_output
             else None,
-            model,
+            invoke_model,
             buffered_stream_fallback=(
-                partial(_buffered_stream_fallback, invoke_params, dict(litellm_params))
+                partial(_buffered_stream_fallback, invoke_params, dict(invoke_litellm_params))
                 if invoke_uses_native_output
                 else None
             ),
             logging_obj=logging,
         )
 
-    return response
+    if profile_pricing is None:
+        return response
+    return (
+        profile_pricing.price_around(logging, response)
+        if isinstance(response, Coroutine)
+        else profile_pricing.price_if_settled(logging, response)
+    )
 
 
 def _complete_watsonx(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:

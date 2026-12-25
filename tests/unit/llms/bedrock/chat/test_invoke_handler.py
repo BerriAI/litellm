@@ -6,12 +6,18 @@ import itertools
 import json
 import re
 import struct
+import threading
+import time
+import urllib.parse
+import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
+import respx
 from botocore.credentials import Credentials
 
 import litellm
@@ -21,6 +27,12 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.bedrock.application_inference_profile import FIRST_LOOKUP_WAIT_SECONDS
+from litellm.llms.bedrock.chat import inference_profile_pricing
+from litellm.llms.bedrock.chat.inference_profile_pricing import (
+    INFERENCE_PROFILE_CALL_WAIT_SECONDS,
+    application_profile_pricing,
+)
 from litellm.llms.bedrock.chat.invoke_handler import (
     AmazonAnthropicClaudeStreamDecoder,
     AmazonOpenAICompatibleStreamDecoder,
@@ -33,10 +45,14 @@ from litellm.llms.bedrock.chat.invoke_handler import (
 from litellm.llms.bedrock.common_utils import BedrockError, get_bedrock_stream_event_statuses
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.types.llms.bedrock import BedrockInvokeNovaRequest
-from litellm.types.utils import ModelResponseStream
+from litellm.litellm_core_utils import model_cost_table
+from litellm.types.utils import CredentialItem, ModelResponseStream
 from tests.unit.llms.bedrock.slow_upstream import (
     STREAM_TIMEOUT_SECONDS,
+    slow_upstream_answer,
     slow_upstream_async_client,
     slow_upstream_sync_client,
 )
@@ -2910,6 +2926,628 @@ def test_invoke_stream_decoder_carries_the_guardrail_trace_of_the_message_stop_c
     assert traced.provider_specific_fields["amazon-bedrock-trace"] == trace
 
 
+_ARN_ACCOUNT: Final = "arn:aws:bedrock:us-east-1:123456789012"
+_APPLICATION_PROFILE_ARN: Final = f"{_ARN_ACCOUNT}:application-inference-profile/a1b2c3d4e5f6"
+_NOVA_LOOKING_PROFILE_ARN: Final = f"{_ARN_ACCOUNT}:application-inference-profile/nova1meta2ab"
+_CLAUDE_INVOKE_ANSWER: Final = json.dumps(
+    {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+).encode()
+_CLAUDE_INVOKE_STREAM: Final = b"".join(
+    _bedrock_event_stream_frame(chunk)
+    for chunk in (
+        {"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 1, "output_tokens": 0}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
+    )
+)
+_UNKNOWN_OPERATION_BODY: Final = (
+    b'{"Output":{"__type":"com.amazon.coral.service#UnknownOperationException"},"Version":"1.0"}'
+)
+
+
+def _claude_invoke_upstream(arn: str, stream: bool) -> httpx.MockTransport:
+    operation: Final = "invoke-with-response-stream" if stream else "invoke"
+    expected_path: Final = f"/model/{urllib.parse.quote(arn, safe='')}/{operation}"
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        path: Final = request.url.raw_path.decode()
+        body: Final = json.loads(request.content)
+        if path != expected_path or "anthropic_version" not in body or body.get("stop_sequences") != ["END"]:
+            return httpx.Response(404, json={"message": f"unexpected request {path} {body}"}, request=request)
+        if stream:
+            return httpx.Response(
+                200,
+                content=_CLAUDE_INVOKE_STREAM,
+                headers={"content-type": "application/vnd.amazon.eventstream"},
+                request=request,
+            )
+        return httpx.Response(
+            200, content=_CLAUDE_INVOKE_ANSWER, headers={"content-type": "application/json"}, request=request
+        )
+
+    return httpx.MockTransport(answer)
+
+
+def _answer_text(response: object) -> str:
+    if isinstance(response, litellm.ModelResponse):
+        return response.choices[0].message.content or ""
+    assert isinstance(response, CustomStreamWrapper)
+    return "".join(chunk.choices[0].delta.content or "" for chunk in response)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    ("model", "arn", "deployment"),
+    [
+        pytest.param(
+            f"bedrock/invoke/anthropic/{_APPLICATION_PROFILE_ARN}",
+            _APPLICATION_PROFILE_ARN,
+            {},
+            id="application-profile",
+        ),
+        pytest.param(
+            f"bedrock/invoke/anthropic/{_ARN_ACCOUNT}:provisioned-model/a1b2c3d4e5f6",
+            f"{_ARN_ACCOUNT}:provisioned-model/a1b2c3d4e5f6",
+            {},
+            id="provisioned",
+        ),
+        pytest.param(
+            f"bedrock/invoke/anthropic/{_ARN_ACCOUNT}:custom-model/anthropic.claude-haiku-5-5/a1b2c3d4e5f6",
+            f"{_ARN_ACCOUNT}:custom-model/anthropic.claude-haiku-5-5/a1b2c3d4e5f6",
+            {},
+            id="custom-model",
+        ),
+        pytest.param(
+            f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}",
+            _APPLICATION_PROFILE_ARN,
+            {"base_model": "bedrock/us.anthropic.claude-haiku-5-5"},
+            id="base-model",
+        ),
+        pytest.param(
+            f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}",
+            _APPLICATION_PROFILE_ARN,
+            {"model_info": {"base_model": "us.anthropic.claude-haiku-5-5"}},
+            id="model-info-base-model",
+        ),
+        pytest.param(
+            f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}",
+            _APPLICATION_PROFILE_ARN,
+            {"base_model": "claude-haiku-5-5"},
+            id="claude-base-model-without-a-bedrock-prefix",
+        ),
+        pytest.param(
+            f"bedrock/invoke/{_ARN_ACCOUNT}:custom-model/anthropic.claude-haiku-5-5/a1b2c3d4e5f6",
+            f"{_ARN_ACCOUNT}:custom-model/anthropic.claude-haiku-5-5/a1b2c3d4e5f6",
+            {"base_model": "bedrock/meta.llama3-70b-instruct-v1:0"},
+            id="custom-model-arn-over-other-base-model",
+        ),
+        pytest.param(
+            f"bedrock/invoke/claude/{_ARN_ACCOUNT}:custom-model/anthropic.claude-haiku-5-5/a1b2c3d4e5f6",
+            f"{_ARN_ACCOUNT}:custom-model/anthropic.claude-haiku-5-5/a1b2c3d4e5f6",
+            {},
+            id="custom-model-under-unlisted-spec",
+        ),
+        pytest.param(
+            f"bedrock/invoke/anthropic/{_NOVA_LOOKING_PROFILE_ARN}",
+            _NOVA_LOOKING_PROFILE_ARN,
+            {},
+            id="spec-over-provider-name-in-profile-id",
+        ),
+        pytest.param(
+            f"bedrock/invoke/{_NOVA_LOOKING_PROFILE_ARN}",
+            _NOVA_LOOKING_PROFILE_ARN,
+            {"base_model": "bedrock/us.anthropic.claude-haiku-5-5"},
+            id="base-model-over-provider-name-in-profile-id",
+        ),
+    ],
+)
+def test_an_arn_in_the_invoke_model_string_reaches_bedrock_as_the_encoded_model_id(
+    _aws_test_credentials: None, model: str, arn: str, deployment: Mapping[str, object], stream: bool
+) -> None:
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=10,
+        stop=["END"],
+        stream=stream,
+        client=HTTPHandler(client=httpx.Client(transport=_claude_invoke_upstream(arn, stream))),
+        **deployment,
+    )
+
+    assert _answer_text(response) == "hi"
+
+
+def _no_upstream_call() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(500, json={"message": f"unexpected call to {request.url}"}, request=request)
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "deployment"),
+    [
+        pytest.param(f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}", {}, id="arn-without-base-model"),
+        pytest.param(
+            "bedrock/invoke/my-imported-model",
+            {"base_model": "bedrock/us.anthropic.claude-haiku-5-5"},
+            id="non-arn-with-base-model",
+        ),
+    ],
+)
+def test_an_invoke_model_with_no_provider_to_route_by_keeps_the_unknown_provider_error(
+    _aws_test_credentials: None, model: str, deployment: Mapping[str, object]
+) -> None:
+    with pytest.raises(litellm.NotFoundError, match="Unknown provider=None"):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=10,
+            client=HTTPHandler(client=httpx.Client(transport=_no_upstream_call())),
+            **deployment,
+        )
+
+
+def _unknown_operation_upstream() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=_UNKNOWN_OPERATION_BODY, headers={"content-type": "application/json"}, request=request
+        )
+    )
+
+
+def _assert_unknown_operation_is_a_bad_gateway(error: litellm.BadGatewayError) -> None:
+    assert error.status_code == 502
+    assert "com.amazon.coral.service#UnknownOperationException" in error.message
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/invoke/anthropic.claude-haiku-5-5",
+        "bedrock/invoke/mistral.mistral-large-2407-v1:0",
+        "bedrock/invoke/cohere.command-r-plus-v1:0",
+        "bedrock/invoke/us.amazon.nova-pro-v1:0",
+        "bedrock/invoke/us.twelvelabs.pegasus-1-2-v1:0",
+        "bedrock/invoke/moonshot.kimi-k2-thinking",
+        f"bedrock/invoke/qwen2/{_ARN_ACCOUNT}:imported-model/a1b2c3d4e5f6",
+        f"bedrock/invoke/qwen3/{_ARN_ACCOUNT}:imported-model/a1b2c3d4e5f6",
+        "bedrock/invoke/qwen.qwen3-32b-v1:0",
+        "bedrock/invoke/mistral.mistral-large-3-675b-instruct",
+        "bedrock/converse/us.anthropic.claude-haiku-5-5",
+    ],
+)
+def test_a_200_unknown_operation_body_is_a_bad_gateway_error(
+    _aws_test_credentials: None, model: str, stream: bool
+) -> None:
+    with pytest.raises(litellm.BadGatewayError) as exc_info:
+        _answer_text(
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=10,
+                stream=stream,
+                client=HTTPHandler(client=httpx.Client(transport=_unknown_operation_upstream())),
+            )
+        )
+
+    _assert_unknown_operation_is_a_bad_gateway(exc_info.value)
+
+
+async def _drain_async_unknown_operation_stream() -> None:
+    stream: Final = await litellm.acompletion(
+        model="bedrock/invoke/anthropic.claude-haiku-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=10,
+        stream=True,
+        client=AsyncHTTPHandler(transport=_unknown_operation_upstream()),
+    )
+    _ = [chunk async for chunk in stream]
+
+
+@pytest.mark.asyncio
+async def test_a_200_unknown_operation_body_is_a_bad_gateway_error_on_an_async_stream(
+    _aws_test_credentials: None,
+) -> None:
+    with pytest.raises(litellm.BadGatewayError) as exc_info:
+        await _drain_async_unknown_operation_stream()
+
+    _assert_unknown_operation_is_a_bad_gateway(exc_info.value)
+
+
+def test_the_router_retries_a_200_unknown_operation_body(_aws_test_credentials: None) -> None:
+    calls: Final = itertools.count()
+    replies: Final = (_UNKNOWN_OPERATION_BODY, _CLAUDE_INVOKE_ANSWER)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=replies[min(next(calls), 1)], headers={"content-type": "application/json"}, request=request
+        )
+
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "claude", "litellm_params": {"model": "bedrock/invoke/anthropic.claude-haiku-5-5"}}],
+        num_retries=1,
+        retry_after=0,
+    )
+    response: Final = router.completion(
+        model="claude",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=10,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+    )
+
+    assert _answer_text(response) == "hi"
+    assert next(calls) == 2
+
+
+def test_a_tool_call_whose_arguments_carry_a_type_key_is_not_read_as_a_bedrock_error(
+    _aws_test_credentials: None,
+) -> None:
+    arguments: Final = {"__type": "Document", "title": "notes"}
+    tool_call_answer: Final = json.dumps(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "save", "input": arguments}],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    ).encode()
+    upstream: Final = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=tool_call_answer, headers={"content-type": "application/json"}, request=request
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/invoke/anthropic.claude-haiku-5-5",
+        messages=[{"role": "user", "content": "save my notes"}],
+        max_tokens=10,
+        client=HTTPHandler(client=httpx.Client(transport=upstream)),
+    )
+
+    assert isinstance(response, litellm.ModelResponse)
+    tool_calls: Final = response.choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert json.loads(tool_calls[0].function.arguments) == arguments
+
+
+def _sent_body(model: str, answer: bytes, request: Mapping[str, object]) -> object:
+    sent: Final[list[object]] = []  # mutable-ok: the scripted upstream records each body it receives
+
+    def respond(upstream_request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(upstream_request.content))
+        return httpx.Response(
+            200, content=answer, headers={"content-type": "application/json"}, request=upstream_request
+        )
+
+    _ = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **request,
+    )
+    (body,) = sent
+    return body
+
+
+def _sent_invoke_body(model: str, deployment: Mapping[str, object]) -> object:
+    return _sent_body(model, _CLAUDE_INVOKE_ANSWER, {"max_tokens": 3000, "reasoning_effort": "low", **deployment})
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    "model",
+    [
+        f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}",
+        f"bedrock/invoke/anthropic/{_APPLICATION_PROFILE_ARN}",
+        f"bedrock/invoke/{_ARN_ACCOUNT}:provisioned-model/nova1meta2ab",
+        f"bedrock/{_ARN_ACCOUNT}:provisioned-model/nova1meta2ab",
+    ],
+    ids=["arn", "arn-under-spec", "provisioned-arn", "provisioned-arn-without-a-route"],
+)
+def test_an_arn_with_base_model_sends_the_body_the_base_model_would_send(
+    _aws_test_credentials: None, model: str
+) -> None:
+    base_model: Final = "us.anthropic.claude-haiku-5-5"
+
+    arn_body: Final = _sent_invoke_body(model, {"base_model": f"bedrock/{base_model}"})
+
+    assert arn_body == _sent_invoke_body(f"bedrock/invoke/{base_model}", {})
+
+
+_OPENAI_CHAT_TOOL_CALL_ANSWER: Final = json.dumps(
+    {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "devstral",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "save", "arguments": '{"a": 1}'}}
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+).encode()
+
+_LLAMA_INVOKE_ANSWER: Final = json.dumps(
+    {"generation": "hi", "prompt_token_count": 1, "generation_token_count": 1, "stop_reason": "stop"}
+).encode()
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_an_arn_whose_base_model_takes_an_openai_chat_body_returns_its_tool_calls(_aws_test_credentials: None) -> None:
+    upstream: Final = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=_OPENAI_CHAT_TOOL_CALL_ANSWER, headers={"content-type": "application/json"}, request=request
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}",
+        base_model="mistral.devstral-2-123b",
+        messages=[{"role": "user", "content": "save it"}],
+        tools=[{"type": "function", "function": {"name": "save", "parameters": {"type": "object"}}}],
+        client=HTTPHandler(client=httpx.Client(transport=upstream)),
+    )
+
+    assert isinstance(response, litellm.ModelResponse)
+    tool_calls: Final = response.choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert [(call.function.name, json.loads(call.function.arguments)) for call in tool_calls] == [("save", {"a": 1})]
+
+
+_QWEN_BASE_MODEL: Final = "qwen.qwen3-32b-v1:0"
+_QWEN_ARN_STREAM_REQUEST: Final = MappingProxyType(
+    {
+        "model": f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}",
+        "base_model": _QWEN_BASE_MODEL,
+        "messages": [{"role": "user", "content": "weather in Paris"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+)
+
+
+def _qwen_tool_call_stream_upstream() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(200, content=_openai_tool_call_stream(_QWEN_BASE_MODEL), request=request)
+    )
+
+
+def _assert_streamed_qwen_tool_call(response: litellm.ModelResponse) -> None:
+    tool_call: Final = response.choices[0].message.tool_calls[0]
+    assert (tool_call.function.name, tool_call.function.arguments) == ("get_weather", '{"city": "Paris"}')
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (21, 9)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_streamed_arn_whose_base_model_takes_an_openai_chat_body_returns_its_tool_call(
+    _aws_test_credentials: None,
+) -> None:
+    stream: Final = litellm.completion(
+        **_QWEN_ARN_STREAM_REQUEST, client=HTTPHandler(client=httpx.Client(transport=_qwen_tool_call_stream_upstream()))
+    )
+
+    _assert_streamed_qwen_tool_call(litellm.stream_chunk_builder(list(stream)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+async def test_an_async_streamed_arn_whose_base_model_takes_an_openai_chat_body_returns_its_tool_call(
+    _aws_test_credentials: None,
+) -> None:
+    stream: Final = await litellm.acompletion(
+        **_QWEN_ARN_STREAM_REQUEST, client=AsyncHTTPHandler(transport=_qwen_tool_call_stream_upstream())
+    )
+
+    _assert_streamed_qwen_tool_call(litellm.stream_chunk_builder([chunk async for chunk in stream]))
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_per_request_roles_shape_the_prompt_of_an_arn_routed_by_base_model(_aws_test_credentials: None) -> None:
+    base_model: Final = "meta.llama3-70b-instruct-v1:0"
+    roles: Final = {"user": {"pre_message": "<<asks>>", "post_message": "<</asks>>"}}
+
+    arn_body: Final = _sent_body(
+        f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}", _LLAMA_INVOKE_ANSWER, {"base_model": base_model, "roles": roles}
+    )
+
+    assert arn_body == _sent_body(f"bedrock/invoke/{base_model}", _LLAMA_INVOKE_ANSWER, {"roles": roles})
+    assert "<<asks>>hi<</asks>>" in json.dumps(arn_body)
+
+
+_CONVERSE_ANSWER: Final = json.dumps(
+    {
+        "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        "metrics": {"latencyMs": 1},
+    }
+).encode()
+
+
+def test_a_provider_spec_before_an_arn_on_converse_is_left_out_of_the_model_id(_aws_test_credentials: None) -> None:
+    expected_path: Final = f"/model/{urllib.parse.quote(_APPLICATION_PROFILE_ARN, safe='')}/converse"
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.raw_path.decode() != expected_path:
+            return httpx.Response(404, json={"message": f"unexpected path {request.url.raw_path}"}, request=request)
+        return httpx.Response(
+            200, content=_CONVERSE_ANSWER, headers={"content-type": "application/json"}, request=request
+        )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/anthropic/{_APPLICATION_PROFILE_ARN}",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=10,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+    )
+
+    assert _answer_text(response) == "hi"
+
+
+def _sent_body_before_a_refusal(model: str, deployment: Mapping[str, object], request: Mapping[str, object]) -> object:
+    sent: Final[list[object]] = []  # mutable-ok: the scripted upstream records each body it receives
+
+    def refuse(upstream_request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(upstream_request.content))
+        return httpx.Response(400, json={"message": "recorded"}, request=upstream_request)
+
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model=model,
+            max_tokens=10,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(refuse))),
+            **{"messages": [{"role": "user", "content": "hi"}], **deployment, **request},
+        )
+    (body,) = sent
+    return body
+
+
+_STRICT_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "strict": True,
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": False,
+        },
+    },
+}
+_STRICT_JSON_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "answer",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "additionalProperties": False,
+        },
+    },
+}
+_HOUR_CACHED_SYSTEM_PROMPT: Final = [
+    {
+        "role": "system",
+        "content": [{"type": "text", "text": "Be terse.", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+    },
+    {"role": "user", "content": "hi"},
+]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    "resource",
+    ["provisioned-model/abc123", "imported-model/abc123", "custom-model-deployment/abc123"],
+    ids=["provisioned", "imported", "custom-deployment"],
+)
+@pytest.mark.parametrize(
+    "request_params",
+    [{"tools": [_STRICT_TOOL]}, {"response_format": _STRICT_JSON_SCHEMA}, {"messages": _HOUR_CACHED_SYSTEM_PROMPT}],
+    ids=["strict-tools", "json-schema", "hour-cache"],
+)
+def test_a_converse_arn_that_names_no_model_sends_the_same_body_with_or_without_base_model(
+    _aws_test_credentials: None, resource: str, request_params: Mapping[str, object]
+) -> None:
+    model: Final = f"bedrock/converse/{_ARN_ACCOUNT}:{resource}"
+
+    with_base_model: Final = _sent_body_before_a_refusal(
+        model, {"base_model": "bedrock/us.anthropic.claude-sonnet-4-6"}, request_params
+    )
+
+    assert with_base_model == _sent_body_before_a_refusal(model, {}, request_params)
+
+
+@pytest.mark.parametrize(
+    ("spec", "base_model"),
+    [
+        ("openai", "bedrock/meta.llama3-70b-instruct-v1:0"),
+        ("nova", "bedrock/us.anthropic.claude-haiku-5-5"),
+        ("anthropic", "bedrock/qwen.qwen3-coder-next"),
+        ("anthropic", "bedrock/mistral.mistral-large-3-675b-instruct"),
+        ("qwen2", "bedrock/qwen.qwen3-coder-next"),
+        ("mistral", "bedrock/qwen.qwen3-coder-next"),
+    ],
+)
+def test_a_provider_written_before_an_arn_wins_over_base_model(
+    _aws_test_credentials: None, spec: str, base_model: str
+) -> None:
+    model: Final = f"bedrock/invoke/{spec}/{_ARN_ACCOUNT}:imported-model/abc123"
+
+    with_base_model: Final = _sent_body_before_a_refusal(model, {"base_model": base_model}, {})
+
+    assert with_base_model == _sent_body_before_a_refusal(model, {}, {})
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("spec", "base_model"),
+    [
+        ("mistral", "bedrock/mistral.mistral-large-3-675b-instruct"),
+        ("qwen3", "bedrock/qwen.qwen3-coder-next"),
+        ("llama", "bedrock/meta.llama3-70b-instruct-v1:0"),
+        ("meta", "bedrock/meta.llama3-70b-instruct-v1:0"),
+    ],
+)
+def test_a_provider_written_before_an_arn_that_base_model_agrees_with_sends_the_base_models_body(
+    _aws_test_credentials: None, spec: str, base_model: str
+) -> None:
+    model: Final = f"bedrock/invoke/{spec}/{_ARN_ACCOUNT}:imported-model/abc123"
+
+    with_base_model: Final = _sent_body_before_a_refusal(model, {"base_model": base_model}, {})
+
+    assert with_base_model == _sent_body_before_a_refusal(f"bedrock/invoke/{base_model.removeprefix('bedrock/')}", {}, {})
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    "reasoning",
+    [{"reasoning_effort": "low"}, {"thinking": {"type": "enabled", "budget_tokens": 1024}}],
+    ids=["reasoning-effort", "thinking"],
+)
+def test_a_param_an_arn_without_base_model_cannot_map_names_base_model_in_the_error(
+    _aws_test_credentials: None, reasoning: Mapping[str, object]
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="set `base_model` on the deployment"):
+        litellm.completion(
+            model=f"bedrock/invoke/anthropic/{_APPLICATION_PROFILE_ARN}",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=2048,
+            client=HTTPHandler(client=httpx.Client(transport=_no_upstream_call())),
+            **reasoning,
+        )
+
+
 NOVA_INVOKE_STREAM_EVENTS: Final = (
     {"messageStart": {"role": "assistant"}},
     {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}},
@@ -3113,6 +3751,732 @@ async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
     assert logged["response_cost"] == pytest.approx(
         1000 * (price["input_cost_per_token"] + price["output_cost_per_token"])
     )
+
+
+_PROFILE_MODEL: Final = "anthropic.claude-sonnet-5-5"
+_CONVERSE_STREAM: Final = b"".join(
+    (
+        _converse_event_frame("messageStart", {"role": "assistant"}),
+        _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+        _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+        _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+        _converse_event_frame("metadata", {"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}}),
+    )
+)
+_BEDROCK_ANSWERS: Final = MappingProxyType(
+    {
+        "invoke": (_CLAUDE_INVOKE_ANSWER, "application/json"),
+        "invoke-with-response-stream": (_CLAUDE_INVOKE_STREAM, "application/vnd.amazon.eventstream"),
+        "converse": (_CONVERSE_ANSWER, "application/json"),
+        "converse-stream": (_CONVERSE_STREAM, "application/vnd.amazon.eventstream"),
+    }
+)
+
+
+def _fresh_application_profile_arn(region: str = "us-east-1") -> str:
+    return f"arn:aws:bedrock:{region}:123456789012:application-inference-profile/{uuid.uuid4().hex[:12]}"
+
+
+def _bedrock_runtime(model_id: str) -> Callable[[httpx.Request], httpx.Response]:
+    model_path: Final = f"/model/{urllib.parse.quote(model_id, safe='')}/"
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        path: Final = request.url.raw_path.decode()
+        operation: Final = path.removeprefix(model_path)
+        if operation == path or operation not in _BEDROCK_ANSWERS:
+            return httpx.Response(404, json={"message": f"unexpected request {path}"}, request=request)
+        content, content_type = _BEDROCK_ANSWERS[operation]
+        return httpx.Response(200, content=content, headers={"content-type": content_type}, request=request)
+
+    return answer
+
+
+def _profile_runs(*model_arns: str) -> Callable[[httpx.Request], httpx.Response]:
+    return lambda request: httpx.Response(
+        200, json={"models": [{"modelArn": arn} for arn in model_arns], "type": "APPLICATION"}, request=request
+    )
+
+
+def _get_inference_profile_denied(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        403,
+        json={"message": "User is not authorized to perform: bedrock:GetInferenceProfile"},
+        headers={"x-amzn-ErrorType": "AccessDeniedException"},
+        request=request,
+    )
+
+
+def _bedrock_with_control_plane(
+    model_id: str, control_plane: Callable[[httpx.Request], httpx.Response], aws: respx.MockRouter
+) -> tuple[httpx.MockTransport, Sequence[str]]:
+    lookups: Final[list[str]] = []  # mutable-ok: the control plane records each lookup the test counts
+    runtime: Final = _bedrock_runtime(model_id)
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if not request.url.host.startswith("bedrock."):
+            return runtime(request)
+        region: Final = request.url.host.split(".")[1]
+        assert f"/{region}/bedrock/aws4_request" in request.headers["authorization"]
+        lookups.append(request.url.raw_path.decode())
+        return control_plane(request)
+
+    aws.get(path__startswith="/inference-profiles/").mock(side_effect=route)
+    return httpx.MockTransport(route), lookups
+
+
+async def _async_cost(request: Mapping[str, object], transport: httpx.MockTransport) -> object:
+    response: Final = await litellm.acompletion(client=AsyncHTTPHandler(transport=transport), **request)
+    if isinstance(response, CustomStreamWrapper):
+        chunks: Final = [chunk async for chunk in response]
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "hi"
+        return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(chunks))
+    assert _answer_text(response) == "hi"
+    return response._hidden_params["response_cost"]
+
+
+def _cost(request: Mapping[str, object], transport: httpx.MockTransport, is_async: bool) -> object:
+    if is_async:
+        return asyncio.run(_async_cost(request, transport))
+    response: Final = litellm.completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **request)
+    if isinstance(response, CustomStreamWrapper):
+        chunks: Final = list(response)
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "hi"
+        return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(chunks))
+    assert _answer_text(response) == "hi"
+    return response._hidden_params["response_cost"]
+
+
+def _chat(model: str, stream: bool = False) -> Mapping[str, object]:
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 10,
+        "stop": ["END"],
+        "stream": stream,
+    }
+
+
+def _model_id_cost(route: str, model_id: str, stream: bool = False, is_async: bool = False) -> object:
+    transport: Final = httpx.MockTransport(_bedrock_runtime(model_id))
+    return _cost(_chat(route.format(model_id), stream), transport, is_async)
+
+
+def _foundation_model_arn(region: str, model_id: str = _PROFILE_MODEL) -> str:
+    return f"arn:aws:bedrock:{region}::foundation-model/{model_id}"
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    ("arn_route", "model_id_route"),
+    [
+        pytest.param("bedrock/invoke/anthropic/{}", "bedrock/invoke/{}", id="invoke"),
+        pytest.param("bedrock/converse/{}", "bedrock/converse/{}", id="converse"),
+        pytest.param("bedrock/{}", "bedrock/{}", id="default-route"),
+    ],
+)
+def test_an_application_profile_arn_without_base_model_costs_what_its_model_costs_after_one_lookup(
+    arn_route: str, model_id_route: str, stream: bool, is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+    model_id_cost: Final = _model_id_cost(model_id_route, _PROFILE_MODEL, stream, is_async)
+
+    costs: Final = tuple(_cost(_chat(arn_route.format(arn), stream), transport, is_async) for _ in range(2))
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert costs == (pytest.approx(model_id_cost), pytest.approx(model_id_cost))
+    assert lookups == [f"/inference-profiles/{urllib.parse.quote(arn, safe='')}"]
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize(
+    ("profile_regions", "priced_as"),
+    [
+        pytest.param(("us-east-1", "us-east-2", "us-west-2"), f"us.{_PROFILE_MODEL}", id="us-geo"),
+        pytest.param(("ap-northeast-1", "ap-northeast-3"), f"jp.{_PROFILE_MODEL}", id="japan-geo"),
+        pytest.param(("",), f"global.{_PROFILE_MODEL}", id="global"),
+    ],
+)
+def test_a_profile_copied_from_a_cross_region_profile_costs_what_that_cross_region_model_costs(
+    profile_regions: tuple[str, ...], priced_as: str, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn(profile_regions[0] or "us-east-1")
+    profile: Final = _profile_runs(*(_foundation_model_arn(region) for region in profile_regions))
+    transport, _ = _bedrock_with_control_plane(arn, profile, respx_mock)
+
+    cost: Final = _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async=False)
+
+    assert cost == pytest.approx(_model_id_cost("bedrock/converse/{}", priced_as))
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_denied_profile_lookup_keeps_the_call_and_its_cost_and_warns_once_how_to_price_it(
+    is_async: bool, caplog: pytest.LogCaptureFixture, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _get_inference_profile_denied, respx_mock)
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        costs: Final = tuple(_cost(_chat(f"bedrock/converse/{arn}"), transport, is_async) for _ in range(2))
+
+    warnings: Final = [record.getMessage() for record in caplog.records if "GetInferenceProfile" in record.getMessage()]
+    assert costs == (None, None)
+    assert len(lookups) == 1
+    assert len(warnings) == 1
+    assert arn in warnings[0] and "bedrock:GetInferenceProfile" in warnings[0] and "base_model" in warnings[0]
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        pytest.param({"base_model": "bedrock/anthropic.claude-haiku-5-5"}, id="base-model"),
+        pytest.param(
+            {"metadata": {"model_info": {"base_model": "bedrock/anthropic.claude-haiku-5-5"}}}, id="model-info"
+        ),
+    ],
+)
+def test_base_model_prices_an_application_profile_arn_without_a_lookup(
+    deployment: Mapping[str, object], is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+
+    cost: Final = _cost({**_chat(f"bedrock/converse/{arn}"), **deployment}, transport, is_async)
+
+    assert cost == pytest.approx(_model_id_cost("bedrock/converse/{}", "anthropic.claude-haiku-5-5"))
+    assert lookups == []
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("key", "registered"),
+    [("{}", True), ("bedrock/{}", True), ("bedrock/converse/{}", True), ("{}", False), ("bedrock/converse/{}", False)],
+    ids=["registered-arn", "registered-bedrock-arn", "registered-model", "cost-map-arn", "cost-map-model"],
+)
+def test_a_price_set_for_an_application_profile_arn_prices_it_without_a_lookup(
+    key: str, registered: bool, is_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+    profile_model: Final = litellm.model_cost["anthropic.claude-haiku-5-5"]
+    row: Final = {
+        "input_cost_per_token": 10 * profile_model["input_cost_per_token"],
+        "output_cost_per_token": 10 * profile_model["output_cost_per_token"],
+        "litellm_provider": "bedrock",
+        "mode": "chat",
+    }
+    if registered:
+        litellm.register_model({key.format(arn): row})
+    else:
+        monkeypatch.setitem(litellm.model_cost, key.format(arn), row)
+
+    cost: Final = _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async)
+
+    assert cost == pytest.approx(10 * _model_id_cost("bedrock/converse/{}", "anthropic.claude-haiku-5-5"))
+    assert lookups == []
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("uplift", ["regional_endpoint_uplift_multiplier", "fedramp_uplift_multiplier"])
+def test_an_uplift_alone_on_an_application_profile_arn_leaves_it_priced_by_its_lookup(
+    uplift: str, is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+
+    cost: Final = _cost({**_chat(f"bedrock/converse/{arn}"), uplift: 1.5}, transport, is_async)
+
+    assert cost == pytest.approx(_model_id_cost("bedrock/converse/{}", _PROFILE_MODEL))
+    assert lookups == [f"/inference-profiles/{urllib.parse.quote(arn, safe='')}"]
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+def test_an_uplift_a_failed_attempt_left_on_a_reused_logger_leaves_an_application_profile_arn_priced_by_its_lookup(
+    respx_mock: respx.MockRouter,
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+    client: Final = HTTPHandler(client=httpx.Client(transport=transport))
+    reused: Final = {
+        "litellm_call_id": "reused-call",
+        "litellm_logging_obj": LiteLLMLoggingObj(
+            model=arn,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            call_type="completion",
+            start_time=datetime.datetime.now(),
+            litellm_call_id="reused-call",
+            function_id="reused-call",
+        ),
+    }
+    with pytest.raises(litellm.NotFoundError):
+        litellm.completion(
+            client=client,
+            **_chat(f"bedrock/converse/{_PROFILE_MODEL}"),
+            regional_endpoint_uplift_multiplier=1.5,
+            num_retries=0,
+            **reused,
+        )
+
+    fallback: Final = litellm.completion(client=client, **_chat(f"bedrock/converse/{arn}"), **reused)
+
+    assert fallback._hidden_params["response_cost"] == pytest.approx(
+        _model_id_cost("bedrock/converse/{}", _PROFILE_MODEL)
+    )
+    assert lookups == [f"/inference-profiles/{urllib.parse.quote(arn, safe='')}"]
+
+
+def _profile_arn_model_id_cost(where: str, arn: str, transport: httpx.MockTransport) -> object:
+    deployment: Final = _chat(f"bedrock/invoke/anthropic/my-claude-{uuid.uuid4().hex}")
+    match where:
+        case "call":
+            return _cost({**deployment, "model_id": arn}, transport, is_async=False)
+        case "named-credential":
+            return _cost({**deployment, "litellm_credential_name": "bedrock-deployment"}, transport, is_async=False)
+        case _:
+            router: Final = litellm.Router(
+                model_list=[{"model_name": "profile", "litellm_params": {"model": deployment["model"], "model_id": arn}}],
+                num_retries=0,
+            )
+            response: Final = router.completion(
+                client=HTTPHandler(client=httpx.Client(transport=transport)), **{**deployment, "model": "profile"}
+            )
+            assert _answer_text(response) == "hi"
+            return response._hidden_params["response_cost"]
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("where", ["call", "named-credential", "router"])
+def test_a_profile_arn_given_as_the_model_id_costs_what_its_model_costs_after_one_lookup(
+    where: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="bedrock-deployment", credential_values={"model_id": arn}, credential_info={})],
+    )
+
+    cost: Final = _profile_arn_model_id_cost(where, arn, transport)
+
+    model_id_cost: Final = _model_id_cost("bedrock/invoke/{}", _PROFILE_MODEL)
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert cost == pytest.approx(model_id_cost)
+    assert lookups == [f"/inference-profiles/{urllib.parse.quote(arn, safe='')}"]
+
+
+_ROW_RATES: Final = MappingProxyType({"input_cost_per_token": 1e-03, "output_cost_per_token": 2e-03})
+
+
+def _answering_any_model(
+    answer: bytes, lookups: list[str], aws: respx.MockRouter  # mutable-ok: lookups records each lookup made
+) -> httpx.MockTransport:
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/inference-profiles/"):
+            lookups.append(request.url.raw_path.decode())
+            return httpx.Response(500, json={"message": "no lookup expected"}, request=request)
+        return httpx.Response(200, content=answer, headers={"content-type": "application/json"}, request=request)
+
+    aws.get(path__startswith="/inference-profiles/").mock(side_effect=route)
+    return httpx.MockTransport(route)
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize(
+    ("route", "key", "given_as"),
+    (
+        *(
+            ("invoke/anthropic/", key, given_as)
+            for key, given_as in itertools.product(
+                ("{arn}", "bedrock/{arn}", "bedrock/converse/{arn}"), ("model", "model_id")
+            )
+        ),
+        ("invoke/anthropic/", "{model}", "model_id"),
+        ("nova/", "bedrock/{arn}", "model"),
+    ),
+)
+def test_a_profile_arn_chat_costs_the_cost_map_row_that_spares_it_the_lookup(
+    route: str, key: str, given_as: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model: Final = f"bedrock/{route}{arn}" if given_as == "model" else f"bedrock/{route}my-claude-{uuid.uuid4().hex}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        key.format(arn=arn, model=model),
+        {**_ROW_RATES, "litellm_provider": "bedrock", "mode": "chat"},
+    )
+    model_cost_table.changed_in_place()
+    lookups: Final[list[str]] = []  # mutable-ok: the transport records any lookup the test forbids
+    answer: Final = _CONVERSE_ANSWER if route == "nova/" else _CLAUDE_INVOKE_ANSWER
+    request: Final = {**_chat(model), **({"model_id": arn} if given_as == "model_id" else {})}
+
+    cost: Final = _cost(request, _answering_any_model(answer, lookups, respx_mock), is_async=False)
+
+    assert cost == pytest.approx(_ROW_RATES["input_cost_per_token"] + _ROW_RATES["output_cost_per_token"])
+    assert lookups == []
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_model_id_target_prices_an_application_profile_arn_call_as_that_target_without_a_lookup(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(
+        "anthropic.claude-haiku-5-5", _profile_runs(_foundation_model_arn("us-east-1")), respx_mock
+    )
+    request: Final = {**_chat(f"bedrock/converse/{arn}"), "model_id": "anthropic.claude-haiku-5-5"}
+
+    cost: Final = _cost(request, transport, is_async)
+
+    assert cost == pytest.approx(_model_id_cost("bedrock/converse/{}", "anthropic.claude-haiku-5-5"))
+    assert lookups == []
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_profile_lookup_goes_to_the_configured_control_plane_endpoint(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    runtime: Final = _bedrock_runtime(arn)
+    profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
+    lookup_hosts: Final[list[str]] = []  # mutable-ok: the transport records which host each lookup reached
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.startswith("/inference-profiles/"):
+            return runtime(request)
+        lookup_hosts.append(request.url.host)
+        return profile(request)
+
+    respx_mock.get(path__startswith="/inference-profiles/").mock(side_effect=route)
+    deployment: Final = {
+        **_chat(f"bedrock/converse/{arn}"),
+        "aws_bedrock_control_plane_endpoint": "https://bedrock-vpce.example.internal",
+    }
+    cost: Final = _cost(deployment, httpx.MockTransport(route), is_async)
+
+    assert lookup_hosts == ["bedrock-vpce.example.internal"]
+    assert cost == pytest.approx(_model_id_cost("bedrock/converse/{}", _PROFILE_MODEL))
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_responses_call_to_an_application_profile_arn_costs_what_its_model_costs(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+
+    def responses_cost(model: str, model_transport: httpx.MockTransport) -> object:
+        if is_async:
+            response: Final = asyncio.run(
+                litellm.aresponses(model=model, input="hi", client=AsyncHTTPHandler(transport=model_transport))
+            )
+            return response._hidden_params["response_cost"]
+        sync_response: Final = litellm.responses(
+            model=model, input="hi", client=HTTPHandler(client=httpx.Client(transport=model_transport))
+        )
+        return sync_response._hidden_params["response_cost"]
+
+    model_id_cost: Final = responses_cost(
+        f"bedrock/converse/{_PROFILE_MODEL}", httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
+    )
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert responses_cost(f"bedrock/converse/{arn}", transport) == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+_FIRST_OUTPUT_DEADLINE_SECONDS: Final = 5.0
+_LONG_LOOKUP_WAIT_SECONDS: Final = 3 * _FIRST_OUTPUT_DEADLINE_SECONDS
+_HANG_GUARD_SECONDS: Final = 60.0
+
+
+@pytest.fixture
+def _long_profile_lookup_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inference_profile_pricing, "INFERENCE_PROFILE_CALL_WAIT_SECONDS", _LONG_LOOKUP_WAIT_SECONDS)
+
+
+def _never_answered(request: httpx.Request) -> httpx.ReadTimeout:
+    return httpx.ReadTimeout("the control plane never answered", request=request)
+
+
+def _hangs_until(released: threading.Event) -> Callable[[httpx.Request], httpx.Response]:
+    profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
+
+    def control_plane(request: httpx.Request) -> httpx.Response:
+        if not released.wait(_HANG_GUARD_SECONDS):
+            raise _never_answered(request)
+        return profile(request)
+
+    return control_plane
+
+
+def _hung_then_answered(arn: str, is_async: bool, aws: respx.MockRouter) -> tuple[object, Sequence[str]]:
+    released: Final = threading.Event()
+    transport, lookups = _bedrock_with_control_plane(arn, _hangs_until(released), aws)
+    _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async)
+    released.set()
+    return _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async), lookups
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_call_returns_while_its_profile_lookup_hangs_and_later_calls_are_priced_once_it_answers(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model_id_cost: Final = _model_id_cost("bedrock/converse/{}", _PROFILE_MODEL, is_async=is_async)
+
+    later_cost, lookups = _hung_then_answered(arn, is_async, respx_mock)
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert later_cost == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+def _bedrock_answering_once_its_profile_lookup_settles(
+    arn: str, aws: respx.MockRouter
+) -> tuple[httpx.MockTransport, Sequence[str]]:
+    released: Final = threading.Event()
+    control_plane, lookups = _bedrock_with_control_plane(arn, _hangs_until(released), aws)
+    runtime: Final = _bedrock_runtime(arn)
+    pricing: Final = application_profile_pricing(f"bedrock/converse/{arn}", {}, {}, None, None, None)
+    assert pricing is not None
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.url.host.startswith("bedrock."):
+            return control_plane.handle_request(request)
+        released.set()
+        deadline: Final = time.monotonic() + _HANG_GUARD_SECONDS
+        while pricing.settled_model_id() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return runtime(request)
+
+    return httpx.MockTransport(route), lookups
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+def test_a_profile_lookup_that_answers_after_the_wait_but_before_bedrock_answers_still_prices_the_call(
+    stream: bool, is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model_id_cost: Final = _model_id_cost("bedrock/converse/{}", _PROFILE_MODEL, stream, is_async)
+    transport, lookups = _bedrock_answering_once_its_profile_lookup_settles(arn, respx_mock)
+
+    cost: Final = _cost(_chat(f"bedrock/converse/{arn}", stream), transport, is_async)
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert cost == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+def _router_with_a_first_output_deadline(
+    model: str, deadline: float = INFERENCE_PROFILE_CALL_WAIT_SECONDS
+) -> litellm.Router:
+    return litellm.Router(
+        model_list=[{"model_name": "deployment", "litellm_params": {"model": model, "stream_ttft_timeout": deadline}}],
+        num_retries=0,
+    )
+
+
+def _router_stream_cost(
+    model: str, transport: httpx.MockTransport, is_async: bool, deadline: float = INFERENCE_PROFILE_CALL_WAIT_SECONDS
+) -> object:
+    return _routed_stream_cost(_router_with_a_first_output_deadline(model, deadline), transport, is_async)
+
+
+def _routed_stream_cost(
+    router: litellm.Router, transport: httpx.MockTransport, is_async: bool, **request_params: object
+) -> object:
+    request: Final = {**_chat("deployment", stream=True), **request_params}
+
+    async def async_stream() -> tuple[object, list[ModelResponseStream]]:
+        response: Final = await router.acompletion(client=AsyncHTTPHandler(transport=transport), **request)
+        assert isinstance(response, CustomStreamWrapper)
+        return response, [chunk async for chunk in response]
+
+    def sync_stream() -> tuple[object, list[ModelResponseStream]]:
+        response: Final = router.completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **request)
+        assert isinstance(response, CustomStreamWrapper)
+        return response, list(response)
+
+    response, chunks = asyncio.run(async_stream()) if is_async else sync_stream()
+    assert isinstance(response, CustomStreamWrapper)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "hi"
+    return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(chunks))
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map", "_long_profile_lookup_wait")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_streamed_profile_call_answers_within_its_stream_ttft_timeout_while_its_lookup_is_slow_and_is_still_priced(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
+    model_id_cost: Final = _router_stream_cost(
+        f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async, _FIRST_OUTPUT_DEADLINE_SECONDS
+    )
+    transport, lookups = _bedrock_answering_once_its_profile_lookup_settles(arn, respx_mock)
+
+    cost: Final = _router_stream_cost(f"bedrock/converse/{arn}", transport, is_async, _FIRST_OUTPUT_DEADLINE_SECONDS)
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert cost == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+def _streamed_cost(router: litellm.Router) -> object:
+    response: Final = router.completion(**_chat("deployment", stream=True))
+    assert isinstance(response, CustomStreamWrapper)
+    chunks: Final = list(response)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "hi"
+    return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(chunks))
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+def test_a_profile_lookup_slower_than_a_sync_streamed_calls_first_output_deadline_still_prices_the_next_call(
+    respx_mock: respx.MockRouter,
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
+    model_id_cost: Final = _router_stream_cost(f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async=False)
+    profile: Final = json.dumps({"models": [{"modelArn": _foundation_model_arn("us-east-1")}], "type": "APPLICATION"})
+    _, lookups = _bedrock_with_control_plane(arn, slow_upstream_answer(profile.encode()), respx_mock)
+    respx_mock.post(path__startswith="/model/").mock(side_effect=_bedrock_runtime(arn))
+    router: Final = _router_with_a_first_output_deadline(f"bedrock/converse/{arn}")
+    pricing: Final = application_profile_pricing(f"bedrock/converse/{arn}", {}, {}, None, None, None)
+    assert pricing is not None
+
+    _streamed_cost(router)
+    settle_by: Final = time.monotonic() + FIRST_LOOKUP_WAIT_SECONDS
+    while pricing.settled_model_id() is None and time.monotonic() < settle_by:
+        time.sleep(0.01)
+    next_cost: Final = _streamed_cost(router)
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert next_cost == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map", "_long_profile_lookup_wait")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_streamed_profile_call_does_not_wait_on_its_lookup_under_a_default_stream_ttft_timeout_given_as_a_string(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
+    model_id_cost: Final = _router_stream_cost(
+        f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async, _FIRST_OUTPUT_DEADLINE_SECONDS
+    )
+    transport, lookups = _bedrock_answering_once_its_profile_lookup_settles(arn, respx_mock)
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "deployment", "litellm_params": {"model": f"bedrock/converse/{arn}"}}],
+        default_litellm_params={"stream_ttft_timeout": str(_FIRST_OUTPUT_DEADLINE_SECONDS)},
+        num_retries=0,
+    )
+
+    cost: Final = _routed_stream_cost(router, transport, is_async)
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert cost == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+def _bedrock_answering_while_its_profile_lookup_waits_for_it(
+    arn: str, aws: respx.MockRouter, released: threading.Event
+) -> tuple[httpx.MockTransport, Sequence[str]]:
+    bedrock_called: Final = threading.Event()
+    profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
+
+    def control_plane(request: httpx.Request) -> httpx.Response:
+        if bedrock_called.wait(_LONG_LOOKUP_WAIT_SECONDS / 4) and not released.wait(_HANG_GUARD_SECONDS):
+            raise _never_answered(request)
+        return profile(request)
+
+    bedrock, lookups = _bedrock_with_control_plane(arn, control_plane, aws)
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if not request.url.host.startswith("bedrock."):
+            bedrock_called.set()
+        return bedrock.handle_request(request)
+
+    return httpx.MockTransport(route), lookups
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map", "_long_profile_lookup_wait")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_streamed_profile_call_still_waits_on_its_lookup_under_a_stream_ttft_timeout_sent_through_the_proxy(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
+    model_id_cost: Final = _router_stream_cost(
+        f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async, _FIRST_OUTPUT_DEADLINE_SECONDS
+    )
+    released: Final = threading.Event()
+    transport, lookups = _bedrock_answering_while_its_profile_lookup_waits_for_it(arn, respx_mock, released)
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "deployment", "litellm_params": {"model": f"bedrock/converse/{arn}"}}],
+        num_retries=0,
+    )
+    request_data: Final = {"stream_ttft_timeout": 2 * _LONG_LOOKUP_WAIT_SECONDS}
+    proxy_data: Final = LiteLLMProxyRequestSetup.add_litellm_data_for_backend_llm_call(
+        headers={}, request_data=request_data, user_api_key_dict=UserAPIKeyAuth()
+    )
+
+    cost: Final = _routed_stream_cost(router, transport, is_async, **request_data, **proxy_data)
+    released.set()
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert cost == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+def _profile_readable_only_with(access_key_id: str) -> Callable[[httpx.Request], httpx.Response]:
+    profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
+
+    def control_plane(request: httpx.Request) -> httpx.Response:
+        if f"Credential={access_key_id}/" in request.headers["authorization"]:
+            return profile(request)
+        return _get_inference_profile_denied(request)
+
+    return control_plane
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_profile_lookup_denied_to_one_aws_identity_prices_every_identity_once_another_identity_reads_it(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_readable_only_with("allowed-key-id"), respx_mock)
+    model_id_cost: Final = _model_id_cost("bedrock/converse/{}", _PROFILE_MODEL, is_async=is_async)
+
+    def cost_as(access_key_id: str) -> object:
+        request: Final = {
+            **_chat(f"bedrock/converse/{arn}"),
+            "aws_access_key_id": access_key_id,
+            "aws_secret_access_key": "test-secret",
+        }
+        return _cost(request, transport, is_async)
+
+    costs: Final = (cost_as("denied-key-id"), cost_as("allowed-key-id"), cost_as("denied-key-id"))
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert costs == (None, pytest.approx(model_id_cost), pytest.approx(model_id_cost))
+    assert len(lookups) == 2
 
 
 _NOVA_STREAM_MODEL: Final = "us.amazon.nova-2-lite-v1:0"

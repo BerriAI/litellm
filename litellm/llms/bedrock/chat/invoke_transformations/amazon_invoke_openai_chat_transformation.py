@@ -1,12 +1,13 @@
 from collections.abc import Mapping
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import httpx
 
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.chat_completions.transformation import AmazonBedrockRuntimeChatCompletionsConfig
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import AmazonInvokeConfig
+from litellm.llms.bedrock.common_utils import bedrock_error_in_success_body
 from litellm.llms.mistral.common_utils import with_mistral_tool_call_ids
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
@@ -102,6 +103,9 @@ class AmazonInvokeOpenAIChatConfig(AmazonInvokeConfig):
         api_key: str | None = None,
         json_mode: bool | None = None,
     ) -> ModelResponse:
+        success_body_error: Final = bedrock_error_in_success_body(raw_response)
+        if success_body_error is not None:
+            raise success_body_error
         return self._chat_body.transform_response(
             model=model,
             raw_response=raw_response,

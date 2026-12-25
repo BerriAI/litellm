@@ -899,6 +899,45 @@ def test_bedrock_chat_invoke_response_format_stub_still_upgrades_legacy_thinking
     assert result["output_config"] == {"effort": "high"}
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "invoke/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+        "invoke/anthropic/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+    ],
+)
+def test_bedrock_invoke_claude_arn_with_a_base_model_inlines_remote_images(
+    model, monkeypatch, respx_mock, local_model_cost_map
+):
+    image_url: Final = f"https://img.example/{uuid.uuid4()}.png"
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    respx_mock.get(image_url).mock(
+        return_value=httpx.Response(200, content=ONE_PIXEL_PNG, headers={"content-type": "image/png"})
+    )
+
+    body: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model=model,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe the image"},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            }
+        ],
+        optional_params={},
+        litellm_params={"base_model": "us.anthropic.claude-haiku-5-5"},
+        headers={},
+    )
+
+    assert body["messages"][0]["content"][1]["source"] == {
+        "type": "base64",
+        "media_type": "image/png",
+        "data": base64.b64encode(ONE_PIXEL_PNG).decode(),
+    }
+
+
 async def test_bedrock_invoke_claude_async_completion_inlines_remote_images_off_the_event_loop(async_only_image_fetch):
     image_url = f"http://img.example/{uuid.uuid4()}.png"
     captured = {}

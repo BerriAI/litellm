@@ -34,6 +34,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.bedrock.common_utils import bedrock_service_error
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.endpoints import router as messages_router
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1727,6 +1728,45 @@ async def test_messages_error_relays_the_provider_code(status_code: int) -> None
     error: Final = json.loads(response.body)["error"]
     assert response.status_code == status_code
     assert error["provider_specific_fields"] == {"code": "provider_code"}
+
+
+@pytest.mark.asyncio
+async def test_messages_error_relays_the_provider_request_id() -> None:
+    import litellm.proxy.anthropic_endpoints.endpoints as ep
+
+    with pytest.raises(litellm.BadGatewayError) as mapped:
+        exception_type(
+            model="anthropic.claude-sonnet-4-5-20250929-v1:0",
+            original_exception=bedrock_service_error(
+                "com.amazon.coral.service#UnknownOperationException",
+                httpx.Headers(
+                    {
+                        "x-amzn-RequestId": "bedrock-request-1",
+                        "Set-Cookie": "gateway-session=1",
+                        "Authorization": "Bearer upstream",
+                        "x-api-key": "upstream-key",
+                    }
+                ),
+            ),
+            custom_llm_provider="bedrock",
+        )
+    with (
+        patch.object(ep, "read_request_body", new=AsyncMock(return_value={})),
+        patch.object(
+            ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=AsyncMock(side_effect=mapped.value)
+        ),
+        patch.object(proxy_server, "proxy_logging_obj") as logging_obj,
+    ):
+        logging_obj.post_call_failure_hook = AsyncMock()
+        response: Final = await ep.anthropic_response(
+            fastapi_response=MagicMock(),
+            request=MagicMock(headers={}),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    assert response.status_code == 502
+    assert response.headers.get("llm_provider-x-amzn-requestid") == "bedrock-request-1"
+    assert not {"llm_provider-set-cookie", "llm_provider-authorization", "llm_provider-x-api-key"} & set(response.headers)
 
 
 _UPSTREAM_MESSAGE: Final = MappingProxyType(

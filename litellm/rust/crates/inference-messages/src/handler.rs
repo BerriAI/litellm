@@ -346,6 +346,7 @@ async fn call_provider(
         });
     }
     let status = head.status;
+    let headers = head.headers.clone();
     let text = read_body(response, timeout).await?;
     drop(exchange);
     log_response_body(&text);
@@ -357,7 +358,7 @@ async fn call_provider(
         // body it cannot parse, and the public mapping classifies it by that status.
         return Err(litellm_http::Error::upstream(status, text).into());
     }
-    decode_response(config, &identity.model, &text).map(MessagesCallResponse::Complete)
+    decode_response(config, &identity.model, &text, &headers).map(MessagesCallResponse::Complete)
 }
 
 async fn hosted_response(
@@ -406,7 +407,7 @@ async fn hosted_response(
     context
         .raw_response_received(RawResponse::new(text.clone()).with_head(ResponseHead {
             status,
-            headers,
+            headers: headers.clone(),
             sent_body,
             streamed: false,
         }))
@@ -414,7 +415,7 @@ async fn hosted_response(
     if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_err() {
         return Err(litellm_http::Error::upstream(status, text).into());
     }
-    decode_response(config, &identity.model, &text).map(MessagesCallResponse::Complete)
+    decode_response(config, &identity.model, &text, &headers).map(MessagesCallResponse::Complete)
 }
 
 fn hosted_request(
@@ -896,6 +897,7 @@ fn decode_response(
     config: &dyn BaseMessagesConfig,
     model: &str,
     text: &str,
+    headers: &[(String, String)],
 ) -> Result<MessagesBody, Error> {
     let marked = litellm_host::raw_json::mark_wide_numbers(text);
     let response = match serde_json::from_str::<MessagesResponse>(&marked) {
@@ -909,7 +911,7 @@ fn decode_response(
             };
             body.entry("stop_sequence").or_insert(Value::Null);
             return config
-                .transform_unchecked_response(body)
+                .transform_unchecked_response(body, headers)
                 .map(MessagesBody::Unchecked)
                 .map_err(Error::from)
                 .map_err(Error::after_send);
@@ -1152,7 +1154,7 @@ mod tests {
         #[case] provider: litellm_core_utils::get_llm_provider_logic::LlmProviders,
         #[case] refused: bool,
     ) {
-        let provider = crate::common_utils::messages_provider(provider, "claude-sonnet-4-5")
+        let provider = crate::common_utils::messages_provider(provider, "claude-sonnet-4-5", None)
             .expect("provider");
         assert_eq!(
             super::unsendable_url(provider, "https://api.example.com/v1\t/messages").is_some(),
@@ -1333,10 +1335,11 @@ mod tests {
         #[case] model: &str,
         #[case] expected: Option<Value>,
     ) {
-        let config = messages_provider(provider, model).unwrap().config();
+        let config = messages_provider(provider, model, None).unwrap().config();
         let envelope =
             r#"{"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}"#;
-        let Ok(MessagesBody::Unchecked(body)) = decode_response(config, model, envelope) else {
+        let Ok(MessagesBody::Unchecked(body)) = decode_response(config, model, envelope, &[])
+        else {
             panic!("an error envelope decodes unchecked");
         };
         assert_eq!(body.get("usage").cloned(), expected);

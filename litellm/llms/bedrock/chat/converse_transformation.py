@@ -183,6 +183,8 @@ from ..common_utils import (
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
     bedrock_row_rejects_stop_sequences,
+    bedrock_service_error,
+    bedrock_service_error_type,
     bedrock_unknown_reasoning_effort_message,
     get_anthropic_beta_from_headers,
     get_bedrock_tool_name,
@@ -4024,6 +4026,22 @@ class AmazonConverseConfig(BaseConfig):
         real_tools: Final = [t for i, t in enumerate(tools) if i not in json_tool_indices]
         return real_tools if real_tools else None
 
+    @staticmethod
+    def _converse_response_block(response: httpx.Response) -> ConverseResponseBlock:
+        try:
+            decoded_response: Final[ConverseResponseBlock] = response.json()
+            completion_response: Final = ConverseResponseBlock(**decoded_response)
+        except Exception as e:
+            raise BedrockError(
+                message=f"Error converting to valid response block={e}. File an issue if litellm error - https://github.com/BerriAI/litellm/issues",
+                status_code=422,
+                headers=response.headers,
+            )
+        service_error_type: Final = bedrock_service_error_type(completion_response)
+        if service_error_type is not None:
+            raise bedrock_service_error(service_error_type, response.headers)
+        return completion_response
+
     def _transform_response(
         self,
         model: str,
@@ -4051,15 +4069,7 @@ class AmazonConverseConfig(BaseConfig):
             json_mode if json_mode is not None else optional_params.get("json_mode", None)
         )
         ## RESPONSE OBJECT
-        try:
-            decoded_response: Final[ConverseResponseBlock] = response.json()
-            completion_response: Final = ConverseResponseBlock(**decoded_response)
-        except Exception as e:
-            raise BedrockError(
-                message=f"Error converting to valid response block={e}. File an issue if litellm error - https://github.com/BerriAI/litellm/issues",
-                status_code=422,
-                headers=response.headers,
-            )
+        completion_response: Final = self._converse_response_block(response)
 
         """
         Bedrock Response Object has optional message block

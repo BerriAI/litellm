@@ -993,7 +993,7 @@ mod tests {
         #[case] kept: Option<Value>,
     ) {
         let resolved = resolve_llm_provider(model, None, "messages").unwrap();
-        let provider = messages_provider(resolved.provider, resolved.model).unwrap();
+        let provider = messages_provider(resolved.provider, resolved.model, None).unwrap();
         let requested = requested_optional_params(
             body(json!({"model": resolved.model, "max_tokens": 4096, "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "xhigh"})),
             provider,
@@ -1036,8 +1036,12 @@ mod tests {
             call.custom_llm_provider.as_deref(),
             "messages",
         )?;
-        let config = messages_provider(provider.provider, provider.model)
-            .ok_or_else(|| Error::InvalidProvider(<&str>::from(provider.provider).to_string()))?;
+        let config = messages_provider(
+            provider.provider,
+            provider.model,
+            call.shaping.settings.base_model.as_deref(),
+        )
+        .ok_or_else(|| Error::InvalidProvider(<&str>::from(provider.provider).to_string()))?;
         let model = provider.model.to_owned();
         let interceptors = ();
         let context = CallContext::new(&interceptors, litellm_inference::CallOptions::default());

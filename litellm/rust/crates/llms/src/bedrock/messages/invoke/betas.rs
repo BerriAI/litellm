@@ -170,14 +170,20 @@ fn eager_input_streaming_used(tools: &[Value]) -> Result<bool, Error> {
     })
 }
 
+/// The Opus 4.5 name check of Python's `AnthropicModelInfo.is_effort_used`.
+pub(crate) fn names_opus_4_5_effort_model(model: &str) -> bool {
+    let lowered = model.to_lowercase();
+    OPUS_4_5_EFFORT_PATTERNS
+        .iter()
+        .any(|pattern| lowered.contains(pattern))
+}
+
 fn effort_used(params: &Body, model: &str, capabilities: &MessagesModelCapabilities) -> bool {
     if params.is_empty() || capabilities.bedrock.supports_adaptive_thinking {
         return false;
     }
-    let lowered = model.to_lowercase();
-    let opus_4_5_effort = OPUS_4_5_EFFORT_PATTERNS
-        .iter()
-        .any(|pattern| lowered.contains(pattern))
+    let opus_4_5_effort = (capabilities.bedrock.opus_4_5_effort
+        || names_opus_4_5_effort_model(model))
         && params
             .get("reasoning_effort")
             .and_then(Value::as_str)

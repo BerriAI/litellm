@@ -214,7 +214,11 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
+from litellm.litellm_core_utils.per_call_pricing import (
+    NOT_A_RATE,
+    priced_as_looked_up_model,
+    without_request_price_mark,
+)
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -501,6 +505,8 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
+_CUSTOM_RATE_KEYS: Final = _CUSTOM_PRICING_KEYS - NOT_A_RATE
+_MODEL_INFO_CUSTOM_RATE_KEYS: Final = _MODEL_INFO_CUSTOM_PRICING_KEYS - NOT_A_RATE
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 
@@ -1536,6 +1542,8 @@ class Logging(LiteLLMLoggingBaseClass):
     prices_set_by_request: bool = False
     per_call_pricing_beats_provider_total: bool = True
     price_region: str | None = None
+    _invoked_model_id: str | None = None
+    _looked_up_base_model: str | None = None
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
     a2a_agent_id: str | None = None
@@ -3934,13 +3942,49 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``. A route that applies request
         prices also says whether the request sent any, since that price beats the provider's total. An entry that only
-        carries a request's uplift or vector size is passed with ``beats_provider_total`` off."""
+        carries a request's uplift or vector size is passed with ``beats_provider_total`` off. A retry or fallback
+        reuses the proxy's logger, so this also drops the model an earlier attempt's profile lookup or ``model_id``
+        priced it as."""
         self.custom_model_info = custom_model_info
         self.prices_set_by_request = prices_set_by_request
         self.per_call_pricing_beats_provider_total = beats_provider_total
+        self._forget_attempt_priced_models()
+
+    def _forget_attempt_priced_models(self) -> None:
+        invoked: Final = self._invoked_model_id
+        looked_up: Final = self._looked_up_base_model
+        self._invoked_model_id = None
+        self._looked_up_base_model = None
+        if invoked is not None and self.model_call_details.get("model_id") == invoked:
+            del self.model_call_details["model_id"]
+        if looked_up is not None and self._litellm_params_view.get("base_model") == looked_up:
+            self._set_base_model(None)
 
     def set_price_region(self, region: str | None) -> None:
         self.price_region = region
+
+    def has_configured_pricing(self) -> bool:
+        return get_base_model_from_metadata(self.model_call_details) is not None or sets_custom_rates_for_model(
+            self._litellm_params_view
+        )
+
+    def price_as_invoked_model(self, model_id: str) -> None:
+        self._invoked_model_id = model_id
+        self.model_call_details["model_id"] = model_id
+
+    def price_as_base_model(self, base_model: str) -> None:
+        self._looked_up_base_model = base_model
+        self._set_base_model(base_model)
+        if self.custom_model_info is not None:
+            self.custom_model_info = priced_as_looked_up_model(self.custom_model_info, base_model)
+
+    def _set_base_model(self, base_model: str | None) -> None:
+        own: Final = self._litellm_params_view
+        logged: Final[object] = self.model_call_details.get("litellm_params")
+        if isinstance(own, dict):
+            own["base_model"] = base_model
+        if is_str_keyed_dict(logged) and logged is not own:
+            self.model_call_details["litellm_params"] = {**logged, "base_model": base_model}
 
     def region_for_cost(self, custom_llm_provider: str | None, model: str | None) -> str | None:
         mantle_region: Final = resolve_mantle_region_for_cost(
@@ -3957,6 +4001,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def custom_pricing_for(self, result: object) -> bool:
         if self.spilled_over_ptu_for(result):
+            return False
+        if self._looked_up_base_model is not None and self.custom_model_info is None:
             return False
         return use_custom_pricing_for_model(litellm_params=getattr(self, "litellm_params", None))
 
@@ -9269,11 +9315,20 @@ def use_custom_pricing_for_model(litellm_params: object) -> bool:
     any custom pricing or deployment-scoped pricing field (such as
     ``off_peak_pricing``) is present in the metadata ``model_info``
     """
+    return _sets_any_pricing_key(litellm_params, _CUSTOM_PRICING_KEYS, _MODEL_INFO_CUSTOM_PRICING_KEYS)
+
+
+def sets_custom_rates_for_model(litellm_params: object) -> bool:
+    """``use_custom_pricing_for_model`` without the fields that only adjust or describe a price, like an uplift."""
+    return _sets_any_pricing_key(litellm_params, _CUSTOM_RATE_KEYS, _MODEL_INFO_CUSTOM_RATE_KEYS)
+
+
+def _sets_any_pricing_key(litellm_params: object, keys: frozenset[str], model_info_keys: frozenset[str]) -> bool:
     params: Final = as_str_mapping(litellm_params) or {}
-    if any(params[key] is not None for key in _CUSTOM_PRICING_KEYS.intersection(params)):
+    if any(params[key] is not None for key in keys.intersection(params)):
         return True
     return any(
-        any(model_info[key] is not None for key in _MODEL_INFO_CUSTOM_PRICING_KEYS.intersection(model_info))
+        any(model_info[key] is not None for key in model_info_keys.intersection(model_info))
         for model_info in _router_model_infos(params)
     )
 

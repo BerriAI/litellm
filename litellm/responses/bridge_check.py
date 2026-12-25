@@ -464,11 +464,13 @@ def backend_serves_chat_completions(shared_model_info: Mapping[str, object]) -> 
     return "/v1/chat/completions" in supported_endpoints
 
 
-def chat_target_accepts_reasoning_summary(model: str, custom_llm_provider: str | None) -> bool:
+def chat_target_accepts_reasoning_summary(
+    model: str, custom_llm_provider: str | None, *, base_model: str | None = None
+) -> bool:
     try:
         local_model, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
         chat_config: Final = ProviderConfigManager.get_provider_chat_config(
-            model=local_model, provider=LlmProviders(provider)
+            model=local_model, provider=LlmProviders(provider), base_model=base_model
         )
     except Exception as e:  # noqa: BLE001  # a capability probe must never fail the request it probes for
         verbose_logger.debug("chat target reasoning summary check failed: %s", e)

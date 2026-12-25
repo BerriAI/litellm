@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable, Mapping, Sequence
 from itertools import chain
+from types import MappingProxyType
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -387,6 +388,7 @@ async def _follow_up_messages_after(
     model: str,
     custom_llm_provider: str,
     tools: Sequence[Mapping[str, object]] = (_ANTHROPIC_SEARCH_TOOL,),
+    request_kwargs: Mapping[str, object] = MappingProxyType({}),
 ) -> Sequence[object]:
     with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([spend_log])):
         request: Final = await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
@@ -398,6 +400,7 @@ async def _follow_up_messages_after(
                 **({"tools": [dict(tool) for tool in tools]} if tools else {}),
             },
             instructions=None,
+            request_kwargs=request_kwargs,
         )
     return request["messages"]
 
@@ -2078,6 +2081,32 @@ async def test_previous_response_id_keeps_a_stored_search_on_claude_routes_the_c
     messages: Final = await _follow_up_messages_after(_STATELESS_SEARCH_TURN, model, custom_llm_provider)
 
     assert _history_tool_ids(messages)[0] == ["srvtoolu_01Search", "toolu_01Weather"]
+
+
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"base_model": "bedrock/us.anthropic.claude-sonnet-4-6"},
+        {"model_info": {"base_model": "us.anthropic.claude-sonnet-4-6"}},
+    ],
+    ids=["base-model", "model-info-base-model"],
+)
+async def test_previous_response_id_keeps_a_stored_search_on_an_invoke_profile_arn_with_a_claude_base_model(
+    deployment: Mapping[str, object],
+) -> None:
+    spec_form: Final = await _follow_up_messages_after(
+        _STATELESS_SEARCH_TURN, f"bedrock/invoke/anthropic/{_PROFILE_ARN}", "bedrock"
+    )
+    base_model_form: Final = await _follow_up_messages_after(
+        _STATELESS_SEARCH_TURN, f"bedrock/invoke/{_PROFILE_ARN}", "bedrock", request_kwargs=deployment
+    )
+
+    assert _history_tool_ids(base_model_form) == _history_tool_ids(spec_form)
+    assert _history_tool_ids(base_model_form)[0] == ["srvtoolu_01Search", "toolu_01Weather"]
 
 
 @pytest.mark.asyncio

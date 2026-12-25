@@ -96,6 +96,7 @@ from ..utils import (
     RESPONSES_API_PROVIDERS,
     current_messages_key_hash_stamp,
     messages_with_valid_roles,
+    request_base_model,
 )
 from .interceptors import get_messages_interceptors
 from .utils import (
@@ -376,9 +377,11 @@ def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
 
 
 def _native_messages_config(
-    model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
+    model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None, base_model: object = None
 ) -> BaseAnthropicMessagesConfig | None:
-    native_config: Final = provider_messages_config(model, custom_llm_provider, api_base)
+    native_config: Final = provider_messages_config(
+        model, custom_llm_provider, api_base, request_base_model(base_model, model_info)
+    )
     if native_config is not None or not _deployment_passes_through_anthropic_messages(model_info):
         return native_config
     from litellm.llms.openai_like.messages.transformation import (
@@ -408,7 +411,11 @@ async def proxy_classifies_tool_uses(model: str, custom_llm_provider: str | None
         model,
         kwargs.get("safeguards"),
         _native_messages_config(
-            model, custom_llm_provider, kwargs.get("model_info"), api_base if isinstance(api_base, str) else None
+            model,
+            custom_llm_provider,
+            kwargs.get("model_info"),
+            api_base if isinstance(api_base, str) else None,
+            kwargs.get("base_model"),
         ),
     )
 
@@ -912,11 +919,14 @@ def anthropic_messages_handler(
 
     from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
 
-    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
+    call_kwargs: Final = _SAFEGUARD_KWARGS.validate_python(kwargs)
+    deployment_model_info: Final = as_str_mapping(call_kwargs.get("model_info"))
     anthropic_messages_provider_config: Final = (
         ClaudeSubscriptionMessagesConfig()
         if custom_llm_provider == "anthropic" and litellm_params.anthropic_auth_type == "claude_subscription"
-        else _native_messages_config(model, custom_llm_provider, deployment_model_info, api_base)
+        else _native_messages_config(
+            model, custom_llm_provider, deployment_model_info, api_base, call_kwargs.get("base_model")
+        )
     )
     thread: Final[object] = kwargs.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # **kwargs of the handler is untyped
     if thread is not None and (

@@ -278,8 +278,12 @@ impl MessagesRoute {
             call.custom_llm_provider.as_deref(),
             "messages",
         )?;
-        let config = messages_provider(provider.provider, provider.model)
-            .ok_or_else(|| Error::InvalidProvider(<&str>::from(provider.provider).to_string()))?;
+        let config = messages_provider(
+            provider.provider,
+            provider.model,
+            call.shaping.settings.base_model.as_deref(),
+        )
+        .ok_or_else(|| Error::InvalidProvider(<&str>::from(provider.provider).to_string()))?;
         Ok(ResolvedProvider {
             config,
             model: provider.model.to_owned(),
@@ -300,7 +304,7 @@ struct ResolvedProvider {
 pub fn serves(model: &str, custom_llm_provider: Option<&str>) -> bool {
     resolve_llm_provider(model, custom_llm_provider, "messages")
         .ok()
-        .and_then(|provider| messages_provider(provider.provider, provider.model))
+        .and_then(|provider| messages_provider(provider.provider, provider.model, None))
         .is_some()
 }
 
@@ -318,7 +322,7 @@ pub fn has_price(
         .ok()
         .and_then(|resolved| {
             Some((
-                messages_provider(resolved.provider, resolved.model)?,
+                messages_provider(resolved.provider, resolved.model, None)?,
                 resolved.model,
             ))
         })

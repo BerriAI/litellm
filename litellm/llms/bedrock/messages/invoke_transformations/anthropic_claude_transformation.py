@@ -39,6 +39,7 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS,
     BedrockError,
     apply_bedrock_invoke_structured_output,
+    bedrock_arn_reads_base_model,
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
     bedrock_supports_per_turn_effort,
@@ -409,7 +410,7 @@ class AmazonAnthropicClaudeMessagesConfig(
 
     def _supports_prompt_cache_ttl(self, model: str) -> bool:
         """Whether Bedrock accepts a ``ttl`` on prompt ``cache_control`` for ``model``."""
-        return supports_bedrock_prompt_cache_ttl(model)
+        return bedrock_arn_reads_base_model(model) or supports_bedrock_prompt_cache_ttl(model)
 
     def _supports_tool_search_on_bedrock(self, model: str) -> bool:
         """
@@ -783,7 +784,10 @@ class AmazonAnthropicClaudeMessagesConfig(
         )
 
         # 4. Remove `ttl` field from cache_control in messages (Bedrock doesn't support it for older models)
-        self._remove_ttl_from_cache_control(anthropic_messages_request=anthropic_messages_request, model=model)
+        self._remove_ttl_from_cache_control(
+            anthropic_messages_request=anthropic_messages_request,
+            model=bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
+        )
 
         # 5. Route structured-output params (`output_format` /
         # `output_config.format`) to native enforcement or the inline-schema

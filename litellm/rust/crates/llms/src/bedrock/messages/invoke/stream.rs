@@ -11,6 +11,7 @@ use crate::{
 };
 
 use crate::bedrock::chat::invoke_handler::{BedrockStreamRaise, aiter_bytes, stream_error};
+use crate::bedrock::common_utils::{bedrock_service_error, bedrock_service_error_type};
 
 const METRICS_USAGE_KEYS: [(&str, &str); 4] = [
     ("input_tokens", "inputTokenCount"),
@@ -230,6 +231,44 @@ pub fn get_async_streaming_response_iterator(
     bytes: ByteStream,
     headers: Vec<(String, String)>,
 ) -> FrameStream {
+    if answered_json(&headers) {
+        return json_answer(bytes, headers);
+    }
+    relayed_events(bytes, headers)
+}
+
+/// Port of Python's `bedrock_answered_json`.
+fn answered_json(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type") && value.contains("application/json")
+    })
+}
+
+/// Port of Python's `bedrock_error_in_success_body` check on a stream Bedrock answered as JSON.
+fn json_answer(bytes: ByteStream, headers: Vec<(String, String)>) -> FrameStream {
+    stream::once(async move {
+        let read: Vec<Result<Bytes, std::io::Error>> = bytes.collect().await;
+        let body: Vec<u8> = read
+            .iter()
+            .flatten()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect();
+        let error_type =
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+                .ok()
+                .and_then(|envelope| bedrock_service_error_type(&envelope).map(str::to_owned));
+        match error_type {
+            Some(error_type) => {
+                stream::iter([Err(bedrock_service_error(&error_type, &headers))]).boxed()
+            }
+            None => relayed_events(stream::iter(read).boxed(), headers),
+        }
+    })
+    .flatten()
+    .boxed()
+}
+
+fn relayed_events(bytes: ByteStream, headers: Vec<(String, String)>) -> FrameStream {
     let relay = Relay {
         chunks: Box::pin(aiter_bytes(bytes, headers)),
         promoter: UsagePromoter::default(),

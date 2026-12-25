@@ -2357,6 +2357,26 @@ class TestToolTransformation:
         assert [tool["function"]["name"] for tool in chat_tools[1:]] == ["get_weather", "finance__get_stock_price"]
         assert [tool["defer_loading"] for tool in chat_tools[1:]] == [True, True]
 
+    def test_server_tool_search_reaches_an_invoke_profile_arn_with_a_claude_base_model(self) -> None:
+        transform: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request
+        base_model: Final = "us.anthropic.claude-sonnet-5-5-v1:0"
+        model_id_form: Final = transform(
+            model=f"bedrock/invoke/{base_model}",
+            input="What is the weather in Paris right now?",
+            responses_api_request={"tools": _deferred_tools_with_server_tool_search()},
+            custom_llm_provider="bedrock",
+        )
+        profile_arn_form: Final = transform(
+            model=f"bedrock/invoke/{_ARN_DEPLOYMENT}",
+            input="What is the weather in Paris right now?",
+            responses_api_request={"tools": _deferred_tools_with_server_tool_search()},
+            custom_llm_provider="bedrock",
+            base_model=base_model,
+        )
+
+        assert profile_arn_form["tools"] == model_id_form["tools"]
+        assert profile_arn_form["tools"][0]["name"] == "tool_search_tool_regex"
+
     def test_server_tool_search_dropped_for_models_without_tool_search(self) -> None:
         model: Final = "openai/model-with-no-cost-map-entry"
         assert litellm.supports_tool_search(model) is False
@@ -2409,6 +2429,40 @@ class TestToolTransformation:
 
         assert [tool["function"]["name"] for tool in result["tools"]] == ["get_weather", "finance__get_stock_price"]
         assert [tool["defer_loading"] for tool in result["tools"]] == [True, True]
+
+    @pytest.mark.parametrize(
+        "deployment",
+        [
+            {"base_model": "bedrock/us.anthropic.claude-sonnet-4-6"},
+            {"model_info": {"base_model": "us.anthropic.claude-sonnet-4-6"}},
+        ],
+        ids=["base-model", "model-info-base-model"],
+    )
+    def test_an_invoke_profile_arn_with_a_claude_base_model_keeps_deferral_like_the_anthropic_spec_form(
+        self, deployment: Mapping[str, object]
+    ) -> None:
+        arn: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"
+        function_tools: Final = [
+            tool for tool in _deferred_tools_with_server_tool_search() if tool["type"] != "tool_search"
+        ]
+        transform: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request
+
+        spec_form: Final = transform(
+            model=f"bedrock/invoke/anthropic/{arn}",
+            input="What is the weather in Paris right now?",
+            responses_api_request={"tools": function_tools},
+            custom_llm_provider="bedrock",
+        )
+        base_model_form: Final = transform(
+            model=f"bedrock/invoke/{arn}",
+            input="What is the weather in Paris right now?",
+            responses_api_request={"tools": function_tools},
+            custom_llm_provider="bedrock",
+            **deployment,
+        )
+
+        assert base_model_form["tools"] == spec_form["tools"]
+        assert [tool["defer_loading"] for tool in base_model_form["tools"]] == [True, True]
 
     @pytest.mark.parametrize(
         ("model", "provider"),

@@ -17,6 +17,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation
     AmazonInvokeConfig,
     LiteLLMLoggingObj,
 )
+from litellm.llms.bedrock.common_utils import bedrock_error_in_success_body
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
 
@@ -182,6 +183,9 @@ class AmazonQwen3Config(AmazonInvokeConfig, BaseConfig):
         """
         Transform Qwen3 Bedrock response to OpenAI format
         """
+        success_body_error: Final = bedrock_error_in_success_body(raw_response)
+        if success_body_error is not None:
+            raise success_body_error
         try:
             response_data: Final = _JSON_OBJECT.validate_python(raw_response.json())
 

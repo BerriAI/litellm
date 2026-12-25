@@ -58,6 +58,7 @@ from litellm.constants import (
     CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
     CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS,
     CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
+    CREDENTIAL_HEADER_NAMES,
     DD_TRACER_STREAMING_CHUNK_YIELD_RESOURCE,
     DEFAULT_MAX_RECURSE_DEPTH,
     IMAGE_CALL_TYPES,
@@ -2152,10 +2153,16 @@ def _headers_the_failure_carries(failure: Exception) -> Mapping[str, object]:
         if has_attributes(failure, _CarriesProviderResponseHeaders, "litellm_response_headers")
         else None
     )
-    return get_response_headers(dict(provider_headers)) if provider_headers else {}
+    return get_response_headers(_without_credential_headers(provider_headers)) if provider_headers else {}
 
 
-def _relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+def _without_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {name: value for name, value in headers.items() if name.lower() not in CREDENTIAL_HEADER_NAMES}
+    )
+
+
+def relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
     carried: Final = _headers_the_failure_carries(failure)
     if isinstance(failure, ProxyException):
         return _safe_proxy_set_headers(sendable_headers(carried))
@@ -6243,7 +6250,7 @@ class ProxyBaseLLMRequestProcessing:
             read_timing_from_logging_obj=False,
         )
         callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
-        relayed_headers: Final = _relayed_failure_headers(failure)
+        relayed_headers: Final = relayed_failure_headers(failure)
         proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
         safe_headers: Final = (
             {**relayed_headers, **proxy_set_headers}

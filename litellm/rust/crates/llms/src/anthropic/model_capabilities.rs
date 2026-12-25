@@ -4,7 +4,10 @@ use crate::anthropic::common_utils::supports_effort_param;
 use crate::base_llm::messages::context::{
     BedrockCapabilities, MessagesModelCapabilities, NativeOutputSupport, SupportedEffortTiers,
 };
-use crate::bedrock::common_utils::is_bedrock_application_inference_profile_arn;
+use crate::bedrock::common_utils::{bedrock_arn_reads_base_model, bedrock_capability_model};
+use crate::bedrock::messages::invoke::{
+    betas::names_opus_4_5_effort_model, request::names_legacy_extended_thinking_model,
+};
 use crate::bedrock_mantle::messages::transformation::mantle_capability_lookup;
 use fancy_regex::Regex;
 use litellm_core_utils::get_llm_provider_logic::get_custom_llm_provider;
@@ -68,9 +71,7 @@ pub fn anthropic_model_capabilities(
         });
     let requested = model;
     let (model, name) = match base_model.map(strip_bedrock_routing_prefix) {
-        Some(base)
-            if is_bedrock(provider) && is_bedrock_application_inference_profile_arn(resolved) =>
-        {
+        Some(base) if is_bedrock(provider) && bedrock_arn_reads_base_model(resolved) => {
             (base, base)
         }
         _ => (model, resolved),
@@ -214,17 +215,12 @@ pub fn bedrock_model_capabilities(
     base_model: Option<&str>,
     declared: &dyn Fn(&str) -> Option<bool>,
 ) -> BedrockCapabilities {
-    let model = bedrock_model(model);
+    let model = bedrock_model(bedrock_capability_model(model, base_model));
     let probe = Probe::new(catalog, model, bedrock_model(model), BEDROCK, &|_| None);
-    let base = match base_model.map(strip_bedrock_routing_prefix) {
-        Some(base) if is_bedrock_application_inference_profile_arn(model) => base,
-        _ => model,
-    };
-    let base_probe = Probe::new(catalog, base, bedrock_model(base), BEDROCK, &|_| None);
-    let mapped = base_probe.factory(NATIVE_OUTPUT);
+    let mapped = probe.factory(NATIVE_OUTPUT);
     let opted_out = declared(NATIVE_OUTPUT) == Some(false)
         || declared(BEDROCK_NATIVE_OUTPUT).map_or_else(
-            || mapped_native_output_flag(catalog, base) == Some(false),
+            || mapped_native_output_flag(catalog, model) == Some(false),
             |opted_in| !opted_in,
         );
     BedrockCapabilities {
@@ -234,12 +230,13 @@ pub fn bedrock_model_capabilities(
             .and_then(|info| info.get("bedrock_output_config_effort_ceiling"))
             .and_then(|ceiling| EffortLevel::deserialize(ceiling).ok()),
         supports_output_config: probe.factory(OUTPUT_CONFIG),
-        supports_prompt_cache_ttl: [model, bedrock_base_model(model)].iter().any(|name| {
-            catalog
-                .get(name)
-                .and_then(|fields| fields.get(PROMPT_CACHE_TTL_PRICE))
-                .is_some_and(|price| !price.is_null())
-        }),
+        supports_prompt_cache_ttl: bedrock_arn_reads_base_model(model)
+            || [model, bedrock_base_model(model)].iter().any(|name| {
+                catalog
+                    .get(name)
+                    .and_then(|fields| fields.get(PROMPT_CACHE_TTL_PRICE))
+                    .is_some_and(|price| !price.is_null())
+            }),
         supports_tool_search: probe.supports("supports_tool_search"),
         supports_per_turn_control: declared(PER_TURN_CONTROL)
             .unwrap_or_else(|| probe.supports(PER_TURN_CONTROL)),
@@ -248,17 +245,19 @@ pub fn bedrock_model_capabilities(
         supports_per_turn_effort: declared(PER_TURN_EFFORT)
             .unwrap_or_else(|| probe.supports(PER_TURN_EFFORT)),
         supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK)
-            .unwrap_or_else(|| base_probe.supports(SERVER_SIDE_FALLBACK)),
+            .unwrap_or_else(|| probe.supports(SERVER_SIDE_FALLBACK)),
+        legacy_extended_thinking: names_legacy_extended_thinking_model(model),
+        opus_4_5_effort: names_opus_4_5_effort_model(model),
         native_output: NativeOutputSupport {
             enabled: declared(NATIVE_OUTPUT)
                 .unwrap_or_else(|| declared(BEDROCK_NATIVE_OUTPUT) != Some(false) && mapped),
             opt_in: declared(NATIVE_OUTPUT) != Some(false)
                 && declared(BEDROCK_NATIVE_OUTPUT)
-                    .unwrap_or_else(|| base_probe.factory(BEDROCK_NATIVE_OUTPUT)),
+                    .unwrap_or_else(|| probe.factory(BEDROCK_NATIVE_OUTPUT)),
             mapped,
             replaces_unforceable_tool: backstop(
                 catalog,
-                &base_probe.fallbacks,
+                &probe.fallbacks,
                 "supports_forced_tool_use",
             ) == Some(false)
                 && !opted_out,
@@ -893,6 +892,7 @@ mod tests {
     const FOUNDATION: &str = "bedrock/invoke/arn:aws:bedrock:us-east-1:123456789012:foundation-model/anthropic.claude-opus-4-8";
     const APPLICATION: &str =
         "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123";
+    const INVOKE_APPLICATION: &str = "bedrock/invoke/anthropic/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123";
 
     #[rstest]
     #[case::us("bedrock/us.anthropic.claude-opus-4-8", (XHIGH, [true, true, true, true, true, true, true, false]))]
@@ -915,7 +915,8 @@ mod tests {
     #[case::opt_in_only("bedrock/anthropic.claude-sonnet-5", (XHIGH, [true, true, true, true, true, true, true, false]))]
     #[case::unmapped_claude_version("bedrock/anthropic.claude-opus-9-9-v1:0", (None, [false, false, true, true, false, false, false, false]))]
     #[case::unmapped_claude("bedrock/anthropic.claude-newthing", (None, [false; 8]))]
-    #[case::application_profile(APPLICATION, (None, [false; 8]))]
+    #[case::application_profile(APPLICATION, (None, [false, true, false, false, false, false, false, false]))]
+    #[case::invoke_application_profile_spec(INVOKE_APPLICATION, (None, [false, true, false, false, false, false, false, false]))]
     #[case::other_family("bedrock/amazon.nova-pro-v1:0", (None, [false; 8]))]
     #[case::unknown("bedrock/unknown-model", (None, [false; 8]))]
     fn bedrock_capabilities_match_python(

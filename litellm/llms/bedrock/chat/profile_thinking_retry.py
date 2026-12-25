@@ -1,12 +1,10 @@
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import replace
-from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
-from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.llms.anthropic.chat.transformation import REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
@@ -18,6 +16,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.application_inference_profile import (
     aclaude_model_behind_profile,
     claude_model_behind_profile,
+    profile_lookup_params,
     rejects_budget_thinking,
     remember_budget_thinking_rejection,
 )
@@ -33,7 +32,6 @@ from litellm.types.completion import CompletionDispatchContext
 
 BedrockAttempt: TypeAlias = Callable[[CompletionDispatchContext], NativeOutputAttemptResult]
 
-_REQUEST_IDENTITY_KEYS: Final = frozenset({"metadata", "litellm_metadata"})
 _NATIVE_OUTPUT_FLAGS: Final = frozenset(
     {"supports_native_structured_output", "supports_bedrock_native_structured_output"}
 )
@@ -45,7 +43,7 @@ def complete_with_profile_thinking_retry(
     profile: Final = _converse_profile_without_base_model(ctx)
     if profile is None:
         return attempt(ctx)
-    lookup_params: Final = _lookup_params(ctx)
+    lookup_params: Final = profile_lookup_params(ctx.litellm_params, ctx.optional_params, ctx.api_key, ctx.api_base)
     unsent: Final = replace(ctx, litellm_params=dict(ctx.litellm_params))
     if rejects_budget_thinking(profile) and _sends_budget_thinking(ctx.optional_params):
         return _retry_for(unsent, attempt, profile, lookup_params)
@@ -70,22 +68,6 @@ def _converse_profile_without_base_model(ctx: CompletionDispatchContext) -> str 
     ):
         return None
     return profile
-
-
-def _lookup_params(ctx: CompletionDispatchContext) -> Mapping[str, object]:
-    return MappingProxyType(
-        {
-            **_aws_params(ctx.litellm_params),
-            **_aws_params(ctx.optional_params),
-            **{key: value for key, value in ctx.litellm_params.items() if key in _REQUEST_IDENTITY_KEYS},
-            "api_key": ctx.api_key,
-            "api_base": ctx.api_base,
-        }
-    )
-
-
-def _aws_params(params: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in params.items() if key in AWS_CREDENTIAL_KWARGS_KEYS and value is not None}
 
 
 def _sends_budget_thinking(params: Mapping[str, object]) -> bool:

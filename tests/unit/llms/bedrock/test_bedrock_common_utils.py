@@ -209,6 +209,45 @@ def test_explicit_invoke_prefix_wins_over_application_inference_profile_arn():
     assert BaseAWSLLM.get_bedrock_invoke_provider(model) is None
 
 
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (
+            "invoke/amazon/arn:aws:bedrock:us-east-1:000000000000:inference-profile/us.amazon.nova-pro-v1:0",
+            "nova",
+        ),
+        (
+            "invoke/amazon/arn:aws:bedrock:us-east-1:000000000000:custom-model/amazon.titan-text-express-v1/abc",
+            "amazon",
+        ),
+        (
+            "invoke/anthropic/arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/nova1meta2ab",
+            "anthropic",
+        ),
+    ],
+    ids=["amazon-spec-before-a-nova-arn", "amazon-spec-before-a-titan-arn", "other-spec-before-a-nova-looking-id"],
+)
+def test_the_provider_written_before_an_arn_picks_the_invoke_provider(model, expected):
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    assert BaseAWSLLM.get_bedrock_invoke_provider(model) == expected
+
+
+def test_only_an_unknown_operation_body_carries_the_model_string_hint():
+    import httpx
+
+    from litellm.llms.bedrock.common_utils import bedrock_service_error
+
+    unknown_operation: Final = bedrock_service_error(
+        "com.amazon.coral.service#UnknownOperationException", httpx.Headers()
+    )
+    other: Final = bedrock_service_error("com.amazon.coral.service#AccessDeniedException", httpx.Headers())
+
+    assert "model string" in unknown_operation.message
+    assert "com.amazon.coral.service#AccessDeniedException" in other.message
+    assert "model string" not in other.message
+
+
 def test_system_defined_inference_profile_arn_still_routes_to_converse():
     """
     A system-defined cross-region inference-profile ARN embeds a known model, so
@@ -2514,13 +2553,81 @@ def test_event_decoder_reports_only_missing_aws_dependency(missing):
             "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/profile-id",
         ),
         ("us.anthropic.claude-opus-4-8", "anthropic.claude-sonnet-4-5", "us.anthropic.claude-opus-4-8"),
+        (
+            "invoke/anthropic/arn:aws:bedrock:us-east-1:000000000000:provisioned-model/abc123",
+            "bedrock/us.anthropic.claude-opus-4-8",
+            "us.anthropic.claude-opus-4-8",
+        ),
+        (
+            "arn:aws:bedrock:us-east-1:000000000000:inference-profile/us.anthropic.claude-opus-4-8",
+            "anthropic.claude-sonnet-4-5",
+            "arn:aws:bedrock:us-east-1:000000000000:inference-profile/us.anthropic.claude-opus-4-8",
+        ),
+        (
+            "arn:aws:bedrock:us-east-1:000000000000:provisioned-model/abc123",
+            "bedrock/us.anthropic.claude-opus-4-8",
+            "arn:aws:bedrock:us-east-1:000000000000:provisioned-model/abc123",
+        ),
+        (
+            "arn:aws:bedrock:us-east-1:000000000000:custom-model-deployment/abc123",
+            "bedrock/us.anthropic.claude-opus-4-8",
+            "arn:aws:bedrock:us-east-1:000000000000:custom-model-deployment/abc123",
+        ),
     ],
-    ids=["profile-arn-with-base-model", "profile-arn-without-base-model", "named-model-keeps-its-name"],
+    ids=[
+        "profile-arn-with-base-model",
+        "profile-arn-without-base-model",
+        "named-model-keeps-its-name",
+        "provisioned-arn-with-base-model",
+        "system-profile-arn-keeps-the-model-it-names",
+        "provisioned-arn-without-a-route-keeps-its-params",
+        "custom-deployment-arn-without-a-route-keeps-its-params",
+    ],
 )
-def test_bedrock_capability_model_reads_base_model_only_for_application_profile_arns(model, base_model, expected):
+def test_bedrock_capability_model_reads_base_model_only_for_arns_that_name_no_model(model, base_model, expected):
     from litellm.llms.bedrock.common_utils import bedrock_capability_model
 
     assert bedrock_capability_model(model, base_model) == expected
+
+
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/profile-id"
+_PROVISIONED_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:provisioned-model/abc123"
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model", "native"),
+    [
+        (f"invoke/anthropic/{_PROFILE_ARN}", None, True),
+        (f"invoke/anthropic/{_PROVISIONED_ARN}", None, True),
+        (f"invoke/{_PROFILE_ARN}", "us.anthropic.claude-haiku-4-5-20251001-v1:0", True),
+        (f"invoke/{_PROVISIONED_ARN}", "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0", True),
+        (f"invoke/us-east-1/anthropic/{_PROFILE_ARN}", None, True),
+        ("invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0", None, True),
+        (f"invoke/{_PROFILE_ARN}", None, False),
+        (f"invoke/{_PROFILE_ARN}", "meta.llama3-70b-instruct-v1:0", False),
+        (f"invoke/meta/{_PROFILE_ARN}", "us.anthropic.claude-haiku-4-5-20251001-v1:0", False),
+        (_PROFILE_ARN, "us.anthropic.claude-haiku-4-5-20251001-v1:0", False),
+        (f"converse/{_PROFILE_ARN}", "us.anthropic.claude-haiku-4-5-20251001-v1:0", False),
+    ],
+    ids=[
+        "anthropic-profile-arn",
+        "anthropic-provisioned-arn",
+        "profile-arn-with-claude-base-model",
+        "provisioned-arn-with-routed-claude-base-model",
+        "region-path-anthropic-profile-arn",
+        "claude-model-id",
+        "profile-arn-without-base-model",
+        "profile-arn-with-non-claude-base-model",
+        "non-anthropic-provider-before-the-arn",
+        "profile-arn-without-the-invoke-route",
+        "converse-route",
+    ],
+)
+def test_invoke_arns_of_claude_take_the_native_messages_config(model: str, base_model: str | None, native: bool):
+    config: Final = BedrockModelInfo.get_bedrock_provider_config_for_messages_api(model, base_model)
+
+    assert isinstance(config, litellm.AmazonAnthropicClaudeMessagesConfig) is native
+    assert (config is None) is not native
 
 
 _FORMAT_REJECTION: Final = (

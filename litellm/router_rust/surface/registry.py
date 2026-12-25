@@ -93,6 +93,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
+from litellm.litellm_core_utils.per_call_pricing import NOT_A_RATE
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
     declares_ptu,
@@ -115,6 +116,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
 from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
+from litellm.llms.bedrock.chat.inference_profile_pricing import priced_by_profile
 from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
@@ -670,15 +672,16 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
         if isinstance(params_base_model, str) and params_base_model
         else ("model_info.base_model", deployment.model_info.base_model)
     )
-    billed_model: Final = base_model_for_pricing(billed_base_model) or _invoked_cost_map_model(deployment, params)
-    if base_model_declares_rates(billed_model, "bedrock"):
-        return None
     custom_pricing: Final = {
         field: value
         for field in CustomPricingLiteLLMParams.model_fields
         if (value := params.get(field, deployment.model_info.get(field))) is not None
     }
-    if cost_map_entry_prices_anything(custom_pricing):
+    custom_rates: Final = custom_pricing.keys() - NOT_A_RATE
+    if not billed_base_model and not custom_rates and priced_by_profile(model, params.get("model_id")):
+        return None
+    billed_model: Final = base_model_for_pricing(billed_base_model) or _invoked_cost_map_model(deployment, params)
+    if base_model_declares_rates(billed_model, "bedrock") or cost_map_entry_prices_anything(custom_pricing):
         return None
     model_name: Final = deployment.model_info.team_public_model_name or deployment.model_name
     warning: Final = (

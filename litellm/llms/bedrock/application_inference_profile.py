@@ -44,17 +44,19 @@ PROFILE_LOOKUP_RETRY_SECONDS: Final = 60
 PROFILE_LOOKUP_WORKERS: Final = 32
 PROFILE_CACHE_CAP: Final = 10_000
 PROFILE_LOOKUP_FAILED_WARNING: Final = (
-    "Could not look up the model behind Bedrock application inference profile %s (%s), so a request whose budget "
-    "thinking it rejects is retried with adaptive thinking until LiteLLM calls bedrock:GetInferenceProfile again "
-    "in %d seconds. Grant the deployment's AWS credentials bedrock:GetInferenceProfile on the profile, or set "
-    "model_info.base_model on the deployment, to send the thinking shape of the model it fronts."
+    "Could not look up the model behind Bedrock application inference profile %s (%s), so calls to it go unpriced "
+    "and a request whose budget thinking it rejects is retried with adaptive thinking until LiteLLM calls "
+    "bedrock:GetInferenceProfile again in %d seconds. Grant the deployment's AWS credentials "
+    "bedrock:GetInferenceProfile on the profile, or set model_info.base_model on the deployment, to price calls as "
+    "and send the thinking shape of the model it fronts."
 )
+_REQUEST_IDENTITY_KEYS: Final = frozenset({"metadata", "litellm_metadata"})
 _AWS_ERROR_TYPE_HEADER: Final = "x-amzn-errortype"
 _APPLICATION_INFERENCE_PROFILE_ARN: Final = re.compile(
     r"arn:aws[a-z-]*:bedrock:(?P<region>[a-z0-9-]+):\d{12}:application-inference-profile/[A-Za-z0-9._:-]+"
 )
 _FOUNDATION_MODEL_MARKER: Final = ":foundation-model/"
-_LOOKUP_TIMEOUTS: Final = httpx.Timeout(PROFILE_LOOKUP_TIMEOUT, connect=PROFILE_LOOKUP_CONNECT_TIMEOUT)
+PROFILE_LOOKUP_TIMEOUTS: Final = httpx.Timeout(PROFILE_LOOKUP_TIMEOUT, connect=PROFILE_LOOKUP_CONNECT_TIMEOUT)
 _LOOKUP_CLAIMS: Final = threading.Lock()
 
 
@@ -79,6 +81,7 @@ class _AwsErrorBody(BaseModel):
 @dataclass(frozen=True, slots=True)
 class FoundationModelFound:
     model_id: str
+    model_arns: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +172,7 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
             return headers
         try:
             response: Final = self._client.get(
-                url=url, headers=headers, follow_redirects=False, timeout=_LOOKUP_TIMEOUTS
+                url=url, headers=headers, follow_redirects=False, timeout=PROFILE_LOOKUP_TIMEOUTS
             )
         except (httpx.HTTPError, httpx.InvalidURL) as error:
             return ProfileLookupFailed(reason=type(error).__name__)
@@ -183,7 +186,7 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
         model_id: Final = next((model_id for model_id in model_ids if model_id), None)
         if model_id is None:
             return ProfileLookupFailed(reason="the profile lists no foundation model")
-        return FoundationModelFound(model_id=model_id)
+        return FoundationModelFound(model_id=model_id, model_arns=tuple(model.arn for model in profile.models))
 
     def _auth_headers(self, url: str) -> Mapping[str, str] | ProfileLookupFailed:
         if self._bearer_token is not None:
@@ -254,6 +257,28 @@ def _credential_fingerprint(aws_params: Mapping[str, object], bearer_token: str 
     return hashlib.sha256(json.dumps(signing_inputs, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def profile_lookup_params(
+    litellm_params: Mapping[str, object],
+    optional_params: Mapping[str, object],
+    api_key: str | None,
+    api_base: str | None,
+) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            **_aws_params(litellm_params),
+            **_aws_params(optional_params),
+            **{key: value for key, value in litellm_params.items() if key in _REQUEST_IDENTITY_KEYS},
+            "ssl_verify": litellm_params.get("ssl_verify"),
+            "api_key": api_key,
+            "api_base": api_base,
+        }
+    )
+
+
+def _aws_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in params.items() if key in AWS_CREDENTIAL_KWARGS_KEYS and value is not None}
+
+
 def found_claude_profile_model(model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS) -> str | None:
     return _claude_only(_model_id(_found_model(found_models, strip_bedrock_routing_prefix(model))))
 
@@ -287,11 +312,17 @@ def claude_model_behind_profile(
     clock: Callable[[], float] = time.monotonic,
     first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
 ) -> str | None:
-    match _look_up(model, aws_params, client, lookups, found_models, lookup_pool, clock):
-        case Future() as looked_up:
-            return _claude_only(_model_id(_wait_for_owner(looked_up, first_lookup_wait_seconds)))
-        case model_id:
-            return _claude_only(model_id)
+    found: Final = foundation_model_behind_profile(
+        model,
+        aws_params,
+        wait_seconds=first_lookup_wait_seconds,
+        client=client,
+        lookups=lookups,
+        found_models=found_models,
+        lookup_pool=lookup_pool,
+        clock=clock,
+    )
+    return _claude_only(_model_id(found))
 
 
 async def aclaude_model_behind_profile(
@@ -305,11 +336,68 @@ async def aclaude_model_behind_profile(
     clock: Callable[[], float] = time.monotonic,
     first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
 ) -> str | None:
+    found: Final = await afoundation_model_behind_profile(
+        model,
+        aws_params,
+        wait_seconds=first_lookup_wait_seconds,
+        client=client,
+        lookups=lookups,
+        found_models=found_models,
+        lookup_pool=lookup_pool,
+        clock=clock,
+    )
+    return _claude_only(_model_id(found))
+
+
+def foundation_model_behind_profile(
+    model: str,
+    aws_params: Mapping[str, object],
+    *,
+    wait_seconds: float,
+    client: HTTPHandler | None = None,
+    lookups: ProfileLookupCache = PROFILE_LOOKUPS,
+    found_models: ProfileLookupCache = FOUND_PROFILE_MODELS,
+    lookup_pool: ProfileLookupPool = PROFILE_LOOKUP_POOL,
+    clock: Callable[[], float] = time.monotonic,
+) -> FoundationModelFound | None:
     match _look_up(model, aws_params, client, lookups, found_models, lookup_pool, clock):
         case Future() as looked_up:
-            return _claude_only(_model_id(await _owner_settles(looked_up, first_lookup_wait_seconds)))
-        case model_id:
-            return _claude_only(model_id)
+            return _found(_wait_for_owner(looked_up, wait_seconds))
+        case looked_up:
+            return _found(looked_up)
+
+
+async def afoundation_model_behind_profile(
+    model: str,
+    aws_params: Mapping[str, object],
+    *,
+    wait_seconds: float,
+    client: HTTPHandler | None = None,
+    lookups: ProfileLookupCache = PROFILE_LOOKUPS,
+    found_models: ProfileLookupCache = FOUND_PROFILE_MODELS,
+    lookup_pool: ProfileLookupPool = PROFILE_LOOKUP_POOL,
+    clock: Callable[[], float] = time.monotonic,
+) -> FoundationModelFound | None:
+    match _look_up(model, aws_params, client, lookups, found_models, lookup_pool, clock):
+        case Future() as looked_up:
+            return _found(await _owner_settles(looked_up, wait_seconds))
+        case looked_up:
+            return _found(looked_up)
+
+
+def settled_foundation_model(
+    model: str,
+    aws_params: Mapping[str, object],
+    *,
+    lookups: ProfileLookupCache = PROFILE_LOOKUPS,
+    found_models: ProfileLookupCache = FOUND_PROFILE_MODELS,
+) -> FoundationModelFound | None:
+    arn_match: Final = _application_profile_arn(model)
+    if arn_match is None:
+        return None
+    found: Final = _found_model(found_models, arn_match.group(0))
+    lookup: Final = None if found is not None else _profile_lookup(arn_match, aws_params, None)
+    return found or (None if lookup is None else _found(_cache_entry(lookups, lookup.cache_key)))
 
 
 def _look_up(
@@ -320,13 +408,13 @@ def _look_up(
     found_models: ProfileLookupCache,
     lookup_pool: ProfileLookupPool,
     clock: Callable[[], float],
-) -> str | Future[_CachedLookup] | None:
+) -> _CachedLookup | Future[_CachedLookup] | None:
     arn_match: Final = _application_profile_arn(model)
     if arn_match is None:
         return None
     found: Final = _found_model(found_models, arn_match.group(0))
     if found is not None:
-        return found.model_id
+        return found
     lookup: Final = _profile_lookup(arn_match, aws_params, client)
     if lookup is None:
         return None
@@ -335,7 +423,7 @@ def _look_up(
         _start_refresh(lookup, lookups, found_models, lookup_pool, clock)
     match entry if entry is not None else _claim_first_lookup(lookups, lookup.cache_key):
         case FoundationModelFound() | _CachedFailure() as cached:
-            return _model_id(cached)
+            return cached
         case _PendingLookup(looked_up=looked_up):
             return looked_up
         case _ClaimedLookup(looked_up=looked_up):
@@ -368,10 +456,21 @@ def _profile_lookup(
         arn_match.group(0),
         region,
         aws_params,
-        client if client is not None else litellm.module_level_client,
+        client if client is not None else _lookup_client(aws_params.get("ssl_verify")),
         base_url,
         bearer_token,
     )
+
+
+def _lookup_client(ssl_verify: object) -> HTTPHandler:
+    if isinstance(ssl_verify, bool | str):
+        return _verifying_client(ssl_verify)
+    return litellm.module_level_client
+
+
+@functools.lru_cache(maxsize=16)
+def _verifying_client(ssl_verify: bool | str) -> HTTPHandler:
+    return HTTPHandler(ssl_verify=ssl_verify)
 
 
 def _control_plane_base_url(
@@ -393,6 +492,10 @@ def _control_plane_base_url(
 
 def _model_id(looked_up: _CacheEntry | None) -> str | None:
     return looked_up.model_id if isinstance(looked_up, FoundationModelFound) else None
+
+
+def _found(looked_up: _CacheEntry | None) -> FoundationModelFound | None:
+    return looked_up if isinstance(looked_up, FoundationModelFound) else None
 
 
 def _cache_entry(lookups: ProfileLookupCache, cache_key: str) -> _CacheEntry | None:

@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from .base_aws_llm import BaseAWSLLM
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
@@ -170,6 +170,53 @@ class BedrockError(BaseLLMException):
             body=body,
             status_code_is_synthesized=status_code_is_synthesized,
         )
+
+
+class _BedrockServiceErrorOutput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    error_type: str = Field(alias="__type")
+
+
+class _BedrockServiceErrorBody(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    Output: _BedrockServiceErrorOutput
+
+
+_UNKNOWN_OPERATION_HINT: Final = ", which usually means the model id in the model string does not name a Bedrock model or profile this route can call"
+
+
+def bedrock_service_error(error_type: str, headers: httpx.Headers) -> BedrockError:
+    hint: Final = _UNKNOWN_OPERATION_HINT if error_type.endswith("#UnknownOperationException") else ""
+    return BedrockError(
+        status_code=502,
+        message=f"Bedrock answered HTTP 200 with the error {error_type}{hint}.",
+        headers=headers,
+    )
+
+
+def bedrock_error_in_success_body(response: httpx.Response) -> BedrockError | None:
+    if b'"__type"' not in response.content:
+        return None
+    try:
+        error_type: Final = _BedrockServiceErrorBody.model_validate_json(response.content).Output.error_type
+    except ValidationError:
+        return None
+    return bedrock_service_error(error_type, response.headers)
+
+
+def bedrock_service_error_type(body: object) -> str | None:
+    if not isinstance(body, dict) or "Output" not in body:
+        return None
+    try:
+        return _BedrockServiceErrorBody.model_validate(body).Output.error_type
+    except ValidationError:
+        return None
+
+
+def bedrock_answered_json(response: httpx.Response) -> bool:
+    return "application/json" in (response.headers.get("content-type") or "")
 
 
 _BEDROCK_AWS_AUTH_PARAMETER_KEYS: Final[tuple[str, ...]] = (*AWS_AUTH_PARAM_KEYS, "aws_region_name")
@@ -1273,12 +1320,112 @@ def is_bedrock_application_inference_profile_arn(model: str) -> bool:
     return ":application-inference-profile/" in model
 
 
+_BEDROCK_ARN_RESOURCES_NAMING_NO_MODEL: Final = (
+    ":application-inference-profile/",
+    ":provisioned-model/",
+    ":imported-model/",
+    ":custom-model-deployment/",
+)
+
+
+def bedrock_arn_names_no_model(model: str) -> bool:
+    return any(resource in model for resource in _BEDROCK_ARN_RESOURCES_NAMING_NO_MODEL)
+
+
+def bedrock_arn_reads_base_model(model: str) -> bool:
+    return is_bedrock_application_inference_profile_arn(model) or (
+        bedrock_arn_names_no_model(model) and model.removeprefix("bedrock/").startswith("invoke/")
+    )
+
+
 def bedrock_capability_model(model: str, base_model: object) -> str:
     """The model id to look capabilities up by: the deployment's ``base_model`` for an
-    application inference profile ARN, since the ARN names no model, else ``model``."""
-    if isinstance(base_model, str) and base_model and is_bedrock_application_inference_profile_arn(model):
+    application inference profile ARN on any route, or for any ARN whose resource id names
+    no model under an ``invoke/`` route, else ``model``."""
+    if isinstance(base_model, str) and base_model and bedrock_arn_reads_base_model(model):
         return strip_bedrock_routing_prefix(base_model)
     return model
+
+
+def _provider_written_before_invoke_arn(model: str) -> str | None:
+    routed: Final = model.removeprefix("bedrock/")
+    if not routed.startswith("invoke/"):
+        return None
+    provider, _, arn = split_bedrock_region_path(routed)[1].partition("/")
+    return provider if arn.startswith("arn:") else None
+
+
+def invoke_body_model(model: str, base_model: object) -> str:
+    """The model id an invoke call's body and response format are picked by: ``bedrock_capability_model``,
+    unless a provider written before the ARN differs from the one ``base_model`` names, since the written one wins."""
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    capability_model: Final = bedrock_capability_model(model, base_model)
+    written_provider: Final = _provider_written_before_invoke_arn(model)
+    if written_provider is None or _same_invoke_provider(
+        BaseAWSLLM.get_bedrock_invoke_provider(capability_model), written_provider
+    ):
+        return capability_model
+    return model
+
+
+_LLAMA_INVOKE_PROVIDERS: Final = frozenset({"meta", "llama"})
+
+
+def _same_invoke_provider(named: str | None, written: str) -> bool:
+    return named == written or {named, written} <= _LLAMA_INVOKE_PROVIDERS
+
+
+def invoke_arn_runs_claude(model: str, base_model: object) -> bool:
+    routed: Final = model.removeprefix("bedrock/")
+    if not routed.startswith("invoke/"):
+        return False
+    model_id: Final = split_bedrock_region_path(routed)[1]
+    provider, _, arn = model_id.partition("/")
+    if arn.startswith("arn:"):
+        return provider == "anthropic" and bedrock_arn_names_no_model(arn)
+    return (
+        model_id.startswith("arn:")
+        and bedrock_arn_names_no_model(model_id)
+        and isinstance(base_model, str)
+        and "claude" in base_model.lower()
+    )
+
+
+def _invoke_arn_routed_by_base_model(model: str, model_id: str) -> bool:
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    return (
+        model_id.startswith("arn:")
+        and BedrockModelInfo.get_bedrock_route(model) == "invoke"
+        and (bedrock_arn_names_no_model(model_id) or BaseAWSLLM.get_bedrock_invoke_provider(model) is None)
+    )
+
+
+def invoke_model_with_base_model_provider(model: str, base_model: object) -> str:
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    routed_id: Final = model.removeprefix("bedrock/").removeprefix("invoke/")
+    model_id: Final = bedrock_model_id_without_region(routed_id)
+    if not isinstance(base_model, str) or not _invoke_arn_routed_by_base_model(model, model_id):
+        return model
+    base_model_id: Final = strip_bedrock_routing_prefix(base_model)
+    provider: Final = BaseAWSLLM.get_bedrock_invoke_provider(base_model_id) or (
+        "anthropic" if "claude" in base_model_id.lower() else None
+    )
+    region_path: Final = routed_id.removesuffix(model_id)
+    return model if provider is None else f"invoke/{region_path}{provider}/{model_id}"
+
+
+def with_prompt_template_for_routed_model(
+    litellm_params: dict[str, object],  # mutable-ok: the invoke handler takes litellm_params as a dict it pops from
+    model: str,
+    routed_model: str,
+) -> dict[str, object]:  # mutable-ok: the invoke handler takes litellm_params as a dict it pops from
+    templates: Final = as_str_mapping(litellm_params.get("custom_prompt_dict"))
+    if routed_model == model or templates is None or model not in templates:
+        return litellm_params
+    return {**litellm_params, "custom_prompt_dict": {routed_model: templates[model], **templates}}
 
 
 def strip_bedrock_routing_prefix(model: str) -> str:
@@ -2273,14 +2420,14 @@ def bedrock_model_supports_regex_lookaround(model: str, litellm_params: Mapping[
     return not all(bedrock_model_is_unknown(split_bedrock_region_path(candidate)[1]) for candidate in candidates)
 
 
-def _bedrock_model_id_without_region(model: str) -> str:
+def bedrock_model_id_without_region(model: str) -> str:
     routed_id: Final = model.removeprefix("bedrock/")
     region, separator, regional_id = routed_id.partition("/")
     return regional_id if separator and region in get_all_bedrock_regions() else routed_id
 
 
 def bedrock_model_is_in_catalog(model: str) -> bool:
-    model_id: Final = _bedrock_model_id_without_region(model)
+    model_id: Final = bedrock_model_id_without_region(model)
     base: Final = get_bedrock_base_model(model_id)
     regional_ids: Final = (f"{region}.{base}" for region in get_bedrock_cross_region_inference_regions())
     return any(
@@ -2289,7 +2436,7 @@ def bedrock_model_is_in_catalog(model: str) -> bool:
 
 
 def bedrock_model_is_unknown(model: str) -> bool:
-    model_id: Final = _bedrock_model_id_without_region(model)
+    model_id: Final = bedrock_model_id_without_region(model)
     if "/" in model_id or bedrock_model_is_in_catalog(model_id):
         return False
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
@@ -2308,7 +2455,7 @@ listed as Converse, and existing deployments keep that route.
 def _names_no_invoke_provider(model: str) -> bool:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
-    model_id: Final = _bedrock_model_id_without_region(model)
+    model_id: Final = bedrock_model_id_without_region(model)
     names_one_model: Final = bool(model_id) and ("/" not in model_id or model_id.startswith("arn:"))
     return names_one_model and BaseAWSLLM.get_bedrock_invoke_provider(model) is None
 
@@ -2644,6 +2791,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
     @staticmethod
     def get_bedrock_provider_config_for_messages_api(
         model: str,
+        base_model: str | None = None,
     ) -> BaseAnthropicMessagesConfig | None:
         """
         Get the bedrock provider config for the given model.
@@ -2678,7 +2826,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
         # This goes through litellm.AmazonAnthropicClaude3MessagesConfig()
         # Since bedrock Invoke supports Native Anthropic Messages API
         #########################################################
-        if "claude" in model:
+        if "claude" in model or invoke_arn_runs_claude(model, base_model):
             return litellm.AmazonAnthropicClaudeMessagesConfig()
 
         #########################################################
@@ -2729,21 +2877,23 @@ def invoke_takes_openai_chat_body(
     return base_model.startswith("mistral.") and not base_model.startswith(_PROMPT_BODY_MISTRAL_MODELS)
 
 
-def get_bedrock_chat_config(model: str):
+def get_bedrock_chat_config(model: str, deployment_base_model: str | None = None):
     """
     Helper function to get the appropriate Bedrock chat config based on model and route.
 
     Args:
         model: The model name/identifier
+        deployment_base_model: The deployment's base_model, which names the invoke provider for a bare ARN
 
     Returns:
         The appropriate Bedrock config class instance
     """
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
-    bedrock_route: Final = BedrockModelInfo.get_bedrock_route(model)
-    bedrock_invoke_provider: Final = BaseAWSLLM.get_bedrock_invoke_provider(model=model)
-    base_model: Final = BedrockModelInfo.get_base_model(model)
+    routed_model: Final = invoke_model_with_base_model_provider(model, deployment_base_model)
+    bedrock_route: Final = BedrockModelInfo.get_bedrock_route(routed_model)
+    bedrock_invoke_provider: Final = BaseAWSLLM.get_bedrock_invoke_provider(model=routed_model)
+    base_model: Final = BedrockModelInfo.get_base_model(routed_model)
 
     # Handle explicit routes first
     if bedrock_route == "claude_platform":
@@ -2773,7 +2923,7 @@ def get_bedrock_chat_config(model: str):
 
         return AmazonMantleConfig()
 
-    if invoke_takes_openai_chat_body(model):
+    if invoke_takes_openai_chat_body(invoke_body_model(routed_model, deployment_base_model)):
         from litellm.llms.bedrock.chat.invoke_transformations.amazon_invoke_openai_chat_transformation import (
             AmazonInvokeOpenAIChatConfig,
         )

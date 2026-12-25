@@ -131,8 +131,7 @@ def test_qwen2_transform_response_with_text_field():
     }
 
     # Mock the raw response
-    mock_raw_response = Mock()
-    mock_raw_response.json.return_value = mock_response_data
+    mock_raw_response = httpx.Response(200, json=mock_response_data)
 
     model_response = ModelResponse()
     messages = [{"role": "user", "content": "Hello!"}]
@@ -173,8 +172,7 @@ def test_qwen2_transform_response_with_generation_field():
     }
 
     # Mock the raw response
-    mock_raw_response = Mock()
-    mock_raw_response.json.return_value = mock_response_data
+    mock_raw_response = httpx.Response(200, json=mock_response_data)
 
     model_response = ModelResponse()
     messages = [{"role": "user", "content": "Hello!"}]
@@ -211,8 +209,7 @@ def test_qwen2_transform_response_prefers_generation_over_text():
     }
 
     # Mock the raw response
-    mock_raw_response = Mock()
-    mock_raw_response.json.return_value = mock_response_data
+    mock_raw_response = httpx.Response(200, json=mock_response_data)
 
     model_response = ModelResponse()
     messages = [{"role": "user", "content": "Hello!"}]
@@ -242,8 +239,7 @@ def test_qwen2_transform_response_without_usage():
     mock_response_data = {"text": "Hello! How can I help you today?"}
 
     # Mock the raw response
-    mock_raw_response = Mock()
-    mock_raw_response.json.return_value = mock_response_data
+    mock_raw_response = httpx.Response(200, json=mock_response_data)
 
     model_response = ModelResponse()
     messages = [{"role": "user", "content": "Hello!"}]

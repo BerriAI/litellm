@@ -12,6 +12,7 @@ use litellm_llms::{
     vertex_ai::messages::transformation::VERTEX_AI_MESSAGES_CONFIG,
 };
 use litellm_llms::{
+    bedrock::common_utils::invoke_arn_runs_claude,
     bedrock::messages::claude_platform::transformation::BEDROCK_CLAUDE_PLATFORM_MESSAGES_CONFIG,
     bedrock_mantle::messages::transformation::{
         BEDROCK_MANTLE_MESSAGES_CONFIG, BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG,
@@ -52,8 +53,12 @@ impl MessagesProvider {
 }
 
 /// Python's `get_provider_anthropic_messages_config`: Azure AI, Bedrock Mantle and Vertex AI
-/// serve only their Claude models on this route.
-pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<MessagesProvider> {
+/// serve only their Claude models on this route, and Bedrock Invoke also an ARN that runs Claude.
+pub(crate) fn messages_provider(
+    provider: LlmProviders,
+    model: &str,
+    base_model: Option<&str>,
+) -> Option<MessagesProvider> {
     use litellm_llms::openrouter::messages::transformation::OPENROUTER_MESSAGES_CONFIG;
 
     let config: &'static dyn BaseMessagesConfig = match provider {
@@ -69,7 +74,11 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
         LlmProviders::Bedrock if has_route_prefix(model, "mantle/") => {
             &BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG
         }
-        LlmProviders::Bedrock if model.contains("claude") => &BEDROCK_INVOKE_MESSAGES_CONFIG,
+        LlmProviders::Bedrock
+            if model.contains("claude") || invoke_arn_runs_claude(model, base_model) =>
+        {
+            &BEDROCK_INVOKE_MESSAGES_CONFIG
+        }
         LlmProviders::Bedrock => return None,
         LlmProviders::BedrockMantle if model.to_ascii_lowercase().contains("claude") => {
             &BEDROCK_MANTLE_MESSAGES_CONFIG
@@ -151,7 +160,7 @@ mod tests {
     #[case::vertex_ai(LlmProviders::VertexAi, "vertex_ai")]
     #[case::openrouter(LlmProviders::Openrouter, "openrouter")]
     fn provider_keeps_its_python_name(#[case] provider: LlmProviders, #[case] name: &str) {
-        let provider = messages_provider(provider, "claude-sonnet-4-5").unwrap();
+        let provider = messages_provider(provider, "claude-sonnet-4-5", None).unwrap();
         assert_eq!(provider.as_str(), name);
     }
 
@@ -164,7 +173,7 @@ mod tests {
         #[case] provider: LlmProviders,
         #[case] model: &str,
     ) {
-        assert!(messages_provider(provider, model).is_none());
+        assert!(messages_provider(provider, model, None).is_none());
     }
 
     #[rstest]
@@ -172,7 +181,7 @@ mod tests {
     #[case::capitalized("anthropic.Claude-Sonnet-5-5")]
     #[case::region_prefixed("us-east-1/anthropic.claude-opus-5-5")]
     fn bedrock_mantle_serves_messages_for_claude_in_any_case(#[case] model: &str) {
-        assert!(messages_provider(LlmProviders::BedrockMantle, model).is_some());
+        assert!(messages_provider(LlmProviders::BedrockMantle, model, None).is_some());
     }
 
     #[rstest]
@@ -199,7 +208,41 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(
-            messages_provider(LlmProviders::Bedrock, model).map(|provider| provider.as_str()),
+            messages_provider(LlmProviders::Bedrock, model, None).map(|provider| provider.as_str()),
+            expected
+        );
+    }
+
+    const PROFILE_ARN: &str =
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123";
+    const CLAUDE_BASE_MODEL: &str = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+
+    #[rstest]
+    #[case::anthropic_spec_arn("invoke/anthropic/{arn}", None, Some("bedrock"))]
+    #[case::arn_with_a_claude_base_model("invoke/{arn}", Some(CLAUDE_BASE_MODEL), Some("bedrock"))]
+    #[case::region_path_arn_with_a_claude_base_model(
+        "invoke/us-west-2/{arn}",
+        Some(CLAUDE_BASE_MODEL),
+        Some("bedrock")
+    )]
+    #[case::arn_without_a_base_model("invoke/{arn}", None, None)]
+    #[case::arn_with_a_non_claude_base_model(
+        "invoke/{arn}",
+        Some("us.meta.llama4-maverick-17b-instruct-v1:0"),
+        None
+    )]
+    #[case::meta_spec_arn("invoke/meta/{arn}", Some(CLAUDE_BASE_MODEL), None)]
+    #[case::arn_off_the_invoke_route("{arn}", Some(CLAUDE_BASE_MODEL), None)]
+    #[case::converse_arn("converse/{arn}", Some(CLAUDE_BASE_MODEL), None)]
+    fn bedrock_invoke_arns_that_run_claude_take_the_invoke_messages_config(
+        #[case] model: &str,
+        #[case] base_model: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let model = model.replace("{arn}", PROFILE_ARN);
+        assert_eq!(
+            messages_provider(LlmProviders::Bedrock, &model, base_model)
+                .map(|provider| provider.as_str()),
             expected
         );
     }
@@ -229,7 +272,7 @@ mod tests {
                 config.get_complete_url(None, model, &params, false, &region)
             )
         };
-        let routed = url(messages_provider(LlmProviders::Bedrock, model)
+        let routed = url(messages_provider(LlmProviders::Bedrock, model, None)
             .unwrap()
             .config());
         assert_eq!(

@@ -617,11 +617,14 @@ def _server_tool_call_ids_without_a_kept_result(message: object) -> Iterator[str
 
 
 def _client_tool_call_ids_when_a_server_tool_call_is_marked(
-    messages: Sequence[object], model: str | None = None, custom_llm_provider: str | None = None
+    messages: Sequence[object],
+    model: str | None = None,
+    custom_llm_provider: str | None = None,
+    base_model: str | None = None,
 ) -> frozenset[str]:
     if not _marks_a_server_tool_call(messages):
         return frozenset()
-    if model is not None and not _builds_anthropic_messages(model, custom_llm_provider):
+    if model is not None and not _builds_anthropic_messages(model, custom_llm_provider, base_model):
         server_calls_sent_as_client_calls: Final = itertools.chain.from_iterable(
             map(_server_tool_call_ids_without_a_kept_result, messages)
         )
@@ -636,7 +639,9 @@ def _marks_a_server_tool_call(messages: Sequence[object]) -> bool:
     return any(_is_marked_server_tool_call(tool_call) for tool_call in tool_calls)
 
 
-def _served_chat_config(model: str, custom_llm_provider: str | None) -> tuple[str, object] | None:
+def _served_chat_config(
+    model: str, custom_llm_provider: str | None, base_model: str | None = None
+) -> tuple[str, object] | None:
     from litellm.exceptions import BadRequestError
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
     from litellm.types.utils import LlmProviders
@@ -645,20 +650,20 @@ def _served_chat_config(model: str, custom_llm_provider: str | None) -> tuple[st
     try:
         served_model, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
         return served_model, ProviderConfigManager.get_provider_chat_config(
-            model=served_model, provider=LlmProviders(provider)
+            model=served_model, provider=LlmProviders(provider), base_model=base_model
         )
     except (BadRequestError, ValueError):
         return None
 
 
-def _builds_anthropic_messages(model: str, custom_llm_provider: str | None) -> bool:
+def _builds_anthropic_messages(model: str, custom_llm_provider: str | None, base_model: str | None) -> bool:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 
     if declared_authenticating_provider(model, custom_llm_provider) is not None:
         return False
-    match _served_chat_config(model, custom_llm_provider):
+    match _served_chat_config(model, custom_llm_provider, base_model):
         case None:
             return True
         case (_, chat_config):
@@ -908,6 +913,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         custom_llm_provider: Final = _custom_llm_provider(request_params, injection_points[0])
         stamped_dialect: Final = injection_points[0].get("_litellm_openai_dialect")
         model_info: Final = routed_model_info(request_params.get("model_info"))
+        declared_base_models: Final = _declared_base_models(request_params, injection_points[0])
         openai_dialect: Final = (
             stamped_dialect
             if isinstance(stamped_dialect, bool)
@@ -923,9 +929,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             [without_prompt_cache_breakpoints(message) for message in message_dicts]
             if not openai_dialect
             and message_points
-            and _translates_prompt_cache_breakpoint(
-                model, custom_llm_provider, _declared_base_models(request_params, injection_points[0])
-            )
+            and _translates_prompt_cache_breakpoint(model, custom_llm_provider, declared_base_models)
             else message_dicts
         )
         # A provisional message list defers every role-targeted point to the pass holding
@@ -947,7 +951,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             remaining_points, external_breakpoints, openai_dialect
         )
         answered_tool_ids: Final = _client_tool_call_ids_when_a_server_tool_call_is_marked(
-            processed_messages, model, custom_llm_provider
+            processed_messages, model, custom_llm_provider, declared_base_models[0] if declared_base_models else None
         )
         breakpoints_before: Final = AnthropicCacheControlHook.count_request_cache_breakpoints(
             processed_messages, answered_tool_ids=answered_tool_ids

@@ -1357,29 +1357,29 @@ def without_blank_user_tail(messages: Sequence[SessionMessage]) -> Sequence[Sess
     return messages[: len(messages) - blank_tail]
 
 
-def _resolved_chat_config(model: str, custom_llm_provider: str | None) -> "BaseConfig | None":
+def _resolved_chat_config(
+    model: str, custom_llm_provider: str | None, *, base_model: str | None = None
+) -> "BaseConfig | None":
     try:
-        return provider_chat_config(model, custom_llm_provider)
+        return provider_chat_config(model, custom_llm_provider, base_model=base_model)
     except litellm.BadRequestError:
         return None
 
 
-def _routed_base_model(request_kwargs: Mapping[str, object]) -> object:
-    base_model: Final = request_kwargs.get("base_model")
-    if base_model:
-        return base_model
-    model_info: Final = routed_model_info(request_kwargs.get("model_info"))
-    return None if model_info is None else model_info.get("base_model")
+def _routed_base_model(request_kwargs: Mapping[str, object]) -> str | None:
+    model_info: Final = routed_model_info(request_kwargs.get("model_info")) or {}
+    base_model: Final = request_kwargs.get("base_model") or model_info.get("base_model")
+    return base_model if isinstance(base_model, str) else None
 
 
-def target_fills_empty_user_turns(model: str, custom_llm_provider: str | None, base_model: object) -> bool:
+def target_fills_empty_user_turns(model: str, custom_llm_provider: str | None, base_model: str | None) -> bool:
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.llms.bedrock.common_utils import bedrock_converse_rejects_assistant_prefill
     from litellm.utils import is_explicitly_disabled_factory
 
-    chat_config: Final = _resolved_chat_config(model, custom_llm_provider)
+    chat_config: Final = _resolved_chat_config(model, custom_llm_provider, base_model=base_model)
     if isinstance(chat_config, AmazonConverseConfig):
-        return bedrock_converse_rejects_assistant_prefill(model, base_model if isinstance(base_model, str) else None)
+        return bedrock_converse_rejects_assistant_prefill(model, base_model)
     return chat_config_builds_anthropic_request(chat_config) and is_explicitly_disabled_factory(
         model, custom_llm_provider, "supports_assistant_prefill"
     )
@@ -1403,10 +1403,10 @@ def target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) ->
     return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
 
 
-def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bool:
+def target_refuses_blank_text(model: str, custom_llm_provider: str | None, *, base_model: str | None = None) -> bool:
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
-    chat_config: Final = _resolved_chat_config(model, custom_llm_provider)
+    chat_config: Final = _resolved_chat_config(model, custom_llm_provider, base_model=base_model)
     return isinstance(chat_config, AmazonConverseConfig) or chat_config_builds_anthropic_request(chat_config)
 
 
@@ -1753,13 +1753,13 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _without_unsupported_tool_search(
-        tools: ResponseTools, model: str, custom_llm_provider: str | None
+        tools: ResponseTools, model: str, custom_llm_provider: str | None, base_model: str | None
     ) -> ResponseTools:
         if not has_server_tool_search(tools):
             return tools
         if any(is_anthropic_tool_search_chat_tool(tool) for tool in tools or ()):
             return [tool for tool in tools or () if not is_server_tool_search_tool(tool)]
-        if route_runs_tool_search(model, custom_llm_provider):
+        if route_runs_tool_search(model, custom_llm_provider, base_model=base_model):
             return tools
         verbose_logger.warning(
             "Dropping Responses API tool of type 'tool_search': model '%s' (provider '%s') cannot run tool search "
@@ -1771,7 +1771,11 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _deferral_the_route_honors(
-        tools: Sequence[ChatToolParam], callers_tools: ResponseTools, model: str, custom_llm_provider: str | None
+        tools: Sequence[ChatToolParam],
+        callers_tools: ResponseTools,
+        model: str,
+        custom_llm_provider: str | None,
+        base_model: str | None,
     ) -> Sequence[ChatToolParam]:
         if not any("defer_loading" in tool for tool in tools):
             return tools
@@ -1779,7 +1783,9 @@ class LiteLLMCompletionResponsesConfig:
             return [LiteLLMCompletionResponsesConfig._without_deferral(tool) for tool in tools]
         if any(is_anthropic_tool_search_chat_tool(tool) for tool in tools):
             return tools
-        if not has_server_tool_search(callers_tools) and provider_builds_anthropic_request(model, custom_llm_provider):
+        if not has_server_tool_search(callers_tools) and provider_builds_anthropic_request(
+            model, custom_llm_provider, base_model=base_model
+        ):
             return tools
         return [LiteLLMCompletionResponsesConfig._without_deferral(tool) for tool in tools]
 
@@ -1832,6 +1838,7 @@ class LiteLLMCompletionResponsesConfig:
         tools: Sequence[ChatToolParam] | None = None,
         web_search_options: OpenAIWebSearchOptions | None = None,
         api_base: str | None = None,
+        base_model: str | None = None,
     ) -> ResponsesReasoningChatForm:
         """
         Split the Responses ``reasoning`` object into the params Chat Completions understands.
@@ -1863,7 +1870,8 @@ class LiteLLMCompletionResponsesConfig:
             api_base=api_base,
         )
         forwards_summary: Final = bridges_back or (
-            isinstance(effort, str) and chat_target_accepts_reasoning_summary(model, custom_llm_provider)
+            isinstance(effort, str)
+            and chat_target_accepts_reasoning_summary(model, custom_llm_provider, base_model=base_model)
         )
         return ResponsesReasoningChatForm(effort=effort, summary=summary if forwards_summary else None)
 
@@ -1884,19 +1892,25 @@ class LiteLLMCompletionResponsesConfig:
         """
         Transform a Responses API request into a Chat Completion request
         """
+        base_model: Final = _routed_base_model(kwargs)
         request_tools: Final = LiteLLMCompletionResponsesConfig._without_unsupported_tool_search(
             LiteLLMCompletionResponsesConfig._without_malformed_tool_flags_when_dropping_params(
                 responses_api_request.get("tools") or [], drop_params
             ),
             model=model,
             custom_llm_provider=custom_llm_provider,
+            base_model=base_model,
         )
         (
             converted_tools,
             web_search_options,
         ) = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(request_tools)
         tools: Final = LiteLLMCompletionResponsesConfig._deferral_the_route_honors(
-            converted_tools, responses_api_request.get("tools"), model=model, custom_llm_provider=custom_llm_provider
+            converted_tools,
+            responses_api_request.get("tools"),
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            base_model=base_model,
         )
 
         if web_search_options is not None and LiteLLMCompletionResponsesConfig._should_drop_derived_web_search_options(
@@ -1916,6 +1930,7 @@ class LiteLLMCompletionResponsesConfig:
             tools=tools,
             web_search_options=web_search_options,
             api_base=kwargs.get("api_base"),
+            base_model=base_model,
         )
 
         request_kwargs: Final = _STR_KEY_DICT_ADAPTER.validate_python({**kwargs, "drop_params": drop_params})
@@ -1929,7 +1944,7 @@ class LiteLLMCompletionResponsesConfig:
         request_input: Final = with_compaction_items_as_params(input)
         native_compaction: Final = _replays_compaction_block(
             request_input, context_management
-        ) and provider_takes_compaction_blocks(model, custom_llm_provider)
+        ) and provider_takes_compaction_blocks(model, custom_llm_provider, base_model=base_model)
         numbered_input: Final = request_input if caller_input is None else caller_input
         input_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=request_input,
@@ -1940,13 +1955,11 @@ class LiteLLMCompletionResponsesConfig:
             native_compaction=native_compaction,
             only_since_compaction=not native_compaction,
             replay_tool_search=holds_tool_search_items(request_input)
-            and request_runs_tool_search(request_tools or (), model, custom_llm_provider),
+            and request_runs_tool_search(request_tools or (), model, custom_llm_provider, base_model=base_model),
             caller_input=numbered_input,
-            route_fills_empty_user_turns=partial(
-                target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
-            ),
+            route_fills_empty_user_turns=partial(target_fills_empty_user_turns, model, custom_llm_provider, base_model),
             keep_tool_references=chat_config_builds_anthropic_request(
-                _resolved_chat_config(model, custom_llm_provider)
+                _resolved_chat_config(model, custom_llm_provider, base_model=base_model)
             ),
             request_has_remote_mcp=False if target_binds_thinking_blocks(model, custom_llm_provider) else None,
         )
@@ -1970,7 +1983,7 @@ class LiteLLMCompletionResponsesConfig:
             if names_non_string_fields
             and isinstance(numbered_input, list)
             and any(map(_carries_non_string_field, converted_messages))
-            and provider_builds_anthropic_request(model, custom_llm_provider)
+            and provider_builds_anthropic_request(model, custom_llm_provider, base_model=base_model)
             else None
         )
         if malformed_field_error is not None:
@@ -2183,7 +2196,7 @@ class LiteLLMCompletionResponsesConfig:
     def _without_tool_search_uses_off_anthropic(
         messages: Sequence[SessionMessage], route: CompletionRoute
     ) -> tuple[SessionMessage, ...]:
-        if provider_builds_anthropic_request(route.model, route.custom_llm_provider):
+        if provider_builds_anthropic_request(route.model, route.custom_llm_provider, base_model=route.base_model):
             return tuple(messages)
         search_call_ids: Final = tool_search_call_ids(messages)
         return tuple(
@@ -2199,7 +2212,7 @@ class LiteLLMCompletionResponsesConfig:
         if not any(_stored_compaction_summary(message) is not None for message in messages):
             return tuple(messages)
         if requests_compaction(context_management) and provider_takes_compaction_blocks(
-            route.model, route.custom_llm_provider
+            route.model, route.custom_llm_provider, base_model=route.base_model
         ):
             return tuple(messages)
         return tuple(chain.from_iterable(map(_with_stored_compaction_as_summary, messages)))
@@ -2229,9 +2242,8 @@ class LiteLLMCompletionResponsesConfig:
             drops_unsupported_params(request_kwargs.get("drop_params")),
             routed_model_info(request_kwargs.get("model_info")),
         )
-        route_fills_empty_user_turns: Final = partial(
-            target_fills_empty_user_turns, model, provider, _routed_base_model(request_kwargs)
-        )
+        base_model: Final = _routed_base_model(request_kwargs)
+        route_fills_empty_user_turns: Final = partial(target_fills_empty_user_turns, model, provider, base_model)
         lookup: Final = session_lookup or partial(
             ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id,
             item_cache_control=keeps_item_marks,
@@ -2240,10 +2252,12 @@ class LiteLLMCompletionResponsesConfig:
             stored_turns=stored_turns,
             empty_user_turn_text=(
                 None
-                if request_input is None or not target_refuses_blank_text(model, provider)
+                if request_input is None or not target_refuses_blank_text(model, provider, base_model=base_model)
                 else empty_user_turn_replay_text(request_kwargs.get("user_continue_message"))
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(_resolved_chat_config(model, provider)),
+            keep_tool_references=chat_config_builds_anthropic_request(
+                _resolved_chat_config(model, provider, base_model=base_model)
+            ),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)
@@ -2262,7 +2276,7 @@ class LiteLLMCompletionResponsesConfig:
         ):
             raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
-        route: Final = CompletionRoute(model=model, custom_llm_provider=provider)
+        route: Final = CompletionRoute(model=model, custom_llm_provider=provider, base_model=base_model)
         session_history: Final = _history_for_slices(
             chat_completion_session.get("messages") or [],
             target_reads_gemini_slices(model, provider, request_kwargs),
