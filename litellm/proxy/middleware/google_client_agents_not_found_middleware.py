@@ -9,7 +9,7 @@ from litellm.proxy.auth.auth_utils import route_without_root_path
 from litellm.proxy.common_utils.google_error_payload import google_error_body
 
 _AGENTS_ROUTE: Final = "/v1/agents"
-_GOOGLE_CLIENT_HEADERS: Final = frozenset((b"x-goog-api-client", b"x-goog-api-key"))
+_GOOGLE_CLIENT_HEADER: Final = "x-goog-api-client"
 _NOT_FOUND_MESSAGE: Final = (
     'Gemini Managed Agents are served under /v1beta/agents, so set api_version="v1beta" in the client\'s HttpOptions.'
 )
@@ -21,7 +21,7 @@ def _is_agents_route(scope: Mapping[str, object]) -> bool:
 
 
 def _has_google_client_header(scope: Scope) -> bool:
-    return any(name in _GOOGLE_CLIENT_HEADERS for name, _ in Headers(scope=scope).raw)
+    return _GOOGLE_CLIENT_HEADER in Headers(scope=scope)
 
 
 class GoogleClientAgentsNotFoundMiddleware:

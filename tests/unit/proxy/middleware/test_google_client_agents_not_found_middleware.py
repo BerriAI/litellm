@@ -13,8 +13,9 @@ from litellm.proxy.middleware.google_client_agents_not_found_middleware import G
 
 _SDK_CLIENT: Final = "google-genai-sdk/3.12.0 gl-python/3.12.3"
 _SDK_HEADERS: Final = {"x-goog-api-client": _SDK_CLIENT, "x-goog-api-key": "caller-key", "user-agent": _SDK_CLIENT}
-_API_KEY_ONLY_HEADERS: Final = {"x-goog-api-key": "caller-key"}
+_CLIENT_ONLY_HEADERS: Final = {"x-goog-api-client": _SDK_CLIENT}
 _LITELLM_CALLER_HEADERS: Final = {"Authorization": "Bearer caller-key"}
+_LITELLM_KEY_IN_GOOGLE_HEADER: Final = {"x-goog-api-key": "caller-key"}
 _SDK_AGENT_REQUESTS: Final = (
     ("GET", "/v1/agents"),
     ("POST", "/v1/agents"),
@@ -59,7 +60,7 @@ def _assert_google_not_found(response: httpx.Response) -> None:
     assert 'api_version="v1beta"' in body["error"]["message"]
 
 
-@pytest.mark.parametrize("headers", [_SDK_HEADERS, _API_KEY_ONLY_HEADERS], ids=["sdk", "api_key_only"])
+@pytest.mark.parametrize("headers", [_SDK_HEADERS, _CLIENT_ONLY_HEADERS], ids=["sdk", "client_header_only"])
 @pytest.mark.parametrize("method,path", _SDK_AGENT_REQUESTS)
 def test_a_google_client_on_v1_agents_gets_gemini_404_and_no_handler_runs(
     method: str, path: str, headers: Mapping[str, str]
@@ -70,9 +71,12 @@ def test_a_google_client_on_v1_agents_gets_gemini_404_and_no_handler_runs(
     assert handled == []
 
 
+@pytest.mark.parametrize(
+    "headers", [_LITELLM_CALLER_HEADERS, _LITELLM_KEY_IN_GOOGLE_HEADER], ids=["bearer", "key_in_x_goog_api_key"]
+)
 @pytest.mark.parametrize("method,path", _SDK_AGENT_REQUESTS)
-def test_a_litellm_caller_on_v1_agents_reaches_the_handler(method: str, path: str) -> None:
-    response, handled = _send(method, path, _LITELLM_CALLER_HEADERS)
+def test_a_litellm_caller_on_v1_agents_reaches_the_handler(method: str, path: str, headers: Mapping[str, str]) -> None:
+    response, handled = _send(method, path, headers)
 
     assert response.status_code == 200, response.text
     assert handled == [f"{method} {path}"]
