@@ -9753,7 +9753,7 @@ class ProxyConfig:
             return _jwt_auth_flag(self._jwt_settings_at_start if master_key is None else uploaded)
         if not self._jwt_auth_off_by_the_file or self._restricts_jwt_auth_as_at_start(uploaded):
             return {"enable_jwt_auth": True}
-        return _EMPTY_SETTINGS_MAPPING
+        return _jwt_auth_flag(self._jwt_settings_at_start) if master_key is None else _EMPTY_SETTINGS_MAPPING
 
     def _upload_turns_jwt_auth_on(self, flag: object, set_by_the_file: frozenset[str]) -> bool:
         """
