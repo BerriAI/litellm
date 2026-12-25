@@ -224,6 +224,7 @@ _UNSUPPORTED_HOSTS: Final = {
     "stdio": {"transport": MCPTransport.stdio, "url": None, "command": "run-tickets"},
     "bring your own key": {"is_byok": True},
     "openapi": {"spec_path": "https://tickets.example.com/openapi.json"},
+    "true passthrough": {"auth_type": MCPAuth.true_passthrough},
 }
 
 
@@ -352,6 +353,10 @@ def test_a_client_credentials_profile_supplies_the_oauth_fields_and_drops_the_de
     selected: Final = select_auth_profile(server, (_grants({"tickets": "OPS"}),))
     assert isinstance(selected, ClientCredentialsAuthProfile)
     applied: Final = with_auth_profile(server, selected)
+    assert (applied.admin_trusted_oauth_urls, server.admin_trusted_oauth_urls) == (
+        {"token_url": "https://issuer.example/token"},
+        {},
+    )
     assert (
         applied.auth_type,
         applied.oauth2_flow,

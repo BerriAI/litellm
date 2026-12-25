@@ -2890,6 +2890,61 @@ async def test_missing_vector_store_files_do_not_cool_down_the_team_deployment(
     assert chat_route.calls.last.request.headers["Authorization"] == "Bearer team-openai-key"
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.asyncio
+async def test_an_eval_with_a_blank_api_key_runs_on_the_deployments_named_credential(
+    monkeypatch: pytest.MonkeyPatch, blank: str | None
+) -> None:
+    from litellm.types.utils import CredentialItem
+
+    stored_key: Final = "evals-cred-key"
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="evals-cred", credential_values={"api_key": stored_key}, credential_info={})],
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-key")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "evals-model",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": "evals-cred"},
+            }
+        ]
+    )
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        evals_route: Final = respx_mock.post("https://api.openai.com/v1/evals").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "eval_123",
+                    "object": "eval",
+                    "created_at": 1234567890,
+                    "name": "blank key eval",
+                    "data_source_config": {"type": "custom"},
+                    "testing_criteria": [],
+                },
+            )
+        )
+        await (
+            await route_request(
+                {
+                    "model": "evals-model",
+                    "data_source_config": {"type": "custom", "item_schema": {"type": "object"}},
+                    "testing_criteria": [],
+                    "api_key": blank,
+                },
+                router,
+                None,
+                "acreate_eval",
+            )
+        )
+
+    assert evals_route.calls.last.request.headers["Authorization"] == f"Bearer {stored_key}"
+
+
 _DIRECT_VECTOR_STORE_FILE_ROUTES: Final = (
     "avector_store_file_content",
     "avector_store_file_delete",

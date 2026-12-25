@@ -2,16 +2,13 @@
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from itertools import chain
 from typing import Final
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel
-
+from litellm.litellm_core_utils.untyped import is_mapping
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.proxy._types import MCPApprovalStatus
 from litellm.proxy.management.roles.permissions import Permission
-from litellm.proxy.management.roles.untyped import is_list, is_mapping
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 HIDDEN: Final = "[hidden]"
@@ -68,7 +65,6 @@ _ADDRESSES: Final = frozenset(
 _CONFIG_AS_STORED: Final = frozenset({"extra_headers", "audience", "subject_token_type", "token_exchange_profile"})
 _CONFIG_NAMES_ONLY: Final = frozenset({"static_headers", "env_vars"})
 CONFIG: Final = _ADDRESSES | _CONFIG_AS_STORED | _CONFIG_NAMES_ONLY
-_REWRITTEN: Final = frozenset({"mcp_info", "health_check_error"})
 NEVER: Final = frozenset(
     {"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding", "needs_oauth_client"}
 )
@@ -292,23 +288,6 @@ def submission_shown(
         else through_role
     )
     return shown if today is None else _union_of_views(today, shown)
-
-
-def _inside(value: object) -> Iterable[object]:
-    if isinstance(value, BaseModel):
-        return value.model_dump().values()
-    if is_mapping(value):
-        return value.values()
-    return value if is_list(value) else ()
-
-
-def names_hidden_value(values: Iterable[object]) -> bool:
-    level = tuple(values)  # rebind-ok: goes one level deeper per iteration, as recursion has no depth limit here
-    while level:
-        if HIDDEN in level:
-            return True
-        level = tuple(chain.from_iterable(map(_inside, level)))
-    return False
 
 
 def upstream_reason(text: str | None) -> str | None:

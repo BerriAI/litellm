@@ -5,9 +5,9 @@ from collections.abc import Mapping
 from typing import Final
 
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME, LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.litellm_core_utils.untyped import is_list
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
-from litellm.proxy.management.roles.untyped import is_list
 from litellm.repositories.role_repository import RoleRepository
 
 
