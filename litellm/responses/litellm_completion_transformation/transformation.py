@@ -1313,6 +1313,19 @@ def target_fills_empty_user_turns(model: str, custom_llm_provider: str | None, b
     )
 
 
+def routes_to_snowflake(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    try:
+        return (
+            resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=custom_llm_provider)[1]
+            == "snowflake"
+        )
+    except BadRequestError:
+        return False
+
+
 def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bool:
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
