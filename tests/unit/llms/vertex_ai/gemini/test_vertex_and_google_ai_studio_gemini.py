@@ -4155,7 +4155,8 @@ def test_gemini_reports_and_bills_each_distinct_search_query_once(
 def test_gemini_grounding_citations_cover_the_cited_sentence_in_non_ascii_text(
     respx_mock: respx.MockRouter, stream: bool
 ) -> None:
-    intro: Final = "ご質問にお答えします。\n"
+    opening: Final = "オーストリアの川について。"
+    intro: Final = opening + "\n"
     sentences: Final = ("リンツはドナウ川沿いにあります。", "Der Fluss fließt auch durch Wien 🙂.")
     answer: Final = intro + "\n".join(sentences)
     first_start: Final = len(intro.encode())
@@ -4164,8 +4165,10 @@ def test_gemini_grounding_citations_cover_the_cited_sentence_in_non_ascii_text(
         "groundingChunks": [
             {"web": {"uri": "https://example.com/linz", "title": "linz"}},
             {"web": {"uri": "https://example.com/wien", "title": "wien"}},
+            {"web": {"uri": "https://example.com/rivers", "title": "rivers"}},
         ],
         "groundingSupports": [
+            {"segment": {"endIndex": len(opening.encode()), "text": opening}, "groundingChunkIndices": [2]},
             {
                 "segment": {"startIndex": first_start, "endIndex": first_end, "text": sentences[0]},
                 "groundingChunkIndices": [0],
@@ -4205,7 +4208,11 @@ def test_gemini_grounding_citations_cover_the_cited_sentence_in_non_ascii_text(
     assert [
         (message.content[citation["start_index"] : citation["end_index"]], citation["url"])
         for citation in (annotation["url_citation"] for annotation in message.annotations)
-    ] == [(sentences[0], "https://example.com/linz"), (sentences[1], "https://example.com/wien")]
+    ] == [
+        (opening, "https://example.com/rivers"),
+        (sentences[0], "https://example.com/linz"),
+        (sentences[1], "https://example.com/wien"),
+    ]
 
 
 @pytest.mark.usefixtures("_gemini_httpx_transport")
