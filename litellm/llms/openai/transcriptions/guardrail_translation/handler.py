@@ -1685,7 +1685,9 @@ def _may_misplace(
     still_shown: Final = frozenset(
         word for word, original, kept in zip(said, originals, shown) if word in repeats and not _changed(original, kept)
     )
-    return any(_changed(original, hidden) for word, original, hidden in zip(said, originals, other) if word in still_shown)
+    return any(
+        _changed(original, hidden) for word, original, hidden in zip(said, originals, other) if word in still_shown
+    )
 
 
 def _confirmed(sent: str, carried: str, own: str) -> str:
