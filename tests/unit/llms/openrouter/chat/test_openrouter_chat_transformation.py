@@ -1400,6 +1400,27 @@ def test_openrouter_request_sends_replayed_reasoning_details_on_assistant_messag
     assert messages == sent_history, "the caller's history must not change"
 
 
+def test_openrouter_request_accepts_a_message_object_from_a_direct_caller() -> None:
+    assistant: Final = Message(
+        role="assistant",
+        content="It is 18C in Paris.",
+        provider_specific_fields={"reasoning_details": list(_STREAMED_REASONING_DETAILS)},
+    )
+
+    transformed: Final = OpenrouterConfig().transform_request(
+        model="anthropic/claude-sonnet-5.6",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}, assistant],  # pyright: ignore[reportArgumentType]  # a direct caller passing the SDK's Message object
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert [message["content"] for message in transformed["messages"]] == [
+        "What is the weather in Paris?",
+        "It is 18C in Paris.",
+    ]
+
+
 def _streamed_tool_turn() -> str:
     deltas: Final = (
         {"role": "assistant", "content": "", "reasoning": "Check the ", "reasoning_details": [_STREAMED_REASONING_DETAILS[0]]},

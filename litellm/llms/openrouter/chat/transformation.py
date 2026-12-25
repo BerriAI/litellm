@@ -60,10 +60,11 @@ def _non_streaming_error(response: Mapping[str, object], headers: httpx.Headers)
     )
 
 
-def _replayed_reasoning_details(message: Mapping[str, object]) -> object:
-    if message.get("role") != "assistant" or message.get("reasoning_details") is not None:
+def _replayed_reasoning_details(message: object) -> object:
+    fields: Final = as_str_mapping(message)
+    if fields is None or fields.get("role") != "assistant" or fields.get("reasoning_details") is not None:
         return None
-    nested: Final = as_str_mapping(message.get("provider_specific_fields"))
+    nested: Final = as_str_mapping(fields.get("provider_specific_fields"))
     return None if nested is None else nested.get("reasoning_details")
 
 
