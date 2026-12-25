@@ -996,6 +996,7 @@ def test_a_lookup_that_cannot_be_sent_is_unanswered_instead_of_an_error() -> Non
 
 def test_more_unanswered_lookups_than_the_limit_are_unanswered_without_being_sent() -> None:
     answered: Final = Event()
+    # Written by each lookup's own thread: only the thread can say it ran, and the test joins it before returning
     sent: Final = dict[str, Thread]()
 
     def never_answered(key: str) -> int:
