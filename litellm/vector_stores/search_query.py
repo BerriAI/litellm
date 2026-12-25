@@ -120,13 +120,30 @@ def store_search_params(litellm_params: Mapping[str, object]) -> Mapping[str, ob
     )
 
 
-def with_caller_query_params(request: Mapping[str, object], caller_extra_body: object) -> Mapping[str, object]:
+def _store_wins(caller: Mapping[str, object], store: Mapping[str, object]) -> Mapping[str, object]:
+    return {**caller, **{key: _store_value_wins(caller.get(key), value) for key, value in store.items()}}
+
+
+def _store_value_wins(caller: object, store: object) -> object:
+    caller_mapping: Final = as_str_mapping(caller)
+    store_mapping: Final = as_str_mapping(store)
+    if caller_mapping is None or store_mapping is None:
+        return store
+    return _store_wins(caller_mapping, store_mapping)
+
+
+def with_caller_extra_body(request: Mapping[str, object], caller_extra_body: object) -> Mapping[str, object]:
     caller: Final = as_str_mapping(caller_extra_body)
-    store: Final = as_str_mapping(request.get("extra_body"))
-    if caller is None or store is None:
+    if caller is None:
+        return request
+    store_extra_body: Final = request.get("extra_body")
+    store: Final[Mapping[str, object] | None] = (
+        MappingProxyType({}) if store_extra_body is None else as_str_mapping(store_extra_body)
+    )
+    if store is None:
         return request
     query_params: Final = {key: caller[key] for key in _CALLER_QUERY_PARAMS if key in caller}
-    return {**request, "extra_body": {**store, **query_params}}
+    return {**request, "extra_body": {**_store_wins(caller, store), **query_params}}
 
 
 def resolve_search_query(
