@@ -630,40 +630,54 @@ def _response_format_json_schema(response_format: object) -> Mapping[str, object
 BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES: Final = 64
 
 
-def _bedrock_batch_native_output_default(model: str, follows_current_default: bool) -> bool | None:
-    legacy: Final = _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default")
-    if legacy is not None or not follows_current_default:
-        return legacy
-    return _bedrock_map_flag(model, "bedrock_supports_native_structured_output_by_default_v2")
-
-
-def _bedrock_batch_native_output_enabled(
-    model: str, model_info: Mapping[str, object] | None, follows_current_default: bool
-) -> bool:
+def _bedrock_batch_native_output_enabled(model: str, model_info: Mapping[str, object] | None) -> bool:
     deployment_info: Final = model_info or {}
     deployment_flag: Final = deployment_info.get("supports_native_structured_output")
     if isinstance(deployment_flag, bool):
         return deployment_flag
     if deployment_info.get("supports_bedrock_native_structured_output") is False:
         return False
-    if _bedrock_batch_native_output_default(model, follows_current_default) is True:
+    if _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is True:
         return _bedrock_map_flag(model, "supports_bedrock_native_structured_output") is not False
     return _bedrock_map_flag(model, "supports_native_structured_output") is True
 
 
 def bedrock_batch_record_takes_native_output(
-    model: str,
-    response_format: object,
-    model_info: Mapping[str, object] | None = None,
-    *,
-    follows_current_default: bool = False,
+    model: str, response_format: object, model_info: Mapping[str, object] | None = None
 ) -> bool:
     schema: Final = _response_format_json_schema(response_format)
-    return _bedrock_batch_native_output_enabled(model, model_info, follows_current_default) and (
+    return _bedrock_batch_native_output_enabled(model, model_info) and (
         schema is None
         or schema_property_count(schema) <= BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES
-        or _bedrock_batch_native_output_default(model, follows_current_default) is not True
+        or _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is not True
     )
+
+
+_SYSTEM_PROFILE_GEOS_BY_REGION_PREFIX: Final = MappingProxyType({"us": "us", "eu": "eu", "ca": "ca", "ap": "apac"})
+
+
+def _region_turns_native_output_off(region: str, model: str) -> bool:
+    in_region: Final = f"{region}/{model}"
+    legacy: Final = _bedrock_map_flag(in_region, "supports_bedrock_native_structured_output_by_default")
+    current: Final = (
+        legacy
+        if legacy is not None
+        else _bedrock_map_flag(in_region, "bedrock_supports_native_structured_output_by_default_v2")
+    )
+    return current is False
+
+
+def bedrock_batch_structured_output_model(profile_arn: str, model_behind_profile: str) -> str:
+    arn_fields: Final = strip_bedrock_routing_prefix(profile_arn).split(":")
+    region: Final = arn_fields[3] if len(arn_fields) > 3 else ""
+    model: Final = strip_bedrock_routing_prefix(model_behind_profile)
+    geo: Final = (
+        "us-gov" if region.startswith("us-gov-") else _SYSTEM_PROFILE_GEOS_BY_REGION_PREFIX.get(region.split("-")[0])
+    )
+    system_profile: Final = f"{geo}.{model}" if geo is not None else None
+    if system_profile is None or _region_turns_native_output_off(region, model):
+        return model
+    return system_profile if _model_cost_row_as_read(system_profile) is not None else model
 
 
 def bedrock_cleaned_output_schema(

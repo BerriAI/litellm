@@ -1271,7 +1271,11 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
             model="",
             create_file_data={"file": ("batch.jsonl", rows.encode(), "application/jsonl"), "purpose": "batch"},
             optional_params={},
-            litellm_params={**self.AWS_KEYS, "s3_bucket_name": "litellm-batch-bucket", "model": f"bedrock/{profile_arn}"},
+            litellm_params={
+                **self.AWS_KEYS,
+                "s3_bucket_name": "litellm-batch-bucket",
+                "model": f"bedrock/{profile_arn}",
+            },
         )
         assert isinstance(request, dict)
         return [json.loads(line) for line in request["data"].splitlines()]
@@ -1285,7 +1289,9 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
             "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
         }
         rows: Final = "\n".join(
-            json.dumps({"custom_id": custom_id, "method": "POST", "url": url, "body": {"model": "batch-profile", **body}})
+            json.dumps(
+                {"custom_id": custom_id, "method": "POST", "url": url, "body": {"model": "batch-profile", **body}}
+            )
             for custom_id, url, body in (
                 ("native", "/v1/chat/completions", native_line),
                 (
@@ -1304,7 +1310,9 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
         with respx.mock(assert_all_called=False) as aws, caplog.at_level(logging.WARNING, logger="LiteLLM"):
             aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
             aws.get(url__regex=r".*deniedlookup$").mock(
-                return_value=httpx.Response(403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"})
+                return_value=httpx.Response(
+                    403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"}
+                )
             )
             records: Final = self._uploaded_records(self.PROFILE_ARN, rows)
             records_with_no_model_found: Final = self._uploaded_records(denied_profile_arn, rows)
@@ -1315,7 +1323,10 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
         assert [
             line
             for line in (2, 3)
-            if any(f"line {line} for application inference profile bedrock/{self.PROFILE_ARN} " in m for m in caplog.messages)
+            if any(
+                f"line {line} for application inference profile bedrock/{self.PROFILE_ARN} " in m
+                for m in caplog.messages
+            )
         ] == [2, 3]
 
     @staticmethod
@@ -1339,20 +1350,74 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
             },
         }
 
+    @staticmethod
+    def _json_schema_record(region: str, deployment_model: str, body: Mapping[str, object]) -> Mapping[str, object]:
+        request: Final = BedrockFilesConfig().transform_create_file_request(
+            model="",
+            create_file_data={
+                "file": (
+                    "batch.jsonl",
+                    json.dumps(
+                        {"custom_id": "req-001", "method": "POST", "url": "/v1/chat/completions", "body": body}
+                    ).encode(),
+                    "application/jsonl",
+                ),
+                "purpose": "batch",
+            },
+            optional_params={},
+            litellm_params={
+                "aws_access_key_id": "test-key-id",
+                "aws_secret_access_key": "test-secret",
+                "aws_region_name": region,
+                "s3_bucket_name": "litellm-batch-bucket",
+                "model": deployment_model,
+            },
+        )
+        assert isinstance(request, dict)
+        return json.loads(request["data"])["modelInput"]
+
     @pytest.mark.parametrize("field_count", [2, 65], ids=["narrow-schema", "wide-schema"])
+    @pytest.mark.parametrize(
+        ("partition", "region", "model_behind_profile", "matching_deployment"),
+        [
+            ("aws", "us-west-2", "anthropic.claude-opus-5", "bedrock/us.anthropic.claude-opus-5"),
+            ("aws", "us-west-2", "anthropic.claude-opus-4-7", "bedrock/us.anthropic.claude-opus-4-7"),
+            ("aws", "eu-west-1", "anthropic.claude-opus-5", "bedrock/eu.anthropic.claude-opus-5"),
+            ("aws-us-gov", "us-gov-west-1", "anthropic.claude-opus-5", "bedrock/us-gov-west-1/anthropic.claude-opus-5"),
+        ],
+        ids=["opus-5-us", "opus-4-7-us", "opus-5-eu", "opus-5-govcloud"],
+    )
     def test_profile_json_schema_line_takes_the_structured_output_of_the_system_profile_it_was_copied_from(
-        self, field_count: int
+        self, partition: str, region: str, model_behind_profile: str, matching_deployment: str, field_count: int
     ):
+        profile_arn: Final = f"arn:{partition}:bedrock:{region}:123456789012:application-inference-profile/3oxno3nvbke8"
+        lookup_url: Final = (
+            f"https://bedrock.{region}.amazonaws.com/inference-profiles/"
+            f"{profile_arn.replace(':', '%3A').replace('/', '%2F')}"
+        )
         with respx.mock(assert_all_called=False) as aws:
-            aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
-            profile_record: Final = self._uploaded_record(
-                {"model": f"bedrock/{self.PROFILE_ARN}"}, body=self._json_schema_body(field_count)
+            lookup: Final = aws.get(lookup_url).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "inferenceProfileArn": profile_arn,
+                        "models": [
+                            {"modelArn": f"arn:{partition}:bedrock:{region}::foundation-model/{model_behind_profile}"}
+                        ],
+                        "type": "APPLICATION",
+                        "status": "ACTIVE",
+                    },
+                )
             )
-        system_profile_record: Final = self._uploaded_record(
-            {"model": "bedrock/us.anthropic.claude-opus-5"}, body=self._json_schema_body(field_count)
+            profile_record: Final = self._json_schema_record(
+                region, f"bedrock/{profile_arn}", self._json_schema_body(field_count)
+            )
+        matching_record: Final = self._json_schema_record(
+            region, matching_deployment, self._json_schema_body(field_count)
         )
 
-        assert profile_record == system_profile_record
+        assert lookup.call_count == 1
+        assert profile_record == matching_record
 
     @pytest.mark.parametrize(
         "deployment",
