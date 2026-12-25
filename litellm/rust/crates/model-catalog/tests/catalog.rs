@@ -594,15 +594,13 @@ fn billed_text_output(entry: Value) -> Vec<(litellm_cost::price::ServiceTier, f6
 }
 
 #[rstest]
-#[case::priority("output_cost_per_token_priority")]
-#[case::latency_optimized("output_cost_per_token_latency_optimized")]
-fn tiers_that_price_output_only_at_a_suffix_keep_the_flat_output(#[case] suffixed_key: &str) {
+fn a_tier_that_prices_output_only_at_latency_optimized_keeps_the_flat_output() {
     assert_eq!(
         billed_text_output(json!({
             "input_cost_per_token": 8e-7,
             "output_cost_per_token": 3.2e-6,
             "tiered_pricing": [
-                {"range": [0, 256000], "input_cost_per_token": 1e-6, suffixed_key: 9e-6}
+                {"range": [0, 256000], "input_cost_per_token": 1e-6, "output_cost_per_token_latency_optimized": 9e-6}
             ]
         })),
         [(litellm_cost::price::ServiceTier::Standard, 3.2e-6)]

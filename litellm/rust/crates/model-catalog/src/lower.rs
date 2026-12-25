@@ -7,7 +7,8 @@ use litellm_cost::money::{Multiplier, UnitPrice};
 use litellm_cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, CacheReadMode, CacheTtl,
     GuardrailUnit, InputUnit, Meter, OffPeak, OffPeakRates, OutputUnit, Price, Prices, Residency,
-    SearchContextSize, TextUnit, TierScope, TokenKind, Uplift, WallClock, WebSearchUnit, When,
+    SearchContextSize, ServiceTier, TextUnit, TierScope, TokenKind, Uplift, WallClock,
+    WebSearchUnit, When,
 };
 use litellm_cost::schedule::{Schedule, Window};
 
@@ -116,8 +117,14 @@ fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
             && row
                 .prices
                 .iter()
-                .any(|price| price.flat.meter == *meter && !price.flat.has_suffix())
+                .any(|price| price.flat.meter == *meter && !is_latency_optimized(&price.flat))
     })
+}
+
+/// A latency-optimized key inside a tier was unread before the tier existed, so it still leaves the row's
+/// flat prices standing
+fn is_latency_optimized(flat: &FlatKey) -> bool {
+    flat.tier == Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
 }
 
 /// Whether Python ignores a flat price because the row has token tiers. A tier supplies input and
@@ -1032,17 +1039,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::latency_optimized("input_cost_per_token_latency_optimized")]
-    #[case::priority("input_cost_per_token_priority")]
-    #[case::batches("input_cost_per_token_batches")]
-    fn tiers_that_price_input_only_at_a_suffix_keep_the_flat_prices(#[case] suffixed_key: &str) {
+    fn a_tier_that_prices_input_only_at_latency_optimized_keeps_the_flat_prices() {
         use ServiceTier::Standard;
 
         assert_eq!(
             billed(json!({
                 "input_cost_per_token": 8e-7,
                 "output_cost_per_token": 3.2e-6,
-                "tiered_pricing": [{"range": [0, 256000], suffixed_key: 1e-6}]
+                "tiered_pricing": [{"range": [0, 256000], "input_cost_per_token_latency_optimized": 1e-6}]
             })),
             [
                 (TEXT_INPUT, Standard, Band::Base, 8e-7),
