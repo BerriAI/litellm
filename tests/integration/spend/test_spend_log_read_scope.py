@@ -25,7 +25,10 @@ from pydantic import TypeAdapter
 from litellm.proxy.auth.authorization import AllRows, OwnedRows, ReadScope
 from litellm.proxy.db.prisma_client import PrismaWrapper
 from litellm.proxy.spend_tracking.spend_management_endpoints import (
+    _SESSION_GROUP_KEY_SQL,
+    _count_spend_log_list,
     _spend_log_payload_query,
+    _SpendLogIdLookup,
     _SpendLogWindow,
     read_scope_sql,
 )
@@ -280,7 +283,56 @@ async def test_payload_sql_reads_through_an_index_without_the_call_id_index(
 
 @dataclass(frozen=True, slots=True)
 class _ReadTarget:
-    read_db: PrismaWrapper
+    read_db: PrismaWrapper | Prisma
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "window", "expected"),
+    [
+        (AllRows(), _SpendLogWindow(), ("foreign",)),
+        (OwnedRows("caller"), _SpendLogWindow(start=SEEDED_AT), ("own",)),
+        (OwnedRows("caller"), _SpendLogWindow(start=SEEDED_AT + timedelta(seconds=1)), ()),
+    ],
+)
+async def test_list_id_lookup_matches_request_id_before_call_id_without_the_call_id_index(
+    spend_database: Prisma, scope: ReadScope, window: _SpendLogWindow, expected: tuple[str, ...]
+) -> None:
+    """"foreign" is one row's request_id and another row's litellm_call_id. The Logs list answers the request it
+    names, falls back to the call id only when the caller's scope keeps no such request, keeps that fallback
+    inside the window, and reads through an index either way."""
+    await _drop_call_id_indexes(spend_database)
+    scope_clause, scope_params = read_scope_sql(scope, 1)
+    list_filter, total = await _count_spend_log_list(
+        _ReadTarget(spend_database),
+        conditions=(scope_clause,) if scope_clause else (),
+        params=scope_params,
+        session_status=None,
+        group_clause="",
+        id_lookup=_SpendLogIdLookup("foreign", window),
+    )
+    query: Final = f'SELECT request_id FROM "LiteLLM_SpendLogs" WHERE {list_filter.where}'
+    result: Final = await spend_database.query_raw(f"{query} ORDER BY request_id", *list_filter.params)
+    assert tuple(row.request_id for row in REQUEST_IDS.validate_python(result)) == expected
+    assert total == len(expected)
+    plan: Final = await _plan_without_seq_scans(spend_database, query, list_filter.params)
+    assert "Seq Scan" not in plan, plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("session_status", "expected_total"), [("success", 1), ("failure", 0)])
+async def test_list_id_lookup_keeps_the_session_outcome_filter(
+    spend_database: Prisma, session_status: str, expected_total: int
+) -> None:
+    _, total = await _count_spend_log_list(
+        _ReadTarget(spend_database),
+        conditions=(),
+        params=(),
+        session_status=session_status,
+        group_clause=f"GROUP BY {_SESSION_GROUP_KEY_SQL}",
+        id_lookup=_SpendLogIdLookup("own", _SpendLogWindow()),
+    )
+    assert total == expected_total
 
 
 @pytest.mark.asyncio
