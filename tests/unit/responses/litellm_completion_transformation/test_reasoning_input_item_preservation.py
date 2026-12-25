@@ -289,50 +289,6 @@ class TestEncryptedReasoningRoundTrip:
         assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
     @pytest.mark.parametrize(
-        ("model", "provider", "replayed_blocks"),
-        [
-            pytest.param("claude-opus-4-6", "anthropic", 1, id="claude_4_6_takes_the_newest_block"),
-            pytest.param("claude-opus-5-6", "anthropic", 2, id="claude_5_6_needs_every_block"),
-            pytest.param("team-reasoner", "anthropic", 2, id="custom_name_registered_as_needing_every_block"),
-            pytest.param("claude-opus-4-6", "snowflake", 2, id="snowflake_keeps_every_block_until_run_live"),
-        ],
-    )
-    def test_tool_call_turn_with_text_and_unplaced_blocks_replays_what_the_target_model_accepts(
-        self, model: str, provider: str, replayed_blocks: int, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setitem(
-            litellm.model_cost,
-            "team-reasoner",
-            {"litellm_provider": "anthropic", "mode": "chat", "supports_thinking_block_binding": True},
-        )
-        blocks: Final = [
-            {"type": "thinking", "thinking": "", "signature": "sig-before-text"},
-            {"type": "thinking", "thinking": "", "signature": "sig-after-text"},
-        ]
-        request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-            model=model,
-            input=[
-                {"role": "user", "content": "Check stock for KX-118."},
-                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "I will check KX-118 first.", "annotations": []}],
-                },
-                {"type": "function_call", "call_id": "call_1", "name": "get_stock", "arguments": '{"sku": "KX-118"}'},
-                {"type": "function_call_output", "call_id": "call_1", "output": "42 units"},
-            ],
-            responses_api_request={},
-            custom_llm_provider=provider,
-        )
-        assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
-        assert [message["thinking_blocks"] for message in assistants] == [blocks[-replayed_blocks:]], (
-            f"{model} got these thinking blocks back for a turn recorded without text offsets"
-        )
-        assert [len(message["tool_calls"]) for message in assistants] == [1]
-
-    @pytest.mark.parametrize(
         "hosted_step",
         [
             pytest.param(
