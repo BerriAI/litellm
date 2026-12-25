@@ -3964,3 +3964,100 @@ async def test_a_previous_response_id_turn_runs_in_the_container_that_wrote_its_
         )
 
     assert server.request_bodies[1].get("container") == "container_calc"
+
+
+_CODE_CALL_BESIDE_A_CLIENT_CALL: Final = (
+    _claude_thinking("sig-plan"),
+    {"type": "text", "text": "SKU-63. Running both at once. "},
+    _claude_bash("note", "echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"),
+    _CLAUDE_INVENTORY_LOOKUP,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_a_previous_response_id_turn_runs_an_unrun_code_call_where_claude_wrote_it_in_its_container(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_CODE_CALL_BESIDE_A_CLIENT_CALL)
+    transport: Final = _scripted_transport(server, stream)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0), {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)}
+            ),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT], previous_response_id=first.id, **_CODE_EXECUTION_REQUEST, **transport
+            )
+        )
+
+    resent: Final = server.request_bodies[1]
+    assert resent["messages"][1] == {"role": "assistant", "content": list(_CODE_CALL_BESIDE_A_CLIENT_CALL)}
+    assert resent.get("container") == "container_calc"
+
+
+def test_a_stored_claude_reply_that_ran_code_beside_a_remote_mcp_tool_goes_back_as_claude_wrote_it() -> None:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    written: Final = (
+        _claude_thinking("sig-plan"),
+        _claude_bash("calc", "echo $((37 * 91 + 12))"),
+        _claude_bash_result("calc", "3379\n"),
+        _claude_thinking("sig-check"),
+        _CLAUDE_INVENTORY_LOOKUP,
+    )
+    reply: Final = (
+        litellm.AnthropicConfig()
+        .transform_parsed_response(
+            completion_response={
+                "id": "msg_stored",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": list(written),
+                "stop_reason": "tool_use",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 40, "output_tokens": 30},
+            },
+            raw_response=httpx.Response(200, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages")),
+            model_response=litellm.ModelResponse(),
+            json_mode=False,
+        )
+        .model_dump()
+    )
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={"response": reply},
+        proxy_server_request_dict={
+            "input": list(_COMPUTE_THEN_LOOK_UP),
+            "tools": [*_CODE_EXECUTION_REQUEST["tools"], _REMOTE_MCP_TOOL],
+        },
+        chat_completion_message_history=[],
+        replay_code_execution=True,
+    )
+
+    sent: Final = AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=json.loads(
+            json.dumps(
+                [
+                    *(message.model_dump() if isinstance(message, Message) else message for message in history),
+                    {"role": "tool", "tool_call_id": "toolu_inventory", "content": "42 units"},
+                ]
+            )
+        ),
+        optional_params={"tools": [{"type": "code_execution_20250825", "name": "code_execution"}]},
+        litellm_params={},
+        headers={},
+    )
+
+    assert sent["messages"][1] == {"role": "assistant", "content": list(written)}

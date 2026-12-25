@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator, _envelope_verdict, make_call, make_sync_call
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import AnthropicError, anthropic_server_tool_call_params
 from litellm.llms.base_llm.base_utils import response_format_schema, unwrap_response_format_envelope
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -6212,6 +6213,55 @@ _SCRIPT_RUN_BETWEEN_TEXTS: Final = (
     {"type": "thinking", "thinking": "3379 looks right.", "signature": "sig-check"},
     {"type": "tool_use", "id": "toolu_inventory", "name": "get_inventory", "input": {"sku": "SKU-3379"}},
 )
+
+
+_STREAMED_CODE_RUN_BEFORE_THINKING: Final = (
+    {"type": "server_tool_use", "id": "srvtoolu_run", "name": "bash_code_execution", "input": {"command": "ls"}},
+    {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_run",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": "calc.py\n",
+            "stderr": "",
+            "return_code": 0,
+            "content": [],
+        },
+    },
+    {"type": "thinking", "thinking": "calc.py is there.", "signature": "sig-check"},
+    {"type": "tool_use", "id": "toolu_inventory", "name": "get_inventory", "input": {"sku": "SKU-3379"}},
+)
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param(_STREAMED_CODE_RUN_BEFORE_THINKING, id="code-run-before-thinking"),
+        pytest.param(_SCRIPT_RUN_BETWEEN_TEXTS, id="code-runs-between-texts"),
+    ],
+)
+def test_a_chat_completions_reply_rebuilt_from_its_stream_goes_back_to_claude_as_claude_wrote_it(
+    written: tuple[dict[str, object], ...],
+):
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    chunks: Final = [iterator.chunk_parser(event) for event in _anthropic_stream_events(written)]
+    user_message: Final = {"role": "user", "content": "Check the warehouse."}
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[user_message]).choices[0].message
+    history: Final = json.loads(
+        json.dumps(
+            [user_message, assistant.model_dump(), {"role": "tool", "tool_call_id": "toolu_inventory", "content": "42"}]
+        )
+    )
+
+    sent: Final = AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=history,
+        optional_params={"tools": [{"type": "code_execution_20250825", "name": "code_execution"}]},
+        litellm_params={},
+        headers={},
+    )
+
+    assert sent["messages"][1] == {"role": "assistant", "content": list(written)}, json.dumps(sent["messages"][1])
 
 
 @pytest.mark.parametrize("json_mode", [pytest.param(False, id="text-streamed"), pytest.param(True, id="text-held")])

@@ -219,6 +219,7 @@ from .reasoning_items import (
     decode_late_hosted_tool_results,
     decode_thinking_blocks,
     encode_thinking_blocks,
+    is_code_execution_block,
     mint_reasoning_item_id,
 )
 from .tool_search import (
@@ -288,8 +289,7 @@ def _is_thinking_block(block: Mapping[str, object]) -> bool:
 
 
 def _holds_code_steps(written: Sequence[WrittenPiece]) -> bool:
-    blocks: Final = chain.from_iterable(piece.blocks for piece in written)
-    return any(block.get("type") == "server_tool_use" for block in blocks)
+    return any(map(is_code_execution_block, chain.from_iterable(piece.blocks for piece in written)))
 
 
 def _blocks_after_texts(texts: int, piece: WrittenPiece) -> tuple[tuple[int, Mapping[str, object]], ...]:
@@ -996,7 +996,7 @@ def _code_step_ids_replayed_by_reasoning(input_items: Sequence[Mapping[str, obje
         if item.get("type") == "reasoning"
     )
     blocks: Final = chain.from_iterable(segment or () for segment in segments)
-    return frozenset(block.get("id") for block in blocks if block.get("type") == "server_tool_use")
+    return frozenset(block.get("tool_use_id", block.get("id")) for block in blocks if is_code_execution_block(block))
 
 
 def _turns_with_an_unreplayed_tool_step(
@@ -2698,7 +2698,7 @@ class LiteLLMCompletionResponsesConfig:
 
         def _replays_code_execution_segment(msg: object) -> bool:
             parts: Final = as_object_list(_content(msg)) or ()
-            return any(message_field(part, "type") == "server_tool_use" for part in parts)
+            return any(is_code_execution_block(part) for part in map(as_str_mapping, parts) if part is not None)
 
         def _calls_only_client_tools(msg: object) -> bool:
             call_ids: Final = tuple(
@@ -4652,16 +4652,24 @@ class LiteLLMCompletionResponsesConfig:
         if tool_result_items:
             result_by_id: Final = {item.id: item for item in tool_result_items}
             replaced_ids: Final = set(result_by_id.keys())
-            responses_output = [
-                (
-                    result_by_id[getattr(item, "call_id", None)]
-                    if (
-                        getattr(item, "type", None) == "function_call"
-                        and getattr(item, "call_id", None) in replaced_ids
-                    )
-                    else item
-                )
+            called_ids: Final = frozenset(
+                getattr(item, "call_id", None)
                 for item in responses_output
+                if getattr(item, "type", None) == "function_call"
+            )
+            responses_output = [
+                *(
+                    (
+                        result_by_id[getattr(item, "call_id", None)]
+                        if (
+                            getattr(item, "type", None) == "function_call"
+                            and getattr(item, "call_id", None) in replaced_ids
+                        )
+                        else item
+                    )
+                    for item in responses_output
+                ),
+                *(item for item in tool_result_items if getattr(item, "id", None) not in called_ids),
             ]
 
         server_tool_call_ids: Final = LiteLLMCompletionResponsesConfig._server_tool_call_ids(choices)
@@ -4697,35 +4705,33 @@ class LiteLLMCompletionResponsesConfig:
         return frozenset(tool_call.id for tool_call in server_tool_calls)
 
     @staticmethod
+    def code_interpreter_call_items(chat_completion_response: ModelResponse) -> tuple[OutputCodeInterpreterCall, ...]:
+        """
+        Provider transformers (e.g. Anthropic) convert their native tool results
+        into code_interpreter_call items and store them in
+        provider_specific_fields["code_interpreter_results"], as plain dicts once a
+        stream is rebuilt.
+        """
+        fields: Final = (
+            as_str_mapping(getattr(getattr(choice, "message", None), "provider_specific_fields", None)) or {}
+            for choice in chat_completion_response.choices or ()
+        )
+        results: Final = chain.from_iterable(
+            as_object_list(choice_fields.get("code_interpreter_results")) or () for choice_fields in fields
+        )
+        return tuple(
+            result
+            if isinstance(result, OutputCodeInterpreterCall)
+            else OutputCodeInterpreterCall.model_validate(result)
+            for result in results
+            if isinstance(result, (OutputCodeInterpreterCall, dict))
+        )
+
+    @staticmethod
     def _extract_tool_result_output_items(
         chat_completion_response: ModelResponse,
     ) -> list:
-        """Extract pre-built code_interpreter_call output items from provider_specific_fields.
-
-        Provider transformers (e.g. Anthropic) convert their native tool results
-        into OutputCodeInterpreterCall objects and store them in
-        provider_specific_fields["code_interpreter_results"]. This method
-        simply retrieves them — no provider-specific parsing here.
-        """
-        output_items: Final[list[object]] = []
-        for choice in chat_completion_response.choices or []:
-            message: object = getattr(choice, "message", None)
-            if not message:
-                continue
-            psf = getattr(message, "provider_specific_fields", None)
-            if not psf or not isinstance(psf, dict):
-                continue
-            results = psf.get("code_interpreter_results")
-            if results and isinstance(results, list):
-                for item in results:
-                    # In the streaming path, items are plain dicts after
-                    # model_dump() in stream_chunk_builder.  Reconstruct
-                    # Pydantic objects so responses_output has a uniform type.
-                    if isinstance(item, dict):
-                        output_items.append(OutputCodeInterpreterCall(**item))
-                    else:
-                        output_items.append(item)
-        return output_items
+        return list(LiteLLMCompletionResponsesConfig.code_interpreter_call_items(chat_completion_response))
 
     @staticmethod
     def _extract_compaction_output_items(choices: Sequence[Choices]) -> tuple[ResponseCompactionItem, ...]:

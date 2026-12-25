@@ -42,11 +42,7 @@ from litellm.responses.litellm_completion_transformation.client_tool_search impo
     client_tool_search_loaded_tools,
     tools_loaded_by_client_tool_search,
 )
-from litellm.responses.litellm_completion_transformation.code_execution_steps import (
-    WrittenPiece,
-    code_execution_blocks,
-    turn_in_written_order,
-)
+from litellm.responses.litellm_completion_transformation.code_execution_steps import code_execution_blocks
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     holds_compaction_summary,
     input_items,
@@ -153,59 +149,12 @@ def _with_only_the_newest_thinking_block(message: Message) -> Message:
     )
 
 
-def _written_parts(piece: WrittenPiece) -> tuple[Mapping[str, object], ...]:
-    return (*(({"type": "text", "text": piece.text},) if piece.text else ()), *piece.blocks)
-
-
-def _without_placed_code_steps(provider_fields: Mapping[str, object], step_ids: frozenset[str]) -> Mapping[str, object]:
-    server_tool_calls: Final = as_object_list(provider_fields.get("server_tool_calls")) or ()
-    return {
-        **provider_fields,
-        "server_tool_calls": [
-            call for call in server_tool_calls if (as_str_mapping(call) or {}).get("id") not in step_ids
-        ],
-    }
-
-
-def _with_code_steps_in_written_order(message: Message) -> tuple[GenericChatCompletionMessage, Message] | None:
-    """
-    The spend log keeps a Claude reply as a chat completion, its finished code
-    execution steps beside its thinking blocks. Claude signs each thinking block
-    over the steps written before it, so the reply goes back with every step
-    where Claude wrote it, and its tool calls after them. ``None`` when the reply
-    ran no code step.
-    """
-    code_blocks: Final = code_execution_blocks(message.provider_specific_fields)
-    thinking_blocks: Final = tuple(
-        filter(None, map(as_str_mapping, as_object_list(getattr(message, "thinking_blocks", None)) or ()))
-    )
-    written: Final = turn_in_written_order(message.content or "", thinking_blocks, code_blocks)
-    if written is None:
-        return None
+def _replayed_stored_message(message: Message, replay_code_execution: bool, request_has_remote_mcp: bool) -> Message:
+    """The Anthropic request builder puts a reply's recorded code steps back where Claude wrote them."""
+    keeps_every_block: Final = replay_code_execution and bool(code_execution_blocks(message.provider_specific_fields))
     return (
-        GenericChatCompletionMessage(
-            role="assistant", content=list(chain.from_iterable(map(_written_parts, written[:-1])))
-        ),
-        message.model_copy(
-            update={
-                "content": written[-1].text or None,
-                "thinking_blocks": None,
-                "provider_specific_fields": _without_placed_code_steps(
-                    as_str_mapping(message.provider_specific_fields) or {},
-                    frozenset(code.step_id for code in code_blocks),
-                ),
-            }
-        ),
+        _with_only_the_newest_thinking_block(message) if request_has_remote_mcp and not keeps_every_block else message
     )
-
-
-def _replayed_stored_message(
-    message: Message, replay_code_execution: bool, request_has_remote_mcp: bool
-) -> tuple[GenericChatCompletionMessage | Message, ...]:
-    in_written_order: Final = _with_code_steps_in_written_order(message) if replay_code_execution else None
-    if in_written_order is not None:
-        return in_written_order
-    return (_with_only_the_newest_thinking_block(message) if request_has_remote_mcp else message,)
 
 
 def _custom_tool_names_by_turn(
@@ -1128,10 +1077,8 @@ class ResponsesSessionHandler:
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
         return tuple(
-            chain.from_iterable(
-                _replayed_stored_message(message, replay_code_execution, request_has_remote_mcp)
-                for message in chat_completion_messages
-            )
+            _replayed_stored_message(message, replay_code_execution, request_has_remote_mcp)
+            for message in chat_completion_messages
         )
 
     @staticmethod

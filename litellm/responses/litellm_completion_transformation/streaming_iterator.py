@@ -2,11 +2,11 @@ import time
 import uuid
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from itertools import filterfalse
+from itertools import chain, filterfalse
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -82,6 +82,7 @@ from litellm.types.llms.openai import (
     ContentPartDonePartRefusal,
     FunctionCallArgumentsDeltaEvent,
     FunctionCallArgumentsDoneEvent,
+    GenericEvent,
     OutputItemAddedEvent,
     OutputItemDoneEvent,
     OutputTextAnnotationAddedEvent,
@@ -302,6 +303,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._closed_message_ids: list[str] = []  # mutable-ok: grows once per closed message item
         self._closed_reasoning_ids: list[str] = []  # mutable-ok: grows once per closed reasoning item
         self._closed_item_output_indexes: dict[str, int] = {}  # mutable-ok: grows once per closed item
+        self._sent_code_interpreter_calls: bool = False
         self._code_steps_seen: int = 0
         self._unplaced_code_steps: tuple[str, ...] = ()
         self._open_reasoning_code_steps: tuple[str, ...] = ()
@@ -1693,6 +1695,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             done_event: Final = self.return_default_done_events(self.litellm_model_response)
             if done_event:
                 return done_event
+            self._queue_code_interpreter_calls()
+            if self._pending_response_events:
+                return self._pending_response_events.pop(0)
         else:
             if sync_mode:
                 raise StopIteration
@@ -1711,6 +1716,53 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 raise StopIteration
             else:
                 raise StopAsyncIteration
+
+    def _queue_code_interpreter_calls(self) -> None:
+        """
+        A code run's ``code_interpreter_call`` item names the container the run
+        used, which the stream learns only from Claude's closing ``message_delta``,
+        so each finished run goes out after everything else, the way OpenAI streams
+        one, as the item the completed response lists.
+        """
+        if self._sent_code_interpreter_calls or not isinstance(self.litellm_model_response, ModelResponse):
+            return
+        self._sent_code_interpreter_calls = True
+        model_info: Final = as_str_mapping((self.litellm_metadata or {}).get("model_info")) or {}
+        calls: Final = LiteLLMCompletionResponsesConfig.code_interpreter_call_items(self.litellm_model_response)
+        self._pending_response_events.extend(
+            chain.from_iterable(self._code_interpreter_call_events(call, model_info.get("id")) for call in calls)
+        )
+
+    def _code_interpreter_call_events(
+        self, call: BaseModel, model_id: object
+    ) -> tuple[BaseLiteLLMOpenAIResponseObject, ...]:
+        item: Final = BaseLiteLLMOpenAIResponseObject.model_validate(call.model_dump())
+        ResponsesAPIRequestUtils.encode_container_id_on_output_item(
+            item=item, custom_llm_provider=self.custom_llm_provider, model_id=model_id
+        )
+        output_index: Final = self._allocate_output_index()
+        item_id: Final = str(getattr(item, "id", ""))
+        code: Final = getattr(item, "code", None) or ""
+        self._closed_item_output_indexes[item_id] = output_index
+        progress: Final[tuple[tuple[str, Mapping[str, str]], ...]] = (
+            ("response.code_interpreter_call.in_progress", {}),
+            ("response.code_interpreter_call_code.delta", {"delta": code}),
+            ("response.code_interpreter_call_code.done", {"code": code}),
+            ("response.code_interpreter_call.interpreting", {}),
+            ("response.code_interpreter_call.completed", {}),
+        )
+        return (
+            self._next_output_item_added(
+                output_index, item.model_copy(update={"status": "in_progress", "code": "", "outputs": None})
+            ),
+            *(
+                GenericEvent.model_validate(
+                    {"type": event_type, "output_index": output_index, "item_id": item_id, **fields}
+                )
+                for event_type, fields in progress
+            ),
+            OutputItemDoneEvent(type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE, output_index=output_index, item=item),
+        )
 
     def _ensure_output_item_for_chunk(self, chunk: ModelResponseStream) -> None:
         # Change: Never return a value, just enqueue output item events

@@ -55,6 +55,11 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
 from litellm.litellm_core_utils.tool_fields import tools_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import async_safe_get, safe_get
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, get_async_httpx_client, header_value
+from litellm.responses.litellm_completion_transformation.code_execution_steps import (
+    WrittenPiece,
+    code_execution_blocks,
+    turn_in_written_order,
+)
 from litellm.types.files import get_file_extension_from_mime_type, get_file_mime_type_from_extension
 from litellm.types.llms.anthropic import *
 from litellm.types.llms.bedrock import CachePointBlock
@@ -2747,10 +2752,69 @@ def awaits_code_execution_result(messages: Iterable[AllAnthropicPassThroughMessa
     return bool(caller_ids - _server_tool_result_ids(blocks))
 
 
+def _is_code_execution_block(block: object) -> bool:
+    block_type: Final = message_field(block, "type")
+    if block_type == "server_tool_use":
+        return message_field(block, "name") in ANTHROPIC_CODE_EXECUTION_TOOL_NAMES
+    return block_type in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES
+
+
 def replays_code_execution_step(messages: Iterable[AllAnthropicPassThroughMessageValues]) -> bool:
-    return any(
-        message_field(block, "type") in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES for block in _assistant_blocks(messages)
+    return any(map(_is_code_execution_block, _assistant_blocks(messages)))
+
+
+def _written_parts(piece: WrittenPiece) -> tuple[Mapping[str, object], ...]:
+    return (*(({"type": "text", "text": piece.text},) if piece.text else ()), *piece.blocks)
+
+
+def _without_placed_code_steps(provider_fields: Mapping[str, object], step_ids: frozenset[str]) -> Mapping[str, object]:
+    server_tool_calls: Final = as_object_list(provider_fields.get("server_tool_calls")) or ()
+    return {
+        **{key: value for key, value in provider_fields.items() if key != CODE_EXECUTION_POSITIONS_FIELD},
+        "server_tool_calls": [call for call in server_tool_calls if message_field(call, "id") not in step_ids],
+    }
+
+
+def _code_steps_in_written_order(message: AllMessageValues) -> tuple[AllMessageValues, ...]:
+    """
+    Claude signs each thinking block over every block written before it, its code
+    execution steps included, so an assistant message that records where its steps
+    sat goes back as Claude wrote it: its text, thinking, and code blocks in order,
+    then the rest of the message.
+    """
+    fields: Final = as_str_mapping(message) or {}
+    provider_fields: Final = as_str_mapping(fields.get("provider_specific_fields"))
+    content: Final = fields.get("content")
+    if fields.get("role") != "assistant" or provider_fields is None or not isinstance(content, (str, type(None))):
+        return (message,)
+    code_blocks: Final = code_execution_blocks(provider_fields)
+    thinking_blocks: Final = tuple(
+        filter(None, map(as_str_mapping, as_object_list(fields.get("thinking_blocks")) or ()))
     )
+    written: Final = turn_in_written_order(content or "", thinking_blocks, code_blocks)
+    if written is None:
+        return (message,)
+    return (
+        cast(  # cast-ok: an assistant row of Anthropic blocks, which the assistant branch replays as given
+            "AllMessageValues",
+            {"role": "assistant", "content": list(itertools.chain.from_iterable(map(_written_parts, written[:-1])))},
+        ),
+        cast(  # cast-ok: the same assistant message without the blocks placed above
+            "AllMessageValues",
+            {
+                **fields,
+                "content": written[-1].text or None,
+                "thinking_blocks": None,
+                "provider_specific_fields": _without_placed_code_steps(
+                    provider_fields, frozenset(code.step_id for code in code_blocks)
+                ),
+            },
+        ),
+    )
+
+
+def with_code_steps_in_written_order(messages: Iterable[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    return tuple(itertools.chain.from_iterable(map(_code_steps_in_written_order, messages)))
 
 
 def _carried_container_id(message: object) -> str | None:

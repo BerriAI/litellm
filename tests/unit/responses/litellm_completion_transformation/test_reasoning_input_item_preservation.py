@@ -1279,6 +1279,56 @@ async def test_a_follow_up_whose_code_calls_name_no_container_sends_none() -> No
     assert "container" not in server.request_bodies[1]
 
 
+_CODE_CALL_BESIDE_A_CLIENT_CALL: Final = (
+    _thinking("sig-plan"),
+    _text("SKU-63. Running both at once. "),
+    _bash("note", "echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"),
+    _INVENTORY_LOOKUP,
+)
+_RESULT_OF_THE_EARLIER_CODE_CALL: Final = (_bash_result("note", "SKU-63\n"), _text("Written, and 42 units on hand."))
+
+
+@pytest.mark.asyncio
+async def test_a_code_call_claude_wrote_beside_a_client_call_goes_back_unrun_and_its_result_after_it() -> None:
+    server: Final = _ScriptedClaudeChat(
+        (_CODE_CALL_BESIDE_A_CLIENT_CALL, _RESULT_OF_THE_EARLIER_CODE_CALL, (_text("It holds SKU-63."),))
+    )
+    request: Final = {
+        "model": "anthropic/claude-opus-5-6",
+        "api_key": "anthropic-test-key",
+        "tools": _CODE_EXECUTION_TOOLS,
+        "reasoning": _HIGH_EFFORT,
+        "include": ["reasoning.encrypted_content"],
+        "store": False,
+        "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    }
+    first: Final = await litellm.aresponses(input=[_CALCULATION], **request)
+    answered: Final = [
+        _CALCULATION,
+        *(item.model_dump(exclude_none=True) for item in first.output),
+        {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
+    ]
+    second: Final = await litellm.aresponses(input=answered, **request)
+    await litellm.aresponses(
+        input=[
+            *answered,
+            *(item.model_dump(exclude_none=True) for item in second.output),
+            {"role": "user", "content": "What does /tmp/qa_sku.txt hold?"},
+        ],
+        **request,
+    )
+
+    assert server.request_bodies[1]["messages"][1] == {
+        "role": "assistant",
+        "content": list(_CODE_CALL_BESIDE_A_CLIENT_CALL),
+    }
+    assert server.request_bodies[2]["messages"][3] == {
+        "role": "assistant",
+        "content": list(_RESULT_OF_THE_EARLIER_CODE_CALL),
+    }
+    assert server.request_bodies[2].get("container") == "container_calc"
+
+
 _CODE_RUN_BETWEEN_TEXTS_BEFORE_THINKING: Final = (
     _text("Creating the script. "),
     _editor_create("write"),

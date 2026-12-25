@@ -84,47 +84,68 @@ def at_text_offset(position: AnthropicCodeExecutionPosition, text_offset: int) -
 
 
 def _step_blocks(
-    position: AnthropicCodeExecutionPosition, use: Mapping[str, object], result: Mapping[str, object]
-) -> tuple[CodeExecutionBlock, CodeExecutionBlock]:
+    position: AnthropicCodeExecutionPosition, use: Mapping[str, object] | None, result: Mapping[str, object] | None
+) -> tuple[CodeExecutionBlock, ...]:
     return (
-        CodeExecutionBlock(
-            step_id=position["id"],
-            text_offset=position["text_offset"],
-            thinking_offset=position["thinking_offset"],
-            block_offset=position["block_offset"],
-            block=use,
+        *(
+            ()
+            if use is None
+            else (
+                CodeExecutionBlock(
+                    step_id=position["id"],
+                    text_offset=position["text_offset"],
+                    thinking_offset=position["thinking_offset"],
+                    block_offset=position["block_offset"],
+                    block=use,
+                ),
+            )
         ),
-        CodeExecutionBlock(
-            step_id=position["id"],
-            text_offset=position["result_text_offset"],
-            thinking_offset=position["result_thinking_offset"],
-            block_offset=position["result_block_offset"],
-            block=result,
+        *(
+            ()
+            if result is None
+            else (
+                CodeExecutionBlock(
+                    step_id=position["id"],
+                    text_offset=position["result_text_offset"],
+                    thinking_offset=position["result_thinking_offset"],
+                    block_offset=position["result_block_offset"],
+                    block=result,
+                ),
+            )
         ),
     )
 
 
+def _server_tool_call_id(entry: object) -> object:
+    return (as_str_mapping(entry) or {}).get("id")
+
+
 def code_execution_blocks(provider_specific_fields: object) -> tuple[CodeExecutionBlock, ...]:
+    """
+    The blocks of each code execution step a reply wrote, the step's call, its
+    result, or both: Claude runs a call written beside a client tool call only
+    once the client answers, so its result comes in the next reply. A step whose
+    call LiteLLM cannot rebuild stays out whole.
+    """
     positions: Final = code_execution_positions(provider_specific_fields)
     if not positions:
         return ()
     fields: Final = as_str_mapping(provider_specific_fields) or {}
-    uses: Final = {
-        str(use["id"]): use
-        for use in map(_server_tool_use, as_object_list(fields.get("server_tool_calls")) or ())
-        if use is not None
-    }
+    server_tool_calls: Final = as_object_list(fields.get("server_tool_calls")) or ()
+    called_ids: Final = frozenset(map(_server_tool_call_id, server_tool_calls))
+    uses: Final = {str(use["id"]): use for use in map(_server_tool_use, server_tool_calls) if use is not None}
     results: Final = {
         str(result["tool_use_id"]): result
         for result in filter(None, map(as_str_mapping, as_object_list(fields.get("tool_results")) or ()))
         if is_code_execution_result(result)
     }
-    finished: Final = tuple(
-        _step_blocks(position, uses[position["id"]], results[position["id"]])
-        for position in positions
-        if position["id"] in uses and position["id"] in results
+    return tuple(
+        chain.from_iterable(
+            _step_blocks(position, uses.get(position["id"]), results.get(position["id"]))
+            for position in positions
+            if position["id"] in uses or position["id"] not in called_ids
+        )
     )
-    return tuple(chain.from_iterable(finished))
 
 
 def text_offset_of(block: Mapping[str, object]) -> int:

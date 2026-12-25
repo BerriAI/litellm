@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -3268,16 +3269,8 @@ async def test_a_streamed_claude_turn_with_code_execution_streams_the_items_that
 
     events: Final = await _collect_events(iterator, sync_mode)
 
-    done_items: Final = sorted(
-        ((event.output_index, event.item) for event in events if event.type == "response.output_item.done"),
-        key=lambda done: done[0],
-    )
-    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
-    assert [(item.id, item.type, getattr(item, "encrypted_content", None)) for _, item in done_items] == [
-        (item.id, item.type, getattr(item, "encrypted_content", None))
-        for item in completed
-        if item.type != "code_interpreter_call"
-    ]
+    streamed, completed_items, completed = _streamed_and_completed(events)
+    assert streamed == completed_items
     assert _replayed_claude_turn(completed)[1]["content"] == list(written)
 
 
@@ -3445,17 +3438,9 @@ async def test_a_cached_claude_turn_replayed_as_one_chunk_completes_with_the_ite
 
     events: Final = [event async for event in iterator]
 
-    done_items: Final = sorted(
-        ((event.output_index, event.item) for event in events if event.type == "response.output_item.done"),
-        key=lambda done: done[0],
-    )
-    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
-    assert [(item.id, item.type, getattr(item, "encrypted_content", None)) for _, item in done_items] == [
-        (item.id, item.type, getattr(item, "encrypted_content", None))
-        for item in completed
-        if item.type != "code_interpreter_call"
-    ]
-    assert [item.type for item in completed if item.type != "code_interpreter_call"] == ["reasoning", "message"]
+    streamed, completed_items, completed = _streamed_and_completed(events)
+    assert streamed == completed_items
+    assert [item.type for item in completed] == ["reasoning", "message"]
 
 
 class _ScriptedClaudeStream:
@@ -3628,23 +3613,30 @@ _STREAMED_EVERY_CODE_STEP_CELLS: Final = (
 )
 
 
+def _item_shape(item: object) -> tuple[object, ...]:
+    outputs: Final = getattr(item, "outputs", None)
+    return (
+        getattr(item, "id", None),
+        getattr(item, "type", None),
+        getattr(item, "encrypted_content", None),
+        getattr(item, "code", None),
+        getattr(item, "container_id", None),
+        None
+        if outputs is None
+        else json.dumps([output.model_dump() if hasattr(output, "model_dump") else output for output in outputs]),
+    )
+
+
 def _streamed_and_completed(
     events: Sequence[BaseLiteLLMOpenAIResponseObject],
 ) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]], list[object]]:
+    """The items the stream finished, by output index, against the completed response."""
     done_items: Final = sorted(
         ((event.output_index, event.item) for event in events if event.type == "response.output_item.done"),
         key=lambda done: done[0],
     )
     completed: Final = next(event.response.output for event in events if event.type == "response.completed")
-    return (
-        [(item.id, item.type, getattr(item, "encrypted_content", None)) for _, item in done_items],
-        [
-            (item.id, item.type, getattr(item, "encrypted_content", None))
-            for item in completed
-            if item.type != "code_interpreter_call"
-        ],
-        list(completed),
-    )
+    return ([_item_shape(item) for _, item in done_items], [_item_shape(item) for item in completed], list(completed))
 
 
 @pytest.mark.asyncio
@@ -3672,30 +3664,139 @@ async def test_every_streamed_code_step_of_a_claude_turn_goes_back_once_where_cl
     assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(written)}
 
 
+_SCRIPT_WRITTEN_THEN_RUN_STREAMED: Final = (
+    *_script_created("write"),
+    _bash_run("run", "python3 /tmp/calc.py"),
+    _bash_run_result("run", "3379\n"),
+    _signed_thinking("sig-check"),
+    _STREAMED_INVENTORY_LOOKUP,
+)
+
+
+def _finished_items(events: Sequence[BaseLiteLLMOpenAIResponseObject]) -> list[object]:
+    return [event.item for event in events if event.type == "response.output_item.done"]
+
+
+def _completed_items(events: Sequence[BaseLiteLLMOpenAIResponseObject]) -> list[object]:
+    return list(next(event.response.output for event in events if event.type == "response.completed"))
+
+
 @pytest.mark.asyncio
-async def test_a_follow_up_to_a_streamed_claude_code_turn_runs_in_the_container_that_wrote_its_files() -> None:
-    server: Final = _ScriptedClaudeStream(
-        (
-            *_script_created("write"),
-            _bash_run("run", "python3 /tmp/calc.py"),
-            _bash_run_result("run", "3379\n"),
-            _signed_thinking("sig-check"),
-            _STREAMED_INVENTORY_LOOKUP,
-        )
-    )
+@pytest.mark.parametrize(
+    "kept_items",
+    [
+        pytest.param(_completed_items, id="the-completed-response"),
+        pytest.param(_finished_items, id="the-output-item-done-events"),
+    ],
+)
+async def test_a_follow_up_to_a_streamed_claude_code_turn_runs_in_the_container_that_wrote_its_files(
+    kept_items: Callable[[Sequence[BaseLiteLLMOpenAIResponseObject]], list[object]],
+) -> None:
+    server: Final = _ScriptedClaudeStream(_SCRIPT_WRITTEN_THEN_RUN_STREAMED)
     events, request = await _streamed_claude_turn(server, "anthropic/claude-opus-5-6", {"effort": "high"})
 
-    _, _, output = _streamed_and_completed(events)
     await litellm.aresponses(
         input=[
             {"role": "user", "content": "Write calc.py, run it, then look up SKU-<result>."},
-            *(item.model_dump(exclude_none=True) for item in output),
+            *(item.model_dump(exclude_none=True) for item in kept_items(events)),
             {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
         ],
         **request,
     )
 
     assert server.request_bodies[1].get("container") == "container_calc"
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_code_run_streams_the_code_interpreter_call_the_completed_response_lists() -> None:
+    from openai.types.responses import ResponseStreamEvent
+
+    server: Final = _ScriptedClaudeStream(_SCRIPT_WRITTEN_THEN_RUN_STREAMED)
+    events, _ = await _streamed_claude_turn(server, "anthropic/claude-opus-5-6", {"effort": "high"})
+
+    code_call: Final = next(item for item in _completed_items(events) if item.type == "code_interpreter_call")
+    code_events: Final = [
+        event
+        for event in events
+        if getattr(event, "item_id", None) == code_call.id
+        or getattr(getattr(event, "item", None), "id", None) == code_call.id
+    ]
+    assert [event.type for event in code_events] == [
+        "response.output_item.added",
+        "response.code_interpreter_call.in_progress",
+        "response.code_interpreter_call_code.delta",
+        "response.code_interpreter_call_code.done",
+        "response.code_interpreter_call.interpreting",
+        "response.code_interpreter_call.completed",
+        "response.output_item.done",
+    ]
+    assert (code_events[0].item.status, code_events[0].item.container_id) == ("in_progress", code_call.container_id)
+    assert (code_events[2].delta, code_events[3].code) == (code_call.code, code_call.code)
+    assert _item_shape(code_events[-1].item) == _item_shape(code_call)
+    assert [item.id for item in _finished_items(events)][-1] == code_call.id
+    streamed, completed, _ = _streamed_and_completed(events)
+    assert streamed == completed
+    openai_events: Final = TypeAdapter(ResponseStreamEvent)
+    assert [openai_events.validate_python(event.model_dump()).type for event in code_events] == [
+        event.type for event in code_events
+    ]
+
+
+_STREAMED_CODE_CALL_BESIDE_A_CLIENT_CALL: Final = (
+    _signed_thinking("sig-plan"),
+    _written_text("SKU-63. Running both at once. "),
+    _bash_run("note", "echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"),
+    _STREAMED_INVENTORY_LOOKUP,
+)
+_STREAMED_RESULT_OF_THE_EARLIER_CODE_CALL: Final = (
+    _bash_run_result("note", "SKU-63\n"),
+    _written_text("Written, and 42 units on hand."),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kept_items",
+    [
+        pytest.param(_completed_items, id="the-completed-response"),
+        pytest.param(_finished_items, id="the-output-item-done-events"),
+    ],
+)
+async def test_a_streamed_code_call_beside_a_client_call_goes_back_unrun_and_its_result_after_it(
+    kept_items: Callable[[Sequence[BaseLiteLLMOpenAIResponseObject]], list[object]],
+) -> None:
+    server: Final = _ScriptedClaudeStream(
+        _STREAMED_CODE_CALL_BESIDE_A_CLIENT_CALL,
+        _STREAMED_RESULT_OF_THE_EARLIER_CODE_CALL,
+        (_written_text("It holds SKU-63."),),
+    )
+    first, request = await _streamed_claude_turn(server, "anthropic/claude-opus-5-6", {"effort": "high"})
+    answered: Final = [
+        {"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."},
+        *(item.model_dump(exclude_none=True) for item in kept_items(first)),
+        {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
+    ]
+    second: Final = [event async for event in await litellm.aresponses(input=answered, stream=True, **request)]
+    third: Final = await litellm.aresponses(
+        input=[
+            *answered,
+            *(item.model_dump(exclude_none=True) for item in kept_items(second)),
+            {"role": "user", "content": "What does /tmp/qa_sku.txt hold?"},
+        ],
+        stream=True,
+        **request,
+    )
+    _ = [event async for event in third]
+
+    assert server.request_bodies[1]["messages"][1] == {
+        "role": "assistant",
+        "content": list(_STREAMED_CODE_CALL_BESIDE_A_CLIENT_CALL),
+    }
+    assert server.request_bodies[2]["messages"][3] == {
+        "role": "assistant",
+        "content": list(_STREAMED_RESULT_OF_THE_EARLIER_CODE_CALL),
+    }
+    assert server.request_bodies[2].get("container") == "container_calc"
 
 
 @pytest.mark.asyncio

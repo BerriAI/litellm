@@ -974,6 +974,9 @@ ANTHROPIC_TOOL_SEARCH_RESULT_CONTENT_TYPE: Final = "tool_search_tool_search_resu
 ANTHROPIC_CODE_EXECUTION_RESULT_TYPES: Final = frozenset(
     {"bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "code_execution_tool_result"}
 )
+ANTHROPIC_CODE_EXECUTION_TOOL_NAMES: Final = frozenset(
+    {"bash_code_execution", "text_editor_code_execution", "code_execution"}
+)
 CODE_EXECUTION_POSITIONS_FIELD: Final = "code_execution_positions"
 
 

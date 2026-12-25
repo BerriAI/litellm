@@ -99,6 +99,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_CODE_EXECUTION_RESULT_TYPES,
+    ANTHROPIC_CODE_EXECUTION_TOOL_NAMES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
     CODE_EXECUTION_POSITIONS_FIELD,
@@ -280,28 +281,48 @@ def _offers_code_execution(tools: object) -> bool:
     )
 
 
+def _code_execution_step_id(block: Mapping[str, object]) -> str | None:
+    match block:
+        case {"type": "server_tool_use", "id": str() as step_id, "name": str() as name} if (
+            name in ANTHROPIC_CODE_EXECUTION_TOOL_NAMES
+        ):
+            return step_id
+        case {"type": str() as block_type, "tool_use_id": str() as step_id} if (
+            block_type in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES
+        ):
+            return step_id
+        case _:
+            return None
+
+
 def _code_execution_positions(completion_response: Mapping[str, object]) -> tuple[AnthropicCodeExecutionPosition, ...]:
+    """
+    Where each code execution step's call and result sit in a reply. A call
+    written beside a client tool call runs only once the client answers, and its
+    result opens the next reply, so a step may have only one of the two here,
+    and the absent one takes the other's place.
+    """
     content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
     text_before: Final = tuple(accumulate(content, _text_length_through, initial=0))
     thinking_before: Final = tuple(accumulate((int(_is_thinking_block(block)) for block in content), initial=0))
     server_blocks_before: Final = tuple(accumulate((int(_is_server_tool_block(block)) for block in content), initial=0))
+    step_of_block: Final = tuple(map(_code_execution_step_id, content))
+    is_call: Final = tuple(block.get("type") == "server_tool_use" for block in content)
+    call_at: Final = {step: index for index, step in enumerate(step_of_block) if step is not None and is_call[index]}
     result_at: Final = {
-        block.get("tool_use_id"): index
-        for index, block in enumerate(content)
-        if block.get("type") in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES
+        step: index for index, step in enumerate(step_of_block) if step is not None and not is_call[index]
     }
     return tuple(
         AnthropicCodeExecutionPosition(
-            id=str(block["id"]),
-            text_offset=text_before[index],
-            thinking_offset=thinking_before[index],
-            block_offset=server_blocks_before[index],
-            result_text_offset=text_before[result],
-            result_thinking_offset=thinking_before[result],
-            result_block_offset=server_blocks_before[result],
+            id=step,
+            text_offset=text_before[call_at.get(step, result_at.get(step, 0))],
+            thinking_offset=thinking_before[call_at.get(step, result_at.get(step, 0))],
+            block_offset=server_blocks_before[call_at.get(step, result_at.get(step, 0))],
+            result_text_offset=text_before[result_at.get(step, call_at.get(step, 0))],
+            result_thinking_offset=thinking_before[result_at.get(step, call_at.get(step, 0))],
+            result_block_offset=server_blocks_before[result_at.get(step, call_at.get(step, 0))],
         )
-        for index, block in enumerate(content)
-        if block.get("type") == "server_tool_use" and (result := result_at.get(block.get("id"))) is not None
+        for step in dict.fromkeys(step for step in step_of_block if step is not None)
     )
 
 
@@ -3096,6 +3117,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             awaits_code_execution_result,
             replayed_container_id,
             replays_code_execution_step,
+            with_code_steps_in_written_order,
             with_reasoning_content_as_thinking_block,
         )
         from litellm.llms.anthropic.messages.native.utils import renames_tool_use_ids_up_front
@@ -3242,7 +3264,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             translation: Final = translated_without_malformed_thinking_blocks(
                 lambda turns: anthropic_messages_pt(
                     model=model,
-                    messages=list(self._with_pdf_links_formatted(turns)),
+                    messages=list(self._with_pdf_links_formatted(with_code_steps_in_written_order(turns))),
                     llm_provider=self._resolved_provider,
                     drop_params=drop_params,
                     rewrites_tool_use_ids=rewrites_tool_use_ids,

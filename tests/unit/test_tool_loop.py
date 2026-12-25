@@ -857,7 +857,7 @@ _ROME_DIRECT: Final[dict[str, object]] = {
         pytest.param(
             [_code_run_result("srvtoolu_01Code", "sunny\n"), _ROME_DIRECT],
             [{"type": "text", "text": "Sunny, then rainy"}],
-            [None, "container_01", None],
+            [None, "container_01", "container_01"],
             id="code-finishes-then-claude-calls-the-tool-directly",
         ),
     ],

@@ -12,6 +12,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.responses.litellm_completion_transformation.code_execution_steps import is_code_execution_result
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.types.llms.anthropic import ANTHROPIC_CODE_EXECUTION_TOOL_NAMES
 
 REASONING_ITEM_ID_PREFIX: Final = "rs_"
 WRAPPED_ENCRYPTED_CONTENT_PREFIX: Final = "litellm_enc:"
@@ -97,31 +98,23 @@ def decode_late_hosted_tool_results(encrypted_content: object) -> tuple[Mapping[
     )
 
 
-def _is_finished_code_step(block: Mapping[str, object], finished_ids: frozenset[object]) -> bool:
+def is_code_execution_block(block: Mapping[str, object]) -> bool:
     if _is_server_tool_use(block):
-        return block.get("id") in finished_ids
-    return is_code_execution_result(block) and block.get("tool_use_id") in finished_ids
-
-
-def _finished_code_step_ids(blocks: Sequence[Mapping[str, object]]) -> frozenset[object]:
-    result_ids: Final = frozenset(block.get("tool_use_id") for block in blocks if is_code_execution_result(block))
-    return frozenset(
-        block.get("id") for block in blocks if _is_server_tool_use(block) and block.get("id") in result_ids
-    )
+        return block.get("name") in ANTHROPIC_CODE_EXECUTION_TOOL_NAMES
+    return is_code_execution_result(block)
 
 
 def decode_code_execution_segment(encrypted_content: object) -> tuple[Mapping[str, object], ...] | None:
     """
-    The thinking blocks and code execution steps of ``encrypted_content`` in the
-    order Claude wrote them, or ``None`` when it holds no finished code step.
+    The thinking blocks and code execution blocks of ``encrypted_content`` in the
+    order Claude wrote them, or ``None`` when it holds no code execution block. A
+    call Claude wrote beside a client tool call goes back without a result, and
+    its result opens the next reply's segment.
     """
     blocks: Final = tuple(filter(None, map(_json_object, _json_members(encrypted_content))))
-    finished_ids: Final = _finished_code_step_ids(blocks)
-    if not finished_ids:
+    if not any(map(is_code_execution_block, blocks)):
         return None
-    return tuple(
-        block for block in blocks if is_verifiable_thinking_block(block) or _is_finished_code_step(block, finished_ids)
-    )
+    return tuple(block for block in blocks if is_verifiable_thinking_block(block) or is_code_execution_block(block))
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,17 +165,16 @@ def _code_step_block_texts(block_index: int, block: Mapping[str, object]) -> tup
 
 def code_step_texts(encrypted_content: object) -> tuple[CodeStepText, ...]:
     """
-    The texts of each finished code execution step ``encrypted_content`` carries
+    The texts of each code execution step ``encrypted_content`` carries
     to Claude, in the order Claude wrote them: every string the call passed in,
     then the result's output and the text it read or wrote.
     """
     blocks: Final = tuple(map(_json_object, _json_members(_unwrapped_blob(encrypted_content))))
-    finished_ids: Final = _finished_code_step_ids(tuple(filter(None, blocks)))
     return tuple(
         chain.from_iterable(
             _code_step_block_texts(index, block)
             for index, block in enumerate(blocks)
-            if block is not None and _is_finished_code_step(block, finished_ids)
+            if block is not None and is_code_execution_block(block)
         )
     )
 

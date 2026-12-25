@@ -181,10 +181,8 @@ def test_a_reasoning_item_holding_only_code_execution_steps_is_one_litellm_wrote
     assert is_other_provider_reasoning_item(item)
 
 
-def test_a_code_execution_step_without_its_result_is_not_replayed():
-    unfinished = {**BASH_RUN, "id": "srvtoolu_unfinished"}
+def test_a_code_execution_call_claude_wrote_beside_a_client_call_goes_back_without_its_result():
+    unrun = {**BASH_RUN, "id": "srvtoolu_unrun"}
 
-    assert decode_code_execution_segment(encode_thinking_blocks([SIGNED_BLOCK, unfinished, CHECKED_BLOCK])) is None
-    assert decode_code_execution_segment(
-        encode_thinking_blocks([SIGNED_BLOCK, unfinished, BASH_RUN, BASH_RUN_RESULT, CHECKED_BLOCK])
-    ) == (SIGNED_BLOCK, BASH_RUN, BASH_RUN_RESULT, CHECKED_BLOCK)
+    assert decode_code_execution_segment(encode_thinking_blocks([SIGNED_BLOCK, unrun])) == (SIGNED_BLOCK, unrun)
+    assert decode_code_execution_segment(encode_thinking_blocks([BASH_RUN_RESULT])) == (BASH_RUN_RESULT,)
