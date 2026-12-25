@@ -12,7 +12,6 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm.cost.shared.pricing_bridge import price_model
 from litellm.cost.shared.token_cost import generic_cost_per_token
-from litellm.cost.shared.uplifts import get_provider_specific_geo_multiplier, get_provider_specific_speed_multiplier
 from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
@@ -124,35 +123,29 @@ def cost_per_token(
     )
     if priced is not None:
         return priced
-    return _python_cost_per_token(model, usage, service_tier, model_info, custom_llm_provider)
-
-
-def _python_cost_per_token(
-    model: str,
-    usage: "Usage",
-    service_tier: str | None,
-    model_info: "ModelInfo | None",
-    custom_llm_provider: str,
-) -> tuple[float, float]:
-    """Main's pricing, for a call the Rust core leaves to Python."""
-    prompt_cost, completion_cost = generic_cost_per_token(
+    resolved_row: Final = model_info if model_info is not None else _resolved_row(model, custom_llm_provider)
+    on_resolved_row: Final = (
+        price_model(model=model, provider=custom_llm_provider, usage=usage, service_tier=service_tier, row=resolved_row)
+        if model_info is None and resolved_row is not None
+        else None
+    )
+    if on_resolved_row is not None:
+        return on_resolved_row
+    return generic_cost_per_token(
         model=model,
         usage=usage,
         custom_llm_provider=custom_llm_provider,
         service_tier=service_tier,
-        model_info=model_info,
+        model_info=resolved_row,
     )
+
+
+def _resolved_row(model: str, custom_llm_provider: str) -> "ModelInfo | None":
+    """The row Python resolves for a model the embedded cost map lacks, such as one a fallback generalization prices."""
     try:
-        effective_info: Final = (
-            model_info
-            if model_info is not None
-            else litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
-        )
-        geo: Final = get_provider_specific_geo_multiplier(model_info=effective_info, usage=usage)
-        speed: Final = get_provider_specific_speed_multiplier(model_info=effective_info, usage=usage)
-    except Exception:  # noqa: BLE001  # copied from main: an unreadable uplift prices the call without either uplift
-        return prompt_cost, completion_cost
-    return prompt_cost * speed * geo, completion_cost * speed * geo
+        return litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # an unmapped model has no row, and the generic rule raises for it
+        return None
 
 
 def get_cost_for_anthropic_web_search(

@@ -1,4 +1,5 @@
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, cast  # noqa: TID251  # the call type determines the vector store response shape
 
@@ -7,7 +8,6 @@ from litellm import verbose_logger
 from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.chat.providers import anthropic as anthropic_pricing
 from litellm.cost.chat.providers import bedrock as bedrock_pricing
-from litellm.cost.chat.providers import dashscope as dashscope_pricing
 from litellm.cost.chat.providers import databricks as databricks_pricing
 from litellm.cost.chat.providers import fireworks_ai as fireworks_ai_pricing
 from litellm.cost.chat.providers import gemini as gemini_pricing
@@ -527,13 +527,9 @@ def _deployment_row_cost(
                 vertex_bills_any_model_by_character=True,
             )
         case "perplexity":
-            return _rust_deployment_row_token_cost(row, model, custom_llm_provider, usage) or (
-                perplexity_pricing.cost_per_token(model=model, usage=usage, row=row)
-            )
+            return _rust_deployment_row_token_cost(row, model, custom_llm_provider, usage)
         case "xai":
-            return _rust_deployment_row_token_cost(row, model, custom_llm_provider, usage) or (
-                xai_pricing.cost_per_token(model=model, usage=usage, row=row)
-            )
+            return _rust_deployment_row_token_cost(row, model, custom_llm_provider, usage)
         case _:
             return None
 
@@ -550,8 +546,11 @@ def _rust_deployment_row_token_cost(
     legacy_search_fee: Final[object] = row.get("search_queries_cost_per_query")
     if legacy_search_fee is None or custom_llm_provider != "perplexity":
         return rust_token_kind_cost("tokens", model, custom_llm_provider, usage, reported_cost=reported, row=dict(row))
-    if not isinstance(legacy_search_fee, int | float) or isinstance(legacy_search_fee, bool):
-        return None
+    search_fee: Final[object] = (
+        legacy_search_fee.get("search_context_size_low", 0)
+        if isinstance(legacy_search_fee, Mapping)
+        else legacy_search_fee
+    )
     # the fee's older key, which the Python rule reads ahead of the per-context-size prices
     return rust_token_kind_cost(
         "tokens",
@@ -561,7 +560,7 @@ def _rust_deployment_row_token_cost(
         reported_cost=reported,
         row={
             **{key: value for key, value in row.items() if key != "search_queries_cost_per_query"},
-            "search_context_cost_per_query": {"search_context_size_low": legacy_search_fee},
+            "search_context_cost_per_query": {"search_context_size_low": search_fee},
         },
     )
 
@@ -773,8 +772,13 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
 def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
     """The token rule Rust ports for the call's provider. None leaves the call to the provider's Python rule."""
     if _reads_a_price_rust_has_no_meter_for(call):
-        return None
-    return rust_token_kind_cost(
+        return _rust_deployment_row_token_cost(
+            litellm.get_model_info(model=call.model, custom_llm_provider="perplexity"),
+            call.model,
+            call.custom_llm_provider,
+            call.usage,
+        )
+    listed: Final = rust_token_kind_cost(
         "tokens",
         call.model,
         call.custom_llm_provider,
@@ -792,6 +796,14 @@ def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
         else None,
         model_router_fee_request_model=_model_router_fee_request_model(call),
         completion_window=_openai_completion_window(call),
+    )
+    if listed is not None or call.custom_llm_provider != "fireworks_ai":
+        return listed
+    unlisted_row: Final = fireworks_ai_pricing.unlisted_model_row(call.model)
+    if unlisted_row is None:
+        return None
+    return rust_token_kind_cost(
+        "generic_tokens", call.model, unlisted_row["litellm_provider"], call.usage, row=dict(unlisted_row)
     )
 
 
@@ -875,9 +887,15 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
                 completion_window=call.completion_window,
             )
         case "databricks":
-            return databricks_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
-        case "fireworks_ai":
-            return fireworks_ai_pricing.cost_per_token(model=model, usage=usage)
+            return generic_cost_per_token(
+                model=databricks_pricing.registry_key(model),
+                usage=usage,
+                custom_llm_provider="databricks",
+                service_tier=service_tier,
+            )
+        case "fireworks_ai" | "lemonade":
+            # a call Rust did not price costs nothing: a local Lemonade server, or a Fireworks AI count Rust bills zero
+            return 0.0, 0.0
         case "azure" | "azure_ai" as provider:
             return generic_cost_per_token(
                 model=model, usage=usage, custom_llm_provider=provider, service_tier=service_tier
@@ -888,17 +906,8 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
             )
         case "deepseek" | "tencent" as provider:
             return generic_cost_per_token(model=model, usage=usage, custom_llm_provider=provider)
-        case "perplexity":
-            return perplexity_pricing.cost_per_token(model=model, usage=usage)
-        case "xai":
-            return xai_pricing.cost_per_token(model=model, usage=usage)
-        case "lemonade":
-            # a local, self-hosted server: a call Rust did not price costs nothing, on any model name
-            return 0.0, 0.0
-        case "dashscope" | "qwencloud" | "qwen_ai_platform":
-            return dashscope_pricing.cost_per_token(
-                model=model, usage=usage, custom_llm_provider=call.custom_llm_provider
-            )
+        case "perplexity" | "xai" | "dashscope" | "qwencloud" | "qwen_ai_platform" as provider:
+            return generic_cost_per_token(model=model, usage=usage, custom_llm_provider=provider)
         case _:
             return _cost_map_row_cost(call)
 

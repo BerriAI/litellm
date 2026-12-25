@@ -9,7 +9,6 @@ import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
-from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 if TYPE_CHECKING:
@@ -47,70 +46,6 @@ def reported_cost(usage: "Usage") -> float | None:
     if reported_cost < 0:
         return None
     return float(reported_cost)
-
-
-def _split_reported_cost(model: str, usage: Usage, reported_cost: float) -> tuple[float, float]:
-    """xAI reports one total, so attribute it to input and output in the ratio our own token math gives."""
-    try:
-        priced_input, priced_output = _token_math_cost_per_token(model, usage, None)
-    except Exception:  # noqa: BLE001  # generic_cost_per_token raises bare Exception for unmapped models
-        return 0.0, reported_cost
-    priced_total: Final = priced_input + priced_output
-    if priced_total <= 0:
-        return 0.0, reported_cost
-    input_cost: Final = reported_cost * priced_input / priced_total
-    return input_cost, reported_cost - input_cost
-
-
-def cost_per_token(model: str, usage: Usage, row: "ModelInfo | None" = None) -> tuple[float, float]:
-    """
-    Calculates the cost per token for a given XAI model, prompt tokens, and completion tokens.
-    Uses the generic cost calculator for all pricing logic, with XAI-specific reasoning token handling.
-
-    Input:
-        - model: str, the model name without provider prefix
-        - usage: LiteLLM Usage block, containing XAI-specific usage information
-        - row: the prices to bill instead of the model's cost map row
-
-    Returns:
-        Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
-    """
-    reported: Final = reported_cost(usage)
-    if reported is not None:
-        return _split_reported_cost(model, usage, reported)
-    return _token_math_cost_per_token(model, usage, row)
-
-
-def _token_math_cost_per_token(model: str, usage: Usage, row: "ModelInfo | None") -> tuple[float, float]:
-    # XAI-specific completion cost: completion is billed as visible + reasoning
-    # tokens. Detect when the transformation layer already folded them so we
-    # don't double-count; fall back to raw xAI shape for callers that bypass
-    # the transformation (e.g. proxy logs replayed into cost calc).
-    prompt_tokens: Final = int(getattr(usage, "prompt_tokens", 0) or 0)
-    completion_tokens: Final = int(getattr(usage, "completion_tokens", 0) or 0)
-    total_tokens: Final = int(getattr(usage, "total_tokens", 0) or 0)
-    reasoning_tokens: Final = (
-        int(getattr(usage.completion_tokens_details, "reasoning_tokens", 0) or 0)
-        if hasattr(usage, "completion_tokens_details") and usage.completion_tokens_details
-        else 0
-    )
-
-    already_normalised: Final = total_tokens == prompt_tokens + completion_tokens
-    total_completion_tokens: Final = completion_tokens if already_normalised else completion_tokens + reasoning_tokens
-
-    modified_usage: Final = Usage(
-        prompt_tokens=usage.prompt_tokens,
-        completion_tokens=total_completion_tokens,
-        total_tokens=usage.total_tokens,
-        prompt_tokens_details=usage.prompt_tokens_details,
-        completion_tokens_details=None,
-    )
-
-    prompt_cost, completion_cost = generic_cost_per_token(
-        model=model, usage=modified_usage, custom_llm_provider="xai", model_info=row
-    )
-
-    return prompt_cost, completion_cost
 
 
 def _web_search_cost_per_call_from_model_info(model_info: "ModelInfo") -> float:
