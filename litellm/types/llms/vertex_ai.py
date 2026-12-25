@@ -432,11 +432,6 @@ class CachedContentRequestBody(TypedDict, total=False):
     displayName: str
 
 
-class CachedContentListAllResponseBody(TypedDict, total=False):
-    cachedContents: list[CachedContent]
-    nextPageToken: str
-
-
 class SafetyRatings(TypedDict):
     category: HarmCategory
     probability: HarmProbability
@@ -659,11 +654,6 @@ class MultimodalPredictions(TypedDict):
     predictions: list[MultimodalPrediction]
 
 
-class VertexAICachedContentResponseObject(TypedDict):
-    name: str
-    model: str
-
-
 class TaskTypeEnum(Enum):
     TASK_TYPE_UNSPECIFIED = "TASK_TYPE_UNSPECIFIED"
     RETRIEVAL_QUERY = "RETRIEVAL_QUERY"
@@ -686,10 +676,6 @@ class ContentEmbeddings(TypedDict):
     values: list[int]
 
 
-class VertexAITextEmbeddingsResponseObject(TypedDict):
-    embedding: ContentEmbeddings
-
-
 class EmbedContentRequest(VertexAITextEmbeddingsRequestBody):
     model: Required[str]
 
@@ -701,17 +687,6 @@ class VertexAIBatchEmbeddingsRequestBody(TypedDict, total=False):
 class VertexAIBatchEmbeddingsResponseObject(TypedDict):
     embeddings: list[ContentEmbeddings]
     usageMetadata: NotRequired[ReadOnly[object]]
-
-
-class GeminiEmbedContentRequestBody(TypedDict, total=False):
-    content: Required[ContentType]
-    taskType: TaskTypeEnum
-    title: str
-    outputDimensionality: int
-
-
-class GeminiEmbedContentResponseObject(TypedDict):
-    embedding: ContentEmbeddings
 
 
 # Vertex AI Batch Prediction
@@ -825,45 +800,6 @@ class VertexVideoImage(TypedDict, total=False):
 
     bytesBase64Encoded: str
     mimeType: str
-
-
-class VertexVideoGenerationInstance(TypedDict, total=False):
-    """Instance object for Vertex AI video generation request"""
-
-    prompt: Required[str]
-    image: VertexVideoImage
-
-
-class VertexVideoGenerationParameters(TypedDict, total=False):
-    """Parameters for Vertex AI video generation"""
-
-    aspectRatio: Literal["9:16", "16:9"]
-    durationSeconds: int
-
-
-class VertexVideoGenerationRequest(TypedDict):
-    """Complete request body for Vertex AI video generation"""
-
-    instances: Required[list[VertexVideoGenerationInstance]]
-    parameters: VertexVideoGenerationParameters
-
-
-class VertexVideoOutput(TypedDict, total=False):
-    """Video output in response"""
-
-    bytesBase64Encoded: str
-    mimeType: str
-    gcsUri: str
-
-
-class VertexVideoGenerationResponse(TypedDict, total=False):
-    """Response body for Vertex AI video generation"""
-
-    name: str
-    done: bool
-    response: ReadOnly[dict[str, object]]
-    metadata: ReadOnly[dict[str, object]]
-    error: ReadOnly[dict[str, object]]
 
 
 VERTEX_CREDENTIALS_TYPES = str | dict[str, str]

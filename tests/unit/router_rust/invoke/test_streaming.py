@@ -1651,12 +1651,12 @@ def test_a_sync_chat_stream_that_stopped_for_a_human_past_its_first_output_deadl
     upstream, connection = socket.socketpair()
     with upstream, connection, _provider_client_over(connection) as provider_client:
         attempt: Final = _chat_attempt(stream_attempt)
-        deadline: Final = _deadline_in(stream_attempt, 0.2)
+        deadline: Final = _deadline_in(stream_attempt, 2)
 
         def logged_in_lines() -> Iterator[ModelResponseStream]:
             if not can_block_current_thread():
                 raise _NeedsAHuman
-            _ = wait_for_a_human(lambda: time.sleep(0.6))
+            _ = wait_for_a_human(lambda: time.sleep(max(0.0, deadline.due.at - time.monotonic()) + 0.1))
             return _provider_lines(provider_client, reads_first_line=False)
 
         def call() -> CustomStreamWrapper:
@@ -1781,6 +1781,15 @@ def test_a_sync_call_interrupted_before_it_asks_for_a_human_never_asks(stream_at
 
     assert isinstance(asked.get(timeout=5), httpx.TimeoutException)
     assert login_ran_on.empty()
+
+
+@pytest.mark.parametrize("seconds", (1e10, 1e300))
+def test_a_sync_stream_answers_under_a_first_output_deadline_too_long_for_a_thread_wait(
+    stream_attempt: StreamAttempt, seconds: float
+) -> None:
+    answered: Final = answered_before_sync(lambda: "answer", _deadline_in(stream_attempt, seconds), stream_attempt)
+
+    assert answered == "answer"
 
 
 def test_a_sync_chat_stream_first_read_after_its_first_output_deadline_shuts_down_a_connection_its_call_opened(
@@ -2065,6 +2074,7 @@ def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_count
         ("ttft-primary", litellm.Timeout),
     )
     assert is_stream_ttft_expiry(cast(BaseException, outcome_log.failures[0][1]))  # cast-ok: checked above
+    assert outcome_log.successes == ("ttft-fallback",)
     assert outcome_log.success_exceptions == (None,)
     assert router.health().failures_this_minute("ttft-primary") == 1
     release.set()

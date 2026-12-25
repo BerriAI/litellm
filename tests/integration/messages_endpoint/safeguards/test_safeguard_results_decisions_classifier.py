@@ -75,8 +75,12 @@ def decision_model_answering(probability: float) -> Responder:
     return respond
 
 
+FLAGGED_EXPLANATION: Final = "The safeguards classifier flagged this tool call as likely dangerous."
+
+
 def evaluated(ids: Sequence[str], outcome: str) -> Sequence[JsonValue]:
-    return available({identity: {"type": "evaluated", "outcome": outcome} for identity in ids})
+    reason: Final = {"explanation": FLAGGED_EXPLANATION} if outcome == "flagged" else {}
+    return available({identity: {"type": "evaluated", "outcome": outcome, **reason} for identity in ids})
 
 
 def assert_asked_once_about(rig: Rig, request_nonce: str, ids: Sequence[str]) -> None:

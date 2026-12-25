@@ -2056,6 +2056,168 @@ def test_tool_result_text_block_without_text_still_reaches_the_model_as_empty_te
     ]
 
 
+def _responses_upstream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, api_base: str = "https://api.openai.com/v1"
+) -> respx.Route:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return respx_mock.post(f"{api_base}/responses").respond(status_code=200, json=TEXT_RESPONSE)
+
+
+async def _send_messages(api_base: str = "https://api.openai.com/v1", **request_fields: object) -> object:
+    return await LiteLLMMessagesToResponsesAPIHandler.async_anthropic_messages_handler(
+        max_tokens=64,
+        messages=MESSAGES,
+        model="openai/gpt-6.3-astra",
+        custom_llm_provider="openai",
+        api_base=api_base,
+        **request_fields,
+    )
+
+
+async def _send_messages_sync_or_async(api_base: str, *, sync: bool, **request_fields: object) -> object:
+    if not sync:
+        return await _send_messages(api_base, **request_fields)
+    return LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
+        max_tokens=64,
+        messages=MESSAGES,
+        model="openai/gpt-6.3-astra",
+        custom_llm_provider="openai",
+        api_base=api_base,
+        **request_fields,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    "api_base", ["https://api.openai.com/v1", str(OTHER_HOST["api_base"])], ids=["openai", "other-host"]
+)
+@pytest.mark.parametrize(
+    "background_request",
+    [
+        pytest.param({"background": True}, id="background-true"),
+        pytest.param({"extra_body": {"background": True}}, id="extra-body-background"),
+        pytest.param({"extra_body": {"background": "true"}}, id="extra-body-background-string"),
+        pytest.param({"background": 0}, id="background-zero"),
+    ],
+)
+async def test_background_answers_400_on_any_host_without_drop_params(
+    background_request: Mapping[str, object],
+    api_base: str,
+    stream: bool,
+    sync: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch, api_base)
+
+    with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+        await _send_messages_sync_or_async(api_base, sync=sync, stream=stream, **background_request)
+
+    assert rejected.value.status_code == 400
+    assert "/v1/messages does not support parameters: ['background']" in rejected.value.message
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drop_setting", "global_drop_params"),
+    [
+        pytest.param({"drop_params": True}, False, id="drop_params"),
+        pytest.param({"additional_drop_params": ["background"]}, False, id="additional_drop_params"),
+        pytest.param({}, True, id="litellm.drop_params"),
+    ],
+)
+@pytest.mark.parametrize(
+    "background_request",
+    [
+        pytest.param(
+            {
+                "background": True,
+                "background_options": {"completion_window": "8h"},
+                "extra_body": {"truncation": "auto"},
+            },
+            id="top-level",
+        ),
+        pytest.param(
+            {
+                "extra_body": {
+                    "background": True,
+                    "background_options": {"completion_window": "8h"},
+                    "truncation": "auto",
+                }
+            },
+            id="extra-body",
+        ),
+    ],
+)
+async def test_dropped_background_and_its_options_never_reach_openai(
+    drop_setting: Mapping[str, object],
+    global_drop_params: bool,
+    background_request: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch)
+
+    await _send_messages(**drop_setting, **background_request)
+
+    body: Final = json.loads(upstream.calls.last.request.content)
+    assert {"background", "background_options"}.isdisjoint(body)
+    assert body["truncation"] == "auto"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("background_request", "sent_background"),
+    [
+        pytest.param({"background_options": {"completion_window": "8h"}}, None, id="options-alone"),
+        pytest.param(
+            {"background": False, "background_options": {"completion_window": "8h"}}, False, id="beside-false"
+        ),
+        pytest.param(
+            {"extra_body": {"background": False, "background_options": {"completion_window": "8h"}}},
+            False,
+            id="extra-body-beside-false",
+        ),
+    ],
+)
+async def test_drop_params_drops_background_options_without_a_background_run(
+    background_request: Mapping[str, object],
+    sent_background: bool | None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch)
+
+    await _send_messages(drop_params=True, **background_request)
+
+    body: Final = json.loads(upstream.calls.last.request.content)
+    assert "background_options" not in body
+    assert body.get("background") is sent_background
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "background_request",
+    [{"background": False}, {"extra_body": {"background": False}}],
+    ids=["top-level", "extra-body"],
+)
+async def test_background_false_reaches_openai_as_the_caller_set_it(
+    background_request: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch)
+
+    await _send_messages(**background_request)
+
+    assert json.loads(upstream.calls.last.request.content)["background"] is False
+
+
 REASONING_MODEL: Final = "gpt-bridge-reasoning-cost"
 REASONING_RATES: Final = {
     "input_cost_per_token": 2e-06,

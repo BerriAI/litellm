@@ -4,6 +4,7 @@ from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 import litellm
@@ -14,6 +15,7 @@ from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     keep_responses_stream_open_for_disconnect_drain,
     partial_responses_incomplete_event_on_disconnect,
+    provider_request_id_headers_of_responses_stream,
     settle_responses_stream_after_consumer_left,
 )
 from litellm.router_rust.invoke.streaming import (
@@ -137,6 +139,23 @@ def test_a_client_cut_after_a_fallback_bills_the_tokens_cache_reads_and_cost_of_
     assert billed.response.usage.input_tokens_details is not None
     assert billed.response.usage.input_tokens_details.cached_tokens == 30
     assert (get_hidden_params(billed.response) or {}).get("response_cost") == pytest.approx(0.0000065)
+
+
+def test_a_client_cut_reports_the_provider_request_id_of_the_deployment_that_was_answering() -> None:
+    def stream_with_id(request_id: str) -> Mock:
+        stream: Final = Mock(spec=BaseResponsesAPIStreamingIterator)
+        stream.provider_request_ids = Mock(return_value=httpx.Headers({"x-request-id": request_id}))
+        return stream
+
+    wrapper: Final = FallbackResponsesStreamWrapper(
+        async_generator=Mock(), attempt=Mock(), source_iterator=stream_with_id("req_primary")
+    )
+    before_fallback: Final = provider_request_id_headers_of_responses_stream(wrapper)
+    wrapper.adopt_fallback_headers(stream_with_id("req_fallback"))
+    after_fallback: Final = provider_request_id_headers_of_responses_stream(wrapper)
+
+    assert before_fallback == {"x-request-id": "req_primary"}
+    assert after_fallback == {"x-request-id": "req_fallback"}
 
 
 def _billed_cost(event: ResponseIncompleteEvent | None) -> object:
