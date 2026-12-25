@@ -222,7 +222,15 @@ pub fn bedrock_model_capabilities(
     };
     let base_probe = Probe::new(catalog, base, bedrock_model(base), BEDROCK, &|_| None);
     let mapped = base_probe.factory(NATIVE_OUTPUT);
-    let opted_out = declared(NATIVE_OUTPUT) == Some(false)
+    let copied_row = mapped
+        && declared(NATIVE_OUTPUT) == Some(false)
+        && declared(BEDROCK_NATIVE_OUTPUT) == Some(true);
+    let declared_native = if copied_row {
+        None
+    } else {
+        declared(NATIVE_OUTPUT)
+    };
+    let opted_out = declared_native == Some(false)
         || declared(BEDROCK_NATIVE_OUTPUT).map_or_else(
             || mapped_native_output_flag(catalog, base) == Some(false),
             |opted_in| !opted_in,
@@ -250,9 +258,9 @@ pub fn bedrock_model_capabilities(
         supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK)
             .unwrap_or_else(|| base_probe.supports(SERVER_SIDE_FALLBACK)),
         native_output: NativeOutputSupport {
-            enabled: declared(NATIVE_OUTPUT)
+            enabled: declared_native
                 .unwrap_or_else(|| declared(BEDROCK_NATIVE_OUTPUT) != Some(false) && mapped),
-            opt_in: declared(NATIVE_OUTPUT) != Some(false)
+            opt_in: declared_native != Some(false)
                 && declared(BEDROCK_NATIVE_OUTPUT)
                     .unwrap_or_else(|| base_probe.factory(BEDROCK_NATIVE_OUTPUT)),
             mapped,
@@ -934,10 +942,15 @@ mod tests {
     #[case::native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
     #[case::bedrock_native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_bedrock_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
     #[case::per_turn_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_per_turn_control", false)], (XHIGH, [true, true, true, false, true, true, true, false]))]
-    #[case::native_off_opt_in(
+    #[case::copied_catalog_row_on_a_native_model(
         "bedrock/us.anthropic.claude-opus-4-8",
         &[("supports_native_structured_output", false), ("supports_bedrock_native_structured_output", true)],
-        (XHIGH, [true, true, true, true, false, false, true, false])
+        (XHIGH, [true, true, true, true, true, true, true, false])
+    )]
+    #[case::copied_catalog_row_on_a_model_without_native_output(
+        "bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0",
+        &[("supports_native_structured_output", false), ("supports_bedrock_native_structured_output", true)],
+        (None, [false; 8])
     )]
     #[case::unforceable_native_on("bedrock/anthropic.claude-fable-5-1", &[("supports_native_structured_output", true)], (XHIGH, [true, true, true, true, true, false, true, true]))]
     #[case::unforceable_opt_in("bedrock/anthropic.claude-fable-5-1", &[("supports_bedrock_native_structured_output", true)], (XHIGH, [true, true, true, true, true, true, true, true]))]
