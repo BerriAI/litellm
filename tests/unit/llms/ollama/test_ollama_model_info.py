@@ -1243,6 +1243,16 @@ def test_an_ollama_model_with_its_own_price_row_keeps_the_capabilities_it_reads_
     assert claims_flag is True
 
 
+def test_an_ollama_check_sees_a_price_row_replaced_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    name: Final = _bare_name_another_provider_prices()
+    owned_before: Final = OllamaModelInfo.is_in_loaded_cost_map(f"ollama/{name}")
+    monkeypatch.setitem(
+        litellm.model_cost, name, {"litellm_provider": "ollama", "max_input_tokens": 4096, "mode": "chat"}
+    )
+
+    assert (owned_before, OllamaModelInfo.is_in_loaded_cost_map(f"ollama/{name}")) == (False, True)
+
+
 def test_a_registered_ollama_row_without_a_provider_answers_without_asking_the_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

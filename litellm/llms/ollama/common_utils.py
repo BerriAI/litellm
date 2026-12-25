@@ -186,15 +186,15 @@ def _without_ollama_prefix(model: str) -> str:
     return model
 
 
-def _rows_naming(model: str) -> tuple[object, ...]:
+def _keys_naming(model: str) -> tuple[str, ...]:
     stripped_model: Final = _without_ollama_prefix(model)
     names: Final = frozenset(
         name.lower() for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
     )
-    return tuple(row for key, row in (*published().items(),) if key.lower() in names)
+    return tuple(key for key in (*published(),) if key.lower() in names)
 
 
-_ROWS_NAMING: Final = VersionCached(_rows_naming, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+_KEYS_NAMING: Final = VersionCached(_keys_naming, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
 
 
 class OllamaModelInfo(BaseLLMModelInfo):
@@ -287,7 +287,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
     @staticmethod
     def _named_rows(model: str) -> tuple[object, ...]:
-        return _ROWS_NAMING(model)
+        table: Final = published()
+        return tuple(table[key] for key in _KEYS_NAMING(model) if key in table)
 
     @staticmethod
     def _static_rows(model: str) -> tuple[object, ...]:
