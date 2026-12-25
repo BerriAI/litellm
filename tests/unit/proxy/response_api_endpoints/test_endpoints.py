@@ -3301,16 +3301,22 @@ class TestResponsesWSFirstFrameModelAuth:
             websocket.send_json(frame("other model, no user", None, frame_model="another-model"))
             refused_other_model: Final = websocket.receive_json()
             websocket.send_json({**frame("user beside the body", None), "user": "end-user-c"})
-            refused_beside_body: Final = websocket.receive_json() if nested else None
+            beside_body: Final = websocket.receive_json()
             websocket.send_json(frame("last", "end-user-b"))
             last: Final = websocket.receive_json()
 
         http_error: Final = (http_refusal.status_code, http_refusal.json()["error"]["message"])
         assert http_error[0] == 401
-        nested_refusals: Final = (refused_beside_body,) if refused_beside_body is not None else ()
-        for refusal in (refused, refused_other_model, *nested_refusals, *(() if opening_user else (opening,))):
+        refusals: Final = (
+            refused,
+            refused_other_model,
+            *((beside_body,) if nested else ()),
+            *(() if opening_user else (opening,)),
+        )
+        for refusal in refusals:
             assert (refusal["type"], refusal["status"], refusal["error"]["message"]) == ("error", *http_error)
         assert last["type"] == "response.completed"
+        assert nested or beside_body["type"] == "response.completed"
         assert opening["type"] == ("response.completed" if opening_user else "error")
         assert [_response_create_body(sent)["input"] for sent in forwarded] == [
             *(("opening",) if opening_user else ()),
@@ -3331,7 +3337,9 @@ class TestResponsesWSFirstFrameModelAuth:
 
         model: Final = "ws-user-model"
         router: Final = litellm.Router(
-            model_list=[{"model_name": model, "litellm_params": {"model": "openai/gpt-6.1-sol", "api_key": "fixture-key"}}],
+            model_list=[
+                {"model_name": model, "litellm_params": {"model": "openai/gpt-6.1-sol", "api_key": "fixture-key"}}
+            ],
             num_retries=0,
         )
         completed: Final = json.dumps(
@@ -3392,7 +3400,13 @@ class TestResponsesWSFirstFrameModelAuth:
             (None, {"enforce_user_param": True}, None, "/v1/responses", False),
             (MASTER_KEY, {"enforce_user_param": True}, AsyncMock(), "/v1/responses", False),
             (MASTER_KEY, {"enforce_user_param": False}, None, "/v1/responses", False),
-            (MASTER_KEY, {"enforce_user_param": True, "public_routes": ["/v1/responses"]}, None, "/v1/responses", False),
+            (
+                MASTER_KEY,
+                {"enforce_user_param": True, "public_routes": ["/v1/responses"]},
+                None,
+                "/v1/responses",
+                False,
+            ),
             (MASTER_KEY, {"enforce_user_param": True, "public_routes": ["/responses"]}, None, "/responses", False),
             (MASTER_KEY, {"enforce_user_param": True, "public_routes": ["/responses"]}, None, "/v1/responses", True),
         ],
