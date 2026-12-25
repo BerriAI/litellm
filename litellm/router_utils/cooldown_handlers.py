@@ -131,7 +131,7 @@ _CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[str]]] = MappingPr
         "text-completion-openai": _OPENAI_CREDENTIAL_HEADERS,
         "azure": _AZURE_CREDENTIAL_HEADERS,
         "azure_text": _AZURE_CREDENTIAL_HEADERS,
-        "azure_ai": _AZURE_CREDENTIAL_HEADERS,
+        "azure_ai": _AZURE_CREDENTIAL_HEADERS | {"x-api-key"},
         "anthropic": frozenset({"authorization", "x-api-key"}),
         "gemini": frozenset({"authorization", "x-goog-api-key"}),
         "chatgpt": frozenset({"authorization", "chatgpt-account-id"}),
@@ -142,7 +142,6 @@ _CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[str]]] = MappingPr
         "sagemaker_nova": _AWS_CREDENTIAL_HEADERS,
     }
 )
-_DEFAULT_CREDENTIAL_HEADERS: Final = frozenset({"authorization"})
 _PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(itertools.chain.from_iterable(_CREDENTIAL_HEADERS_BY_PROVIDER.values()))
 _API_KEY_HEADERS: Final = ("x-api-key", "api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
@@ -1048,7 +1047,7 @@ def is_caller_credential_failure(
 
 
 def _caller_credential_headers(call_params: Mapping[str, object], provider: str | None) -> tuple[tuple[str, str], ...]:
-    read_by_provider: Final = _CREDENTIAL_HEADERS_BY_PROVIDER.get(provider or "", _DEFAULT_CREDENTIAL_HEADERS)
+    read_by_provider: Final = _CREDENTIAL_HEADERS_BY_PROVIDER.get(provider or "", _PROVIDER_CREDENTIAL_HEADERS)
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))
         for entry in _provider_specific_entries(call_params.get("provider_specific_header"))
@@ -1095,7 +1094,9 @@ def _provider_specific_entries(value: object) -> tuple[Mapping[str, object], ...
 
 def _entry_providers(entry: Mapping[str, object]) -> frozenset[str]:
     providers: Final = entry.get("custom_llm_provider")
-    return frozenset(name.strip() for name in providers.split(",")) if isinstance(providers, str) else frozenset()
+    if entry.get("native_anthropic_messages_only") is True or not isinstance(providers, str):
+        return frozenset()
+    return frozenset(name.strip() for name in providers.split(","))
 
 
 def _credential_header_mappings(sources: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:

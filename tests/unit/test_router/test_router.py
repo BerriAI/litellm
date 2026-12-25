@@ -16881,6 +16881,22 @@ async def _shared_deployments_cooled_after(
             litellm.AuthenticationError,
             id="authorization_on_a_provider_without_its_own_header_list",
         ),
+        pytest.param(
+            {"model": "deepseek/deepseek-chat", "api_key": "configured-key"},
+            {"extra_headers": {"x-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            id="key_header_on_a_provider_without_its_own_header_list",
+        ),
+        pytest.param(
+            {
+                "model": "azure_ai/claude-haiku-5-5",
+                "api_base": "https://litellm-qa.services.ai.azure.com",
+                "api_key": "configured-key",
+            },
+            {"extra_headers": {"x-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            id="azure_ai_claude_x_api_key_in_extra_headers",
+        ),
     ],
 )
 async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deployment_routable(
@@ -17033,11 +17049,24 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
             id="credential_header_the_provider_does_not_read",
         ),
         pytest.param(
-            {"model": "vertex_ai/gemini-4-neon", **_VERTEX_DEPLOYMENT},
-            {"extra_headers": {"x-goog-api-key": "caller-key"}},
+            {"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"},
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}},
             litellm.AuthenticationError,
             None,
-            id="credential_header_a_provider_without_its_own_header_list_does_not_read",
+            id="credential_header_only_another_provider_reads",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {
+                "provider_specific_header": {
+                    "custom_llm_provider": "openai",
+                    "native_anthropic_messages_only": True,
+                    "extra_headers": {**_CALLER_ORGANIZATION_HEADER},
+                }
+            },
+            litellm.AuthenticationError,
+            None,
+            id="provider_specific_header_sent_only_on_native_messages",
         ),
         pytest.param(
             {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
