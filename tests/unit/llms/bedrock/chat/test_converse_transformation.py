@@ -6150,6 +6150,8 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
             return [*_conversation_ending_in("image_only_user_turn"), reply_rule]
         case "system_after_empty_user_turn":
             return [*_conversation_ending_in("empty_user_turn"), reply_rule]
+        case "system_after_null_user_turn":
+            return [question, {"role": "assistant", "content": "Sure."}, {"role": "user", "content": None}, reply_rule]
         case "empty_user_turn_after_tool_result":
             return [*_conversation_ending_in("tool_result"), {"role": "user", "content": ""}]
         case "empty_user_turn_after_user_turn":
@@ -6189,6 +6191,7 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
         ("image_only_user_turn", ()),
         ("system_after_image_only_user_turn", ()),
         ("system_after_empty_user_turn", ()),
+        ("system_after_null_user_turn", ()),
         ("empty_user_turn_after_user_turn", (_REPLY_RULE,)),
         ("user_turn_with_an_empty_text_part", (_REPLY_RULE,)),
         ("empty_user_turn_after_guarded_question", (_BLOCKED_QUESTION,)),
