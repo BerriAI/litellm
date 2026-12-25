@@ -17,6 +17,7 @@ from litellm.constants import (
     CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
     ContentFilterGuardrail,
 )
@@ -26,7 +27,12 @@ from litellm.types.guardrails import (
     ContentFilterPattern,
     GuardrailEventHooks,
 )
-from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
+from litellm.types.llms.openai import (
+    OutputTextDeltaEvent,
+    ResponseCompletedEvent,
+    ResponsesAPIResponse,
+    ResponsesAPIStreamEvents,
+)
 from litellm.types.proxy.guardrails.guardrail_hooks.litellm_content_filter import (
     ContentFilterCategoryConfig,
     ContentFilterDetection,
@@ -3920,10 +3926,10 @@ async def test_streaming_hook_keeps_the_usage_chunk_last_after_releasing_a_held_
 
 
 @pytest.mark.asyncio
-async def test_streaming_hook_relays_each_responses_api_event_as_it_arrives() -> None:
+async def test_streaming_hook_relays_each_event_it_cannot_read_as_it_arrives() -> None:
     timeline: Final[list[str]] = []
 
-    async def responses_api_events() -> AsyncGenerator[OutputTextDeltaEvent, None]:
+    async def unreadable_events() -> AsyncGenerator[OutputTextDeltaEvent, None]:
         for delta in ("first", "second"):
             timeline.append(f"upstream sent {delta}")
             yield OutputTextDeltaEvent(
@@ -3935,11 +3941,75 @@ async def test_streaming_hook_relays_each_responses_api_event_as_it_arrives() ->
             )
 
     async for event in _fruit_word_filter().async_post_call_streaming_iterator_hook(
-        user_api_key_dict=MagicMock(), response=responses_api_events(), request_data={}
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+        response=unreadable_events(),
+        request_data={},
     ):
         timeline.append(f"client got {event.delta}")
 
     assert timeline == ["upstream sent first", "client got first", "upstream sent second", "client got second"]
+
+
+async def _responses_api_stream(*deltas: str) -> AsyncGenerator[OutputTextDeltaEvent | ResponseCompletedEvent, None]:
+    for delta in deltas:
+        yield OutputTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+            item_id="msg_1",
+            output_index=0,
+            content_index=0,
+            delta=delta,
+        )
+    yield ResponseCompletedEvent(
+        type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+        response=ResponsesAPIResponse(
+            id="resp_1",
+            created_at=0,
+            model="gpt-4.1-mini",
+            object="response",
+            status="completed",
+            output=[
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "".join(deltas), "annotations": []}],
+                }
+            ],
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/responses", "/responses", "/openai/v1/responses"])
+async def test_streaming_hook_masks_a_word_split_across_responses_api_events(route: str) -> None:
+    request_data: Final[dict[str, object]] = {}
+    delivered: Final = [
+        event
+        async for event in _fruit_word_filter().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(request_route=route),
+            response=_responses_api_stream("a ripe pers", "immon pie"),
+            request_data=request_data,
+        )
+    ]
+
+    assert "".join(event.delta for event in delivered[:-1]) == "a ripe [KEYWORD_REDACTED] pie"
+    assert delivered[-1].response.output_text == "a ripe [KEYWORD_REDACTED] pie"
+    assert request_data["metadata"]["standard_logging_guardrail_information"][0]["guardrail_status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_blocks_a_word_split_across_responses_api_events() -> None:
+    guarded: Final = _fruit_word_filter().async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
+        response=_responses_api_stream("A kum", "quat tart"),
+        request_data={},
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await anext(guarded)
+
+    assert exc_info.value.status_code == 400
+    assert "kumquat" in str(exc_info.value.detail)
 
 
 @pytest.mark.asyncio

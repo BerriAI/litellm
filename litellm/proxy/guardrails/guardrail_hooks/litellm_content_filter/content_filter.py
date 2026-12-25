@@ -33,6 +33,7 @@ from litellm.constants import (
     DEFAULT_MAX_RECURSE_DEPTH,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.api_route_to_call_types import is_responses_api_route
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.path_utils import is_within, try_safe_join
@@ -175,6 +176,11 @@ def _streamed_choices(item: object) -> Sequence[StreamingChoices | TextChoices]:
     if isinstance(item, (ModelResponseStream, TextCompletionResponse)):
         return item.choices
     return ()
+
+
+def _streamed_choice_index(choice: StreamingChoices | TextChoices) -> int:
+    index: Final = getattr(choice, "index", 0)
+    return index if isinstance(index, int) else 0
 
 
 def _is_choiceless_chunk(item: object) -> bool:
@@ -2320,6 +2326,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         For BLOCK action: Raises HTTPException immediately when blocked content is detected.
         For MASK action: Content is buffered to handle patterns split across chunks.
+        A Responses API stream is held until all of it is scanned.
 
         At stream end (including when BLOCK raises HTTPException), write a
         standard_logging_guardrail_information entry into request_data["metadata"]
@@ -2327,6 +2334,13 @@ class ContentFilterGuardrail(CustomGuardrail):
         and the UI Request Lifecycle panel. Mirrors apply_guardrail's finally-block
         contract.
         """
+        if is_responses_api_route(user_api_key_dict.request_route):
+            from litellm.llms.openai.responses.guardrail_translation.handler import rewrite_buffered_responses_stream
+
+            for event in await rewrite_buffered_responses_stream(response, self, request_data):
+                yield event
+            return
+
         state_by_choice: Final[dict[tuple[int, str], _StreamedChoiceState]] = {}
         plan: Final = self._streamed_scan_plan()
 
@@ -2346,10 +2360,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 response, lambda last_item: _end_of_stream_chunk(last_item, state_by_choice)
             ):
                 for choice, field, new_content in _streamed_texts(item):
-                    choice_index = getattr(choice, "index", 0)
-                    if not isinstance(choice_index, int):
-                        choice_index = 0
-                    state_key = (choice_index, field)
+                    state_key = (_streamed_choice_index(choice), field)
 
                     is_final = stream_ended or bool(getattr(choice, "finish_reason", None))
                     if not new_content and not is_final:
