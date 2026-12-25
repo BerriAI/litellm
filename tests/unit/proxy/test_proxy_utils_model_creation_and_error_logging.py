@@ -6688,7 +6688,7 @@ async def test_refused_speech_call_logs_only_the_session_the_caller_sent(
 
     await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
         request_data=request_data,
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-caller", request_route="/v1/audio/speech"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/audio/speech"),
         route="/v1/audio/speech",
         original_exception=HTTPException(status_code=400, detail="Invalid model name passed in"),
         dispatched_call_type="aspeech",
