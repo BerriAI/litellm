@@ -7,6 +7,7 @@ Router cooldown handlers
 """
 
 import asyncio
+import itertools
 import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -121,6 +122,21 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "text-completion-openai": _OPENAI_FIELDS,
     }
 )
+_PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
+    {
+        "authorization",
+        "api-key",
+        "x-api-key",
+        "x-goog-api-key",
+        "ocp-apim-subscription-key",
+        "openai-organization",
+        "openai-project",
+        "chatgpt-account-id",
+    }
+)
+_HEADER_FIELDS: Final = ("extra_headers", "headers")
+_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[object, object])
+_SCOPED_HEADER_ENTRIES_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
 def mark_advisor_orchestration_failure(exception: BaseException) -> None:
@@ -1011,10 +1027,66 @@ def is_caller_credential_failure(
         for field in _CALLER_FIELDS_BY_PROVIDER.get(provider or "", ())
         if _blamed(field.blamed_for, status) and call_params.get(field.name)
     )
-    if not sent:
+    sent_headers: Final = _caller_credential_headers(call_params, provider) if _blamed(_AUTH_REJECTED, status) else ()
+    if not sent and not sent_headers:
         return False
     configured_by_precedence: Final = _configured_by_precedence(deployment, router_defaults)
-    return any(call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent)
+    configured_headers: Final = _credential_header_mappings(configured_by_precedence)
+    return any(
+        call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent
+    ) or any(value != _first_header(configured_headers, name) for name, value in sent_headers)
+
+
+def _caller_credential_headers(call_params: Mapping[str, object], provider: str | None) -> tuple[tuple[str, str], ...]:
+    scoped: Final = tuple(
+        _credential_headers(entry.get("extra_headers"))
+        for entry in _provider_specific_entries(call_params.get("provider_specific_header"))
+        if provider is not None and provider in _entry_providers(entry)
+    )
+    return tuple(
+        itertools.chain.from_iterable(
+            headers.items() for headers in (*_credential_header_mappings((call_params,)), *scoped)
+        )
+    )
+
+
+def _provider_specific_entries(value: object) -> tuple[Mapping[str, object], ...]:
+    single: Final = as_str_mapping(value)
+    if single is not None:
+        return (single,)
+    if not isinstance(value, (list, tuple)):
+        return ()
+    entries: Final = tuple(map(as_str_mapping, _SCOPED_HEADER_ENTRIES_ADAPTER.validate_python(value)))
+    return tuple(entry for entry in entries if entry is not None)
+
+
+def _entry_providers(entry: Mapping[str, object]) -> frozenset[str]:
+    providers: Final = entry.get("custom_llm_provider")
+    return frozenset(name.strip() for name in providers.split(",")) if isinstance(providers, str) else frozenset()
+
+
+def _credential_header_mappings(sources: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:
+    return tuple(_credential_headers(source.get(field)) for source, field in itertools.product(sources, _HEADER_FIELDS))
+
+
+def _credential_headers(headers: object) -> Mapping[str, str]:
+    mapping: Final = as_str_mapping(headers)
+    if mapping is None:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            name.lower(): value
+            for name, value in _HEADERS_ADAPTER.validate_python(mapping).items()
+            if isinstance(name, str)
+            and name.lower() in _PROVIDER_CREDENTIAL_HEADERS
+            and isinstance(value, str)
+            and value.strip()
+        }
+    )
+
+
+def _first_header(mappings: Sequence[Mapping[str, str]], name: str) -> str | None:
+    return next((headers[name] for headers in mappings if name in headers), None)
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:

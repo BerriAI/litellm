@@ -39,6 +39,7 @@ from litellm.router_utils.cooldown_handlers import (
     async_get_cooldown_deployments,
     cast_exception_status_to_int,
     get_cooldown_deployments,
+    is_caller_credential_failure,
     is_deployment_stream_ttft_expiry,
     is_failure_outside_selected_deployment,
     is_response_lookup_not_found,
@@ -54,6 +55,7 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import (
 )
 from litellm.types.router import (
     AllowedFailsPolicy,
+    Deployment,
     DeploymentTypedDict,
     LiteLLMParamsTypedDict,
     RouterRateLimitError,
@@ -3502,3 +3504,44 @@ def test_is_response_lookup_not_found(status_code: int, call_type: str, expected
     error.status_code = status_code
 
     assert is_response_lookup_not_found(error, {"call_type": call_type}) is expected
+
+
+@pytest.mark.parametrize(
+    ("sent", "caller_failure"),
+    [
+        pytest.param({"headers": "OpenAI-Organization: org-caller"}, False, id="headers_as_text"),
+        pytest.param(
+            {"extra_headers": {1: "org-caller", "OpenAI-Organization": 1}}, False, id="name_or_value_not_text"
+        ),
+        pytest.param({"provider_specific_header": "openai"}, False, id="provider_specific_header_as_text"),
+        pytest.param(
+            {
+                "provider_specific_header": (
+                    "openai",
+                    {"custom_llm_provider": 1, "extra_headers": {"OpenAI-Organization": "org-caller"}},
+                    {"custom_llm_provider": "openai", "extra_headers": "OpenAI-Organization: org-caller"},
+                )
+            },
+            False,
+            id="malformed_provider_specific_header_entries",
+        ),
+        pytest.param(
+            {
+                "provider_specific_header": [
+                    "openai",
+                    {"custom_llm_provider": "openai", "extra_headers": {"OpenAI-Organization": "org-caller"}},
+                ]
+            },
+            True,
+            id="well_formed_entry_beside_a_malformed_one",
+        ),
+    ],
+)
+def test_caller_credential_headers_of_any_shape_are_read_without_raising(
+    sent: Mapping[str, object], caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
+    )
+
+    assert is_caller_credential_failure(deployment, {}, {"litellm_params": sent}, 401) is caller_failure
