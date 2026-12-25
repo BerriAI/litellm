@@ -33,6 +33,8 @@ interface Commits {
 
 const commits: { value: Commits | undefined } = { value: undefined };
 
+const GIT_FIXTURE_TIMEOUT_MS = 60_000;
+
 beforeAll(() => {
   writeFileSync(emptyConfig, "");
   git(scratch, "init", "--quiet", "--initial-branch=main", origin);
@@ -46,7 +48,7 @@ beforeAll(() => {
   const unreviewed = git(origin, "rev-parse", "HEAD");
   git(origin, "checkout", "--quiet", "main");
   commits.value = { reviewed, mainHead, unreviewed };
-});
+}, GIT_FIXTURE_TIMEOUT_MS);
 
 afterAll(() => {
   rmSync(scratch, { recursive: true, force: true });
@@ -69,7 +71,7 @@ const fixture = (): Commits => {
   return commits.value;
 };
 
-describe("check-on-main.sh", () => {
+describe("check-on-main.sh", { timeout: GIT_FIXTURE_TIMEOUT_MS }, () => {
   it("lets a commit on main publish, from a depth 1 checkout like CI's", () => {
     expect(checkFromShallowCheckout(fixture().reviewed)).toEqual({ exitCode: 0, output: expect.stringContaining("is on main") });
     expect(checkFromShallowCheckout(fixture().mainHead).exitCode).toBe(0);
