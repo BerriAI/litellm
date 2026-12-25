@@ -4327,74 +4327,37 @@ def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -
     assert "evidence" in object_branch["properties"]
 
 
-class TestVertexInteractionsUrlClassification:
-    def test_is_interactions_route_create(self):
-        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions"
-        assert is_vertex_interactions_route(url) is True
+@pytest.mark.parametrize(
+    "prefix", ["v1beta1", "/vertex_ai/v1beta1/projects/p/locations/global", "/vertex_ai/v1/projects/p/locations/global"]
+)
+@pytest.mark.parametrize(
+    ("suffix", "expected_id"),
+    [
+        ("", None),
+        ("?alt=sse", None),
+        ("/video-abc", "video-abc"),
+        ("/video-abc?alt=json", "video-abc"),
+        ("/video-abc/cancel", "video-abc"),
+        ("/video-abc/cancel?alt=json", "video-abc"),
+        ("/video-abc:cancel", "video-abc"),
+        ("/video-abc:cancel?alt=json", "video-abc"),
+    ],
+)
+def test_vertex_interactions_url_identifies_only_the_item_id(prefix: str, suffix: str, expected_id: str | None) -> None:
+    url: Final = f"{prefix}/interactions{suffix}"
+    assert is_vertex_interactions_route(url)
+    assert get_vertex_interaction_id_from_url(url) == expected_id
 
-    def test_is_interactions_route_get(self):
-        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions/video-abc"
-        assert is_vertex_interactions_route(url) is True
 
-    def test_is_interactions_route_cancel(self):
-        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions/video-abc:cancel"
-        assert is_vertex_interactions_route(url) is True
-
-    def test_is_interactions_route_false_for_generate_content(self):
-        url = "/vertex_ai/v1/projects/p/locations/us/publishers/google/models/gemini-2.5-flash:generateContent"
-        assert is_vertex_interactions_route(url) is False
-
-    def test_get_interaction_id_from_get_url(self):
-        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions/video-abc"
-        assert get_vertex_interaction_id_from_url(url) == "video-abc"
-
-    def test_get_interaction_id_from_cancel_url(self):
-        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions/video-abc:cancel"
-        assert get_vertex_interaction_id_from_url(url) == "video-abc"
-
-    def test_get_interaction_id_none_for_create(self):
-        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions"
-        assert get_vertex_interaction_id_from_url(url) is None
-
-    def test_is_interactions_route_false_for_project_named_interactions(self):
-        url = "/vertex_ai/v1beta1/projects/interactions/locations/global/publishers/google/models/gemini-2.5-flash:generateContent"
-        assert is_vertex_interactions_route(url) is False
-
-    def test_get_interaction_id_none_for_project_named_interactions(self):
-        url = "/vertex_ai/v1beta1/projects/interactions/locations/global/publishers/google/models/m:generateContent"
-        assert get_vertex_interaction_id_from_url(url) is None
-
-    # Short form (no projects/locations in the URL, like generateContent);
-    # litellm fills project/location in from the resolved deployment.
-    def test_is_interactions_route_short_form_create(self):
-        assert is_vertex_interactions_route("v1beta1/interactions") is True
-
-    def test_is_interactions_route_short_form_get(self):
-        assert is_vertex_interactions_route("v1beta1/interactions/video-abc") is True
-
-    def test_is_interactions_route_short_form_cancel(self):
-        assert is_vertex_interactions_route("v1beta1/interactions/video-abc:cancel") is True
-
-    def test_is_interactions_route_short_form_with_query(self):
-        assert is_vertex_interactions_route("v1beta1/interactions?alt=sse") is True
-
-    def test_get_interaction_id_short_form_get(self):
-        assert get_vertex_interaction_id_from_url("v1beta1/interactions/video-abc") == "video-abc"
-
-    def test_get_interaction_id_short_form_cancel(self):
-        assert get_vertex_interaction_id_from_url("v1beta1/interactions/video-abc:cancel") == "video-abc"
-
-    def test_get_interaction_id_none_for_short_form_create(self):
-        assert get_vertex_interaction_id_from_url("v1beta1/interactions") is None
-
-    @pytest.mark.parametrize("prefix", ["v1beta1", "/vertex_ai/v1/projects/p/locations/global"])
-    @pytest.mark.parametrize("suffix", ["/cancel", "/cancel?alt=json", ":cancel", ":cancel?alt=json"])
-    def test_cancel_identifies_only_the_interaction_id(self, prefix: str, suffix: str) -> None:
-        url = f"{prefix}/interactions/video-abc{suffix}"
-        assert is_vertex_interactions_route(url)
-        assert get_vertex_interaction_id_from_url(url) == "video-abc"
-
-    @pytest.mark.parametrize("url", ["v1/interactions/id/other", "v1/models/test?next=/interactions/id/cancel"])
-    def test_other_routes_cannot_supply_an_interaction_id(self, url: str) -> None:
-        assert not is_vertex_interactions_route(url)
-        assert get_vertex_interaction_id_from_url(url) is None
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/vertex_ai/v1/projects/p/locations/us/publishers/google/models/gemini-2.5-flash:generateContent",
+        "/vertex_ai/v1beta1/projects/interactions/locations/global/publishers/google/models/m:generateContent",
+        "v1/interactions/id/other",
+        "v1/models/test?next=/interactions/id/cancel",
+    ],
+)
+def test_other_routes_cannot_supply_an_interaction_id(url: str) -> None:
+    assert not is_vertex_interactions_route(url)
+    assert get_vertex_interaction_id_from_url(url) is None

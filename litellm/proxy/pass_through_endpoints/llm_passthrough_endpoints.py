@@ -3929,7 +3929,10 @@ async def _interaction_create_body(request: Request, endpoint: str) -> Mapping[s
         body: Final = cast(object, await request.json())  # cast-ok: request.json() is Any
     except (ValueError, RuntimeError):
         return None
-    return as_str_mapping(body)
+    payload: Final = as_str_mapping(body)
+    if payload is None:
+        return None
+    return as_str_mapping(payload.get("custom_body")) or payload
 
 
 async def _resolve_interactions_input_routing(

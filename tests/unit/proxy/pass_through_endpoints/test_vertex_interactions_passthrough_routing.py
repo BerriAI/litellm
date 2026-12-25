@@ -98,6 +98,18 @@ def test_create_and_poll_use_the_deployment_credentials(
     assert upstream.calls.last.request.headers["authorization"] == " ".join(("Bearer", _TOKEN))
 
 
+@pytest.mark.parametrize("path", [_SHORT, _FULL.replace("placeholder", "origin")])
+def test_custom_body_routes_by_the_inner_model_and_preserves_query_params(
+    proxy: TestClient, respx_mock: respx.MockRouter, path: str
+) -> None:
+    upstream: Final = respx_mock.post(_UPSTREAM, params={"alt": "json"}).respond(json={"id": _RAW})
+    body: Final = {"model": _MODEL, "input": "a red balloon"}
+    result: Final = proxy.post(path, json={"custom_body": body, "query_params": {"alt": "json"}})
+    assert result.status_code == 200, result.text
+    assert json.loads(upstream.calls.last.request.content) == body
+    assert result.json()["id"] != _RAW
+
+
 @pytest.mark.parametrize(("method", "suffix"), [("POST", "/cancel"), ("POST", ":cancel"), ("DELETE", "")])
 def test_item_actions_forward_the_provider_id_and_preserve_the_suffix(
     proxy: TestClient, respx_mock: respx.MockRouter, method: str, suffix: str
@@ -110,12 +122,14 @@ def test_item_actions_forward_the_provider_id_and_preserve_the_suffix(
     assert result.json() == {"id": opaque}
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
 def test_continuation_uses_the_previous_project_even_when_the_model_resolves_elsewhere(
-    proxy: TestClient, respx_mock: respx.MockRouter
+    proxy: TestClient, respx_mock: respx.MockRouter, wrapped: bool
 ) -> None:
     opaque: Final = _create(proxy, respx_mock)
     upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": "next"})
-    result: Final = proxy.post(_FULL, json={"model": "other", "input": "continue", "previous_interaction_id": opaque})
+    body: Final = {"model": "other", "input": "continue", "previous_interaction_id": opaque}
+    result: Final = proxy.post(_FULL, json={"custom_body": body} if wrapped else body)
     assert result.status_code == 200, result.text
     assert json.loads(upstream.calls.last.request.content) == {
         "model": "other",
@@ -123,6 +137,17 @@ def test_continuation_uses_the_previous_project_even_when_the_model_resolves_els
         "previous_interaction_id": _RAW,
     }
     assert result.json()["id"] not in ("next", opaque)
+
+
+def test_custom_body_rejects_a_tampered_previous_id_before_forwarding(
+    proxy: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    opaque: Final = _create(proxy, respx_mock)
+    respx_mock.reset()
+    body: Final = {"model": _MODEL, "previous_interaction_id": opaque + "x"}
+    result: Final = proxy.post(_FULL.replace("placeholder", "origin"), json={"custom_body": body})
+    assert result.status_code == 400, result.text
+    assert not respx_mock.calls
 
 
 @pytest.mark.parametrize("previous", [True, False])
