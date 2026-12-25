@@ -9569,17 +9569,41 @@ def test_redact_credential_headers_classifies_each_header(header, expected_redac
 
 
 def _litellm_credential(kind: str, master_key: str) -> str:
+    from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+
     virtual_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    if kind == "dashboard-session-token":
+        return encrypt_bearer_token(json.dumps({"user_id": uuid.uuid4().hex}), prefix=LITELLM_SESSION_TOKEN_PREFIX)
     return {
         "virtual-key": virtual_key,
         "bearer-virtual-key": f"Bearer {virtual_key}",
+        "token-scheme-virtual-key": f"Token {virtual_key}",
+        "named-virtual-key": f"key={virtual_key}",
+        "quoted-virtual-key": f'"{virtual_key}"',
+        "listed-virtual-key": f"trace-1, {virtual_key}",
+        "basic-encoded-virtual-key": f"Basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
         "master-key": master_key,
         "master-signed-jwt": jwt.encode({"sub": uuid.uuid4().hex}, master_key, algorithm="HS256"),
     }[kind]
 
 
+_LITELLM_CREDENTIAL_KINDS: Final = (
+    "virtual-key",
+    "bearer-virtual-key",
+    "token-scheme-virtual-key",
+    "named-virtual-key",
+    "quoted-virtual-key",
+    "listed-virtual-key",
+    "basic-encoded-virtual-key",
+    "master-key",
+    "master-signed-jwt",
+    "dashboard-session-token",
+)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["virtual-key", "bearer-virtual-key", "master-key", "master-signed-jwt"])
+@pytest.mark.parametrize("kind", _LITELLM_CREDENTIAL_KINDS)
 @pytest.mark.parametrize(
     "path, metadata_variable_name",
     [
@@ -9623,6 +9647,29 @@ async def test_a_litellm_credential_under_any_header_name_is_masked_in_the_logge
     for header_dict in _all_header_dicts(updated, metadata_variable_name):
         assert sent not in json.dumps(header_dict)
     assert updated["headers"]["x-provider-control"] == sent
+
+
+@pytest.mark.parametrize("jwt_auth", [True, False], ids=["jwt-auth-on", "jwt-auth-off"])
+def test_a_jwt_the_proxy_jwt_auth_may_accept_is_masked_only_while_jwt_auth_is_on(
+    jwt_auth: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.delenv("JWT_ISSUER", raising=False)
+    monkeypatch.setattr(proxy_server, "master_key", "-".join(("sk", "master", uuid.uuid4().hex)))
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": jwt_auth})
+    identity_token: Final = jwt.encode(
+        {"iss": "https://idp.example.com", "sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256"
+    )
+    headers: Final = {"x-id-token": identity_token, "User-Agent": "OpenAI/Python 2.33.0", "x-sdk-version": "2.33.0"}
+
+    redacted: Final = redact_credential_headers(headers)
+
+    assert redacted["x-id-token"] == ("***REDACTED***" if jwt_auth else identity_token)
+    assert redacted["User-Agent"] == "OpenAI/Python 2.33.0"
+    assert redacted["x-sdk-version"] == "2.33.0"
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import binascii
 import functools
 import re
 import secrets
@@ -111,6 +113,7 @@ if TYPE_CHECKING:
 _EMPTY_TOOLSET_GRANTS: Final[Mapping[str, Sequence[str]]] = MappingProxyType({})
 OPTIONAL_STRING_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _PROXY_SETTINGS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_CREDENTIAL_TOKEN_SEPARATORS: Final = re.compile(r"[\s,;=\"']+")
 _CAUSE_CHAIN_MAX_DEPTH: Final = 16
 _IdentityCheck: TypeAlias = Literal["oauth2", "oauth2_proxy", "jwt"]
 _CACHED_VALUE: Final = TypeAdapter(object)
@@ -275,26 +278,72 @@ def _signed_with(token: str, secret: str) -> bool:
     return True
 
 
-def _is_issued_without_key_table(token: str) -> bool:
+def _is_master_key_or_sealed_bearer(token: str) -> bool:
     from litellm.proxy.mcp_server.bridge_token_flow import (  # noqa: PLC0415  # bridge flow imports this module
         is_sealed_gateway_bearer,
     )
     from litellm.proxy.proxy_server import master_key  # noqa: PLC0415  # startup owns the master key
 
-    if master_key and (secrets.compare_digest(token.encode(), master_key.encode()) or _signed_with(token, master_key)):
+    if master_key and secrets.compare_digest(token.encode(), master_key.encode()):
         return True
     return is_sealed_gateway_bearer(token)
 
 
+def _is_signed_with_master_key(token: str) -> bool:
+    from litellm.proxy.proxy_server import master_key  # noqa: PLC0415  # startup owns the master key
+
+    return bool(master_key) and _signed_with(token, master_key)
+
+
+def _has_jwt_shape(token: str) -> bool:
+    """A compact JWS of three parts whose JSON object header base64url-encodes to a leading ``ey``."""
+    return token.startswith("ey") and token.count(".") == 2
+
+
+def _jwt_auth_may_accept(token: str) -> bool:
+    from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # proxy import cycle
+    from litellm.proxy.mcp_server.bridge_token_flow import (  # noqa: PLC0415  # bridge flow imports this module
+        jwt_issuer_may_be_litellm,
+    )
+    from litellm.proxy.proxy_server import (  # noqa: PLC0415  # startup owns the active auth configuration
+        general_settings_view,
+        premium_user,
+    )
+
+    if premium_user is not True or proxy_jwt.unverified_claims(token) is None:
+        return False
+    return general_settings_view().get("enable_jwt_auth") is True and jwt_issuer_may_be_litellm(token)
+
+
+def _may_be_litellm_token(token: str, virtual_key_prefix: str) -> bool:
+    if token.startswith(virtual_key_prefix) or _is_master_key_or_sealed_bearer(token):
+        return True
+    return _has_jwt_shape(token) and (_is_signed_with_master_key(token) or _jwt_auth_may_accept(token))
+
+
+def _basic_credential_parts(value: str) -> tuple[str, ...]:
+    scheme, _, encoded = value.strip().partition(" ")
+    if scheme.lower() != "basic" or not encoded:
+        return ()
+    try:
+        decoded: Final = base64.b64decode(encoded.strip(), validate=True).decode()
+    except (binascii.Error, UnicodeDecodeError):
+        return ()
+    return tuple(decoded.split(":"))
+
+
 def may_be_litellm_credential(value: str) -> bool:
-    """True when ``value``, with any auth scheme stripped, is the master key, a JWT it signed, a sealed gateway
-    bearer, or shaped like a virtual key, decided without a key table lookup so it can run on every header."""
+    """True when ``value``, whole, any token in it, or a part of the Basic credential it carries, is the master key, a JWT it signed or LiteLLM's JWT auth may
+    accept, a sealed gateway bearer, or shaped like a virtual key, decided without a key table lookup so it can run
+    on every header."""
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # manager imports this module
         LITELLM_VIRTUAL_KEY_PREFIX,
     )
 
-    token: Final = _normalize_caller_admission_credential(value)
-    return token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) or _is_issued_without_key_table(token)
+    candidates: Final = frozenset(
+        (value.strip(), *_CREDENTIAL_TOKEN_SEPARATORS.split(value), *_basic_credential_parts(value))
+    )
+    return any(_may_be_litellm_token(token, LITELLM_VIRTUAL_KEY_PREFIX) for token in candidates if token)
 
 
 async def _bearer_is_litellm_credential(token: str, *, check_virtual_keys: bool = True) -> bool:
@@ -309,7 +358,7 @@ async def _bearer_is_litellm_credential(token: str, *, check_virtual_keys: bool 
         LITELLM_VIRTUAL_KEY_PREFIX,
     )
 
-    if _is_issued_without_key_table(token):
+    if _is_master_key_or_sealed_bearer(token) or _is_signed_with_master_key(token):
         return True
     return check_virtual_keys and token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) and await virtual_key_may_exist(token)
 
