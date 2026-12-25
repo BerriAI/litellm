@@ -548,6 +548,24 @@ def test_a_queued_call_logs_the_caller_headers_without_their_credentials(
     }
 
 
+def test_a_queued_call_the_provider_fails_hands_the_failure_hook_no_caller_key(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _queue_router(monkeypatch, default_priority=0, mock_response="litellm.InternalServerError")
+    credential: Final = "-".join(("sk", "fail", secrets.token_hex(8)))
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": f"Bearer {credential}", "x-request-source": "queue-test"},
+        )
+    assert response.status_code >= 400, response.text
+    failure_hook: Final = proxy_server.proxy_logging_obj.post_call_failure_hook
+    logged: Final = failure_hook.call_args.kwargs["request_data"]["proxy_server_request"]["headers"]
+    assert credential not in json.dumps(logged)
+    assert logged.get("x-request-source") == "queue-test"
+
+
 def test_an_iap_queued_call_logs_no_litellm_key_sent_under_another_header_name(
     app: FastAPI,
     client: TestClient,
