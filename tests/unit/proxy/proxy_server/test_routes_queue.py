@@ -204,6 +204,28 @@ def test_a_queued_request_gives_loggers_none_of_the_trusted_callback_vars_the_ca
     assert {key: dynamic_params.get(key) for key in caller_values} == dict.fromkeys(caller_values)
 
 
+def test_a_queued_request_hands_the_router_none_of_the_trusted_callback_vars_the_caller_sent(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], patched_queue: MagicMock
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "priority": 0,
+                "litellm_trusted_callback_vars": {
+                    "dd_api_key": "caller-datadog-value",
+                    "dd_site": "caller.example",
+                    "newrelic_api_key": "caller-newrelic-value",
+                    "newrelic_region": "eu",
+                },
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert "litellm_trusted_callback_vars" not in patched_queue.schedule_acompletion.call_args.kwargs
+
+
 @pytest.mark.parametrize("storage_mode", [None, "latest_turn"])
 @pytest.mark.parametrize(
     ("key_setting", "team_setting", "stored"),
