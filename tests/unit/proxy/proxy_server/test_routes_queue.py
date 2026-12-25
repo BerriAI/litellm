@@ -796,6 +796,43 @@ class _QueueBilledTokensLogger(CustomLogger):
         self.logged.set()
 
 
+def _queue_deployment(api_base: str, stream_options: Mapping[str, bool] | None) -> dict[str, object]:
+    provider_params: Final = {"model": "openai/gpt-4o", "api_base": api_base, "api_key": "queue-key"}
+    litellm_params: Final = (
+        {**provider_params, "stream_options": dict(stream_options)} if stream_options is not None else provider_params
+    )
+    return {"model_name": "gpt-4", "litellm_params": litellm_params}
+
+
+def _serve_queue_from(monkeypatch: pytest.MonkeyPatch, router: Router, logger: CustomLogger) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+
+
+async def _stream_queued(stream_options: Mapping[str, bool] | None) -> tuple[dict[str, object], ...]:
+    queued: Final = {**_QUEUED_STREAM_BODY, "priority": 0}
+    payload: Final = {**queued, "stream_options": dict(stream_options)} if stream_options is not None else queued
+    request: Final = _queued_stream_request(_still_connected, payload)
+    response: Final = await proxy_server.async_queue_request(
+        request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth(api_key="sk-queue")
+    )
+    assert isinstance(response, StreamingResponse)
+    delivered: Final = SimpleQueue[bytes]()
+
+    async def collect(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            delivered.put(bytes(message["body"]))
+
+    await response(_QUEUED_STREAM_SCOPE, request.receive, collect)
+    sent: Final = b"".join(delivered.get_nowait() for _ in range(delivered.qsize()))
+    return tuple(
+        json.loads(line.removeprefix("data: ")) for line in sent.decode().splitlines() if line.startswith("data: {")
+    )
+
+
 @pytest.mark.parametrize(
     ("deployment_stream_options", "stream_options", "client_reads_usage"),
     [
@@ -813,50 +850,49 @@ async def test_a_queued_stream_bills_the_usage_the_provider_reported(
     client_reads_usage: bool,
 ) -> None:
     respx_mock.post(f"{_PROVIDER_API_BASE}/chat/completions").mock(side_effect=_provider_stream)
-    provider_params: Final = {"model": "openai/gpt-4o", "api_base": _PROVIDER_API_BASE, "api_key": "queue-key"}
-    router: Final = Router(
-        model_list=[
-            {
-                "model_name": "gpt-4",
-                "litellm_params": (
-                    {**provider_params, "stream_options": dict(deployment_stream_options)}
-                    if deployment_stream_options is not None
-                    else provider_params
-                ),
-            }
-        ]
-    )
     logger: Final = _QueueBilledTokensLogger()
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "callbacks", [logger])
-    monkeypatch.setattr(proxy_server, "llm_router", router)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
-    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
-    queued: Final = {**_QUEUED_STREAM_BODY, "priority": 0}
-    payload: Final = {**queued, "stream_options": dict(stream_options)} if stream_options is not None else queued
-    request: Final = _queued_stream_request(_still_connected, payload)
+    router: Final = Router(model_list=[_queue_deployment(_PROVIDER_API_BASE, deployment_stream_options)])
+    _serve_queue_from(monkeypatch, router, logger)
 
-    response: Final = await proxy_server.async_queue_request(
-        request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth(api_key="sk-queue")
-    )
-    assert isinstance(response, StreamingResponse)
-    delivered: Final = SimpleQueue[bytes]()
-
-    async def collect(message: Message) -> None:
-        if message["type"] == "http.response.body":
-            delivered.put(bytes(message["body"]))
-
-    await response(_QUEUED_STREAM_SCOPE, request.receive, collect)
+    frames: Final = await _stream_queued(stream_options)
     await asyncio.wait_for(logger.logged.wait(), timeout=5)
 
-    sent: Final = b"".join(delivered.get_nowait() for _ in range(delivered.qsize()))
-    frames: Final = [
-        json.loads(line.removeprefix("data: "))
-        for line in sent.decode().splitlines()
-        if line.startswith("data: {")
-    ]
     client_usage: Final = [frame["usage"] for frame in frames if frame.get("usage")]
     assert logger.billed.get_nowait() == (50, 2000)
     assert [(usage["prompt_tokens"], usage["completion_tokens"]) for usage in client_usage] == (
         [(50, 2000)] if client_reads_usage else []
     )
+
+
+@pytest.mark.parametrize(
+    "deployment_stream_options",
+    [({"include_obfuscation": False},), ({"include_usage": True}, None)],
+)
+async def test_a_queued_stream_sends_each_deployment_the_stream_options_it_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_stream_options: tuple[Mapping[str, bool] | None, ...],
+) -> None:
+    api_bases: Final = tuple(
+        f"https://queue-deployment-{index}.openai.example/v1" for index in range(len(deployment_stream_options))
+    )
+    sent: Final = SimpleQueue[tuple[str, object]]()
+
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.put((f"https://{request.url.host}/v1", json.loads(request.content).get("stream_options")))
+        return _provider_stream(request)
+
+    for api_base in api_bases:
+        respx_mock.post(f"{api_base}/chat/completions").mock(side_effect=record)
+    deployments: Final = [
+        _queue_deployment(api_base, options) for api_base, options in zip(api_bases, deployment_stream_options)
+    ]
+    _serve_queue_from(monkeypatch, Router(model_list=deployments), _QueueBilledTokensLogger())
+
+    for _ in range(4):
+        await _stream_queued(None)
+
+    configured: Final = dict(zip(api_bases, deployment_stream_options))
+    calls: Final = [sent.get_nowait() for _ in range(sent.qsize())]
+    assert len(calls) == 4
+    assert [stream_options for _, stream_options in calls] == [configured[api_base] for api_base, _ in calls]

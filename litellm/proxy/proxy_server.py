@@ -21810,13 +21810,13 @@ def _queued_stream_usage_updates(
     data: Mapping[str, object], router: Router, team_id: str | None
 ) -> Mapping[str, object]:
     model: Final = data.get("model")
-    deployments_request_usage: Final = (
+    deployments_set_stream_options: Final = (
         data.get("stream") is True
         and "stream_options" not in data
         and isinstance(model, str)
-        and RoutingContext(router).deployments_request_stream_usage(model, team_id)
+        and RoutingContext(router).deployments_configure_stream_options(model, team_id)
     )
-    if deployments_request_usage:
+    if deployments_set_stream_options:
         return MappingProxyType({})
     return stream_usage_tracking_updates(
         data=data,
