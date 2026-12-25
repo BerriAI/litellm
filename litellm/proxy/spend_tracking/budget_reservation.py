@@ -4,7 +4,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
@@ -409,6 +409,7 @@ async def _estimate_hold(
             llm_router=llm_router,
             input_token_counts=input_token_counts,
             path_params=path_params,
+            team_id=team_id,
         ),
         input_cost=estimate_request_input_cost(
             request_body=request_body,
@@ -416,6 +417,7 @@ async def _estimate_hold(
             llm_router=llm_router,
             input_token_counts=input_token_counts,
             path_params=path_params,
+            team_id=team_id,
         ),
     )
 
@@ -1335,8 +1337,9 @@ def estimate_request_max_cost(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
+    team_id: str | None = None,
 ) -> float | None:
-    return _bound(request_body, route, llm_router, input_token_counts, path_params)[0]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, team_id)[0]
 
 
 def estimate_request_input_cost(
@@ -1345,6 +1348,7 @@ def estimate_request_input_cost(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
+    team_id: str | None = None,
 ) -> float | None:
     """Cost of the request's input tokens alone.
 
@@ -1353,7 +1357,7 @@ def estimate_request_input_cost(
     cancelled in-flight request has already incurred. A cancelled reservation is
     reconciled to this instead of being refunded to zero.
     """
-    return _bound(request_body, route, llm_router, input_token_counts, path_params)[1]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, team_id)[1]
 
 
 _GroupRates = TypedDict(
@@ -1419,14 +1423,16 @@ def _bound(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None,
     path_params: Mapping[str, object] | None,
+    team_id: str | None,
 ) -> tuple[float | None, float | None]:
     """The budget hold and the input cost floor, priced by the Rust pricing core's ``bound``. Every cost shape of every
     requested model is held against and the highest wins."""
     models: Final = _get_request_models(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
+    priced: Final = tuple(_priced_groups(models, llm_router, team_id))
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
-    per_model: Final = tuple(_model_shapes(model, llm_router) for model in models)
+    per_model: Final = tuple(_model_shapes(group, llm_router) for _, group in priced)
     offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
     document: Final = _BoundDocument(
         models=tuple(
@@ -1435,11 +1441,28 @@ def _bound(
                 **_output_caps(body, route, shapes.serving, llm_router),
                 shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes),
             )
-            for model, shapes, offset in zip(models, per_model, offsets)
+            for (model, _), shapes, offset in zip(priced, per_model, offsets)
         ),
         request=_request_caps(body, route),
     )
     return model_cost_inputs.bound(document, tuple(chain.from_iterable(shapes.rows for shapes in per_model)))
+
+
+def _priced_groups(models: Sequence[str], llm_router: Router | None, team_id: str | None) -> Iterator[tuple[str, str]]:
+    """Each requested model with every router group it is priced at. A team's model is held under the internal
+    group name each of its deployments has, since routing sends the team's public name only to those deployments."""
+    for model in models:
+        yield from ((model, group) for group in _team_model_groups(model, llm_router, team_id) or (model,))
+
+
+def _team_model_groups(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
+    if llm_router is None or team_id is None:
+        return ()
+    registry: Final = llm_router.registry()
+    if (team_id, model) not in registry.index("team_model"):
+        return ()
+    deployments: Final = registry.deployments(model, source="all", team_id=team_id)
+    return tuple(dict.fromkeys(deployment["model_name"] for deployment in deployments))
 
 
 def max_cost_for_cost_info(

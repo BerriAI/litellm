@@ -521,12 +521,14 @@ def test_deployment_pricing_update_invalidates_cached_estimate() -> None:
     assert math.isclose(after, before * 1000)
 
 
-def _priced_group(model_name: str, cost_per_token: float) -> dict[str, object]:
+def _priced_group(model_name: str, cost_per_token: float, team_id: str | None = None) -> dict[str, object]:
     return Deployment(
-        model_name=model_name,
+        model_name=f"model_name_{team_id}_{cost_per_token}" if team_id else model_name,
         litellm_params=LiteLLM_Params(model="dashscope/qwen3-max", api_key="sk-fake"),
         model_info=ModelInfo(
-            id=model_name,
+            id=f"{team_id}-{cost_per_token}" if team_id else model_name,
+            team_id=team_id,
+            team_public_model_name=model_name if team_id else None,
             max_output_tokens=1000,
             tiered_pricing=[
                 {"input_cost_per_token": cost_per_token, "output_cost_per_token": cost_per_token, "range": [0, 128000]}
@@ -553,6 +555,72 @@ def test_google_route_reserves_on_the_model_its_path_param_selects(monkeypatch: 
     assert url_model_cost is not None and cheap_cost is not None
     assert path_param_cost == cheap_cost
     assert math.isclose(url_model_cost, cheap_cost * 1000)
+
+
+TEAM_MODEL_BODY: Final = {"model": "team-flash", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 10}
+
+
+async def _reserve_for_team_key(router: Router, team_id: str | None) -> dict[str, object] | None:
+    return await reserve_budget_for_request(
+        request_body=TEAM_MODEL_BODY,
+        route="/chat/completions",
+        llm_router=router,
+        valid_token=UserAPIKeyAuth(token=f"team-key-{team_id}", team_id=team_id, max_budget=10000, spend=0.0),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_prices", [(1e-03,), (1e-06, 1e-03), (1e-03, 1e-06)])
+async def test_team_key_holds_its_team_model_public_name_at_the_team_deployment_price(
+    spend_counter_store, team_prices: tuple[float, ...]
+) -> None:
+    team_router: Final = Router(
+        model_list=[_priced_group("team-flash", price, team_id="team-a") for price in team_prices]
+    )
+    reference_router: Final = Router(model_list=[_priced_group("reference-flash", 1e-03)])
+    expected: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "reference-flash"},
+        route="/chat/completions",
+        llm_router=reference_router,
+    )
+
+    own_team: Final = await _reserve_for_team_key(team_router, "team-a")
+    other_team: Final = await _reserve_for_team_key(team_router, "team-b")
+
+    assert expected is not None and own_team is not None
+    assert own_team["reserved_cost"] == pytest.approx(expected)
+    assert other_team is None
+
+
+@pytest.mark.parametrize(("team_id", "price_ratio"), [("team-a", 1000), ("team-b", 1), (None, 1)])
+def test_team_model_that_shares_a_global_name_holds_the_callers_own_deployment_price(
+    team_id: str | None, price_ratio: int
+) -> None:
+    router: Final = Router(
+        model_list=[_priced_group("team-flash", 1e-06), _priced_group("team-flash", 1e-03, team_id="team-a")]
+    )
+    global_price: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router
+    )
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router, team_id=team_id
+    )
+    floor: Final = estimate_request_input_cost(
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router, team_id=team_id
+    )
+    global_floor: Final = estimate_request_input_cost(
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router
+    )
+
+    assert global_price is not None and reserved is not None and floor is not None and global_floor is not None
+    assert math.isclose(reserved, global_price * price_ratio)
+    assert math.isclose(floor, global_floor * price_ratio)
 
 
 @pytest.mark.asyncio
