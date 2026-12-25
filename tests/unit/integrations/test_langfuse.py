@@ -2962,3 +2962,27 @@ def test_langfuse_logging_without_request_response(monkeypatch: pytest.MonkeyPat
         "tool_calls": None,
         "provider_specific_fields": None,
     }
+
+
+def test_log_event_on_langfuse_logs_exception_occurred() -> None:
+    from litellm._logging import verbose_logger
+
+    logger, _ = _steering_logger()
+    records: Final[list[str]] = []
+
+    class _RecordHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(self.format(record))
+
+    handler: Final = _RecordHandler()
+    verbose_logger.addHandler(handler)
+    try:
+        result: Final = logger.log_event_on_langfuse(kwargs={"litellm_params": None}, response_obj=None)
+    finally:
+        verbose_logger.removeHandler(handler)
+
+    assert result["trace_id"] is None
+    assert result["generation_id"] is None
+    joined: Final = "\n".join(records)
+    assert "Langfuse Layer Error(): Exception occurred -" in joined
+    assert "Exception occured" not in joined

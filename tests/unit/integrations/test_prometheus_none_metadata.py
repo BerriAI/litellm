@@ -7,11 +7,14 @@ in set_llm_deployment_success_metrics.
 """
 
 from datetime import datetime
+import logging
+from typing import Final
 
 import pytest
 from prometheus_client import REGISTRY
 
 
+from litellm._logging import verbose_logger
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.types.integrations.prometheus import UserAPIKeyLabelValues
 
@@ -171,3 +174,63 @@ class TestNoneMetadataHandling:
             enum_values=enum_values,
             output_tokens=10.0,
         )
+
+
+def _attach_log_collector() -> tuple[logging.Handler, list[str]]:
+    records: Final[list[str]] = []
+
+    class _RecordHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(self.format(record))
+
+    handler: Final = _RecordHandler()
+    verbose_logger.addHandler(handler)
+    return handler, records
+
+
+@pytest.mark.asyncio
+async def test_async_log_failure_event_logs_exception_occurred(prometheus_logger: PrometheusLogger) -> None:
+    handler, records = _attach_log_collector()
+    try:
+        await prometheus_logger.async_log_failure_event(
+            kwargs={
+                "model": "gpt-4o",
+                "litellm_params": {},
+                "standard_logging_object": {
+                    "metadata": {
+                        "user_api_key_user_id": "u1",
+                        "user_api_key_hash": "k1",
+                        "user_api_key_alias": "a1",
+                        "user_api_key_team_id": "t1",
+                        "user_api_key_team_alias": "ta1",
+                    },
+                    "zero_cost_diagnostic": {},
+                },
+            },
+            response_obj=None,
+            start_time=datetime(2026, 1, 1, 0, 0, 0),
+            end_time=datetime(2026, 1, 1, 0, 0, 1),
+        )
+    finally:
+        verbose_logger.removeHandler(handler)
+
+    joined: Final = "\n".join(records)
+    assert "prometheus Layer Error(): Exception occurred -" in joined
+    assert "Exception occured" not in joined
+
+
+@pytest.mark.asyncio
+async def test_async_post_call_failure_hook_logs_exception_occurred(prometheus_logger: PrometheusLogger) -> None:
+    handler, records = _attach_log_collector()
+    try:
+        await prometheus_logger.async_post_call_failure_hook(
+            request_data={"model": "gpt-4o"},
+            original_exception=RuntimeError("boom"),
+            user_api_key_dict=None,  # type: ignore[arg-type]
+        )
+    finally:
+        verbose_logger.removeHandler(handler)
+
+    joined: Final = "\n".join(records)
+    assert "prometheus Layer Error(): Exception occurred -" in joined
+    assert "Exception occured" not in joined
