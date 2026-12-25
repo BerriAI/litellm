@@ -649,8 +649,11 @@ async def test_spend_logs_ui_group_by_session_paginates_sessions(monkeypatch):
     assert (
         f"ORDER BY {group_key}, (call_type = 'asend_message') DESC, "
         "CASE WHEN call_type = 'asend_message' THEN \"endTime\" END DESC NULLS LAST, "
-        "call_type IN ('call_mcp_tool', 'list_mcp_tools'), \"startTime\" DESC"
-    ) in rep_sql, "the session representative must prefer the final agent outcome, then the newest non-MCP call"
+        "call_type IN ('call_mcp_tool', 'list_mcp_tools'), "
+        "COALESCE(metadata->>'internal_call_origin', '') <> '', \"startTime\" DESC"
+    ) in rep_sql, (
+        "the session representative must prefer the final agent outcome, then the newest non-MCP call the caller sent"
+    )
     assert "COUNT(*) OVER ()" not in rep_sql
 
     assert [row["request_id"] for row in response["data"]] == ["req-1", "req-2"]

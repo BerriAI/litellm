@@ -8193,7 +8193,8 @@ async def test_ui_view_spend_logs_group_by_session_first_page(client, monkeypatc
         rep_call: Final = emitted[1]
         assert f"DISTINCT ON ({SESSION_GROUP_KEY_SQL})" in rep_call[0]
         assert (
-            f"ORDER BY {SESSION_GROUP_KEY_SQL}, " + spend_management_endpoints.SESSION_REPRESENTATIVE_ORDER_SQL
+            f"ORDER BY {SESSION_GROUP_KEY_SQL}, "
+            + spend_management_endpoints.CALLER_FIRST_SESSION_REPRESENTATIVE_ORDER_SQL
         ) in rep_call[0]
         assert rep_call[-2] == ["sess-1", "req-solo"]
         assert rep_call[-1] == ["hashed-key", "hashed-key"]
