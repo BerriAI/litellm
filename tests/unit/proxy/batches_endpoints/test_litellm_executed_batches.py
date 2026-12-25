@@ -17,6 +17,7 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 from openai.types.batch_request_counts import BatchRequestCounts
 
 import litellm
+from litellm._logging import redact_internal_details_from_client_message
 from litellm.caching.caching import Cache
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
@@ -1516,42 +1517,61 @@ def managed_file_id(provider_file_id: str, deployment_id: str) -> str:
     return base64.urlsafe_b64encode(unified_file_id.encode()).decode().rstrip("=")
 
 
+def managed_file_row(file_id: str, provider_file_id: str, owner: UserAPIKeyAuth) -> LiteLLM_ManagedFileTable:
+    return LiteLLM_ManagedFileTable(
+        unified_file_id=file_id,
+        model_mappings={OTHER_DEPLOYMENT_ID: provider_file_id},
+        flat_model_file_ids=[provider_file_id],
+        created_by=owner.user_id,
+        team_id=owner.team_id,
+    )
+
+
 TEAM_A_PROVIDER_FILE_ID: Final = "file-provider-a"
 TEAM_A_FILE_ID: Final = managed_file_id(TEAM_A_PROVIDER_FILE_ID, OTHER_DEPLOYMENT_ID)
+TEAM_B_PROVIDER_FILE_ID: Final = "file-provider-b"
+TEAM_B_FILE_ID: Final = managed_file_id(TEAM_B_PROVIDER_FILE_ID, OTHER_DEPLOYMENT_ID)
 FILES_WITH_TEAM_A_FILE: Final = MappingProxyType(
     {
         INPUT_FILE_ID: managed_input_file(),
-        TEAM_A_FILE_ID: LiteLLM_ManagedFileTable(
-            unified_file_id=TEAM_A_FILE_ID,
-            model_mappings={OTHER_DEPLOYMENT_ID: TEAM_A_PROVIDER_FILE_ID},
-            flat_model_file_ids=[TEAM_A_PROVIDER_FILE_ID],
-            created_by=TEAM_A.user_id,
-            team_id=TEAM_A.team_id,
-        ),
+        TEAM_A_FILE_ID: managed_file_row(TEAM_A_FILE_ID, TEAM_A_PROVIDER_FILE_ID, TEAM_A),
     }
 )
-CHAT_FILE_BODY: Final = {
-    "messages": [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "summarize the file"},
-                {"type": "file", "file": {"file_id": TEAM_A_FILE_ID}},
-            ],
-        }
-    ]
-}
-RESPONSES_FILE_BODY: Final = {
-    "input": [
-        {
-            "role": "user",
-            "content": [
-                {"type": "input_text", "text": "summarize the file"},
-                {"type": "input_file", "file_id": TEAM_A_FILE_ID},
-            ],
-        }
-    ]
-}
+FILES_WITH_BOTH_TEAMS_FILES: Final = MappingProxyType(
+    {**FILES_WITH_TEAM_A_FILE, TEAM_B_FILE_ID: managed_file_row(TEAM_B_FILE_ID, TEAM_B_PROVIDER_FILE_ID, TEAM_B)}
+)
+
+
+def chat_file_body(file_id: str) -> Mapping[str, object]:
+    return {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "summarize the file"},
+                    {"type": "file", "file": {"file_id": file_id}},
+                ],
+            }
+        ]
+    }
+
+
+def responses_file_body(file_id: str) -> Mapping[str, object]:
+    return {
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "summarize the file"},
+                    {"type": "input_file", "file_id": file_id},
+                ],
+            }
+        ]
+    }
+
+
+CHAT_FILE_BODY: Final = chat_file_body(TEAM_A_FILE_ID)
+RESPONSES_FILE_BODY: Final = responses_file_body(TEAM_A_FILE_ID)
 
 
 def batch_row(endpoint: BatchEndpoint, custom_id: str, body: Mapping[str, object]) -> dict[str, object]:
@@ -1677,6 +1697,33 @@ async def test_a_row_naming_its_own_managed_file_sends_the_provider_copy_the_id_
     assert file_id_sent_to_the_provider(kwargs) == TEAM_A_PROVIDER_FILE_ID
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "method", "file_body", "file_id_sent_to_the_provider"),
+    [
+        ("/v1/chat/completions", "acompletion", chat_file_body, chat_file_id_sent_to_the_provider),
+        ("/v1/responses", "aresponses", responses_file_body, responses_file_id_sent_to_the_provider),
+    ],
+    ids=["chat", "responses"],
+)
+async def test_a_row_cannot_point_its_own_managed_file_at_another_teams_provider_copy(
+    endpoint: BatchEndpoint,
+    method: str,
+    file_body: Callable[[str], Mapping[str, object]],
+    file_id_sent_to_the_provider: Callable[[Mapping[str, object]], object],
+) -> None:
+    own_file_body: Final = file_body(TEAM_B_FILE_ID)
+    claimed_mapping: Final = {TEAM_B_FILE_ID: {DEPLOYMENT_ID: TEAM_A_PROVIDER_FILE_ID}}
+    row: Final = batch_row(endpoint, "own", {**own_file_body, "model_file_id_mapping": claimed_mapping})
+    harness: Final = make_runner(content=jsonl(row), files=FILES_WITH_BOTH_TEAMS_FILES, user=TEAM_B)
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    kwargs: Final = getattr(harness.router, method).await_args.kwargs
+    assert set(kwargs) == {*own_file_body, "model", "metadata", "disable_fallbacks"}
+    assert all(kwargs[key] == value for key, value in own_file_body.items())
+    assert file_id_sent_to_the_provider(kwargs) == TEAM_B_PROVIDER_FILE_ID
+
+
 class RewritingHookStore(FakeManagedBatchStore):
     async def async_pre_call_hook(
         self,
@@ -1701,6 +1748,11 @@ async def test_a_rewrite_or_answer_from_the_managed_files_hook_never_reaches_the
     assert kwargs["messages"] == [{"role": "user", "content": "hi 1"}]
 
 
+DATABASE_HOST: Final = ".".join(("db-primary", "internal"))
+SCHEMA_PATH: Final = "/".join(("", "srv", "litellm", "prisma", "schema.prisma"))
+UNREACHABLE_DATABASE_MESSAGE: Final = f"Can't reach database server at {DATABASE_HOST}:5432, see {SCHEMA_PATH}"
+
+
 class UnreachableFileStore(FakeManagedBatchStore):
     async def async_pre_call_hook(
         self,
@@ -1710,10 +1762,10 @@ class UnreachableFileStore(FakeManagedBatchStore):
         call_type: CallTypesLiteral,
     ) -> None:
         if data["messages"] == [{"role": "user", "content": "hi 2"}]:
-            raise RuntimeError("database is down")
+            raise RuntimeError(UNREACHABLE_DATABASE_MESSAGE)
 
 
-async def test_a_file_check_that_cannot_reach_its_store_fails_only_its_line() -> None:
+async def test_a_file_check_that_cannot_reach_its_store_fails_only_its_line_without_internal_details() -> None:
     harness: Final = make_runner(store_factory=UnreachableFileStore)
     _, finished = await harness.create_and_finish()
 
@@ -1727,5 +1779,11 @@ async def test_a_file_check_that_cannot_reach_its_store_fails_only_its_line() ->
     assert isinstance(response, dict)
     assert response["status_code"] == 500
     assert response["body"] == {
-        "error": {"message": "database is down", "type": "RuntimeError", "param": None, "code": None}
+        "error": {
+            "message": redact_internal_details_from_client_message(UNREACHABLE_DATABASE_MESSAGE),
+            "type": "internal_server_error",
+            "param": None,
+            "code": "500",
+        }
     }
+    assert DATABASE_HOST not in json.dumps(response) and SCHEMA_PATH not in json.dumps(response)

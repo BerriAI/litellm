@@ -18,12 +18,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, LITELLM_EXECUTED_BATCH_CONCURRENCY
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, without
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -126,11 +126,12 @@ class BatchInputLine(LiteLLMBaseModel):
     body: Mapping[str, object]
 
 
-def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, object]:
+def _without_proxy_owned_fields(body: Mapping[str, object]) -> Mapping[str, object]:
+    caller_fields: Final = without(body, "model_file_id_mapping")
     claimed: Final = as_str_mapping(body.get("litellm_metadata"))
     if claimed is None:
-        return body
-    return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+        return caller_fields
+    return {**caller_fields, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
 
 
 @dataclass(frozen=True, slots=True)
@@ -695,7 +696,7 @@ class LiteLLMExecutedBatchRunner:
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object] | ProxyException:
         params: Final = MappingProxyType(
             {
-                **_without_proxy_owned_metadata(line.body),
+                **_without_proxy_owned_fields(line.body),
                 "model": run.model,
                 "metadata": self._row_metadata(run),
                 "disable_fallbacks": True,
@@ -716,6 +717,8 @@ class LiteLLMExecutedBatchRunner:
             )
         except StarletteHTTPException as e:
             return proxy_exception_from_http_exception(e, {})
+        except Exception as e:  # noqa: BLE001  # a check that cannot finish fails only its own line
+            return batch_error(500, redact_internal_details_from_client_message(str(e)))
         return None
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:
