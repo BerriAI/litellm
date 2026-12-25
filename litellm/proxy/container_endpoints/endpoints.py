@@ -1,8 +1,10 @@
 #### Container Endpoints #####
 
+from collections.abc import Mapping
 from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import *
@@ -11,6 +13,7 @@ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessin
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
+    safe_get_request_headers,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_endpoint_utils import (
@@ -26,8 +29,10 @@ from litellm.proxy.container_endpoints.ownership import (
     record_container_owner,
     require_container_owner_scope,
 )
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
 router: Final = APIRouter()
+_GENERAL_SETTINGS: Final = TypeAdapter(Mapping[str, object])
 
 
 @router.post(
@@ -92,7 +97,13 @@ async def create_container(
         version,
     )
 
-    require_container_owner_scope(user_api_key_dict)
+    require_container_owner_scope(
+        LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+            _GENERAL_SETTINGS.validate_python(general_settings),
+            user_api_key_dict.model_copy(),
+            safe_get_request_headers(request),
+        )
+    )
 
     # Read request body
     data: Final = await read_request_body(request=request)

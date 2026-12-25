@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -175,3 +176,65 @@ def test_create_container_sends_a_key_only_caller_upstream_and_records_the_key_a
     assert response.json()["id"] == "cntr_created"
     processor_cls.assert_called_once()
     assert table.create.await_args.kwargs["data"]["created_by"] == "key:hashed-key"
+
+
+def _proxy_server_with_user_header_mapping() -> SimpleNamespace:
+    return SimpleNamespace(
+        **{
+            **vars(PROXY_SERVER_STUB),
+            "general_settings": {
+                "user_header_mappings": [{"header_name": "X-OpenWebUI-User-Email", "litellm_user_role": "internal_user"}]
+            },
+        }
+    )
+
+
+def test_create_container_records_the_mapped_header_user_for_a_caller_with_no_identity_of_its_own(monkeypatch):
+    proxy_server = _proxy_server_with_user_header_mapping()
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy_server)
+    table = AsyncMock()
+    table.find_unique.return_value = None
+    monkeypatch.setattr(
+        ownership,
+        "_get_prisma_client",
+        AsyncMock(return_value=SimpleNamespace(db=SimpleNamespace(litellm_managedobjecttable=table))),
+    )
+
+    user_ids_reaching_pre_call: Final[list[str | None]] = []  # mutable-ok: records what the pipeline received
+
+    async def provider_create_after_pre_call_attribution(**kwargs):
+        user_ids_reaching_pre_call.append(kwargs["user_api_key_dict"].user_id)
+        endpoints.LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+            proxy_server.general_settings, kwargs["user_api_key_dict"], kwargs["request"].headers
+        )
+        return _container("cntr_header_user")
+
+    provider_create = AsyncMock(side_effect=provider_create_after_pre_call_attribution)
+    monkeypatch.setattr(
+        endpoints,
+        "ProxyBaseLLMRequestProcessing",
+        MagicMock(return_value=SimpleNamespace(base_process_llm_request=provider_create)),
+    )
+
+    response = _client(UserAPIKeyAuth()).post(
+        "/v1/containers", json={"name": "mapped"}, headers={"X-OpenWebUI-User-Email": "dev@example.com"}
+    )
+
+    assert response.status_code == 200
+    assert user_ids_reaching_pre_call == [None]
+    assert table.create.await_args.kwargs["data"]["created_by"] == "dev@example.com"
+
+
+def test_create_container_refuses_a_caller_with_no_identity_when_the_mapped_user_header_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", _proxy_server_with_user_header_mapping())
+    provider_create = AsyncMock(return_value=_container("cntr_unowned"))
+    monkeypatch.setattr(
+        endpoints,
+        "ProxyBaseLLMRequestProcessing",
+        MagicMock(return_value=SimpleNamespace(base_process_llm_request=provider_create)),
+    )
+
+    response = _client(UserAPIKeyAuth()).post("/v1/containers", json={"name": "unmapped"})
+
+    assert response.status_code == 403
+    provider_create.assert_not_awaited()
