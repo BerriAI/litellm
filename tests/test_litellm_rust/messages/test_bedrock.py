@@ -782,64 +782,51 @@ async def test_bedrock_invoke_profile_arn_on_a_deployment_with_a_pricing_provide
     assert_served_natively(server, count=3)
 
 
-async def _ask(
-    surface: str, where: str, server: RecordingServer, python_served: RecordingServer, **deployment: object
-) -> None:
-    stream: Final = surface == "messages-stream"
-    chat: Final = {"api_base": python_served.base_url, **AWS, **deployment}
-    match (surface, where):
-        case ("chat", "router"):
-            router: Final = litellm.Router(model_list=[{"model_name": "profile", "litellm_params": chat}])
-            await router.acompletion(model="profile", messages=[{"role": "user", "content": "hi"}])
-        case ("chat", _):
-            await litellm.acompletion(messages=[{"role": "user", "content": "hi"}], **chat)
-        case (_, "router"):
-            await _answer_through_router(server, stream, {}, **deployment)
-        case _:
-            await _answer(server, stream, **deployment)
+async def _ask(stream: bool, where: str, server: RecordingServer, **deployment: object) -> None:
+    if where == "router":
+        await _answer_through_router(server, stream, {}, **deployment)
+    else:
+        await _answer(server, stream, **deployment)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surface", ("chat", "messages", "messages-stream"))
+@pytest.mark.parametrize("stream", (False, True), ids=("invoke", "stream"))
 @pytest.mark.parametrize("where", ("call", "named-credential", "router"))
 async def test_bedrock_profile_arn_given_as_the_model_id_is_priced_as_the_model_the_profile_runs(
-    server: RecordingServer, surface: str, where: str
+    server: RecordingServer, stream: bool, where: str
 ) -> None:
-    server.default_response = _answered(surface == "messages-stream")
-    server.expected_requests = 0 if surface == "chat" else 2
+    server.default_response = _answered(stream)
+    server.expected_requests = 2
     arn: Final = _fresh_profile_arn()
     billing: Final = _Billing()
     model_id: Final = {"model_id": arn}
 
     with (
         recording_service() as control_plane,
-        recording_service() as python_served,
         rebound(litellm, "credential_list", _named({**AWS, **model_id})),
         rebound(litellm, "callbacks", [billing]),
     ):
         control_plane.expected_requests = None
         control_plane.default_response = _profile_running(_PROFILE_MODEL)
-        python_served.expected_requests = 2 if surface == "chat" else 0
-        python_served.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
         await _ask(
-            surface,
+            stream,
             where,
             server,
-            python_served,
             model=f"bedrock/invoke/anthropic/my-claude-{uuid.uuid4().hex}",
             aws_bedrock_control_plane_endpoint=control_plane.base_url,
             **({"litellm_credential_name": "bedrock-deployment"} if where == "named-credential" else model_id),
         )
-        await _ask(surface, "call", server, python_served, model=f"bedrock/invoke/{_PROFILE_MODEL}")
+        await _ask(stream, "call", server, model=f"bedrock/invoke/{_PROFILE_MODEL}")
         await billing.wait_for(2)
         lookups: Final = [sent.path for sent in control_plane.requests]
-        invoked: Final = [sent.path for sent in (python_served if surface == "chat" else server).requests]
+        invoked: Final = [sent.path for sent in server.requests]
 
     by_arn_cost, by_model_id_cost = (float(str(billed["response_cost"])) for billed in billing.billed)
     assert by_model_id_cost > 0
     assert math.isclose(by_arn_cost, by_model_id_cost)
     assert lookups == [f"/inference-profiles/{quote(arn, safe='')}"]
     assert invoked[0].startswith(f"/model/{quote(arn, safe='')}/invoke")
+    assert_served_natively(server, count=2)
 
 
 @pytest.mark.asyncio
@@ -1052,38 +1039,24 @@ async def test_bedrock_invoke_fallback_sharing_the_proxys_logger_costs_what_its_
 
 
 _ROW_RATES: Final = {"input_cost_per_token": 1e-03, "output_cost_per_token": 2e-03}
-_CONVERSE_RESPONSE: Final = {
-    "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
-    "stopReason": "end_turn",
-    "usage": {"inputTokens": 5, "outputTokens": 4, "totalTokens": 9},
-    "metrics": {"latencyMs": 1},
-}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("route", "key", "surface", "given_as"),
+    ("key", "stream", "given_as"),
     (
-        *(
-            ("invoke/anthropic/", key, surface, given_as)
-            for key, surface, given_as in itertools.product(
-                ("{arn}", "bedrock/{arn}", "bedrock/converse/{arn}"),
-                ("chat", "messages", "messages-stream"),
-                ("model", "model_id"),
-            )
-        ),
-        *(("invoke/anthropic/", "{model}", surface, "model_id") for surface in ("chat", "messages", "messages-stream")),
-        ("nova/", "bedrock/{arn}", "chat", "model"),
+        *itertools.product(("{arn}", "bedrock/{arn}", "bedrock/converse/{arn}"), (False, True), ("model", "model_id")),
+        *(("{model}", stream, "model_id") for stream in (False, True)),
     ),
 )
 async def test_bedrock_profile_arn_costs_the_cost_map_row_that_spares_it_the_lookup(
-    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, route: str, key: str, surface: str, given_as: str
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, key: str, stream: bool, given_as: str
 ) -> None:
     arn: Final = _fresh_profile_arn()
     named: Final = (
-        {"model": f"bedrock/{route}{arn}"}
+        {"model": f"bedrock/invoke/anthropic/{arn}"}
         if given_as == "model"
-        else {"model": f"bedrock/{route}my-claude-{uuid.uuid4().hex}", "model_id": arn}
+        else {"model": f"bedrock/invoke/anthropic/my-claude-{uuid.uuid4().hex}", "model_id": arn}
     )
     monkeypatch.setitem(
         litellm.model_cost,
@@ -1091,28 +1064,16 @@ async def test_bedrock_profile_arn_costs_the_cost_map_row_that_spares_it_the_loo
         {**_ROW_RATES, "litellm_provider": "bedrock", "mode": "chat"},
     )
     model_cost_table.changed_in_place()
-    stream: Final = surface == "messages-stream"
     server.default_response = _answered(stream)
-    server.expected_requests = 0 if surface == "chat" else 1
+    server.expected_requests = 1
     billing: Final = _Billing()
 
     with (
         recording_service() as control_plane,
-        recording_service() as python_served,
         rebound(litellm, "callbacks", [billing]),
     ):
         control_plane.expected_requests = 0
-        python_served.expected_requests = 1 if surface == "chat" else 0
-        python_served.default_response = ResponseSpec(
-            body=MESSAGES_RESPONSE if route.startswith("invoke") else _CONVERSE_RESPONSE
-        )
-        deployment: Final = {**named, "aws_bedrock_control_plane_endpoint": control_plane.base_url}
-        if surface == "chat":
-            await litellm.acompletion(
-                messages=[{"role": "user", "content": "hi"}], api_base=python_served.base_url, **AWS, **deployment
-            )
-        else:
-            await _answer(server, stream, **deployment)
+        await _answer(server, stream, **named, aws_bedrock_control_plane_endpoint=control_plane.base_url)
         await billing.wait_for(1)
 
     [billed] = billing.billed
@@ -1122,6 +1083,7 @@ async def test_bedrock_profile_arn_costs_the_cost_map_row_that_spares_it_the_loo
         int(str(usage["input_tokens"])) * _ROW_RATES["input_cost_per_token"]
         + int(str(usage["output_tokens"])) * _ROW_RATES["output_cost_per_token"],
     )
+    assert_served_natively(server, count=1)
 
 
 @pytest.mark.asyncio

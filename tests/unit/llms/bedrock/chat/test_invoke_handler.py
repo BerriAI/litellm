@@ -48,7 +48,8 @@ from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.types.llms.bedrock import BedrockInvokeNovaRequest
-from litellm.types.utils import ModelResponseStream
+from litellm.litellm_core_utils import model_cost_table
+from litellm.types.utils import CredentialItem, ModelResponseStream
 from tests.unit.llms.bedrock.slow_upstream import (
     STREAM_TIMEOUT_SECONDS,
     slow_upstream_answer,
@@ -4030,6 +4031,97 @@ def test_an_uplift_a_failed_attempt_left_on_a_reused_logger_leaves_an_applicatio
         _model_id_cost("bedrock/converse/{}", _PROFILE_MODEL)
     )
     assert lookups == [f"/inference-profiles/{urllib.parse.quote(arn, safe='')}"]
+
+
+def _profile_arn_model_id_cost(where: str, arn: str, transport: httpx.MockTransport) -> object:
+    deployment: Final = _chat(f"bedrock/invoke/anthropic/my-claude-{uuid.uuid4().hex}")
+    match where:
+        case "call":
+            return _cost({**deployment, "model_id": arn}, transport, is_async=False)
+        case "named-credential":
+            return _cost({**deployment, "litellm_credential_name": "bedrock-deployment"}, transport, is_async=False)
+        case _:
+            router: Final = litellm.Router(
+                model_list=[{"model_name": "profile", "litellm_params": {"model": deployment["model"], "model_id": arn}}],
+                num_retries=0,
+            )
+            response: Final = router.completion(
+                client=HTTPHandler(client=httpx.Client(transport=transport)), **{**deployment, "model": "profile"}
+            )
+            assert _answer_text(response) == "hi"
+            return response._hidden_params["response_cost"]
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("where", ["call", "named-credential", "router"])
+def test_a_profile_arn_given_as_the_model_id_costs_what_its_model_costs_after_one_lookup(
+    where: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="bedrock-deployment", credential_values={"model_id": arn}, credential_info={})],
+    )
+
+    cost: Final = _profile_arn_model_id_cost(where, arn, transport)
+
+    model_id_cost: Final = _model_id_cost("bedrock/invoke/{}", _PROFILE_MODEL)
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert cost == pytest.approx(model_id_cost)
+    assert lookups == [f"/inference-profiles/{urllib.parse.quote(arn, safe='')}"]
+
+
+_ROW_RATES: Final = MappingProxyType({"input_cost_per_token": 1e-03, "output_cost_per_token": 2e-03})
+
+
+def _answering_any_model(
+    answer: bytes, lookups: list[str], aws: respx.MockRouter  # mutable-ok: lookups records each lookup made
+) -> httpx.MockTransport:
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/inference-profiles/"):
+            lookups.append(request.url.raw_path.decode())
+            return httpx.Response(500, json={"message": "no lookup expected"}, request=request)
+        return httpx.Response(200, content=answer, headers={"content-type": "application/json"}, request=request)
+
+    aws.get(path__startswith="/inference-profiles/").mock(side_effect=route)
+    return httpx.MockTransport(route)
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize(
+    ("route", "key", "given_as"),
+    (
+        *(
+            ("invoke/anthropic/", key, given_as)
+            for key, given_as in itertools.product(
+                ("{arn}", "bedrock/{arn}", "bedrock/converse/{arn}"), ("model", "model_id")
+            )
+        ),
+        ("invoke/anthropic/", "{model}", "model_id"),
+        ("nova/", "bedrock/{arn}", "model"),
+    ),
+)
+def test_a_profile_arn_chat_costs_the_cost_map_row_that_spares_it_the_lookup(
+    route: str, key: str, given_as: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model: Final = f"bedrock/{route}{arn}" if given_as == "model" else f"bedrock/{route}my-claude-{uuid.uuid4().hex}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        key.format(arn=arn, model=model),
+        {**_ROW_RATES, "litellm_provider": "bedrock", "mode": "chat"},
+    )
+    model_cost_table.changed_in_place()
+    lookups: Final[list[str]] = []  # mutable-ok: the transport records any lookup the test forbids
+    answer: Final = _CONVERSE_ANSWER if route == "nova/" else _CLAUDE_INVOKE_ANSWER
+    request: Final = {**_chat(model), **({"model_id": arn} if given_as == "model_id" else {})}
+
+    cost: Final = _cost(request, _answering_any_model(answer, lookups, respx_mock), is_async=False)
+
+    assert cost == pytest.approx(_ROW_RATES["input_cost_per_token"] + _ROW_RATES["output_cost_per_token"])
+    assert lookups == []
 
 
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")

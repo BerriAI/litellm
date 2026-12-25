@@ -84,6 +84,12 @@ def _bedrock_tool_search_tool(tool: Mapping[str, object]) -> Mapping[str, object
             return tool
 
 
+def _on_the_invoke_route_of(model: str, capability_model: str) -> str:
+    if capability_model.startswith("invoke/") or not model.startswith("invoke/"):
+        return capability_model
+    return f"invoke/{capability_model}"
+
+
 class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     """
     Reference:
@@ -261,7 +267,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             model, _LITELLM_PARAMS.validate_python(litellm_params).get("base_model")
         )
         _anthropic_request: Final = self._build_bedrock_anthropic_request_base(
-            model=capability_model,
+            model=_on_the_invoke_route_of(model, capability_model),
             messages=messages,
             optional_params=optional_params,
             litellm_params=litellm_params,
