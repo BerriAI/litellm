@@ -3729,6 +3729,20 @@ async def _forwarded_headers_for_credentialless_vertex_passthrough(
     return forwarded
 
 
+async def _vertex_credentials_unless_the_caller_brings_its_own(
+    request: Request, user_api_key_dict: UserAPIKeyAuth, vertex_project: str | None, vertex_location: str | None
+) -> VertexPassThroughCredentials | None:
+    try:
+        return passthrough_endpoint_router.get_vertex_credentials(project_id=vertex_project, location=vertex_location)
+    except UnloadedCredentialError:
+        caller_headers: Final = await caller_headers_without_litellm_secrets(
+            request, user_api_key_dict, _HEADERS_NEVER_FORWARDED_TO_VERTEX
+        )
+        if _VERTEX_UPSTREAM_CREDENTIAL_HEADERS.isdisjoint(caller_headers):
+            raise
+        return None
+
+
 async def anthropic_route_auth_header(request: Request, user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str] | None:
     try:
         credential: Final = passthrough_endpoint_router.get_credentials(
@@ -3987,9 +4001,8 @@ async def _relay_vertex_call(
                     request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY, resolved_deployment.model_name
                 )
 
-    vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
-        project_id=vertex_project,
-        location=vertex_location,
+    vertex_credentials: Final = await _vertex_credentials_unless_the_caller_brings_its_own(
+        request, user_api_key_dict, vertex_project, vertex_location
     )
 
     # Prepare authentication headers
@@ -5126,9 +5139,14 @@ def _resolve_vertex_live_target(
         project_id=vertex_project,
         location=vertex_location,
     )
-    if keyed is not None and keyed.vertex_project is not None:
+    configured: Final = keyed is not None and keyed.vertex_project is not None
+    from_deployments: Final = (
+        passthrough_endpoint_router.get_vertex_deployment_from_router(model=model)
+        if model is not None or not configured
+        else None
+    )
+    if keyed is not None and configured:
         return _ConfiguredVertexLiveTarget(credentials=keyed)
-    from_deployments: Final = passthrough_endpoint_router.get_vertex_deployment_from_router(model=model)
     if from_deployments is not None:
         deployment, credentials = from_deployments
         return _DeploymentVertexLiveTarget(credentials=credentials, deployment_params=deployment["litellm_params"])

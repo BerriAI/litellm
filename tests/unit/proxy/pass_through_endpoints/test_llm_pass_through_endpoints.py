@@ -5522,6 +5522,56 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
         assert forwarded is None, "a virtual key that authenticated via x-goog-api-key must be stripped, not forwarded"
         assert raised is not None and raised.status_code == 401
 
+    @staticmethod
+    def _a_pass_through_model_naming_a_missing_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(litellm, "credential_list", [])
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.llm_router",
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "gemini-pt",
+                        "litellm_params": {
+                            "model": "vertex_ai/gemini-2.5-flash",
+                            "use_in_pass_through": True,
+                            "litellm_credential_name": "vertex-cred-gone",
+                        },
+                    }
+                ]
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_byo_google_oauth_token_forwards_while_a_pass_through_model_names_a_missing_credential(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._a_pass_through_model_naming_a_missing_credential(monkeypatch)
+
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [
+                (b"x-litellm-api-key", self.VKEY.encode()),
+                (b"authorization", b"Bearer ya29.google-oauth-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("authorization") == "Bearer ya29.google-oauth-token"
+
+    @pytest.mark.asyncio
+    async def test_a_caller_without_its_own_google_credential_gets_the_missing_credential_named(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._a_pass_through_model_naming_a_missing_credential(monkeypatch)
+
+        with pytest.raises(UnloadedCredentialError, match="No credential named 'vertex-cred-gone' is loaded"):
+            await self._run(
+                monkeypatch,
+                [(b"x-litellm-api-key", self.VKEY.encode()), (b"content-type", b"application/json")],
+            )
+
     @pytest.mark.asyncio
     async def test_byo_google_oauth_token_still_forwards_without_virtual_key(self, monkeypatch):
         raised, forwarded = await self._run(
@@ -7398,6 +7448,53 @@ class TestVertexAILiveWebsocketPassthrough:
             "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
         )
         websocket.close.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_live_session_naming_a_model_whose_credential_is_missing_refuses_the_default_account(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.pass_through_endpoints import (
+            llm_passthrough_endpoints as passthrough_module,
+        )
+
+        llm_router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gemini-live",
+                    "litellm_params": {
+                        "model": "vertex_ai/gemini-live-2.5-flash",
+                        "use_in_pass_through": True,
+                        "litellm_credential_name": "vertex-cred-gone",
+                    },
+                }
+            ]
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+        monkeypatch.setattr(litellm, "credential_list", [])
+        monkeypatch.setattr(
+            passthrough_module.passthrough_endpoint_router,
+            "default_vertex_config",
+            VertexPassThroughCredentials(
+                vertex_project="proxy-default-proj", vertex_location="us-central1", vertex_credentials="{}"
+            ),
+        )
+        websocket: Final = self._websocket()
+        ensure_token: Final = AsyncMock(return_value=("token-abc", "proxy-default-proj"))
+        ws_passthrough: Final = AsyncMock()
+
+        with (
+            patch.object(passthrough_module.vertex_llm_base, "ensure_access_token_async", ensure_token),
+            patch.object(passthrough_module, "websocket_passthrough_request", ws_passthrough),
+        ):
+            await passthrough_module.vertex_ai_live_websocket_passthrough(
+                websocket=websocket, user_api_key_dict=UserAPIKeyAuth(), model="gemini-live"
+            )
+
+        close_kwargs: Final = websocket.close.await_args.kwargs
+        assert close_kwargs["code"] == 1008
+        assert close_kwargs["reason"] == "No credential named 'vertex-cred-gone' is loaded"
+        ensure_token.assert_not_awaited()
+        ws_passthrough.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("query", [{"model": "gemini-live"}, {}])
