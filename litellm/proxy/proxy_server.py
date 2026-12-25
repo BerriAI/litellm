@@ -623,6 +623,7 @@ from litellm.proxy.common_utils.callback_lifecycle import (
     setup_proxy_callbacks,
 )
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
+from litellm.proxy.common_utils.chat_stream_snapshot_fields import UnsentSnapshots, send_snapshots_on_finish
 from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_source
 from litellm.proxy.common_utils.codex_model_catalog import CodexCatalogRow, codex_catalog_rows, codex_model_list_body
 from litellm.proxy.common_utils.config_includes import resolve_include_file_path, resolve_includes
@@ -12227,6 +12228,7 @@ async def async_data_generator(
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
     provider_output_taken = False  # rebind-ok: set once the consumer took a provider chunk
+    unsent_snapshots = UnsentSnapshots()  # rebind-ok: provider fields held until their choice finishes
     try:
         error_message: str | None = None
         requested_model_from_client: Final = _get_client_requested_model_for_streaming(request_data=request_data)
@@ -12352,6 +12354,8 @@ async def async_data_generator(
             if error_state is not None:
                 error_state.observe_chunk(chunk)
             raw_passthrough = False
+            if isinstance(chunk, ModelResponseStream):
+                unsent_snapshots, chunk = send_snapshots_on_finish(unsent_snapshots, chunk)
             if isinstance(chunk, BaseModel):
                 chunk = _serialize_streaming_chunk(chunk)
             elif isinstance(chunk, bytes):

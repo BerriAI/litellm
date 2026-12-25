@@ -29,6 +29,8 @@ import pytest
 from fastapi import HTTPException, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from openai import APIError as OpenAIAPIError
+from openai.lib.streaming.chat import ChatCompletionStreamState
+from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, model_serializer
 
 import litellm
@@ -38,6 +40,10 @@ from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyRespons
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lago import LagoLogger
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.anthropic.chat.handler import ModelResponseIterator
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import create_response
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
@@ -1530,6 +1536,300 @@ async def test_async_data_generator_sse_frame_keeps_provider_fields_on_a_text_ch
     ]
 
     assert read_field(json.loads(_sse_text(out[0]).removeprefix("data: ").removesuffix("\n\n"))) == sent
+
+
+_PROVIDER_FIELDS_RESENT_WHOLE: Final = (
+    "web_search_results",
+    "web_search_calls",
+    "server_tool_calls",
+    "tool_results",
+    "code_interpreter_results",
+    "compaction_blocks",
+)
+_CLAUDE_MESSAGE_START: Final = {
+    "type": "message_start",
+    "message": {
+        "id": "msg_01Stream",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [],
+        "usage": {"input_tokens": 40, "output_tokens": 1},
+    },
+}
+_SEARCHES: Final = (
+    (
+        "srvtoolu_01Oscars",
+        "78th Academy Awards Best Picture",
+        ("https://example.com/oscars", "https://example.org/crash"),
+    ),
+    ("srvtoolu_01Haggis", "Paul Haggis films after 2006", ("https://example.com/haggis", "https://example.org/films")),
+)
+
+
+def _streamed_web_search(
+    index: int, tool_use_id: str, query: str, urls: tuple[str, ...]
+) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "server_tool_use", "id": tool_use_id, "name": "web_search", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "input_json_delta", "partial_json": json.dumps({"query": query})},
+        },
+        {"type": "content_block_stop", "index": index},
+        {
+            "type": "content_block_start",
+            "index": index + 1,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": tool_use_id,
+                "content": [
+                    {"type": "web_search_result", "url": url, "title": url, "encrypted_content": f"page-{url}"}
+                    for url in urls
+                ],
+            },
+        },
+        {"type": "content_block_stop", "index": index + 1},
+    )
+
+
+def _signed_thinking_and_cited_text(first_index: int, citation: dict[str, object]) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": first_index, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": first_index, "delta": {"type": "thinking_delta", "thinking": "Done."}},
+        {"type": "content_block_delta", "index": first_index, "delta": {"type": "signature_delta", "signature": "sig"}},
+        {"type": "content_block_stop", "index": first_index},
+        {"type": "content_block_start", "index": first_index + 1, "content_block": {"type": "text", "text": ""}},
+        {
+            "type": "content_block_delta",
+            "index": first_index + 1,
+            "delta": {"type": "text_delta", "text": "Crash won."},
+        },
+        {
+            "type": "content_block_delta",
+            "index": first_index + 1,
+            "delta": {"type": "citations_delta", "citation": citation},
+        },
+        {"type": "content_block_stop", "index": first_index + 1},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 90}},
+    )
+
+
+_WEB_SEARCH_TURN: Final = (
+    _CLAUDE_MESSAGE_START,
+    *_streamed_web_search(0, *_SEARCHES[0]),
+    *_streamed_web_search(2, *_SEARCHES[1]),
+    *_signed_thinking_and_cited_text(
+        4,
+        {
+            "type": "web_search_result_location",
+            "cited_text": "Crash won Best Picture.",
+            "url": "https://example.org/crash",
+            "title": "https://example.org/crash",
+            "encrypted_index": "cite-1",
+        },
+    ),
+)
+_CODE_EXECUTION_TURN: Final = (
+    _CLAUDE_MESSAGE_START,
+    {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {
+            "type": "server_tool_use",
+            "id": "srvtoolu_01Echo",
+            "name": "bash_code_execution",
+            "input": {},
+        },
+    },
+    {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "input_json_delta", "partial_json": '{"command": "echo hello"}'},
+    },
+    {"type": "content_block_stop", "index": 0},
+    {
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_01Echo",
+            "content": {"type": "bash_code_execution_result", "stdout": "hello\n", "stderr": "", "return_code": 0},
+        },
+    },
+    {"type": "content_block_stop", "index": 1},
+    {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "It printed hello."}},
+    {"type": "content_block_stop", "index": 2},
+    {
+        "type": "message_delta",
+        "delta": {
+            "stop_reason": "end_turn",
+            "container": {"id": "container_011Echo", "expires_at": "2026-12-25T03:00:00Z"},
+        },
+        "usage": {"output_tokens": 50},
+    },
+)
+_DOCUMENT_CITATION_TURN: Final = (
+    _CLAUDE_MESSAGE_START,
+    *_signed_thinking_and_cited_text(
+        0,
+        {
+            "type": "char_location",
+            "cited_text": "Crash won.",
+            "document_index": 0,
+            "document_title": "Oscars",
+            "start_char_index": 0,
+            "end_char_index": 10,
+        },
+    ),
+)
+
+
+def _claude_chunks(events: tuple[dict[str, object], ...]) -> list[ModelResponseStream]:
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    return [parser.chunk_parser(event) for event in events]
+
+
+async def _chunks_the_proxy_streams(events: tuple[dict[str, object], ...]) -> list[ModelResponseStream]:
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=_async_iter(_claude_chunks(events)),
+        model="claude-sonnet-5-5",
+        custom_llm_provider="anthropic",
+        logging_obj=LiteLLMLogging(
+            model="claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            call_type="acompletion",
+            start_time=datetime(2026, 12, 25, tzinfo=timezone.utc),
+            litellm_call_id="call-wrapped",
+            function_id="wrapped",
+        ),
+    )
+    streamed: Final[list[ModelResponseStream]] = []  # mutable-ok: collects until the finish chunk, then stops
+    async for chunk in wrapper:
+        streamed.append(chunk)
+        if chunk.choices and chunk.choices[0].finish_reason is not None:
+            return streamed
+    return streamed
+
+
+async def _chat_frames(monkeypatch: pytest.MonkeyPatch, chunks: list[ModelResponseStream]) -> list[str]:
+    _patch_logging_flags(monkeypatch)
+    return [
+        _sse_text(frame)
+        async for frame in async_data_generator(
+            response=_async_iter(chunks),
+            user_api_key_dict=_user_auth(),
+            request_data={"model": "claude-sonnet-5-5"},
+        )
+    ]
+
+
+def _collected_by_the_openai_sdk(frames: list[str]) -> dict[str, object]:
+    state: Final = ChatCompletionStreamState()
+    for frame in frames:
+        if frame != "data: [DONE]\n\n":
+            state.handle_chunk(
+                ChatCompletionChunk.model_construct(**json.loads(frame.removeprefix("data: ").removesuffix("\n\n")))
+            )
+    return state.get_final_completion().choices[0].message.model_dump(exclude_none=True, exclude={"parsed"})
+
+
+def _resent_whole_fields(fields: object) -> dict[str, object]:
+    as_json: Final = json.loads(json.dumps(fields, default=lambda value: value.model_dump(exclude_none=True)))
+    return {key: as_json[key] for key in _PROVIDER_FIELDS_RESENT_WHOLE if key in as_json}
+
+
+def _built_by_litellm(chunks: list[ModelResponseStream]) -> dict[str, object]:
+    built: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[{"role": "user", "content": "hi"}])
+    assert isinstance(built, ModelResponse)
+    return _resent_whole_fields(built.choices[0].message.provider_specific_fields)
+
+
+async def _streamed_chunks(events: tuple[dict[str, object], ...], wrapped: bool) -> list[ModelResponseStream]:
+    return await _chunks_the_proxy_streams(events) if wrapped else _claude_chunks(events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["parser-chunks", "stream-wrapper-chunks"])
+async def test_openai_sdk_collects_a_two_search_claude_turn_and_its_follow_up_replays_each_search(
+    monkeypatch: pytest.MonkeyPatch, wrapped: bool
+) -> None:
+    collected: Final = _collected_by_the_openai_sdk(
+        await _chat_frames(monkeypatch, await _streamed_chunks(_WEB_SEARCH_TURN, wrapped))
+    )
+
+    assert _resent_whole_fields(collected["provider_specific_fields"]) == _built_by_litellm(
+        _claude_chunks(_WEB_SEARCH_TURN)
+    )
+    replayed: Final = anthropic_messages_pt(
+        messages=[
+            {"role": "user", "content": "Who won Best Picture in 2006, and what did its director make next?"},
+            {**collected, "role": "assistant"},
+            {"role": "user", "content": "Summarize that in one sentence."},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+    server_blocks: Final = [
+        (block["type"], block.get("id") or block.get("tool_use_id"))
+        for block in replayed[1]["content"]
+        if block["type"] in ("server_tool_use", "web_search_tool_result")
+    ]
+    assert server_blocks == [
+        ("server_tool_use", "srvtoolu_01Oscars"),
+        ("web_search_tool_result", "srvtoolu_01Oscars"),
+        ("server_tool_use", "srvtoolu_01Haggis"),
+        ("web_search_tool_result", "srvtoolu_01Haggis"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["parser-chunks", "stream-wrapper-chunks"])
+async def test_openai_sdk_collects_code_execution_results_with_the_container_claude_sends_last(
+    monkeypatch: pytest.MonkeyPatch, wrapped: bool
+) -> None:
+    collected: Final = _resent_whole_fields(
+        _collected_by_the_openai_sdk(
+            await _chat_frames(monkeypatch, await _streamed_chunks(_CODE_EXECUTION_TURN, wrapped))
+        )["provider_specific_fields"]
+    )
+
+    assert collected == _built_by_litellm(_claude_chunks(_CODE_EXECUTION_TURN))
+    assert [result["container_id"] for result in collected["code_interpreter_results"]] == ["container_011Echo"]
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_leaves_the_chunks_it_streamed_as_litellm_built_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    streamed: Final = _claude_chunks(_WEB_SEARCH_TURN)
+    untouched: Final = _claude_chunks(_WEB_SEARCH_TURN)
+
+    await _chat_frames(monkeypatch, streamed)
+
+    assert [[choice.model_dump() for choice in chunk.choices] for chunk in streamed] == [
+        [choice.model_dump() for choice in chunk.choices] for chunk in untouched
+    ]
+    assert _built_by_litellm(streamed) == _built_by_litellm(untouched)
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_without_resent_provider_fields_sends_each_chunk_as_serialized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks: Final = _claude_chunks(_DOCUMENT_CITATION_TURN)
+
+    frames: Final = await _chat_frames(monkeypatch, chunks)
+
+    assert frames == [
+        *(_sse_text(_format_streaming_sse_chunk(chunk=_serialize_streaming_chunk(chunk))) for chunk in chunks),
+        "data: [DONE]\n\n",
+    ]
 
 
 def _circular_dict() -> dict[str, object]:
