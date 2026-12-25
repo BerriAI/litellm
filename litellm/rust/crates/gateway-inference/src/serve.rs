@@ -93,10 +93,10 @@ pub(crate) trait Endpoint: RouteAttempt {
     }
 
     /// The process `request_timeout` a call of this route to deployment `deployment_id` reads
-    /// after the router's timeout, `None` for a route that reads none.
+    /// after the router's timeout.
     fn configured_timeout<H: Host>(gateway: &Gateway<H>, deployment_id: &str) -> Option<Duration> {
-        let _ = (gateway, deployment_id);
-        None
+        let _ = deployment_id;
+        gateway.request_timeout()
     }
 
     /// The output that served the call as the response the client reads.

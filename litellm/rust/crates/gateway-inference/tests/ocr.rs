@@ -1,5 +1,7 @@
 mod support;
 
+use std::time::Duration;
+
 use axum::{body::Body, http::Request};
 use litellm_gateway_inference::Error;
 use litellm_llms::base_llm::ocr::{error::Error as OcrError, transformation::decode_request_value};
@@ -179,4 +181,65 @@ async fn upload_validation_errors_come_from_core(
         support::json(error.openai_response()).await
     );
     assert!(upstream.received_requests().await.unwrap().is_empty());
+}
+
+/// An OCR call waits for the deployment's `timeout`, else its `request_timeout`, else
+/// `litellm_settings.request_timeout`, the order of Python's `resolve_llm_passthrough_timeout`,
+/// and one that runs out is answered 408 naming the timeout that ended it.
+#[rstest]
+#[case::the_deployments_timeout_first(
+    json!({"timeout": 5, "num_retries": 0}),
+    json!({"request_timeout": 0.1}),
+    None
+)]
+#[case::the_deployments_request_timeout_before_the_configs(
+    json!({"timeout": null, "request_timeout": 5, "num_retries": 0}),
+    json!({"request_timeout": 0.1}),
+    None
+)]
+#[case::the_configs_request_timeout_last(
+    json!({"timeout": null, "num_retries": 0}),
+    json!({"request_timeout": 0.1}),
+    Some("0.1")
+)]
+#[tokio::test]
+async fn an_ocr_call_waits_for_the_first_timeout_python_reads(
+    #[case] litellm_params: Value,
+    #[case] settings: Value,
+    #[case] ended_by: Option<&str>,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"pages": [{"index": 0, "markdown": "text"}]}))
+                .set_delay(Duration::from_secs(1)),
+        )
+        .mount(&upstream)
+        .await;
+    let (app, _) = support::app_with_settings(
+        "mistral/test-ocr",
+        &upstream.uri(),
+        litellm_params,
+        settings,
+    );
+
+    let response = support::post(
+        app,
+        "/v1/ocr",
+        json!({"model": "public/model", "document": {"type": "document_url", "document_url": DOCUMENT}}),
+    )
+    .await;
+
+    let timeout = response
+        .headers()
+        .get("x-litellm-timeout")
+        .map(|value| value.to_str().unwrap().to_owned());
+    assert_eq!(
+        (response.status().as_u16(), timeout.as_deref()),
+        match ended_by {
+            Some(seconds) => (408, Some(seconds)),
+            None => (200, None),
+        }
+    );
 }

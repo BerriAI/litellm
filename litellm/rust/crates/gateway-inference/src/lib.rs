@@ -31,7 +31,7 @@ mod stream_outcome;
 mod test_support;
 mod worker_outcomes;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
 use axum::{Router, routing::post};
@@ -181,6 +181,12 @@ impl<H: Host> Gateway<H> {
     /// The cost map a request reads, which stays the same one for as long as the request holds it.
     pub fn cost_map(&self) -> Arc<CostMap> {
         self.cost_map.load_full()
+    }
+
+    /// `litellm_settings.request_timeout`, else `REQUEST_TIMEOUT`, which every route reads after
+    /// the router's timeout, as Python's `get_configured_request_timeout` is read on every route.
+    pub(crate) fn request_timeout(&self) -> Option<Duration> {
+        self.messages_settings.request_timeout()
     }
 
     /// Whether the messages route prices `request` sent to `deployment` over the installed cost

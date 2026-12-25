@@ -1,7 +1,5 @@
 //! `POST /v1/messages`, as the Python proxy's `anthropic_response` serves it.
 
-use std::time::Duration;
-
 use axum::{Json, body::Bytes, http::HeaderMap, response::Response};
 use futures_util::StreamExt;
 use litellm_cache_response::CachePolicy;
@@ -146,10 +144,6 @@ impl<H: Host> Endpoint for MessagesAttempt<'_, H> {
             }
             RouteOutput::Stream { .. } => None,
         }
-    }
-
-    fn configured_timeout<G: Host>(gateway: &Gateway<G>, _: &str) -> Option<Duration> {
-        gateway.messages_settings.request_timeout()
     }
 
     fn keep_output(ran: &Self::Output) {

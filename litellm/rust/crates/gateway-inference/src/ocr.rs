@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::{
     Json,
     http::HeaderMap,
@@ -34,6 +36,7 @@ pub(crate) async fn create<H: Host>(Checked { call, body }: Checked<H, Inference
             &call.headers,
             upload,
             body,
+            call.gateway.request_timeout(),
         ))
     })
     .await
@@ -44,6 +47,7 @@ struct OcrAttempt<'a> {
     upload: Option<Upload>,
     document: Value,
     options: Map<String, Value>,
+    request_timeout: Option<Duration>,
 }
 
 impl<'a> OcrAttempt<'a> {
@@ -52,6 +56,7 @@ impl<'a> OcrAttempt<'a> {
         headers: &HeaderMap,
         upload: Option<Upload>,
         body: Map<String, Value>,
+        request_timeout: Option<Duration>,
     ) -> Self {
         let header_format = headers
             .get("x-req-format")
@@ -77,6 +82,7 @@ impl<'a> OcrAttempt<'a> {
             upload,
             document,
             options,
+            request_timeout,
         }
     }
 }
@@ -135,7 +141,7 @@ impl RouteAttempt for OcrAttempt<'_> {
                     deployment,
                     attempt.timeout,
                     <Self as Endpoint>::is_streaming(&self.options),
-                    None,
+                    self.request_timeout,
                 ),
                 ..Default::default()
             },
