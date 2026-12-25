@@ -846,6 +846,63 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_and_one_within_it_car
     assert (projected.user_id, projected.user_model_max_budget) == ("u1", _MODEL_BUDGET)
 
 
+_EU_GROUP: Final = "Claude Haiku 5.5 – EU"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested",
+    [_EU_GROUP, "claude-haiku-5-5-eu", "claude-haiku-5-5-eu[1m]", "claude-router-" + _EU_GROUP.encode().hex()],
+    ids=["model_name", "anthropic_model_name", "anthropic_model_name_1m", "claude_code_hex"],
+)
+async def test_a_jwt_user_over_its_model_budget_is_refused_under_every_listed_spelling(requested: str) -> None:
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(
+            user_id="u1",
+            user_role="internal_user",
+            model_max_budget={_EU_GROUP: {"budget_limit": 1.0, "time_period": "1mo"}},
+        ),
+        model_type=LiteLLM_UserTable,
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "u1", _EU_GROUP, "1mo"), value=5.0, ttl=600
+    )
+    token: Final = _token({"sub": "u1"})
+    host: Final = replace(
+        _host(
+            route="/v1/messages", request_data={"model": requested}, cache=cache, http_handler=_Jwks(), api_key=token  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+        ),
+        model_max_budget_limiter=limiter,
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": _EU_GROUP,
+                    "litellm_params": {
+                        "model": "anthropic/claude-haiku-5-5",
+                        "api_key": "sk-test",
+                        "input_cost_per_token": 1e-6,
+                        "output_cost_per_token": 1e-6,
+                    },
+                    "model_info": {"anthropic_model_name": "claude-haiku-5-5-eu"},
+                }
+            ]
+        ),
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True}, JWT_AUTH, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+
+    outcome: Final = await core.drive(
+        RustAuth.authenticate_jwt(core.request(token, "/v1/messages", "POST", model=requested), settings), host
+    )
+
+    assert isinstance(outcome.denial, RustDenial.BudgetExceeded)
+    assert (outcome.denial.entity_type, outcome.denial.entity_id) == ("user", "u1")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("url_model", "body_model", "expected_denied"),

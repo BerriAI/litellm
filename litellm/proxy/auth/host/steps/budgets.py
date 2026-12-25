@@ -45,6 +45,7 @@ from litellm.proxy.auth.user_api_key_auth import (
     budget_served_model,
     check_key_model_budget_with_fallback,
     check_user_model_budget,
+    claude_listed_model,
     enforce_user_model_budget,
     fetch_global_spend_with_event_coordination,
     get_model_from_request_context,
@@ -210,8 +211,14 @@ class BudgetChecks:
         await self._user_model(token, models)
 
     async def jwt_user_model(self, user: LiteLLM_UserTable, user_id: str, team_id: str | None) -> None:
-        """The per-model budget of the user a JWT acts as, under the same zero-cost model skip as the key path."""
-        model: Final = self._requested_model(team_id)
+        """The per-model budget of the user a JWT acts as, under the same zero-cost model skip as the key path,
+        judged on the model a listed Claude spelling reads back to, since this runs before the request is rewritten."""
+        requested: Final = self._requested_model(team_id)
+        model: Final = (
+            claude_listed_model(requested, self.route, self.llm_router, team_id, ())
+            if isinstance(requested, str)
+            else requested
+        )
         if self._skips_budget_checks_for(model):
             return
         await enforce_user_model_budget(
