@@ -1944,7 +1944,7 @@ async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it
     pass_through_sync_app: FastAPI, include_subpath: bool
 ) -> None:
     pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
-    pass_through_sync_app.add_api_route("/builtin-admin/{subpath:path}", _built_in_handler, methods=["GET"])
+    pass_through_sync_app.add_api_route("/builtin-admin/{item_id}", _built_in_handler, methods=["GET"])
     before: Final = (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item"))
 
     await initialize_pass_through_endpoints(
@@ -1958,6 +1958,37 @@ async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it
             }
         ]
     )
+
+    assert (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item")) == before
+
+
+@pytest.mark.asyncio
+async def test_a_protected_entry_created_with_subpaths_at_a_built_in_path_leaves_its_routes_as_they_were(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    from litellm.proxy._types import ConfigFieldInfo, PassThroughGenericEndpoint
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_endpoints
+
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+    pass_through_sync_app.add_api_route("/builtin-admin/{item_id}", _built_in_handler, methods=["GET"])
+    before: Final = (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item"))
+    request: Final = MagicMock(spec=Request)
+    request.app = pass_through_sync_app
+
+    with (
+        patch(
+            "litellm.proxy.proxy_server.get_config_general_settings",
+            return_value=ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[]),
+        ),
+        patch("litellm.proxy.proxy_server.update_config_general_settings"),
+    ):
+        await create_pass_through_endpoints(
+            data=PassThroughGenericEndpoint(
+                path="/builtin-admin", target="http://example.com/api", include_subpath=True, auth=True
+            ),
+            request=request,
+            user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+        )
 
     assert (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item")) == before
 

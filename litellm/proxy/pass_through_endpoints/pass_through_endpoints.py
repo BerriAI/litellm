@@ -4867,7 +4867,7 @@ class InitPassThroughEndpointHelpers:
         preserve_trace_context: bool = False,
         strip_litellm_params: bool = True,
     ) -> bool:
-        """Add wildcard route for sub-paths. False when a built-in route serves them instead."""
+        """Add wildcard route for sub-paths. False when a built-in route serves the path or its sub-path template."""
         # Default to all methods if none specified (backward compatibility)
         if methods is None or len(methods) == 0:
             methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -4876,9 +4876,9 @@ class InitPassThroughEndpointHelpers:
         methods_str: Final = ",".join(sorted(methods))
         route_key: Final = f"{endpoint_id}:subpath:{path}:{methods_str}"
 
-        if SafeRouteAdder.builtin_route_serves(app, wildcard_path, methods):
+        if any(SafeRouteAdder.builtin_route_serves(app, served, methods) for served in (path, wildcard_path)):
             verbose_proxy_logger.debug(
-                "Not registering pass through endpoint %s with methods %s: a built-in route serves it",
+                "Not registering pass through endpoint %s with methods %s: a built-in route serves its path",
                 wildcard_path,
                 methods,
             )
