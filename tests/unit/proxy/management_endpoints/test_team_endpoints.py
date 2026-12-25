@@ -3763,11 +3763,15 @@ def _lookup_matching(user_id: str | None) -> Callable[[str], Awaitable[str | Non
 
 
 async def _lookup_that_must_not_run(email: str) -> str | None:
-    raise AssertionError(f"the row builder looked up {email!r}")
+    pytest.fail(f"the row builder looked up {email!r}")
 
 
 async def _lookup_finding_several_users(_email: str) -> str | None:
     raise HTTPException(status_code=400, detail={"error": "Multiple users with this email found in db."})
+
+
+async def _lookup_that_fails(_email: str) -> str | None:
+    raise ConnectionError("the database is unreachable")
 
 
 async def _bulk_member_add_rows(
@@ -3878,8 +3882,8 @@ async def test_bulk_member_add_row_names_a_user_listed_by_id_and_by_a_spaced_ema
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "user_id_for_email",
-    [_lookup_matching(None), _lookup_matching("user-2"), _lookup_finding_several_users],
-    ids=["matching_no_user", "matching_a_user_that_was_not_written", "finding_several_users"],
+    [_lookup_matching(None), _lookup_matching("user-2"), _lookup_finding_several_users, _lookup_that_fails],
+    ids=["matching_no_user", "matching_a_user_that_was_not_written", "finding_several_users", "failing"],
 )
 async def test_bulk_member_add_row_for_a_spaced_email_names_no_user_the_lookup_does_not_match(
     user_id_for_email: Callable[[str], Awaitable[str | None]],

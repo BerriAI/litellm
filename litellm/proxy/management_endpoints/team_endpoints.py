@@ -5156,7 +5156,8 @@ async def _updated_user_matched_in_another_letter_case(
         return None
     try:
         matched_user_id: Final = await user_id_for_email(email)
-    except HTTPException:
+    except Exception:  # noqa: BLE001  # The add is committed: a failed lookup must not report it as failed.
+        verbose_proxy_logger.exception("Could not look up the user named by a bulk member add row")
         return None
     return next((user for user in stored_in_another_letter_case if user.user_id == matched_user_id), None)
 
