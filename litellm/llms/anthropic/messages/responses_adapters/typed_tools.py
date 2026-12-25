@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from typing import Final, TypeAlias
 
 _TYPED_TOOL: Final = re.compile(r"(?P<family>[a-z_]+?)_(?P<version>\d{8})")
-_NO_RESPONSES_EQUIVALENT: Final = frozenset({"code_execution", "web_fetch", "computer_toolset", "browser_toolset"})
+_HANDLED_ON_THEIR_OWN_PATH: Final = frozenset(
+    {"web_search", "tool_search_tool_regex", "tool_search_tool_bm25", "advisor"}
+)
 _TEXT_EDITOR_INSERT_TEXT_SINCE: Final = "20250429"
 _COMPUTER_MODIFIERS_SINCE: Final = "20250124"
 _COMPUTER_ZOOM_SINCE: Final = "20251124"
@@ -124,15 +126,17 @@ def _memory(name: str) -> SchemaTool:
         "starting a task, and record progress and learnings as you work.",
         {
             "command": _enum(("view", "create", "str_replace", "insert", "delete", "rename")),
-            "path": _string("Path under /memories, for every command but rename."),
+            "path": _string(
+                "Absolute path starting with /memories, such as /memories/notes.md, for every command but rename."
+            ),
             "view_range": _integers(2, "Optional [start, end] line numbers for view."),
             "file_text": _string("Content of the new file, for create."),
             "old_str": _string("Exact text to replace, for str_replace."),
             "new_str": _string("Replacement text, for str_replace. Leave it out to delete old_str."),
             "insert_line": _integer("Line number to insert after, for insert."),
             "insert_text": _string("Text to add, for insert."),
-            "old_path": _string("Current path, for rename."),
-            "new_path": _string("New path, for rename."),
+            "old_path": _string("Current path starting with /memories, for rename."),
+            "new_path": _string("New path starting with /memories, for rename."),
         },
         ("command",),
     )
@@ -186,7 +190,7 @@ def typed_tool(tool: Mapping[str, object]) -> TypedTool | None:
     needs the schema spelled out, or has no tool to run them with."""
     tool_type: Final = tool.get("type")
     versioned: Final = _TYPED_TOOL.fullmatch(tool_type) if isinstance(tool_type, str) else None
-    if versioned is None:
+    if versioned is None or versioned["family"] in _HANDLED_ON_THEIR_OWN_PATH:
         return None
     raw_name: Final = tool.get("name")
     name: Final = raw_name if isinstance(raw_name, str) else ""
@@ -201,9 +205,34 @@ def typed_tool(tool: Mapping[str, object]) -> TypedTool | None:
             return _memory(name)
         case "computer":
             return _computer(name, version, tool)
-        case _ if family in _NO_RESPONSES_EQUIVALENT:
+        case _:
             return NoResponsesEquivalent(
                 name=name, description=f"the {versioned.string} tool{f' {name!r}' if name else ''}"
             )
-        case _:
+
+
+def strict_unsupported(tool: Mapping[str, object]) -> tuple[str, ...]:
+    """Anthropic's schemas leave most inputs optional, which OpenAI's strict mode cannot express."""
+    if tool.get("strict") is not True or not isinstance(typed_tool(tool), SchemaTool):
+        return ()
+    return (f"strict on the {tool.get('type')} tool {tool.get('name')!r}",)
+
+
+def _as_sent(tool: Mapping[str, object]) -> Mapping[str, object] | None:
+    match typed_tool(tool):
+        case SchemaTool(function=function):
+            return {
+                "name": function["name"],
+                "description": function["description"],
+                "input_schema": function["parameters"],
+            }
+        case NoResponsesEquivalent():
             return None
+        case None:
+            return tool
+
+
+def tools_as_responses_route_sends(tools: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
+    """The Anthropic tools a Responses-route request carries, each typed tool in the schema form inference sends it
+    and every tool it drops left out, so a local token estimate counts what inference bills."""
+    return tuple(sent for sent in map(_as_sent, tools) if sent is not None)

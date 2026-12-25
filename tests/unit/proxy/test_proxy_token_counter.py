@@ -10998,6 +10998,27 @@ async def test_azure_responses_count_estimates_the_instructions_generation_sends
 
 
 @pytest.mark.asyncio
+async def test_azure_responses_bridge_counts_a_typed_tool_with_the_schema_inference_sends_and_leaves_out_a_dropped_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment: Final = _azure_deployment("azure/gpt-5.1-codex-2025-11-13", {"deferred_tools": "native"})
+    bash: Final = {"type": "bash_20250124", "name": "bash"}
+    sent: Final = LiteLLMAnthropicToResponsesAPIAdapter().translate_tools_to_responses_api([bash])[0]
+    same_schema: Final = {"name": "bash", "description": sent["description"], "input_schema": sent["parameters"]}
+
+    typed: Final = await _azure_counted_tokens(monkeypatch, deployment, {"tools": [bash]})
+    with_dropped: Final = await _azure_counted_tokens(
+        monkeypatch, deployment, {"tools": [bash, {"type": "web_fetch_20250910", "name": "web_fetch"}]}
+    )
+    spelled_out: Final = await _azure_counted_tokens(monkeypatch, deployment, {"tools": [same_schema]})
+    bare: Final = await _azure_counted_tokens(monkeypatch, deployment, {"tools": [{"name": "bash"}]})
+
+    assert isinstance(typed, int) and isinstance(bare, int)
+    assert typed == with_dropped == spelled_out
+    assert typed > bare
+
+
+@pytest.mark.asyncio
 async def test_azure_chat_count_leaves_out_the_instructions_chat_completions_does_not_take(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

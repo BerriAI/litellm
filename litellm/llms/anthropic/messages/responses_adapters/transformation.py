@@ -93,7 +93,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 
-from .typed_tools import NoResponsesEquivalent, SchemaTool, typed_tool
+from .typed_tools import NoResponsesEquivalent, SchemaTool, strict_unsupported, typed_tool
 
 REASONING_SUMMARY_PART_SEPARATOR: Final = "\n\n"
 RESPONSES_INCLUDE_ENCRYPTED_REASONING: Final = "reasoning.encrypted_content"
@@ -1211,6 +1211,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             fields={**({"tools": list(responses_tools)} if responses_tools else {}), **max_tool_calls.fields},
             unsupported=(
                 *(tool.description for tool in _no_responses_equivalent(tools)),
+                *chain.from_iterable(map(strict_unsupported, tools)),
                 *chain.from_iterable(_allowed_callers_unsupported(tool) for tool in tools),
                 *chain.from_iterable(server.unsupported for server in mcp_servers),
                 *_toolsets_naming_no_server(tools, requested_servers),

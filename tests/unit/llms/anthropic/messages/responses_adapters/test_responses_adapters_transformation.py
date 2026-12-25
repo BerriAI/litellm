@@ -3384,6 +3384,7 @@ TOOLS_WITHOUT_A_RESPONSES_EQUIVALENT: Final = [
     pytest.param({"type": "web_fetch_20260318", "name": "web_fetch"}, id="newer-web-fetch"),
     pytest.param({"type": "computer_toolset_20260801"}, id="computer-toolset"),
     pytest.param({"type": "browser_toolset_20260801"}, id="browser-toolset"),
+    pytest.param({"type": "wait_20261101", "name": "wait"}, id="dated-type-without-a-schema"),
 ]
 
 
@@ -3397,6 +3398,28 @@ def test_drop_params_drops_a_tool_the_responses_api_cannot_run_and_keeps_the_res
     assert _translate(True, tools=[LOOKUP_TOOL, tool, BASH_TOOL])["tools"] == _translate(
         False, tools=[LOOKUP_TOOL, BASH_TOOL]
     )["tools"]
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        pytest.param({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}, id="tool-search"),
+        pytest.param({"type": "advisor_20260301", "name": "advisor"}, id="advisor"),
+        pytest.param({"type": "web_search_20250305", "name": "web_search"}, id="web-search"),
+    ],
+)
+def test_a_dated_tool_with_its_own_handling_still_goes_out(tool: Dict[str, object]):
+    assert len(_translate(False, tools=[tool])["tools"]) == 1
+
+
+def test_strict_on_a_typed_tool_answers_400_naming_it():
+    assert "strict on the bash_20250124 tool 'bash'" in _unsupported_message(tools=[{**BASH_TOOL, "strict": True}])
+
+
+def test_drop_params_sends_a_strict_typed_tool_with_its_schema_and_strict_off():
+    function: Final = _translate(True, tools=[{**BASH_TOOL, "strict": True}])["tools"][0]
+    assert function["strict"] is False
+    assert "command" in function["parameters"]["properties"]
 
 
 @pytest.mark.parametrize(
