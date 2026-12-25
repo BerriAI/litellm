@@ -532,7 +532,7 @@ def test_a_read_retargeted_with_a_client_side_api_base_bills_the_real_usage_once
             forget_row(response_id)
         upstream.script(background_routes("completed"))
         retargeted: Final = read_response(
-            gateway, key, response_id, {"model": upstream.model, "api_base": decoy.api_base()}
+            gateway, key, response_id, {"model": upstream.model, "api_base": decoy.api_base(), "api_key": "caller-key"}
         )
         assert (retargeted,) in (settling_reads("completed", 1), free_reads("completed", 1))
         assert [call["method"] for call in next(decoy_log)] == ["GET"]

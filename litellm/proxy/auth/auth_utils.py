@@ -40,6 +40,8 @@ from litellm.constants import (
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
+    is_blank_credential,
+    is_whitespace_only,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
@@ -462,6 +464,21 @@ def _allow_model_level_clientside_configurable_parameters(
             request_body_value=request_body_value,
             configurable_clientside_auth_params=deployment_clientside_auth_params(deployment["litellm_params"]),
         )
+        for deployment in deployments
+    )
+
+
+def _pins_api_base(api_base: str, configurable_clientside_auth_params: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS) -> bool:
+    return any(
+        isinstance(item, dict) and check_regex_or_str_match(request_body_value=api_base, regex_str=item["api_base"])
+        for item in configurable_clientside_auth_params or ()
+    )
+
+
+def _model_group_pins_api_base(model: str, api_base: str, llm_router: Router, team_id: str | None) -> bool:
+    deployments: Final = _model_group_deployments(model, llm_router, team_id)
+    return bool(deployments) and all(
+        _pins_api_base(api_base, deployment_clientside_auth_params(deployment["litellm_params"]))
         for deployment in deployments
     )
 
@@ -969,6 +986,77 @@ def reject_unopted_credential_document(api_key: object, general_settings: Mappin
         )
 
 
+_CALLER_ENDPOINT_PARAMS: Final[tuple[str, ...]] = ("api_base", "base_url")
+_PIN_ENDPOINT_HINT: Final = (
+    'ask the admin to pin it with {"api_base": "<regex>"} in configurable_clientside_auth_params'
+)
+
+
+def _caller_endpoint_without_own_key_error(param: str) -> ValueError:
+    pin_hint: Final = _PIN_ENDPOINT_HINT if param == "api_base" else f"send it as api_base and {_PIN_ENDPOINT_HINT}"
+    return ValueError(
+        f"Rejected Request: a request that sets {param} must also send its own api_key, since this model's "
+        f"credentials are only sent to the endpoints the admin configured. Send api_key with {param}, or {pin_hint}."
+    )
+
+
+def _sends_caller_key(params: Mapping[str, object]) -> bool:
+    api_key: Final = params.get("api_key")
+    return not is_blank_credential(api_key) and not is_whitespace_only(api_key)
+
+
+def _admin_pins_endpoint(
+    param: str, value: object, *, llm_router: Router | None, opt_in_groups: Callable[[], _OptInGroups]
+) -> bool:
+    if param != "api_base" or llm_router is None or not isinstance(value, str):
+        return False
+    groups: Final = opt_in_groups()
+    return all(_model_group_pins_api_base(group, value, llm_router, groups.team_id) for group in groups.every)
+
+
+def _reject_caller_endpoint_without_own_key(
+    params: Mapping[str, object], *, has_caller_key: bool, admin_pins: Callable[[str, object], bool]
+) -> None:
+    if has_caller_key:
+        return
+    unkeyed: Final = next(
+        (
+            param
+            for param in _CALLER_ENDPOINT_PARAMS
+            if not is_blank_credential(params.get(param)) and not admin_pins(param, params[param])
+        ),
+        None,
+    )
+    if unkeyed is not None:
+        raise _caller_endpoint_without_own_key_error(unkeyed)
+
+
+def _never_pinned(_param: str, _value: object) -> bool:
+    return False
+
+
+def _reject_user_config_endpoint_without_own_key(user_config: object, *, defer_model_checks: bool) -> None:
+    config: Final = _coerce_metadata_to_dict(user_config)
+    if config is None or defer_model_checks:
+        return
+    defaults: Final = _coerce_metadata_to_dict(config.get("default_litellm_params")) or {}
+    entries: Final = tuple(
+        params
+        for deployment in _mappings_in(config.get("model_list"))
+        if (params := _coerce_metadata_to_dict(deployment.get("litellm_params"))) is not None
+    )
+    default_caller_key: Final = _sends_caller_key(defaults)
+    for params in entries:
+        _reject_caller_endpoint_without_own_key(
+            params, has_caller_key=default_caller_key or _sends_caller_key(params), admin_pins=_never_pinned
+        )
+    _reject_caller_endpoint_without_own_key(
+        defaults,
+        has_caller_key=default_caller_key or all(_sends_caller_key(params) for params in entries),
+        admin_pins=_never_pinned,
+    )
+
+
 def _check_banned_params(
     body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -982,6 +1070,7 @@ def _check_banned_params(
     opt_in_groups: Callable[[], _OptInGroups],
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
+    inherited_caller_key: bool = False,
 ) -> None:
     """Raise ``ValueError`` if ``body`` carries a banned param without admin opt-in.
 
@@ -1007,9 +1096,9 @@ def _check_banned_params(
         if param in route_owned_params:
             continue
         if general_settings.get("allow_client_side_credentials") is True:
-            # Proxy-wide opt-in: every banned param is permitted, exit
-            # entirely so the rest of the loop doesn't waste work.
-            return
+            # Proxy-wide opt-in: every banned param is permitted, so stop
+            # checking the rest of them.
+            break
         if (
             setting := _PROXY_ALLOWLIST_SETTING_BY_PARAM.get(param)
         ) is not None and _ClientSideStorageAllowlist.model_validate(general_settings).admits(setting, body[param]):
@@ -1038,6 +1127,13 @@ def _check_banned_params(
             # rejected for the second field.
             continue
         raise _banned_param_error(param)
+    if defer_model_checks:
+        return
+    _reject_caller_endpoint_without_own_key(
+        body,
+        has_caller_key=inherited_caller_key or _sends_caller_key(body),
+        admin_pins=partial(_admin_pins_endpoint, llm_router=llm_router, opt_in_groups=opt_in_groups),
+    )
 
 
 _FALLBACK_FIELDS: Final[tuple[str, ...]] = (
@@ -1226,6 +1322,7 @@ def is_request_body_safe(
     opt_in_groups: Final = cache(
         lambda: _resolve_opt_in_groups(model or route_model or "", also_requested_models, llm_router, team_id)
     )
+    root_caller_key: Final = _sends_caller_key(request_body)
     _check_banned_params(
         root_body,
         general_settings,
@@ -1249,6 +1346,7 @@ def is_request_body_safe(
                 opt_in_groups=opt_in_groups,
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
+                inherited_caller_key=root_caller_key,
             )
     for metadata_key in _NESTED_METADATA_KEYS:
         metadata = _coerce_metadata_to_dict(request_body.get(metadata_key))
@@ -1263,6 +1361,7 @@ def is_request_body_safe(
                 opt_in_groups=opt_in_groups,
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
+                inherited_caller_key=root_caller_key,
             )
         if any(key.startswith(f"{metadata_key}[") for key in request_body):
             _check_banned_params(
@@ -1275,6 +1374,7 @@ def is_request_body_safe(
                 opt_in_groups=opt_in_groups,
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
+                inherited_caller_key=root_caller_key,
             )
     for target in iter_request_fallback_targets(request_body):
         if isinstance(target, dict):
@@ -1319,10 +1419,12 @@ def is_request_body_safe(
                 opt_in_groups=opt_in_groups,
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
+                inherited_caller_key=root_caller_key,
             )
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
+    _reject_user_config_endpoint_without_own_key(request_body.get("user_config"), defer_model_checks=defer_model_checks)
     return True
 
 

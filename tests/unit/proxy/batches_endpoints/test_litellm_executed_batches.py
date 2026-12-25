@@ -908,7 +908,9 @@ async def test_create_surfaces_a_storage_backend_error_as_a_400() -> None:
     assert harness.store.calls == []
 
 
-CREDENTIAL_ROWS: Final = jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2", api_base="https://evil.example"))
+CREDENTIAL_ROWS: Final = jsonl(
+    chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2", api_base="https://evil.example", api_key="caller-key")
+)
 
 
 async def test_create_rejects_a_row_carrying_client_side_credentials() -> None:

@@ -11738,7 +11738,11 @@ async def test_managed_actor_cannot_access_provider_resource_routes(monkeypatch,
 
 @pytest.mark.parametrize(
     "body,allows_api_base",
-    [({}, False), ({"api_base": "https://upstream.test"}, False), ({"api_base": "https://upstream.test"}, True)],
+    [
+        ({}, False),
+        ({"api_base": "https://upstream.test", "api_key": "caller-key"}, False),
+        ({"api_base": "https://upstream.test", "api_key": "caller-key"}, True),
+    ],
 )
 @pytest.mark.asyncio
 @pytest.mark.parametrize("requested", [None, "test-model"])

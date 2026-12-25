@@ -448,7 +448,7 @@ def test_is_request_body_safe_global_enabled(
     )
     try:
         is_request_body_safe(
-            request_body={"api_base": "hello-world"},
+            request_body={"api_base": "hello-world", "api_key": "caller-key"},
             general_settings={
                 "allow_client_side_credentials": allow_client_side_credentials
             },
@@ -488,7 +488,7 @@ def test_is_request_body_safe_model_enabled(
     )
     try:
         is_request_body_safe(
-            request_body={"api_base": "hello-world"},
+            request_body={"api_base": "hello-world", "api_key": "caller-key"},
             general_settings={},
             llm_router=llm_router,
             model="fireworks_ai/my-new-model",
