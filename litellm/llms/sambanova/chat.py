@@ -8,14 +8,15 @@ import re
 from collections.abc import Coroutine, Mapping, Sequence
 from typing import Final, Literal, overload
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
 )
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
 from litellm.utils import supports_vision
 
-_ACCEPTED_IMAGE_URL: Final = re.compile(r"data:image/(jpeg|jpg|png|webp);base64,")
+_ACCEPTED_IMAGE_URL: Final = re.compile(r"data:image/(?i:jpeg|jpg|png|webp);base64,")
 
 
 def _is_text_or_accepted_image(part: object) -> bool:
@@ -153,7 +154,19 @@ class SambanovaConfig(OpenAIGPTConfig):
 
     def _with_image_parts_kept(self, message: AllMessageValues, flattened: AllMessageValues) -> AllMessageValues:
         parts: Final = self._user_content_parts(message) or ()
-        has_image: Final = any(part.get("type") == "image_url" for part in parts)
-        if not has_image or not all(_is_text_or_accepted_image(part) for part in parts):
+        kept_parts: Final = [
+            part for part in parts if part.get("type") != "image_url" or _is_text_or_accepted_image(part)
+        ]
+        has_image: Final = any(part.get("type") == "image_url" for part in kept_parts)
+        if not has_image or not all(_is_text_or_accepted_image(part) for part in kept_parts):
             return flattened
-        return self._user_message_for_openai(message)
+        dropped_image_count: Final = len(parts) - len(kept_parts)
+        if dropped_image_count == 0 or message["role"] != "user":
+            return self._user_message_for_openai(message)
+        verbose_logger.warning(
+            "SambaNova only accepts base64 data:image/ URLs for jpeg, jpg, png, and webp images. "
+            "Dropping %d other image part(s) from a user message and sending the accepted ones.",
+            dropped_image_count,
+        )
+        message_with_accepted_parts: Final[ChatCompletionUserMessage] = {**message, "content": kept_parts}
+        return self._user_message_for_openai(message_with_accepted_parts)

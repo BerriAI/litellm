@@ -137,6 +137,59 @@ class TestSambanovaContentListHandling:
         ]
 
     @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize(
+        "unaccepted_image",
+        [
+            _image({"url": "https://example.test/chart.png"}),
+            _image("data:image/gif;base64,aGVsbG8="),
+            _image(None),
+            {"type": "image_url"},
+        ],
+    )
+    @pytest.mark.parametrize("unaccepted_first", [False, True])
+    def test_accepted_images_are_still_sent_next_to_an_image_sambanova_does_not_accept(
+        self, is_async: bool, unaccepted_image: dict[str, object], unaccepted_first: bool
+    ):
+        text_part: Final = {"type": "text", "text": "Compare these images."}
+        accepted_image: Final = _image({"url": "data:image/png;base64,aGVsbG8="})
+        images: Final = [unaccepted_image, accepted_image] if unaccepted_first else [accepted_image, unaccepted_image]
+
+        transformed: Final = SambanovaConfig().transform_messages(
+            messages=[{"role": "user", "content": [text_part, *images]}],
+            model="sambanova/gemma-4-31B-it",
+            is_async=is_async,
+        )
+        transformed_messages: Final = asyncio.run(transformed) if is_async else transformed
+
+        assert transformed_messages == [{"role": "user", "content": [text_part, accepted_image]}]
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("media_type", ["image/PNG", "image/Jpeg", "image/JPG", "image/WEBP"])
+    def test_accepted_image_subtype_matches_in_any_letter_case(self, is_async: bool, media_type: str):
+        content: Final = [{"type": "text", "text": "What is this?"}, _image({"url": f"data:{media_type};base64,aGVsbG8="})]
+
+        transformed: Final = SambanovaConfig().transform_messages(
+            messages=[{"role": "user", "content": content}], model="sambanova/gemma-4-31B-it", is_async=is_async
+        )
+        transformed_messages: Final = asyncio.run(transformed) if is_async else transformed
+
+        assert transformed_messages == [{"role": "user", "content": content}]
+
+    @pytest.mark.parametrize(
+        "image_url",
+        ["data:IMAGE/png;base64,aGVsbG8=", "DATA:image/png;base64,aGVsbG8=", "data:image/png;BASE64,aGVsbG8="],
+    )
+    def test_only_the_image_subtype_matches_in_any_letter_case(self, image_url: str):
+        """SambaNova answered 400 for each of these prefixes and 200 for an uppercase subtype on 2026-12-25."""
+        transformed_messages: Final = SambanovaConfig().transform_messages(
+            messages=[{"role": "user", "content": [{"type": "text", "text": "What is this?"}, _image(image_url)]}],
+            model="sambanova/gemma-4-31B-it",
+            is_async=False,
+        )
+
+        assert transformed_messages == [{"role": "user", "content": "What is this?"}]
+
+    @pytest.mark.parametrize("is_async", [False, True])
     def test_images_are_not_sent_to_a_model_without_vision_support(self, is_async: bool):
         messages: Final = [
             {
@@ -161,7 +214,7 @@ class TestSambanovaContentListHandling:
         messages: Final = [
             {"role": "user", "content": [{"text": "untyped "}, {"type": "input_text", "text": "text parts"}]},
             {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "a chart"}, image_part]},
-            {"role": "user", "content": [{"type": "text", "text": "no url"}, image_part, {"type": "image_url"}]},
+            {"role": "user", "content": [{"type": "text", "text": "no url"}, {"type": "image_url"}]},
             {
                 "role": "user",
                 "content": [{"type": "text", "text": "null url"}, {"type": "image_url", "image_url": None}],
