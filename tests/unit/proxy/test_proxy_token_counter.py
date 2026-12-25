@@ -4550,13 +4550,30 @@ _BEDROCK_GROK_4_6: Final = "bedrock/us.xai.grok-4.6"
 _BEDROCK_GLOBAL_GROK_4_6: Final = "bedrock/converse/global.xai.grok-4.6"
 _BEDROCK_KIMI_K2_5: Final = "bedrock/moonshotai.kimi-k2.5"
 _BEDROCK_DEEPSEEK_R1: Final = "bedrock/us.deepseek.r1-v1:0"
+_VERTEX_GROK_4_20: Final = "vertex_ai/xai/grok-4.20-reasoning"
+_VERTEX_GROK_4_20_NON_REASONING: Final = "vertex_ai/xai/grok-4.20-non-reasoning"
+_VERTEX_GROK_4_7: Final = "vertex_ai/xai/grok-4.7"
+_AZURE_GROK_4_7: Final = "azure_ai/grok-4.7"
+_AZURE_GROK_4_20: Final = "azure_ai/grok-4-20-reasoning"
+_AZURE_GROK_4_20_NON_REASONING: Final = "azure_ai/grok-4-20-non-reasoning"
+_XAI_GROK_4_7: Final = "xai/grok-4.7"
+_PERPLEXITY_GROK_4_20: Final = "perplexity/xai/grok-4.20-reasoning"
+_PERPLEXITY_GROK_4_7: Final = "perplexity/xai/grok-4.7"
+_PERPLEXITY_ORCHESTRATOR_GROK_4_7: Final = "perplexity_orchestrator/xai/grok-4.7"
 _NATIVE_RESPONSES_BASE: Final = {
     _AZURE_GROK_4_1: "https://unused.services.ai.azure.com/models",
     _AZURE_GROK_4_1_NON_REASONING: "https://unused.services.ai.azure.com/models",
+    _AZURE_GROK_4_7: "https://unused.services.ai.azure.com/models",
+    _AZURE_GROK_4_20_NON_REASONING: "https://unused.services.ai.azure.com/models",
+    "azure_ai/grok-4.6": "https://unused.services.ai.azure.com/models",
     _FIREWORKS_DEEPSEEK_V4_1: "https://unused.invalid",
     _XAI_GROK_4_3: "https://unused.invalid",
     _PERPLEXITY_GROK_4_3: "https://unused.invalid",
+    _PERPLEXITY_GROK_4_20: "https://unused.invalid",
+    _PERPLEXITY_GROK_4_7: "https://unused.invalid",
     _VERTEX_GROK_4_3: "https://unused.invalid",
+    _VERTEX_GROK_4_20: "https://unused.invalid",
+    _XAI_GROK_4_7: "https://unused.invalid",
 }
 
 
@@ -4591,7 +4608,9 @@ def checked_in_cost_map() -> None:
 # Foundry grok-4-1-fast-non-reasoning and grok-4.3, Vertex AI xai/grok-4.3 and Bedrock Mantle xai.grok-4.3 on 2026-11-17,
 # except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21, and the same sum plus
 # cache_creation_input_tokens that POST /v1/messages billed through Bedrock us.xai.grok-4.6, moonshotai.kimi-k2.5 and
-# us.deepseek.r1-v1:0 on 2026-12-08
+# us.deepseek.r1-v1:0 on 2026-12-08, and usage.input_tokens plus cache_read_input_tokens that POST /v1/messages billed
+# through Vertex AI xai/grok-4.20-reasoning, xai/grok-4.20-non-reasoning and xai/grok-4.7, Azure AI Foundry grok-4.7,
+# grok-4-20-reasoning and grok-4-20-non-reasoning, xAI grok-4.7 and Perplexity orchestrator xai/grok-4.7 on 2026-12-25
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4650,6 +4669,34 @@ def checked_in_cost_map() -> None:
         (_BEDROCK_GROK_4_6, _WEATHER_SYSTEM, (), 52),
         (_BEDROCK_KIMI_K2_5, None, (), 34),
         (_BEDROCK_DEEPSEEK_R1, None, (), 12),
+        (_VERTEX_GROK_4_20, None, (), 337),
+        (_VERTEX_GROK_4_20, None, (_GET_WEATHER,), 421),
+        (_VERTEX_GROK_4_20, None, _THREE_TOOLS, 540),
+        (_VERTEX_GROK_4_20, None, (_FILL_FORM,), 668),
+        (_VERTEX_GROK_4_20, _WEATHER_SYSTEM, (_GET_WEATHER,), 435),
+        (_VERTEX_GROK_4_20_NON_REASONING, None, (), 335),
+        (_VERTEX_GROK_4_20_NON_REASONING, None, (_GET_WEATHER,), 419),
+        (_VERTEX_GROK_4_20_NON_REASONING, None, (_FILL_FORM,), 666),
+        (_VERTEX_GROK_4_7, None, (), 1222),
+        (_VERTEX_GROK_4_7, None, (_GET_WEATHER,), 1307),
+        (_VERTEX_GROK_4_7, None, _THREE_TOOLS, 1427),
+        (_VERTEX_GROK_4_7, None, (_FILL_FORM,), 1554),
+        (_VERTEX_GROK_4_7, _WEATHER_SYSTEM, (_GET_WEATHER,), 1321),
+        (_AZURE_GROK_4_7, None, (), 11),
+        (_AZURE_GROK_4_7, None, (_GET_WEATHER,), 97),
+        (_AZURE_GROK_4_7, None, _THREE_TOOLS, 219),
+        (_AZURE_GROK_4_7, None, (_FILL_FORM,), 344),
+        (_AZURE_GROK_4_7, _WEATHER_SYSTEM, (_GET_WEATHER,), 111),
+        (_AZURE_GROK_4_20, None, (_GET_WEATHER,), 96),
+        (_AZURE_GROK_4_20, None, (_FILL_FORM,), 343),
+        (_AZURE_GROK_4_20_NON_REASONING, None, (_GET_WEATHER,), 96),
+        (_AZURE_GROK_4_20_NON_REASONING, _WEATHER_SYSTEM, (_GET_WEATHER,), 110),
+        (_XAI_GROK_4_7, None, (), 1258),
+        (_XAI_GROK_4_7, None, (_GET_WEATHER,), 1343),
+        (_XAI_GROK_4_7, None, _THREE_TOOLS, 1463),
+        (_XAI_GROK_4_7, None, (_FILL_FORM,), 1590),
+        (_XAI_GROK_4_7, _WEATHER_SYSTEM, (_GET_WEATHER,), 1357),
+        (_PERPLEXITY_ORCHESTRATOR_GROK_4_7, None, (), 1258),
     ],
 )
 async def test_local_estimate_matches_the_billed_prompt_with_the_shipped_framing(
@@ -4687,7 +4734,9 @@ async def test_local_estimate_matches_the_billed_prompt_with_the_shipped_framing
 
 # usage.input_tokens that POST /v1/responses billed for these requests with the input "What is the weather in Paris?"
 # through Azure AI Foundry grok-4-1-fast-reasoning, Fireworks deepseek-v4p1-flash and xAI grok-4.3 on 2026-10-29, and
-# through Azure AI Foundry grok-4-1-fast-non-reasoning, Perplexity xai/grok-4.3 and Vertex AI xai/grok-4.3 on 2026-11-17
+# through Azure AI Foundry grok-4-1-fast-non-reasoning, Perplexity xai/grok-4.3 and Vertex AI xai/grok-4.3 on 2026-11-17,
+# and through Vertex AI xai/grok-4.20-reasoning, Azure AI Foundry grok-4.7 and grok-4-20-non-reasoning, xAI grok-4.7,
+# and Perplexity xai/grok-4.20-reasoning and xai/grok-4.7 on 2026-12-25
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4705,6 +4754,17 @@ async def test_local_estimate_matches_the_billed_prompt_with_the_shipped_framing
         (_VERTEX_GROK_4_3, None, (), 342),
         (_VERTEX_GROK_4_3, None, (_GET_WEATHER,), 441),
         (_VERTEX_GROK_4_3, None, _THREE_TOOLS, 560),
+        (_VERTEX_GROK_4_20, None, (), 337),
+        (_VERTEX_GROK_4_20, None, (_GET_WEATHER,), 421),
+        (_AZURE_GROK_4_7, None, (_GET_WEATHER,), 102),
+        (_AZURE_GROK_4_7, _WEATHER_SYSTEM, (_GET_WEATHER,), 116),
+        (_AZURE_GROK_4_20_NON_REASONING, None, (), 20),
+        (_AZURE_GROK_4_20_NON_REASONING, None, (_GET_WEATHER,), 114),
+        (_AZURE_GROK_4_20_NON_REASONING, _WEATHER_SYSTEM, (_GET_WEATHER,), 125),
+        (_XAI_GROK_4_7, None, (), 1258),
+        (_XAI_GROK_4_7, None, (_GET_WEATHER,), 1343),
+        (_PERPLEXITY_GROK_4_20, None, (), 212),
+        (_PERPLEXITY_GROK_4_7, None, (), 1277),
     ],
 )
 async def test_responses_estimate_matches_the_billed_responses_prompt_with_the_shipped_framing(
@@ -4832,9 +4892,11 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
 # usage.input_tokens that POST /v1/messages billed through Bedrock Mantle xai.grok-4.3, and POST /v1/responses through
 # Perplexity xai/grok-4.3 and Azure AI Foundry grok-4-1-fast-non-reasoning, on 2026-11-17 for the input "What is the
 # weather in Paris?" with these tools, and through Bedrock us.xai.grok-4.6, global.xai.grok-4.6 and moonshotai.kimi-k2.5
-# on 2026-12-08, the /v1/messages bills adding cache_read_input_tokens and cache_creation_input_tokens. Each host bills
-# more hidden tokens per tool as the schema grows, so one flat tool framing per host lands from 0 to 175 tokens over
-# these bills on Mantle, 102 on Perplexity, 74 on Azure, 26 on Bedrock grok-4.6 and 56 on Bedrock Kimi K2.5
+# on 2026-12-08, and through POST /v1/responses on Perplexity xai/grok-4.20-reasoning and xai/grok-4.7 and both routes on
+# Perplexity orchestrator xai/grok-4.7 on 2026-12-25, the /v1/messages bills adding cache_read_input_tokens and
+# cache_creation_input_tokens. Each host bills more hidden tokens per tool as the schema grows, so one flat tool framing
+# per host lands from 0 to 175 tokens over these bills on Mantle, 103 on Perplexity, 74 on Azure, 26 on Bedrock
+# grok-4.6, 56 on Bedrock Kimi K2.5, and 44 on Perplexity orchestrator chat
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4867,6 +4929,21 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
         (_BEDROCK_KIMI_K2_5, False, _DEPLOYMENT_TOOLS, 371, 60),
         (_BEDROCK_KIMI_K2_5, False, _get_weather_copies(20), 710, 60),
         (_BEDROCK_KIMI_K2_5, True, _THREE_TOOLS, 148, 60),
+        (_PERPLEXITY_GROK_4_20, True, (_GET_WEATHER,), 302, 110),
+        (_PERPLEXITY_GROK_4_20, True, _THREE_TOOLS, 436, 110),
+        (_PERPLEXITY_GROK_4_20, True, (_FILL_FORM,), 549, 110),
+        (_PERPLEXITY_GROK_4_20, True, _DEPLOYMENT_TOOLS, 907, 110),
+        (_PERPLEXITY_GROK_4_7, True, (_GET_WEATHER,), 1368, 110),
+        (_PERPLEXITY_GROK_4_7, True, _THREE_TOOLS, 1503, 110),
+        (_PERPLEXITY_GROK_4_7, True, (_FILL_FORM,), 1615, 110),
+        (_PERPLEXITY_GROK_4_7, True, _DEPLOYMENT_TOOLS, 1975, 110),
+        (_PERPLEXITY_ORCHESTRATOR_GROK_4_7, False, (_GET_WEATHER,), 1349, 50),
+        (_PERPLEXITY_ORCHESTRATOR_GROK_4_7, False, _THREE_TOOLS, 1481, 50),
+        (_PERPLEXITY_ORCHESTRATOR_GROK_4_7, False, (_FILL_FORM,), 1596, 50),
+        (_PERPLEXITY_ORCHESTRATOR_GROK_4_7, False, _DEPLOYMENT_TOOLS, 1881, 50),
+        (_PERPLEXITY_ORCHESTRATOR_GROK_4_7, True, (_GET_WEATHER,), 1349, 110),
+        (_PERPLEXITY_ORCHESTRATOR_GROK_4_7, True, (_FILL_FORM,), 1596, 110),
+        (_PERPLEXITY_ORCHESTRATOR_GROK_4_7, True, _DEPLOYMENT_TOOLS, 1956, 110),
     ],
 )
 async def test_a_host_whose_tool_prompt_grows_with_the_schema_counts_at_or_a_bounded_amount_over_the_bill(
@@ -4887,6 +4964,43 @@ async def test_a_host_whose_tool_prompt_grows_with_the_schema_counts_at_or_a_bou
     assert (
         billed_prompt_tokens <= counted <= billed_prompt_tokens + most_over
     ), f"{model} counted {counted} for a request billed {billed_prompt_tokens}"
+
+
+# Each pair billed the same input tokens on all twelve request shapes measured on 2026-12-25 through POST /v1/messages
+# or POST /v1/responses, so a row serving the same grok model on the same host must count like the row it pairs with
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "measured"),
+    [
+        ("xai/grok-4.5", _XAI_GROK_4_7),
+        ("xai/grok-4.5-latest", _XAI_GROK_4_7),
+        ("xai/grok-4.6", _XAI_GROK_4_7),
+        ("xai/grok-4.6-latest", _XAI_GROK_4_7),
+        ("xai/grok-4.7-latest", _XAI_GROK_4_7),
+        ("xai/grok-build-latest", _XAI_GROK_4_7),
+        ("vertex_ai/xai/grok-4.6", _VERTEX_GROK_4_7),
+        ("azure_ai/grok-4.6", _AZURE_GROK_4_7),
+        ("perplexity/xai/grok-4.5", _PERPLEXITY_GROK_4_7),
+        ("perplexity/xai/grok-4.6", _PERPLEXITY_GROK_4_7),
+        ("perplexity/xai/grok-4.20-multi-agent", _PERPLEXITY_GROK_4_20),
+        ("perplexity_orchestrator/xai/grok-4.5", _PERPLEXITY_ORCHESTRATOR_GROK_4_7),
+        ("perplexity_orchestrator/xai/grok-4.6", _PERPLEXITY_ORCHESTRATOR_GROK_4_7),
+    ],
+)
+@pytest.mark.parametrize("tools", [(), (_GET_WEATHER,)])
+@pytest.mark.parametrize("responses", [False, True])
+async def test_a_grok_row_billed_like_a_measured_row_counts_like_it(
+    monkeypatch: pytest.MonkeyPatch, row: str, measured: str, tools: tuple[dict[str, object], ...], responses: bool
+):
+    def router(model: str) -> Router:
+        return _single_deployment_router({"model": model, "api_base": _NATIVE_RESPONSES_BASE.get(model, "https://unused.invalid")}, {})
+
+    sent_tools: Final = tuple(_responses_function(tool) for tool in tools) if responses else tools
+
+    assert await _count_with_router(monkeypatch, router(row), sent_tools, responses) == await _count_with_router(
+        monkeypatch, router(measured), sent_tools, responses
+    )
 
 
 @pytest.mark.usefixtures("checked_in_cost_map")
