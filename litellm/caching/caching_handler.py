@@ -55,7 +55,6 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.redact_messages import asks_for_prompt_derived_fields
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
-from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, EMBEDDING_CACHE_FORMAT_VERSION, CachedEmbedding
 from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -1337,18 +1336,12 @@ class LLMCachingHandler:
             call_type == CallTypes.atext_completion.value or call_type == CallTypes.text_completion.value
         ) and isinstance(cached_result, dict):
             if _stream_replay_requested(kwargs):
-                cached_result = TextCompletionStreamWrapper(
-                    completion_stream=self._convert_cached_stream_response(
-                        cached_result=cached_result,
-                        call_type=call_type,
-                        logging_obj=logging_obj,
-                        model=model,
-                        stored_model_prefix=stored_model_prefix,
-                    ),
+                cached_result = self._convert_cached_stream_response(
+                    cached_result=cached_result,
+                    call_type=call_type,
+                    logging_obj=logging_obj,
                     model=model,
-                    stream_options=as_str_mapping(kwargs.get("stream_options")),
-                    custom_llm_provider="cached_response",
-                    usage_injected_by_proxy=kwargs.get("_litellm_strip_stream_usage") is True,
+                    stored_model_prefix=stored_model_prefix,
                 )
             else:
                 cached_result = TextCompletionResponse(**cached_result)

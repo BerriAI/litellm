@@ -4593,7 +4593,7 @@ async def test_cached_async_text_completion_stream_replays_text_completion_chunk
         chunks: Final = [chunk async for chunk in await litellm.atext_completion(**request)]
         return (
             sorted({chunk.object for chunk in chunks}),
-            "".join(choice.text or "" for chunk in chunks for choice in chunk.choices),
+            "".join(chunk.choices[0].text or "" for chunk in chunks),
         )
 
     async def stream_is_cached() -> None:
