@@ -3676,6 +3676,79 @@ async def test_deferred_body_check_admits_query_credentials_only_on_a_user_defin
     assert "client_id is not allowed" in str(rejection.value)
 
 
+def _byok_chat_request(api_base: str) -> Request:
+    body: Final = {
+        "model": "byok",
+        "messages": [{"role": "user", "content": "hi"}],
+        "user_config": {
+            "model_list": [
+                {
+                    "model_name": "byok",
+                    "litellm_params": {"model": "openai/gpt-4o", "api_key": "caller-provider-key", "api_base": api_base},
+                }
+            ]
+        },
+    }
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "route": SimpleNamespace(path="/v1/chat/completions"),
+        },
+        receive=AsyncMock(return_value={"type": "http.request", "more_body": False, "body": json.dumps(body).encode()}),
+    )
+
+
+@pytest.fixture
+def _byok_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        if "unknown" in api_key:
+            raise ProxyException(message="Invalid proxy key", type="auth_error", param=None, code=401)
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {"allow_client_side_credentials": True},
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": proxy_utils.ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, value in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_byok_proxy")
+async def test_an_authenticated_key_may_send_a_user_config_deployment_on_a_public_address() -> None:
+    identity: Final = await user_api_key_auth(request=_byok_chat_request("https://8.8.8.8/v1"), api_key="Bearer caller-key")
+    assert identity.user_role == LitellmUserRoles.INTERNAL_USER
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_byok_proxy")
+async def test_an_authenticated_key_is_refused_a_user_config_deployment_on_a_blocked_address() -> None:
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=_byok_chat_request("http://127.0.0.1:8080/v1"), api_key="Bearer caller-key")
+    assert int(rejection.value.code) == 401
+    assert "api_base='http://127.0.0.1:8080/v1' is rejected by the SSRF guard" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_byok_proxy")
+async def test_an_unknown_key_learns_nothing_about_a_blocked_user_config_address() -> None:
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=_byok_chat_request("http://127.0.0.1:8080/v1"), api_key="Bearer unknown-key")
+    assert int(rejection.value.code) == 401
+    assert "Invalid proxy key" in str(rejection.value)
+    assert "SSRF guard" not in str(rejection.value)
+
+
 @pytest.mark.asyncio
 async def test_centralized_common_checks_runs_for_standard_auth():
     """Regardless of which user_api_key_auth_builder path returned, the

@@ -3703,28 +3703,6 @@ async def test_any_blocked_url_among_several_bodies_rejects_them_all() -> None:
     assert "base_url='http://10.0.0.1/v1'" in str(rejection.value)
 
 
-@pytest.mark.usefixtures("_url_validation_on")
-@pytest.mark.parametrize("shape", ("top-level api_base", "user_config deployment"))
-async def test_auth_refuses_a_client_destination_on_a_blocked_address_only(
-    shape: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    route: Final = "/v1/chat/completions"
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True})
-    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
-    request: Final = Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""})
-    await pre_db_read_auth_checks(
-        request=request,
-        request_data={"model": "gpt-4", **_client_destination_shapes(_PUBLIC_DESTINATION)[shape]},
-        route=route,
-    )
-    with pytest.raises(ValueError, match="is rejected by the SSRF guard"):
-        await pre_db_read_auth_checks(
-            request=request,
-            request_data={"model": "gpt-4", **_client_destination_shapes("http://127.0.0.1:8080/v1")[shape]},
-            route=route,
-        )
-
-
 class TestGetDynamicLitellmParamsClearsAdminConfigOnBaseOverride:
     """
     When the caller redirects ``api_base`` / ``base_url`` to their own
