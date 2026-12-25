@@ -16121,7 +16121,9 @@ def test_pdf_to_ollama_is_rejected_without_drop_params() -> None:
 
 def _model_without_pdf_input() -> str:
     return next(
-        name for name, entry in litellm.model_cost.items() if "/" not in name and entry.get("supports_pdf_input") is False
+        name
+        for name, entry in litellm.model_cost.items()
+        if "/" not in name and entry.get("supports_pdf_input") is False
     )
 
 
@@ -17081,6 +17083,8 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
     if custom_llm_provider == "xai":
         return "with_provider_config"
     if custom_llm_provider == "groq":
+        return "with_provider_config"
+    if custom_llm_provider == "opencode":
         return "with_provider_config"
     if custom_llm_provider == "opencode_go":
         return "with_provider_config"

@@ -158736,26 +158736,31 @@
         "source": "https://opencode.ai/inference/go/v1/models"
     },
     "opencode_go/subq-savant-1.4-free": {
-        "input_cost_per_token": 0,
         "litellm_provider": "opencode_go",
+        "mode": "responses",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
         "max_input_tokens": 4194304,
         "max_output_tokens": 4194304,
-        "mode": "responses",
-        "output_cost_per_token": 0,
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
+        "cache_read_input_token_cost": 0.0,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
         "reasoning_effort_levels": [
             "low",
             "high",
             "max"
         ],
-        "source": "https://opencode.ai/inference/go/v1/models",
-        "supported_endpoints": [
-            "/v1/responses"
-        ],
-        "supports_function_calling": true,
-        "supports_pdf_input": true,
-        "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_pdf_input": true,
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "source": "https://opencode.ai/inference/go/v1/models"
     },
     "opencode_go/text-embedding-3-small": {
         "litellm_provider": "opencode_go",
@@ -162668,5 +162673,207 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "opencode/gemini-decision-1": {
+        "litellm_provider": "opencode",
+        "mode": "decisions",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "max_input_tokens": 262144,
+        "input_cost_per_token": 1.0000000000000001e-07,
+        "output_cost_per_token": 0.0,
+        "supports_function_calling": false,
+        "supports_reasoning": false,
+        "supports_vision": true,
+        "supports_audio_input": true,
+        "supports_video_input": true,
+        "supports_pdf_input": true,
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio",
+            "video"
+        ],
+        "source": "https://opencode.ai/inference/v1/models"
+    },
+    "opencode/gemini-decision-2": {
+        "litellm_provider": "opencode",
+        "mode": "decisions",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "max_input_tokens": 262144,
+        "input_cost_per_token": 1.0000000000000001e-07,
+        "output_cost_per_token": 0.0,
+        "supports_function_calling": false,
+        "supports_reasoning": false,
+        "supports_vision": true,
+        "supports_audio_input": true,
+        "supports_video_input": true,
+        "supports_pdf_input": true,
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio",
+            "video"
+        ],
+        "source": "https://opencode.ai/inference/v1/models"
+    },
+    "opencode/gpt-6-luna-decision": {
+        "litellm_provider": "opencode",
+        "mode": "decisions",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "input_cost_per_token": 1.0000000000000001e-07,
+        "output_cost_per_token": 0.0,
+        "cache_read_input_token_cost": 1e-08,
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_12hr": 2.5e-07,
+        "tiered_pricing": [
+            {
+                "range": [
+                    0,
+                    272000
+                ],
+                "input_cost_per_token": 1.0000000000000001e-07,
+                "output_cost_per_token": 0.0,
+                "cache_read_input_token_cost": 1e-08,
+                "cache_creation_input_token_cost": 1.25e-07,
+                "cache_creation_input_token_cost_above_12hr": 2.5e-07
+            },
+            {
+                "range": [
+                    272000,
+                    1050000
+                ],
+                "input_cost_per_token": 2.0000000000000002e-07,
+                "output_cost_per_token": 0.0,
+                "cache_read_input_token_cost": 2e-08,
+                "cache_creation_input_token_cost": 2.5e-07,
+                "cache_creation_input_token_cost_above_12hr": 5e-07
+            }
+        ],
+        "supports_function_calling": false,
+        "supports_reasoning": false,
+        "supports_vision": true,
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "source": "https://opencode.ai/inference/v1/models"
+    },
+    "opencode/jev-1.13": {
+        "litellm_provider": "opencode",
+        "mode": "decisions",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "max_input_tokens": 64000,
+        "input_cost_per_token": 4.2000000000000006e-08,
+        "output_cost_per_token": 0.0,
+        "supports_function_calling": false,
+        "supports_reasoning": false,
+        "supports_response_schema": true,
+        "supports_vision": true,
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "source": "https://opencode.ai/inference/v1/models"
+    },
+    "opencode/jev-1.13-free": {
+        "litellm_provider": "opencode",
+        "mode": "decisions",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "max_input_tokens": 64000,
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
+        "supports_function_calling": false,
+        "supports_reasoning": false,
+        "supports_response_schema": true,
+        "supports_vision": true,
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "source": "https://opencode.ai/inference/v1/models"
+    },
+    "opencode/jev-1.14": {
+        "litellm_provider": "opencode",
+        "mode": "decisions",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "max_input_tokens": 64000,
+        "input_cost_per_token": 4.2000000000000006e-08,
+        "output_cost_per_token": 0.0,
+        "supports_function_calling": false,
+        "supports_reasoning": false,
+        "supports_response_schema": true,
+        "supports_vision": true,
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "source": "https://opencode.ai/inference/v1/models"
+    },
+    "opencode/jev-1.16": {
+        "litellm_provider": "opencode",
+        "mode": "decisions",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "max_input_tokens": 64000,
+        "input_cost_per_token": 2.1000000000000003e-08,
+        "output_cost_per_token": 0.0,
+        "supports_function_calling": false,
+        "supports_reasoning": false,
+        "supports_response_schema": true,
+        "supports_vision": true,
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "source": "https://opencode.ai/inference/v1/models"
+    },
+    "opencode/subq-savant-1.4-free": {
+        "litellm_provider": "opencode",
+        "mode": "responses",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "max_input_tokens": 4194304,
+        "max_output_tokens": 4194304,
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
+        "cache_read_input_token_cost": 0.0,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "supports_response_schema": true,
+        "supports_vision": true,
+        "supports_pdf_input": true,
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "source": "https://opencode.ai/inference/v1/models"
     }
 }

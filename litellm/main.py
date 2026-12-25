@@ -4742,6 +4742,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "scaledown": _complete_with_provider_config,
             "xai": _complete_with_provider_config,
             "groq": _complete_with_provider_config,
+            "opencode": _complete_with_provider_config,
             "opencode_go": _complete_with_provider_config,
             "bedrock_mantle": _complete_bedrock_mantle,
             "a2a": _complete_with_provider_config,
@@ -5728,6 +5729,7 @@ def completion(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": proxy_server_request,
                         }
                     ),
                     default_header=default_affinity_header,
@@ -6532,7 +6534,7 @@ def embedding(
                 litellm_params=litellm_params_dict,
                 headers=headers or {},
             )
-        elif custom_llm_provider == "edenai":
+        elif custom_llm_provider in ("edenai", "opencode", "opencode_go"):
             response = base_llm_http_handler.embedding(
                 model=model,
                 input=input,
@@ -8148,8 +8150,10 @@ def transcription(
         base_model=pricing_model,
     )
 
-    uses_openai_transport: Final = custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS and not (
-        provider_config is not None and provider_config.has_native_transcription_endpoint
+    uses_openai_transport: Final = (
+        custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS
+        and custom_llm_provider not in ("opencode", "opencode_go")
+        and not (provider_config is not None and provider_config.has_native_transcription_endpoint)
     )
 
     if custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS and provider_config is None:
@@ -8494,6 +8498,11 @@ def speech(
         },
         custom_llm_provider=custom_llm_provider,
     )
+    uses_generic_openai_speech: Final = (
+        custom_llm_provider in litellm.openai_compatible_providers
+        and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS
+        and custom_llm_provider not in ("opencode", "opencode_go")
+    )
     response: HttpxBinaryResponseContent | Coroutine[object, object, HttpxBinaryResponseContent] | None = None
     if custom_llm_provider in ("edenai", "dashscope", "replicate") and text_to_speech_provider_config is not None:
         litellm_params_dict["api_base"] = caller_api_base if custom_llm_provider == "dashscope" else api_base
@@ -8511,10 +8520,7 @@ def speech(
             client=client,
             _is_async=aspeech or False,
         )
-    elif custom_llm_provider == "openai" or (
-        custom_llm_provider in litellm.openai_compatible_providers
-        and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS
-    ):
+    elif custom_llm_provider == "openai" or uses_generic_openai_speech:
         if voice is None or not (isinstance(voice, str)):
             raise litellm.BadRequestError(
                 message="'voice' is required to be passed as a string for OpenAI TTS",
@@ -8745,7 +8751,10 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
+    elif (
+        custom_llm_provider in ("gnani", "gradium", "openrouter", "opencode")
+        and text_to_speech_provider_config is not None
+    ):
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:

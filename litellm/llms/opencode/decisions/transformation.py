@@ -1,0 +1,84 @@
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import ClassVar, Final
+from urllib.parse import urlparse
+
+import httpx
+from pydantic import TypeAdapter
+
+from litellm.llms.openai.decisions.transformation import OpenAIDecisionsConfig
+from litellm.llms.opencode.common_utils import (
+    OPENCODE_GO_PROVIDER,
+    OPENCODE_PROVIDER,
+    opencode_reported_cost,
+)
+from litellm.secret_managers.main import get_secret_str
+from litellm.types.decisions import DecisionsIRRequest, DecisionsIRResponse
+
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+
+
+class OpenCodeDecisionsConfig(OpenAIDecisionsConfig):
+    llm_provider: ClassVar[str] = OPENCODE_PROVIDER
+    path = "/v1/decisions"
+
+    def get_default_api_base(self) -> str | None:
+        return "https://opencode.ai"
+
+    def _family_base(self, api_base: str) -> str:
+        normalized: Final = api_base if "://" in api_base else f"https://{api_base}"
+        parsed: Final = urlparse(normalized)
+        path: Final = parsed.path.rstrip("/")
+        family_path: Final = (
+            "/inference/go/openai" if self.llm_provider == OPENCODE_GO_PROVIDER else "/inference/openai"
+        )
+        origin: Final = f"{parsed.scheme or 'https'}://{parsed.netloc}"
+        if (parsed.hostname or "").lower() == "opencode.ai" or not path:
+            return f"{origin}{family_path}"
+        return f"{origin}{path}"
+
+    def resolve_api_base(self, api_base: str | None) -> str | None:
+        resolved: Final = api_base or get_secret_str("OPENCODE_API_BASE") or self.get_default_api_base()
+        return None if resolved is None else self._family_base(resolved)
+
+    def resolve_api_key(self, api_key: str | None) -> str | None:
+        return api_key or get_secret_str("OPENCODE_API_KEY")
+
+    def resolve_credential(
+        self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return api_key
+
+    def get_complete_url(self, api_base: str, model: str) -> str:
+        return super().get_complete_url(self._family_base(api_base), model)
+
+    def transform_decisions_response(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        raw_response: httpx.Response,
+        request: DecisionsIRRequest,
+    ) -> DecisionsIRResponse:
+        response: Final = super().transform_decisions_response(model, custom_llm_provider, raw_response, request)
+        payload: Final = _JSON_OBJECT.validate_json(raw_response.content)
+        reported_cost: Final = opencode_reported_cost(payload.get("usage"), self.llm_provider)
+        return replace(response, reported_cost=reported_cost) if reported_cost is not None else response
+
+    def provider_reported_cost(self, response: DecisionsIRResponse) -> float | None:
+        return response.reported_cost
+
+
+class OpenCodeGoDecisionsConfig(OpenCodeDecisionsConfig):
+    llm_provider: ClassVar[str] = OPENCODE_GO_PROVIDER
+
+    def resolve_api_base(self, api_base: str | None) -> str | None:
+        resolved: Final = (
+            api_base
+            or get_secret_str("OPENCODE_GO_API_BASE")
+            or get_secret_str("OPENCODE_API_BASE")
+            or self.get_default_api_base()
+        )
+        return None if resolved is None else self._family_base(resolved)
+
+    def resolve_api_key(self, api_key: str | None) -> str | None:
+        return api_key or get_secret_str("OPENCODE_GO_API_KEY") or get_secret_str("OPENCODE_API_KEY")
