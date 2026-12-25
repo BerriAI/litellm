@@ -203,6 +203,7 @@ fn attempt<S: RowSource>(
         }
         (_, Some(_)) => return Some(Unpriced::NotPorted(Kind::Tokens).into()),
     };
+    let completion = completion + rule::song_fee(candidate, row, &query.usage);
     let breakdown_row = match lookup {
         Lookup::Given {
             breakdown_by_name: true,
@@ -745,6 +746,38 @@ mod tests {
             receipt.defaulted_to_zero,
             [Meter::TEXT_INPUT, Meter::TEXT_OUTPUT]
         );
+    }
+
+    #[rstest]
+    #[case::gemini_song_row("gemini", true, 3, 0.75)]
+    #[case::gemini_image_row("gemini", false, 3, 0.0)]
+    #[case::no_song("gemini", true, 0, 0.0)]
+    #[case::another_provider("mistral", true, 3, 0.0)]
+    fn a_gemini_song_row_bills_each_song_at_its_flat_output_price(
+        #[case] provider: &str,
+        #[case] bills_each_song: bool,
+        #[case] songs: u64,
+        #[case] expected: f64,
+    ) {
+        let provider = Provider::Other(provider.into());
+        let row = TestRow {
+            facts: crate::row::RowFacts {
+                bills_each_song,
+                ..Default::default()
+            },
+            ..crate::testing::unit_row(&[(
+                Meter::Output(crate::price::OutputUnit::Image(None)),
+                0.25,
+            )])
+        };
+        let source = TestSource::with_row("song", row);
+        let spent = TokenUsage {
+            generated_songs: songs,
+            ..usage(0, 0)
+        };
+        let receipt = priced(price(&source, &tokens_query(provider, "song", spent)));
+
+        assert_eq!(receipt.total, expected);
     }
 
     #[rstest]

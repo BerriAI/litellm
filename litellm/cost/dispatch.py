@@ -424,9 +424,13 @@ def _override_row_cost(
             model_info=row,
             custom_llm_provider=custom_llm_provider,
         )
-    prompt_cost, completion_cost = _rust_override_row_token_cost(
-        row, model, custom_llm_provider, usage, service_tier, data_residency, vertex_location, completion_window
-    ) or generic_cost_per_token(
+    songs: Final = gemini_pricing.generated_songs(response) if custom_llm_provider == "gemini" else 0
+    rust_priced: Final = _rust_override_row_token_cost(
+        row, model, custom_llm_provider, usage, service_tier, data_residency, vertex_location, completion_window, songs
+    )
+    if rust_priced is not None:
+        return rust_priced
+    prompt_cost, completion_cost = generic_cost_per_token(
         model=model,
         usage=usage,
         custom_llm_provider=custom_llm_provider or "",
@@ -437,7 +441,7 @@ def _override_row_cost(
         completion_window=completion_window,
     )
     if custom_llm_provider == "gemini":
-        return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
+        return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(songs, row)
     return prompt_cost, completion_cost
 
 
@@ -469,6 +473,7 @@ def _rust_override_row_token_cost(
     data_residency: str | None,
     vertex_location: str | None,
     completion_window: str | None,
+    generated_songs: int = 0,
 ) -> tuple[float, float] | None:
     """Rust's token cost on an override row, the generic rule whatever the provider. None leaves the call to the
     Python generic rule."""
@@ -483,6 +488,7 @@ def _rust_override_row_token_cost(
         data_residency,
         vertex_location,
         row=dict(row),
+        generated_songs=generated_songs,
     )
 
 
@@ -796,6 +802,7 @@ def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
         call.data_residency,
         call.vertex_location,
         _reported_cost(call),
+        generated_songs=gemini_pricing.generated_songs(call.response) if call.custom_llm_provider == "gemini" else 0,
     )
 
 
@@ -872,8 +879,8 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
                 model=model, usage=usage, custom_llm_provider="azure", service_tier=service_tier
             )
         case "gemini":
-            return gemini_pricing.cost_per_token(
-                model=model, usage=usage, service_tier=service_tier, response=call.response
+            return generic_cost_per_token(
+                model=model, usage=usage, custom_llm_provider="gemini", service_tier=service_tier
             )
         case "deepseek" | "tencent" as provider:
             return generic_cost_per_token(model=model, usage=usage, custom_llm_provider=provider)

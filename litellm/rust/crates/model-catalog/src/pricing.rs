@@ -123,6 +123,17 @@ pub(crate) fn row_facts(fields: &Fields) -> RowFacts {
                     .as_u64()
             })
             .unwrap_or(0),
+        bills_each_song: {
+            let outputs = |modality: &str| {
+                fields
+                    .get("supported_output_modalities")
+                    .and_then(Value::as_array)
+                    .is_some_and(|listed| {
+                        listed.iter().any(|named| named.as_str() == Some(modality))
+                    })
+            };
+            outputs("audio") && !outputs("image")
+        },
     }
 }
 

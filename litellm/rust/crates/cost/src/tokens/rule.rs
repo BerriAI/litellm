@@ -152,9 +152,7 @@ impl Rule {
             {
                 Ok(Self::GenericWithResidency)
             }
-            Provider::Other(name) if name == "gemini" && !web_search && !bills_each_output(row) => {
-                Ok(Self::Generic)
-            }
+            Provider::Other(name) if name == "gemini" && !web_search => Ok(Self::Generic),
             Provider::Other(name) if name == "lemonade" => Ok(Self::Lemonade),
             Provider::Other(name) if name == "perplexity" => Ok(Self::Perplexity),
             Provider::Other(name)
@@ -178,7 +176,7 @@ impl Rule {
                 Ok(Self::Dashscope)
             }
             Provider::Other(name) if name == "xai" && !web_search => Ok(Self::Xai),
-            // a Gemini row billed per output and an Azure model router call, which the arms above turned away
+            // a Gemini web search and an Azure model router call, which the arms above turned away
             Provider::Other(name) if matches!(name.as_str(), "gemini" | "azure") => {
                 Err(Kind::Tokens)
             }
@@ -395,14 +393,20 @@ fn is_model_router(model: &str) -> bool {
 
 /// `_per_second_pricing_cost`: a row without a positive token price or tiers, in a wall-clock mode, with a
 /// per-second price bills response time, not tokens
-/// A Gemini row with a flat price per output, which `chat/providers/gemini.py` `cost_per_generated_song` may bill
-/// off the response for each Lyria song
-fn bills_each_output(row: &impl LoweredRow) -> bool {
+/// `cost_per_generated_song`: Lyria bills a flat price per song, which its row lists as `output_cost_per_image`
+pub(super) fn song_fee(candidate: &Candidate, row: &impl LoweredRow, usage: &TokenUsage) -> Usd {
+    let gemini = matches!(&candidate.provider, Provider::Other(name) if name == "gemini");
+    if !gemini || !row.facts().bills_each_song {
+        return Usd::ZERO;
+    }
     let meter = Meter::Output(OutputUnit::Image(None));
     row.prices()
         .flat()
         .get(&crate::price::Price::online(meter, Default::default()))
-        .is_some_and(|rate| rate.get() > 0.0)
+        .filter(|rate| rate.get() > 0.0)
+        .map_or(Usd::ZERO, |rate| {
+            rate * Quantity::Count(usage.generated_songs)
+        })
 }
 
 fn bills_seconds(row: &impl LoweredRow) -> bool {
@@ -663,18 +667,6 @@ mod tests {
             ..TestRow::default()
         },
         Ok(Rule::Anthropic)
-    )]
-    #[case::gemini_flat_price_per_output(
-        Provider::Other("gemini".to_owned()),
-        "lyria",
-        TestRow {
-            prices: prices(&[
-                (Meter::TEXT_INPUT, ServiceTier::Standard, BASE, 1.0),
-                (Meter::Output(OutputUnit::Image(None)), ServiceTier::Standard, BASE, 1.0),
-            ]),
-            ..TestRow::default()
-        },
-        Err(Kind::Tokens)
     )]
     fn a_row_main_prices_another_way_is_left_to_python(
         #[case] provider: Provider,

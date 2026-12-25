@@ -15,29 +15,7 @@ if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
 
 
-def cost_per_token(
-    model: str, usage: "Usage", service_tier: str | None = None, response: object | None = None
-) -> tuple[float, float]:
-    """
-    Calculates the cost per token for a given model, prompt tokens, and completion tokens.
-
-    Follows the same logic as Anthropic's cost per token calculation.
-    """
-    from litellm.cost.shared.token_cost import generic_cost_per_token
-    from litellm.utils import get_model_info
-
-    row: Final = get_model_info(model=model, custom_llm_provider="gemini")
-    prompt_cost, completion_cost = generic_cost_per_token(
-        model=model,
-        usage=usage,
-        custom_llm_provider="gemini",
-        service_tier=service_tier,
-        model_info=row,
-    )
-    return prompt_cost, completion_cost + cost_per_generated_song(response, row)
-
-
-def cost_per_generated_song(response: object | None, model_info: "ModelInfo") -> float:
+def cost_per_generated_song(songs: int, model_info: "ModelInfo") -> float:
     """
     Lyria bills a flat price per generated song and reports no output tokens to bill, so the
     song is read off the response. The row carries the price in ``output_cost_per_image``.
@@ -46,10 +24,10 @@ def cost_per_generated_song(response: object | None, model_info: "ModelInfo") ->
     per_song: Final = model_info.get("output_cost_per_image")
     if not per_song or "audio" not in output_modalities or "image" in output_modalities:
         return 0.0
-    return per_song * _generated_songs(response)
+    return per_song * songs
 
 
-def _generated_songs(response: object | None) -> int:
+def generated_songs(response: object | None) -> int:
     from litellm.types.interactions import InteractionsAPIResponse
     from litellm.types.utils import ModelResponse, TextCompletionResponse
 

@@ -278,6 +278,8 @@ pub struct TokenUsage {
     pub input_audio_seconds: f64,
     pub input_video_seconds: f64,
     pub queries: u64,
+    /// The songs a Gemini response carries, which the host counts off the response
+    pub generated_songs: u64,
     /// `server_tool_use.web_search_requests` when the usage reports it, zero included
     pub web_search: Option<WebSearchUse>,
     pub speed: Option<Speed>,
