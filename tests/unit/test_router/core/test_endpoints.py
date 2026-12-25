@@ -289,6 +289,7 @@ _DEPLOYMENT_AWS_IDENTITY: Final = {
     "aws_session_token": "deployment-session-token",
     "aws_profile_name": "deployment-profile",
 }
+_CALLER_KEY_PAIR: Final = {"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}
 
 
 def _aws_identity(kwargs: Mapping[str, object]) -> Mapping[str, object]:
@@ -298,29 +299,53 @@ def _aws_identity(kwargs: Mapping[str, object]) -> Mapping[str, object]:
 
 
 @pytest.mark.parametrize(
-    "caller_identity",
+    ("deployment_params", "router_defaults", "caller_request"),
     [
-        pytest.param({}, id="no caller keys"),
+        pytest.param(_DEPLOYMENT_AWS_IDENTITY, {}, {"api_base": "https://caller.example"}, id="deployment keys"),
         pytest.param(
-            {"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}, id="caller key pair"
+            _DEPLOYMENT_AWS_IDENTITY,
+            {},
+            {"api_base": "https://caller.example", **_CALLER_KEY_PAIR},
+            id="caller key pair over deployment keys",
+        ),
+        pytest.param(
+            {"litellm_credential_name": "stored-aws-keys"},
+            {},
+            {"api_base": "https://caller.example"},
+            id="stored credential",
+        ),
+        pytest.param({}, _DEPLOYMENT_AWS_IDENTITY, {"api_base": "https://caller.example"}, id="router default keys"),
+        pytest.param(
+            {**_DEPLOYMENT_AWS_IDENTITY, "aws_bedrock_runtime_endpoint": "https://deployment-endpoint.example"},
+            {},
+            {"aws_bedrock_runtime_endpoint": "https://caller.example"},
+            id="caller runtime endpoint",
         ),
     ],
 )
-async def test_a_rerank_whose_caller_sets_api_base_carries_none_of_the_deployments_aws_identity(
-    make_core: MakeCore, host: ScriptedHost, caller_identity: dict[str, str]
+async def test_a_bedrock_rerank_whose_caller_picks_the_endpoint_carries_only_the_callers_connection(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    deployment_params: dict[str, str],
+    router_defaults: dict[str, str],
+    caller_request: dict[str, str],
 ):
-    core: Final = _one_group(make_core, model="bedrock/cohere.rerank-v3-5:0", **_DEPLOYMENT_AWS_IDENTITY)
-
-    await core.arerank(  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
-        model="g", query="q", documents=["a"], api_base="https://caller.example", **caller_identity
+    core: Final = make_core(
+        model_list=[deployment("g", "d1", model="bedrock/cohere.rerank-v3-5:0", **deployment_params)],
+        default_litellm_params=router_defaults,
     )
 
+    await core.arerank(model="g", query="q", documents=["a"], **caller_request)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
     sent: Final = host.calls_to("arerank")[0].kwargs
-    assert _aws_identity(sent) == caller_identity
+    assert _aws_identity(sent) == _aws_identity(caller_request)
+    assert sent.get("aws_bedrock_runtime_endpoint") == caller_request.get("aws_bedrock_runtime_endpoint")
+    assert "litellm_credential_name" not in sent
+    assert "api_key" not in sent
     assert sent["anthropic_disable_workload_identity_federation"] is True
 
 
-async def test_a_rerank_on_the_deployments_own_endpoint_keeps_its_aws_identity(
+async def test_a_bedrock_rerank_on_the_deployments_own_endpoint_keeps_its_aws_identity(
     make_core: MakeCore, host: ScriptedHost
 ):
     core: Final = _one_group(make_core, model="bedrock/cohere.rerank-v3-5:0", **_DEPLOYMENT_AWS_IDENTITY)

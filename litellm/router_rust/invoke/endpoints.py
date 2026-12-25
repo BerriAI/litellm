@@ -54,6 +54,7 @@ from litellm.router_rust.invoke.shaping import (
     Shaping,
     as_dict,
     deployment_params_with_request_reasoning_override,
+    deployment_provider,
     drop_unsupported_classifier_reasoning_effort,
     metadata_bucket,
     stamp_deployment_num_retries,
@@ -71,7 +72,6 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_request_queue
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
-from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS
 from litellm.vector_stores.search_query import store_search_params
 
 if TYPE_CHECKING:
@@ -1032,14 +1032,32 @@ _VECTOR_STORE_SEARCH_OPS: Final = frozenset({"vector_stores.main.asearch", "vect
 
 
 def _deployment_params(
-    plan: Plan, deployment: Mapping[str, object], request: Mapping[str, object]
+    plan: Plan, deployment: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
     params: Final = as_dict(deployment.get("litellm_params"))
-    if plan.host_op in _VECTOR_STORE_SEARCH_OPS:
-        return as_dict(store_search_params(params))
-    if plan.kind == "rerank" and not is_blank_credential(request.get("api_base")):
-        return {**without(params, *AWS_AUTH_PARAM_KEYS), DISABLE_WORKLOAD_IDENTITY_PARAM: True}
-    return params
+    return as_dict(store_search_params(params)) if plan.host_op in _VECTOR_STORE_SEARCH_OPS else params
+
+
+_CALLER_CONNECTION_PARAMS: Final = UPSTREAM_BOUND_PARAMS | {"litellm_credential_name"}
+_BEDROCK_ENDPOINT_PARAMS: Final = ("api_base", "aws_bedrock_runtime_endpoint")
+
+
+def _caller_bedrock_rerank_connection(
+    plan: Plan, data: Mapping[str, object], request: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    if plan.kind != "rerank" or deployment_provider(data) != "bedrock":
+        return None
+    if all(is_blank_credential(request.get(param)) for param in _BEDROCK_ENDPOINT_PARAMS):
+        return None
+    return {**only(request, *_CALLER_CONNECTION_PARAMS), DISABLE_WORKLOAD_IDENTITY_PARAM: True}
+
+
+def _with_only_caller_connection(
+    call: Mapping[str, object], caller_connection: Mapping[str, object] | None
+) -> Mapping[str, object]:
+    if caller_connection is None:
+        return call
+    return {**without(call, *_CALLER_CONNECTION_PARAMS), **caller_connection}
 
 
 def _validate_decisions_connection(plan: Plan, data: Mapping[str, object], request: Mapping[str, object]) -> None:
@@ -1093,7 +1111,8 @@ def _attempt_call(
     shaping: Final = core.shaping
     kwargs: Final = without(request, *ROUTING_KEYS)
     named: Final = {name: kwargs.pop(name) for name in plan.named if name in kwargs}
-    data: Final = _deployment_params(plan, deployment, kwargs)
+    data: Final = _deployment_params(plan, deployment)
+    caller_connection: Final = _caller_bedrock_rerank_connection(plan, data, kwargs)
     model_name: Final = str(data.get("model"))
     _validate_decisions_connection(plan, data, request)
     caching: Final = shaping.cache_responses
@@ -1139,7 +1158,13 @@ def _attempt_call(
                 "client": model_client(core, plan, deployment, kwargs),
                 **kwargs,
             }
-            return AttemptCall(plan.host_op, without_router_only_kwargs(final), kwargs, model_name, group)
+            return AttemptCall(
+                plan.host_op,
+                without_router_only_kwargs(_with_only_caller_connection(final, caller_connection)),
+                kwargs,
+                model_name,
+                group,
+            )
         case "speech":
             update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
             voice = kwargs.pop("voice", None)  # rebind-ok: rebound as the Python router rebinds it
