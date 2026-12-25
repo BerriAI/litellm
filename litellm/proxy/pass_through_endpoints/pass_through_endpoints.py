@@ -105,7 +105,12 @@ from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.socket_logging import SocketLogging
-from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_send, redact_key_query_suffix
+from litellm.litellm_core_utils.url_utils import (
+    SSRFError,
+    async_safe_send,
+    redact_key_query_param,
+    redact_key_query_suffix,
+)
 from litellm.llms.anthropic.common_utils import (
     anthropic_accepts_user_id,
     anthropic_upstream_user_id_limit,
@@ -2137,7 +2142,7 @@ async def pass_through_request(
         )
         async_client: Final = async_client_obj.client
         passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
-            url=str(url),
+            url=redact_key_query_param(str(url)),
             request_body=_parsed_body,
             request_method=getattr(request, "method", None),
             cost_per_request=cost_per_request,

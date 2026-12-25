@@ -16618,34 +16618,46 @@ def test_pass_through_logging_kwargs_carry_the_request_url_with_the_query_key_ma
     )
 
 
+_UPSTREAM: Final = "https://upstream.example.test/v1beta/models"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "incoming_query, logged_query",
+    "target, incoming_query, logged_api_base, logged_payload_url",
     [
-        ("key=query-key-of-the-caller&pageSize=5", f"key={REDACTED_HEADER_VALUE}&pageSize=5"),
-        ("x=%23&key=query-key-of-the-caller", f"x=%23&key={REDACTED_HEADER_VALUE}"),
+        (
+            _UPSTREAM,
+            "key=query-key-of-the-caller&pageSize=5",
+            f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}&pageSize=5",
+            _UPSTREAM,
+        ),
+        (_UPSTREAM, "x=%23&key=query-key-of-the-caller", f"{_UPSTREAM}?x=%23&key={REDACTED_HEADER_VALUE}", _UPSTREAM),
+        (
+            f"{_UPSTREAM}?key=provider-key-of-the-proxy",
+            "",
+            f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}",
+            f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}",
+        ),
     ],
 )
 async def test_pass_through_logs_the_upstream_url_with_its_key_query_masked(
-    monkeypatch: pytest.MonkeyPatch, incoming_query: str, logged_query: str
+    monkeypatch: pytest.MonkeyPatch, target: str, incoming_query: str, logged_api_base: str, logged_payload_url: str
 ) -> None:
     import litellm
     from litellm.integrations.custom_logger import CustomLogger
 
-    class _LoggedApiBases(CustomLogger):
+    class _LoggedUrls(CustomLogger):
         def __init__(self) -> None:
             super().__init__()
-            self.api_bases: list[object] = []
+            self.urls: list[tuple[object, object]] = []
 
         def log_pre_api_call(self, model, messages, kwargs):
-            self.api_bases.append(kwargs["additional_args"]["api_base"])
+            self.urls.append((kwargs["additional_args"]["api_base"], kwargs["passthrough_logging_payload"]["url"]))
 
-    logged: Final = _LoggedApiBases()
+    logged: Final = _LoggedUrls()
     monkeypatch.setattr(litellm, "input_callback", [logged])
 
-    await _run_pass_through_and_capture_wire_url(
-        target="https://upstream.example.test/v1beta/models", incoming_query=incoming_query
-    )
+    await _run_pass_through_and_capture_wire_url(target=target, incoming_query=incoming_query)
 
-    assert logged.api_bases == [f"https://upstream.example.test/v1beta/models?{logged_query}"]
+    assert logged.urls == [(logged_api_base, logged_payload_url)]
 

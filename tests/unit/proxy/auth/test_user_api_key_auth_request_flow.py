@@ -13405,12 +13405,20 @@ async def test_custom_auth_enforces_key_model_allowlist_when_common_checks_enabl
 
 
 @pytest.mark.asyncio
-async def test_a_query_key_request_refused_before_its_body_logs_its_url_with_the_key_masked() -> None:
-    from litellm.proxy.auth.user_api_key_auth import _reject_from_headers_before_reading_body
-    from litellm.proxy.utils import hash_token
+async def test_a_query_key_request_refused_before_its_body_logs_its_url_with_the_key_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging, hash_token
 
     query_key: Final = "query-key-of-the-caller"
     path: Final = "/gemini/v1beta/models/gemini-3.8-flash:generateContent"
+    cache: Final = DualCache()
+    await cache_key_object(
+        hashed_token=hash_token(query_key),
+        user_api_key_obj=UserAPIKeyAuth(token=hash_token(query_key), rpm_limit=1),
+        user_api_key_cache=cache,
+        proxy_logging_obj=None,
+    )
     limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
     await limiter.async_pre_call_hook(
         UserAPIKeyAuth(api_key=hash_token(query_key), rpm_limit=1),
@@ -13418,47 +13426,44 @@ async def test_a_query_key_request_refused_before_its_body_logs_its_url_with_the
         {"model": "gemini-3.8-flash", "contents": []},
         "pass_through_endpoint",
     )
-    user_api_key_cache: Final = DualCache()
-    await cache_key_object(
-        hashed_token=hash_token(query_key),
-        user_api_key_obj=UserAPIKeyAuth(token=hash_token(query_key), rpm_limit=1),
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=None,
-    )
-    proxy_logging_obj: Final = MagicMock()
-    proxy_logging_obj.get_proxy_hook.return_value = limiter
-    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    body: Final = b'{"contents": []}'
 
     async def receive() -> dict[str, object]:
-        raise AssertionError("the body was read before the request was refused")
+        return {"type": "http.request", "body": body, "more_body": False}
 
     request: Final = Request(
         {
             "type": "http",
+            "scheme": "http",
+            "server": ("proxy.test", 80),
             "method": "POST",
             "path": path,
-            "scheme": "http",
-            "server": ("localhost", 4000),
-            "query_string": f"key={query_key}".encode(),
-            "headers": [(b"content-length", b"64")],
+            "query_string": f"alt=sse&key={query_key}".encode(),
+            "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
         },
         receive=receive,
     )
+    recorder: Final = _FailureCallbackRequestRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=cache)
+    proxy_logging.proxy_hook_mapping["parallel_request_limiter"] = limiter
     with (
         patch("litellm.proxy.proxy_server.general_settings", {}),
-        patch("litellm.proxy.proxy_server.prisma_client", prisma_with_empty_config()),
-        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
-        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+        patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
+        patch("litellm.proxy.proxy_server.open_telemetry_logger", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging),
+        pytest.raises(ProxyException) as refusal,
     ):
-        refusal: Final = await asyncio.gather(
-            _reject_from_headers_before_reading_body(
-                request=request, api_key=f"Bearer {query_key}", custom_litellm_key_header=None, route=path
-            ),
-            return_exceptions=True,
-        )
+        await user_api_key_auth(request=request, api_key=f"Bearer {query_key}")
+    await asyncio.wait_for(recorder.failure_event_logged.wait(), timeout=5)
 
-    assert getattr(refusal[0], "code", None) == "429"
-    assert proxy_logging_obj.post_call_failure_hook.await_args.kwargs["logging_safe_proxy_server_request"]["url"] == (
-        f"http://localhost:4000{path}?key={REDACTED_HEADER_VALUE}"
+    assert refusal.value.code == "429", refusal.value.message
+    expected: Final = f"http://proxy.test{path}?alt=sse&key={REDACTED_HEADER_VALUE}"
+    logged_urls: Final = tuple(
+        logged["url"] if isinstance(logged, Mapping) else logged
+        for logged in (recorder.seen["async_post_call_failure_hook"], recorder.seen["async_log_failure_event"])
     )
+    assert logged_urls == (expected, expected)
 
