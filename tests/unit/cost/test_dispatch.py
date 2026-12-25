@@ -10030,6 +10030,19 @@ def test_ocr_cost_bills_azure_document_intelligence_add_on_pages_at_their_cost_m
     )
 
 
+def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons():
+    from litellm.cost.ocr.calculator import ocr_cost
+
+    assert UNMAPPED_OCR_MODEL not in litellm.model_cost
+    cost, _ = ocr_cost(
+        model=UNMAPPED_OCR_MODEL,
+        custom_llm_provider="azure_ai",
+        response=_azure_di_response(UNMAPPED_OCR_MODEL, add_on_pages=6, query_fields_pages=2),
+        model_info={"ocr_add_on_cost_per_page": 0.5, "ocr_query_fields_cost_per_page": 0.25},
+    )
+    assert cost == pytest.approx(0.5 * 6 + 0.25 * 2)
+
+
 def test_completion_cost_ocr_bills_add_on_pages_at_request_level_pricing():
     logging_obj = _ocr_logging_obj({"ocr_cost_per_page": 0.01, "ocr_add_on_cost_per_page": 0.5})
 

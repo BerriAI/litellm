@@ -2870,6 +2870,27 @@ class TestGetRouterDeploymentModelInfo:
         finally:
             litellm.model_cost.pop(deployment_id, None)
 
+    def test_add_on_only_deployment_pricing_counts_as_declared_pricing(self, logging_obj) -> None:
+        deployment_id = "deploy-ocr-add-on-only-pricing-1"
+        litellm.model_cost[deployment_id] = {
+            "id": deployment_id,
+            "litellm_provider": "azure_ai",
+            "mode": "ocr",
+            "ocr_add_on_cost_per_page": 0.5,
+            "ocr_query_fields_cost_per_page": 0.25,
+        }
+        logging_obj.litellm_params = {
+            "litellm_metadata": {"model_info": {"id": deployment_id}},
+            "model": "azure_ai/doc-intelligence/prebuilt-layout",
+        }
+        logging_obj.model_call_details["model"] = "azure_ai/doc-intelligence/prebuilt-layout"
+        try:
+            info = logging_obj.get_router_deployment_model_info()
+            assert info is not None
+            assert (info["ocr_add_on_cost_per_page"], info["ocr_query_fields_cost_per_page"]) == (0.5, 0.25)
+        finally:
+            litellm.model_cost.pop(deployment_id, None)
+
     def test_ocr_only_deployment_pricing_reaches_batch_ocr_cost(self, logging_obj) -> None:
         """Regression: a deployment priced only per page was treated as unpriced, so a retrieved OCR batch
         billed at the published rate while the same deployment's synchronous OCR calls billed at its own."""

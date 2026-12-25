@@ -377,7 +377,7 @@ impl BaseOcrConfig for AzureDocumentIntelligenceOcrConfig {
                 model,
                 response,
                 OcrSettings::default().document_intelligence_dpi,
-                None,
+                &[],
             )
         })
     }
@@ -404,7 +404,7 @@ impl BaseOcrConfig for AzureDocumentIntelligenceOcrConfig {
                 model,
                 decoded.data,
                 context.connection.settings.document_intelligence_dpi,
-                requested_features(context.url).as_deref(),
+                &requested_features(context.url),
             )?
         })
     }
@@ -700,22 +700,24 @@ fn build_request(document: OcrDocument) -> Result<DocumentIntelligenceRequest, E
     })
 }
 
-fn requested_features(url: &str) -> Option<String> {
+fn requested_features(url: &str) -> Vec<String> {
     Url::parse(url)
-        .ok()?
-        .query_pairs()
-        .find(|(name, _)| name == FEATURES_PARAM)
-        .map(|(_, features)| features.into_owned())
+        .map(|url| {
+            url.query_pairs()
+                .filter(|(name, _)| name == FEATURES_PARAM)
+                .flat_map(|(_, features)| {
+                    features
+                        .split(',')
+                        .map(|feature| feature.trim().to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-fn usage_info(pages_processed: i64, features: Option<&str>) -> Result<OcrUsageInfo, Error> {
-    let requested = |name: &str| {
-        features.is_some_and(|features| {
-            features
-                .split(',')
-                .any(|feature| feature.trim().eq_ignore_ascii_case(name))
-        })
-    };
+fn usage_info(pages_processed: i64, features: &[String]) -> Result<OcrUsageInfo, Error> {
+    let requested = |name: &str| features.iter().any(|feature| feature.eq_ignore_ascii_case(name));
     let add_ons = PAGE_PRICED_ADD_ON_FEATURES
         .into_iter()
         .filter(|name| requested(name))
@@ -737,7 +739,7 @@ fn transform_completed_response(
     model: &str,
     response: AzureDocumentIntelligenceOperation,
     dpi: i64,
-    features: Option<&str>,
+    features: &[String],
 ) -> Result<LiteLLMOcrResponse, Error> {
     if response.status != Some(OperationStatus::Succeeded) {
         return Err(Error::OperationStatus(
