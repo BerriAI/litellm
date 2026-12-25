@@ -1023,6 +1023,7 @@ def update_litellm_params_for_health_check(
       deployment sets none, so legacy `sagemaker/` probes reach that component the way routed requests do
     """
     incoming_model: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("model")
+    deployment_voice: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("voice")
     base_model_owner: Final = deployment_model or (incoming_model if isinstance(incoming_model, str) else None)
     mode: Final = resolve_health_check_mode(
         model_info,
@@ -1060,6 +1061,7 @@ def update_litellm_params_for_health_check(
         litellm_params["voice"] = (
             _MODEL_INFO_ADAPTER.validate_python(model_info).get("health_check_voice")
             or _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("voice")
+            or deployment_voice
             or "alloy"
         )
 

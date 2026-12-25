@@ -22,7 +22,7 @@ from litellm.proxy.health_check import (
     resolve_health_check_mode,
     update_litellm_params_for_health_check,
 )
-from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec, recording_service
+from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 
 
 @pytest.mark.asyncio
@@ -851,6 +851,12 @@ def test_health_check_params_lose_to_the_audio_speech_voice_knob():
         pytest.param({}, {}, "alloy", id="no-voice-anywhere"),
         pytest.param({"health_check_voice": ""}, {"voice": ""}, "alloy", id="empty-voices"),
         pytest.param(
+            {"health_check_params": {"voice": ""}}, {"voice": "Puck"}, "Puck", id="empty-params-voice-keeps-deployment"
+        ),
+        pytest.param(
+            {"health_check_params": {"voice": None}}, {"voice": "Puck"}, "Puck", id="null-params-voice-keeps-deployment"
+        ),
+        pytest.param(
             {"health_check_model": "dashscope/qwen-tts"},
             {"voice": "Puck"},
             "Puck",
@@ -869,14 +875,8 @@ def test_audio_speech_probe_keeps_the_configured_voice(
     assert updated["voice"] == expected_voice
 
 
-def _voice_rejection(voice: str) -> ResponseSpec:
-    return ResponseSpec(
-        status=400, body={"error": {"message": f"Invalid voice: {voice}", "type": "invalid_request_error"}}
-    )
-
-
-def _sent_voices(server: RecordingServer) -> list[object]:
-    return [request.body.get("voice") if isinstance(request.body, dict) else None for request in server.requests]
+def _voice_rejection(voice: str) -> httpx.Response:
+    return httpx.Response(400, json={"error": {"message": f"Invalid voice: {voice}", "type": "invalid_request_error"}})
 
 
 @pytest.mark.asyncio
@@ -896,7 +896,7 @@ def _sent_voices(server: RecordingServer) -> list[object]:
         pytest.param(
             {},
             "Puck",
-            [_voice_rejection("Puck"), ResponseSpec(status=404, body={"detail": {"message": "voice_not_found"}})],
+            [_voice_rejection("Puck"), httpx.Response(404, json={"detail": {"message": "voice_not_found"}})],
             ["Puck", "alloy"],
             "Invalid voice: Puck",
             id="rejected-again-with-a-404",
@@ -904,7 +904,7 @@ def _sent_voices(server: RecordingServer) -> list[object]:
         pytest.param(
             {},
             "Puck",
-            [ResponseSpec(status=429, body={"error": {"message": "Rate limit reached", "type": "requests"}})],
+            [httpx.Response(429, json={"error": {"message": "Rate limit reached", "type": "requests"}})],
             ["Puck"],
             "Rate limit reached",
             id="rate-limited-voice-is-not-retried",
@@ -912,7 +912,7 @@ def _sent_voices(server: RecordingServer) -> list[object]:
         pytest.param(
             {},
             "Puck",
-            [ResponseSpec(status=500, body={"error": {"message": "Upstream failed", "type": "server_error"}})],
+            [httpx.Response(500, json={"error": {"message": "Upstream failed", "type": "server_error"}})],
             ["Puck", "alloy"],
             None,
             id="server-error-on-the-voice",
@@ -920,7 +920,7 @@ def _sent_voices(server: RecordingServer) -> list[object]:
         pytest.param(
             {},
             "Puck",
-            [ResponseSpec(status=403, body={"error": {"message": "No access to voice", "type": "permission"}})],
+            [httpx.Response(403, json={"error": {"message": "No access to voice", "type": "permission"}})],
             ["Puck", "alloy"],
             None,
             id="voice-the-account-cannot-use",
@@ -928,7 +928,7 @@ def _sent_voices(server: RecordingServer) -> list[object]:
         pytest.param(
             {},
             "Puck",
-            [ResponseSpec(status=503, body={"error": {"message": "Overloaded", "type": "server_error"}})],
+            [httpx.Response(503, json={"error": {"message": "Overloaded", "type": "server_error"}})],
             ["Puck"],
             "Overloaded",
             id="overloaded-provider-is-not-retried",
@@ -936,7 +936,7 @@ def _sent_voices(server: RecordingServer) -> list[object]:
         pytest.param(
             {},
             "Puck",
-            [ResponseSpec(status=401, body={"error": {"message": "Incorrect API key", "type": "invalid_api_key"}})],
+            [httpx.Response(401, json={"error": {"message": "Incorrect API key", "type": "invalid_api_key"}})],
             ["Puck"],
             "Incorrect API key",
             id="bad-credentials-are-not-retried",
@@ -963,22 +963,26 @@ def _sent_voices(server: RecordingServer) -> list[object]:
     ],
 )
 async def test_run_model_health_check_retries_a_rejected_configured_voice_with_alloy(
+    monkeypatch: pytest.MonkeyPatch,
     model_info: dict[str, object],
     deployment_voice: str,
-    responses: list[ResponseSpec],
+    responses: list[httpx.Response],
     expected_voices: list[str],
     expected_error: str | None,
 ) -> None:
-    with recording_service() as server:
-        server.default_response = ResponseSpec(body={})
-        server.expected_requests = len(expected_voices)
-        for response in responses:
-            server.enqueue(response)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    queued: Final = list(responses)
+
+    def speech(request: httpx.Request) -> httpx.Response:
+        return queued.pop(0) if queued else httpx.Response(200, content=b"audio")
+
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("https://tts.test/v1/audio/speech").mock(side_effect=speech)
         result: Final = await hc_module._run_model_health_check(
             {
                 "litellm_params": {
                     "model": "openai/tts-1",
-                    "api_base": server.base_url,
+                    "api_base": "https://tts.test/v1",
                     "api_key": "test-key",
                     "max_retries": 0,
                     "voice": deployment_voice,
@@ -986,8 +990,9 @@ async def test_run_model_health_check_retries_a_rejected_configured_voice_with_a
                 "model_info": {"mode": "audio_speech", **model_info},
             }
         )
+        sent_voices: Final = [json.loads(call.request.content)["voice"] for call in route.calls]
 
-    assert _sent_voices(server) == expected_voices
+    assert sent_voices == expected_voices
     assert ("error" in result) == (expected_error is not None), result
     assert expected_error is None or expected_error in str(result["error"])
 
