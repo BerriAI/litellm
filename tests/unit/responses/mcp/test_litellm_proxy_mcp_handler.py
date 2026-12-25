@@ -2966,6 +2966,8 @@ UPSTREAM_TOOLS: Final = MappingProxyType(
             MCPTool(name="get_time", inputSchema={"type": "object"}),
         ),
         "team-docs": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
+        "kb_name": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
+        "docs_b": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
     }
 )
 CLOCK_SHOWING_TIME_AS_WEATHER: Final = MCPServer(
@@ -3441,6 +3443,95 @@ async def test_an_allowed_tools_choice_on_a_label_runs_the_display_named_tool_th
     )
 
     assert ran == ("not-get_weather",)
+
+
+SERVER_NAMED_LIKE_ANOTHERS_ALIAS: Final = MCPServer(
+    server_id="srv-5", name="kb_name", server_name="docs", alias="kb", transport=MCPTransport.http
+)
+SERVER_ALIASED_LIKE_ANOTHERS_NAME: Final = MCPServer(
+    server_id="srv-6", name="docs_b", server_name="docs_b", alias="docs", transport=MCPTransport.http
+)
+
+
+@pytest.mark.asyncio
+async def test_an_entrys_allowed_tools_keep_a_tool_whose_server_name_is_another_servers_alias(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    user: Final = _key_holding("srv-5", "srv-6")
+    async with _serving_the_gateway(
+        monkeypatch,
+        user,
+        _no_toolset_grants,
+        servers=(SERVER_NAMED_LIKE_ANOTHERS_ALIAS, SERVER_ALIASED_LIKE_ANOTHERS_NAME),
+    ):
+        tools, _ = await LiteLLM_Proxy_MCP_Handler.process_mcp_tools_without_openai_transform(
+            user, [_entry("litellm_proxy", ["lookup"])]
+        )
+
+    assert sorted(tool.name for tool in tools) == ["docs-lookup", "kb-lookup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("called", "server_id"), [("kb-lookup", "srv-5"), ("docs-lookup", "srv-6")])
+async def test_a_call_runs_on_the_server_that_listed_it_when_one_servers_name_is_anothers_alias(
+    monkeypatch: pytest.MonkeyPatch, called: str, server_id: str
+):
+    user: Final = _key_holding("srv-5", "srv-6")
+    async with _serving_the_gateway(
+        monkeypatch,
+        user,
+        _no_toolset_grants,
+        servers=(SERVER_NAMED_LIKE_ANOTHERS_ALIAS, SERVER_ALIASED_LIKE_ANOTHERS_NAME),
+    ):
+        _tools, tool_server_map = await LiteLLM_Proxy_MCP_Handler.process_mcp_tools_without_openai_transform(
+            user, [_entry("litellm_proxy")]
+        )
+        from litellm.proxy.mcp_server import mcp_server_manager
+
+        manager: Final = mcp_server_manager.global_mcp_server_manager
+        call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="found")]))
+        monkeypatch.setattr(manager, "call_tool", call_tool)
+        await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map=tool_server_map,
+            tool_calls=[{"id": "call-1", "function": {"name": called, "arguments": "{}"}}],
+            user_api_key_auth=user,
+        )
+        assert call_tool.await_args is not None
+        routed: Final = manager.get_mcp_server_by_name(call_tool.await_args.kwargs["server_name"])
+
+    assert routed is not None
+    assert (routed.server_id, call_tool.await_args.kwargs["name"]) == (server_id, "lookup")
+
+
+@pytest.mark.asyncio
+async def test_a_non_string_allowed_tools_item_allows_nothing_and_leaves_an_openapi_servers_names_matching(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    petstore: Final = MCPServer(
+        server_id="srv-7",
+        name="petstore",
+        alias="petstore",
+        transport=MCPTransport.http,
+        spec_path="https://petstore.invalid/openapi.json",
+    )
+    listed: Final = [
+        MCPTool(name="petstore-get_pet", inputSchema={"type": "object"}),
+        MCPTool(name="petstore-add_pet", inputSchema={"type": "object"}),
+    ]
+    async with _serving_the_gateway(monkeypatch, _key_holding("srv-7"), _no_toolset_grants, servers=(petstore,)):
+        kept: Final = [
+            [
+                tool.name
+                for tool in LiteLLM_Proxy_MCP_Handler._filter_mcp_tools_by_allowed_tools(
+                    listed,
+                    [{"type": "mcp", "server_url": "litellm_proxy/mcp/petstore", "allowed_tools": allowed_tools}],
+                    ["petstore"],
+                )
+            ]
+            for allowed_tools in ([1, "get_pet"], [None])
+        ]
+
+    assert kept == [["petstore-get_pet"], []]
 
 
 @pytest.mark.asyncio
