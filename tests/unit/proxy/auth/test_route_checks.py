@@ -1,5 +1,6 @@
 import os
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -3262,29 +3263,6 @@ def test_route_in_additional_public_routes_keeps_models_list_off_unversioned_gem
         assert route_in_additonal_public_routes(route) is expected
 
 
-@pytest.mark.parametrize(
-    ("public_routes", "route"),
-    [
-        (["/v1/*", None], "/v1/models/gemini-text:generateContent"),
-        (["/v1/*", None], "/v1/chat/completions"),
-        (["/models*", 5], "/models"),
-        ("/models*", "/models"),
-        ("/models*", "/chat/completions"),
-        ("/models*", "/m"),
-    ],
-)
-def test_route_in_additional_public_routes_opens_nothing_for_a_malformed_list(
-    public_routes: list[str | int | None] | str, route: str
-) -> None:
-    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
-
-    with (
-        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": public_routes}),
-        patch("litellm.proxy.proxy_server.premium_user", True),
-    ):
-        assert route_in_additonal_public_routes(route) is False
-
-
 def test_route_in_additional_public_routes_exact_match():
     """
     Test that route_in_additonal_public_routes supports exact matches.
@@ -3303,6 +3281,106 @@ def test_route_in_additional_public_routes_exact_match():
         assert route_in_additonal_public_routes("/status") is True
         # Non-matching routes should fail
         assert route_in_additonal_public_routes("/other") is False
+
+
+@pytest.mark.parametrize(
+    "malformed_public_routes",
+    ["/models*", "/spend/calculate", ["/api/users", 5], {"/api/users": True}],
+    ids=["wildcard_string", "plain_string", "list_with_non_string_entry", "mapping"],
+)
+@pytest.mark.parametrize("route", ["/api/users", "/spend", "/v1/chat/completions", "/models"])
+def test_route_in_additional_public_routes_malformed_value_grants_nothing(
+    malformed_public_routes: object, route: str
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": malformed_public_routes}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes(route) is False
+
+
+def test_route_in_additional_public_routes_warns_once_about_a_malformed_value(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    malformed: Final = "/only-in-the-warning-test*"
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": malformed}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level("WARNING", logger="LiteLLM Proxy"),
+    ):
+        for route in ("/models", "/api/users", "/models"):
+            route_in_additonal_public_routes(route)
+
+    warnings: Final = [record for record in caplog.records if repr(malformed) in record.getMessage()]
+    assert len(warnings) == 1
+    assert "must be a list of route strings" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("general_settings", [{}, {"public_routes": None}, {"public_routes": ["/models*"]}])
+def test_route_in_additional_public_routes_logs_nothing_for_an_unset_or_valid_value(
+    general_settings: dict[str, object], caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", general_settings),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level("WARNING", logger="LiteLLM Proxy"),
+    ):
+        route_in_additonal_public_routes("/api/users")
+
+    assert not [record for record in caplog.records if "public_routes" in record.getMessage()]
+
+
+def _yield_models_route() -> Iterator[str]:
+    yield "/models*"
+
+
+PUBLIC_ROUTES_SHAPES: Final[tuple[tuple[str, Callable[[], object], bool], ...]] = (
+    ("list", lambda: ["/models*"], True),
+    ("tuple", lambda: ("/models*",), True),
+    ("set", lambda: {"/models*"}, True),
+    ("deque", lambda: deque(["/models*"]), True),
+    ("list_of_bytes", lambda: [b"/models*"], True),
+    ("string", lambda: "/models*", False),
+    ("bytes", lambda: b"/models*", False),
+    ("mapping", lambda: {"/models*": True}, False),
+    ("dict_keys", lambda: {"/models*": True}.keys(), False),
+    ("dict_values", lambda: {"key": "/models*"}.values(), False),
+    ("generator", _yield_models_route, False),
+    ("iterator", lambda: iter(["/models*"]), False),
+    ("list_of_bytearray", lambda: [bytearray(b"/models*")], False),
+    ("list_with_number", lambda: ["/models*", 5], False),
+    ("list_with_none", lambda: ["/models*", None], False),
+    ("nested_list", lambda: [["/models*"]], False),
+)
+
+
+@pytest.mark.parametrize(
+    ("make_public_routes", "public"),
+    [(make, public) for _, make, public in PUBLIC_ROUTES_SHAPES],
+    ids=[name for name, _, _ in PUBLIC_ROUTES_SHAPES],
+)
+def test_route_in_additional_public_routes_reads_each_shape_like_the_rust_plan(
+    make_public_routes: Callable[[], object], public: bool
+) -> None:
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+    from litellm.rust_bridge._rust import RustAuth, RustAuthSettings
+
+    settings: Final = RustAuthSettings(
+        {"public_routes": make_public_routes()}, None, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": make_public_routes()}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes("/models") is public
+    assert RustAuth.is_public_route("/models", settings) is public
 
 
 def test_internal_user_can_access_key_reset_spend_route():
