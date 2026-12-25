@@ -16,7 +16,6 @@ from litellm.types.llms.openai import ResponseInputParam
 
 UnfoldedDeveloperRole: TypeAlias = Literal["system", "user"]
 SystemItemPlacement: TypeAlias = Literal[
-    "instruction_items_into_instructions",
     "leading_block_into_instructions",
     "leading_block_into_system_item",
     "every_item_in_place",
@@ -157,25 +156,30 @@ def _conversation_with_system_items_as_user(
     return chain.from_iterable(map(emit, range(len(runs))))
 
 
-def later_system_items_as_user(input: str | ResponseInputParam) -> str | ResponseInputParam:
-    """
-    For a model whose chat template takes a single leading system message, every `system` item after the
-    leading instruction block sent as a user turn in its original position, prefixed with the operator note,
-    so each request stays a prefix of the next. A run of them right before tool outputs is sent after those
-    outputs, which have to follow their call.
-    """
-    if isinstance(input, str):
-        return input
-    items: Final = tuple(input)
-    conversation_start: Final = leading_instruction_block_length(tuple(map(_role, items)))
-    conversation: Final = items[conversation_start:]
-    if not any(_conversation_item_kind(item) == "system" for item in conversation):
-        return input
-    return [*items[:conversation_start], *_conversation_with_system_items_as_user(conversation)]
-
-
 def has_instruction_items(input: str | ResponseInputParam, from_index: int) -> bool:
     return isinstance(input, list) and any(_role(item) in _INSTRUCTION_ROLES for item in input[from_index:])
+
+
+def _first_item_to_place(input: str | ResponseInputParam) -> int:
+    match input:
+        case [{"role": "system"}, *_]:
+            return 1
+        case _:
+            return 0
+
+
+def system_first_placement(input: str | ResponseInputParam, params: Mapping[str, object]) -> SystemItemPlacement | None:
+    """
+    A first turn keeps its leading block as one system item, which the provider stores for a
+    `previous_response_id` turn while it drops `instructions`, and folds it into `instructions` only when
+    the caller set them, since the template rejects a second system message. A continued turn's history
+    already opens with that item, so its system and developer items become user turns in place.
+    """
+    if params.get("previous_response_id") is not None:
+        return "every_item_in_place" if has_instruction_items(input, 0) else None
+    if params.get("instructions"):
+        return "leading_block_into_instructions" if has_instruction_items(input, 0) else None
+    return "leading_block_into_system_item" if has_instruction_items(input, _first_item_to_place(input)) else None
 
 
 def _items_as_user_turns(items: Sequence[ResponseInputItemParam]) -> ResponseInputParam:
@@ -217,6 +221,3 @@ def system_first_input_and_params(
             return _leading_block_into_system_item(input), params
         case "leading_block_into_instructions":
             return _leading_block_folded(input, params)
-        case "instruction_items_into_instructions":
-            folded_input, folded_params = instruction_items_folded(input, params, "user") or (input, params)
-            return later_system_items_as_user(folded_input), folded_params

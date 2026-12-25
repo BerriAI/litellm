@@ -22,7 +22,8 @@ from litellm.llms.fireworks_ai.common_utils import (
 from litellm.llms.openai.responses.instruction_items import (
     developer_items_as_system,
     instruction_items_folded,
-    later_system_items_as_user,
+    system_first_input_and_params,
+    system_first_placement,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_additional_tools
@@ -68,6 +69,24 @@ def _bundled_cost_map_declares_mid_conversation_system(model: str) -> bool:
         deployment_declared_mid_conversation_system_support(bundled_cost_map.get(f"fireworks_ai/{name}")) is True
         for name in names
     )
+
+
+def _placed_input_and_params(
+    model: str,
+    input: str | ResponseInputParam,
+    params: Mapping[str, object],
+    model_info: Mapping[str, object] | None,
+) -> tuple[str | ResponseInputParam, Mapping[str, object]]:
+    declared: Final = declared_mid_conversation_system_support(model, LlmProviders.FIREWORKS_AI.value, model_info)
+    if declared is False:
+        placement: Final = system_first_placement(input, params)
+        return (input, params) if placement is None else system_first_input_and_params(input, params, placement)
+    keeps_developer_items_in_place: Final = declared is True and (
+        deployment_declared_mid_conversation_system_support(model_info) is True
+        or _bundled_cost_map_declares_mid_conversation_system(model)
+    )
+    folded: Final = None if keeps_developer_items_in_place else instruction_items_folded(input, params, "system")
+    return folded or (developer_items_as_system(input), params)
 
 
 class FireworksAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
@@ -121,21 +140,12 @@ class FireworksAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
             if hoisted.hoisted
             else response_api_optional_request_params
         )
-        model_info: Final = deployment_model_info(litellm_params)
-        declared: Final = declared_mid_conversation_system_support(model, self.custom_llm_provider.value, model_info)
-        keeps_developer_items_in_place: Final = declared is True and (
-            deployment_declared_mid_conversation_system_support(model_info) is True
-            or _bundled_cost_map_declares_mid_conversation_system(model)
+        placed_input, placed_params = _placed_input_and_params(
+            model, hoisted.input, hoisted_params, deployment_model_info(litellm_params)
         )
-        folded: Final = (
-            None
-            if keeps_developer_items_in_place
-            else instruction_items_folded(hoisted.input, hoisted_params, "user" if declared is False else "system")
-        )
-        placed_input, placed_params = folded or (developer_items_as_system(hoisted.input), hoisted_params)
         request: Final = super().transform_responses_api_request(
             model=resolve_fireworks_resource_name(model),
-            input=later_system_items_as_user(placed_input) if declared is False else placed_input,
+            input=placed_input,
             response_api_optional_request_params=dict(placed_params),
             litellm_params=litellm_params,
             headers=headers,

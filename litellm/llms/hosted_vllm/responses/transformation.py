@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from typing import Final
 
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.openai.responses.instruction_items import SystemItemPlacement
+from litellm.llms.openai.responses.instruction_items import SystemItemPlacement, system_first_placement
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import ResponseInputParam
@@ -80,10 +80,12 @@ class HostedVLLMResponsesAPIConfig(OpenAIResponsesAPIConfig):
         request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
     ) -> SystemItemPlacement | None:
-        declared_system_first: Final = declares_system_first(
+        placement: Final = system_first_placement(self._validate_input_param(input), request_params)
+        if placement is None or not declares_system_first(
             model, self.custom_llm_provider.value, deployment_model_info(litellm_params)
-        )
-        return "instruction_items_into_instructions" if declared_system_first else None
+        ):
+            return None
+        return placement
 
     def supports_native_websocket(self) -> bool:
         """Hosted vLLM does not support native WebSocket for Responses API"""
