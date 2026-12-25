@@ -31,8 +31,13 @@ const USER_CONFIG: &str = "user_config";
 const LITELLM_PARAMS: &str = "litellm_params";
 const CHATGPT_AUTH_FILE: &str = "chatgpt_auth_file";
 const EXTRA_BODY: &str = "extra_body";
-const USER_CONFIG_REDIS_SETTINGS: [&str; 5] =
-    ["redis_url", "redis_host", "redis_port", "redis_password", "redis_db"];
+const USER_CONFIG_REDIS_SETTINGS: [&str; 5] = [
+    "redis_url",
+    "redis_host",
+    "redis_port",
+    "redis_password",
+    "redis_db",
+];
 
 /// One request body and what its route says about it.
 #[derive(Clone, Copy, Debug)]
@@ -567,10 +572,11 @@ fn reject_user_config_redis(body: &Params) -> Checked {
     let Some(user_config) = mapping_at(body, USER_CONFIG)? else {
         return Ok(());
     };
-    match USER_CONFIG_REDIS_SETTINGS
-        .into_iter()
-        .find(|setting| user_config.get(setting).is_some_and(|value| !value.is_null()))
-    {
+    match USER_CONFIG_REDIS_SETTINGS.into_iter().find(|setting| {
+        user_config
+            .get(setting)
+            .is_some_and(|value| !value.is_null())
+    }) {
         Some(setting) => Err(Rejection::UserConfigRedis {
             setting: setting.to_owned(),
         }),
