@@ -10,6 +10,7 @@ index a database already has is recognized and never rebuilt.
 """
 
 import hashlib
+import itertools
 import random
 import re
 import time
@@ -89,9 +90,7 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_SpendLogDelivery_retry_due_idx",
         '("next_attempt_at", "delivery_id") WHERE ((state = \'pending\'::"AccountingDeliveryState") AND (attempts > 0))',
     ),
-    RequestLogIndex(
-        "LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'
-    ),
+    RequestLogIndex("LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'),
     RequestLogIndex(
         "LiteLLM_SpendLogDelivery",
         "LiteLLM_SpendLogDelivery_fresh_due_idx",
@@ -145,6 +144,13 @@ _INDEX_STATE_SQL: Final = (
     'SELECT x.indisvalid AS valid, t.relname AS "table" '
     "FROM pg_index x JOIN pg_class t ON t.oid = x.indrelid WHERE x.indexrelid = to_regclass(%s)"
 )
+_TABLE_TREES_SQL: Final = (
+    "WITH RECURSIVE tree AS ("
+    "SELECT c.oid, c.relname AS root FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = %s AND c.relname = ANY(%s) "
+    "UNION ALL SELECT h.inhrelid, tree.root FROM tree JOIN pg_inherits h ON h.inhparent = tree.oid"
+    ") SELECT tree.root, c.relname AS name FROM tree JOIN pg_class c ON c.oid = tree.oid"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +177,12 @@ class _TableKind:
     partitioned: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _TreeTable:
+    root: str
+    name: str
+
+
 def filter_request_log_index_diff(diff_sql: str, indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES) -> str:
     """Remove creates of builder-owned indexes and drops of partial indexes Prisma cannot declare."""
     names: Final = frozenset(index.name for index in indexes)
@@ -191,6 +203,26 @@ def _changes_owned_index(statement: str, names: frozenset[str], partial_names: f
 
 def _without_comments(statement: str) -> str:
     return "\n".join(line for line in statement.splitlines() if not line.lstrip().startswith("--"))
+
+
+def request_log_index_names(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    schema: str,
+    indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
+) -> frozenset[str]:
+    """Every index name `ensure_request_log_indexes` owns in `schema`: each listed index and its
+    copy on every partition of its table, at any depth."""
+    from psycopg.rows import class_row
+
+    with connection.cursor(row_factory=class_row(_TreeTable)) as cursor:
+        tables: Final = cursor.execute(
+            _TABLE_TREES_SQL, (schema, sorted({index.table for index in indexes}))
+        ).fetchall()
+    return frozenset(index.name for index in indexes) | frozenset(
+        index.partition_index_name(table.name)
+        for index, table in itertools.product(indexes, tables)
+        if index.table == table.root
+    )
 
 
 def _connect(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":

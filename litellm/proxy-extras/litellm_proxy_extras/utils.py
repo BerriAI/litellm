@@ -34,6 +34,7 @@ from litellm_proxy_extras.replica_identity import (
 from litellm_proxy_extras.request_log_indexes import (
     ensure_request_log_indexes,
     filter_request_log_index_diff,
+    request_log_index_names,
 )
 
 if TYPE_CHECKING:
@@ -868,8 +869,9 @@ class ProxyExtrasDBManager:
     def _invalid_litellm_indexes(
         conn: "psycopg.Connection[tuple[str, str, str]]", schema: str
     ) -> tuple[_InvalidIndex, ...]:
+        builder_owned: Final = request_log_index_names(conn, schema)
         rows: Final = conn.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
-        return tuple(_InvalidIndex(*row) for row in rows)
+        return tuple(index for index in (_InvalidIndex(*row) for row in rows) if index.name not in builder_owned)
 
     @staticmethod
     def _index_repair(index: _InvalidIndex) -> tuple["psycopg.sql.Composed", str]:
@@ -914,7 +916,9 @@ class ProxyExtrasDBManager:
         lock and REINDEX CONCURRENTLY all need one server session, which a
         transaction pooler does not give. Each rebuild holds the migration
         coordinator lock on its own, like the migration job's index build, so a resolver
-        booting on another replica waits for one index at most."""
+        booting on another replica waits for one index at most. Leaves the request-log
+        indexes to `ensure_request_log_indexes`, which rebuilds an invalid one without
+        holding back readiness."""
         prisma_url: Final = os.getenv("DATABASE_URL")
         if not prisma_url:
             return False
