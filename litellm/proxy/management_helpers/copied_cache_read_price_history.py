@@ -1,725 +1,1081 @@
-"""Every cache_read_input_token_cost of changed or long-context names on main v1.87.0-edf09d7bf3c and in v1.87-v1.115"""
+"""Every cache_read_input_token_cost each cost map name listed on main v1.87.0-edf09d7bf3c and in v1.87-v1.115"""
 
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Final
 
+_LISTINGS: Final = (
+    "0.0 coralbricks/deepseek-v4.1-flash coralbricks/deepseek-v4.1-flash-fast "
+    "coralbricks/deepseek-v4.1-flash-fast-fp4 coralbricks/glm-5.3 coralbricks/glm-5.3-fast coralbricks/glm-5.3-fp4 "
+    "databricks/ai_decide databricks/databricks-openjev-qwen35-4b databricks/system.ai.amazon-ergo-1-0 "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot gemini-robotics-er-1.5-preview "
+    "meta/muse-ember-1.1 perplexity_orchestrator/perplexity/glm-5.3-flash sarvam/sarvam-m "
+    "tensormesh/MiniMaxAI/MiniMax-M2.5 tensormesh/Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 "
+    "tensormesh/Qwen/Qwen3.5-397B-A17B-FP8 tensormesh/Qwen/Qwen3.6-27B-FP8 tensormesh/deepseek-ai/DeepSeek-V4-Flash "
+    "tensormesh/google/gemma-4-31B-it tensormesh/lukealonso/GLM-5.1-NVFP4-MTP tensormesh/moonshotai/Kimi-K2.6 "
+    "tensormesh/openai/gpt-oss-120b tensormesh/openai/gpt-oss-20b vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas "
+    "vispark/vision-large vispark/vision-medium vispark/vision-small zai/glm-4.7-flash ; 7.5e-10 "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot ; 1.15e-09 "
+    "perplexity/perplexity/nemotron-3.5-lightning-30b-a3b ; 1.2e-09 "
+    "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-spot ; 1.5e-09 "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex-spot "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot "
+    "fireworks_ai/accounts/fireworks/routers/hy4-flash-spot ; 1.6e-09 aihubmix/coding-xiaomi-mimo-v2.5 "
+    "aihubmix/coding-xiaomi-mimo-v2.5-pro ; 1.875e-09 "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-us-spot ; 2e-09 "
+    "clf_ai_gateway/deepseek-v4.1-flash coreweave/deepseek-ai/DeepSeek-V4.1-Flash meta/muse-ember-1.1 "
+    "meta/muse-spark-1.2-contributor meta/muse-spark-1.3-contributor opencode_go/muse-spark-1.2-contributor "
+    "opencode_go/muse-spark-1.3-contributor refuseless/minimax-m3.1-flash vertex_ai/meta/muse-ember-1.1 "
+    "wandb/deepseek-ai/DeepSeek-V4.1-Flash wandb/deepseek-ai/DeepSeek-V4.1-Flash-1017 ; 2.24e-09 "
+    "gmi/XiaomiMiMo/MiMo-V2.6-Flash ; 2.25e-09 empiriolabs/deepseek-v4-1-flash-1214 ; 2.38e-09 "
+    "gmi/XiaomiMiMo/MiMo-V2.5 ; 2.52e-09 gmi/XiaomiMiMo/MiMo-V2.5-Pro ; 2.659574468e-09 "
+    "sarvam/deepseekv4.1-flash-1017 sarvam/sarvam-105b sarvam/sarvam-105b-conversations ; 2.8e-09 "
+    "deepinfra/XiaomiMiMo/MiMo-V2.6-Flash deepseek-v4-flash deepseek/deepseek-v4-flash empiriolabs/qwen4-35b-a3b "
+    "hyperbolic/mimo-v2.6-flash opencode_go/mimo-v2.6-flash streamlake/mimo-v2.6-flash tencent/deepseek-v4-flash "
+    "xiaomi_mimo/mimo-v2.6-flash ; 2.88e-09 gmi/XiaomiMiMo/MiMo-V2.6-Pro ; 2.905e-09 "
+    "resetdata/deepseek/deepseek-v4.1-flash ; 3e-09 coreweave/Qwen/Qwen4-35B-A3B "
+    "coreweave/deepseek-ai/DeepSeek-V4.1-Flash-1214 empiriolabs/mimo-v2-6-flash empiriolabs/muse-ember-1-1 "
+    "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1214 fireworks_ai/accounts/fireworks/models/hy4-flash "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-spot gmi/tencent/hy4-flash opencode_go/hy4-flash "
+    "refuseless/deepseek-v4.1-flash-fast tencent/hy4-flash wandb/Qwen/Qwen4-35B-A3B "
+    "wandb/deepseek-ai/DeepSeek-V4.1-Flash-1214 zerogpu/deepseek-v4.1-flash ; 3.4e-09 novita/xiaomimimo/mimo-v2.5 ; "
+    "3.6e-09 gmi/deepseek-ai/DeepSeek-V4.1-Flash gmi/deepseek-ai/deepseek-v4.1-flash-1017 streamlake/mimo-v2.6-pro "
+    "xiaomi_mimo/mimo-v2.6-pro ; 3.625e-09 deepseek-v4-pro deepseek/deepseek-v4-pro opencode_go/mimo-v2.6-pro "
+    "tencent/deepseek-v4-pro ; 3.75e-09 fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-us ; "
+    "3.78e-09 aihubmix/agnes-2.5-pro ; 4e-09 empiriolabs/mimo-v2-6-pro meta/muse-ember-1.0 "
+    "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-spot vertex_ai/meta/muse-ember-1.0 ; 4.2e-09 "
+    "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017 "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-spot ; 4.3e-09 novita/xiaomimimo/mimo-v2.5-pro ; "
+    "4.5e-09 fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-us-spot "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-us-spot ; 4.8e-09 "
+    "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214 ; 4.97e-09 databricks/databricks-deepseek-v4-1-flash-1214 "
+    "databricks/databricks-gpt-5-nano ; 5e-09 azure/gpt-5-nano azure/gpt-5-nano-2025-08-07 azure_ai/MAI-Code-2-Flash "
+    "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214 clf_ai_gateway/deepseek-v4-flash "
+    "fireworks_ai/accounts/fireworks/routers/nemotron-lightning-3p5-30b-a3b-spot github_copilot/mai-code-2-flash "
+    "gpt-5-nano gpt-5-nano-2025-08-07 perplexity/openai/gpt-5-nano perplexity_orchestrator/openai/gpt-5-nano ; "
+    "5.319148936e-09 sarvam/deepseekv4.1-flash-1017-interactive ; 5.5e-09 azure/eu/gpt-5-nano "
+    "azure/eu/gpt-5-nano-2025-08-07 azure/us/gpt-5-nano azure/us/gpt-5-nano-2025-08-07 ; 5.6e-09 "
+    "openrouter/deepseek/deepseek-v4-flash ; 5.66e-09 qwen_ai_platform/deepseek-v4.1-flash "
+    "qwen_ai_platform/deepseek-v4.1-flash-1017 ; 5.96552e-09 cysuo/deepseek-v4.1-flash cysuo/deepseek-v4.1-flash-1017 "
+    "; 6e-09 azure_ai/deepseek-v4.1-flash azure_ai/deepseek-v4.1-flash-1017 "
+    "coreweave/deepseek-ai/DeepSeek-V4.1-Flash-1017 dashscope/deepseek-v4.1-flash dashscope/deepseek-v4.1-flash-1017 "
+    "databricks/databricks-deepseek-v4-1-flash-1214 databricks/databricks-deepseek-v4-1-flash-1214-fast "
+    "deepseek-flash deepseek-v4-flash deepseek-v4-flash-vision-exp deepseek/deepseek-flash "
+    "deepseek/deepseek-flash-latest deepseek/deepseek-v4-flash deepseek/deepseek-v4-flash-vision-exp "
+    "empiriolabs/qwen3-7-flash empiriolabs/qwen3-7-flash:variant1 "
+    "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash "
+    "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1017 "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-flash-latest fireworks_ai/deepseek-v4p1-flash "
+    "huawei_maas/deepseek-v4.1-flash-1017 hyperbolic/deepseek-v4.1-flash nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017 "
+    "novita/deepseek/deepseek-v4.1-flash novita/deepseek/deepseek-v4.1-flash-1214 ollama/deepseek-v4.1-flash "
+    "ollama/deepseek-v4.1-flash:cloud ollama_chat/deepseek-v4.1-flash ollama_chat/deepseek-v4.1-flash:cloud "
+    "opencode_go/deepseek-v4.1-flash opencode_go/longcat-2.5 qwencloud/deepseek-v4.1-flash "
+    "qwencloud/deepseek-v4.1-flash-1017 sail/deepseek-ai/DeepSeek-V4.1-Flash "
+    "sail/deepseek-ai/DeepSeek-V4.1-Flash-1017 sail/deepseek-ai/DeepSeek-V4.1-Flash-1214 "
+    "streamlake/deepseek-v4.1-flash-1017 streamlake/deepseek-v4.1-flash-260910 tencent/deepseek-v4-flash-202605 "
+    "tencent/deepseek-v4.1-flash tencent/deepseek-v4.1-flash-1017 together_ai/deepseek-ai/DeepSeek-V4.1-Flash "
+    "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017 vertex_ai/deepseek-ai/deepseek-v4.1-flash-1017-maas "
+    "wally/deepseek-v4.1-flash wally/deepseek-v4.1-flash-f2 wandb/deepseek-ai/DeepSeek-V4.1-Flash-1017 ; 6.027e-09 "
+    "aihubmix/doubao-seed-2-0-mini ; 6.5e-09 coralbricks/deepseek-v4.1-flash-fast "
+    "coralbricks/deepseek-v4.1-flash-fast-fp4 ; 7e-09 baseten/deepseek-ai/DeepSeek-V4.1-Flash "
+    "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1017 baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214 "
+    "crusoe/deepseek-ai/DeepSeek-V4.1-Flash crusoe/deepseek-ai/DeepSeek-V4.1-Flash-1214 "
+    "databricks/databricks-deepseek-v4-1-flash-1017 fireworks_ai/accounts/fireworks/models/deepseek-v4-flash-0731 "
+    "fireworks_ai/accounts/fireworks/models/deepseek-v4-flash-vision-exp "
+    "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash fireworks_ai/deepseek-v4-flash-0731 "
+    "fireworks_ai/deepseek-v4-flash-vision-exp fireworks_ai/deepseek-v4p1-flash mistral/deepseek-v4-1-flash-1017 "
+    "mistral/deepseek-v4-1-flash-1214 vertex_ai/openai/gpt-oss-20b-maas ; 7.112e-09 "
+    "openrouter/deepseek/deepseek-v4-flash ; 7.336e-09 openrouter/deepseek/deepseek-v4-flash ; 7.392e-09 "
+    "openrouter/deepseek/deepseek-v4-flash ; 7.448e-09 openrouter/deepseek/deepseek-v4-flash ; 7.5e-09 "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-flex-spot "
+    "fireworks_ai/accounts/fireworks/routers/inkling-2-mini-spot "
+    "fireworks_ai/accounts/fireworks/routers/minimax-m3p1-flash-spot openrouter/deepseek/deepseek-v4-flash ; "
+    "7.504e-09 openrouter/deepseek/deepseek-v4-flash ; 7.56e-09 openrouter/deepseek/deepseek-v4-flash ; 8e-09 "
+    "azure_ai/FW-DeepSeek-V4.1-Flash azure_ai/deepseek-v4.1-flash coralbricks/deepseek-v4.1-flash "
+    "morph/morph-dsv41flash morph/morph-dsv41flash-1017 wally/deepseek-v4.1-flash-1017 ; 8.064e-09 "
+    "openrouter/deepseek/deepseek-v4-flash ; 8.1e-09 kyma/qwen3.7-flash ; 8.12e-09 "
+    "openrouter/deepseek/deepseek-v4-flash ; 8.372e-09 openrouter/deepseek/deepseek-v4-flash ; 8.4e-09 "
+    "fireworks_ai/accounts/fireworks/models/rune fireworks_ai/accounts/fireworks/routers/rune ; 8.75e-09 "
+    "amazon.nova-micro-v1:0 bedrock/me-central-1/amazon.nova-micro-v1:0 bedrock/us-east-1/amazon.nova-micro-v1:0 "
+    "bedrock/us-east-2/amazon.nova-micro-v1:0 bedrock/us-west-2/amazon.nova-micro-v1:0 us.amazon.nova-micro-v1:0 ; "
+    "9e-09 fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1017-us "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-us "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-us fireworks_ai/deepseek-v4p1-flash-us ; 9.1e-09 "
+    "gmi/deepseek-ai/DeepSeek-V4-Flash-0731 ; 9.25e-09 apac.amazon.nova-micro-v1:0 "
+    "bedrock/ap-southeast-2/amazon.nova-micro-v1:0 ; 9.408e-09 openrouter/deepseek/deepseek-v4-flash ; 9.5e-09 "
+    "bedrock/eu-north-1/amazon.nova-micro-v1:0 bedrock/eu-north-1/eu.amazon.nova-micro-v1:0 ; 9.6e-09 "
+    "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-fast ; 9.75e-09 bedrock/eu-south-2/amazon.nova-micro-v1:0 "
+    "bedrock/eu-south-2/eu.amazon.nova-micro-v1:0 ; 9.8e-09 openrouter/deepseek/deepseek-v4-flash ; 9.968e-09 "
+    "openrouter/deepseek/deepseek-v4-flash ; 1e-08 anthropic.claude-haiku-5-5 anthropic_google_cloud/claude-haiku-5-5 "
+    "anthropic_google_cloud/claude-haiku-latest azure/gpt-6-luna azure/gpt-6-luna-2026-09-22 azure/gpt-luna-latest "
+    "azure_ai/FW-Nemotron-Lightning-3.5-30B-A3B azure_ai/claude-haiku-5-5 azure_ai/claude-haiku-latest "
+    "azure_ai/gpt-6-luna azure_ai/gpt-luna-latest baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast "
+    "bedrock/claude-haiku-latest bedrock/claude_platform/claude-haiku-5-5 bedrock/eu-west-1/amazon.nova-micro-v1:0 "
+    "bedrock/eu-west-1/eu.amazon.nova-micro-v1:0 bedrock/gpt-luna-latest claude-haiku-5-5 claude-haiku-latest "
+    "coreweave/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B deepinfra/zai-org/GLM-4.7-Flash "
+    "fireworks_ai/accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b "
+    "fireworks_ai/nemotron-lightning-3p5-30b-a3b gemini-2.5-flash-lite gemini-2.5-flash-lite-preview-09-2025 "
+    "gemini-flash-lite-latest gemini/gemini-2.5-flash-lite gemini/gemini-flash-lite-latest "
+    "github_copilot/claude-haiku-5.5 github_copilot/claude-haiku-latest github_copilot/gpt-6-luna "
+    "github_copilot/gpt-luna-latest global.anthropic.claude-haiku-5-5 global.openai.gpt-6-luna "
+    "global.openai.gpt-daybreak-blue-6-luna gmi/openai/gpt-6-luna gpt-6-luna gpt-6-luna-healthcare gpt-luna-latest "
+    "inferenceapis/deepseek-ai/DeepSeek-V4.1-Flash inferenceapis/deepseek-flash inferenceapis/deepseek-v4.1-flash "
+    "mistral/devstral-small-latest mistral/ministral-3-3b-2512 mistral/ministral-3b-2512 mistral/ministral-3b-latest "
+    "mistral/mistral-embed mistral/mistral-embed-2312 mistral/mistral-small mistral/voxtral-small-2507 "
+    "mistral/voxtral-small-latest nebius/deepseek-ai/DeepSeek-V4-Flash-0731 nebius/deepseek-ai/DeepSeek-V4.1-Flash "
+    "novita/zai-org/glm-4.7-flash openai.gpt-6-luna opencode_go/claude-haiku-5-5 opencode_go/gpt-6-luna "
+    "perplexity/anthropic/claude-haiku-5-5 perplexity/openai/gpt-6-luna "
+    "perplexity_orchestrator/anthropic/claude-haiku-5-5 perplexity_orchestrator/openai/gpt-6-luna "
+    "scx-ai/DeepSeek-V4.1-flash snowflake/claude-haiku-5-5 snowflake/openai-gpt-5-nano "
+    "vercel_ai_gateway/openai/gpt-6-luna-decisions vertex_ai/claude-haiku-5-5 vertex_ai/claude-haiku-5-5@default "
+    "vertex_ai/claude-haiku-latest wandb/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B zerogpu/gpt-6-luna ; 1.001e-08 "
+    "databricks/claude-haiku-latest databricks/databricks-claude-haiku-5-5 "
+    "databricks/databricks-deepseek-v4-1-flash-1214-fast databricks/databricks-gpt-6-luna databricks/gpt-luna-latest "
+    "; 1.025e-08 bedrock/ap-northeast-2/amazon.nova-micro-v1:0 bedrock/ap-south-1/amazon.nova-micro-v1:0 ; 1.05e-08 "
+    "bedrock/ap-northeast-1/amazon.nova-micro-v1:0 bedrock/us-gov-west-1/amazon.nova-micro-v1:0 ; 1.1e-08 "
+    "apac.anthropic.claude-haiku-5-5 au.anthropic.claude-haiku-5-5 azure/us/gpt-6-luna "
+    "bedrock/il-central-1/amazon.nova-micro-v1:0 bedrock_mantle/anthropic.claude-haiku-5-5 "
+    "bedrock_mantle/claude-haiku-latest bedrock_mantle/gpt-luna-latest bedrock_mantle/openai.gpt-6-luna "
+    "bedrock_mantle/openai.gpt-daybreak-blue-6-luna ca.anthropic.claude-haiku-5-5 empiriolabs/nova-micro-1-0 "
+    "eu.anthropic.claude-haiku-5-5 in.anthropic.claude-haiku-5-5 jp.anthropic.claude-haiku-5-5 "
+    "us.anthropic.claude-haiku-5-5 us.openai.gpt-6-luna us.openai.gpt-daybreak-blue-6-luna ; 1.1088e-08 "
+    "openrouter/deepseek/deepseek-v4-flash ; 1.125e-08 empiriolabs/minimax-m3-1-flash "
+    "gmi/MiniMaxAI/MiniMax-M3.1-Flash ; 1.1396e-08 openrouter/deepseek/deepseek-v4-flash ; 1.15e-08 "
+    "bedrock/eu-central-1/amazon.nova-micro-v1:0 eu.amazon.nova-micro-v1:0 ; 1.1704e-08 "
+    "openrouter/deepseek/deepseek-v4-flash ; 1.175e-08 bedrock/ap-southeast-1/amazon.nova-micro-v1:0 ; 1.2e-08 "
+    "azure/eu/gpt-6-luna bedrock/us-gov-east-1/anthropic.claude-haiku-5-5 "
+    "bedrock/us-gov-west-1/anthropic.claude-haiku-5-5 bedrock_mantle/us-gov-west-1/anthropic.claude-haiku-5-5 "
+    "clf_ai_gateway/glm-5.3-flash deepinfra/inclusionAI/Ling-3.0-flash "
+    "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast nebius/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B "
+    "novita/inclusionai/ling-3.0-flash novita/inclusionai/ling-3.0-flash-fast "
+    "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast us-gov.anthropic.claude-haiku-5-5 ; 1.25e-08 "
+    "mistral/mistral-5-0-nano mistral/mistral-5-nano ; 1.253e-08 databricks/databricks-gemini-2-5-flash-lite ; "
+    "1.3e-08 bedrock/eu-west-3/amazon.nova-micro-v1:0 bedrock/eu-west-3/eu.amazon.nova-micro-v1:0 ; 1.35e-08 "
+    "kyma/claude-haiku-5.5 kyma/glm-4.7-flash kyma/gpt-6-luna kyma/nemotron-3.5-super-vl ; 1.351e-08 "
+    "resetdata/deepseek/deepseek-v4-flash ; 1.4e-08 azure_ai/DeepSeek-V4-Flash-0731 "
+    "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast "
+    "baseten/deepseek-ai/DeepSeek-V4.1-Flash-Fast bedrock/eu-south-1/amazon.nova-micro-v1:0 "
+    "bedrock/eu-south-1/eu.amazon.nova-micro-v1:0 databricks/databricks-deepseek-v4-1-flash-1017-fast "
+    "deepseek-v4-flash deepseek-v4-flash-vision-exp deepseek/deepseek-coder deepseek/deepseek-v4-flash "
+    "deepseek/deepseek-v4-flash-vision-exp fireworks_ai/accounts/fireworks/routers/spot-deepseek-v4-flash "
+    "gmi/deepseek-ai/deepseek-v4-flash-vision-exp qwen_ai_platform/qwen3.8-omni-flash "
+    "streamlake/deepseek-v4-flash-0731 tencent/ap-guangzhou/minimax-m3.1-flash wally/deepseek-v4-flash-0731 "
+    "wally/deepseek-v4.1-flash-fast ; 1.4075e-08 aihubmix/qwen3.8-flash ; 1.49138e-08 cysuo/deepseek-v4-flash-0731 "
+    "cysuo/ernie-5.5-flash-preview ; 1.5e-08 aihubmix/coding-glm-5.3 amazon.nova-lite-v1:0 "
+    "bedrock/me-central-1/amazon.nova-lite-v1:0 bedrock/us-east-1/amazon.nova-lite-v1:0 "
+    "bedrock/us-east-2/amazon.nova-lite-v1:0 bedrock/us-west-2/amazon.nova-lite-v1:0 "
+    "coreweave/deepseek-ai/DeepSeek-V4-Flash-0731 coreweave/ibm-granite/granite-4.2-8b "
+    "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731 fireworks_ai/accounts/fireworks/models/gpt-oss-120b "
+    "fireworks_ai/accounts/fireworks/models/inkling-2-mini fireworks_ai/accounts/fireworks/models/minimax-m3p1-flash "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-flex "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-spot fireworks_ai/gpt-oss-120b gmi/zai-org/GLM-5.3-Flash "
+    "hyperbolic/deepseek-v4-flash-0731 minimax/MiniMax-M3.1-Flash mistral/codestral-embed "
+    "mistral/codestral-embed-2505 mistral/magistral-small-latest mistral/ministral-3-8b-2512 "
+    "mistral/ministral-8b-2512 mistral/ministral-8b-latest mistral/mistral-small-2603 mistral/mistral-small-latest "
+    "mistral/mistral-vibe-cli-fast nebius/MiniMaxAI/MiniMax-M3.1-Flash opencode_go/minimax-m3.1-flash "
+    "tencent/minimax-m3.1-flash together_ai/MiniMaxAI/MiniMax-M3.1-Flash us.amazon.nova-lite-v1:0 "
+    "vertex_ai/gemma-4-26b-a4b-it vertex_ai/google/gemma-4-26b-a4b-it-maas wandb/deepseek-ai/DeepSeek-V4-Flash-0731 "
+    "wandb/ibm-granite/granite-4.2-8b zerogpu/glm-5.3-flash ; 1.5492e-08 aihubmix/longcat-2.0 ; 1.5708e-08 "
+    "openrouter/deepseek/deepseek-v4-flash ; 1.575e-08 apac.amazon.nova-lite-v1:0 "
+    "bedrock/ap-southeast-2/amazon.nova-lite-v1:0 ; 1.6e-08 aihubmix/coding-xiaomi-mimo-v2-omni "
+    "bedrock/ca-central-1/amazon.nova-lite-v1:0 ca.amazon.nova-lite-v1:0 dashscope/qwen-flash-latest "
+    "dashscope/qwen3.8-flash dashscope/qwen3.8-omni-flash deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731 "
+    "empiriolabs/qwen3-8-flash empiriolabs/qwen3-8-omni-flash gmi/Qwen/Qwen3.8-Flash opencode_go/qwen3.8-flash "
+    "qwen_ai_platform/qwen3.8-flash qwen_ai_platform/qwen3.8-omni-flash ; 1.625e-08 "
+    "bedrock/ap-southeast-4/amazon.nova-lite-v1:0 bedrock/eu-north-1/amazon.nova-lite-v1:0 "
+    "bedrock/eu-north-1/eu.amazon.nova-lite-v1:0 ; 1.65e-08 bedrock/eu-south-2/amazon.nova-lite-v1:0 "
+    "bedrock/eu-south-2/eu.amazon.nova-lite-v1:0 ; 1.68e-08 openrouter/deepseek/deepseek-v4-flash ; 1.7e-08 "
+    "clf_ai_gateway/deepseek-v4-pro ; 1.708e-08 openrouter/deepseek/deepseek-v4-flash ; 1.7108e-08 "
+    "openrouter/deepseek/deepseek-v4-flash ; 1.725e-08 bedrock/eu-west-1/amazon.nova-lite-v1:0 "
+    "bedrock/eu-west-1/eu.amazon.nova-lite-v1:0 ; 1.74e-08 openrouter/deepseek/deepseek-v4-pro ; 1.75e-08 "
+    "gmi/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8 ; 1.7556e-08 openrouter/deepseek/deepseek-v4-flash ; 1.77212e-08 "
+    "openrouter/deepseek/deepseek-v4-flash ; 1.775e-08 bedrock/ap-northeast-2/amazon.nova-lite-v1:0 "
+    "bedrock/ap-northeast-2/apac.amazon.nova-lite-v1:0 bedrock/ap-south-1/amazon.nova-lite-v1:0 "
+    "bedrock/ap-south-1/apac.amazon.nova-lite-v1:0 ; 1.79732e-08 openrouter/deepseek/deepseek-v4-flash ; 1.8e-08 "
+    "bedrock/ap-northeast-1/amazon.nova-lite-v1:0 bedrock/ap-northeast-1/apac.amazon.nova-lite-v1:0 "
+    "bedrock/ap-southeast-5/amazon.nova-lite-v1:0 bedrock/ap-southeast-7/amazon.nova-lite-v1:0 "
+    "bedrock/us-gov-west-1/amazon.nova-lite-v1:0 deepinfra/deepseek-ai/DeepSeek-V4-Flash empiriolabs/nova-lite-1-0 "
+    "openrouter/deepseek/deepseek-v4-flash ; 1.8082e-08 aihubmix/doubao-seed-2-0-lite-260428 ; 1.82e-08 "
+    "gmi/deepseek-ai/DeepSeek-V4-Flash ; 1.875e-08 bedrock/il-central-1/amazon.nova-lite-v1:0 "
+    "bedrock/il-central-1/apac.amazon.nova-lite-v1:0 vertex_ai/gemini-2.0-flash-lite ; 1.95e-08 "
+    "bedrock/eu-central-1/amazon.nova-lite-v1:0 eu.amazon.nova-lite-v1:0 ; 2e-08 "
+    "aiand/deepseek-ai/deepseek-v4.1-flash aiand/deepseek-ai/deepseek-v4.1-flash-1017 aihubmix/gpt-5.4-nano "
+    "aihubmix/gpt-5.6-luna azure/gpt-5.4-nano azure/gpt-5.4-nano-2026-03-17 azure/gpt-5.6-luna "
+    "azure/gpt-5.6-luna-2026-07-09 azure_ai/MAI-Code-1.1-Flash azure_ai/gpt-5.4-nano azure_ai/gpt-5.4-nano-2026-03-17 "
+    "azure_ai/gpt-5.6-luna azure_ai/gpt-5.6-luna-2026-07-09 clf_ai_gateway/qwen3.8-27b "
+    "coreweave/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B coreweave/zai-org/GLM-5.3-Flash "
+    "deepinfra/ByteDance/Seed-2.0-mini deepinfra/nvidia/NVIDIA-Nemotron-3.5-Super-VL "
+    "empiriolabs/deepseek-v4-1-flash-1017 empiriolabs/qwen3-5-4b empiriolabs/step-3-5-flash "
+    "empiriolabs/step-3-5-flash-2603 github_copilot/gpt-5.4-nano github_copilot/gpt-5.6-luna "
+    "github_copilot/mai-code-1.1-flash global.openai.gpt-5.6-luna gmi/openai/gpt-5.4-nano gpt-5.4-nano "
+    "gpt-5.4-nano-2026-03-17 gpt-5.6-luna inception/mercury-2.5 inferenceapis/MiniMaxAI/MiniMax-M3.1-Flash "
+    "inferenceapis/Qwen/Qwen3.8-Flash inferenceapis/qwen3.8-flash mistral/ministral-14b-2512 "
+    "mistral/ministral-14b-latest mistral/ministral-3-14b-2512 novita/xiaomimimo/mimo-v2-flash "
+    "oathbreaker/oathbreaker-qwen4-35b-a3b opencode_go/gpt-5.6-luna perplexity/openai/gpt-5.4-nano "
+    "perplexity/openai/gpt-5.6-luna perplexity_orchestrator/openai/gpt-5.4-nano "
+    "perplexity_orchestrator/openai/gpt-5.6-luna sail/Qwen/Qwen3.6-35B-A3B sail/deepseek-ai/DeepSeek-V4-Flash-0731 "
+    "sail/zai-org/GLM-5.3-Flash together_ai/nvidia/NVIDIA-Nemotron-3.5-Super-VL "
+    "together_ai/ricursive-ai/Ripple-65B-Preview wandb/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B "
+    "wandb/zai-org/GLM-5.3-Flash xai/grok-code-fast xai/grok-code-fast-1 xai/grok-code-fast-1-0825 "
+    "zerogpu/gpt-5.4-nano ; 2.002e-08 databricks/databricks-gpt-5-4-nano databricks/databricks-gpt-5-6-luna "
+    "databricks/databricks-qwen3-embedding-0-6b ; 2.025e-08 bedrock/ap-southeast-1/amazon.nova-lite-v1:0 "
+    "bedrock/ap-southeast-1/apac.amazon.nova-lite-v1:0 kyma/minimax-m3.1-flash ; 2.1e-08 "
+    "databricks/system.ai.typesafeai-jev-1-16-0 fireworks_ai/accounts/fireworks/routers/spot-deepseek-v4-flash "
+    "gmi/tencent/hy4 tencent/hy4 tencent/hy4-preview ; 2.2e-08 azure/eu/gpt-5.4-nano azure/eu/gpt-5.6-luna "
+    "azure/us/gpt-5.4-nano azure/us/gpt-5.6-luna bedrock/eu-west-3/amazon.nova-lite-v1:0 "
+    "bedrock/eu-west-3/eu.amazon.nova-lite-v1:0 bedrock_mantle/openai.gpt-5.6-luna empiriolabs/seed-2-0-mini "
+    "in.openai.gpt-5.6-luna us.openai.gpt-5.6-luna vertex_ai/qwen/qwen3-coder-480b-a35b-instruct-maas ; 2.24e-08 "
+    "empiriolabs/nova-micro-1-0 openrouter/deepseek/deepseek-v4-flash ; 2.25e-08 "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-us-spot ; 2.3e-08 volcengine/doubao-seed-2-1-lite-260915 ; "
+    "2.39395e-08 openrouter/deepseek/deepseek-v4-pro ; 2.4e-08 bedrock/eu-south-1/amazon.nova-lite-v1:0 "
+    "bedrock/eu-south-1/eu.amazon.nova-lite-v1:0 "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast novita/xiaomimimo/mimo-v2-flash ; "
+    "2.43e-08 kyma/deepseek-v4-flash ; 2.499e-08 databricks/databricks-gpt-5-mini ; 2.5e-08 "
+    "azure/global/gpt-5.1-codex-mini azure/gpt-4.1-nano azure/gpt-4.1-nano-2025-04-14 azure/gpt-5-mini "
+    "azure/gpt-5-mini-2025-08-07 azure/gpt-5.1-codex-mini azure/gpt-5.1-codex-mini-2025-11-13 "
+    "azure/us/gpt-4.1-nano-2025-04-14 deepinfra/nvidia/Nemotron-3-Nano-30B-A3B empiriolabs/gemma-4-26b-a4b "
+    "eu.anthropic.claude-3-5-haiku-20241022-v1:0 gemini-3.1-flash-lite gemini-3.1-flash-lite-image "
+    "gemini-3.1-flash-lite-preview gemini/gemini-3.1-flash-lite gemini/gemini-3.1-flash-lite-preview "
+    "gemini/gemini-flash-lite-latest github_copilot/gpt-5-mini github_copilot/mai-code-2 "
+    "gmi/google/gemini-3.1-flash-lite-preview gpt-4.1-nano gpt-4.1-nano-2025-04-14 gpt-5-mini gpt-5-mini-2025-08-07 "
+    "gpt-5.1-codex-mini inception/mercury-2 mistral/codestral-mamba-latest mistral/mistral-5-0-flash "
+    "mistral/mistral-5-flash mistral/mistral-tiny novita/zai-org/glm-4.5-air perplexity/google/gemini-3.1-flash-lite "
+    "perplexity/openai/gpt-5-mini perplexity_orchestrator/openai/gpt-5-mini text-completion-inception/mercury-edit-2 "
+    "vercel_ai_gateway/openai/gpt-4.1-nano vertex_ai/gemini-3.1-flash-lite vertex_ai/gemini-3.1-flash-lite-image "
+    "vertex_ai/gemini-3.1-flash-lite-preview zerogpu/llama-3.1-8b-instruct-fast zerogpu/llama-3.2-3b-instruct-fast ; "
+    "2.64e-08 bedrock_mantle/us-gov-east-1/openai.gpt-5.6-luna bedrock_mantle/us-gov-west-1/openai.gpt-5.6-luna "
+    "us-gov.openai.gpt-5.6-luna ; 2.659574468e-08 sarvam/glm5.3-flash ; 2.7e-08 "
+    "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-luna bedrock_mantle/us-gov-west-1/openai.gpt-5.6-luna "
+    "kyma/gpt-5.6-luna kyma/gpt-5.6-luna-pro us-gov.openai.gpt-5.6-luna ; 2.75e-08 azure/eu/gpt-5-mini "
+    "azure/eu/gpt-5-mini-2025-08-07 azure/eu/gpt-5.1-codex-mini azure/us-gov/gpt-5.6-luna azure/us/gpt-5-mini "
+    "azure/us/gpt-5-mini-2025-08-07 azure/us/gpt-5.1-codex-mini ; 2.8e-08 azure/eu/gpt-4.1-nano "
+    "azure/eu/gpt-5.1-codex-mini azure/us/gpt-4.1-nano azure/us/gpt-4.1-nano-2025-04-14 azure/us/gpt-5.1-codex-mini "
+    "azure_ai/deepseek-flash-latest azure_ai/deepseek-v4-flash baseten/deepseek-ai/DeepSeek-V4-Flash-0731 "
+    "baseten/deepseek-flash-latest databricks/databricks-deepseek-v4-flash-0731 deepseek-chat deepseek-reasoner "
+    "deepseek/deepseek-chat deepseek/deepseek-reasoner deepseek/deepseek-v3.2 "
+    "fireworks_ai/accounts/fireworks/models/deepseek-v4-flash "
+    "fireworks_ai/accounts/fireworks/models/deepseek-v4-flash-0731 fireworks_ai/deepseek-v4-flash "
+    "fireworks_ai/deepseek-v4-flash-0731 novita/deepseek/deepseek-v4-flash novita/deepseek/deepseek-v4-flash-0731 "
+    "novita/deepseek/deepseek-v4-flash-vision-exp openrouter/deepseek/deepseek-v4-flash "
+    "perplexity/perplexity/deepseek-v4-flash-0731 streamlake/deepseek-v4-flash ; 2.817e-08 aihubmix/glm-5.3-flash ; "
+    "2.84e-08 aihubmix/deepseek-v4-flash ; 2.9e-08 openrouter/deepseek/deepseek-v4-pro ; 3e-08 "
+    "aiand/zai-org/glm-5.3-flash aihubmix/gemini-3.5-flash-lite azure_ai/FW-DeepSeek-V4-Flash "
+    "baseten/glm-flash-latest baseten/zai-org/GLM-5.3-Flash "
+    "bedrock/us-gov-east-1/anthropic.claude-3-haiku-20240307-v1:0 "
+    "bedrock/us-gov-west-1/anthropic.claude-3-haiku-20240307-v1:0 coreweave/openai/gpt-oss-120b "
+    "coreweave/openai/gpt-oss-20b crusoe/nvidia/Nemotron-3.5-Lightning-30B-A3B crusoe/zai-org/GLM-5.3-Flash "
+    "deepinfra/zai-org/GLM-5.3-Flash fireworks_ai/accounts/fireworks/models/glm-5p3-flash "
+    "fireworks_ai/accounts/fireworks/models/inkling-2-small fireworks_ai/accounts/fireworks/models/minimax-m2p1 "
+    "fireworks_ai/accounts/fireworks/models/ultramarine-1-flash "
+    "fireworks_ai/accounts/fireworks/models/ultramarine-1-flash-us "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-ultrafast "
+    "fireworks_ai/accounts/fireworks/routers/glm-flash-latest fireworks_ai/glm-5p3-flash fireworks_ai/minimax-m2p1 "
+    "friendliai/zai-org/GLM-5.3-Flash gemini-2.5-flash gemini-2.5-flash-image gemini-2.5-flash-preview-09-2025 "
+    "gemini-3.5-flash-lite gemini-exp-1206 gemini-flash-latest gemini-flash-lite-latest gemini/gemini-2.5-flash "
+    "gemini/gemini-2.5-flash-image gemini/gemini-3.5-flash-lite gemini/gemini-flash-latest "
+    "gemini/gemini-flash-lite-latest global.amazon.ergo-1.0 gmi/MiniMaxAI/MiniMax-M2.5 "
+    "gmi/google/gemini-3.5-flash-lite huawei_maas/deepseek-v4.1-flash hyperbolic/glm-5.3-flash "
+    "inferenceapis/nvidia/NVIDIA-Nemotron-3.5-Super-VL minimax/MiniMax-M2 minimax/MiniMax-M2.1 "
+    "minimax/MiniMax-M2.1-lightning minimax/MiniMax-M2.5 minimax/MiniMax-M2.5-lightning mistral/codestral-2508 "
+    "mistral/codestral-latest mistral/mistral-code-fim-latest mistral/mistral-code-latest mistral/open-mistral-nemo "
+    "mistral/zai-glm-5-3-flash morph/morph-dsv41flash-abliterated nebius/nvidia/Nemotron-3_5-Lightning "
+    "nebius/zai-org/GLM-5.3-Flash novita/minimax/minimax-m2 novita/minimax/minimax-m2.1 novita/minimax/minimax-m2.5 "
+    "novita/minimax/minimax-m2.5-highspeed ollama/glm-5.3-flash ollama/glm-5.3-flash:cloud ollama_chat/glm-5.3-flash "
+    "ollama_chat/glm-5.3-flash:cloud opencode_go/glm-5.3-flash openrouter/deepseek/deepseek-v4-flash "
+    "perplexity/google/gemini-3.5-flash-lite perplexity/perplexity/glm-5.3-flash "
+    "perplexity_orchestrator/amazon/ergo-1.0 perplexity_orchestrator/google/gemini-3.5-flash-lite "
+    "perplexity_orchestrator/perplexity/glm-5.3-flash sail/openai/gpt-oss-120b snowflake/openai-gpt-5-mini "
+    "streamlake/GLM-5.3-Flash streamlake/minimax-m2.5 tencent/glm-5.3-flash "
+    "together_ai/deepseek-ai/DeepSeek-V4-Flash-0731 together_ai/glm-flash-latest "
+    "together_ai/thinkingmachines/Inkling-2-Small together_ai/zai-org/GLM-5.3-Flash "
+    "vercel_ai_gateway/anthropic/claude-3-haiku vercel_ai_gateway/google/gemini-2.5-flash "
+    "vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas vertex_ai/gemini-2.5-flash-image vertex_ai/gemini-3.5-flash-lite "
+    "vertex_ai/minimaxai/minimax-m2-maas wandb/deepseek-ai/DeepSeek-V4.1-Flash wandb/openai/gpt-oss-120b "
+    "wandb/openai/gpt-oss-20b zai/glm-5.3-flash zai/glm-flash-latest zerogpu/gpt-oss-120b ; 3.0002e-08 "
+    "databricks/databricks-gemini-2-5-flash ; 3.003e-08 databricks/databricks-deepseek-v4-1-flash "
+    "databricks/databricks-glm-5-3-flash databricks/glm-flash-latest ; 3.122e-08 "
+    "databricks/databricks-gemini-3-1-flash-lite ; 3.196e-08 tencent/ap-guangzhou/glm-5.3-flash ; "
+    "3.2857142857142855e-08 bigmodel/glm-5.3-flash ; 3.3e-08 azure_ai/FW-MiniMax-M2.5 "
+    "lyceum/deepseek/deepseek-v4.1-flash lyceum/deepseek/deepseek-v4.1-flash-1017 "
+    "lyceum/deepseek/deepseek-v4.1-flash-1214 tencent/hy3 us.amazon.ergo-1.0 ; 3.375e-08 kyma/glm-4.5-air ; "
+    "3.43017e-08 cysuo/glm-5.3-flash ; 3.5e-08 coreweave/Qwen/Qwen3.6-35B-A3B deepinfra/tencent/Hy3 "
+    "empiriolabs/qwen3-6-35b-a3b fireworks_ai/accounts/fireworks/models/gpt-oss-20b fireworks_ai/gpt-oss-20b "
+    "gmi/tencent/Hy3 novita/tencent/hy3 refuseless/deepseek-v4.1-flash-abliterated wandb/Qwen/Qwen3.6-35B-A3B ; "
+    "3.51915e-08 openrouter/deepseek/deepseek-v4-pro ; 3.52e-08 gmi/deepseek-ai/DeepSeek-V4-Pro-0813 ; 3.59375e-08 "
+    "morph/morph-dsv4flash ; 3.6e-08 empiriolabs/glm-4-6v-flashx ; 3.7e-08 groq/openai/gpt-oss-safeguard-20b ; "
+    "3.75e-08 empiriolabs/minimax-m4 fireworks_ai/accounts/fireworks/routers/qwen4-max-spot gemini/gemini-live-1 "
+    "groq/openai/gpt-oss-20b groq/openai/gpt-oss-safeguard-20b vertex_ai/gemini-2.0-flash ; 3.752e-08 "
+    "databricks/databricks-gemini-3-5-flash-lite ; 3.8e-08 azure_ai/FW-GLM-5.3-Flash azure_ai/glm-flash-latest ; "
+    "3.828e-08 openrouter/deepseek/deepseek-v4-pro ; 3.86e-08 empiriolabs/nova-lite-1-0 ; 3.905e-08 aihubmix/hy3 ; "
+    "4e-08 baseten/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B baseten/reflection/Beam-1.0 "
+    "coreweave/reflection/Beam-1.0-501B-A23B dashscope/deepseek-v4-flash dashscope/deepseek-v4-flash-0731 "
+    "deepinfra/Qwen/Qwen3.8-27B deepinfra/meta-models/Muse-Glimmer-30B deepinfra/nvidia/NVIDIA-Nemotron-3.5-Lightning "
+    "deepinfra/stepfun-ai/Step-3.7-Flash empiriolabs/mimo-v2-6-pro-ultraspeed empiriolabs/step-3-7-flash "
+    "fireworks_ai/accounts/fireworks/models/muse-glimmer-30b fireworks_ai/muse-glimmer-30b "
+    "gmi/stepfun-ai/Step-3.7-Flash inferenceapis/deepseek-ai/DeepSeek-V3 inferenceapis/deepseek-ai/DeepSeek-V4-Flash "
+    "inferenceapis/deepseek-ai/DeepSeek-V4-Flash-0731 inferenceapis/deepseek-chat inferenceapis/deepseek-reasoner "
+    "inferenceapis/deepseek-v3 inferenceapis/deepseek-v4-flash inferenceapis/glm-5.3-flash "
+    "inferenceapis/zai-org/GLM-5.3-Flash mistral/devstral-latest mistral/devstral-medium-latest "
+    "mistral/mistral-code-agent-latest morph/morph-glm53flash nebius/deepseek-ai/DeepSeek-V4-Pro-0813 "
+    "nebius/google/gemma-3-27b-it novita/stepfun/step-3.7-flash opencode_go/qwen3.7-plus "
+    "perplexity/perplexity/nemotron-3.5-super-120b-a12b qwen_ai_platform/deepseek-v4-flash "
+    "qwen_ai_platform/deepseek-v4-flash-0731 qwencloud/deepseek-v4-flash qwencloud/deepseek-v4-flash-0731 "
+    "refuseless/glm-5.3-flash-abliterated sail/deepseek-ai/DeepSeek-V4-Pro-0813 "
+    "together_ai/meta-models/Muse-Glimmer-30B together_ai/reflection/Beam-1.0-501B-A23B "
+    "wandb/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B wandb/reflection/Beam-1.0-501B-A23B ; 4.05e-08 "
+    "kyma/gemini-3.5-flash-lite ; 4.2e-08 databricks/databricks-openjev-qwen35-4b "
+    "databricks/databricks-typesafeai-jev-1-14-0 deepinfra/tencent/Hy4-preview gmi/MiniMaxAI/MiniMax-M2.7 "
+    "gmi/tencent/hy4-preview hyperbolic/hy4-preview opencode_go/hy4 tencent/ap-guangzhou/minimax-m4 tencent/hy4 "
+    "tencent/hy4-preview together_ai/tencent/Hy4 together_ai/together/Tev1-4B-experimental ; 4.225e-08 "
+    "aihubmix/hy4-preview ; 4.24e-08 qwen_ai_platform/deepseek-v4-flash-0731 ; 4.4e-08 aihubmix/step-3.7-flash "
+    "coreweave/deepseek-ai/DeepSeek-V4-Pro-0813 dashscope/deepseek-v4-flash-0731 deepseek-v4-pro "
+    "deepseek/deepseek-pro-latest deepseek/deepseek-v4-pro empiriolabs/deepseek-v4-flash-0731 "
+    "fireworks_ai/accounts/fireworks/models/deepseek-v4-pro-0813 fireworks_ai/deepseek-v4-pro-0813 "
+    "novita/deepseek/deepseek-v4-pro-0813 novita/mindai/macaron-v1-tall ollama/deepseek-v4-pro "
+    "ollama/deepseek-v4-pro:cloud ollama_chat/deepseek-v4-pro ollama_chat/deepseek-v4-pro:cloud "
+    "opencode_go/deepseek-v4-pro perplexity/perplexity/deepseek-v4-pro-0813 "
+    "perplexity_orchestrator/perplexity/deepseek-v4-pro-0813 qwencloud/deepseek-v4-flash-0731 "
+    "streamlake/DeepSeek-V4-Pro-0813 tencent/deepseek-v4-pro-0813 tencent/deepseek-v4-pro-202606 "
+    "wandb/deepseek-ai/DeepSeek-V4-Pro-0813 ; 4.47414e-08 cysuo/deepseek-v4-pro-0813 ; 4.5e-08 empiriolabs/minimax-m3 "
+    "empiriolabs/qwen3-5-9b fireworks_ai/accounts/fireworks/models/ultramarine-1-flash-us "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-us fireworks_ai/glm-5p3-flash-us gemini-3.1-flash-lite "
+    "gemini/gemini-3.1-flash-lite refuseless/deepseek-v4.1-flash-abliterated vertex_ai/gemini-3.1-flash-lite ; "
+    "4.8e-08 empiriolabs/deepseek-v4-flash-0731:variant1 "
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast gmi/MiniMaxAI/MiniMax-M3 ; 4.998e-08 "
+    "databricks/databricks-gpt-6-1-terra databricks/gpt-terra-latest ; 5e-08 aiand/google/gemma-4-31b-it "
+    "aihubmix/gemini-3-flash-preview aihubmix/gemini-3-flash-preview-search azure/gpt-6.1-terra "
+    "azure/gpt-terra-latest azure_ai/gpt-6.1-terra azure_ai/gpt-terra-latest bedrock/gpt-terra-latest "
+    "coreweave/MiniMaxAI/MiniMax-M3 coreweave/google/gemma-4-26B-A4B-it crusoe/openai/gpt-oss-120b "
+    "deepinfra/ByteDance/Seed-1.8 deepinfra/MiniMaxAI/MiniMax-M2.7 deepinfra/Qwen/Qwen3.5-35B-A3B "
+    "deepinfra/google/gemma-4-31B-it-turbo empiriolabs/muse-glimmer-30b empiriolabs/step-5-preview "
+    "fireworks_ai/accounts/fireworks/models/minimax-m4 ft:gpt-4.1-nano-2025-04-14 gemini-3-flash-preview "
+    "gemini-3.1-flash-image gemini-3.1-flash-image-preview gemini/gemini-3-flash-preview github_copilot/gpt-6.1-terra "
+    "github_copilot/gpt-terra-latest global.openai.gpt-6.1-terra gmi/gmicloud/Ripple-65B-Preview "
+    "gmi/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 gmi/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 "
+    "gpt-6.1-terra gpt-6.1-terra-healthcare gpt-terra-latest lyceum/z-ai/glm-5.3-flash "
+    "lyceum/z-ai/glm-5.3-flash-instant mistral/mistral-large-2512 mistral/mistral-large-3 "
+    "mistral/mistral-large-latest nebius/Qwen/Qwen3-235B-A22B-Instruct-2507 nebius/reflection/beam "
+    "oathbreaker/oathbreaker-deepseek-v4.1-flash oathbreaker/oathbreaker-deepseek-v4.1-flash-1214 "
+    "oathbreaker/oathbreaker-deepseek-v4.1-flash-fast oathbreaker/oathbreaker-glm-5.3-flash opencode_go/minimax-m4 "
+    "perplexity/google/gemini-3-flash-preview perplexity/openai/gpt-6.1-terra "
+    "perplexity_orchestrator/openai/gpt-6.1-terra tencent/minimax-m4 vertex_ai/gemini-3-flash-preview "
+    "vertex_ai/gemini-3.1-flash-image vertex_ai/gemini-3.1-flash-image-preview "
+    "vertex_ai/xai/grok-4.1-fast-non-reasoning vertex_ai/xai/grok-4.1-fast-reasoning wandb/MiniMaxAI/MiniMax-M3 "
+    "wandb/deepseek-ai/DeepSeek-V4-Flash-0731 wandb/google/gemma-4-26B-A4B-it wandb/ibm-granite/granite-4.2-8b "
+    "wandb/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B wandb/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B "
+    "wandb/zai-org/GLM-5.3-Flash zerogpu/qwen3-30b-a3b-fp8 ; 5.25e-08 together_ai/Qwen/Qwen4-Max ; 5.319148936e-08 "
+    "sarvam/qwen38-27b ; 5.4e-08 empiriolabs/seed-2-0-lite kyma/step-3.7-flash ; 5.5e-08 azure/us/gpt-6.1-terra "
+    "bedrock_mantle/gpt-terra-latest bedrock_mantle/openai.gpt-6.1-terra novita/zai-org/glm-4.6v "
+    "us.openai.gpt-6.1-terra ; 5.6e-08 deepinfra/MiniMaxAI/MiniMax-M3 empiriolabs/qwen3-7-plus:variant1 "
+    "tencent/ap-guangzhou/deepseek-v3.2 vertex_ai/deepseek-ai/deepseek-v3.2-maas ; 5.64e-08 aihubmix/qwen3.7-plus ; "
+    "5.916e-08 aihubmix/minimax-m2.7 ; 6e-08 azure/apac/gpt-6.1-terra azure/eu/gpt-6.1-terra "
+    "azure/gpt-realtime-2.1-mini azure/gpt-realtime-2.1-mini-2026-07-07 azure/gpt-realtime-mini "
+    "azure/gpt-realtime-mini-2025-10-06 azure_ai/MAI-Cyber-1-Flash "
+    "fireworks_ai/accounts/fireworks/models/minimax-m2p7 fireworks_ai/accounts/fireworks/models/minimax-m3 "
+    "fireworks_ai/accounts/fireworks/routers/minimax-latest "
+    "fireworks_ai/accounts/fireworks/routers/nemotron-3-ultra-nvfp4-spot fireworks_ai/minimax-latest "
+    "fireworks_ai/minimax-m3 gmi/tencent/hy3-preview gpt-realtime-2.1-mini gpt-realtime-mini "
+    "gpt-realtime-mini-2025-12-15 hyperbolic/minimax-m3 lyceum/deepseek/deepseek-v4-flash-0731 minimax/MiniMax-M3 "
+    "minimax/minimax-latest nebius/MiniMaxAI/MiniMax-M3 nebius/nvidia/Nemotron-3.5-Super-VL "
+    "nebius/nvidia/nemotron-3-super-120b-a12b nebius/thinkingmachines/Inkling-2-Small novita/kwaipilot/kat-coder-pro "
+    "novita/minimax/minimax-m2.7 novita/minimax/minimax-m2.7-highspeed novita/minimax/minimax-m3 "
+    "opencode_go/minimax-m3 tencent/minimax-m3 together_ai/MiniMaxAI/MiniMax-M2.7 together_ai/MiniMaxAI/MiniMax-M3 "
+    "together_ai/elorian-labs/glimpse-1.0 vertex_ai/deepseek-ai/deepseek-v3.1-maas "
+    "vertex_ai/moonshotai/kimi-k2-thinking-maas vertex_ai/zai-org/glm-4.7-maas ; 6.25e-08 perplexity/perplexity/sonar "
+    "; 6.251e-08 databricks/databricks-gemini-3-flash ; 6.3e-08 empiriolabs/glm-4-7-flashx ; 6.4e-08 "
+    "clf_ai_gateway/kimi-k2.6 ; 6.5e-08 empiriolabs/qwen3-7-plus:variant1 "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flex-spot ; 6.525e-08 openrouter/deepseek/deepseek-v4-pro ; "
+    "6.6e-08 aihubmix/coding-kimi-k3 azure/us/gpt-realtime-2.1-mini azure_ai/FW-MiniMax-M3 azure_ai/minimax-latest "
+    "wally/minimax-m3 ; 6.75e-08 empiriolabs/minimax-m3:priority kyma/gemini-3-flash ; 6.8e-08 "
+    "mistral/mistral-large-4 mistral/mistral-large-4-0 ; 6.9e-08 qwen_ai_platform/qwen-max ; 7e-08 "
+    "azure_ai/mistral-large-4-latest databricks/databricks-gpt-oss-20b deepinfra/MiniMaxAI/MiniMax-M2.7-Turbo "
+    "deepinfra/moonshotai/Kimi-K2.5 deepseek/deepseek-v3 mistral/mistral-large-4 mistral/mistral-large-4-0 "
+    "mistral/mistral-large-latest novita/baidu/cobuddy prism/deepseek-v4-flash prism/deepseek-v4.1-flash "
+    "sail/nvidia/Gemma-4-31B-IT-NVFP4 wandb/deepseek-ai/DeepSeek-V4-Flash wandb/deepseek-ai/DeepSeek-V4-Flash-0731 ; "
+    "7.0412e-08 openrouter/deepseek/deepseek-v4-pro ; 7.1e-08 novita/qwen/qwen4-max ; 7.125e-08 "
+    "together_ai/Qwen/Qwen4-Max ; 7.1659e-08 openrouter/deepseek/deepseek-v4-pro ; 7.337e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.36455e-08 openrouter/deepseek/deepseek-v4-pro ; 7.39355e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.4356e-08 openrouter/deepseek/deepseek-v4-pro ; 7.46315e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.497e-08 databricks/databricks-gemini-3-6-flash "
+    "databricks/databricks-gemini-3-7-flash databricks/databricks-gemini-3-8-flash databricks/databricks-gpt-5-4-mini "
+    "databricks/gpt-mini-latest ; 7.498e-08 databricks/system.ai.gemini-helium ; 7.5e-08 aihubmix/gemini-3.7-flash "
+    "aihubmix/gpt-5.4-mini amazon.nova-2-lite-v1:0 azure/gpt-4o-mini azure/gpt-4o-mini-2024-07-18 azure/gpt-5.4-mini "
+    "azure/gpt-5.4-mini-2026-03-17 azure/gpt-mini-latest azure_ai/gpt-5.4-mini azure_ai/gpt-5.4-mini-2026-03-17 "
+    "azure_ai/gpt-mini-latest dashscope/qwen4-max databricks/system.ai.gemini-helium empiriolabs/qwen4-max "
+    "fireworks_ai/accounts/fireworks/models/qwen4-max fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-ultrafast "
+    "fireworks_ai/accounts/fireworks/routers/muse-spark-open-spot gemini-2.5-flash-preview-09-2025 gemini-3.6-flash "
+    "gemini-3.7-flash gemini-3.8-flash gemini-flash-latest gemini-live-2.5-flash-preview-native-audio-09-2025 "
+    "gemini/gemini-2.5-pro gemini/gemini-3.6-flash gemini/gemini-3.7-flash gemini/gemini-3.8-flash "
+    "gemini/gemini-4-helium gemini/gemini-4-hydrogen gemini/gemini-flash-latest gemini/gemini-helium "
+    "gemini/gemini-live-2.5-flash-preview-native-audio-09-2025 gemini/gemini-live-duplex-1 "
+    "github_copilot/gemini-3.7-flash github_copilot/gemini-3.8-flash github_copilot/gemini-4-hydrogen "
+    "github_copilot/gemini-helium github_copilot/gpt-5.4-mini global.amazon.nova-2-lite-v1:0 "
+    "gmi/google/gemini-3.7-flash gmi/google/gemini-3.8-flash gmi/google/gemini-4-hydrogen gmi/openai/gpt-5.4-mini "
+    "gpt-4o-mini gpt-4o-mini-2024-07-18 gpt-4o-mini-search-preview gpt-4o-mini-search-preview-2025-03-11 gpt-5.4-mini "
+    "gpt-5.4-mini-2026-03-17 gpt-mini-latest groq/openai/gpt-oss-120b lyceum/minimax/minimax-m3.1-flash "
+    "opencode_go/qwen4-max openrouter/google/gemini-4-hydrogen perplexity/google/gemini-3.7-flash "
+    "perplexity/google/gemini-3.8-flash perplexity/google/gemini-4-hydrogen perplexity/openai/gpt-5.4-mini "
+    "perplexity_orchestrator/google/gemini-3.7-flash perplexity_orchestrator/google/gemini-3.8-flash "
+    "perplexity_orchestrator/google/gemini-4-hydrogen perplexity_orchestrator/openai/gpt-5.4-mini "
+    "tencent/glm-5.3-flashx together_ai/Qwen/Qwen4-Max vercel_ai_gateway/openai/gpt-4o-mini "
+    "vertex_ai/gemini-3.6-flash vertex_ai/gemini-3.7-flash vertex_ai/gemini-3.8-flash vertex_ai/gemini-4-hydrogen "
+    "vertex_ai/gemini-helium vertex_ai/gemini-helium-cyber-permissive ; 7.50665e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.56e-08 kyma/minimax-m3 ; 7.56175e-08 openrouter/deepseek/deepseek-v4-pro "
+    "; 7.59075e-08 openrouter/deepseek/deepseek-v4-pro ; 7.6e-08 clf_ai_gateway/kimi-k2.7-code wally/glm-5.3-flash ; "
+    "7.60525e-08 openrouter/deepseek/deepseek-v4-pro ; 7.6328e-08 openrouter/deepseek/deepseek-v4-pro ; 7.66035e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.68935e-08 openrouter/deepseek/deepseek-v4-pro ; 7.70385e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.7314e-08 openrouter/deepseek/deepseek-v4-pro ; 7.75895e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.78795e-08 openrouter/deepseek/deepseek-v4-pro ; 7.80245e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.83e-08 openrouter/deepseek/deepseek-v4-pro ; 7.85755e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.88655e-08 openrouter/deepseek/deepseek-v4-pro ; 7.9e-08 "
+    "tencent/ap-guangzhou/glm-5.3-flashx ; 7.90105e-08 openrouter/deepseek/deepseek-v4-pro ; 7.9025e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.9286e-08 openrouter/deepseek/deepseek-v4-pro ; 7.9431e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 7.9596e-08 openrouter/deepseek/deepseek-v4-pro ; 7.9605e-08 "
+    "openrouter/deepseek/deepseek-v4-pro ; 8e-08 aiand/deepseek-ai/deepseek-v4-flash aiand/openai/gpt-oss-120b "
+    "anthropic.claude-3-5-haiku-20241022-v1:0 bedrock/us.anthropic.claude-3-5-haiku-20241022-v1:0 "
+    "crusoe/nvidia/NVIDIA-Nemotron-3.5-Super-VL deepinfra/XiaomiMiMo/MiMo-V2.5 deepinfra/zai-org/GLM-4.7 "
+    "empiriolabs/qwen3-8-27b eu.anthropic.claude-3-5-haiku-20241022-v1:0 "
+    "fireworks_ai/accounts/fireworks/models/qwen3p7-plus fireworks_ai/qwen3p7-plus inferenceapis/MiniMaxAI/MiniMax-M3 "
+    "inferenceapis/minimax-m3 novita/mindai/macaron-v1-tall scaleway/deepseek-v4-flash-0731 "
+    "us.anthropic.claude-3-5-haiku-20241022-v1:0 vercel_ai_gateway/anthropic/claude-3.5-haiku ; 8.142857142857142e-08 "
+    "bigmodel/glm-5.3-flashx ; 8.2e-08 azure_ai/FW-GPT-OSS-120B ; 8.25e-08 apac.amazon.nova-2-lite-v1:0 "
+    "azure/eu/gpt-5.4-mini azure/us/gpt-5.4-mini bedrock/us-east-1/amazon.nova-2-lite-v1:0 "
+    "bedrock/us-east-2/amazon.nova-2-lite-v1:0 bedrock/us-west-2/amazon.nova-2-lite-v1:0 eu.amazon.nova-2-lite-v1:0 "
+    "us.amazon.nova-2-lite-v1:0 ; 8.3e-08 azure/eu/gpt-4o-mini azure/eu/gpt-4o-mini-2024-07-18 azure/us/gpt-4o-mini "
+    "azure/us/gpt-4o-mini-2024-07-18 ; 8.625e-08 volcengine/doubao-seed-2-1-turbo-260628 ; 8.64e-08 "
+    "kyma/qwen-3.7-plus ; 8.8e-08 aihubmix/mimo-v2-omni bedrock/ca-central-1/amazon.nova-2-lite-v1:0 ; 8.94828e-08 "
+    "cysuo/glm-5.1 ; 9e-08 empiriolabs/qwen3-7-plus groq/openai/gpt-oss-20b groq/openai/gpt-oss-safeguard-20b ; "
+    "9.075e-08 bedrock/eu-north-1/amazon.nova-2-lite-v1:0 bedrock/eu-north-1/eu.amazon.nova-2-lite-v1:0 "
+    "bedrock/eu-south-2/amazon.nova-2-lite-v1:0 bedrock/eu-south-2/eu.amazon.nova-2-lite-v1:0 ; 9.295e-08 "
+    "aihubmix/doubao-seed-2-1-turbo ; 9.35e-08 bedrock/ca-west-1/amazon.nova-2-lite-v1:0 "
+    "bedrock/eu-west-1/amazon.nova-2-lite-v1:0 bedrock/eu-west-1/eu.amazon.nova-2-lite-v1:0 ; 9.373e-08 "
+    "databricks/system.ai.gemini-4-hydrogen ; 9.644e-08 aihubmix/doubao-seed-2-0-code-preview "
+    "aihubmix/doubao-seed-2-0-pro ; 9.8e-08 tencent/ap-guangzhou/kimi-k2.5 ; 9.9e-08 apac.amazon.nova-2-lite-v1:0 "
+    "bedrock/ap-northeast-1/amazon.nova-2-lite-v1:0 jp.amazon.nova-2-lite-v1:0 ; 1e-07 abliteration/abliterated-model "
+    "abliteration/abliterated-model-large-flash abliteration/abliterated-model-large-flash-v2 "
+    "anthropic.claude-haiku-4-5-20251001-v1:0 anthropic.claude-haiku-4-5@20251001 anthropic.claude-sonnet-5-5 "
+    "anthropic.claude-sonnet-5-6 anthropic_google_cloud/claude-haiku-4-5-20251001 "
+    "anthropic_google_cloud/claude-sonnet-5-5 anthropic_google_cloud/claude-sonnet-5-6 "
+    "anthropic_google_cloud/claude-sonnet-latest azure/gpt-4.1-mini azure/gpt-4.1-mini-2025-04-14 azure/gpt-5.6-luna "
+    "azure/gpt-6.1-sol azure/gpt-6.1-sol-2026-09-29 azure/gpt-6.2-sol azure/gpt-sol-latest azure_ai/claude-haiku-4-5 "
+    "azure_ai/claude-sonnet-5-5 azure_ai/claude-sonnet-5-6 azure_ai/claude-sonnet-latest azure_ai/gpt-6.1-sol "
+    "azure_ai/gpt-6.2-sol azure_ai/gpt-sol-latest azure_ai/kimi-k2.5 baseten/openai/gpt-oss-120b "
+    "baseten/thinkingmachines/inkling-small bedrock/claude-sonnet-latest bedrock/claude_platform/claude-haiku-4-5 "
+    "bedrock/claude_platform/claude-sonnet-5-5 bedrock/claude_platform/claude-sonnet-5-6 bedrock/gpt-sol-latest "
+    "bedrock_mantle/anthropic.claude-haiku-4-5 claude-haiku-4-5 claude-haiku-4-5-20251001 claude-sonnet-5-5 "
+    "claude-sonnet-5-6 claude-sonnet-latest cloudflare/@cf/thinkingmachines/inkling-2-small "
+    "coreweave/google/gemma-4-31B-it coreweave/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B "
+    "databricks/system.ai.claude-sonnet-5-6 databricks/system.ai.gpt-6-2-sol deepinfra/ByteDance/Seed-2.0-code "
+    "deepinfra/ByteDance/Seed-2.0-pro deepinfra/Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo "
+    "deepinfra/deepseek-ai/DeepSeek-V4-Pro deepinfra/deepseek-ai/DeepSeek-V4-Pro-0813 "
+    "deepinfra/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B deepinfra/thinkingmachines/Inkling-Small "
+    "deepinfra/zai-org/GLM-4.6 empiriolabs/nova-lite-2 empiriolabs/step-5 empiriolabs/step-5-preview "
+    "fireworks_ai/accounts/fireworks/models/kimi-k2p5 fireworks_ai/accounts/fireworks/routers/kimi-k3p1-pro-spot "
+    "fireworks_ai/kimi-k2p5 gemini-robotics-er-2-preview gemini/gemini-4-argon gemini/gemini-4-carbon "
+    "gemini/gemini-robotics-er-2-preview github_copilot/claude-haiku-4.5 github_copilot/claude-sonnet-5.5 "
+    "github_copilot/claude-sonnet-5.6 github_copilot/claude-sonnet-latest github_copilot/gemini-4-argon "
+    "github_copilot/gemini-4-carbon github_copilot/gpt-6.1-sol github_copilot/gpt-6.2-sol "
+    "github_copilot/gpt-sol-latest global.anthropic.claude-haiku-4-5-20251001-v1:0 global.anthropic.claude-sonnet-5-5 "
+    "global.anthropic.claude-sonnet-5-6 global.openai.gpt-6.1-sol global.openai.gpt-6.2-sol gmi/google/gemini-4-argon "
+    "gmi/google/gemini-4-carbon gmi/google/gemma-4-31b-it gmi/nvidia/nemotron-3-ultra-550b-a55b "
+    "gmi/openai/gpt-5.6-luna gmi/openai/gpt-6.1-sol gmi/stepfun-ai/Step-5-Preview gpt-4.1-mini "
+    "gpt-4.1-mini-2025-04-14 gpt-5.6-luna gpt-6.1-sol gpt-6.1-sol-healthcare gpt-6.2-sol gpt-6.2-sol-healthcare "
+    "gpt-sol-latest hyperbolic/nemotron-3-ultra-550b-a55b hyperbolic/step-5-preview lyceum/qwen/qwen3.8-27b "
+    "lyceum/qwen/qwen3.8-27b-instant moonshot/kimi-k2.5 nebius/Qwen/Qwen3-30B-A3B-Instruct-2507 "
+    "nebius/Qwen/Qwen3.8-27B nebius/openai/gpt-oss-120b openai.gpt-6.2-sol opencode_go/gemini-4-argon "
+    "opencode_go/step-5 openrouter/openai/gpt-6.2-sol perplexity/anthropic/claude-haiku-4-5 "
+    "perplexity/anthropic/claude-sonnet-5-5 perplexity/google/gemini-4-argon perplexity/google/gemini-4-carbon "
+    "perplexity/openai/gpt-6.1-sol perplexity/openai/gpt-6.2-sol perplexity_orchestrator/anthropic/claude-haiku-4-5 "
+    "perplexity_orchestrator/anthropic/claude-sonnet-5-5 perplexity_orchestrator/openai/gpt-6.1-sol "
+    "perplexity_orchestrator/openai/gpt-6.2-sol snowflake/claude-haiku-4-5 snowflake/claude-sonnet-5-5 "
+    "streamlake/qwen3.8-27b tencent/kimi-k2.5 together_ai/stepfun-ai/Step-5 "
+    "vercel_ai_gateway/anthropic/claude-haiku-4.5 vercel_ai_gateway/openai/gpt-4.1-mini vertex_ai/claude-haiku-4-5 "
+    "vertex_ai/claude-haiku-4-5@20251001 vertex_ai/claude-sonnet-5-5 vertex_ai/claude-sonnet-5-5@default "
+    "vertex_ai/claude-sonnet-5-6 vertex_ai/claude-sonnet-5-6@default vertex_ai/claude-sonnet-latest "
+    "vertex_ai/gemini-4-argon vertex_ai/gemini-4-carbon vertex_ai/gemini-robotics-er-2-preview "
+    "vertex_ai/zai-org/glm-5-maas wandb/google/gemma-4-31B-it wandb/moonshotai/Kimi-K2.5 "
+    "wandb/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B wandb/reflection/Beam-1.0-501B-A23B zerogpu/gpt-4.1-mini ; "
+    "1.0000000000000001e-07 novita/moonshotai/kimi-k2.5 ; 1.0003e-07 databricks/claude-sonnet-latest "
+    "databricks/databricks-bge-large-en databricks/databricks-claude-haiku-4-5 "
+    "databricks/databricks-claude-sonnet-5-5 databricks/databricks-gpt-5-6-luna databricks/databricks-gpt-6-1-sol "
+    "databricks/gpt-sol-latest databricks/system.ai.claude-sonnet-5-6 databricks/system.ai.gpt-6-2-sol ; 1.0125e-07 "
+    "kyma/gemini-3.6-flash kyma/gemini-3.7-flash ; 1.04e-07 azure/us-gov/gpt-4o-mini clf_ai_gateway/glm-5.2 "
+    "clf_ai_gateway/glm-5.3 ; 1.063829787e-07 sarvam/gemma4 ; 1.0725e-07 bedrock/eu-central-1/amazon.nova-2-lite-v1:0 "
+    "bedrock/us-west-1/amazon.nova-2-lite-v1:0 bedrock/us-west-1/us.amazon.nova-2-lite-v1:0 "
+    "eu.amazon.nova-2-lite-v1:0 ; 1.1e-07 aihubmix/claude-haiku-4-5 anthropic.claude-haiku-4-5-20251001-v1:0 "
+    "apac.anthropic.claude-haiku-4-5-20251001-v1:0 apac.anthropic.claude-sonnet-5-5 "
+    "au.anthropic.claude-haiku-4-5-20251001-v1:0 au.anthropic.claude-sonnet-5-5 azure/eu/gpt-4.1-mini "
+    "azure/eu/gpt-5.6-luna azure/us/gpt-4.1-mini azure/us/gpt-4.1-mini-2025-04-14 azure/us/gpt-5.6-luna "
+    "azure/us/gpt-6.1-sol azure/us/gpt-6.2-sol azure_ai/FW-Kimi-K2.5 bedrock/mantle/anthropic.claude-haiku-4-5 "
+    "bedrock_mantle/anthropic.claude-haiku-4-5 bedrock_mantle/anthropic.claude-sonnet-5-5 "
+    "bedrock_mantle/claude-sonnet-latest bedrock_mantle/gpt-sol-latest bedrock_mantle/openai.gpt-5.6-luna "
+    "bedrock_mantle/openai.gpt-6.1-sol bedrock_mantle/openai.gpt-6.2-sol ca.anthropic.claude-sonnet-5-5 "
+    "deepinfra/Qwen/Qwen3-VL-235B-A22B-Instruct empiriolabs/seed-2-0-code empiriolabs/seed-2-0-pro "
+    "empiriolabs/seed-2-1-turbo eu.anthropic.claude-haiku-4-5-20251001-v1:0 eu.anthropic.claude-sonnet-5-5 "
+    "in.anthropic.claude-sonnet-5-6 jp.anthropic.claude-haiku-4-5-20251001-v1:0 jp.anthropic.claude-sonnet-5-5 "
+    "novita/zai-org/glm-4.5 novita/zai-org/glm-4.5v novita/zai-org/glm-4.6 novita/zai-org/glm-4.7 "
+    "novita/zai-org/glm-4.7-h us.anthropic.claude-haiku-4-5-20251001-v1:0 us.anthropic.claude-sonnet-5-5 "
+    "us.anthropic.claude-sonnet-5-6 us.openai.gpt-6.1-sol us.openai.gpt-6.2-sol vercel_ai_gateway/zai/glm-4.6 "
+    "zai/glm-4.6 zai/glm-4.7 ; 1.14e-07 streamlake/DeepSeek-V3 tencent/deepseek-v3.2 ; 1.148e-07 "
+    "qwen_ai_platform/kimi-k2.5 ; 1.19e-07 azure_ai/FW-Nemotron-3-Ultra-NVFP4 ; 1.2e-07 azure/apac/gpt-6.1-sol "
+    "azure/apac/gpt-6.2-sol azure/eu/gpt-6.1-sol azure/eu/gpt-6.2-sol "
+    "baseten/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B baseten/zai-org/GLM-4.7 "
+    "bedrock/us-gov-east-1/anthropic.claude-haiku-4-5-20251001-v1:0 bedrock/us-gov-east-1/anthropic.claude-sonnet-5-5 "
+    "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-6 bedrock/us-gov-west-1/anthropic.claude-haiku-4-5-20251001-v1:0 "
+    "bedrock/us-gov-west-1/anthropic.claude-sonnet-5-5 bedrock/us-gov-west-1/anthropic.claude-sonnet-5-6 "
+    "bedrock_mantle/us-gov-west-1/anthropic.claude-sonnet-5-5 coreweave/moonshotai/Kimi-K2.7-Code "
+    "deepinfra/zai-org/GLM-5 fireworks_ai/accounts/fireworks/models/nemotron-3-ultra-nvfp4 "
+    "fireworks_ai/nemotron-3-ultra-nvfp4 gmi/zai-org/GLM-5-FP8 minimax/MiniMax-M3 nebius/Qwen/Qwen3.5-397B-A17B "
+    "nebius/nvidia/Nemotron-3-Ultra-550b-a55b streamlake/minimax-m3 streamlake/qwen3.5-397b-a17b "
+    "us-gov.anthropic.claude-sonnet-5-5 us-gov.anthropic.claude-sonnet-5-6 wandb/Qwen/Qwen3.6-27B "
+    "wandb/moonshotai/Kimi-K2.7-Code ; 1.21e-07 bedrock/eu-west-3/amazon.nova-2-lite-v1:0 "
+    "bedrock/eu-west-3/eu.amazon.nova-2-lite-v1:0 ; 1.24999e-07 databricks/databricks-gemini-2-5-pro ; 1.25e-07 "
+    "azure/global/gpt-5.1 azure/global/gpt-5.1-codex azure/gpt-5 azure/gpt-5-2025-08-07 azure/gpt-5-chat "
+    "azure/gpt-5-codex azure/gpt-5.1 azure/gpt-5.1-2025-11-13 azure/gpt-5.1-chat azure/gpt-5.1-codex "
+    "azure/gpt-5.1-codex-2025-11-13 azure/gpt-5.1-codex-max empiriolabs/minimax-m4-highspeed "
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3p1-pro-us-spot gemini-2.5-pro gemini-2.5-pro-preview-tts "
+    "gemini-pro-latest gemini/gemini-2.5-pro gemini/gemini-2.5-pro-preview-tts gemini/gemini-3.8-flash-lite-tts "
+    "gemini/gemini-3.8-flash-tts gemini/gemini-pro-latest gpt-5 gpt-5-2025-08-07 gpt-5-chat gpt-5-chat-latest "
+    "gpt-5-codex gpt-5-search-api gpt-5-search-api-2025-10-14 gpt-5.1 gpt-5.1-2025-11-13 gpt-5.1-chat-latest "
+    "gpt-5.1-codex gpt-5.1-codex-max perplexity/openai/gpt-5 perplexity/openai/gpt-5.1 "
+    "perplexity_orchestrator/openai/gpt-5 perplexity_orchestrator/openai/gpt-5.1 snowflake/openai-gpt-5 "
+    "vercel_ai_gateway/google/gemini-2.5-pro ; 1.2502e-07 databricks/databricks-gemini-4-argon "
+    "databricks/databricks-gemini-4-carbon databricks/databricks-gpt-5 databricks/databricks-gpt-5-1 "
+    "databricks/system.ai.gemini-4-carbon ; 1.268e-07 aihubmix/qwen3.6-max-preview ; 1.272e-07 "
+    "qwen_ai_platform/deepseek-v4-pro-0813 ; 1.2999e-07 databricks/databricks-gte-large-en ; 1.3e-07 "
+    "azure_ai/FW-Nemotron-3-Ultra-NVFP4 baseten/reflection/Beam-1.0 deepinfra/deepseek-ai/DeepSeek-V3.1 "
+    "deepinfra/deepseek-ai/DeepSeek-V3.2 fireworks_ai/accounts/fireworks/models/glm-5p3-spot "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flex fireworks_ai/accounts/fireworks/routers/glm-5p3-spot "
+    "gmi/zai-org/GLM-5.3 nebius/openbmb/MiniCPM-V-4_5 together_ai/deepseek-ai/DeepSeek-V4-Pro-0813 "
+    "together_ai/deepseek-pro-latest ; 1.32e-07 baseten/deepseek-ai/DeepSeek-V4-Pro-0813 baseten/deepseek-pro-latest "
+    "bedrock/eu-south-1/amazon.nova-2-lite-v1:0 bedrock/eu-south-1/eu.amazon.nova-2-lite-v1:0 "
+    "dashscope/deepseek-v4-pro-0813 empiriolabs/deepseek-v4-pro-0813 qwencloud/deepseek-v4-pro-0813 ; "
+    "1.3200000000000002e-07 novita/deepseek/deepseek-v4-pro-0813 ; 1.3202e-07 "
+    "databricks/databricks-deepseek-v4-pro-0813 ; 1.345e-07 novita/deepseek/deepseek-v3.2 ; 1.35e-07 "
+    "deepinfra/deepseek-ai/DeepSeek-V3-0324 kyma/claude-haiku-4-5 kyma/claude-sonnet-5.5 kyma/gpt-6.1-sol "
+    "kyma/nemotron-3-ultra-550b kyma/qwen-3-coder kyma/step-5-preview novita/deepseek/deepseek-v3-0324 "
+    "novita/deepseek/deepseek-v3.1 novita/deepseek/deepseek-v3.1-terminus novita/deepseek/deepseek-v4-pro "
+    "openrouter/deepseek/deepseek-v4-pro ; 1.36e-07 deepinfra/moonshotai/Kimi-K2.7-Code ; 1.375e-07 azure/eu/gpt-5 "
+    "azure/eu/gpt-5-2025-08-07 azure/eu/gpt-5.1 azure/eu/gpt-5.1-chat azure/eu/gpt-5.1-codex "
+    "azure/eu/gpt-5.1-codex-max azure/us/gpt-5 azure/us/gpt-5-2025-08-07 azure/us/gpt-5.1 azure/us/gpt-5.1-chat "
+    "azure/us/gpt-5.1-codex azure/us/gpt-5.1-codex-max ; 1.38e-07 azure/eu/gpt-5-codex azure/us-gov/gpt-4.1-mini "
+    "azure/us/gpt-5-codex empiriolabs/deepseek-v4-pro:variant2 ; 1.4e-07 azure/eu/gpt-5.1 azure/eu/gpt-5.1-chat "
+    "azure/eu/gpt-5.1-codex azure/us/gpt-5.1 azure/us/gpt-5.1-chat azure/us/gpt-5.1-codex "
+    "baseten/deepseek-ai/DeepSeek-V4.1-Flash-Fast baseten/glm-latest baseten/zai-org/GLM-5.2 baseten/zai-org/GLM-5.3 "
+    "baseten/zai-org/GLM-5.4 coreweave/zai-org/GLM-5.2 crusoe/google/gemma-4-31b-it deepinfra/zai-org/GLM-5.2 "
+    "deepseek/deepseek-r1 fireworks_ai/accounts/fireworks/models/glm-5p2 fireworks_ai/glm-5p2 "
+    "gmi/moonshotai/Kimi-K2-Instruct-0905 mistral/glm-5-2 mistral/glm-5-latest mistral/glm-5-latest-short "
+    "mistral/mistral-large-4 mistral/mistral-large-4-0 mistral/zai-glm-5 mistral/zai-glm-5-2 mistral/zai-glm-5-3 "
+    "mistral/zai-glm-5-4 mistral/zai-glm-latest nebius/deepseek-ai/DeepSeek-V4-Pro nebius/zai-org/GLM-5.2 "
+    "perplexity/perplexity/glm-5.2 vertex_ai/zai-org/glm-5.2-maas wandb/zai-org/GLM-5.2 ; 1.4027e-07 "
+    "aihubmix/deepseek-v4-pro ; 1.43e-07 streamlake/Kimi-K2-Instruct-0905 ; 1.44e-07 gmi/moonshotai/Kimi-K2.6 ; "
+    "1.45e-07 azure_ai/deepseek-pro-latest azure_ai/deepseek-v4-pro baseten/deepseek-ai/DeepSeek-V4-Pro "
+    "fireworks_ai/accounts/fireworks/models/deepseek-v4-pro streamlake/deepseek-v4-pro tencent/deepseek-v4-pro "
+    "tencent/kimi-k2.6 ; 1.5e-07 aiand/meta/muse-spark-open azure_ai/FW-GLM-5.2 baseten/meta-models/muse-spark-open "
+    "coreweave/Qwen/Qwen3.8-27B coreweave/moonshotai/Kimi-K2.6 crusoe/Qwen/Qwen3.8-27B "
+    "databricks/system.ai.gemini-4-neon deepinfra/moonshotai/Kimi-K2.6 empiriolabs/deepseek-v4-pro:variant2 "
+    "fireworks_ai/accounts/fireworks/models/muse-spark-open fireworks_ai/accounts/fireworks/routers/ember-1-spot "
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3-spot ft:gpt-4o-mini-2024-07-18 gemini-3.5-flash gemini-3.6-flash "
+    "gemini-3.8-flash-cyber gemini-nano-banana-2.1 gemini-nano-banana-3 gemini/gemini-3.5-flash "
+    "gemini/gemini-3.6-flash gemini/gemini-4-neon github_copilot/gemini-4-neon gmi/google/gemini-3.5-flash "
+    "gmi/google/gemini-3.6-flash meta/muse-spark-1.1 meta/muse-spark-1.2 meta/muse-spark-1.3 "
+    "mistral/magistral-medium-latest mistral/mistral-medium mistral/mistral-medium-2604 mistral/mistral-medium-3 "
+    "mistral/mistral-medium-3-5 mistral/mistral-medium-3.5 mistral/mistral-medium-latest "
+    "mistral/mistral-vibe-cli-latest mistral/mistral-vibe-cli-with-tools moonshot/kimi-latest "
+    "nebius/meta-models/muse-spark-open nebius/moonshotai/Kimi-K2.7-Code novita/moonshotai/kimi-k2-thinking "
+    "perplexity/google/gemini-3.5-flash perplexity/google/gemini-3.6-flash perplexity/google/gemini-4-neon "
+    "perplexity_orchestrator/google/gemini-3.5-flash perplexity_orchestrator/google/gemini-3.6-flash "
+    "perplexity_orchestrator/google/gemini-4-neon refuseless/glm-5.3-abliterated refuseless/glm-5.3-flash-abliterated "
+    "sail/google/gemma-4-12B-it together_ai/meta-models/Muse-Spark-Open-816B-A42B vertex_ai/gemini-3.5-flash "
+    "vertex_ai/gemini-3.6-flash vertex_ai/gemini-3.8-flash-cyber vertex_ai/gemini-4-neon "
+    "vertex_ai/gemini-4-neon-cyber-permissive vertex_ai/gemini-nano-banana-2.1 vertex_ai/gemini-nano-banana-3 "
+    "vertex_ai/meta/muse-spark-1.3 vertex_ai/nano-banana-latest wandb/Qwen/Qwen3.8-27B wandb/moonshotai/Kimi-K2.6 "
+    "wandb/moonshotai/Kimi-K2.7-Code wandb/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B ; 1.5001e-07 "
+    "databricks/databricks-gemma-3-12b databricks/databricks-gpt-oss-120b "
+    "databricks/databricks-meta-llama-3-1-8b-instruct databricks/databricks-qwen3-next-80b-a3b-instruct ; 1.6e-07 "
+    "azure_ai/kimi-k2.6 baseten/moonshotai/Kimi-K2.6 baseten/moonshotai/Kimi-K2.7-Code "
+    "cloudflare/@cf/moonshotai/kimi-k2.6 deepinfra/thinkingmachines/Inkling "
+    "fireworks_ai/accounts/fireworks/models/kimi-k2p6 fireworks_ai/kimi-k2p6 moonshot/kimi-k2.6 "
+    "nebius/moonshotai/Kimi-K2.6 novita/moonshotai/kimi-k2.6 streamlake/kimi-k2.6 wally/deepseek-v4-pro-fast ; "
+    "1.60835e-07 aihubmix/kimi-k2.6 ; 1.642e-07 kyma/gemma-4-31b ; 1.65e-07 azure_ai/FW-DeepSeek-V4-Pro "
+    "empiriolabs/deepseek-v4-pro empiriolabs/glm-5-1 groq/openai/gpt-oss-120b novita/mindai/macaron-v1-venti ; "
+    "1.6875e-07 kyma/qwen-3.7-max ; 1.69e-07 aihubmix/qwen3.8-max ; 1.69008e-07 aihubmix/glm-5v-turbo ; 1.7e-07 "
+    "azure_ai/FW-Inkling baseten/thinkingmachines/inkling fireworks_ai/accounts/fireworks/models/inkling "
+    "inferenceapis/deepseek-ai/DeepSeek-V4-Pro inferenceapis/deepseek-ai/DeepSeek-V4-Pro-0813 "
+    "inferenceapis/deepseek-v4-pro together_ai/thinkingmachines/Inkling together_ai/thinkingmachines/inkling ; "
+    "1.7003e-07 databricks/databricks-inkling ; 1.71875e-07 azure/us-gov/gpt-5.1 ; 1.725e-07 "
+    "volcengine/doubao-seed-2-1-pro-260628 volcengine/doubao-seed-2-1-pro-260915 ; 1.75e-07 aihubmix/gpt-5.3-codex "
+    "azure/gpt-5.2 azure/gpt-5.2-2025-12-11 azure/gpt-5.2-chat azure/gpt-5.2-codex azure/gpt-5.3-chat "
+    "azure/gpt-5.3-codex databricks/databricks-gpt-5-2 databricks/databricks-gpt-5-3-codex "
+    "github_copilot/gpt-5.3-codex gpt-5.2 gpt-5.2-2025-12-11 gpt-5.2-chat-latest gpt-5.2-codex gpt-5.3-chat-latest "
+    "gpt-5.3-codex perplexity/openai/gpt-5.2 perplexity_orchestrator/openai/gpt-5.2 ; 1.757e-07 resetdata/zai/glm-5.3 "
+    "; 1.76e-07 azure_ai/FW-Kimi-K2.6 ; 1.77e-07 tencent/ap-guangzhou/kimi-k3.1-pro "
+    "tencent/ap-guangzhou/kimi-k3.1-pro-highspeed ; 1.7878e-07 qwen_ai_platform/kimi-k2.6 ; 1.788e-07 "
+    "empiriolabs/kimi-k2-6 empiriolabs/kimi-k2-7-code:variant1 qwen_ai_platform/kimi-k2.7-code ; 1.8e-07 "
+    "baseten/glm-latest baseten/zai-org/GLM-5.4 gmi/Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 "
+    "inferenceapis/kimi-k2.7-code inferenceapis/moonshotai/Kimi-K2.7-Code mistral/zai-glm-5-4 sail/zai-org/GLM-5.3 "
+    "scx-ai/GLM-5.3 ; 1.82e-07 fireworks_ai/accounts/fireworks/routers/glm-5p3-spot ; 1.84e-07 "
+    "empiriolabs/kimi-k3-1-pro qwen_ai_platform/kimi-k3.1-pro ; 1.8753e-07 databricks/databricks-gemini-3-5-flash "
+    "databricks/databricks-gemini-3-6-flash databricks/databricks-gemini-nano-banana-2-1 "
+    "databricks/system.ai.gemini-4-neon ; 1.8998e-07 databricks/databricks-kimi-k2-7 ; 1.9e-07 azure_ai/FW-Inkling "
+    "azure_ai/kimi-k2.7-code cloudflare/@cf/moonshotai/kimi-k2.7-code coreweave/zai-org/GLM-5.3 "
+    "dashscope/kimi-k2.7-code empiriolabs/kimi-k2-6 empiriolabs/kimi-k2-7-code:variant1 "
+    "fireworks_ai/accounts/fireworks/models/kimi-k2p7-code fireworks_ai/kimi-k2p7-code gmi/moonshotai/kimi-k2.7-code "
+    "moonshot/kimi-k2.7-code novita/moonshotai/kimi-k2.7-code perplexity/perplexity/kimi-k2.7-code "
+    "qwen_ai_platform/kimi-k2.7-code qwencloud/kimi-k2.7-code streamlake/kimi-k2.7-code tencent/kimi-k2.7-code "
+    "together_ai/moonshotai/Kimi-K2.7-Code wandb/zai-org/GLM-5.3 ; 1.925e-07 azure/eu/gpt-5.2 azure/eu/gpt-5.2-chat "
+    "azure/eu/gpt-5.2-codex azure/eu/gpt-5.3-chat azure/eu/gpt-5.3-codex azure/us/gpt-5.2 azure/us/gpt-5.2-chat "
+    "azure/us/gpt-5.2-codex azure/us/gpt-5.3-chat azure/us/gpt-5.3-codex ; 1.95e-07 "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-us-spot ; 1.955e-07 morph/morph-glm53-744b ; 1.9999e-07 "
+    "databricks/claude-fable-latest databricks/claude-opus-latest databricks/databricks-claude-fable-5-2 "
+    "databricks/databricks-claude-opus-5-5 databricks/databricks-claude-sonnet-5 databricks/databricks-gpt-5-6-terra "
+    "databricks/databricks-gpt-6-sol databricks/databricks-gpt-image-1-mini databricks/databricks-kimi-k3-1-pro "
+    "databricks/databricks-kimi-k3-1-pro-fast databricks/system.ai.claude-fable-5-2 "
+    "databricks/system.ai.claude-opus-5-6 ; 2e-07 aiand/moonshotai/kimi-k2.7-code aiand/moonshotai/kimi-k3.1-pro "
+    "aiand/motif-technologies/motif-3 aiand/qwen/qwen3.6-27b aiand/qwen/qwen3.8-27b aihubmix/claude-sonnet-5 "
+    "aihubmix/gemini-3.1-pro-preview aihubmix/gemini-3.1-pro-preview-customtools aihubmix/gpt-5.6-terra "
+    "aihubmix/grok-4-20-non-reasoning aihubmix/grok-4-20-reasoning aihubmix/grok-build-0.1 amazon.nova-pro-v1:0 "
+    "anthropic.claude-fable-5-2 anthropic.claude-mythos-5-2 anthropic.claude-opus-5-5 anthropic.claude-opus-5-6 "
+    "anthropic.claude-sonnet-5 anthropic.claude-sonnet-5-5 anthropic_google_cloud/claude-fable-5-2 "
+    "anthropic_google_cloud/claude-fable-latest anthropic_google_cloud/claude-mythos-5-2 "
+    "anthropic_google_cloud/claude-opus-5-5 anthropic_google_cloud/claude-opus-5-6 "
+    "anthropic_google_cloud/claude-opus-latest anthropic_google_cloud/claude-sonnet-5 azure/gpt-5.6-terra "
+    "azure/gpt-5.6-terra-2026-07-09 azure/gpt-6-sol azure/gpt-6-sol-2026-09-22 azure/gpt-image-1-mini "
+    "azure_ai/MAI-Thinking-1 azure_ai/claude-fable-5-2 azure_ai/claude-fable-latest azure_ai/claude-mythos-5-2 "
+    "azure_ai/claude-opus-5-5 azure_ai/claude-opus-5-6 azure_ai/claude-opus-latest azure_ai/claude-sonnet-5 "
+    "azure_ai/claude-sonnet-5-5 azure_ai/gpt-5.6-terra azure_ai/gpt-5.6-terra-2026-07-09 azure_ai/gpt-6-sol "
+    "azure_ai/grok-4.3 baseten/moonshotai/Kimi-K3.1-Pro bedrock/claude-fable-latest bedrock/claude-opus-latest "
+    "bedrock/claude_platform/claude-fable-5-2 bedrock/claude_platform/claude-opus-5-5 "
+    "bedrock/claude_platform/claude-opus-5-6 bedrock/claude_platform/claude-sonnet-5 "
+    "bedrock/me-central-1/amazon.nova-pro-v1:0 bedrock/me-central-1/apac.amazon.nova-pro-v1:0 "
+    "bedrock/us-east-1/amazon.nova-pro-v1:0 bedrock/us-east-2/amazon.nova-pro-v1:0 "
+    "bedrock/us-west-2/amazon.nova-pro-v1:0 bedrock_mantle/xai.grok-4.3 claude-fable-5-2 claude-fable-latest "
+    "claude-mythos-5-2 claude-opus-5-5 claude-opus-5-6 claude-opus-latest claude-sonnet-5 claude-sonnet-5-5 "
+    "cognition/swe-1.6 cognition/swe-1.7 coreweave/deepseek-ai/DeepSeek-V3.1 dashscope/deepseek-v4-pro "
+    "dashscope/kimi-k3.1-pro databricks/system.ai.claude-opus-5-6 deep-research-pro-preview-12-2025 "
+    "deepinfra/Qwen/Qwen3.8-2.4T-A95B deepinfra/XiaomiMiMo/MiMo-V2.5-Pro empiriolabs/glm-5-1 "
+    "fireworks_ai/accounts/fireworks/models/kimi-k3p1-pro fireworks_ai/accounts/fireworks/routers/kimi-latest "
+    "fireworks_ai/kimi-latest ft:gpt-4.1-mini-2025-04-14 gemini-3-pro-image gemini-3-pro-image-preview "
+    "gemini-3.1-pro-preview gemini-3.1-pro-preview-customtools gemini-pro-latest gemini/gemini-3.1-pro-preview "
+    "gemini/gemini-3.1-pro-preview-customtools gemini/gemini-4-argon gemini/gemini-4-carbon gemini/gemini-pro-latest "
+    "gemini/gemini-robotics-er-2-preview github_copilot/claude-fable-5.2 github_copilot/claude-fable-latest "
+    "github_copilot/claude-opus-5.5 github_copilot/claude-opus-5.6 github_copilot/claude-opus-latest "
+    "github_copilot/claude-sonnet-5 github_copilot/gemini-4-argon github_copilot/gemini-4-carbon "
+    "github_copilot/gpt-5.6-terra github_copilot/gpt-6-sol github_copilot/kimi-k3.1-pro github_copilot/kimi-latest "
+    "global.anthropic.claude-fable-5-2 global.anthropic.claude-mythos-5-2 global.anthropic.claude-opus-5-5 "
+    "global.anthropic.claude-opus-5-6 global.anthropic.claude-sonnet-5 global.anthropic.claude-sonnet-5-5 "
+    "global.moonshotai.kimi-k3.1 global.openai.gpt-5.6-terra global.openai.gpt-6-sol "
+    "global.openai.gpt-daybreak-blue-6-sol gmi/moonshotai/kimi-k3.1-pro gmi/openai/gpt-6-sol gpt-5.6-terra gpt-6-sol "
+    "gpt-image-1-mini lyceum/moonshotai/kimi-k3.1-pro meta/muse-wonder-1.0 mistral/pixtral-large-latest "
+    "moonshot/kimi-k3.1-pro moonshot/kimi-k3.1-pro-highspeed nebius/NousResearch/Hermes-4-405B "
+    "nebius/moonshotai/Kimi-K3.1-Pro novita/moonshotai/kimi-k3.1-pro oci/xai.grok-4.20-0309-non-reasoning "
+    "oci/xai.grok-4.20-0309-reasoning oci/xai.grok-4.20-non-reasoning oci/xai.grok-4.20-reasoning "
+    "ollama/kimi-k3.1-pro ollama/kimi-k3.1-pro:cloud ollama_chat/kimi-k3.1-pro ollama_chat/kimi-k3.1-pro:cloud "
+    "openai.gpt-6-sol opencode_go/gemini-4-argon opencode_go/kimi-k3.1-pro openrouter/anthropic/claude-fable-5.2 "
+    "openrouter/deepseek/deepseek-v4-pro perplexity/anthropic/claude-fable-5-2 perplexity/anthropic/claude-opus-5-5 "
+    "perplexity/anthropic/claude-sonnet-5 perplexity/anthropic/claude-sonnet-5-5 "
+    "perplexity/google/gemini-3.1-pro-preview perplexity/google/gemini-4-argon perplexity/google/gemini-4-carbon "
+    "perplexity/openai/gpt-5.6-terra perplexity/openai/gpt-6-sol perplexity/xai/grok-4.20-multi-agent "
+    "perplexity/xai/grok-4.20-non-reasoning perplexity/xai/grok-4.20-reasoning perplexity/xai/grok-4.3 "
+    "perplexity_orchestrator/anthropic/claude-fable-5-2 perplexity_orchestrator/anthropic/claude-opus-5-5 "
+    "perplexity_orchestrator/anthropic/claude-sonnet-5 perplexity_orchestrator/google/gemini-4-carbon "
+    "perplexity_orchestrator/openai/gpt-5.6-terra perplexity_orchestrator/openai/gpt-6-sol "
+    "qwen_ai_platform/deepseek-v4-pro qwencloud/deepseek-v4-pro qwencloud/kimi-k3.1-pro sail/google/gemma-4-31B-it "
+    "sail/moonshotai/Kimi-K2.6 sail/moonshotai/Kimi-K3 snowflake/claude-opus-5-5 snowflake/claude-sonnet-5 "
+    "streamlake/glm-5 tencent/kimi-k3.1-pro tencent/kimi-k3.1-pro-highspeed together_ai/moonshotai/Kimi-K2.6 "
+    "together_ai/moonshotai/Kimi-K3.1-Pro together_ai/nvidia/nemotron-3-ultra-550b-a55b us.amazon.nova-pro-v1:0 "
+    "vertex_ai/claude-fable-5-2 vertex_ai/claude-fable-5-2@default vertex_ai/claude-fable-latest "
+    "vertex_ai/claude-mythos-5-2 vertex_ai/claude-mythos-5-2@default vertex_ai/claude-opus-5-5 "
+    "vertex_ai/claude-opus-5-5@default vertex_ai/claude-opus-5-6 vertex_ai/claude-opus-5-6@default "
+    "vertex_ai/claude-opus-latest vertex_ai/claude-sonnet-5 vertex_ai/claude-sonnet-5-5 "
+    "vertex_ai/claude-sonnet-5-5@default vertex_ai/claude-sonnet-5@default vertex_ai/deep-research-preview-04-2026 "
+    "vertex_ai/deep-research-pro-preview-12-2025 vertex_ai/gemini-3-pro-image vertex_ai/gemini-3-pro-image-preview "
+    "vertex_ai/gemini-3-pro-preview vertex_ai/gemini-3.1-pro-preview vertex_ai/gemini-3.1-pro-preview-customtools "
+    "vertex_ai/gemini-4-argon vertex_ai/gemini-4-argon-cyber-permissive vertex_ai/gemini-4-carbon "
+    "vertex_ai/gemini-4-carbon-cyber-permissive vertex_ai/meta/muse-wonder-1.0 vertex_ai/xai/grok-4.20-non-reasoning "
+    "vertex_ai/xai/grok-4.20-reasoning vertex_ai/xai/grok-4.3 wandb/deepseek-ai/DeepSeek-V3.1 "
+    "wandb/deepseek-ai/DeepSeek-V4-Pro xai/grok-4.20 xai/grok-4.20-0309 xai/grok-4.20-0309-non-reasoning "
+    "xai/grok-4.20-0309-reasoning xai/grok-4.20-beta xai/grok-4.20-beta-0309 xai/grok-4.20-beta-0309-non-reasoning "
+    "xai/grok-4.20-beta-0309-reasoning xai/grok-4.20-beta-latest xai/grok-4.20-beta-latest-non-reasoning "
+    "xai/grok-4.20-beta-latest-reasoning xai/grok-4.20-beta-non-reasoning xai/grok-4.20-beta-reasoning "
+    "xai/grok-4.20-experimental-beta-0304 xai/grok-4.20-experimental-beta-0304-non-reasoning "
+    "xai/grok-4.20-experimental-beta-0304-reasoning xai/grok-4.20-experimental-beta-latest "
+    "xai/grok-4.20-experimental-beta-non-reasoning-latest xai/grok-4.20-experimental-beta-reasoning-latest "
+    "xai/grok-4.20-multi-agent xai/grok-4.20-multi-agent-0309 xai/grok-4.20-multi-agent-beta-0309 "
+    "xai/grok-4.20-multi-agent-beta-latest xai/grok-4.20-multi-agent-experimental-beta-0304 "
+    "xai/grok-4.20-multi-agent-experimental-beta-latest xai/grok-4.20-multi-agent-latest xai/grok-4.20-non-reasoning "
+    "xai/grok-4.20-non-reasoning-gv2 xai/grok-4.20-non-reasoning-latest xai/grok-4.20-reasoning "
+    "xai/grok-4.20-reasoning-gv2 xai/grok-4.20-reasoning-latest xai/grok-4.3 xai/grok-4.3-latest xai/grok-build-0.1 "
+    "xai/grok-code-fast xai/grok-code-fast-1 xai/grok-code-fast-1-0825 zai/glm-5 zerogpu/gpt-5.6-luna "
+    "zerogpu/qwen3.6-35b-a3b ; 2.0000000000000002e-07 novita/zai-org/glm-5 opencode_go/kimi-k3.1-pro ; 2.025e-07 "
+    "kyma/gemini-3.5-flash ; 2.05e-07 deepinfra/zai-org/GLM-5.1 ; 2.06e-07 deepinfra/Qwen/Qwen3.8-Max "
+    "gmi/Qwen/Qwen3.8-Max-0902 ; 2.1e-07 apac.amazon.nova-pro-v1:0 azure_ai/FW-GLM-5.2-Fast "
+    "azure_ai/FW-Kimi-K2.7-Code baseten/zai-org/GLM-5.2-Fast baseten/zai-org/GLM-5.3-Fast "
+    "bedrock/ap-southeast-2/amazon.nova-pro-v1:0 fireworks_ai/accounts/fireworks/routers/glm-5p2-fast "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p2-fast-us fireworks_ai/accounts/fireworks/routers/kimi-k3-spot "
+    "fireworks_ai/glm-5p2-fast fireworks_ai/glm-5p2-fast-us hostinger_router/gpt-5.2 scx-ai/Qwen3.8-Max ; "
+    "2.127659574e-07 sarvam/glm5.3 ; 2.128e-07 empiriolabs/nova-lite-2 ; 2.16e-07 deepinfra/deepseek-ai/DeepSeek-V3.1 "
+    "deepinfra/deepseek-ai/DeepSeek-V3.1-Terminus ; 2.175e-07 bedrock/ap-southeast-4/amazon.nova-pro-v1:0 "
+    "bedrock/ap-southeast-4/apac.amazon.nova-pro-v1:0 bedrock/eu-north-1/amazon.nova-pro-v1:0 "
+    "bedrock/eu-north-1/eu.amazon.nova-pro-v1:0 ; 2.2e-07 aihubmix/mimo-v2-pro anthropic.claude-opus-5-5 "
+    "anthropic.claude-sonnet-5 apac.anthropic.claude-opus-5-5 apac.anthropic.claude-sonnet-5 "
+    "apac.anthropic.claude-sonnet-5-5 au.anthropic.claude-opus-5-5 au.anthropic.claude-sonnet-5 "
+    "au.anthropic.claude-sonnet-5-5 azure/eu/gpt-5.6-terra azure/us/gpt-5.6-terra azure/us/gpt-6-sol "
+    "azure_ai/FW-GLM-5 bedrock/eu-south-2/amazon.nova-pro-v1:0 bedrock/eu-south-2/eu.amazon.nova-pro-v1:0 "
+    "bedrock/mantle/anthropic.claude-opus-5-5 bedrock/mantle/anthropic.claude-sonnet-5 "
+    "bedrock_mantle/anthropic.claude-opus-5-5 bedrock_mantle/anthropic.claude-sonnet-5 "
+    "bedrock_mantle/anthropic.claude-sonnet-5-5 bedrock_mantle/claude-opus-latest bedrock_mantle/openai.gpt-5.6-terra "
+    "bedrock_mantle/openai.gpt-6-sol bedrock_mantle/openai.gpt-daybreak-blue-6-sol "
+    "coreweave/meta-llama/Llama-3.1-8B-Instruct deepinfra/Qwen/Qwen3.5-397B-A17B empiriolabs/kimi-k2-7-code "
+    "eu.anthropic.claude-fable-5-2 eu.anthropic.claude-mythos-5-2 eu.anthropic.claude-opus-5-5 "
+    "eu.anthropic.claude-sonnet-5 eu.anthropic.claude-sonnet-5-5 in.anthropic.claude-sonnet-5 in.moonshotai.kimi-k3.1 "
+    "in.openai.gpt-5.6-terra jp.anthropic.claude-opus-5-5 jp.anthropic.claude-sonnet-5 jp.anthropic.claude-sonnet-5-5 "
+    "moonshotai.kimi-k3.1 scx-ai/GLM-5.2 us.anthropic.claude-fable-5-2 us.anthropic.claude-mythos-5-2 "
+    "us.anthropic.claude-opus-5-5 us.anthropic.claude-opus-5-6 us.anthropic.claude-sonnet-5 "
+    "us.anthropic.claude-sonnet-5-5 us.moonshotai.kimi-k3.1 us.openai.gpt-5.6-terra us.openai.gpt-6-sol "
+    "us.openai.gpt-daybreak-blue-6-sol wandb/meta-llama/Llama-3.1-8B-Instruct ; 2.2001e-07 "
+    "databricks/databricks-qwen35-122b-a10b ; 2.25e-07 fireworks_ai/accounts/fireworks/routers/kimi-k3-us-spot ; "
+    "2.29e-07 streamlake/deepseek-r1 streamlake/deepseek-v3.1 ; 2.3e-07 azure_ai/kimi-k3.1-pro "
+    "bedrock/eu-west-1/amazon.nova-pro-v1:0 bedrock/eu-west-1/eu.amazon.nova-pro-v1:0 "
+    "empiriolabs/qwen3-8-max:variant1 gmi/deepseek-ai/DeepSeek-R1-0528 ; 2.31e-07 azure_ai/FW-GLM-5.2-Fast ; 2.34e-07 "
+    "friendliai/zai-org/GLM-5.3 together_ai/glm-latest together_ai/zai-org/GLM-5.3 ; 2.35e-07 "
+    "bedrock/ap-south-1/amazon.nova-pro-v1:0 bedrock/ap-south-1/apac.amazon.nova-pro-v1:0 ; 2.375e-07 "
+    "bedrock/ap-northeast-2/amazon.nova-pro-v1:0 bedrock/ap-northeast-2/apac.amazon.nova-pro-v1:0 ; 2.4e-07 "
+    "azure/eu/gpt-6-sol bedrock/ap-northeast-1/amazon.nova-pro-v1:0 bedrock/ap-northeast-1/apac.amazon.nova-pro-v1:0 "
+    "bedrock/us-gov-east-1/amazon.nova-pro-v1:0 bedrock/us-gov-east-1/anthropic.claude-fable-5-2 "
+    "bedrock/us-gov-east-1/anthropic.claude-mythos-5-2 bedrock/us-gov-east-1/anthropic.claude-opus-5-5 "
+    "bedrock/us-gov-east-1/anthropic.claude-opus-5-6 bedrock/us-gov-east-1/anthropic.claude-sonnet-5 "
+    "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-5 bedrock/us-gov-west-1/amazon.nova-pro-v1:0 "
+    "bedrock/us-gov-west-1/anthropic.claude-fable-5-2 bedrock/us-gov-west-1/anthropic.claude-mythos-5-2 "
+    "bedrock/us-gov-west-1/anthropic.claude-opus-5-5 bedrock/us-gov-west-1/anthropic.claude-opus-5-6 "
+    "bedrock/us-gov-west-1/anthropic.claude-sonnet-5 bedrock/us-gov-west-1/anthropic.claude-sonnet-5-5 "
+    "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5 bedrock_mantle/us-gov-west-1/anthropic.claude-sonnet-5 "
+    "bedrock_mantle/us-gov-west-1/anthropic.claude-sonnet-5-5 bedrock_mantle/us-gov-west-1/xai.grok-4.3 "
+    "deepinfra/Qwen/Qwen3-Max deepinfra/Qwen/Qwen3-Max-Thinking empiriolabs/deepseek-v4-pro:variant1 "
+    "empiriolabs/deepseek-v4-pro:variant3 novita/zai-org/glm-5-turbo novita/zai-org/glm-5v-turbo "
+    "us-gov.anthropic.claude-fable-5-2 us-gov.anthropic.claude-mythos-5-2 us-gov.anthropic.claude-opus-5-5 "
+    "us-gov.anthropic.claude-opus-5-6 us-gov.anthropic.claude-sonnet-5 us-gov.anthropic.claude-sonnet-5-5 "
+    "zai/glm-5v-turbo ; 2.4997e-07 databricks/claude-fable-latest databricks/databricks-claude-fable-5-1 "
+    "databricks/databricks-gemini-3-1-pro databricks/databricks-gemini-3-pro databricks/databricks-gemini-4-argon "
+    "databricks/databricks-gemini-4-carbon databricks/databricks-gpt-5-4 databricks/databricks-gpt-5-6-terra "
+    "databricks/system.ai.gemini-4-carbon ; 2.5e-07 aiand/deepseek-ai/deepseek-v4-pro "
+    "aiand/deepseek-ai/deepseek-v4-pro-0813 aihubmix/gpt-5.4-high aihubmix/gpt-5.4-low anthropic.claude-fable-5-1 "
+    "anthropic.claude-mythos-5-1 anthropic_google_cloud/claude-fable-5-1 anthropic_google_cloud/claude-mythos-5-1 "
+    "azure/gpt-5.4 azure/gpt-5.4-2026-03-05 azure/gpt-5.6-terra azure_ai/FW-Kimi-K3.1-Pro azure_ai/claude-fable-5-1 "
+    "azure_ai/claude-fable-latest azure_ai/claude-mythos-5-1 azure_ai/gpt-5.4 azure_ai/gpt-5.4-2026-03-05 "
+    "bedrock/claude-fable-latest bedrock/claude_platform/claude-fable-5-1 bedrock/il-central-1/amazon.nova-pro-v1:0 "
+    "bedrock/il-central-1/apac.amazon.nova-pro-v1:0 claude-fable-5-1 claude-fable-latest claude-mythos-5-1 "
+    "dashscope/qwen-max-latest dashscope/qwen3.8-max empiriolabs/fugu-max empiriolabs/nova-pro-1-0 "
+    "empiriolabs/qwen3-8-max empiriolabs/qwen3-8-max-0902 fireworks_ai/accounts/fireworks/models/qwen3p8-max "
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3p1-pro-us fireworks_ai/accounts/fireworks/routers/qwen-max-latest "
+    "fireworks_ai/qwen3p8-max github_copilot/claude-fable-5.1 github_copilot/claude-fable-latest "
+    "github_copilot/gpt-5.4 global.anthropic.claude-fable-5-1 global.anthropic.claude-mythos-5-1 "
+    "global.openai.gpt-5.4 gmi/Qwen/Qwen3.7-Max gmi/Qwen/Qwen3.8-27B gmi/Qwen/Qwen3.8-Max gmi/openai/gpt-5.4 "
+    "gmi/openai/gpt-5.6-terra gpt-5.4 gpt-5.4-2026-03-05 gpt-5.6-terra novita/qwen/qwen3.7-max "
+    "novita/qwen/qwen3.8-max opencode_go/qwen3.8-max perplexity/anthropic/claude-fable-5-1 perplexity/openai/gpt-5.4 "
+    "perplexity/perplexity/nemotron-3-ultra-550b-a55b perplexity_orchestrator/anthropic/claude-fable-5-1 "
+    "perplexity_orchestrator/openai/gpt-5.4 qwen_ai_platform/qwen3.8-max qwencloud/qwen3.8-max "
+    "refuseless/glm-5.3-abliterated sail/moonshotai/Kimi-K3 streamlake/qwen3.8-2.4t-a95b tencent/kimi-k2.8-preview "
+    "together_ai/Qwen/Qwen3.8-2.4T-A95B vertex_ai/claude-fable-5-1 vertex_ai/claude-fable-5-1@default "
+    "vertex_ai/claude-fable-latest ; 2.5004e-07 databricks/databricks-claude-fable-5-1 ; 2.5998e-07 "
+    "databricks/databricks-glm-5-2 databricks/databricks-glm-5-3 databricks/databricks-glm-5-4 databricks/glm-latest "
+    "; 2.6e-07 bedrock/glm-latest cloudflare/@cf/zai-org/glm-5.2 crusoe/zai-org/GLM-5.3 crusoe/zai-org/GLM-5.4 "
+    "dashscope/glm-5.1 empiriolabs/glm-5-3 fireworks_ai/accounts/fireworks/models/glm-5p1 "
+    "fireworks_ai/accounts/fireworks/models/glm-5p2 fireworks_ai/accounts/fireworks/models/glm-5p3 "
+    "fireworks_ai/accounts/fireworks/routers/glm-latest fireworks_ai/glm-5p1 fireworks_ai/glm-5p2 "
+    "fireworks_ai/glm-5p3 friendliai/zai-org/GLM-5.1 friendliai/zai-org/GLM-5.2 friendliai/zai-org/GLM-5.4 "
+    "global.zai.glm-5.4 gmi/zai-org/GLM-5.1-FP8 gmi/zai-org/GLM-5.2-FP8 huawei_maas/glm-5.2 huawei_maas/glm-5.3 "
+    "hyperbolic/glm-5.3 inferenceapis/moonshotai/Kimi-K3.1-Pro lyceum/z-ai/glm-5.3 lyceum/z-ai/glm-5.3-instant "
+    "nebius/zai-org/GLM-5.1 nebius/zai-org/GLM-5.3 nebius/zai-org/GLM-5.4 novita/zai-org/glm-5.1 "
+    "novita/zai-org/glm-5.2 novita/zai-org/glm-5.3 novita/zai-org/glm-5.4 ollama/glm-5.4 ollama/glm-5.4:cloud "
+    "ollama_chat/glm-5.4 ollama_chat/glm-5.4:cloud opencode_go/glm-5.3 opencode_go/glm-5.4 "
+    "perplexity/perplexity/glm-5.3 perplexity_orchestrator/perplexity/glm-5.3 qwen_ai_platform/glm-5.1 "
+    "qwencloud/glm-5.1 scx-ai/GLM-5.4 streamlake/GLM-5.3 streamlake/glm-5.1 streamlake/glm-5.2 tencent/glm-5.2 "
+    "tencent/glm-5.3 tencent/glm-5.4 together_ai/glm-latest together_ai/zai-org/GLM-5.1 together_ai/zai-org/GLM-5.2 "
+    "together_ai/zai-org/GLM-5.3 zai/glm-5.1 zai/glm-5.2 zai/glm-5.3 zai/glm-5.4 zai/glm-latest ; 2.625e-07 "
+    "bedrock/eu-central-1/amazon.nova-pro-v1:0 eu.amazon.nova-pro-v1:0 ; 2.64e-07 "
+    "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-terra bedrock_mantle/us-gov-west-1/openai.gpt-5.6-terra "
+    "hostinger_router/claude-sonnet-5 us-gov.openai.gpt-5.6-terra ; 2.7e-07 "
+    "bedrock/ap-southeast-1/amazon.nova-pro-v1:0 bedrock/ap-southeast-1/apac.amazon.nova-pro-v1:0 "
+    "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-terra bedrock_mantle/us-gov-west-1/openai.gpt-5.6-terra "
+    "kyma/claude-opus-5.5 kyma/claude-sonnet-5 kyma/gemini-3.1-pro kyma/gemini-4-argon kyma/gpt-5.6-terra "
+    "kyma/gpt-5.6-terra-pro kyma/grok-4.3 kyma/grok-build kyma/kimi-k3.1-pro together_ai/moonshotai/Kimi-K3 "
+    "us-gov.openai.gpt-5.6-terra ; 2.731e-07 tencent/ap-guangzhou/kimi-k3 ; 2.75e-07 anthropic.claude-fable-5-1 "
+    "azure/eu/gpt-5.4 azure/eu/gpt-5.4-2026-03-05 azure/eu/gpt-5.6-terra azure/o4-mini azure/o4-mini-2025-04-16 "
+    "azure/us-gov/gpt-5.6-terra azure/us/gpt-5.4 azure/us/gpt-5.4-2026-03-05 azure/us/gpt-5.6-terra "
+    "bedrock_mantle/openai.gpt-5.4 bedrock_mantle/openai.gpt-5.6-terra empiriolabs/glm-5-2:variant1 "
+    "eu.anthropic.claude-fable-5-1 global.openai.gpt-5.4 o4-mini o4-mini-2025-04-16 qwen_ai_platform/glm-5.2 "
+    "us.anthropic.claude-fable-5-1 us.anthropic.claude-mythos-5-1 us.openai.gpt-5.4 vercel_ai_gateway/openai/o4-mini "
+    "; 2.7675e-07 kyma/glm-5.1 ; 2.779e-07 tencent/ap-guangzhou/glm-5.3 tencent/ap-guangzhou/glm-5.4 ; 2.781e-07 "
+    "kyma/qwen-3.8-max ; 2.8e-07 azure/eu/gpt-5.4 azure/eu/gpt-5.4-2026-03-05 azure/us/gpt-5.4 "
+    "azure/us/gpt-5.4-2026-03-05 dashscope/glm-5.2 dashscope/glm-5.3 qwen_ai_platform/glm-5.2 qwencloud/glm-5.2 "
+    "qwencloud/glm-5.3 scx-ai/Kimi-K3 tencent/ap-guangzhou/glm-5.2 ; 2.817e-07 aihubmix/glm-5.3 ; 2.827e-07 "
+    "qwen_ai_platform/kimi-k3 ; 2.8275e-07 qwen_ai_platform/glm-5.3 ; 2.85e-07 deepinfra/moonshotai/Kimi-K3 ; "
+    "2.857142857142857e-07 bigmodel/glm-5.3 ; 2.86e-07 azure_ai/FW-GLM-5.1 us.zai.glm-5.4 ; 2.9e-07 "
+    "empiriolabs/glm-5-2:variant1 morph/morph-kimik3 ; 2.95e-07 bedrock/eu-west-3/amazon.nova-pro-v1:0 "
+    "bedrock/eu-west-3/eu.amazon.nova-pro-v1:0 ; 2.98276e-07 cysuo/glm-5.2 cysuo/glm-5.3 ; 2.9835e-07 kyma/glm-5.2 ; "
+    "3e-07 abliteration/abliterated-model-large abliteration/abliterated-model-large-v2 abliteration/arlen-1 "
+    "aiand/zai-org/glm-5.2 aiand/zai-org/glm-5.3 aihubmix/kimi-k3 anthropic.claude-3-5-sonnet-20240620-v1:0 "
+    "anthropic.claude-3-5-sonnet-20241022-v2:0 anthropic.claude-3-7-sonnet-20250219-v1:0 "
+    "anthropic.claude-sonnet-4-20250514-v1:0 anthropic.claude-sonnet-4-5-20250929-v1:0 anthropic.claude-sonnet-4-6 "
+    "anthropic.claude-sonnet-5 anthropic_google_cloud/claude-sonnet-4-6 apac.anthropic.claude-sonnet-4-20250514-v1:0 "
+    "azure/gpt-4o-mini-realtime-preview-2024-12-17 azure_ai/FW-Kimi-K3 azure_ai/claude-sonnet-4-5 "
+    "azure_ai/claude-sonnet-4-6 azure_ai/claude-sonnet-5 azure_ai/kimi-latest baseten/kimi-latest "
+    "baseten/moonshotai/Kimi-K3 bedrock/claude_platform/claude-sonnet-4-5 bedrock/claude_platform/claude-sonnet-4-6 "
+    "bedrock/invoke/anthropic.claude-3-5-sonnet-20240620-v1:0 bedrock/kimi-latest "
+    "bedrock/us-gov-east-1/anthropic.claude-fable-5-1 bedrock/us-gov-west-1/anthropic.claude-fable-5-1 "
+    "bedrock_mantle/us-gov-west-1/anthropic.claude-fable-5-1 claude-sonnet-4-5 claude-sonnet-4-5-20250929 "
+    "claude-sonnet-4-5-20250929-v1:0 claude-sonnet-4-6 claude-sonnet-5 "
+    "crusoe/nvidia/Nemotron-3-Nano-Omni-Reasoning-30B-A3B dashscope/kimi-k3 empiriolabs/glm-5-4 "
+    "empiriolabs/stepaudio-2-5-chat empiriolabs/stepaudio-3-chat eu.anthropic.claude-3-5-sonnet-20240620-v1:0 "
+    "eu.anthropic.claude-3-5-sonnet-20241022-v2:0 eu.anthropic.claude-3-7-sonnet-20250219-v1:0 "
+    "eu.anthropic.claude-sonnet-4-20250514-v1:0 fireworks_ai/accounts/fireworks/models/ember-1 "
+    "fireworks_ai/accounts/fireworks/models/glm-4p7 fireworks_ai/accounts/fireworks/models/kimi-k3 "
+    "fireworks_ai/accounts/fireworks/routers/kimi-k2p6-fast fireworks_ai/accounts/fireworks/routers/kimi-latest "
+    "fireworks_ai/glm-4p7 fireworks_ai/kimi-k2p6-fast fireworks_ai/kimi-k3 fireworks_ai/kimi-latest "
+    "github_copilot/claude-sonnet-4.6 github_copilot/kimi-k3 github_copilot/kimi-latest "
+    "global.anthropic.claude-sonnet-4-20250514-v1:0 global.anthropic.claude-sonnet-4-5-20250929-v1:0 "
+    "global.anthropic.claude-sonnet-4-6 global.anthropic.claude-sonnet-5 global.moonshotai.kimi-k3 "
+    "gmi/moonshotai/kimi-k3 gpt-4o-mini-realtime-preview-2024-12-17 hyperbolic/kimi-k3 moonshot/kimi-k3 "
+    "moonshot/kimi-latest moonshotai.kimi-k3 nebius/moonshotai/Kimi-K3 novita/mindai/macaron-v1-venti "
+    "novita/moonshotai/kimi-k3 oathbreaker/oathbreaker-glm-5.3 opencode_go/kimi-k3 "
+    "perplexity/anthropic/claude-sonnet-4-5 perplexity/anthropic/claude-sonnet-4-6 perplexity/perplexity/kimi-k3 "
+    "perplexity/xai/grok-4.5 perplexity_orchestrator/anthropic/claude-sonnet-4-5 "
+    "perplexity_orchestrator/anthropic/claude-sonnet-4-6 perplexity_orchestrator/perplexity/kimi-k3 "
+    "perplexity_orchestrator/xai/grok-4.5 qwencloud/kimi-k3 snowflake/claude-3-5-sonnet snowflake/claude-3-7-sonnet "
+    "snowflake/claude-4-sonnet snowflake/claude-sonnet-4-5 snowflake/claude-sonnet-4-6 tencent/kimi-k3 "
+    "together_ai/Qwen/Qwen3.7-Max together_ai/kimi-latest together_ai/moonshotai/Kimi-K3 "
+    "us-gov.anthropic.claude-fable-5-1 us.anthropic.claude-3-5-sonnet-20240620-v1:0 "
+    "us.anthropic.claude-3-5-sonnet-20241022-v2:0 us.anthropic.claude-3-7-sonnet-20250219-v1:0 "
+    "us.anthropic.claude-sonnet-4-20250514-v1:0 vercel_ai_gateway/anthropic/claude-3-5-sonnet "
+    "vercel_ai_gateway/anthropic/claude-3-5-sonnet-20241022 vercel_ai_gateway/anthropic/claude-3-7-sonnet "
+    "vercel_ai_gateway/anthropic/claude-3.5-sonnet vercel_ai_gateway/anthropic/claude-3.7-sonnet "
+    "vercel_ai_gateway/anthropic/claude-4-sonnet vercel_ai_gateway/anthropic/claude-sonnet-4 "
+    "vercel_ai_gateway/anthropic/claude-sonnet-4.5 vertex_ai/claude-sonnet-4-5 vertex_ai/claude-sonnet-4-5@20250929 "
+    "vertex_ai/claude-sonnet-4-6 vertex_ai/claude-sonnet-4-6@default vertex_ai/claude-sonnet-5 "
+    "vertex_ai/claude-sonnet-5@default wally/kimi-k3 xai/grok-4.5 xai/grok-4.5-latest xai/grok-build-latest "
+    "zai/glm-5-code ; 3.0002e-07 databricks/databricks-claude-sonnet-4 databricks/databricks-claude-sonnet-4-1 "
+    "databricks/databricks-claude-sonnet-4-5 databricks/databricks-claude-sonnet-4-6 "
+    "databricks/databricks-claude-sonnet-5 databricks/databricks-claude-sonnet-5-5 databricks/databricks-kimi-k3 "
+    "databricks/kimi-latest databricks/system.ai.kimi-k3 ; 3.03e-07 azure/eu/o4-mini azure/eu/o4-mini-2025-04-16 "
+    "azure/us/o4-mini azure/us/o4-mini-2025-04-16 ; 3.1e-07 azure/us/o4-mini-2025-04-16 azure_ai/FW-DeepSeek-V3.2 "
+    "empiriolabs/glm-5-2:variant2 lyceum/moonshotai/kimi-k2.7-code ; 3.12e-07 bedrock/glm-latest global.zai.glm-5.3 ; "
+    "3.1248e-07 databricks/databricks-gemini-3-1-flash-lite-image ; 3.125e-07 amazon.nova-2-pro-preview-20251202-v1:0 "
+    "; 3.2e-07 bedrock/eu-south-1/amazon.nova-pro-v1:0 bedrock/eu-south-1/eu.amazon.nova-pro-v1:0 dashscope/qwen-max "
+    "empiriolabs/kimi-k3 qwencloud/qwen-max ; 3.2167e-07 aihubmix/kimi-k2.7-code-highspeed ; 3.25e-07 "
+    "azure_ai/FW-GLM-5.3 azure_ai/glm-latest ; 3.3e-07 anthropic.claude-sonnet-4-5-20250929-v1:0 "
+    "anthropic.claude-sonnet-4-6 apac.anthropic.claude-sonnet-4-6 au.anthropic.claude-sonnet-4-5-20250929-v1:0 "
+    "au.anthropic.claude-sonnet-4-6 au.anthropic.claude-sonnet-5 azure/eu/gpt-4o-mini-realtime-preview-2024-12-17 "
+    "azure/us/gpt-4o-mini-realtime-preview-2024-12-17 azure_ai/FW-Kimi-K3 "
+    "bedrock/us-gov-east-1/anthropic.claude-sonnet-4-5-20250929-v1:0 "
+    "bedrock/us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0 bedrock_mantle/us-gov-east-1/openai.gpt-5.4 "
+    "bedrock_mantle/us-gov-west-1/openai.gpt-5.4 deepinfra/anthropic/claude-3-7-sonnet-latest "
+    "eu.anthropic.claude-sonnet-4-5-20250929-v1:0 eu.anthropic.claude-sonnet-4-6 eu.anthropic.claude-sonnet-5 "
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3-us fireworks_ai/kimi-k3-us in.moonshotai.kimi-k3 "
+    "jp.anthropic.claude-sonnet-4-5-20250929-v1:0 jp.anthropic.claude-sonnet-4-6 jp.anthropic.claude-sonnet-5 "
+    "moonshotai.kimi-k3 qwen_ai_platform/qwen3.7-max qwen_ai_platform/qwen3.7-max-2026-05-20 "
+    "qwen_ai_platform/qwen3.7-max-2026-06-08 us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0 us-gov.openai.gpt-5.4 "
+    "us.anthropic.claude-sonnet-4-5-20250929-v1:0 us.anthropic.claude-sonnet-4-6 us.anthropic.claude-sonnet-5 "
+    "us.moonshotai.kimi-k3 ; 3.375e-07 bedrock_mantle/us-gov-east-1/openai.gpt-5.4 "
+    "bedrock_mantle/us-gov-west-1/openai.gpt-5.4 us-gov.openai.gpt-5.4 ; 3.4e-07 inferenceapis/glm-5.3 "
+    "inferenceapis/zai-org/GLM-5.3 ; 3.432e-07 us.zai.glm-5.3 ; 3.4375e-07 "
+    "apac.amazon.nova-2-pro-preview-20251202-v1:0 eu.amazon.nova-2-pro-preview-20251202-v1:0 "
+    "us.amazon.nova-2-pro-preview-20251202-v1:0 ; 3.5e-07 deepinfra/deepseek-ai/DeepSeek-R1-0528 "
+    "novita/deepseek/deepseek-r1-0528 perplexity/openai/gpt-5.3-codex perplexity_orchestrator/openai/gpt-5.3-codex "
+    "together_ai/Qwen/Qwen3.5-397B-A17B ; 3.6e-07 anthropic.claude-3-7-sonnet-20240620-v1:0 "
+    "bedrock/us-gov-east-1/anthropic.claude-3-5-sonnet-20240620-v1:0 "
+    "bedrock/us-gov-east-1/anthropic.claude-3-7-sonnet-20250219-v1:0 "
+    "bedrock/us-gov-east-1/anthropic.claude-sonnet-4-5-20250929-v1:0 "
+    "bedrock/us-gov-west-1/anthropic.claude-3-5-sonnet-20240620-v1:0 "
+    "bedrock/us-gov-west-1/anthropic.claude-3-7-sonnet-20250219-v1:0 "
+    "bedrock/us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0 us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0 "
+    "; 3.75e-07 azure/codex-mini azure_ai/codex-mini ; 3.8e-07 empiriolabs/qwen3-7-max:variant1 "
+    "fireworks_ai/accounts/fireworks/routers/kimi-k2p7-code-fast fireworks_ai/kimi-k2p7-code-fast "
+    "gmi/moonshotai/kimi-k2.7-code-highspeed tencent/kimi-k2.7-code-highspeed ; 3.9e-07 "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-fast fireworks_ai/accounts/fireworks/routers/glm-5p3-us "
+    "fireworks_ai/accounts/fireworks/routers/glm-fast-latest fireworks_ai/glm-5p3-fast fireworks_ai/glm-5p3-us "
+    "wally/glm-5.3-fast ; 3.96e-07 bedrock/us-gov-east-1/moonshotai.kimi-k3 bedrock/us-gov-west-1/moonshotai.kimi-k3 "
+    "; 3.9998e-07 databricks/databricks-gpt-5-6-sol databricks/databricks-kimi-k3-1-pro-fast "
+    "databricks/system.ai.gpt-6-2-astra databricks/system.ai.gpt-6-3-astra ; 4e-07 aihubmix/gpt-5.6-sol-disc "
+    "azure/gpt-5.6 azure/gpt-5.6-sol azure/gpt-5.6-sol-2026-07-09 azure/gpt-6.2-astra azure/gpt-6.3-astra "
+    "azure/gpt-astra-latest azure/gpt-realtime azure/gpt-realtime-1.5 azure/gpt-realtime-1.5-2026-02-23 "
+    "azure/gpt-realtime-2 azure/gpt-realtime-2.1 azure/gpt-realtime-2.1-2026-07-07 azure/gpt-realtime-2025-08-28 "
+    "azure_ai/claude-fable-5-2-fast azure_ai/claude-mythos-5-2-fast azure_ai/claude-opus-5-5-fast "
+    "azure_ai/gpt-5.6-sol azure_ai/gpt-5.6-sol-2026-07-09 azure_ai/gpt-6.2-astra azure_ai/gpt-astra-latest "
+    "bedrock/gpt-astra-latest databricks/system.ai.gpt-6-2-astra databricks/system.ai.gpt-6-3-astra "
+    "daybreak-blue-latest deepinfra/deepseek-ai/DeepSeek-R1-0528 deepinfra/moonshotai/Kimi-K2-Instruct-0905 "
+    "github_copilot/gpt-5.6-sol github_copilot/gpt-6.2-astra github_copilot/gpt-6.3-astra "
+    "github_copilot/gpt-astra-latest global.openai.gpt-5.6-sol global.openai.gpt-6.2-astra "
+    "global.openai.gpt-6.3-astra global.openai.gpt-daybreak-blue-5.6-sol gpt-5.6 gpt-5.6-sol gpt-6.2-astra "
+    "gpt-6.2-astra-healthcare gpt-6.2-astra-law gpt-6.3-astra gpt-6.3-astra-healthcare gpt-6.3-astra-law "
+    "gpt-astra-latest gpt-daybreak-blue-latest gpt-realtime gpt-realtime-1.5 gpt-realtime-2 gpt-realtime-2.1 "
+    "gpt-realtime-2025-08-28 openai.gpt-6.2-astra openrouter/openai/gpt-6.2-astra perplexity/openai/gpt-5.6-sol "
+    "perplexity/openai/gpt-6.2-astra perplexity_orchestrator/openai/gpt-5.6-sol "
+    "perplexity_orchestrator/openai/gpt-6.2-astra ; 4.05e-07 kyma/claude-sonnet-4-6 kyma/kimi-k3 ; 4.13e-07 "
+    "azure/eu/codex-mini azure/us/codex-mini ; 4.4e-07 azure/apac/gpt-6.3-astra azure/eu/gpt-5.6 azure/eu/gpt-5.6-sol "
+    "azure/eu/gpt-6.3-astra azure/us/gpt-5.6 azure/us/gpt-5.6-sol azure/us/gpt-6.2-astra azure/us/gpt-6.3-astra "
+    "azure/us/gpt-realtime-1.5 azure/us/gpt-realtime-2.1 bedrock_mantle/gpt-astra-latest "
+    "bedrock_mantle/openai.gpt-5.6-sol bedrock_mantle/openai.gpt-6.2-astra bedrock_mantle/openai.gpt-6.3-astra "
+    "bedrock_mantle/openai.gpt-daybreak-blue-5.6-sol empiriolabs/kimi-k2-7-code-highspeed us.openai.gpt-5.6-sol "
+    "us.openai.gpt-6.2-astra us.openai.gpt-6.3-astra us.openai.gpt-daybreak-blue-5.6-sol ; 4.5e-07 "
+    "fireworks_ai/accounts/fireworks/routers/kimi-fast-latest fireworks_ai/accounts/fireworks/routers/kimi-k3-fast "
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3-us fireworks_ai/kimi-k3-fast fireworks_ai/kimi-k3-us "
+    "oathbreaker/oathbreaker-kimi-k3.1-pro ; 4.8e-07 azure/apac/gpt-6.2-astra azure/apac/gpt-6.3-astra "
+    "azure/eu/gpt-6.2-astra azure/eu/gpt-6.3-astra ; 5e-07 aiand/moonshotai/kimi-k3 aihubmix/claude-opus-4-8-think "
+    "aihubmix/claude-opus-5 aihubmix/gpt-5.5 aihubmix/gpt-chat-latest aihubmix/grok-4.6 aihubmix/qwen3.8-2.4t-a95b "
+    "anthropic.claude-opus-4-5-20251101-v1:0 anthropic.claude-opus-4-6-v1 anthropic.claude-opus-4-7 "
+    "anthropic.claude-opus-4-8 anthropic.claude-opus-5 anthropic_google_cloud/claude-opus-4-5-20251101 "
+    "anthropic_google_cloud/claude-opus-4-6 anthropic_google_cloud/claude-opus-4-7 "
+    "anthropic_google_cloud/claude-opus-4-8 anthropic_google_cloud/claude-opus-5 azure/chat-latest azure/gpt-4.1 "
+    "azure/gpt-4.1-2025-04-14 azure/gpt-5.5 azure/gpt-5.5-2026-04-23 azure/gpt-5.5-2026-04-24 azure/gpt-5.6 "
+    "azure/gpt-5.6-sol azure/gpt-chat-latest azure/o3 azure/o3-2025-04-16 azure_ai/claude-opus-4-5 "
+    "azure_ai/claude-opus-4-6 azure_ai/claude-opus-4-7 azure_ai/claude-opus-4-8 azure_ai/claude-opus-5 "
+    "azure_ai/gpt-5.5 azure_ai/gpt-5.5-2026-04-23 azure_ai/gpt-5.5-2026-04-24 azure_ai/gpt-chat-latest "
+    "azure_ai/grok-4.6 azure_ai/grok-4.7 azure_ai/grok-latest bedrock/claude_platform/claude-opus-4-5 "
+    "bedrock/claude_platform/claude-opus-4-6 bedrock/claude_platform/claude-opus-4-7 "
+    "bedrock/claude_platform/claude-opus-4-8 bedrock/claude_platform/claude-opus-5 bedrock/grok-latest chat-latest "
+    "claude-opus-4-5 claude-opus-4-5-20251101 claude-opus-4-6 claude-opus-4-6-20260205 claude-opus-4-7 "
+    "claude-opus-4-7-20260416 claude-opus-4-8 claude-opus-5 dashscope/qwen3.7-max dashscope/qwen3.7-max-2026-05-20 "
+    "dashscope/qwen3.7-max-2026-06-08 daybreak-blue-latest deepinfra/Qwen/Qwen3.7-Max empiriolabs/fugu-ultra-v1-0 "
+    "empiriolabs/fugu-ultra-v1-1 empiriolabs/fugu-ultra-v2-0 eu.anthropic.claude-opus-4-5-20251101-v1:0 "
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3p1-pro-ultrafast github_copilot/claude-opus-4.8 "
+    "github_copilot/claude-opus-5 github_copilot/gpt-5.5 github_copilot/grok-4.5 github_copilot/grok-4.6 "
+    "github_copilot/grok-4.7 github_copilot/grok-latest global.anthropic.claude-opus-4-5-20251101-v1:0 "
+    "global.anthropic.claude-opus-4-6-v1 global.anthropic.claude-opus-4-7 global.anthropic.claude-opus-4-8 "
+    "global.anthropic.claude-opus-5 global.openai.gpt-5.5 global.openai.gpt-5.6-sol global.xai.grok-4.6 "
+    "global.xai.grok-4.7 gmi/openai/gpt-5.5 gmi/openai/gpt-5.6-sol gmi/x-ai/grok-4.5 gmi/xai/grok4.6 gmi/xai/grok4.7 "
+    "gpt-4.1 gpt-4.1-2025-04-14 gpt-5.5 gpt-5.5-2026-04-23 gpt-5.6 gpt-5.6-sol gpt-daybreak-blue-latest "
+    "gpt-rosalind-discovery gpt-rosalind-research o3 o3-2025-04-16 o4-mini-deep-research "
+    "o4-mini-deep-research-2025-06-26 opencode_go/grok-4.7 perplexity/anthropic/claude-opus-4-5 "
+    "perplexity/anthropic/claude-opus-4-6 perplexity/anthropic/claude-opus-4-7 perplexity/anthropic/claude-opus-4-8 "
+    "perplexity/anthropic/claude-opus-5 perplexity/openai/gpt-5.5 perplexity/openai/gpt-5.6-sol "
+    "perplexity/xai/grok-4.6 perplexity/xai/grok-4.7 perplexity_orchestrator/anthropic/claude-opus-4-5 "
+    "perplexity_orchestrator/anthropic/claude-opus-4-6 perplexity_orchestrator/anthropic/claude-opus-4-7 "
+    "perplexity_orchestrator/anthropic/claude-opus-4-8 perplexity_orchestrator/anthropic/claude-opus-5 "
+    "perplexity_orchestrator/openai/gpt-5.5 perplexity_orchestrator/openai/gpt-5.6-sol "
+    "perplexity_orchestrator/xai/grok-4.6 perplexity_orchestrator/xai/grok-4.7 qwen_ai_platform/qwen3.7-max "
+    "qwencloud/qwen3.7-max qwencloud/qwen3.7-max-2026-05-20 qwencloud/qwen3.7-max-2026-06-08 snowflake/claude-4-opus "
+    "snowflake/claude-opus-4-5 snowflake/claude-opus-4-6 snowflake/claude-opus-4-7 snowflake/claude-opus-4-8 "
+    "snowflake/claude-opus-5 snowflake/openai-gpt-4.1 together_ai/Qwen/Qwen3.7-Max together_ai/Qwen/Qwen3.8-2.4T-A95B "
+    "vercel_ai_gateway/anthropic/claude-opus-4.5 vercel_ai_gateway/anthropic/claude-opus-4.6 "
+    "vercel_ai_gateway/openai/gpt-4.1 vercel_ai_gateway/openai/o3 vertex_ai/claude-opus-4-5 "
+    "vertex_ai/claude-opus-4-5@20251101 vertex_ai/claude-opus-4-6 vertex_ai/claude-opus-4-6@default "
+    "vertex_ai/claude-opus-4-7 vertex_ai/claude-opus-4-7@default vertex_ai/claude-opus-4-8 "
+    "vertex_ai/claude-opus-4-8@default vertex_ai/claude-opus-5 vertex_ai/claude-opus-5@default vertex_ai/grok-latest "
+    "vertex_ai/xai/grok-4.6 vertex_ai/xai/grok-4.7 xai/grok-4.5 xai/grok-4.5-latest xai/grok-4.6 xai/grok-4.6-latest "
+    "xai/grok-4.7 xai/grok-4.7-latest xai/grok-latest ; 5.0001e-07 databricks/databricks-claude-opus-4-5 "
+    "databricks/databricks-claude-opus-4-6 databricks/databricks-claude-opus-4-7 "
+    "databricks/databricks-claude-opus-4-8 databricks/databricks-claude-opus-5 databricks/databricks-gpt-5-5 "
+    "databricks/databricks-gpt-5-6-sol databricks/databricks-llama-4-maverick "
+    "databricks/databricks-meta-llama-3-3-70b-instruct ; 5.0002e-07 databricks/databricks-grok-4-6 "
+    "databricks/databricks-grok-4-7 databricks/grok-latest ; 5.2e-07 "
+    "fireworks_ai/accounts/fireworks/routers/glm-5p1-fast fireworks_ai/glm-5p1-fast ; 5.4e-07 kyma/grok-4.7 ; "
+    "5.46875e-07 amazon.nova-2-pro-preview-20251202-v1:0 apac.amazon.nova-2-pro-preview-20251202-v1:0 "
+    "eu.amazon.nova-2-pro-preview-20251202-v1:0 us.amazon.nova-2-pro-preview-20251202-v1:0 ; 5.5e-07 "
+    "anthropic.claude-opus-4-5-20251101-v1:0 anthropic.claude-opus-4-6-v1 anthropic.claude-opus-4-7 "
+    "anthropic.claude-opus-4-8 anthropic.claude-opus-5 apac.anthropic.claude-opus-4-7 apac.anthropic.claude-opus-4-8 "
+    "apac.anthropic.claude-opus-5 au.anthropic.claude-opus-4-6-v1 au.anthropic.claude-opus-4-7 "
+    "au.anthropic.claude-opus-4-8 au.anthropic.claude-opus-5 azure/eu/gpt-4.1 azure/eu/gpt-5.5 "
+    "azure/eu/gpt-5.5-2026-04-23 azure/eu/gpt-5.5-2026-04-24 azure/eu/gpt-5.6 azure/eu/gpt-5.6-sol azure/eu/o3 "
+    "azure/eu/o3-2025-04-16 azure/o1-mini azure/o1-mini-2024-09-12 azure/o3-mini azure/o3-mini-2025-01-31 "
+    "azure/us-gov/gpt-5.6-sol azure/us/gpt-4.1 azure/us/gpt-4.1-2025-04-14 azure/us/gpt-5.5 "
+    "azure/us/gpt-5.5-2026-04-23 azure/us/gpt-5.5-2026-04-24 azure/us/gpt-5.6 azure/us/gpt-5.6-sol "
+    "azure/us/gpt-chat-latest azure/us/o3 azure/us/o3-2025-04-16 bedrock/mantle/anthropic.claude-opus-4-7 "
+    "bedrock/mantle/anthropic.claude-opus-4-8 bedrock/mantle/anthropic.claude-opus-5 "
+    "bedrock_mantle/anthropic.claude-opus-4-7 bedrock_mantle/anthropic.claude-opus-4-8 "
+    "bedrock_mantle/anthropic.claude-opus-5 bedrock_mantle/grok-latest bedrock_mantle/openai.gpt-5.5 "
+    "bedrock_mantle/openai.gpt-5.6-sol bedrock_mantle/openai.gpt-daybreak-blue-5.6-sol bedrock_mantle/xai.grok-4.6 "
+    "bedrock_mantle/xai.grok-4.7 empiriolabs/qwen3-7-max eu.anthropic.claude-opus-4-5-20251101-v1:0 "
+    "eu.anthropic.claude-opus-4-6-v1 eu.anthropic.claude-opus-4-7 eu.anthropic.claude-opus-4-8 "
+    "eu.anthropic.claude-opus-5 global.openai.gpt-5.5 in.anthropic.claude-opus-5 jp.anthropic.claude-opus-4-7 "
+    "jp.anthropic.claude-opus-4-8 jp.anthropic.claude-opus-5 o3-mini o3-mini-2025-01-31 "
+    "qwen_ai_platform/glm-5.2-fast-preview us.anthropic.claude-opus-4-5-20251101-v1:0 us.anthropic.claude-opus-4-6-v1 "
+    "us.anthropic.claude-opus-4-7 us.anthropic.claude-opus-4-8 us.anthropic.claude-opus-5 us.openai.gpt-5.5 "
+    "us.openai.gpt-5.6-sol us.xai.grok-4.6 us.xai.grok-4.7 vercel_ai_gateway/openai/o3-mini ; 5.6e-07 "
+    "dashscope/glm-5.2-fast-preview qwencloud/glm-5.2-fast-preview ; 5.634e-07 aihubmix/ernie-5.1 ; 5.635e-07 "
+    "aihubmix/glm-5.2-fast-preview ; 6e-07 bedrock/us-gov-east-1/anthropic.claude-opus-4-8 "
+    "bedrock/us-gov-east-1/anthropic.claude-opus-5 bedrock/us-gov-west-1/anthropic.claude-opus-4-8 "
+    "bedrock/us-gov-west-1/anthropic.claude-opus-5 bedrock_mantle/us-gov-west-1/anthropic.claude-opus-4-8 "
+    "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5 fireworks_ai/accounts/fireworks/models/deepseek-v4-pro "
+    "morph/morph-kimik3-fast us-gov.anthropic.claude-opus-4-8 us-gov.anthropic.claude-opus-5 ; 6.05e-07 "
+    "azure/eu/o1-mini azure/eu/o1-mini-2024-09-12 azure/eu/o3-mini azure/eu/o3-mini-2025-01-31 azure/o1-mini "
+    "azure/us/o1-mini azure/us/o1-mini-2024-09-12 azure/us/o3-mini azure/us/o3-mini-2025-01-31 ; 6.25e-07 "
+    "amazon.nova-premier-v1:0 ; 6.2503e-07 databricks/databricks-gemini-3-1-flash-image "
+    "databricks/databricks-grok-4-6 databricks/databricks-grok-4-7 databricks/grok-latest ; 6.3e-07 "
+    "lyceum/qwen/qwen3.8-2.4t-a95b ; 6.6e-07 bedrock_mantle/us-gov-east-1/xai.grok-4.6 "
+    "bedrock_mantle/us-gov-east-1/xai.grok-4.7 bedrock_mantle/us-gov-west-1/xai.grok-4.6 "
+    "bedrock_mantle/us-gov-west-1/xai.grok-4.7 us-gov.xai.grok-4.6 us-gov.xai.grok-4.7 ; 6.75e-07 "
+    "kyma/claude-opus-4-7 kyma/claude-opus-5 kyma/gpt-5.6-sol kyma/gpt-5.6-sol-pro ; 6.88e-07 azure/us-gov/gpt-4.1 ; "
+    "7.1e-07 coreweave/meta-llama/Llama-3.3-70B-Instruct wandb/meta-llama/Llama-3.3-70B-Instruct ; 7.5e-07 "
+    "ft:gpt-4.1-2025-04-14 ; 7.57e-07 azure/us-gov/o3-mini azure/us-gov/o3-mini-2025-01-31 ; 1e-06 "
+    "anthropic.claude-fable-5 anthropic_google_cloud/claude-fable-5 anthropic_google_cloud/claude-mythos-5 "
+    "azure/gpt-6-astra azure/gpt-6-astra-2026-09-03 azure/gpt-astra-latest azure_ai/claude-fable-5 "
+    "azure_ai/gpt-6-astra azure_ai/gpt-astra-latest bedrock/claude_platform/claude-fable-5 bedrock/gpt-astra-latest "
+    "claude-fable-5 claude-mythos-5 claude-mythos-preview cognition/swe-1.7 cognition/swe-1.7-lightning "
+    "empiriolabs/muse-spark-1-1 empiriolabs/muse-spark-1-2 empiriolabs/muse-spark-1-3 ft:o4-mini-2025-04-16 "
+    "github_copilot/claude-fable-5 github_copilot/claude-opus-4.8-fast github_copilot/gpt-6-astra "
+    "github_copilot/gpt-astra-latest global.anthropic.claude-fable-5 global.openai.gpt-6-astra gmi/openai/gpt-6-astra "
+    "gpt-6-astra gpt-6-astra-healthcare gpt-6-astra-law gpt-6-rosalind gpt-astra-latest "
+    "perplexity/anthropic/claude-fable-5 perplexity/openai/gpt-6-astra "
+    "perplexity_orchestrator/anthropic/claude-fable-5 perplexity_orchestrator/openai/gpt-6-astra "
+    "vertex_ai/claude-fable-5 vertex_ai/claude-fable-5@default ; 1.00002e-06 databricks/databricks-claude-fable-5 "
+    "databricks/databricks-gpt-6-astra databricks/gpt-astra-latest ; 1.1e-06 aihubmix/claude-fable-5 "
+    "anthropic.claude-fable-5 apac.anthropic.claude-fable-5 au.anthropic.claude-fable-5 azure/eu/gpt-6-astra "
+    "azure/us/gpt-6-astra bedrock/mantle/anthropic.claude-fable-5 bedrock/mantle/anthropic.claude-mythos-5 "
+    "bedrock_mantle/anthropic.claude-fable-5 bedrock_mantle/anthropic.claude-mythos-5 bedrock_mantle/gpt-astra-latest "
+    "bedrock_mantle/openai.gpt-6-astra eu.anthropic.claude-fable-5 us.anthropic.claude-fable-5 "
+    "us.anthropic.claude-mythos-5 us.openai.gpt-6-astra ; 1.2e-06 azure/eu/gpt-6-astra ; 1.24999e-06 "
+    "databricks/databricks-gpt-image-1 databricks/databricks-gpt-image-1-5 databricks/databricks-gpt-image-2 ; "
+    "1.25e-06 azure/global-standard/gpt-4o-2024-08-06 azure/global-standard/gpt-4o-2024-11-20 "
+    "azure/global/gpt-4o-2024-08-06 azure/global/gpt-4o-2024-11-20 azure/gpt-4o azure/gpt-4o-2024-08-06 "
+    "azure/gpt-4o-2024-11-20 azure/gpt-image-1 azure/gpt-image-1.5 azure/gpt-image-1.5-2025-12-16 azure/gpt-image-2 "
+    "azure/gpt-image-2-2026-04-21 azure/gpt-image-2.5-flare azure/gpt-image-2.5-sunburst azure/gpt-image-2.6-flare "
+    "azure/gpt-image-2.6-sunburst azure_ai/gpt-image-2 azure_ai/gpt-image-2.5-flare azure_ai/gpt-image-2.5-sunburst "
+    "azure_ai/grok-4-20-non-reasoning azure_ai/grok-4-20-reasoning chatgpt-image-latest daybreak-red-latest "
+    "global.openai.gpt-5.6-cyber gpt-4o gpt-4o-2024-08-06 gpt-4o-2024-11-20 gpt-4o-search-preview "
+    "gpt-4o-search-preview-2025-03-11 gpt-5.5-cyber gpt-5.5-cyber-preview gpt-5.6-cyber gpt-daybreak-red-latest "
+    "gpt-image-1 gpt-image-1.5 gpt-image-1.5-2025-12-16 gpt-image-2 gpt-image-2-2026-04-21 gpt-image-2.5-flare "
+    "gpt-image-2.5-flare-2026-09-08 gpt-image-2.5-sunburst gpt-image-2.5-sunburst-2026-09-08 gpt-image-2.6-flare "
+    "gpt-image-2.6-sunburst vercel_ai_gateway/openai/gpt-4o ; 1.35e-06 kyma/gpt-6-astra ; 1.375e-06 azure/eu/gpt-4o "
+    "azure/eu/gpt-4o-2024-08-06 azure/eu/gpt-4o-2024-11-20 azure/us/gpt-4o azure/us/gpt-4o-2024-08-06 "
+    "azure/us/gpt-4o-2024-11-20 bedrock_mantle/openai.gpt-5.6-cyber us.openai.gpt-5.6-cyber ; 1.5e-06 "
+    "anthropic.claude-3-opus-20240229-v1:0 anthropic.claude-opus-4-1-20250805-v1:0 "
+    "anthropic.claude-opus-4-20250514-v1:0 databricks/system.ai.gemini-4-hydrogen empiriolabs/fugu-ultra-v1-0 "
+    "eu.anthropic.claude-3-opus-20240229-v1:0 eu.anthropic.claude-opus-4-1-20250805-v1:0 "
+    "eu.anthropic.claude-opus-4-20250514-v1:0 gpt-6-rosalind us.anthropic.claude-3-opus-20240229-v1:0 "
+    "us.anthropic.claude-opus-4-1-20250805-v1:0 us.anthropic.claude-opus-4-20250514-v1:0 "
+    "vercel_ai_gateway/anthropic/claude-3-opus vercel_ai_gateway/anthropic/claude-4-opus "
+    "vercel_ai_gateway/anthropic/claude-opus-4 vercel_ai_gateway/anthropic/claude-opus-4.1 ; 1.50003e-06 "
+    "databricks/databricks-claude-opus-4 databricks/databricks-claude-opus-4-1 ; 1.6875e-06 "
+    "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-cyber us-gov.openai.gpt-5.6-cyber ; 1.719e-06 azure/us-gov/gpt-4o "
+    "azure/us-gov/gpt-4o-2024-11-20 ; 1.8e-06 empiriolabs/kimi-k3-1-pro ; 1.875e-06 ft:gpt-4o-2024-08-06 ; 2e-06 "
+    "databricks/databricks-gemini-4-carbon databricks/system.ai.gemini-4-carbon global.openai.gpt-6-cyber "
+    "global.openai.gpt-6.2-cyber gpt-6-cyber gpt-6.2-cyber ; 2.2e-06 bedrock_mantle/openai.gpt-6-cyber "
+    "bedrock_mantle/openai.gpt-6.2-cyber us.openai.gpt-6-cyber us.openai.gpt-6.2-cyber ; 2.49998e-06 "
+    "databricks/databricks-gemini-3-pro-image ; 2.5e-06 azure/gpt-4o-realtime-preview-2024-12-17 "
+    "azure/o3-deep-research o3-deep-research o3-deep-research-2025-06-26 ; 2.75e-06 anthropic.claude-mythos-preview "
+    "apac.anthropic.claude-mythos-preview au.anthropic.claude-mythos-preview "
+    "azure/eu/gpt-4o-realtime-preview-2024-12-17 azure/eu/o3-deep-research "
+    "azure/us/gpt-4o-realtime-preview-2024-12-17 azure/us/o3-deep-research us.anthropic.claude-mythos-preview ; 3e-06 "
+    "azure/gpt-5.4-pro azure/gpt-5.4-pro-2026-03-05 azure/gpt-5.5-pro azure/gpt-5.5-pro-2026-04-23 "
+    "azure_ai/gpt-5.4-pro azure_ai/gpt-5.4-pro-2026-03-05 gpt-5.4-pro gpt-5.4-pro-2026-03-05 gpt-5.5-pro "
+    "gpt-5.5-pro-2026-04-23 ; 4e-06 azure/gpt-realtime-1.5-2026-02-23 azure/gpt-realtime-2025-08-28 ; 7.5e-06 "
+    "azure/o1 azure/o1-2024-12-17 o1 o1-2024-12-17 vercel_ai_gateway/openai/o1 ; 8e-06 databricks/claude-fable-latest "
+    "databricks/databricks-claude-fable-5-2 databricks/system.ai.claude-fable-5-2 ; 8.25e-06 azure/eu/o1 "
+    "azure/eu/o1-2024-12-17 azure/us/o1 azure/us/o1-2024-12-17 ; 2.999997e-05 databricks/databricks-gpt-5-4-pro "
+    "databricks/databricks-gpt-5-5-pro ;"
+)
+_GROUPS: Final = tuple(tuple(group.split()) for group in _LISTINGS.split(";") if group.strip())
+_PRICED_NAMES: Final = tuple(
+    sorted(chain.from_iterable(((name, float(price)) for name in names) for price, *names in _GROUPS))
+)
+
 LISTED_SHORT_PROMPT_CACHE_READ_PRICES: Final = MappingProxyType(
-    {
-        "amazon.nova-2-pro-preview-20251202-v1:0": frozenset((3.125e-07, 5.46875e-07)),
-        "anthropic.claude-fable-5": frozenset((1e-06, 1.1e-06)),
-        "anthropic.claude-fable-5-1": frozenset((2.5e-07, 2.75e-07)),
-        "anthropic.claude-haiku-4-5-20251001-v1:0": frozenset((1e-07, 1.1e-07)),
-        "anthropic.claude-haiku-5-5": frozenset((1e-08,)),
-        "anthropic.claude-opus-4-5-20251101-v1:0": frozenset((5e-07, 5.5e-07)),
-        "anthropic.claude-opus-4-6-v1": frozenset((5e-07, 5.5e-07)),
-        "anthropic.claude-opus-4-7": frozenset((5e-07, 5.5e-07)),
-        "anthropic.claude-opus-4-8": frozenset((5e-07, 5.5e-07)),
-        "anthropic.claude-opus-5": frozenset((5e-07, 5.5e-07)),
-        "anthropic.claude-opus-5-5": frozenset((2e-07, 2.2e-07)),
-        "anthropic.claude-sonnet-4-20250514-v1:0": frozenset((3e-07,)),
-        "anthropic.claude-sonnet-4-5-20250929-v1:0": frozenset((3e-07, 3.3e-07)),
-        "anthropic.claude-sonnet-4-6": frozenset((3e-07, 3.3e-07)),
-        "anthropic.claude-sonnet-5": frozenset((2e-07, 2.2e-07, 3e-07)),
-        "anthropic.claude-sonnet-5-5": frozenset((1e-07, 2e-07)),
-        "anthropic_google_cloud/claude-haiku-5-5": frozenset((1e-08,)),
-        "anthropic_google_cloud/claude-haiku-latest": frozenset((1e-08,)),
-        "apac.amazon.nova-2-lite-v1:0": frozenset((8.25e-08, 9.9e-08)),
-        "apac.amazon.nova-2-pro-preview-20251202-v1:0": frozenset((3.4375e-07, 5.46875e-07)),
-        "apac.anthropic.claude-haiku-5-5": frozenset((1.1e-08,)),
-        "apac.anthropic.claude-sonnet-4-20250514-v1:0": frozenset((3e-07,)),
-        "apac.anthropic.claude-sonnet-5-5": frozenset((1.1e-07, 2.2e-07)),
-        "au.anthropic.claude-haiku-5-5": frozenset((1.1e-08,)),
-        "au.anthropic.claude-sonnet-4-5-20250929-v1:0": frozenset((3.3e-07,)),
-        "au.anthropic.claude-sonnet-5": frozenset((2.2e-07, 3.3e-07)),
-        "au.anthropic.claude-sonnet-5-5": frozenset((1.1e-07, 2.2e-07)),
-        "azure/apac/gpt-6.1-sol": frozenset((1.2e-07,)),
-        "azure/apac/gpt-6.1-terra": frozenset((6e-08,)),
-        "azure/apac/gpt-6.2-astra": frozenset((4.8e-07,)),
-        "azure/apac/gpt-6.2-sol": frozenset((1.2e-07,)),
-        "azure/apac/gpt-6.3-astra": frozenset((4.4e-07, 4.8e-07)),
-        "azure/eu/gpt-5.1": frozenset((1.375e-07, 1.4e-07)),
-        "azure/eu/gpt-5.1-chat": frozenset((1.375e-07, 1.4e-07)),
-        "azure/eu/gpt-5.1-codex": frozenset((1.375e-07, 1.4e-07)),
-        "azure/eu/gpt-5.1-codex-mini": frozenset((2.75e-08, 2.8e-08)),
-        "azure/eu/gpt-5.4": frozenset((2.75e-07, 2.8e-07)),
-        "azure/eu/gpt-5.4-2026-03-05": frozenset((2.75e-07, 2.8e-07)),
-        "azure/eu/gpt-5.5": frozenset((5.5e-07,)),
-        "azure/eu/gpt-5.5-2026-04-23": frozenset((5.5e-07,)),
-        "azure/eu/gpt-5.5-2026-04-24": frozenset((5.5e-07,)),
-        "azure/eu/gpt-5.6": frozenset((4.4e-07, 5.5e-07)),
-        "azure/eu/gpt-5.6-luna": frozenset((2.2e-08, 1.1e-07)),
-        "azure/eu/gpt-5.6-sol": frozenset((4.4e-07, 5.5e-07)),
-        "azure/eu/gpt-5.6-terra": frozenset((2.2e-07, 2.75e-07)),
-        "azure/eu/gpt-6-astra": frozenset((1.1e-06, 1.2e-06)),
-        "azure/eu/gpt-6-luna": frozenset((1.2e-08,)),
-        "azure/eu/gpt-6-sol": frozenset((2.4e-07,)),
-        "azure/eu/gpt-6.1-sol": frozenset((1.2e-07,)),
-        "azure/eu/gpt-6.1-terra": frozenset((6e-08,)),
-        "azure/eu/gpt-6.2-astra": frozenset((4.8e-07,)),
-        "azure/eu/gpt-6.2-sol": frozenset((1.2e-07,)),
-        "azure/eu/gpt-6.3-astra": frozenset((4.4e-07, 4.8e-07)),
-        "azure/gpt-5.4": frozenset((2.5e-07,)),
-        "azure/gpt-5.4-2026-03-05": frozenset((2.5e-07,)),
-        "azure/gpt-5.4-pro": frozenset((3e-06,)),
-        "azure/gpt-5.4-pro-2026-03-05": frozenset((3e-06,)),
-        "azure/gpt-5.5": frozenset((5e-07,)),
-        "azure/gpt-5.5-2026-04-23": frozenset((5e-07,)),
-        "azure/gpt-5.5-2026-04-24": frozenset((5e-07,)),
-        "azure/gpt-5.5-pro": frozenset((3e-06,)),
-        "azure/gpt-5.5-pro-2026-04-23": frozenset((3e-06,)),
-        "azure/gpt-5.6": frozenset((4e-07, 5e-07)),
-        "azure/gpt-5.6-luna": frozenset((2e-08, 1e-07)),
-        "azure/gpt-5.6-luna-2026-07-09": frozenset((2e-08,)),
-        "azure/gpt-5.6-sol": frozenset((4e-07, 5e-07)),
-        "azure/gpt-5.6-sol-2026-07-09": frozenset((4e-07,)),
-        "azure/gpt-5.6-terra": frozenset((2e-07, 2.5e-07)),
-        "azure/gpt-5.6-terra-2026-07-09": frozenset((2e-07,)),
-        "azure/gpt-6-astra": frozenset((1e-06,)),
-        "azure/gpt-6-astra-2026-09-03": frozenset((1e-06,)),
-        "azure/gpt-6-luna": frozenset((1e-08,)),
-        "azure/gpt-6-luna-2026-09-22": frozenset((1e-08,)),
-        "azure/gpt-6-sol": frozenset((2e-07,)),
-        "azure/gpt-6-sol-2026-09-22": frozenset((2e-07,)),
-        "azure/gpt-6.1-sol": frozenset((1e-07,)),
-        "azure/gpt-6.1-sol-2026-09-29": frozenset((1e-07,)),
-        "azure/gpt-6.1-terra": frozenset((5e-08,)),
-        "azure/gpt-6.2-astra": frozenset((4e-07,)),
-        "azure/gpt-6.2-sol": frozenset((1e-07,)),
-        "azure/gpt-6.3-astra": frozenset((4e-07,)),
-        "azure/gpt-astra-latest": frozenset((4e-07, 1e-06)),
-        "azure/gpt-luna-latest": frozenset((1e-08,)),
-        "azure/gpt-realtime-1.5-2026-02-23": frozenset((4e-07, 4e-06)),
-        "azure/gpt-realtime-2025-08-28": frozenset((4e-07, 4e-06)),
-        "azure/gpt-sol-latest": frozenset((1e-07,)),
-        "azure/gpt-terra-latest": frozenset((5e-08,)),
-        "azure/o1-mini": frozenset((5.5e-07, 6.05e-07)),
-        "azure/us-gov/gpt-5.6-luna": frozenset((2.75e-08,)),
-        "azure/us-gov/gpt-5.6-sol": frozenset((5.5e-07,)),
-        "azure/us-gov/gpt-5.6-terra": frozenset((2.75e-07,)),
-        "azure/us/gpt-4.1-nano-2025-04-14": frozenset((2.5e-08, 2.8e-08)),
-        "azure/us/gpt-5.1": frozenset((1.375e-07, 1.4e-07)),
-        "azure/us/gpt-5.1-chat": frozenset((1.375e-07, 1.4e-07)),
-        "azure/us/gpt-5.1-codex": frozenset((1.375e-07, 1.4e-07)),
-        "azure/us/gpt-5.1-codex-mini": frozenset((2.75e-08, 2.8e-08)),
-        "azure/us/gpt-5.4": frozenset((2.75e-07, 2.8e-07)),
-        "azure/us/gpt-5.4-2026-03-05": frozenset((2.75e-07, 2.8e-07)),
-        "azure/us/gpt-5.5": frozenset((5.5e-07,)),
-        "azure/us/gpt-5.5-2026-04-23": frozenset((5.5e-07,)),
-        "azure/us/gpt-5.5-2026-04-24": frozenset((5.5e-07,)),
-        "azure/us/gpt-5.6": frozenset((4.4e-07, 5.5e-07)),
-        "azure/us/gpt-5.6-luna": frozenset((2.2e-08, 1.1e-07)),
-        "azure/us/gpt-5.6-sol": frozenset((4.4e-07, 5.5e-07)),
-        "azure/us/gpt-5.6-terra": frozenset((2.2e-07, 2.75e-07)),
-        "azure/us/gpt-6-astra": frozenset((1.1e-06,)),
-        "azure/us/gpt-6-luna": frozenset((1.1e-08,)),
-        "azure/us/gpt-6-sol": frozenset((2.2e-07,)),
-        "azure/us/gpt-6.1-sol": frozenset((1.1e-07,)),
-        "azure/us/gpt-6.1-terra": frozenset((5.5e-08,)),
-        "azure/us/gpt-6.2-astra": frozenset((4.4e-07,)),
-        "azure/us/gpt-6.2-sol": frozenset((1.1e-07,)),
-        "azure/us/gpt-6.3-astra": frozenset((4.4e-07,)),
-        "azure/us/o4-mini-2025-04-16": frozenset((3.03e-07, 3.1e-07)),
-        "azure_ai/FW-GLM-5.2-Fast": frozenset((2.1e-07, 2.31e-07)),
-        "azure_ai/FW-Inkling": frozenset((1.7e-07, 1.9e-07)),
-        "azure_ai/FW-Kimi-K3": frozenset((3e-07, 3.3e-07)),
-        "azure_ai/FW-Nemotron-3-Ultra-NVFP4": frozenset((1.19e-07, 1.3e-07)),
-        "azure_ai/claude-fable-latest": frozenset((2e-07, 2.5e-07)),
-        "azure_ai/claude-haiku-5-5": frozenset((1e-08,)),
-        "azure_ai/claude-haiku-latest": frozenset((1e-08,)),
-        "azure_ai/claude-sonnet-5": frozenset((2e-07, 3e-07)),
-        "azure_ai/claude-sonnet-5-5": frozenset((1e-07, 2e-07)),
-        "azure_ai/deepseek-v4.1-flash": frozenset((6e-09, 8e-09)),
-        "azure_ai/gpt-5.4": frozenset((2.5e-07,)),
-        "azure_ai/gpt-5.4-2026-03-05": frozenset((2.5e-07,)),
-        "azure_ai/gpt-5.4-pro": frozenset((3e-06,)),
-        "azure_ai/gpt-5.4-pro-2026-03-05": frozenset((3e-06,)),
-        "azure_ai/gpt-5.5": frozenset((5e-07,)),
-        "azure_ai/gpt-5.5-2026-04-23": frozenset((5e-07,)),
-        "azure_ai/gpt-5.5-2026-04-24": frozenset((5e-07,)),
-        "azure_ai/gpt-5.6-luna": frozenset((2e-08,)),
-        "azure_ai/gpt-5.6-luna-2026-07-09": frozenset((2e-08,)),
-        "azure_ai/gpt-5.6-sol": frozenset((4e-07,)),
-        "azure_ai/gpt-5.6-sol-2026-07-09": frozenset((4e-07,)),
-        "azure_ai/gpt-5.6-terra": frozenset((2e-07,)),
-        "azure_ai/gpt-5.6-terra-2026-07-09": frozenset((2e-07,)),
-        "azure_ai/gpt-6-astra": frozenset((1e-06,)),
-        "azure_ai/gpt-6-luna": frozenset((1e-08,)),
-        "azure_ai/gpt-6-sol": frozenset((2e-07,)),
-        "azure_ai/gpt-6.1-sol": frozenset((1e-07,)),
-        "azure_ai/gpt-6.1-terra": frozenset((5e-08,)),
-        "azure_ai/gpt-6.2-astra": frozenset((4e-07,)),
-        "azure_ai/gpt-6.2-sol": frozenset((1e-07,)),
-        "azure_ai/gpt-astra-latest": frozenset((4e-07, 1e-06)),
-        "azure_ai/gpt-luna-latest": frozenset((1e-08,)),
-        "azure_ai/gpt-sol-latest": frozenset((1e-07,)),
-        "azure_ai/gpt-terra-latest": frozenset((5e-08,)),
-        "azure_ai/grok-4.3": frozenset((2e-07,)),
-        "azure_ai/grok-4.6": frozenset((5e-07,)),
-        "azure_ai/grok-4.7": frozenset((5e-07,)),
-        "azure_ai/grok-latest": frozenset((5e-07,)),
-        "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214": frozenset((5e-09, 7e-09)),
-        "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast": frozenset((1e-08, 1.4e-08)),
-        "baseten/deepseek-ai/DeepSeek-V4.1-Flash-Fast": frozenset((1.4e-08, 1.4e-07)),
-        "baseten/glm-latest": frozenset((1.4e-07, 1.8e-07)),
-        "baseten/reflection/Beam-1.0": frozenset((4e-08, 1.3e-07)),
-        "baseten/zai-org/GLM-5.4": frozenset((1.4e-07, 1.8e-07)),
-        "bedrock/claude-fable-latest": frozenset((2e-07, 2.5e-07)),
-        "bedrock/claude-haiku-latest": frozenset((1e-08,)),
-        "bedrock/claude_platform/claude-haiku-5-5": frozenset((1e-08,)),
-        "bedrock/glm-latest": frozenset((2.6e-07, 3.12e-07)),
-        "bedrock/gpt-astra-latest": frozenset((4e-07, 1e-06)),
-        "bedrock/gpt-luna-latest": frozenset((1e-08,)),
-        "bedrock/gpt-sol-latest": frozenset((1e-07,)),
-        "bedrock/gpt-terra-latest": frozenset((5e-08,)),
-        "bedrock/us-gov-east-1/anthropic.claude-haiku-5-5": frozenset((1.2e-08,)),
-        "bedrock/us-gov-east-1/anthropic.claude-sonnet-4-5-20250929-v1:0": frozenset((3.3e-07, 3.6e-07)),
-        "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-5": frozenset((1.2e-07, 2.4e-07)),
-        "bedrock/us-gov-west-1/anthropic.claude-haiku-5-5": frozenset((1.2e-08,)),
-        "bedrock/us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0": frozenset((3.3e-07, 3.6e-07)),
-        "bedrock/us-gov-west-1/anthropic.claude-sonnet-5-5": frozenset((1.2e-07, 2.4e-07)),
-        "bedrock_mantle/anthropic.claude-haiku-4-5": frozenset((1e-07, 1.1e-07)),
-        "bedrock_mantle/anthropic.claude-haiku-5-5": frozenset((1.1e-08,)),
-        "bedrock_mantle/anthropic.claude-sonnet-5-5": frozenset((1.1e-07, 2.2e-07)),
-        "bedrock_mantle/claude-haiku-latest": frozenset((1.1e-08,)),
-        "bedrock_mantle/gpt-astra-latest": frozenset((4.4e-07, 1.1e-06)),
-        "bedrock_mantle/gpt-luna-latest": frozenset((1.1e-08,)),
-        "bedrock_mantle/gpt-sol-latest": frozenset((1.1e-07,)),
-        "bedrock_mantle/gpt-terra-latest": frozenset((5.5e-08,)),
-        "bedrock_mantle/openai.gpt-5.4": frozenset((2.75e-07,)),
-        "bedrock_mantle/openai.gpt-5.5": frozenset((5.5e-07,)),
-        "bedrock_mantle/openai.gpt-5.6-luna": frozenset((2.2e-08, 1.1e-07)),
-        "bedrock_mantle/openai.gpt-5.6-sol": frozenset((4.4e-07, 5.5e-07)),
-        "bedrock_mantle/openai.gpt-5.6-terra": frozenset((2.2e-07, 2.75e-07)),
-        "bedrock_mantle/openai.gpt-6-astra": frozenset((1.1e-06,)),
-        "bedrock_mantle/openai.gpt-6-cyber": frozenset((2.2e-06,)),
-        "bedrock_mantle/openai.gpt-6-luna": frozenset((1.1e-08,)),
-        "bedrock_mantle/openai.gpt-6-sol": frozenset((2.2e-07,)),
-        "bedrock_mantle/openai.gpt-6.1-sol": frozenset((1.1e-07,)),
-        "bedrock_mantle/openai.gpt-6.1-terra": frozenset((5.5e-08,)),
-        "bedrock_mantle/openai.gpt-6.2-astra": frozenset((4.4e-07,)),
-        "bedrock_mantle/openai.gpt-6.2-cyber": frozenset((2.2e-06,)),
-        "bedrock_mantle/openai.gpt-6.2-sol": frozenset((1.1e-07,)),
-        "bedrock_mantle/openai.gpt-6.3-astra": frozenset((4.4e-07,)),
-        "bedrock_mantle/openai.gpt-daybreak-blue-5.6-sol": frozenset((4.4e-07, 5.5e-07)),
-        "bedrock_mantle/openai.gpt-daybreak-blue-6-luna": frozenset((1.1e-08,)),
-        "bedrock_mantle/openai.gpt-daybreak-blue-6-sol": frozenset((2.2e-07,)),
-        "bedrock_mantle/us-gov-east-1/openai.gpt-5.4": frozenset((3.3e-07, 3.375e-07)),
-        "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-luna": frozenset((2.64e-08, 2.7e-08)),
-        "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-terra": frozenset((2.64e-07, 2.7e-07)),
-        "bedrock_mantle/us-gov-west-1/anthropic.claude-haiku-5-5": frozenset((1.2e-08,)),
-        "bedrock_mantle/us-gov-west-1/anthropic.claude-sonnet-5-5": frozenset((1.2e-07, 2.4e-07)),
-        "bedrock_mantle/us-gov-west-1/openai.gpt-5.4": frozenset((3.3e-07, 3.375e-07)),
-        "bedrock_mantle/us-gov-west-1/openai.gpt-5.6-luna": frozenset((2.64e-08, 2.7e-08)),
-        "bedrock_mantle/us-gov-west-1/openai.gpt-5.6-terra": frozenset((2.64e-07, 2.7e-07)),
-        "ca.anthropic.claude-haiku-5-5": frozenset((1.1e-08,)),
-        "claude-fable-latest": frozenset((2e-07, 2.5e-07)),
-        "claude-haiku-5-5": frozenset((1e-08,)),
-        "claude-haiku-latest": frozenset((1e-08,)),
-        "claude-sonnet-4-5-20250929-v1:0": frozenset((3e-07,)),
-        "claude-sonnet-5": frozenset((2e-07, 3e-07)),
-        "claude-sonnet-5-5": frozenset((1e-07, 2e-07)),
-        "cognition/swe-1.7": frozenset((2e-07, 1e-06)),
-        "coralbricks/deepseek-v4.1-flash": frozenset((0.0, 8e-09)),
-        "coralbricks/deepseek-v4.1-flash-fast": frozenset((0.0, 6.5e-09)),
-        "coralbricks/deepseek-v4.1-flash-fast-fp4": frozenset((0.0, 6.5e-09)),
-        "dashscope/deepseek-v4-flash-0731": frozenset((4e-08, 4.4e-08)),
-        "databricks/claude-fable-latest": frozenset((1.9999e-07, 2.4997e-07, 8e-06)),
-        "databricks/claude-haiku-latest": frozenset((1.001e-08,)),
-        "databricks/databricks-claude-fable-5-1": frozenset((2.4997e-07, 2.5004e-07)),
-        "databricks/databricks-claude-fable-5-2": frozenset((1.9999e-07, 8e-06)),
-        "databricks/databricks-claude-haiku-5-5": frozenset((1.001e-08,)),
-        "databricks/databricks-claude-sonnet-5": frozenset((1.9999e-07, 3.0002e-07)),
-        "databricks/databricks-claude-sonnet-5-5": frozenset((1.0003e-07, 3.0002e-07)),
-        "databricks/databricks-deepseek-v4-1-flash-1214": frozenset((4.97e-09, 6e-09)),
-        "databricks/databricks-deepseek-v4-1-flash-1214-fast": frozenset((6e-09, 1.001e-08)),
-        "databricks/databricks-gemini-3-1-pro": frozenset((2.4997e-07,)),
-        "databricks/databricks-gemini-3-6-flash": frozenset((7.497e-08, 1.8753e-07)),
-        "databricks/databricks-gemini-4-argon": frozenset((1.2502e-07, 2.4997e-07)),
-        "databricks/databricks-gemini-4-carbon": frozenset((1.2502e-07, 2.4997e-07, 2e-06)),
-        "databricks/databricks-gpt-5-4": frozenset((2.4997e-07,)),
-        "databricks/databricks-gpt-5-5": frozenset((5.0001e-07,)),
-        "databricks/databricks-gpt-5-6-luna": frozenset((2.002e-08, 1.0003e-07)),
-        "databricks/databricks-gpt-5-6-sol": frozenset((3.9998e-07, 5.0001e-07)),
-        "databricks/databricks-gpt-5-6-terra": frozenset((1.9999e-07, 2.4997e-07)),
-        "databricks/databricks-gpt-6-1-sol": frozenset((1.0003e-07,)),
-        "databricks/databricks-gpt-6-1-terra": frozenset((4.998e-08,)),
-        "databricks/databricks-gpt-6-astra": frozenset((1.00002e-06,)),
-        "databricks/databricks-gpt-6-luna": frozenset((1.001e-08,)),
-        "databricks/databricks-gpt-6-sol": frozenset((1.9999e-07,)),
-        "databricks/databricks-grok-4-6": frozenset((5.0002e-07, 6.2503e-07)),
-        "databricks/databricks-grok-4-7": frozenset((5.0002e-07, 6.2503e-07)),
-        "databricks/databricks-kimi-k3-1-pro-fast": frozenset((1.9999e-07, 3.9998e-07)),
-        "databricks/databricks-openjev-qwen35-4b": frozenset((0.0, 4.2e-08)),
-        "databricks/gpt-astra-latest": frozenset((1.00002e-06,)),
-        "databricks/gpt-luna-latest": frozenset((1.001e-08,)),
-        "databricks/gpt-sol-latest": frozenset((1.0003e-07,)),
-        "databricks/gpt-terra-latest": frozenset((4.998e-08,)),
-        "databricks/grok-latest": frozenset((5.0002e-07, 6.2503e-07)),
-        "databricks/system.ai.claude-fable-5-2": frozenset((1.9999e-07, 8e-06)),
-        "databricks/system.ai.claude-opus-5-6": frozenset((1.9999e-07, 2e-07)),
-        "databricks/system.ai.claude-sonnet-5-6": frozenset((1e-07, 1.0003e-07)),
-        "databricks/system.ai.gemini-4-carbon": frozenset((1.2502e-07, 2.4997e-07, 2e-06)),
-        "databricks/system.ai.gemini-4-hydrogen": frozenset((9.373e-08, 1.5e-06)),
-        "databricks/system.ai.gemini-4-neon": frozenset((1.5e-07, 1.8753e-07)),
-        "databricks/system.ai.gemini-helium": frozenset((7.498e-08, 7.5e-08)),
-        "databricks/system.ai.gpt-6-2-astra": frozenset((3.9998e-07, 4e-07)),
-        "databricks/system.ai.gpt-6-2-sol": frozenset((1e-07, 1.0003e-07)),
-        "databricks/system.ai.gpt-6-3-astra": frozenset((3.9998e-07, 4e-07)),
-        "daybreak-blue-latest": frozenset((4e-07, 5e-07)),
-        "daybreak-red-latest": frozenset((1.25e-06,)),
-        "deepinfra/deepseek-ai/DeepSeek-R1-0528": frozenset((3.5e-07, 4e-07)),
-        "deepinfra/deepseek-ai/DeepSeek-V3.1": frozenset((1.3e-07, 2.16e-07)),
-        "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731": frozenset((1.5e-08, 1.6e-08)),
-        "deepseek-v4-flash": frozenset((2.8e-09, 6e-09, 1.4e-08)),
-        "deepseek-v4-flash-vision-exp": frozenset((6e-09, 1.4e-08)),
-        "deepseek-v4-pro": frozenset((3.625e-09, 4.4e-08)),
-        "deepseek/deepseek-v4-flash": frozenset((2.8e-09, 6e-09, 1.4e-08)),
-        "deepseek/deepseek-v4-flash-vision-exp": frozenset((6e-09, 1.4e-08)),
-        "deepseek/deepseek-v4-pro": frozenset((3.625e-09, 4.4e-08)),
-        "empiriolabs/deepseek-v4-pro:variant2": frozenset((1.38e-07, 1.5e-07)),
-        "empiriolabs/fugu-ultra-v1-0": frozenset((5e-07, 1.5e-06)),
-        "empiriolabs/fugu-ultra-v1-1": frozenset((5e-07,)),
-        "empiriolabs/fugu-ultra-v2-0": frozenset((5e-07,)),
-        "empiriolabs/glm-5-1": frozenset((1.65e-07, 2e-07)),
-        "empiriolabs/glm-5-2:variant1": frozenset((2.75e-07, 2.9e-07)),
-        "empiriolabs/kimi-k2-6": frozenset((1.788e-07, 1.9e-07)),
-        "empiriolabs/kimi-k2-7-code:variant1": frozenset((1.788e-07, 1.9e-07)),
-        "empiriolabs/kimi-k3-1-pro": frozenset((1.84e-07, 1.8e-06)),
-        "empiriolabs/minimax-m3": frozenset((4.5e-08,)),
-        "empiriolabs/minimax-m3:priority": frozenset((6.75e-08,)),
-        "empiriolabs/nova-lite-1-0": frozenset((1.8e-08, 3.86e-08)),
-        "empiriolabs/nova-lite-2": frozenset((1e-07, 2.128e-07)),
-        "empiriolabs/nova-micro-1-0": frozenset((1.1e-08, 2.24e-08)),
-        "empiriolabs/qwen3-7-flash": frozenset((6e-09,)),
-        "empiriolabs/qwen3-7-flash:variant1": frozenset((6e-09,)),
-        "empiriolabs/qwen3-7-plus": frozenset((9e-08,)),
-        "empiriolabs/qwen3-7-plus:variant1": frozenset((5.6e-08, 6.5e-08)),
-        "empiriolabs/seed-2-0-code": frozenset((1.1e-07,)),
-        "empiriolabs/seed-2-0-lite": frozenset((5.4e-08,)),
-        "empiriolabs/seed-2-0-mini": frozenset((2.2e-08,)),
-        "empiriolabs/seed-2-0-pro": frozenset((1.1e-07,)),
-        "empiriolabs/step-5-preview": frozenset((5e-08, 1e-07)),
-        "eu.amazon.nova-2-lite-v1:0": frozenset((8.25e-08, 1.0725e-07)),
-        "eu.amazon.nova-2-pro-preview-20251202-v1:0": frozenset((3.4375e-07, 5.46875e-07)),
-        "eu.anthropic.claude-3-5-haiku-20241022-v1:0": frozenset((2.5e-08, 8e-08)),
-        "eu.anthropic.claude-haiku-5-5": frozenset((1.1e-08,)),
-        "eu.anthropic.claude-opus-4-5-20251101-v1:0": frozenset((5e-07, 5.5e-07)),
-        "eu.anthropic.claude-sonnet-4-20250514-v1:0": frozenset((3e-07,)),
-        "eu.anthropic.claude-sonnet-4-5-20250929-v1:0": frozenset((3.3e-07,)),
-        "eu.anthropic.claude-sonnet-5": frozenset((2.2e-07, 3.3e-07)),
-        "eu.anthropic.claude-sonnet-5-5": frozenset((1.1e-07, 2.2e-07)),
-        "fireworks_ai/accounts/fireworks/models/deepseek-v4-flash-0731": frozenset((7e-09, 2.8e-08)),
-        "fireworks_ai/accounts/fireworks/models/deepseek-v4-pro": frozenset((1.45e-07, 6e-07)),
-        "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash": frozenset((6e-09, 7e-09)),
-        "fireworks_ai/accounts/fireworks/models/glm-5p2": frozenset((1.4e-07, 2.6e-07)),
-        "fireworks_ai/accounts/fireworks/models/ultramarine-1-flash-us": frozenset((3e-08, 4.5e-08)),
-        "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot": frozenset((3e-09, 4.2e-09)),
-        "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast": frozenset((2.4e-08, 4.8e-08)),
-        "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex": frozenset((0.0, 1.5e-09)),
-        "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot": frozenset((0.0, 7.5e-10)),
-        "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-spot": frozenset((3e-09, 4.2e-09)),
-        "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-ultrafast": frozenset((3e-08, 7.5e-08)),
-        "fireworks_ai/accounts/fireworks/routers/glm-5p3-spot": frozenset((1.3e-07, 1.82e-07)),
-        "fireworks_ai/accounts/fireworks/routers/kimi-k3-spot": frozenset((1.5e-07, 2.1e-07)),
-        "fireworks_ai/accounts/fireworks/routers/kimi-k3-us": frozenset((3.3e-07, 4.5e-07)),
-        "fireworks_ai/accounts/fireworks/routers/kimi-latest": frozenset((2e-07, 3e-07)),
-        "fireworks_ai/accounts/fireworks/routers/spot-deepseek-v4-flash": frozenset((1.4e-08, 2.1e-08)),
-        "fireworks_ai/deepseek-v4-flash-0731": frozenset((7e-09, 2.8e-08)),
-        "fireworks_ai/deepseek-v4p1-flash": frozenset((6e-09, 7e-09)),
-        "fireworks_ai/glm-5p2": frozenset((1.4e-07, 2.6e-07)),
-        "fireworks_ai/kimi-k3-us": frozenset((3.3e-07, 4.5e-07)),
-        "fireworks_ai/kimi-latest": frozenset((2e-07, 3e-07)),
-        "gemini-2.5-flash-preview-09-2025": frozenset((3e-08, 7.5e-08)),
-        "gemini-2.5-pro": frozenset((1.25e-07,)),
-        "gemini-3.1-flash-lite": frozenset((2.5e-08, 4.5e-08)),
-        "gemini-3.1-pro-preview": frozenset((2e-07,)),
-        "gemini-3.1-pro-preview-customtools": frozenset((2e-07,)),
-        "gemini-3.6-flash": frozenset((7.5e-08, 1.5e-07)),
-        "gemini-flash-latest": frozenset((3e-08, 7.5e-08)),
-        "gemini-flash-lite-latest": frozenset((1e-08, 3e-08)),
-        "gemini-pro-latest": frozenset((1.25e-07, 2e-07)),
-        "gemini/gemini-2.5-pro": frozenset((7.5e-08, 1.25e-07)),
-        "gemini/gemini-3.1-flash-lite": frozenset((2.5e-08, 4.5e-08)),
-        "gemini/gemini-3.1-pro-preview": frozenset((2e-07,)),
-        "gemini/gemini-3.1-pro-preview-customtools": frozenset((2e-07,)),
-        "gemini/gemini-3.6-flash": frozenset((7.5e-08, 1.5e-07)),
-        "gemini/gemini-4-argon": frozenset((1e-07, 2e-07)),
-        "gemini/gemini-4-carbon": frozenset((1e-07, 2e-07)),
-        "gemini/gemini-flash-latest": frozenset((3e-08, 7.5e-08)),
-        "gemini/gemini-flash-lite-latest": frozenset((1e-08, 2.5e-08, 3e-08)),
-        "gemini/gemini-pro-latest": frozenset((1.25e-07, 2e-07)),
-        "gemini/gemini-robotics-er-2-preview": frozenset((1e-07, 2e-07)),
-        "github_copilot/claude-fable-latest": frozenset((2e-07, 2.5e-07)),
-        "github_copilot/claude-haiku-5.5": frozenset((1e-08,)),
-        "github_copilot/claude-haiku-latest": frozenset((1e-08,)),
-        "github_copilot/gemini-4-argon": frozenset((1e-07, 2e-07)),
-        "github_copilot/gemini-4-carbon": frozenset((1e-07, 2e-07)),
-        "github_copilot/gpt-5.4": frozenset((2.5e-07,)),
-        "github_copilot/gpt-5.5": frozenset((5e-07,)),
-        "github_copilot/gpt-5.6-luna": frozenset((2e-08,)),
-        "github_copilot/gpt-5.6-sol": frozenset((4e-07,)),
-        "github_copilot/gpt-5.6-terra": frozenset((2e-07,)),
-        "github_copilot/gpt-6-astra": frozenset((1e-06,)),
-        "github_copilot/gpt-6-luna": frozenset((1e-08,)),
-        "github_copilot/gpt-6-sol": frozenset((2e-07,)),
-        "github_copilot/gpt-6.1-sol": frozenset((1e-07,)),
-        "github_copilot/gpt-6.1-terra": frozenset((5e-08,)),
-        "github_copilot/gpt-6.2-astra": frozenset((4e-07,)),
-        "github_copilot/gpt-6.2-sol": frozenset((1e-07,)),
-        "github_copilot/gpt-6.3-astra": frozenset((4e-07,)),
-        "github_copilot/gpt-astra-latest": frozenset((4e-07, 1e-06)),
-        "github_copilot/gpt-luna-latest": frozenset((1e-08,)),
-        "github_copilot/gpt-sol-latest": frozenset((1e-07,)),
-        "github_copilot/gpt-terra-latest": frozenset((5e-08,)),
-        "github_copilot/grok-4.5": frozenset((5e-07,)),
-        "github_copilot/grok-4.6": frozenset((5e-07,)),
-        "github_copilot/grok-4.7": frozenset((5e-07,)),
-        "github_copilot/grok-latest": frozenset((5e-07,)),
-        "github_copilot/kimi-latest": frozenset((2e-07, 3e-07)),
-        "global.anthropic.claude-haiku-5-5": frozenset((1e-08,)),
-        "global.anthropic.claude-sonnet-4-20250514-v1:0": frozenset((3e-07,)),
-        "global.anthropic.claude-sonnet-4-5-20250929-v1:0": frozenset((3e-07,)),
-        "global.anthropic.claude-sonnet-5": frozenset((2e-07, 3e-07)),
-        "global.anthropic.claude-sonnet-5-5": frozenset((1e-07, 2e-07)),
-        "global.openai.gpt-5.4": frozenset((2.5e-07, 2.75e-07)),
-        "global.openai.gpt-5.5": frozenset((5e-07, 5.5e-07)),
-        "global.openai.gpt-5.6-luna": frozenset((2e-08,)),
-        "global.openai.gpt-5.6-sol": frozenset((4e-07, 5e-07)),
-        "global.openai.gpt-5.6-terra": frozenset((2e-07,)),
-        "global.openai.gpt-6-astra": frozenset((1e-06,)),
-        "global.openai.gpt-6-cyber": frozenset((2e-06,)),
-        "global.openai.gpt-6-luna": frozenset((1e-08,)),
-        "global.openai.gpt-6-sol": frozenset((2e-07,)),
-        "global.openai.gpt-6.1-sol": frozenset((1e-07,)),
-        "global.openai.gpt-6.1-terra": frozenset((5e-08,)),
-        "global.openai.gpt-6.2-astra": frozenset((4e-07,)),
-        "global.openai.gpt-6.2-cyber": frozenset((2e-06,)),
-        "global.openai.gpt-6.2-sol": frozenset((1e-07,)),
-        "global.openai.gpt-6.3-astra": frozenset((4e-07,)),
-        "global.openai.gpt-daybreak-blue-5.6-sol": frozenset((4e-07,)),
-        "global.openai.gpt-daybreak-blue-6-luna": frozenset((1e-08,)),
-        "global.openai.gpt-daybreak-blue-6-sol": frozenset((2e-07,)),
-        "gmi/xai/grok4.7": frozenset((5e-07,)),
-        "gpt-5.4": frozenset((2.5e-07,)),
-        "gpt-5.4-2026-03-05": frozenset((2.5e-07,)),
-        "gpt-5.5": frozenset((5e-07,)),
-        "gpt-5.5-2026-04-23": frozenset((5e-07,)),
-        "gpt-5.6": frozenset((4e-07, 5e-07)),
-        "gpt-5.6-cyber": frozenset((1.25e-06,)),
-        "gpt-5.6-luna": frozenset((2e-08, 1e-07)),
-        "gpt-5.6-sol": frozenset((4e-07, 5e-07)),
-        "gpt-5.6-terra": frozenset((2e-07, 2.5e-07)),
-        "gpt-6-astra": frozenset((1e-06,)),
-        "gpt-6-astra-healthcare": frozenset((1e-06,)),
-        "gpt-6-astra-law": frozenset((1e-06,)),
-        "gpt-6-cyber": frozenset((2e-06,)),
-        "gpt-6-luna": frozenset((1e-08,)),
-        "gpt-6-luna-healthcare": frozenset((1e-08,)),
-        "gpt-6-rosalind": frozenset((1e-06, 1.5e-06)),
-        "gpt-6-sol": frozenset((2e-07,)),
-        "gpt-6.1-sol": frozenset((1e-07,)),
-        "gpt-6.1-sol-healthcare": frozenset((1e-07,)),
-        "gpt-6.1-terra": frozenset((5e-08,)),
-        "gpt-6.1-terra-healthcare": frozenset((5e-08,)),
-        "gpt-6.2-astra": frozenset((4e-07,)),
-        "gpt-6.2-astra-healthcare": frozenset((4e-07,)),
-        "gpt-6.2-astra-law": frozenset((4e-07,)),
-        "gpt-6.2-cyber": frozenset((2e-06,)),
-        "gpt-6.2-sol": frozenset((1e-07,)),
-        "gpt-6.2-sol-healthcare": frozenset((1e-07,)),
-        "gpt-6.3-astra": frozenset((4e-07,)),
-        "gpt-6.3-astra-healthcare": frozenset((4e-07,)),
-        "gpt-6.3-astra-law": frozenset((4e-07,)),
-        "gpt-astra-latest": frozenset((4e-07, 1e-06)),
-        "gpt-daybreak-blue-latest": frozenset((4e-07, 5e-07)),
-        "gpt-daybreak-red-latest": frozenset((1.25e-06,)),
-        "gpt-luna-latest": frozenset((1e-08,)),
-        "gpt-sol-latest": frozenset((1e-07,)),
-        "gpt-terra-latest": frozenset((5e-08,)),
-        "groq/openai/gpt-oss-120b": frozenset((7.5e-08, 1.65e-07)),
-        "groq/openai/gpt-oss-20b": frozenset((3.75e-08, 9e-08)),
-        "groq/openai/gpt-oss-safeguard-20b": frozenset((3.7e-08, 3.75e-08, 9e-08)),
-        "in.anthropic.claude-haiku-5-5": frozenset((1.1e-08,)),
-        "in.openai.gpt-5.6-luna": frozenset((2.2e-08,)),
-        "in.openai.gpt-5.6-terra": frozenset((2.2e-07,)),
-        "jp.anthropic.claude-haiku-5-5": frozenset((1.1e-08,)),
-        "jp.anthropic.claude-sonnet-4-5-20250929-v1:0": frozenset((3.3e-07,)),
-        "jp.anthropic.claude-sonnet-5": frozenset((2.2e-07, 3.3e-07)),
-        "jp.anthropic.claude-sonnet-5-5": frozenset((1.1e-07, 2.2e-07)),
-        "meta/muse-ember-1.0": frozenset((4e-09,)),
-        "meta/muse-ember-1.1": frozenset((0.0, 2e-09)),
-        "minimax/MiniMax-M3": frozenset((6e-08, 1.2e-07)),
-        "minimax/minimax-latest": frozenset((6e-08,)),
-        "mistral/mistral-large-4": frozenset((6.8e-08, 7e-08, 1.4e-07)),
-        "mistral/mistral-large-4-0": frozenset((6.8e-08, 7e-08, 1.4e-07)),
-        "mistral/mistral-large-latest": frozenset((5e-08, 7e-08)),
-        "mistral/zai-glm-5-4": frozenset((1.4e-07, 1.8e-07)),
-        "moonshot/kimi-latest": frozenset((1.5e-07, 3e-07)),
-        "moonshotai.kimi-k3": frozenset((3e-07, 3.3e-07)),
-        "novita/deepseek/deepseek-v4-pro-0813": frozenset((4.4e-08, 1.3200000000000002e-07)),
-        "novita/mindai/macaron-v1-tall": frozenset((4.4e-08, 8e-08)),
-        "novita/mindai/macaron-v1-venti": frozenset((1.65e-07, 3e-07)),
-        "novita/xiaomimimo/mimo-v2-flash": frozenset((2e-08, 2.4e-08)),
-        "oci/xai.grok-4.20-0309-non-reasoning": frozenset((2e-07,)),
-        "oci/xai.grok-4.20-0309-reasoning": frozenset((2e-07,)),
-        "oci/xai.grok-4.20-non-reasoning": frozenset((2e-07,)),
-        "oci/xai.grok-4.20-reasoning": frozenset((2e-07,)),
-        "openai.gpt-6-luna": frozenset((1e-08,)),
-        "openai.gpt-6-sol": frozenset((2e-07,)),
-        "openai.gpt-6.2-astra": frozenset((4e-07,)),
-        "openai.gpt-6.2-sol": frozenset((1e-07,)),
-        "opencode_go/claude-haiku-5-5": frozenset((1e-08,)),
-        "opencode_go/gemini-4-argon": frozenset((1e-07, 2e-07)),
-        "opencode_go/gpt-5.6-luna": frozenset((2e-08,)),
-        "opencode_go/gpt-6-luna": frozenset((1e-08,)),
-        "opencode_go/grok-4.7": frozenset((5e-07,)),
-        "opencode_go/kimi-k3.1-pro": frozenset((2e-07, 2.0000000000000002e-07)),
-        "opencode_go/minimax-m3": frozenset((6e-08,)),
-        "opencode_go/qwen3.7-plus": frozenset((4e-08,)),
-        "openrouter/deepseek/deepseek-v4-flash": frozenset(
-            (
-                5.6e-09,
-                7.112e-09,
-                7.336e-09,
-                7.392e-09,
-                7.448e-09,
-                7.5e-09,
-                7.504e-09,
-                7.56e-09,
-                8.064e-09,
-                8.12e-09,
-                8.372e-09,
-                9.408e-09,
-                9.8e-09,
-                9.968e-09,
-                1.1088e-08,
-                1.1396e-08,
-                1.1704e-08,
-                1.5708e-08,
-                1.68e-08,
-                1.708e-08,
-                1.7108e-08,
-                1.7556e-08,
-                1.77212e-08,
-                1.79732e-08,
-                1.8e-08,
-                2.24e-08,
-                2.8e-08,
-                3e-08,
-            )
-        ),
-        "openrouter/deepseek/deepseek-v4-pro": frozenset(
-            (
-                1.74e-08,
-                2.39395e-08,
-                2.9e-08,
-                3.51915e-08,
-                3.828e-08,
-                6.525e-08,
-                7.0412e-08,
-                7.1659e-08,
-                7.337e-08,
-                7.36455e-08,
-                7.39355e-08,
-                7.4356e-08,
-                7.46315e-08,
-                7.50665e-08,
-                7.56175e-08,
-                7.59075e-08,
-                7.60525e-08,
-                7.6328e-08,
-                7.66035e-08,
-                7.68935e-08,
-                7.70385e-08,
-                7.7314e-08,
-                7.75895e-08,
-                7.78795e-08,
-                7.80245e-08,
-                7.83e-08,
-                7.85755e-08,
-                7.88655e-08,
-                7.90105e-08,
-                7.9025e-08,
-                7.9286e-08,
-                7.9431e-08,
-                7.9596e-08,
-                7.9605e-08,
-                1.35e-07,
-                2e-07,
-            )
-        ),
-        "openrouter/openai/gpt-6.2-astra": frozenset((4e-07,)),
-        "openrouter/openai/gpt-6.2-sol": frozenset((1e-07,)),
-        "perplexity/anthropic/claude-haiku-5-5": frozenset((1e-08,)),
-        "perplexity/anthropic/claude-sonnet-5-5": frozenset((1e-07, 2e-07)),
-        "perplexity/google/gemini-3.1-pro-preview": frozenset((2e-07,)),
-        "perplexity/google/gemini-4-argon": frozenset((1e-07, 2e-07)),
-        "perplexity/google/gemini-4-carbon": frozenset((1e-07, 2e-07)),
-        "perplexity/openai/gpt-5.5": frozenset((5e-07,)),
-        "perplexity/openai/gpt-5.6-luna": frozenset((2e-08,)),
-        "perplexity/openai/gpt-5.6-sol": frozenset((4e-07, 5e-07)),
-        "perplexity/openai/gpt-5.6-terra": frozenset((2e-07,)),
-        "perplexity/openai/gpt-6-astra": frozenset((1e-06,)),
-        "perplexity/openai/gpt-6-luna": frozenset((1e-08,)),
-        "perplexity/openai/gpt-6-sol": frozenset((2e-07,)),
-        "perplexity/openai/gpt-6.1-sol": frozenset((1e-07,)),
-        "perplexity/openai/gpt-6.1-terra": frozenset((5e-08,)),
-        "perplexity/openai/gpt-6.2-astra": frozenset((4e-07,)),
-        "perplexity/openai/gpt-6.2-sol": frozenset((1e-07,)),
-        "perplexity/xai/grok-4.5": frozenset((3e-07,)),
-        "perplexity/xai/grok-4.6": frozenset((5e-07,)),
-        "perplexity/xai/grok-4.7": frozenset((5e-07,)),
-        "perplexity_orchestrator/anthropic/claude-haiku-5-5": frozenset((1e-08,)),
-        "perplexity_orchestrator/openai/gpt-5.4": frozenset((2.5e-07,)),
-        "perplexity_orchestrator/openai/gpt-5.5": frozenset((5e-07,)),
-        "perplexity_orchestrator/openai/gpt-5.6-luna": frozenset((2e-08,)),
-        "perplexity_orchestrator/openai/gpt-5.6-sol": frozenset((4e-07, 5e-07)),
-        "perplexity_orchestrator/openai/gpt-5.6-terra": frozenset((2e-07,)),
-        "perplexity_orchestrator/openai/gpt-6-astra": frozenset((1e-06,)),
-        "perplexity_orchestrator/openai/gpt-6-luna": frozenset((1e-08,)),
-        "perplexity_orchestrator/openai/gpt-6-sol": frozenset((2e-07,)),
-        "perplexity_orchestrator/openai/gpt-6.1-sol": frozenset((1e-07,)),
-        "perplexity_orchestrator/openai/gpt-6.1-terra": frozenset((5e-08,)),
-        "perplexity_orchestrator/openai/gpt-6.2-astra": frozenset((4e-07,)),
-        "perplexity_orchestrator/openai/gpt-6.2-sol": frozenset((1e-07,)),
-        "perplexity_orchestrator/perplexity/glm-5.3-flash": frozenset((0.0, 3e-08)),
-        "perplexity_orchestrator/xai/grok-4.5": frozenset((3e-07,)),
-        "perplexity_orchestrator/xai/grok-4.6": frozenset((5e-07,)),
-        "perplexity_orchestrator/xai/grok-4.7": frozenset((5e-07,)),
-        "qwen_ai_platform/deepseek-v4-flash-0731": frozenset((4e-08, 4.24e-08)),
-        "qwen_ai_platform/glm-5.1": frozenset((2.6e-07,)),
-        "qwen_ai_platform/glm-5.2": frozenset((2.75e-07, 2.8e-07)),
-        "qwen_ai_platform/kimi-k2.7-code": frozenset((1.788e-07, 1.9e-07)),
-        "qwen_ai_platform/qwen3.7-max": frozenset((3.3e-07, 5e-07)),
-        "qwen_ai_platform/qwen3.8-omni-flash": frozenset((1.4e-08, 1.6e-08)),
-        "qwencloud/deepseek-v4-flash-0731": frozenset((4e-08, 4.4e-08)),
-        "refuseless/deepseek-v4.1-flash-abliterated": frozenset((3.5e-08, 4.5e-08)),
-        "refuseless/glm-5.3-abliterated": frozenset((1.5e-07, 2.5e-07)),
-        "refuseless/glm-5.3-flash-abliterated": frozenset((4e-08, 1.5e-07)),
-        "sail/moonshotai/Kimi-K3": frozenset((2e-07, 2.5e-07)),
-        "streamlake/minimax-m3": frozenset((1.2e-07,)),
-        "tencent/deepseek-v4-pro": frozenset((3.625e-09, 1.45e-07)),
-        "tencent/hy4": frozenset((2.1e-08, 4.2e-08)),
-        "tencent/hy4-preview": frozenset((2.1e-08, 4.2e-08)),
-        "tencent/minimax-m3": frozenset((6e-08,)),
-        "together_ai/Qwen/Qwen3.7-Max": frozenset((3e-07, 5e-07)),
-        "together_ai/Qwen/Qwen3.8-2.4T-A95B": frozenset((2.5e-07, 5e-07)),
-        "together_ai/Qwen/Qwen4-Max": frozenset((5.25e-08, 7.125e-08, 7.5e-08)),
-        "together_ai/glm-latest": frozenset((2.34e-07, 2.6e-07)),
-        "together_ai/moonshotai/Kimi-K3": frozenset((2.7e-07, 3e-07)),
-        "together_ai/zai-org/GLM-5.3": frozenset((2.34e-07, 2.6e-07)),
-        "us-gov.anthropic.claude-haiku-5-5": frozenset((1.2e-08,)),
-        "us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0": frozenset((3.3e-07, 3.6e-07)),
-        "us-gov.anthropic.claude-sonnet-5-5": frozenset((1.2e-07, 2.4e-07)),
-        "us-gov.openai.gpt-5.4": frozenset((3.3e-07, 3.375e-07)),
-        "us-gov.openai.gpt-5.6-luna": frozenset((2.64e-08, 2.7e-08)),
-        "us-gov.openai.gpt-5.6-terra": frozenset((2.64e-07, 2.7e-07)),
-        "us.amazon.nova-2-pro-preview-20251202-v1:0": frozenset((3.4375e-07, 5.46875e-07)),
-        "us.anthropic.claude-haiku-5-5": frozenset((1.1e-08,)),
-        "us.anthropic.claude-sonnet-4-20250514-v1:0": frozenset((3e-07,)),
-        "us.anthropic.claude-sonnet-4-5-20250929-v1:0": frozenset((3.3e-07,)),
-        "us.anthropic.claude-sonnet-5": frozenset((2.2e-07, 3.3e-07)),
-        "us.anthropic.claude-sonnet-5-5": frozenset((1.1e-07, 2.2e-07)),
-        "us.openai.gpt-5.4": frozenset((2.75e-07,)),
-        "us.openai.gpt-5.5": frozenset((5.5e-07,)),
-        "us.openai.gpt-5.6-luna": frozenset((2.2e-08,)),
-        "us.openai.gpt-5.6-sol": frozenset((4.4e-07, 5.5e-07)),
-        "us.openai.gpt-5.6-terra": frozenset((2.2e-07,)),
-        "us.openai.gpt-6-astra": frozenset((1.1e-06,)),
-        "us.openai.gpt-6-cyber": frozenset((2.2e-06,)),
-        "us.openai.gpt-6-luna": frozenset((1.1e-08,)),
-        "us.openai.gpt-6-sol": frozenset((2.2e-07,)),
-        "us.openai.gpt-6.1-sol": frozenset((1.1e-07,)),
-        "us.openai.gpt-6.1-terra": frozenset((5.5e-08,)),
-        "us.openai.gpt-6.2-astra": frozenset((4.4e-07,)),
-        "us.openai.gpt-6.2-cyber": frozenset((2.2e-06,)),
-        "us.openai.gpt-6.2-sol": frozenset((1.1e-07,)),
-        "us.openai.gpt-6.3-astra": frozenset((4.4e-07,)),
-        "us.openai.gpt-daybreak-blue-5.6-sol": frozenset((4.4e-07,)),
-        "us.openai.gpt-daybreak-blue-6-luna": frozenset((1.1e-08,)),
-        "us.openai.gpt-daybreak-blue-6-sol": frozenset((2.2e-07,)),
-        "vercel_ai_gateway/google/gemini-2.5-pro": frozenset((1.25e-07,)),
-        "vercel_ai_gateway/openai/gpt-6-luna-decisions": frozenset((1e-08,)),
-        "vertex_ai/claude-fable-latest": frozenset((2e-07, 2.5e-07)),
-        "vertex_ai/claude-haiku-5-5": frozenset((1e-08,)),
-        "vertex_ai/claude-haiku-5-5@default": frozenset((1e-08,)),
-        "vertex_ai/claude-haiku-latest": frozenset((1e-08,)),
-        "vertex_ai/claude-sonnet-4-5": frozenset((3e-07,)),
-        "vertex_ai/claude-sonnet-4-5@20250929": frozenset((3e-07,)),
-        "vertex_ai/claude-sonnet-5": frozenset((2e-07, 3e-07)),
-        "vertex_ai/claude-sonnet-5-5": frozenset((1e-07, 2e-07)),
-        "vertex_ai/claude-sonnet-5-5@default": frozenset((1e-07, 2e-07)),
-        "vertex_ai/claude-sonnet-5@default": frozenset((2e-07, 3e-07)),
-        "vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas": frozenset((0.0, 3e-08)),
-        "vertex_ai/gemini-3-pro-preview": frozenset((2e-07,)),
-        "vertex_ai/gemini-3.1-flash-lite": frozenset((2.5e-08, 4.5e-08)),
-        "vertex_ai/gemini-3.1-pro-preview": frozenset((2e-07,)),
-        "vertex_ai/gemini-3.1-pro-preview-customtools": frozenset((2e-07,)),
-        "vertex_ai/gemini-3.6-flash": frozenset((7.5e-08, 1.5e-07)),
-        "vertex_ai/gemini-4-argon": frozenset((1e-07, 2e-07)),
-        "vertex_ai/gemini-4-carbon": frozenset((1e-07, 2e-07)),
-        "vertex_ai/grok-latest": frozenset((5e-07,)),
-        "vertex_ai/meta/muse-ember-1.0": frozenset((4e-09,)),
-        "vertex_ai/xai/grok-4.20-non-reasoning": frozenset((2e-07,)),
-        "vertex_ai/xai/grok-4.20-reasoning": frozenset((2e-07,)),
-        "vertex_ai/xai/grok-4.3": frozenset((2e-07,)),
-        "vertex_ai/xai/grok-4.6": frozenset((5e-07,)),
-        "vertex_ai/xai/grok-4.7": frozenset((5e-07,)),
-        "wandb/deepseek-ai/DeepSeek-V4-Flash-0731": frozenset((1.5e-08, 5e-08, 7e-08)),
-        "wandb/deepseek-ai/DeepSeek-V4.1-Flash": frozenset((2e-09, 3e-08)),
-        "wandb/deepseek-ai/DeepSeek-V4.1-Flash-1017": frozenset((2e-09, 6e-09)),
-        "wandb/ibm-granite/granite-4.2-8b": frozenset((1.5e-08, 5e-08)),
-        "wandb/moonshotai/Kimi-K2.7-Code": frozenset((1.2e-07, 1.5e-07)),
-        "wandb/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B": frozenset((1e-07, 1.5e-07)),
-        "wandb/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B": frozenset((1e-08, 4e-08, 5e-08)),
-        "wandb/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B": frozenset((2e-08, 5e-08)),
-        "wandb/reflection/Beam-1.0-501B-A23B": frozenset((4e-08, 1e-07)),
-        "wandb/zai-org/GLM-5.3-Flash": frozenset((2e-08, 5e-08)),
-        "xai/grok-4.20": frozenset((2e-07,)),
-        "xai/grok-4.20-0309": frozenset((2e-07,)),
-        "xai/grok-4.20-0309-non-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-0309-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-beta": frozenset((2e-07,)),
-        "xai/grok-4.20-beta-0309": frozenset((2e-07,)),
-        "xai/grok-4.20-beta-0309-non-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-beta-0309-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-beta-latest": frozenset((2e-07,)),
-        "xai/grok-4.20-beta-latest-non-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-beta-latest-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-beta-non-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-beta-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-experimental-beta-0304": frozenset((2e-07,)),
-        "xai/grok-4.20-experimental-beta-0304-non-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-experimental-beta-0304-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-experimental-beta-latest": frozenset((2e-07,)),
-        "xai/grok-4.20-experimental-beta-non-reasoning-latest": frozenset((2e-07,)),
-        "xai/grok-4.20-experimental-beta-reasoning-latest": frozenset((2e-07,)),
-        "xai/grok-4.20-multi-agent": frozenset((2e-07,)),
-        "xai/grok-4.20-multi-agent-0309": frozenset((2e-07,)),
-        "xai/grok-4.20-multi-agent-beta-0309": frozenset((2e-07,)),
-        "xai/grok-4.20-multi-agent-beta-latest": frozenset((2e-07,)),
-        "xai/grok-4.20-multi-agent-experimental-beta-0304": frozenset((2e-07,)),
-        "xai/grok-4.20-multi-agent-experimental-beta-latest": frozenset((2e-07,)),
-        "xai/grok-4.20-multi-agent-latest": frozenset((2e-07,)),
-        "xai/grok-4.20-non-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-non-reasoning-gv2": frozenset((2e-07,)),
-        "xai/grok-4.20-non-reasoning-latest": frozenset((2e-07,)),
-        "xai/grok-4.20-reasoning": frozenset((2e-07,)),
-        "xai/grok-4.20-reasoning-gv2": frozenset((2e-07,)),
-        "xai/grok-4.20-reasoning-latest": frozenset((2e-07,)),
-        "xai/grok-4.3": frozenset((2e-07,)),
-        "xai/grok-4.3-latest": frozenset((2e-07,)),
-        "xai/grok-4.5": frozenset((3e-07, 5e-07)),
-        "xai/grok-4.5-latest": frozenset((3e-07, 5e-07)),
-        "xai/grok-4.6": frozenset((5e-07,)),
-        "xai/grok-4.6-latest": frozenset((5e-07,)),
-        "xai/grok-4.7": frozenset((5e-07,)),
-        "xai/grok-4.7-latest": frozenset((5e-07,)),
-        "xai/grok-build-0.1": frozenset((2e-07,)),
-        "xai/grok-build-latest": frozenset((3e-07,)),
-        "xai/grok-code-fast": frozenset((2e-08, 2e-07)),
-        "xai/grok-code-fast-1": frozenset((2e-08, 2e-07)),
-        "xai/grok-code-fast-1-0825": frozenset((2e-08, 2e-07)),
-        "xai/grok-latest": frozenset((5e-07,)),
-    }
+    {name: frozenset(price for _, price in pairs) for name, pairs in groupby(_PRICED_NAMES, key=lambda pair: pair[0])}
 )

@@ -595,6 +595,72 @@ def test_a_copy_of_a_long_context_names_price_still_matches_after_the_loaded_cos
     )
 
 
+def _moved_base_rate(new_rate: float) -> Callable[[Deployment], CatalogRow | None]:
+    def served(deployment: Deployment) -> CatalogRow | None:
+        row: Final = loaded_catalog_row(deployment)
+        return None if row is None else replace(row, entry=MappingProxyType({**row.entry, FLAT_FIELD: new_rate}))
+
+    return served
+
+
+def _flat_only_row_with_one_listed_price() -> tuple[str, float] | None:
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    flat_only: Final = (
+        (key, rate)
+        for key, entry in sorted(catalog.items())
+        if "/" in key
+        and _has_no_long_context_cache_read_rate(entry)
+        and isinstance(rate := entry.get(FLAT_FIELD), float)
+        and LISTED_SHORT_PROMPT_CACHE_READ_PRICES.get(key, frozenset()) <= frozenset((rate,))
+    )
+    return next(
+        ((key, rate) for key, rate in flat_only if (row := _resolved_row(key)) is not None and row.key == key), None
+    )
+
+
+def test_a_copy_of_a_flat_only_names_listed_price_is_named_once_the_served_cost_map_moves_its_base_rate() -> None:
+    found: Final = _flat_only_row_with_one_listed_price()
+    if found is None:
+        pytest.skip("no resolvable flat-only cost map row kept one short-prompt cache read price")
+    key, table_price = found
+    moved_rate: Final = table_price * 3
+
+    def copy_of(price: float, model_id: str) -> Deployment:
+        return Deployment(
+            model_name="flat-only-copy",
+            litellm_params=LiteLLM_Params(model=key, cache_read_input_token_cost=price),
+            model_info=ModelInfo(id=model_id, db_model=True),
+        )
+
+    named: Final = copied_cache_read_prices(
+        (copy_of(table_price, "dep-table-price"), copy_of(moved_rate, "dep-current-price")),
+        _moved_base_rate(moved_rate),
+        runtime_billed_prices,
+    )
+
+    assert tuple((copied.model_id, copied.source, copied.rates) for copied in named) == (
+        (
+            "dep-table-price",
+            "earlier_cost_map",
+            (CacheReadRate(kind="short_prompt", label=FLAT_FIELD, listed=moved_rate, still_billed=None),),
+        ),
+    )
+
+
+def test_a_copy_of_todays_price_on_a_flat_only_name_is_not_named() -> None:
+    found: Final = _flat_only_row_with_one_listed_price()
+    if found is None:
+        pytest.skip("no resolvable flat-only cost map row kept one short-prompt cache read price")
+    key, today = found
+    deployment: Final = Deployment(
+        model_name="flat-only-today",
+        litellm_params=LiteLLM_Params(model=key, cache_read_input_token_cost=today),
+        model_info=ModelInfo(id="dep-flat-today", db_model=True),
+    )
+
+    assert warn_on_copied_cache_read_prices((deployment,)) == ()
+
+
 def _resolved_row(model: str) -> CatalogRow | None:
     return loaded_catalog_row(
         Deployment(model_name=model, litellm_params=LiteLLM_Params(model=model), model_info=ModelInfo(id="dep-probe"))
@@ -754,7 +820,10 @@ def _listed_price_the_old_page_round_tripped() -> tuple[str, float] | None:
         (
             (key, price)
             for key, price in listed
-            if price * 1_000_000 / 1_000_000 != price and (row := _resolved_row(key)) is not None and row.key == key
+            if price * 1_000_000 / 1_000_000 != price
+            and (row := _resolved_row(key)) is not None
+            and row.key == key
+            and row.entry.get(FLAT_FIELD) != price
         ),
         None,
     )
@@ -763,18 +832,15 @@ def _listed_price_the_old_page_round_tripped() -> tuple[str, float] | None:
 def test_the_production_lookups_name_a_copy_the_old_page_round_tripped_through_per_million_display() -> None:
     found: Final = _listed_price_the_old_page_round_tripped()
     if found is None:
-        pytest.skip("no listed price changes in the per-million round trip")
+        pytest.skip("no earlier listed price changes in the per-million round trip")
     key, listed = found
     saved: Final = listed * 1_000_000 / 1_000_000
-    today: Final = GetModelCostMap.loaded_model_cost_map()[key][FLAT_FIELD]
     deployments: Final = _router_deployments((_db_entry("dep-round-trip", {"model": key, FLAT_FIELD: saved}),))
 
     named: Final = warn_on_copied_cache_read_prices(deployments)
 
     assert saved != listed
-    assert tuple((copied.cost_map_key, copied.source) for copied in named) == (
-        (key, "cost_map" if today == listed else "earlier_cost_map"),
-    )
+    assert tuple((copied.cost_map_key, copied.source) for copied in named) == ((key, "earlier_cost_map"),)
 
 
 def test_the_production_lookup_prices_through_model_info_pricing_provider() -> None:
