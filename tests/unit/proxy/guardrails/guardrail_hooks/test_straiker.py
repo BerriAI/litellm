@@ -2938,10 +2938,16 @@ def _straiker_params(**overrides: object) -> dict[str, object]:
     return {"guardrail": "straiker", "mode": "pre_call", "api_key": V3_KEY, **overrides}
 
 
-def _add_copy(registry: InMemoryGuardrailHandler, guardrail_id: str, name: str, **params: object) -> StraikerGuardrail:
+def _add_copy(
+    registry: InMemoryGuardrailHandler,
+    guardrail_id: str,
+    name: str,
+    source: Literal["db", "config"] = "config",
+    **params: object,
+) -> StraikerGuardrail:
     registry.initialize_guardrail(
         guardrail={"guardrail_id": guardrail_id, "guardrail_name": name, "litellm_params": _straiker_params(**params)},
-        source="db",
+        source=source,
     )
     copy: Final = registry.guardrail_id_to_custom_guardrail[guardrail_id]
     assert isinstance(copy, StraikerGuardrail)
@@ -3030,9 +3036,12 @@ _ALLOWING_AGENT: Final = {"custom_headers": {"x-s6r-agent": "chat-agent"}}
 
 
 def _edit_to_the_allowing_agent(registry: InMemoryGuardrailHandler, name: str) -> StraikerGuardrail:
-    registry.update_in_memory_guardrail(
-        "blocking",
-        {"guardrail_id": "blocking", "guardrail_name": name, "litellm_params": _straiker_params(**_ALLOWING_AGENT)},
+    registry.sync_guardrail_from_db(
+        guardrail={
+            "guardrail_id": "blocking",
+            "guardrail_name": name,
+            "litellm_params": _straiker_params(**_ALLOWING_AGENT),
+        },
     )
     edited: Final = registry.guardrail_id_to_custom_guardrail["blocking"]
     assert isinstance(edited, StraikerGuardrail)
@@ -3041,7 +3050,7 @@ def _edit_to_the_allowing_agent(registry: InMemoryGuardrailHandler, name: str) -
 
 def _delete_and_add_back_with_the_allowing_agent(registry: InMemoryGuardrailHandler, name: str) -> StraikerGuardrail:
     registry.delete_in_memory_guardrail("blocking")
-    return _add_copy(registry, "added-back", name, **_ALLOWING_AGENT)
+    return _add_copy(registry, "added-back", name, "db", **_ALLOWING_AGENT)
 
 
 @pytest.mark.parametrize(
@@ -3057,12 +3066,36 @@ async def test_v3_an_edited_or_re_added_guardrail_asks_straiker_again(
     conversation the old one blocked is scored again under the new ones, as before pooling."""
     name: Final = f"straiker-{uuid.uuid4().hex}"
     registry: Final = InMemoryGuardrailHandler()
-    blocking: Final = _add_copy(registry, "blocking", name)
+    blocking: Final = _add_copy(registry, "blocking", name, "db")
     straiker_post.side_effect = [_v3_mock(V3_GATEWAY_BLOCK), _v3_mock(V3_GATEWAY_ALLOW)]
 
     with pytest.raises(ModifyResponseException):
         await _send_attack(blocking)
     await _send_attack(rebuild(registry, name))
+
+    assert straiker_post.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("blocking_source", "other_source"),
+    [("db", "config"), ("config", "db")],
+    ids=["db_guardrail_blocked", "config_copy_blocked"],
+)
+@pytest.mark.asyncio
+async def test_v3_a_db_guardrail_named_like_a_config_pool_keeps_its_own_block_memory(
+    blocking_source: Literal["db", "config"], other_source: Literal["db", "config"], straiker_post: AsyncMock
+):
+    """A DB guardrail never joins the config pool that shares its name, so one's block is not remembered
+    for the other and the other still asks Straiker, as each guardrail did before pooling."""
+    name: Final = f"straiker-{uuid.uuid4().hex}"
+    registry: Final = InMemoryGuardrailHandler()
+    blocking: Final = _add_copy(registry, "blocking", name, blocking_source)
+    other: Final = _add_copy(registry, "other", name, other_source)
+    straiker_post.side_effect = [_v3_mock(V3_GATEWAY_BLOCK), _v3_mock(V3_GATEWAY_ALLOW)]
+
+    with pytest.raises(ModifyResponseException):
+        await _send_attack(blocking)
+    await _send_attack(other)
 
     assert straiker_post.await_count == 2
 

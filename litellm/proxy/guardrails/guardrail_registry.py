@@ -1169,6 +1169,8 @@ class InMemoryGuardrailHandler:
             sig: Final = inspect.signature(initializer)
             if "llm_router" in sig.parameters:
                 return _as_callback_tuple(initializer(litellm_params, guardrail, llm_router))
+            if "loaded_from" in sig.parameters:
+                return _as_callback_tuple(initializer(litellm_params, guardrail, loaded_from=source))
             return _as_callback_tuple(initializer(litellm_params, guardrail))
         if isinstance(guardrail_type, str) and "." in guardrail_type:
             if source == "db":

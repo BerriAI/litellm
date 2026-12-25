@@ -1126,6 +1126,7 @@ class StraikerGuardrail(CustomGuardrail):
                 callback._v3_blocked_turns
                 for callback in callbacks
                 if isinstance(callback, StraikerGuardrail)
+                and callback.pools_blocked_turns
                 and callback.guardrail_name == guardrail_name
                 and _checks_requests_before_the_call(callback.event_hook) == enforces_before_the_call
             ),
@@ -1155,6 +1156,7 @@ class StraikerGuardrail(CustomGuardrail):
         verbose: bool = False,
         async_handler: httpx.AsyncClient | None = None,
         blocked_turns: InMemoryCache | None = None,
+        pools_blocked_turns: bool = False,
         **kwargs: object,
     ) -> None:
         if not api_key:
@@ -1218,11 +1220,13 @@ class StraikerGuardrail(CustomGuardrail):
         # Blocked conversations by session, so a resend or a conversation grown past a blocked
         # turn is blocked again here: Straiker de-duplicates turns it has already scored per
         # session and answers a replay `allow`, whatever the original verdict was (measured
-        # 2026-09-20). The initializer hands a new copy the memory of a live copy of the same guardrail that
-        # also checks requests before the call (or also does not), since every copy used to run on each
-        # request, so any copy's block held for the whole pool, and a pooled copy that did not see the block
-        # would otherwise get that `allow`. A logging_only copy's block never refuses a request. Another
-        # process asks Straiker. An edit or a delete removes the old copy first, so the rebuilt one starts empty.
+        # 2026-09-20). The initializer hands a new config copy the memory of a live config copy of the same
+        # guardrail that also checks requests before the call (or also does not), since config copies form the
+        # load-balanced pool and every copy used to run on each request, so any copy's block held for the whole
+        # pool, and a pooled copy that did not see the block would otherwise get that `allow`. A DB guardrail
+        # never joins a pool, so it keeps its own memory. A logging_only copy's block never refuses a request.
+        # Another process asks Straiker.
+        self.pools_blocked_turns = pools_blocked_turns
         self._v3_blocked_turns = (
             blocked_turns
             if blocked_turns is not None
