@@ -51,9 +51,36 @@ _LAST_PEAK_MINUTE: Final = datetime(2026, 11, 24, 12, 59, tzinfo=timezone.utc)
 _FIRST_OFF_PEAK_MINUTE: Final = datetime(2026, 11, 24, 13, 0, tzinfo=timezone.utc)
 _LAST_OFF_PEAK_MINUTE: Final = datetime(2026, 11, 24, 23, 59, tzinfo=timezone.utc)
 _FIRST_PEAK_MINUTE: Final = datetime(2026, 11, 25, 0, 0, tzinfo=timezone.utc)
+# Huawei bills DeepSeek-V4.1-Flash-1214 peak on Mon-Fri 09:00-12:00 and 14:00-18:00 Beijing time
+# (01:00-04:00 and 06:00-10:00 UTC) and off-peak outside those windows and on Sat-Sun.
+# Read on 2026-12-25 from https://support.huaweicloud.com/intl/en-us/price-maas/price-maas-0002.html
+_WEEKDAY_PEAK_MINUTES: Final = (
+    datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc),
+    datetime(2026, 11, 24, 3, 59, tzinfo=timezone.utc),
+    datetime(2026, 11, 24, 6, 0, tzinfo=timezone.utc),
+    datetime(2026, 11, 24, 9, 59, tzinfo=timezone.utc),
+)
+_WEEKDAY_AND_WEEKEND_OFF_PEAK_MINUTES: Final = (
+    datetime(2026, 11, 24, 0, 59, tzinfo=timezone.utc),
+    datetime(2026, 11, 24, 4, 0, tzinfo=timezone.utc),
+    datetime(2026, 11, 24, 5, 59, tzinfo=timezone.utc),
+    datetime(2026, 11, 24, 10, 0, tzinfo=timezone.utc),
+    datetime(2026, 11, 28, 2, 0, tzinfo=timezone.utc),
+    datetime(2026, 11, 29, 7, 0, tzinfo=timezone.utc),
+)
 HUAWEI_MAAS_MODELS: Final = tuple(sorted(name for name in litellm.model_cost if name.startswith("huawei_maas/")))
-HUAWEI_MAAS_OFF_PEAK_MODELS: Final = tuple(
-    name for name in HUAWEI_MAAS_MODELS if "off_peak_pricing" in litellm.model_cost[name]
+HUAWEI_MAAS_PERIOD_ONE_MODELS: Final = tuple(
+    name for name in HUAWEI_MAAS_MODELS if "windows" not in litellm.model_cost[name].get("off_peak_pricing", {})
+)
+HUAWEI_MAAS_DAILY_OFF_PEAK_MODELS: Final = tuple(
+    name
+    for name in HUAWEI_MAAS_MODELS
+    if "off_peak_pricing" in litellm.model_cost[name] and "windows" not in litellm.model_cost[name]["off_peak_pricing"]
+)
+HUAWEI_MAAS_WINDOWED_OFF_PEAK_MODELS: Final = tuple(
+    name
+    for name in HUAWEI_MAAS_MODELS
+    if "off_peak_pricing" in litellm.model_cost[name] and "windows" in litellm.model_cost[name]["off_peak_pricing"]
 )
 
 
@@ -155,7 +182,7 @@ def test_huawei_maas_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPat
     assert api_base == _DEFAULT_API_BASE
 
 
-@pytest.mark.parametrize("model", HUAWEI_MAAS_MODELS)
+@pytest.mark.parametrize("model", HUAWEI_MAAS_PERIOD_ONE_MODELS)
 @pytest.mark.parametrize("moment", [_LAST_PEAK_MINUTE, _FIRST_PEAK_MINUTE], ids=["12:59", "00:00"])
 def test_huawei_maas_bills_the_listed_rate_in_period_one(model: str, moment: datetime):
     assert _cost_of_one_million_in_and_out_with_400k_cache_hits(model, moment) == pytest.approx(
@@ -163,9 +190,32 @@ def test_huawei_maas_bills_the_listed_rate_in_period_one(model: str, moment: dat
     )
 
 
-@pytest.mark.parametrize("model", HUAWEI_MAAS_OFF_PEAK_MODELS)
+@pytest.mark.parametrize("model", HUAWEI_MAAS_DAILY_OFF_PEAK_MODELS)
 @pytest.mark.parametrize("moment", [_FIRST_OFF_PEAK_MINUTE, _LAST_OFF_PEAK_MINUTE], ids=["13:00", "23:59"])
 def test_huawei_maas_bills_the_off_peak_rate_in_period_two(model: str, moment: datetime):
+    off_peak: Final = litellm.model_cost[model]["off_peak_pricing"]
+
+    assert _expected_cost(off_peak) < _expected_cost(litellm.model_cost[model])
+    assert _cost_of_one_million_in_and_out_with_400k_cache_hits(model, moment) == pytest.approx(
+        _expected_cost(off_peak)
+    )
+
+
+@pytest.mark.parametrize("model", HUAWEI_MAAS_WINDOWED_OFF_PEAK_MODELS)
+@pytest.mark.parametrize("moment", _WEEKDAY_PEAK_MINUTES, ids=["01:00", "03:59", "06:00", "09:59"])
+def test_huawei_maas_bills_the_listed_rate_during_weekday_peak_windows(model: str, moment: datetime):
+    assert _cost_of_one_million_in_and_out_with_400k_cache_hits(model, moment) == pytest.approx(
+        _expected_cost(litellm.model_cost[model])
+    )
+
+
+@pytest.mark.parametrize("model", HUAWEI_MAAS_WINDOWED_OFF_PEAK_MODELS)
+@pytest.mark.parametrize(
+    "moment",
+    _WEEKDAY_AND_WEEKEND_OFF_PEAK_MINUTES,
+    ids=["00:59", "04:00", "05:59", "10:00", "sat-02:00", "sun-07:00"],
+)
+def test_huawei_maas_bills_the_off_peak_rate_outside_weekday_peak_and_on_weekends(model: str, moment: datetime):
     off_peak: Final = litellm.model_cost[model]["off_peak_pricing"]
 
     assert _expected_cost(off_peak) < _expected_cost(litellm.model_cost[model])

@@ -2595,6 +2595,25 @@ async def test_a_rejected_lakera_key_on_one_deployment_still_gets_an_answer_from
 
 
 @pytest.mark.asyncio
+async def test_lakera_error_keeps_lakeras_body_for_callbacks_that_read_the_response() -> None:
+    guardrail: Final = LakeraAIGuardrail(api_key="test_key", guardrail_name="lakera-guard")
+    guardrail.async_handler = _rejected_key_handler(401)
+
+    with pytest.raises(BaseLLMException) as raised:
+        await guardrail.call_v2_guard(
+            messages=[{"role": "user", "content": "hello"}], request_data={"metadata": {}}, event_type="pre_call"
+        )
+
+    body: Final = raised.value.response.json()
+    assert body == {
+        "error": "ErrInvalidToken",
+        "message": "invalid authentication token",
+        "details": "",
+        "request_id": str(uuid.UUID(body["request_id"])),
+    }
+
+
+@pytest.mark.asyncio
 async def test_repeated_lakera_rejections_raise_the_same_message() -> None:
     guardrail: Final = LakeraAIGuardrail(api_key="test_key", guardrail_name="lakera-guard")
     guardrail.async_handler = _rejected_key_handler(401)

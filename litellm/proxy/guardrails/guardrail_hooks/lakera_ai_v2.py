@@ -504,17 +504,20 @@ class LakeraAIGuardrail(CustomGuardrail):
                 lakera_status if lakera_status in (401, 403, 408, 409, 429) or lakera_status >= 500 else 400
             )
             retry_after: Final = e.response.headers.get("retry-after")
+            error_response: Final = httpx.Response(
+                status_code,
+                content=e.response.content,
+                headers={"retry-after": retry_after} if retry_after else None,
+                request=httpx.Request("POST", e.request.url),
+            )
+            del error_response.headers["content-length"]
             raise BaseLLMException(
                 status_code=status_code,
                 message=(
                     f"Guardrail '{self.guardrail_name}' failed: "
                     f"Lakera returned {lakera_status}: {_lakera_error_reason(e.response)}"
                 ),
-                response=httpx.Response(
-                    status_code,
-                    headers={"retry-after": retry_after} if retry_after else None,
-                    request=httpx.Request("POST", e.request.url),
-                ),
+                response=error_response,
             ) from None
         finally:
             ####################################################
