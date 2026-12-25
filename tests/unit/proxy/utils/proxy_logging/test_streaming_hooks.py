@@ -861,9 +861,14 @@ def _refusing_after(chunks: int, error: Exception) -> CustomLogger:
     ],
     ids=["http_exception", "guardrail_raised"],
 )
+@pytest.mark.parametrize("margin", [0.0, 0.5], ids=["no_margin", "margin"])
+@pytest.mark.parametrize(
+    ("refused_after", "streamed_text"), [(1, ""), (3, "apple banana")], ids=["before_any_text", "after_two_deltas"]
+)
 async def test_responses_stream_refused_mid_stream_bills_the_text_the_provider_already_sent(
-    proxy_logging, make_user_api_key_auth, monkeypatch, refusal
+    proxy_logging, make_user_api_key_auth, monkeypatch, refusal, margin, refused_after, streamed_text
 ):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": margin} if margin else {})
     model: Final = "responses-model-refused-mid-stream"
     monkeypatch.setitem(
         litellm.model_cost,
@@ -893,7 +898,7 @@ async def test_responses_stream_refused_mid_stream_bills_the_text_the_provider_a
         async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
             failures.append(kwargs["standard_logging_object"])
 
-    monkeypatch.setattr(litellm, "callbacks", [_refusing_after(3, refusal)])
+    monkeypatch.setattr(litellm, "callbacks", [_refusing_after(refused_after, refusal)])
     logging_obj.dynamic_async_failure_callbacks = [_FailureRecorder()]
     proxy_logging.alert_types = []
     request_data: Final[dict[str, object]] = {"metadata": {}, "litellm_logging_obj": logging_obj}
@@ -915,10 +920,11 @@ async def test_responses_stream_refused_mid_stream_bills_the_text_the_provider_a
 
     assert len(failures) == 1, failures
     prompt_tokens: Final = litellm.token_counter(model=model, text="Name some fruit")
-    streamed_tokens: Final = litellm.token_counter(model=model, text="apple banana")
+    streamed_tokens: Final = litellm.token_counter(model=model, text=streamed_text) if streamed_text else 0
     assert failures[0]["prompt_tokens"] >= prompt_tokens
     assert failures[0]["completion_tokens"] == streamed_tokens
-    assert failures[0]["response_cost"] == pytest.approx(failures[0]["prompt_tokens"] * 0.001 + streamed_tokens * 0.01)
+    provider_cost: Final = failures[0]["prompt_tokens"] * 0.001 + streamed_tokens * 0.01
+    assert failures[0]["response_cost"] == pytest.approx(provider_cost * (1 + margin))
 
 
 @pytest.mark.asyncio

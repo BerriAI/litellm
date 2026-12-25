@@ -224,6 +224,7 @@ from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_al
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
     attribute_or_none,
     coerce_token_limit,
     get_or_create_metadata_bucket,
@@ -7078,7 +7079,8 @@ class ProxyLogging:
                 model=cut_off.response.model,
                 usage=ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage),
                 service_tier=served_tier if isinstance(served_tier, str) else None,
-            )
+            ),
+            bill=usage.cost if UPSTREAM_USAGE_COST in cut_off.response.hidden_params else None,
         )
 
     @staticmethod

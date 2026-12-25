@@ -1377,7 +1377,8 @@ class BaseResponsesAPIStreamingIterator:
         the same shape the success handler assembles for a natural end of stream.
         Its response is the response.created payload (it carries the served
         service_tier) plus the text, tool arguments and web searches relayed so far, with counted
-        usage since the provider never sent any. None when nothing was relayed yet,
+        usage since the provider never sent any. A stream a guardrail refused before any
+        output still bills its prompt. Otherwise None when nothing was relayed yet,
         the stream already reached its terminal event and billed itself, or its failure
         log already billed the relayed output. A response the provider failed while the
         stream was read on has no failure log, so it is billed here, with the usage the
@@ -1387,7 +1388,9 @@ class BaseResponsesAPIStreamingIterator:
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not (self._relayed_billable_output or self._relayed_web_search_calls):
+        if reported is None and not (
+            self._relayed_billable_output or self._relayed_web_search_calls or self.logging_obj.stream_success_refused
+        ):
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
