@@ -2,7 +2,7 @@ import asyncio
 import base64
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from queue import SimpleQueue
 from typing import Final
 from uuid import uuid4
@@ -15,6 +15,7 @@ from fastapi import Request, Response
 from fastapi.testclient import TestClient
 
 import litellm
+from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -22,11 +23,14 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
+from litellm.proxy.hooks.parallel_request_limiter_v3_native import native_parallel_request_limiter
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     _encode_interaction_response,
     _resolve_interactions_input_routing,
     passthrough_endpoint_router,
 )
+from litellm.proxy.utils import InternalUsageCache
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY
 from litellm.types.utils import CredentialItem
 
@@ -172,6 +176,33 @@ def test_alias_is_charged_to_the_requested_group(
     assert recorder.groups.get(timeout=5) == "named-model"
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("limit", ["model_rpm_limit", "model_tpm_limit"])
+def test_alias_limit_applies_before_translating_the_vertex_model(
+    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, wrapped: bool, limit: str
+) -> None:
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, models=["named-model"], metadata={limit: {"named-model": 1}})
+
+    limiter: Final = ParallelRequestLimiterHook(
+        internal_usage_cache=InternalUsageCache(DualCache()),
+        time_provider=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    monkeypatch.setitem(proxy_server.proxy_logging_obj.proxy_hook_mapping, "parallel_request_limiter", limiter)
+    monkeypatch.setattr(litellm, "callbacks", [native_parallel_request_limiter(limiter)])
+    monkeypatch.setattr(proxy_server, "master_key", uuid4().hex)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
+    upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": _RAW, "status": "completed"})
+    headers: Final = {"x-litellm-api-key": uuid4().hex}
+    body: Final = {"model": "named-model", "input": "a red balloon"}
+    first: Final = proxy.post(_SHORT, json={"custom_body": body} if wrapped else body, headers=headers)
+    second: Final = proxy.post(_SHORT, json=body if wrapped else {"custom_body": body}, headers=headers)
+    assert first.status_code == 200, first.text
+    assert second.status_code == 429, second.text
+    assert upstream.call_count == 1
+    assert json.loads(upstream.calls.last.request.content)["model"] == _MODEL
+
+
 class _ChangeModel(CustomLogger):
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: Mapping[str, object], call_type: str
@@ -181,20 +212,27 @@ class _ChangeModel(CustomLogger):
 
 @pytest.mark.parametrize(
     ("allowed", "change_model", "expected"),
-    [("named-model", False, 200), (_MODEL, False, 403), ("named-model", True, 403)],
+    [
+        (("named-model",), False, 200),
+        ((_MODEL,), False, 403),
+        (("named-model",), True, 403),
+        (("named-model", "unrelated"), True, 200),
+    ],
 )
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_customer_access_uses_the_requested_group_and_rechecks_hook_changes(
     proxy: TestClient,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
-    allowed: str,
+    allowed: tuple[str, ...],
     change_model: bool,
     expected: int,
     wrapped: bool,
 ) -> None:
     async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
-        return UserAPIKeyAuth(api_key=api_key, models=["named-model"]).with_customer_model_scopes(((allowed,),))
+        return UserAPIKeyAuth(api_key=api_key, models=["named-model", "unrelated"]).with_customer_model_scopes(
+            (allowed,)
+        )
 
     monkeypatch.setattr(proxy_server, "master_key", uuid4().hex)
     monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
@@ -207,7 +245,7 @@ def test_customer_access_uses_the_requested_group_and_rechecks_hook_changes(
     )
     assert response.status_code == expected, response.text
     if expected == 200:
-        assert json.loads(upstream.calls.last.request.content)["model"] == _MODEL
+        assert json.loads(upstream.calls.last.request.content)["model"] == ("unrelated" if change_model else _MODEL)
     else:
         assert not upstream.called
 

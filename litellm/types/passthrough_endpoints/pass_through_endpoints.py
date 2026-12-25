@@ -12,7 +12,6 @@ from litellm.types.llms.base import LiteLLMPydanticObjectBase
 # Request.state key for programmatic pass-through callers (e.g. Bedrock proxy) that attach
 # JSON without a FastAPI `custom_body` parameter (which would consume the HTTP body).
 LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY: Final = "litellm_pass_through_custom_body"
-LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY: Final = "litellm_pass_through_requested_model"
 
 # Request.state key for programmatic pass-through callers that must preserve an
 # exact byte/string body, such as AWS SigV4-signed requests.

@@ -27,9 +27,17 @@ class InteractionRoute:
     pinned: bool = False
     credentials: VertexPassThroughCredentials | None = field(default=None, repr=False)
     deployment: VertexDeploymentMetadata | None = field(default=None, repr=False)
+    upstream_model: str | None = None
 
     def accepts_credentials(self, project: str | None, location: str | None) -> bool:
         return not self.pinned or (project in (None, self.project) and location in (None, self.location))
+
+    def upstream_body(self, body: InteractionBody | None) -> InteractionBody | None:
+        if self.upstream_model is None or self.body is None or body is None:
+            return body
+        if body.get("model") != self.body.get("model"):
+            return body
+        return {**body, "model": self.upstream_model}
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,13 +145,12 @@ async def resolve_interaction_route(
     )
     if deployment is None:
         return route
-    payload: Final = {**forwarded, "model": deployment.model}
     credentials: Final = deployment.credentials
     if not route.accepts_credentials(credentials.vertex_project, credentials.vertex_location):
-        return replace(route, body=payload)
+        return replace(route, upstream_model=deployment.model)
     return replace(
         route,
-        body=payload,
+        upstream_model=deployment.model,
         project=credentials.vertex_project,
         location=credentials.vertex_location,
         credentials=credentials,
