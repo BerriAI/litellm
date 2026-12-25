@@ -269,6 +269,46 @@ class ProxyRefusingScriptsAcrossShards(OneEndpointShardedRedis):
     refusal = "ERR keys of a script must live on one server behind this proxy"
 
 
+class RefusesOneScript(RedisCache):
+    """Answers the first script with an error reply, as Redis does while it is out of memory, then serves as usual."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.refused = False
+        self.keys_per_script: list[int] = []
+
+    def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        self.keys_per_script.append(len(keys))
+        if not self.refused:
+            self.refused = True
+            raise ResponseError("OOM command not allowed when used memory > 'maxmemory'.")
+        return super().run_sync_script(script, keys, args)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_a_passing_error_reply_splits_picks_only_until_the_store_tries_one_call_again(
+    redis_server: OwnedRedis,
+) -> None:
+    redis: Final = RefusesOneScript(host=redis_server.host, port=redis_server.port)
+    clock: Final = _Clock()
+    picks: Final = RedisPicks(redis, rejoin_after=60.0, clock=clock)
+    counters: Final = _counters("ab")
+
+    picks.pick(_IDLE, counters, "")
+    picks.pick(_IDLE, counters, "")
+    clock.now = 61.0
+    picks.pick(_IDLE, counters, "")
+
+    assert redis.keys_per_script == [4, 2, 2, 4]
+
+
 def _worker(redis: RedisCache) -> LeastBusyLoggingHandler:
     return LeastBusyLoggingHandler(router_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis))
 

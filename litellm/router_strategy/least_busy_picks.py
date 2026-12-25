@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from itertools import chain
 from typing import Final, NamedTuple, Protocol, TypeVar
@@ -171,26 +172,38 @@ def _at_least_counted(candidates: Sequence[Candidate], counts: Sequence[int | No
 class RedisPicks:
     """``SharedPicks`` in one Lua call over the deployments' picks and their in-flight counters. A server whose
     keys sit in several slots refuses that call: Redis Cluster always, and a sharded database behind one endpoint
-    or a Redis proxy answers it with an error, after which this store splits as well. Split, it reads the
-    counters first so only the reservation step stays atomic, and a started pick lingers ``started_grace_ms``
-    past its count, since a pick may have read the counters before that count and the picks after it."""
+    or a Redis proxy answers it with an error, after which this store splits for ``rejoin_after`` seconds before
+    it tries the one call again, since a passing error such as OOM refuses it too. Split, it reads the counters
+    first so only the reservation step stays atomic, and a started pick lingers ``started_grace_ms`` past its
+    count, since a pick may have read the counters before that count and the picks after it."""
 
-    __slots__ = ("_split", "redis", "started_grace_ms", "ttl_ms")
+    __slots__ = ("_clock", "_cluster", "_joined_from", "redis", "rejoin_after", "started_grace_ms", "ttl_ms")
 
     def __init__(
         self,
         redis: RedisCache,
         ttl_ms: int = int(SELECTION_RESERVATION_TTL_SECONDS * 1000),
         started_grace_ms: int = 500,
+        rejoin_after: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.redis: Final = redis
         self.ttl_ms: Final = ttl_ms
         self.started_grace_ms: Final = started_grace_ms
-        self._split = isinstance(redis, RedisClusterCache)
+        self.rejoin_after: Final = rejoin_after
+        self._clock: Final = clock
+        self._cluster: Final = isinstance(redis, RedisClusterCache)
+        self._joined_from = 0.0
+
+    def _joins(self) -> bool:
+        return not self._cluster and self._clock() >= self._joined_from
+
+    def _split_for_a_while(self) -> None:
+        self._joined_from = self._clock() + self.rejoin_after
 
     def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
         picks: Final = _picks_keys([candidate.deployment_id for candidate in candidates])
-        if not self._split:
+        if self._joins():
             joined: Final = outcome(
                 functools.partial(
                     self.redis.run_sync_script,
@@ -201,7 +214,7 @@ class RedisPicks:
             )
             if not _refused_across_slots(joined):
                 return _picked_index(_answer(joined), candidates)
-            self._split = True
+            self._split_for_a_while()
         counted: Final = _at_least_counted(candidates, self.redis.batch_get_counts(list(counter_keys)))
         return _picked_index(
             self.redis.run_sync_script(_PICK_SCRIPT, picks, _script_args(counted, token, self.ttl_ms)), candidates
@@ -210,26 +223,26 @@ class RedisPicks:
     async def async_pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
         script: Final = self.redis.async_register_script(_PICK_SCRIPT)
         picks: Final = _picks_keys([candidate.deployment_id for candidate in candidates])
-        if not self._split:
+        if self._joins():
             joined: Final = await async_outcome(
                 script((*picks, *counter_keys), _script_args(candidates, token, self.ttl_ms))
             )
             if not _refused_across_slots(joined):
                 return _picked_index(_answer(joined), candidates)
-            self._split = True
+            self._split_for_a_while()
         counted: Final = _at_least_counted(candidates, await self.redis.async_batch_get_counts(list(counter_keys)))
         return _picked_index(await script(picks, _script_args(counted, token, self.ttl_ms)), candidates)
 
     def start(self, deployment_id: str, token: str, counter_key: str, counter_ttl: int) -> None:
         picks: Final = picks_key(deployment_id)
-        if not self._split:
+        if self._joins():
             joined: Final = outcome(
                 functools.partial(self.redis.run_sync_script, _START_SCRIPT, (counter_key, picks), (counter_ttl, token))
             )
             if not _refused_across_slots(joined):
                 _answer(joined)
                 return
-            self._split = True
+            self._split_for_a_while()
         self.redis.increment_with_floor(counter_key, 1, counter_ttl)
         if in_event_loop():
             release_in_background(self._async_linger(picks, token))
