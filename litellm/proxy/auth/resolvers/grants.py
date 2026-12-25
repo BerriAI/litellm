@@ -269,26 +269,25 @@ class GrantResolver:
             return UserGone(user_id=lookup.user_id or "")
         except Exception as error:
             return LookupDegraded(error=error)
-        try:
-            membership: Final = await self._membership_of(effective_user_id, team_id)
-        except UserNotFoundError:
-            return UserGone(user_id=lookup.user_id or "")
-        except Exception as error:
-            return LookupDegraded(error=error, user_object=user_object)
-        if team_id is None:
-            return ResolvedGrants(user_object, None, membership, effective_user_id)
-        if user_object is not None and team_id not in user_object.teams:
+        if team_id is not None and user_object is not None and team_id not in user_object.teams:
             return NotAMember(user_id=user_object.user_id, team_id=team_id)
         try:
-            team_object: Final = await self._load_team(
-                team_id=team_id,
-                prisma_client=self._prisma,
-                user_api_key_cache=self._cache,
-                parent_otel_span=self._parent_otel_span,
-                proxy_logging_obj=self._proxy_logging_obj,
+            membership: Final = await self._membership_of(effective_user_id, team_id)
+            team_object: Final = (
+                None
+                if team_id is None
+                else await self._load_team(
+                    team_id=team_id,
+                    prisma_client=self._prisma,
+                    user_api_key_cache=self._cache,
+                    parent_otel_span=self._parent_otel_span,
+                    proxy_logging_obj=self._proxy_logging_obj,
+                )
             )
+        except UserNotFoundError:
+            return UserGone(user_id=lookup.user_id or "")
         except TeamNotFoundError:
-            return TeamGone(team_id=team_id)
+            return TeamGone(team_id=team_id or "")
         except Exception as error:
             return LookupDegraded(error=error, user_object=user_object)
         return ResolvedGrants(user_object, team_object, membership, effective_user_id)
