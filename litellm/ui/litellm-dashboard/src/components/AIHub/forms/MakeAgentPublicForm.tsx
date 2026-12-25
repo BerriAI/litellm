@@ -35,11 +35,13 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
   const [currentStep, setCurrentStep] = useState(0);
   const { getValues, setValue, watch } = useZodForm(makeAgentPublicSchema, { defaultValues: { agentIds: [] } });
   const selectedAgents = new Set(watch("agentIds"));
+  const [preselectedAgents, setPreselectedAgents] = useState<ReadonlySet<string>>(new Set());
   const [loading, setLoading] = useState(false);
 
   const handleClose = () => {
     setCurrentStep(0);
     setValue("agentIds", []);
+    setPreselectedAgents(new Set());
     onClose();
   };
 
@@ -87,6 +89,7 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
         .map((agent) => agent.agent_id || agent.name);
 
       setValue("agentIds", Array.from(new Set(alreadyPublicAgents)));
+      setPreselectedAgents(new Set(alreadyPublicAgents));
     }
   }, [visible, agentHubData, setValue]);
 
@@ -102,7 +105,7 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
       const { agent_ids: agentIdsToMakePublic } = toAgentPublicationRequest(result.data);
 
       // Make batch API call for all agents
-      await makeAgentsPublicCall(accessToken, agentIdsToMakePublic);
+      await makeAgentsPublicCall(accessToken, agentIdsToMakePublic, Array.from(preselectedAgents));
 
       toast.success(t("aiHub.makeAgentPublic.success", { total: agentIdsToMakePublic.length }));
       handleClose();

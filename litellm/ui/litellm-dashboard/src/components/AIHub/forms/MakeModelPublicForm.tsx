@@ -53,12 +53,14 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
   const [currentStep, setCurrentStep] = useState(0);
   const { getValues, setValue, watch } = useZodForm(makeModelPublicSchema, { defaultValues: { modelGroups: [] } });
   const selectedModels = new Set(watch("modelGroups"));
+  const [preselectedModels, setPreselectedModels] = useState<ReadonlySet<string>>(new Set());
   const [filteredData, setFilteredData] = useState<ModelGroupInfo[]>([]);
   const [loading, setLoading] = useState(false);
 
   const handleClose = () => {
     setCurrentStep(0);
     setValue("modelGroups", []);
+    setPreselectedModels(new Set());
     setFilteredData([]);
     onClose();
   };
@@ -114,6 +116,7 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
         .map((model) => model.model_group);
 
       setValue("modelGroups", Array.from(new Set(alreadyPublicModels)));
+      setPreselectedModels(new Set(alreadyPublicModels));
     }
   }, [visible, modelHubData, setValue]);
 
@@ -127,7 +130,7 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
     setLoading(true);
     try {
       const { model_groups: modelGroupsToMakePublic } = toModelPublicationRequest(result.data);
-      await makeModelGroupPublic(accessToken, modelGroupsToMakePublic);
+      await makeModelGroupPublic(accessToken, modelGroupsToMakePublic, Array.from(preselectedModels));
 
       toast.success(t("aiHub.makeModelPublic.success", { total: modelGroupsToMakePublic.length }));
       handleClose();

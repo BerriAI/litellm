@@ -55,7 +55,9 @@ test.describe("AI Hub (internal admin view)", () => {
         timeout: 15_000,
       });
       await expect(modal).toBeHidden();
-      expect(bodies).toEqual([{ model_groups: catalog.map((model) => model.model_group) }]);
+      expect(bodies).toEqual([
+        { model_groups: catalog.map((model) => model.model_group), previous_model_groups: original },
+      ]);
     } finally {
       const restored = await request.post(endpoint, {
         headers: { Authorization: `Bearer ${masterKey()}` },

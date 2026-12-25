@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
+from tests.unit.proxy.fake_config_table import section_locked_transactions
 
 import litellm.proxy
 import litellm.proxy.proxy_server
@@ -3477,10 +3478,14 @@ async def test_update_config_success_callback_normalization(monkeypatch):
             self.db.litellm_config.find_first = AsyncMock(side_effect=fake_find_first)
             self.db.litellm_config.upsert = AsyncMock(side_effect=fake_upsert)
             self.writer_db = self.db
+            self.tx = section_locked_transactions(self.db.litellm_config)
 
     monkeypatch.setattr(proxy_server, "prisma_client", MockPrisma())
 
     class MockProxyConfig:
+        def __init__(self):
+            self.rewrite_config_section = proxy_server.ProxyConfig().rewrite_config_section
+
         async def add_deployment(self, prisma_client=None, proxy_logging_obj=None):  # noqa: F811  # pytest fixture, not a redefinition
             return None
 
