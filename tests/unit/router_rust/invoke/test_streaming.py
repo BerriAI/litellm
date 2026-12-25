@@ -1651,12 +1651,12 @@ def test_a_sync_chat_stream_that_stopped_for_a_human_past_its_first_output_deadl
     upstream, connection = socket.socketpair()
     with upstream, connection, _provider_client_over(connection) as provider_client:
         attempt: Final = _chat_attempt(stream_attempt)
-        deadline: Final = _deadline_in(stream_attempt, 0.2)
+        deadline: Final = _deadline_in(stream_attempt, 2)
 
         def logged_in_lines() -> Iterator[ModelResponseStream]:
             if not can_block_current_thread():
                 raise _NeedsAHuman
-            _ = wait_for_a_human(lambda: time.sleep(0.6))
+            _ = wait_for_a_human(lambda: time.sleep(max(0.0, deadline.due.at - time.monotonic()) + 0.1))
             return _provider_lines(provider_client, reads_first_line=False)
 
         def call() -> CustomStreamWrapper:

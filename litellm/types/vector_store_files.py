@@ -13,11 +13,6 @@ class VectorStoreFileStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
-class VectorStoreFileChunkingStrategyType(str, Enum):
-    AUTO = "auto"
-    STATIC = "static"
-
-
 class VectorStoreFileStaticChunkingConfig(TypedDict, total=False):
     max_chunk_size_tokens: int
     chunk_overlap_tokens: int

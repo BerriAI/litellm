@@ -38,6 +38,7 @@ from litellm.constants import (
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
     URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
+    WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.runtime import (
@@ -205,7 +206,6 @@ from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_ver
 from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     FIXED_MODEL_WEBSOCKET_SCOPE_KEY,
-    WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX,
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_fixed_model_websocket,
     realtime_request_body,
@@ -1847,9 +1847,9 @@ def _reject_disallowed_iap_origin(request: Request, settings: Mapping[str, objec
 def _websocket_subprotocol_api_key(protocols: str) -> str | None:
     return next(
         (
-            protocol.removeprefix(WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX)
+            protocol.removeprefix(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
             for protocol in map(str.strip, protocols.split(","))
-            if protocol.startswith(WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX)
+            if protocol.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
         ),
         None,
     )
