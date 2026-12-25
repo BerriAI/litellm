@@ -330,9 +330,13 @@ class MockDB:
         ):
             raise RuntimeError("daily end user spend is unreadable")
         return [
-            {"user_id": user_id, "budget_id": min(tiers)}
+            {
+                "user_id": user_id,
+                "budget_id": min(closing) if closing else None,
+            }
             for user_id in user_ids
-            if (tiers := [tier for tier in self.key_tiers_spent_through.get(user_id, []) if tier in closing_tiers])
+            if (tiers := self.key_tiers_spent_through.get(user_id, []))
+            and ((closing := [tier for tier in tiers if tier in closing_tiers]) or "FILTER (" in query)
         ]
 
     def batch_(self):
@@ -807,8 +811,8 @@ def test_an_expiring_proxy_wide_default_tier_resets_every_unlinked_customer(
 
 @pytest.mark.parametrize(
     "proxy_default, key_default_tiers",
-    [("other-tier", ["key-tier"]), (None, [])],
-    ids=["different-proxy-wide-default", "no-key-names-the-tier"],
+    [(None, [])],
+    ids=["no-key-names-the-tier"],
 )
 def test_an_expiring_tier_leaves_unlinked_customers_alone(
     reset_budget_job,
@@ -872,6 +876,92 @@ def test_unlinked_customers_ride_the_same_key_default_tier_whatever_order_the_ti
     assert [write["where"]["spend"] for write in _enduser_writes(mock_prisma_client)] == [
         {"gt": 0, "lte": 10.0},
         {"gt": 10.0},
+    ]
+
+
+def test_key_default_tier_resets_its_customers_even_when_proxy_wide_default_is_set(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", "proxy-tier")
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    mock_prisma_client.db.key_default_tiers = ["key-tier"]
+    mock_prisma_client.db.key_tiers_spent_through = {"customer-on-key": ["key-tier"]}
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [
+            _unlinked_enduser("customer-on-key"),
+            _unlinked_enduser("customer-on-proxy"),
+        ]
+    )
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert _enduser_writes(mock_prisma_client) == [
+        {
+            "table": "enduser",
+            "op": "update_many",
+            "where": {"user_id": {"in": ["customer-on-key"]}, "spend": {"gt": 0}},
+            "data": {"spend": 0},
+        }
+    ]
+
+
+def test_proxy_wide_default_close_skips_customers_governed_by_a_key_default_tier(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", "proxy-tier")
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="proxy-tier", budget_duration="1d")]
+    mock_prisma_client.db.key_default_tiers = ["key-tier"]
+    mock_prisma_client.db.key_tiers_spent_through = {"customer-on-key": ["key-tier"]}
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [
+            _unlinked_enduser("customer-on-key"),
+            _unlinked_enduser("customer-on-proxy"),
+            types.SimpleNamespace(user_id="customer-explicit", budget_id="proxy-tier", spend=5.0),
+        ]
+    )
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert _enduser_writes(mock_prisma_client) == [
+        {
+            "table": "enduser",
+            "op": "update_many",
+            "where": {"user_id": {"in": ["customer-explicit", "customer-on-proxy"]}, "spend": {"gt": 0}},
+            "data": {"spend": 0},
+        }
+    ]
+
+
+def test_key_default_and_explicit_tiers_take_precedence_over_proxy_default_when_all_close(
+    rollover_enabled, reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", "alpha-proxy")
+    mock_prisma_client.data["budget"] = [
+        _budget_row(budget_id="alpha-proxy", budget_duration="1d", max_budget=10.0),
+        _budget_row(budget_id="beta-key", budget_duration="1d", max_budget=20.0),
+        _budget_row(budget_id="explicit-tier", budget_duration="1d", max_budget=30.0),
+    ]
+    mock_prisma_client.db.key_default_tiers = ["beta-key"]
+    mock_prisma_client.db.key_tiers_spent_through = {"customer-on-key": ["beta-key"]}
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [
+            _unlinked_enduser("customer-on-key"),
+            _unlinked_enduser("customer-on-proxy"),
+            types.SimpleNamespace(user_id="customer-explicit", budget_id="explicit-tier", spend=50.0),
+        ]
+    )
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert [
+        (write["where"]["user_id"]["in"], write["where"]["spend"]) for write in _enduser_writes(mock_prisma_client)
+    ] == [
+        (["customer-explicit"], {"gt": 0, "lte": 30.0}),
+        (["customer-explicit"], {"gt": 30.0}),
+        (["customer-on-key"], {"gt": 0, "lte": 20.0}),
+        (["customer-on-key"], {"gt": 20.0}),
+        (["customer-on-proxy"], {"gt": 0, "lte": 10.0}),
+        (["customer-on-proxy"], {"gt": 10.0}),
     ]
 
 
