@@ -9,16 +9,18 @@ not be deleted.
 """
 
 
-import pytest
-
-
+from collections.abc import Mapping, Sequence
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from litellm.proxy._types import (
     LiteLLM_VerificationToken,
     LitellmUserRoles,
 )
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.key_management_endpoints import (
     delete_verification_tokens,
 )
@@ -71,9 +73,9 @@ def _regular_user(user_id: str = "user-123") -> UserAPIKeyAuth:
     )
 
 
-def _mock_prisma(keys, deleted_tokens):
+def _mock_prisma(keys: Sequence[LiteLLM_VerificationToken], deleted_tokens: object) -> AsyncMock:
     """Return a minimal mock prisma_client for a given set of found keys and deleted tokens."""
-    mock = AsyncMock()
+    mock: Final = AsyncMock()
     mock.db.litellm_verificationtoken.find_many = AsyncMock(return_value=keys)
     mock.delete_data = AsyncMock(return_value=deleted_tokens)
     mock.db.litellm_deletedverificationtoken.create_many = AsyncMock()
@@ -260,3 +262,75 @@ async def test_delete_tokens_admin_partial_db_failure_returns_failed_tokens(
         "hashed-token-2" in result["failed_tokens"]
     ), "token-2 was not deleted by the DB and must appear in failed_tokens for admins too"
     assert "hashed-token-1" in result["deleted_keys"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("found", "db_result", "deleted", "failed"),
+    [
+        (("one", "two"), {"deleted_keys": 2}, ["one", "two"], []),
+        (("two",), {"deleted_keys": 1}, ["two"], ["one"]),
+        (("one", "two"), {"deleted_keys": 1}, ["two"], ["one"]),
+        (("one", "two"), {"deleted_keys": ["two"]}, ["two"], ["one"]),
+        (("one", "two"), {"deleted_keys": -1}, [], ["one", "two"]),
+    ],
+    ids=["full-count", "missing-row", "partial-count", "explicit-tokens", "negative-count"],
+)
+async def test_admin_delete_reports_only_deleted_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    found: Sequence[str],
+    db_result: Mapping[str, object],
+    deleted: Sequence[str],
+    failed: Sequence[str],
+) -> None:
+    rows: Final = [_make_token(token) for token in found]
+    prisma: Final = _mock_prisma(keys=rows, deleted_tokens=db_result)
+    prisma.db.litellm_verificationtoken.find_many.side_effect = (rows, [rows[0]])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    result, deleted_rows = await delete_verification_tokens(
+        tokens=["one", "two"], user_api_key_cache=UserApiKeyCache(), user_api_key_dict=_admin_user()
+    )
+
+    assert result == {"deleted_keys": deleted, "failed_tokens": failed}
+    assert [row.token for row in deleted_rows] == deleted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [True, False], ids=["admin", "owner"])
+@pytest.mark.parametrize(
+    "db_result",
+    [{"deleted_keys": 0}, {"deleted_keys": None}, {}, None, []],
+    ids=["zero-count", "null-count", "empty-dict", "none", "empty-list"],
+)
+async def test_no_deletion_reports_a_single_failure_and_keeps_chats(
+    monkeypatch: pytest.MonkeyPatch, admin: bool, db_result: object
+) -> None:
+    prisma: Final = _mock_prisma(keys=[_make_token("one")], deleted_tokens=db_result)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    result, deleted_rows = await delete_verification_tokens(
+        tokens=["one", "one"],
+        user_api_key_cache=UserApiKeyCache(),
+        user_api_key_dict=_admin_user() if admin else _regular_user(),
+    )
+
+    assert result == {"deleted_keys": [], "failed_tokens": ["one"]}
+    assert deleted_rows == []
+    prisma.writer_db.execute_raw.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_owner_delete_matches_each_result_to_its_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    first: Final = _make_token("one")
+    second: Final = _make_token("two")
+    prisma: Final = _mock_prisma(keys=[first, second], deleted_tokens=None)
+    prisma.delete_data.side_effect = ({"deleted_keys": 0}, {"deleted_keys": 1})
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    result, deleted_rows = await delete_verification_tokens(
+        tokens=["one", "two"], user_api_key_cache=UserApiKeyCache(), user_api_key_dict=_regular_user()
+    )
+
+    assert result == {"deleted_keys": ["two"], "failed_tokens": ["one"]}
+    assert deleted_rows == [second]

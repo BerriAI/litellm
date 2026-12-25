@@ -53,6 +53,7 @@ from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import encrypt_callback_vars
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.management_endpoints.key_management_endpoints import (
     KeyPersistenceError,
     KeyProjectBindingError,
@@ -91,6 +92,8 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     can_modify_verification_token,
     check_org_key_model_specific_limits,
     check_team_key_model_specific_limits,
+    delete_key_aliases,
+    delete_key_fn,
     delete_verification_tokens,
     generate_key_fn,
     generate_key_helper_fn,
@@ -6302,6 +6305,85 @@ async def test_delete_verification_tokens_evicts_a_requested_key_whose_row_is_al
 
 
 @pytest.mark.asyncio
+async def test_zero_deletions_evict_only_the_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    survivor: Final = hash_token(uuid4().hex)
+    missing: Final = hash_token(uuid4().hex)
+    prisma: Final = _prisma_with_key_row(_owned_key_row(survivor))
+    prisma.delete_data.return_value = {"deleted_keys": 0}
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    invalidations: Final = _install_channel(monkeypatch, Worker(UserApiKeyCache()))
+
+    result, rows = await delete_verification_tokens(
+        tokens=[survivor, missing], user_api_key_cache=UserApiKeyCache(), user_api_key_dict=_admin()
+    )
+
+    assert result == {"deleted_keys": [], "failed_tokens": [survivor, missing]}
+    assert rows == []
+    evicted: Final = {key for key, _, _ in invalidations.published}
+    assert evicted == {missing, AuthObject.customer_app_key_resource(missing).key}
+    prisma.db.litellm_deletedverificationtoken.create_many.assert_not_awaited()
+    prisma.writer_db.execute_raw.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 1], ids=["none", "second-only"])
+async def test_delete_verification_tokens_limits_cleanup_to_deleted_rows(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, count: int
+) -> None:
+    first: Final = hash_token(uuid4().hex)
+    second: Final = hash_token(uuid4().hex)
+    rows: Final = [
+        _owned_key_row(token).model_copy(update={"access_group_ids": ["group"]}) for token in (first, second)
+    ]
+    prisma: Final = _prisma_with_key_row(rows[0])
+    reader: Final = AsyncMock()
+    reader.litellm_verificationtoken.find_many.return_value = rows
+    writer: Final = prisma.db
+    writer.litellm_verificationtoken = SimpleNamespace(find_many=AsyncMock(return_value=rows), create=AsyncMock())
+    writer.query_raw.return_value = []
+    prisma.db = RoutingPrismaWrapper(writer=writer, reader=reader)
+    archive: Final = writer.litellm_deletedverificationtoken.create_many
+    mappings: Final = CascadingJWTMappingTable(
+        rust_auth_stores.jwt_key_mapping,
+        [JWTMappingRow(first, "sub", "first"), JWTMappingRow(second, "sub", "second")],
+    )
+
+    async def delete_data(tokens: Sequence[str]) -> Mapping[str, int]:
+        assert tokens == [first, second]
+        archive.assert_not_awaited()
+        writer.litellm_verificationtoken.find_many.return_value = [rows[0]] if count else rows
+        mappings.cascade([second] if count else [])
+        return {"deleted_keys": count}
+
+    prisma.delete_data.side_effect = delete_data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    invalidations: Final = _install_channel(monkeypatch, Worker(UserApiKeyCache()))
+
+    await delete_verification_tokens(
+        tokens=[first, second], user_api_key_cache=UserApiKeyCache(), user_api_key_dict=_admin()
+    )
+
+    evicted: Final = {key for key, _, _ in invalidations.published}
+    expected: Final = {
+        second,
+        AuthObject.customer_app_key_resource(second).key,
+        AuthObject.jwt_key_mapping("sub", "second", None).key,
+    }
+    assert evicted == (expected if count else set())
+    if not count:
+        archive.assert_not_awaited()
+        prisma.writer_db.execute_raw.assert_not_awaited()
+        writer.query_raw.assert_not_awaited()
+        return
+
+    archive.assert_awaited_once()
+    assert [record["token"] for record in archive.await_args.kwargs["data"]] == [second]
+    prisma.writer_db.execute_raw.assert_awaited_once()
+    assert prisma.writer_db.execute_raw.await_args.args[1:] == ([], [second, hash_token(second)], [])
+    writer.query_raw.assert_awaited_once_with(_DETACH_KEY_SQL, second, ["group"])
+
+
+@pytest.mark.asyncio
 async def test_delete_verification_tokens_leaves_unowned_cache_entries_alone_on_every_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6435,6 +6517,175 @@ async def test_delete_verification_tokens_refuses_a_key_outside_the_team_key_del
         )
 
     assert refused.value.status_code == 403, refused.value.detail
+
+
+@pytest.fixture
+def key_deleted_hook(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    hook: Final = AsyncMock()
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.KeyManagementEventHooks.async_key_deleted_hook",
+        hook,
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    _ = _install_channel(monkeypatch, Worker(UserApiKeyCache()))
+    return hook
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [True, False], ids=["admin", "owner"])
+@pytest.mark.parametrize("hashed", [False, True], ids=["raw", "hashed"])
+async def test_delete_key_fn_excludes_missing_keys_from_response_and_hook(
+    monkeypatch: pytest.MonkeyPatch, key_deleted_hook: AsyncMock, admin: bool, hashed: bool
+) -> None:
+    raw_key: Final = "sk-" + uuid4().hex
+    missing: Final = "sk-" + uuid4().hex
+    token: Final = hash_token(raw_key)
+    requested: Final = token if hashed else raw_key
+    row: Final = _owned_key_row(token)
+    prisma: Final = _prisma_with_key_row(row)
+    prisma.delete_data.return_value = {"deleted_keys": 1}
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    caller: Final = _admin() if admin else UserAPIKeyAuth(user_id=row.user_id, user_role=LitellmUserRoles.INTERNAL_USER)
+    data: Final = KeyRequest(keys=[missing, requested, hash_token(missing)])
+
+    result: Final = await delete_key_fn(data=data, user_api_key_dict=caller, litellm_changed_by=None)
+
+    assert result == {"deleted_keys": [requested]}
+    key_deleted_hook.assert_called_once_with(
+        data=data,
+        keys_being_deleted=[row],
+        user_api_key_dict=caller,
+        litellm_changed_by=None,
+        response={"deleted_keys": [token], "failed_tokens": [hash_token(missing)]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_key_fn_reports_missing_aliases_and_failed_tokens_only_to_hook(
+    monkeypatch: pytest.MonkeyPatch, key_deleted_hook: AsyncMock
+) -> None:
+    live: Final = _owned_key_row(hash_token(uuid4().hex)).model_copy(update={"key_alias": "team-c"})
+    failed: Final = _owned_key_row(hash_token(uuid4().hex)).model_copy(update={"key_alias": "team-b"})
+    rows: Final = [failed, live]
+    prisma: Final = _prisma_with_key_row(failed)
+    prisma.db.litellm_verificationtoken.find_many.side_effect = (rows, rows, [failed])
+    prisma.delete_data.return_value = {"deleted_keys": 1}
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    caller: Final = _admin()
+    data: Final = KeyRequest(key_aliases=["team-c", "does-not-exist", "another-typo", "team-b", "does-not-exist"])
+
+    result: Final = await delete_key_fn(data=data, user_api_key_dict=caller, litellm_changed_by=None)
+
+    assert result == {"deleted_keys": ["team-c"]}
+    key_deleted_hook.assert_called_once_with(
+        data=data,
+        keys_being_deleted=[live],
+        user_api_key_dict=caller,
+        litellm_changed_by=None,
+        response={"deleted_keys": [live.token], "failed_tokens": [failed.token, "does-not-exist", "another-typo"]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_key_aliases_returns_result_and_deleted_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    token: Final = hash_token(uuid4().hex)
+    row: Final = _owned_key_row(token).model_copy(update={"key_alias": "found"})
+    prisma: Final = _prisma_with_key_row(row)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    _ = _install_channel(monkeypatch, Worker(UserApiKeyCache()))
+
+    result, deleted_rows = await delete_key_aliases(
+        key_aliases=["found", "missing"],
+        user_api_key_cache=UserApiKeyCache(),
+        prisma_client=prisma,
+        user_api_key_dict=_admin(),
+    )
+
+    assert result == {"deleted_keys": [token], "failed_tokens": ["missing"]}
+    assert deleted_rows == [row]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 2], ids=["partial", "full"])
+async def test_delete_key_fn_reports_shared_alias_only_when_all_matches_are_deleted(
+    monkeypatch: pytest.MonkeyPatch, key_deleted_hook: AsyncMock, count: int
+) -> None:
+    first: Final = _owned_key_row(hash_token(uuid4().hex)).model_copy(update={"key_alias": "shared"})
+    second: Final = _owned_key_row(hash_token(uuid4().hex)).model_copy(update={"key_alias": "shared"})
+    rows: Final = [first, second]
+    prisma: Final = _prisma_with_key_row(first)
+    prisma.db.litellm_verificationtoken.find_many.side_effect = (rows, rows, [first])
+    prisma.delete_data.return_value = {"deleted_keys": count}
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    data: Final = KeyRequest(key_aliases=["shared"])
+
+    result: Final = await delete_key_fn(data=data, user_api_key_dict=_admin(), litellm_changed_by=None)
+
+    assert result == {"deleted_keys": ["shared"] if count == 2 else []}
+    assert key_deleted_hook.call_args.kwargs["keys_being_deleted"] == (rows if count == 2 else [second])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("key_deleted_hook")
+@pytest.mark.parametrize("aliases", [False, True], ids=["keys", "aliases"])
+async def test_delete_key_fn_keeps_first_spelling_and_order_across_duplicates(
+    monkeypatch: pytest.MonkeyPatch, aliases: bool
+) -> None:
+    raw_key: Final = "sk-" + uuid4().hex
+    other_key: Final = "sk-" + uuid4().hex
+    first: Final = _owned_key_row(hash_token(raw_key)).model_copy(update={"key_alias": "team-c"})
+    second: Final = _owned_key_row(hash_token(other_key)).model_copy(update={"key_alias": "team-a"})
+    prisma: Final = _prisma_with_key_row(first)
+    prisma.db.litellm_verificationtoken.find_many.return_value = [second, first]
+    prisma.delete_data.return_value = {"deleted_keys": 2}
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    data: Final = (
+        KeyRequest(key_aliases=["team-c", "team-c", "team-a", "team-c"])
+        if aliases
+        else KeyRequest(keys=[raw_key, raw_key, hash_token(other_key), hash_token(raw_key), other_key])
+    )
+
+    result: Final = await delete_key_fn(data=data, user_api_key_dict=_admin(), litellm_changed_by=None)
+
+    assert result == {"deleted_keys": ["team-c", "team-a"] if aliases else [raw_key, hash_token(other_key)]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "rows"),
+    [
+        (KeyRequest(keys=["sk-" + uuid4().hex]), []),
+        (KeyRequest(key_aliases=["missing"]), []),
+        (KeyRequest(key_aliases=["unassigned"]), [LiteLLM_VerificationToken(key_alias="unassigned", token=None)]),
+    ],
+    ids=["missing-key", "missing-alias", "alias-without-token"],
+)
+async def test_delete_key_fn_rejects_all_missing_keys_or_aliases(
+    monkeypatch: pytest.MonkeyPatch, data: KeyRequest, rows: Sequence[LiteLLM_VerificationToken]
+) -> None:
+    prisma: Final = AsyncMock()
+    prisma.db.litellm_verificationtoken.find_many.return_value = rows
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    with pytest.raises(ProxyException) as error:
+        await delete_key_fn(data=data, user_api_key_dict=_admin(), litellm_changed_by=None)
+
+    assert error.value.code == "404"
+    prisma.delete_data.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_key_fn_rejects_unauthorized_key_even_with_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_key: Final = "sk-" + uuid4().hex
+    prisma: Final = _prisma_with_key_row(_owned_key_row(hash_token(raw_key)))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    data: Final = KeyRequest(keys=["sk-" + uuid4().hex, raw_key])
+
+    with pytest.raises(ProxyException) as error:
+        await delete_key_fn(data=data, user_api_key_dict=_OUTSIDER, litellm_changed_by=None)
+
+    assert error.value.code == "403"
+    prisma.delete_data.assert_not_called()
 
 
 @pytest.mark.asyncio

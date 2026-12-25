@@ -138,6 +138,7 @@ from litellm.proxy.common_utils.timezone_utils import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
 from litellm.proxy.db.master_key_migration import reencrypt_auth_profile_secrets, reencrypt_stored_values
+from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
@@ -551,6 +552,7 @@ _KEY_METADATA_REQUEST_FIELDS: Final = frozenset(
 _DECODED_JSON: Final = TypeAdapter(object)
 _ROLLOVER_CAP_VALUE: Final[TypeAdapter[BudgetRolloverCap]] = TypeAdapter(BudgetRolloverCap)
 _METADATA_OBJECT: Final = TypeAdapter(Mapping[str, object])
+_TOKEN_LIST: Final = TypeAdapter(list[str])
 _HASHED_TOKEN: Final = re.compile(r"[0-9a-f]{64}")
 
 
@@ -5859,6 +5861,22 @@ async def validate_key_team_change(
         )
 
 
+def _deleted_request_keys(
+    data: KeyRequest, deleted_token_ids: frozenset[str], alias_rows: Sequence[LiteLLM_VerificationToken]
+) -> Sequence[str]:
+    if data.keys:
+        first_spelling: Final = {hash_token_if_needed(token=key): key for key in reversed(data.keys)}
+        deleted_keys: Final = frozenset(
+            key for token, key in first_spelling.items() if key in deleted_token_ids or token in deleted_token_ids
+        )
+        return [key for key in dict.fromkeys(data.keys) if key in deleted_keys]
+
+    matched: Final = frozenset(row.key_alias for row in alias_rows)
+    incomplete: Final = frozenset(row.key_alias for row in alias_rows if row.token not in deleted_token_ids)
+    deleted_aliases: Final = matched - incomplete
+    return [alias for alias in dict.fromkeys(data.key_aliases or ()) if alias in deleted_aliases]
+
+
 @router.post("/key/delete", tags=["key management"], dependencies=[Depends(user_api_key_auth)])
 @management_endpoint_wrapper
 async def delete_key_fn(
@@ -5898,36 +5916,32 @@ async def delete_key_fn(
         if prisma_client is None:
             raise Exception("Not connected to DB!")
 
-        # Normalize litellm_changed_by: if it's a Header object or not a string, convert to None
-        if litellm_changed_by is not None and not isinstance(litellm_changed_by, str):
-            litellm_changed_by = None
-
-        ## only allow user to delete keys they own
+        changed_by: Final = litellm_changed_by if isinstance(litellm_changed_by, str) else None
         verbose_proxy_logger.debug("user_api_key_dict.user_role: %s", user_api_key_dict.user_role)
 
-        num_keys_to_be_deleted = 0
-        deleted_keys = []
-        if data.keys:
-            number_deleted_keys, _keys_being_deleted = await delete_verification_tokens(
-                tokens=data.keys,
-                user_api_key_cache=user_api_key_cache,
-                user_api_key_dict=user_api_key_dict,
-                litellm_changed_by=litellm_changed_by,
+        requested: Final = data.keys or data.key_aliases
+        if not requested:
+            raise ValueError("Invalid request type")
+
+        number_deleted_keys, _keys_being_deleted, alias_rows = (
+            (
+                *await delete_verification_tokens(
+                    tokens=requested,
+                    user_api_key_cache=user_api_key_cache,
+                    user_api_key_dict=user_api_key_dict,
+                    litellm_changed_by=changed_by,
+                ),
+                (),
             )
-            num_keys_to_be_deleted = len(data.keys)
-            deleted_keys = data.keys
-        elif data.key_aliases:
-            number_deleted_keys, _keys_being_deleted = await delete_key_aliases(
-                key_aliases=data.key_aliases,
+            if data.keys
+            else await _delete_key_aliases_with_rows(
+                key_aliases=requested,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 user_api_key_dict=user_api_key_dict,
-                litellm_changed_by=litellm_changed_by,
+                litellm_changed_by=changed_by,
             )
-            num_keys_to_be_deleted = len(data.key_aliases)
-            deleted_keys = data.key_aliases
-        else:
-            raise ValueError("Invalid request type")
+        )
 
         if number_deleted_keys is None:
             raise ProxyException(
@@ -5938,22 +5952,15 @@ async def delete_key_fn(
             )
         verbose_proxy_logger.debug("/key/delete - deleted_keys=%s", number_deleted_keys)
 
-        try:
-            assert num_keys_to_be_deleted == len(deleted_keys)
-        except Exception:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": f"Not all keys passed in were deleted. This probably means you don't have access to delete all the keys passed in. Keys passed in={num_keys_to_be_deleted}, Deleted keys ={number_deleted_keys}"
-                },
-            )
+        deleted_token_ids: Final = frozenset(_TOKEN_LIST.validate_python(number_deleted_keys["deleted_keys"]))
+        deleted_keys: Final = _deleted_request_keys(data, deleted_token_ids, alias_rows)
 
         asyncio.create_task(
             KeyManagementEventHooks.async_key_deleted_hook(
                 data=data,
                 keys_being_deleted=_keys_being_deleted,
                 user_api_key_dict=user_api_key_dict,
-                litellm_changed_by=litellm_changed_by,
+                litellm_changed_by=changed_by,
                 response=number_deleted_keys,
             )
         )
@@ -6753,9 +6760,49 @@ async def can_modify_verification_token(
     return False
 
 
+async def _deleted_tokens_from_result(
+    result: object, authorized_tokens: Sequence[str], prisma_client: PrismaClient
+) -> Sequence[str]:
+    if result is None:
+        return ()
+    mapping: Final = as_str_mapping(result)
+    deleted: Final = mapping.get("deleted_keys") if mapping is not None else result
+    if mapping is not None and isinstance(deleted, int) and not isinstance(deleted, bool):
+        if deleted <= 0:
+            return ()
+        if deleted >= len(authorized_tokens):
+            return authorized_tokens
+        writer: Final = WriterPinnedClient(prisma_client.db)
+        remaining: Final = await _prisma_table(VerificationTokenRepository(writer)).find_many(
+            where={"token": {"in": list(authorized_tokens)}}
+        )
+        remaining_token_ids: Final = frozenset(row.token for row in remaining)
+        return [token for token in authorized_tokens if token not in remaining_token_ids]
+    if (tokens := as_object_list(deleted)) is not None:
+        deleted_ids: Final = frozenset(_TOKEN_LIST.validate_python(tokens))
+        return [token for token in authorized_tokens if token in deleted_ids]
+    return ()
+
+
+async def _delete_authorized_tokens(
+    prisma_client: PrismaClient, authorized_tokens: Sequence[str], *, is_admin: bool
+) -> Sequence[str]:
+    if is_admin:
+        result: Final = await prisma_client.delete_data(tokens=list(authorized_tokens))
+        return await _deleted_tokens_from_result(result, authorized_tokens, prisma_client)
+
+    deletion_tasks: Final = (prisma_client.delete_data(tokens=[token]) for token in authorized_tokens)
+    results: Final = await asyncio.gather(*deletion_tasks)
+    return [
+        token
+        for token, outcome in zip(authorized_tokens, results, strict=True)
+        if token in await _deleted_tokens_from_result(outcome, (token,), prisma_client)
+    ]
+
+
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def delete_verification_tokens(
-    tokens: list,
+    tokens: Sequence[str],
     user_api_key_cache: UserApiKeyCache,
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None = None,
@@ -6773,87 +6820,54 @@ async def delete_verification_tokens(
     Returns:
         Tuple[Optional[Dict], List[LiteLLM_VerificationToken]]:
             Optional[Dict]:
-                - Number of deleted tokens
+                - Deleted token IDs and requested token IDs that were not deleted
             List[LiteLLM_VerificationToken]:
                 - List of keys being deleted, this contains information about the key_alias, token, and user_id being deleted,
                 this is passed down to the KeyManagementEventHooks to delete the keys from the secret manager and handle audit logs
     """
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj
 
-    failed_tokens: list[object] = []
     try:
         if prisma_client:
-            hashed_tokens: Final[list[str]] = [hash_token_if_needed(token=key) for key in tokens]
-            tokens = hashed_tokens
-            _keys_being_deleted: Final[list[LiteLLM_VerificationToken]] = cast(  # cast-ok: find_many returns a list
-                "list[LiteLLM_VerificationToken]",
-                await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-                    where={"token": {"in": hashed_tokens}}
-                ),
+            hashed_tokens: Final = list(dict.fromkeys(hash_token_if_needed(token=key) for key in tokens))
+            authorized_keys: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
+                where={"token": {"in": hashed_tokens}}
             )
-
-            if len(_keys_being_deleted) == 0:
+            if not authorized_keys:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail={"error": "No keys found"},
                 )
 
-            if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
-                authorized_keys = _keys_being_deleted
-            else:
-                authorized_keys = []
-                for key in _keys_being_deleted:
-                    if await can_modify_verification_token(
+            is_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
+            if not is_admin:
+                for key in authorized_keys:
+                    if not await can_modify_verification_token(
                         key_info=key,
                         user_api_key_cache=user_api_key_cache,
                         user_api_key_dict=user_api_key_dict,
                         prisma_client=prisma_client,
                         team_member_route=KeyManagementRoutes.KEY_DELETE,
                     ):
-                        authorized_keys.append(key)
-                    else:
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail={"error": "You are not authorized to delete this key"},
                         )
-            await persist_deleted_verification_tokens(
-                keys=authorized_keys,
-                prisma_client=prisma_client,
-                user_api_key_dict=user_api_key_dict,
-                litellm_changed_by=litellm_changed_by,
-            )
 
             # Snapshot before the delete: the FK cascade drops the mapping rows, but their
             # cached jwt_key_mapping entries still resolve to the now-dead token (LIT-5380).
-            jwt_mapping_cache_keys: Final[tuple[str, ...]] = tuple(
-                cache_key
-                for keys_for_token in await asyncio.gather(
-                    *(
-                        get_jwt_key_mapping_cache_keys_for_token(
-                            hashed_token=key.token,
-                            prisma_client=prisma_client,
-                        )
-                        for key in authorized_keys
-                        if key.token is not None
-                    )
+            authorized_tokens: Final = tuple(key.token for key in authorized_keys if key.token is not None)
+            mapping_keys: Final = await asyncio.gather(
+                *(
+                    get_jwt_key_mapping_cache_keys_for_token(hashed_token=token, prisma_client=prisma_client)
+                    for token in authorized_tokens
                 )
-                for cache_key in keys_for_token
             )
-
-            if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
-                deleted_tokens = await prisma_client.delete_data(tokens=tokens)
-                if deleted_tokens is not None and len(deleted_tokens) != len(tokens):
-                    failed_tokens = [token for token in tokens if token not in deleted_tokens]
-            else:
-                deletion_tasks: Final = [prisma_client.delete_data(tokens=[key.token]) for key in authorized_keys]
-                await asyncio.gather(*deletion_tasks)
-
-                deleted_tokens = [key.token for key in authorized_keys]
-                if len(deleted_tokens) != len(tokens):
-                    failed_tokens = [token for token in tokens if token not in deleted_tokens]
-
-            await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
-
+            mappings_by_token: Final = dict(zip(authorized_tokens, mapping_keys, strict=True))
+            deleted_tokens: Final = await _delete_authorized_tokens(prisma_client, authorized_tokens, is_admin=is_admin)
+            deleted_token_ids: Final = frozenset(deleted_tokens)
+            deleted_rows: Final = [key for key in authorized_keys if key.token in deleted_token_ids]
+            failed_tokens: Final = [token for token in hashed_tokens if token not in deleted_token_ids]
         else:
             raise Exception("DB not connected. prisma_client is None")
     except Exception as e:
@@ -6863,17 +6877,34 @@ async def delete_verification_tokens(
         verbose_proxy_logger.debug(traceback.format_exc())
         raise e
 
-    await delete_cache_key_objects(
-        hashed_tokens=tuple(token for token in hashed_tokens if _HASHED_TOKEN.fullmatch(token) is not None),
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
+    surviving_authorized: Final = frozenset(authorized_tokens) - deleted_token_ids
+    evict_hashed_tokens: Final = tuple(
+        token
+        for token in hashed_tokens
+        if token not in surviving_authorized and _HASHED_TOKEN.fullmatch(token) is not None
     )
-    await PrismaChatStore(prisma_client).delete_for_principals(
-        key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
+    if evict_hashed_tokens:
+        await delete_cache_key_objects(
+            hashed_tokens=evict_hashed_tokens,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    if not deleted_rows:
+        return {"deleted_keys": [], "failed_tokens": failed_tokens}, []
+
+    jwt_mapping_cache_keys: Final = tuple(chain.from_iterable(mappings_by_token[token] for token in deleted_tokens))
+    if jwt_mapping_cache_keys:
+        await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
+    await persist_deleted_verification_tokens(
+        keys=deleted_rows,
+        prisma_client=prisma_client,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
     )
+    await PrismaChatStore(prisma_client).delete_for_principals(key_hashes=deleted_tokens)
 
     # After credential invalidation, so a failure here can never keep a deleted key alive.
-    for deleted_key in authorized_keys:
+    for deleted_key in deleted_rows:
         if deleted_key.token is not None:
             await sync_key_access_group_membership(
                 prisma_client=prisma_client,
@@ -6883,9 +6914,9 @@ async def delete_verification_tokens(
             )
 
     return {
-        "deleted_keys": deleted_tokens,
+        "deleted_keys": list(deleted_tokens),
         "failed_tokens": failed_tokens,
-    }, _keys_being_deleted
+    }, deleted_rows
 
 
 def _transform_verification_tokens_to_deleted_records(
@@ -6987,23 +7018,49 @@ _persist_deleted_verification_tokens: Final = persist_deleted_verification_token
 
 
 async def delete_key_aliases(
-    key_aliases: list[str],
+    key_aliases: Sequence[str],
     user_api_key_cache: UserApiKeyCache,
     prisma_client: PrismaClient,
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None = None,
 ) -> tuple[dict[str, object] | None, list[LiteLLM_VerificationToken]]:
-    _keys_being_deleted: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-        where={"key_alias": {"in": key_aliases}}
+    result, deleted_rows, _ = await _delete_key_aliases_with_rows(
+        key_aliases=key_aliases,
+        user_api_key_cache=user_api_key_cache,
+        prisma_client=prisma_client,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
     )
+    return result, deleted_rows
 
-    tokens: Final = [key.token for key in _keys_being_deleted]
-    return await delete_verification_tokens(
+
+async def _delete_key_aliases_with_rows(
+    key_aliases: Sequence[str],
+    user_api_key_cache: UserApiKeyCache,
+    prisma_client: PrismaClient,
+    user_api_key_dict: UserAPIKeyAuth,
+    litellm_changed_by: str | None = None,
+) -> tuple[dict[str, object] | None, list[LiteLLM_VerificationToken], Sequence[LiteLLM_VerificationToken]]:
+    rows: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
+        where={"key_alias": {"in": list(key_aliases)}}
+    )
+    tokens: Final = [row.token for row in rows if row.token is not None]
+    if not tokens:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "No keys found"})
+
+    result, deleted_rows = await delete_verification_tokens(
         tokens=tokens,
         user_api_key_cache=user_api_key_cache,
         user_api_key_dict=user_api_key_dict,
         litellm_changed_by=litellm_changed_by,
     )
+    if result is None:
+        return None, deleted_rows, rows
+
+    found_aliases: Final = frozenset(row.key_alias for row in rows)
+    missing_aliases: Final = [alias for alias in dict.fromkeys(key_aliases) if alias not in found_aliases]
+    failed_tokens: Final = _TOKEN_LIST.validate_python(result["failed_tokens"])
+    return {**result, "failed_tokens": [*failed_tokens, *missing_aliases]}, deleted_rows, rows
 
 
 async def reencrypt_credentials_for_aes_migration(
