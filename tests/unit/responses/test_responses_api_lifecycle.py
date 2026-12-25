@@ -482,10 +482,16 @@ async def test_retrieve_keeps_include_obfuscation_beside_the_bracketed_include(s
 
 
 @pytest.mark.parametrize("sync_mode", (True, False))
-@pytest.mark.parametrize("extra_query", ({"include": [_LOGPROBS, 1]}, {"include[]": {"value": _LOGPROBS}}))
+@pytest.mark.parametrize(
+    ("extra_query", "echoed"),
+    (
+        ({"include": [_LOGPROBS, 1]}, f"['{_LOGPROBS}', 1]"),
+        ({"include[]": {"value": _LOGPROBS}}, f"[{{'value': '{_LOGPROBS}'}}]"),
+    ),
+)
 @pytest.mark.asyncio
 async def test_a_retrieve_include_that_is_not_strings_answers_400_naming_include(
-    sync_mode: bool, extra_query: dict[str, object]
+    sync_mode: bool, extra_query: dict[str, object], echoed: str
 ) -> None:
     with respx.mock(assert_all_called=False) as mock_router:
         route: Final = _retrieve_route(mock_router, "openai").mock(
@@ -497,6 +503,7 @@ async def test_a_retrieve_include_that_is_not_strings_answers_400_naming_include
     assert raised.value.status_code == 400
     assert isinstance(raised.value.body, dict)
     assert raised.value.body["param"] == "include"
+    assert raised.value.body["message"] == f"Invalid 'include': expected a list of strings, got {echoed}"
     assert route.calls.call_count == 0
 
 

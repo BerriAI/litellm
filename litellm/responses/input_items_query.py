@@ -102,7 +102,7 @@ def parsed_include(
         return names
     if drop_malformed:
         return default
-    return InvalidInputItemsQuery("include", f"Invalid 'include': expected a list of strings, got {values!r}")
+    return InvalidInputItemsQuery("include", f"Invalid 'include': expected a list of strings, got {list(values)!r}")
 
 
 def parse_input_items_query(
