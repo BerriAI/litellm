@@ -24,6 +24,8 @@ vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPToolsets", () => ({ useMCPTool
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPServers", () => ({ useMCPServers: vi.fn() }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => ({ accessToken: "sk-test" }) }));
 const held = vi.hoisted(() => ({ permissions: [] as string[] }));
+const addableServers = vi.hoisted(() => ({ POST: vi.fn() }));
+vi.mock("@/lib/http/api", () => ({ backgroundFetchClient: addableServers }));
 vi.mock("@/app/(dashboard)/hooks/roles/useMyPermissions", () => ({ useMyPermissions: () => held }));
 
 const setup = () => userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
@@ -497,6 +499,7 @@ describe("MCPToolsetsTab table URL state", () => {
 describe("MCPToolsetsTab with roles", () => {
   afterEach(() => {
     held.permissions = [];
+    addableServers.POST.mockReset();
   });
 
   it.each([
@@ -518,5 +521,46 @@ describe("MCPToolsetsTab with roles", () => {
     );
 
     expect(screen.queryByRole("button", { name: /new toolset/i }) !== null).toBe(offered);
+  });
+
+  it.each([
+    { userRole: "Internal User", addable: { server_ids: ["remote"] }, offered: ["docs"] },
+    { userRole: "Admin", addable: { server_ids: ["remote"] }, offered: ["docs", "LiteLLM Artifacts"] },
+    { userRole: "Internal User", addable: new Error("list unavailable"), offered: ["docs", "LiteLLM Artifacts"] },
+  ])("offers $userRole with addable servers $addable the tools of $offered", async ({ userRole, addable, offered }) => {
+    held.permissions = ["mcp.toolset.write"];
+    addableServers.POST.mockImplementation(async () =>
+      addable instanceof Error ? Promise.reject(addable) : { data: addable },
+    );
+    vi.mocked(useMCPToolsets).mockReturnValue({ data: [], isLoading: false } as unknown as ReturnType<
+      typeof useMCPToolsets
+    >);
+    vi.mocked(useMCPServers).mockReturnValue({
+      data: [
+        { server_id: "remote", alias: "docs" },
+        { server_id: "artifacts", alias: "LiteLLM Artifacts" },
+      ],
+      isSuccess: true,
+    } as unknown as ReturnType<typeof useMCPServers>);
+    const user = setup();
+
+    render(
+      <NuqsTestingAdapter hasMemory>
+        <QueryClientProvider client={newQueryClient()}>
+          <MCPToolsetsTab accessToken="sk-test" userRole={userRole} />
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+    await openCreate(user);
+
+    await screen.findByText("docs");
+    await waitFor(() => {
+      expect(["docs", "LiteLLM Artifacts"].filter((name) => screen.queryByText(name) !== null)).toEqual(offered);
+    });
+    expect(addableServers.POST.mock.calls).toEqual(
+      userRole === "Admin"
+        ? []
+        : [["/v1/mcp/toolset/addable_servers", { body: { server_ids: ["remote", "artifacts"] } }]],
+    );
   });
 });

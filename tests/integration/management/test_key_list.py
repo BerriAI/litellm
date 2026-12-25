@@ -280,6 +280,90 @@ async def test_key_list_sorts_across_pages_with_nulls_last(
         await table.delete_many(where={"token": {"in": tokens}})
 
 
+@pytest.mark.parametrize("field", ("spend", "max_budget", "created_at", "updated_at", "key_alias"))
+@pytest.mark.parametrize("direction", ("asc", "desc"))
+@pytest.mark.parametrize("deleted", (False, True), ids=("live", "deleted"))
+async def test_key_list_returns_each_tied_key_once_across_pages(
+    field: str,
+    direction: str,
+    deleted: bool,
+    gateway: Gateway,
+    db: ManagementDatabase,
+    resources: ScratchResources,
+) -> None:
+    table: Final = (
+        DeletedVerificationTokenRepository(db.prisma).table if deleted else VerificationTokenRepository(db.prisma).table
+    )
+    tokens: Final = sorted(hash_token(f"{resources.prefix}-{index}") for index in range(6))
+    tied_time: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    await table.create_many(
+        [
+            {
+                "token": token,
+                "key_alias": resources.prefix,
+                "spend": 0,
+                "max_budget": 10,
+                "created_at": tied_time,
+                "updated_at": tied_time,
+            }
+            for token in reversed(tokens)
+        ]
+    )
+    try:
+        pages: Final = [
+            gateway.client.get(
+                "/key/list",
+                headers={"Authorization": f"Bearer {gateway.key}"},
+                params={
+                    "key_alias": resources.prefix,
+                    "sort_by": field,
+                    "sort_order": direction,
+                    "size": "2",
+                    "page": str(page),
+                    **({"status": "deleted"} if deleted else {}),
+                },
+            )
+            for page in (1, 2, 3)
+        ]
+        assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+        assert list(chain.from_iterable(page.json()["keys"] for page in pages)) == tokens
+    finally:
+        await table.delete_many(where={"token": {"in": tokens}})
+
+
+@pytest.mark.parametrize("field", ("spend", "user_id"))
+async def test_key_list_returns_each_archive_of_one_token_once_across_pages(
+    field: str, gateway: Gateway, db: ManagementDatabase, resources: ScratchResources
+) -> None:
+    table: Final = DeletedVerificationTokenRepository(db.prisma).table
+    token: Final = hash_token(resources.prefix)
+    ids: Final = sorted(f"{resources.prefix}-{index}" for index in range(6))
+    await table.create_many(
+        [{"id": row_id, "token": token, "key_alias": resources.prefix, "spend": 0} for row_id in reversed(ids)]
+    )
+    try:
+        pages: Final = [
+            gateway.client.get(
+                "/key/list",
+                headers={"Authorization": f"Bearer {gateway.key}"},
+                params={
+                    "key_alias": resources.prefix,
+                    "status": "deleted",
+                    "sort_by": field,
+                    "return_full_object": "true",
+                    "size": "2",
+                    "page": str(page),
+                },
+            )
+            for page in (1, 2, 3)
+        ]
+        assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+        keys: Final = chain.from_iterable(page.json()["keys"] for page in pages)
+        assert [key["id"] for key in keys] == ids
+    finally:
+        await table.delete_many(where={"token": token})
+
+
 @pytest.mark.parametrize(("direction", "owned"), (("asc", ("amy", "zoe")), ("desc", ("zoe", "amy"))))
 @pytest.mark.parametrize("deleted", (False, True), ids=("live", "deleted"))
 async def test_key_list_sorts_empty_and_null_owners_last(
