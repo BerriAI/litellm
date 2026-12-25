@@ -465,12 +465,16 @@ async fn other_azure_query_options_reach_the_analyze_query(#[case] options: Valu
 }
 
 #[rstest]
-#[case::no_features(json!({}), [None, None])]
+#[case::no_features("", 2, json!({}), [None, None])]
 #[case::free_features_only(
+    "",
+    2,
     json!({"features": ["languages", "barcodes", "keyValuePairs"]}),
     [None, None]
 )]
 #[case::every_paid_add_on(
+    "",
+    2,
     json!({
         "features": ["ocrHighResolution", "formulas", "styleFont", "queryFields"],
         "queryFields": ["Total"]
@@ -478,96 +482,68 @@ async fn other_azure_query_options_reach_the_analyze_query(#[case] options: Valu
     [Some(6), Some(2)]
 )]
 #[case::extra_body_in_any_case(
+    "",
+    2,
     json!({"extra_body": {"features": "STYLEFONT, queryFields", "queryFields": "Total"}}),
     [Some(2), Some(2)]
 )]
 #[case::query_fields_only(
+    "",
+    2,
     json!({"features": ["queryFields"], "queryFields": ["Total"]}),
     [None, Some(2)]
 )]
 #[case::dropped_invalid_features(
+    "",
+    2,
     json!({"features": "ocrHighResolution&pages=1", "drop_params": true}),
+    [None, None]
+)]
+#[case::features_in_api_base_add_to_the_request(
+    "/?features=formulas,%20styleFont",
+    2,
+    json!({"features": ["styleFont", "queryFields"], "queryFields": ["Total"]}),
+    [Some(4), Some(2)]
+)]
+#[case::no_pages_analyzed(
+    "",
+    0,
+    json!({"features": ["ocrHighResolution", "queryFields"], "queryFields": ["Total"]}),
     [None, None]
 )]
 #[tokio::test]
 async fn usage_counts_the_pages_each_paid_add_on_bills(
+    #[case] api_base_query: &str,
+    #[case] page_count: i64,
     #[case] options: Value,
     #[case] expected: [Option<i64>; 2],
 ) {
+    let pages = (1..=page_count)
+        .map(|page_number| json!({"pageNumber": page_number, "lines": [{"content": "Total: $42.00"}]}))
+        .collect::<Vec<_>>();
     let upstream = upstream([json_response(json!({
         "status": "succeeded",
-        "analyzeResult": {"pages": [
-            {"pageNumber": 1, "lines": [{"content": "Total: $42.00"}]},
-            {"pageNumber": 2, "lines": [{"content": "E = m c^2"}]}
-        ]}
-    }))])
-    .await;
-
-    let usage = perform(ocr_request(LAYOUT_MODEL, &upstream.uri(), options))
-        .await
-        .unwrap()
-        .usage_info
-        .unwrap();
-
-    assert_eq!(usage.pages_processed, Some(2));
-    assert_eq!(
-        [usage.pages_processed_add_on, usage.pages_processed_query_fields],
-        expected
-    );
-}
-
-#[tokio::test]
-async fn usage_counts_paid_add_ons_from_every_features_key_azure_receives() {
-    let upstream = upstream([json_response(json!({
-        "status": "succeeded",
-        "analyzeResult": {"pages": [
-            {"pageNumber": 1, "lines": [{"content": "Total: $42.00"}]},
-            {"pageNumber": 2, "lines": [{"content": "E = m c^2"}]}
-        ]}
+        "analyzeResult": {"pages": pages}
     }))])
     .await;
 
     let usage = perform(ocr_request(
         LAYOUT_MODEL,
-        &format!("{}/?features=formulas", upstream.uri()),
-        json!({"features": ["styleFont", "queryFields"], "queryFields": ["Total"]}),
+        &format!("{}{api_base_query}", upstream.uri()),
+        options,
     ))
     .await
     .unwrap()
     .usage_info
     .unwrap();
 
-    assert_eq!(
-        [usage.pages_processed_add_on, usage.pages_processed_query_fields],
-        [Some(4), Some(2)]
-    );
-}
-
-#[tokio::test]
-async fn usage_reports_no_add_on_pages_when_azure_analyzes_no_pages() {
-    let upstream = upstream([json_response(json!({
-        "status": "succeeded",
-        "analyzeResult": {"pages": []}
-    }))])
-    .await;
-
-    let usage = perform(ocr_request(
-        LAYOUT_MODEL,
-        &upstream.uri(),
-        json!({"features": ["ocrHighResolution", "queryFields"], "queryFields": ["Total"]}),
-    ))
-    .await
-    .unwrap()
-    .usage_info
-    .unwrap();
-
+    assert_eq!(usage.pages_processed, Some(page_count));
     assert_eq!(
         [
-            usage.pages_processed,
             usage.pages_processed_add_on,
             usage.pages_processed_query_fields
         ],
-        [Some(0), None, None]
+        expected
     );
 }
 

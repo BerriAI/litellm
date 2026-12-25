@@ -30,6 +30,7 @@ from litellm.cost.chat.providers.together_ai import get_model_params_and_categor
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.entry import completion_cost, response_cost_calculator
 from litellm.cost.image.dispatch import CostCalculatorUtils
+from litellm.cost.ocr.calculator import OCRPricing
 from litellm.cost.realtime.calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
@@ -10030,7 +10031,18 @@ def test_ocr_cost_bills_azure_document_intelligence_add_on_pages_at_their_cost_m
     )
 
 
-def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons():
+@pytest.mark.parametrize(
+    ("pricing", "expected"),
+    [
+        ({"ocr_add_on_cost_per_page": 0.5}, 0.5 * 6),
+        ({"ocr_query_fields_cost_per_page": 0.25}, 0.25 * 2),
+        ({"ocr_add_on_cost_per_page": 0.5, "ocr_query_fields_cost_per_page": 0.25}, 0.5 * 6 + 0.25 * 2),
+    ],
+    ids=["add-ons", "query-fields", "both"],
+)
+def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons(
+    pricing: OCRPricing, expected: float
+):
     from litellm.cost.ocr.calculator import ocr_cost
 
     assert UNMAPPED_OCR_MODEL not in litellm.model_cost
@@ -10038,9 +10050,9 @@ def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons(
         model=UNMAPPED_OCR_MODEL,
         custom_llm_provider="azure_ai",
         response=_azure_di_response(UNMAPPED_OCR_MODEL, add_on_pages=6, query_fields_pages=2),
-        model_info={"ocr_add_on_cost_per_page": 0.5, "ocr_query_fields_cost_per_page": 0.25},
+        model_info=pricing,
     )
-    assert cost == pytest.approx(0.5 * 6 + 0.25 * 2)
+    assert cost == pytest.approx(expected)
 
 
 def test_completion_cost_ocr_bills_add_on_pages_at_request_level_pricing():

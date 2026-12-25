@@ -2870,14 +2870,14 @@ class TestGetRouterDeploymentModelInfo:
         finally:
             litellm.model_cost.pop(deployment_id, None)
 
-    def test_add_on_only_deployment_pricing_counts_as_declared_pricing(self, logging_obj) -> None:
+    @pytest.mark.parametrize("price_key", ["ocr_add_on_cost_per_page", "ocr_query_fields_cost_per_page"])
+    def test_add_on_only_deployment_pricing_counts_as_declared_pricing(self, logging_obj, price_key: str) -> None:
         deployment_id = "deploy-ocr-add-on-only-pricing-1"
         litellm.model_cost[deployment_id] = {
             "id": deployment_id,
             "litellm_provider": "azure_ai",
             "mode": "ocr",
-            "ocr_add_on_cost_per_page": 0.5,
-            "ocr_query_fields_cost_per_page": 0.25,
+            price_key: 0.5,
         }
         logging_obj.litellm_params = {
             "litellm_metadata": {"model_info": {"id": deployment_id}},
@@ -2887,7 +2887,7 @@ class TestGetRouterDeploymentModelInfo:
         try:
             info = logging_obj.get_router_deployment_model_info()
             assert info is not None
-            assert (info["ocr_add_on_cost_per_page"], info["ocr_query_fields_cost_per_page"]) == (0.5, 0.25)
+            assert info[price_key] == 0.5
         finally:
             litellm.model_cost.pop(deployment_id, None)
 

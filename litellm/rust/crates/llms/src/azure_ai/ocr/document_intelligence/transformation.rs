@@ -717,7 +717,11 @@ fn requested_features(url: &str) -> Vec<String> {
 }
 
 fn usage_info(pages_processed: i64, features: &[String]) -> Result<OcrUsageInfo, Error> {
-    let requested = |name: &str| features.iter().any(|feature| feature.eq_ignore_ascii_case(name));
+    let requested = |name: &str| {
+        features
+            .iter()
+            .any(|feature| feature.eq_ignore_ascii_case(name))
+    };
     let add_ons = PAGE_PRICED_ADD_ON_FEATURES
         .into_iter()
         .filter(|name| requested(name))
