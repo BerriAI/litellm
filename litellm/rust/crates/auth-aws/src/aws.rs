@@ -655,7 +655,11 @@ async fn build_provider(
                     .session_tags
                     .as_ref()
                     .is_some_and(|tags| !tags.is_empty());
-            if !attributed && running_as.is_target(web_identity_role.as_deref()).await {
+            let named_environment_keys = environment_keys && session_name.is_some();
+            if !attributed
+                && !named_environment_keys
+                && running_as.is_target(web_identity_role.as_deref()).await
+            {
                 return Ok(running_as.source_credentials().await);
             }
             let sdk_config = loader.sts_config(&resolved, sts_region).await;
@@ -2694,6 +2698,59 @@ mod tests {
         assert_eq!(
             sent[0].security_token.as_deref(),
             (signing_key == "ambient-access").then_some("ambient-token")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::role_allows_itself(false, vec![], "role-access", &["AssumeRole"])]
+    #[case::role_denies_itself(
+        true,
+        vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
+        "ambient-access",
+        &["AssumeRole", "GetCallerIdentity"]
+    )]
+    #[tokio::test]
+    async fn environment_keys_with_a_session_name_assume_the_role_before_signing_as_it(
+        #[case] deny_assume_role: bool,
+        #[case] caller_arns: Vec<Option<&'static str>>,
+        #[case] signing_key: &str,
+        #[case] actions: &[&str],
+    ) {
+        let sts = Sts {
+            deny_assume_role,
+            caller_arns: Arc::new(std::sync::Mutex::new(caller_arns)),
+            ..Sts::default()
+        };
+        let environment = lookup(TEMPORARY_ENVIRONMENT_CREDENTIALS);
+        let params = AwsParams {
+            aws_role_name: Some(TARGET_ROLE.into()),
+            aws_session_name: Some("audit-check".into()),
+            ..AwsParams::default()
+        };
+
+        let credentials = AwsCredentialSource::from_params(&params, &environment)
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &environment,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), signing_key);
+        let sent = sts.sent();
+        assert_eq!(
+            sent.iter().map(StsRequest::action).collect::<Vec<_>>(),
+            actions
+        );
+        assert_eq!(sent[0].form["RoleSessionName"], "audit-check");
+        assert!(
+            sent[0]
+                .authorization
+                .as_deref()
+                .unwrap()
+                .contains("Credential=ambient-access/")
         );
     }
 
