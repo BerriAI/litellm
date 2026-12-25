@@ -37,11 +37,13 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// What `update_database` did with one row: whether the request is charged, and what the counter
 /// step charges besides the request's own counters (the customer window counters and the
-/// committed twins). Both survive a row that fails to build.
+/// committed twins), and the tags it charges. All survive a row that fails to build.
 struct Written {
     charged: bool,
     customer_windows: Vec<CustomerWindow>,
     committed_tracked: Vec<SpendCounter>,
+    /// `None` counts every tag the request carried.
+    counted_tags: Option<Vec<String>>,
 }
 
 impl Written {
@@ -51,6 +53,7 @@ impl Written {
             charged: true,
             customer_windows: Vec::new(),
             committed_tracked: request.committed_tracked.clone().unwrap_or_default(),
+            counted_tags: None,
         }
     }
 }
@@ -601,6 +604,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                 charges: billable.is_some_and(|cost| cost != 0.0),
                 warm_committed: write.request.committed_tracked.is_none()
                     && billable.is_some_and(|cost| cost > 0.0),
+                tags: policy::tags(&write.request.row),
             })
             .await;
         let result = match (built, accounting) {
@@ -614,6 +618,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                             .committed_tracked
                             .clone()
                             .unwrap_or(accounting.committed_tracked),
+                        counted_tags: accounting.counted_tags,
                     },
                     Err(_) => Written::from_request(write.request),
                 };
@@ -629,6 +634,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                         .committed_tracked
                         .clone()
                         .unwrap_or_else(|| accounting.committed_tracked.clone()),
+                    counted_tags: accounting.counted_tags.clone(),
                 };
                 match self
                     .write_row(
@@ -970,7 +976,10 @@ fn counter_step(
         org_id: identity.org_id.clone(),
         end_user_id: identity.end_user_id.clone(),
         project_id: identity.project_id.clone(),
-        tags: policy::tags(&charge.row.row).map(|tags| tags.into_iter().map(Some).collect()),
+        tags: written
+            .counted_tags
+            .or_else(|| policy::tags(&charge.row.row))
+            .map(|tags| tags.into_iter().map(Some).collect()),
         model_access_groups: Some(
             charge
                 .row

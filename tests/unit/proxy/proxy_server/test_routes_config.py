@@ -418,6 +418,51 @@ def test_config_field_update_happy_admin(client, auth_as, mock_prisma, monkeypat
     }
 
 
+@pytest.mark.parametrize(
+    "object_type",
+    [
+        "agents",
+        "vector_store_indexes",
+        "search_tools",
+        "anthropic_beta_headers",
+        "sso_settings",
+        "cache_settings",
+        "semantic_filter_settings",
+    ],
+)
+def test_config_field_update_saves_a_supported_db_objects_list_naming_each_type_the_proxy_loads(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table: Final = _install_litellm_config(mock_prisma)
+    table.find_first = AsyncMock(return_value=None)
+    table.upsert = AsyncMock(return_value={"param_name": "general_settings", "id": "row-1"})
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response: Final = client.post(
+            "/config/field/update",
+            json={
+                "field_name": "supported_db_objects",
+                "field_value": ["models", object_type],
+                "config_type": "general_settings",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    saved: Final = json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"])
+    assert saved == {"supported_db_objects": ["models", object_type]}
+    monkeypatch.setattr(ps, "general_settings", saved)
+    assert ps.should_load_db_object(object_type=object_type) is True
+    assert ps.should_load_db_object(object_type="guardrails") is False
+
+
 @pytest.mark.parametrize("flag", ["disable_spend_logs", "disable_error_logs"])
 def test_config_field_update_persists_request_log_flags(
     client: TestClient,
@@ -1534,6 +1579,7 @@ _CALLBACK_ENV_FIXTURE = {
 
 def _install_callbacks_config(monkeypatch, mock_prisma):
     from litellm.proxy import proxy_server as ps
+    from litellm.proxy.config_resolvers import SettingsStore
 
     _install_litellm_config(mock_prisma)
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
@@ -1547,6 +1593,7 @@ def _install_callbacks_config(monkeypatch, mock_prisma):
             "environment_variables": dict(_CALLBACK_ENV_FIXTURE),
         }
     )
+    fake_proxy_config.settings = SettingsStore("general_settings")
     monkeypatch.setattr(ps, "proxy_config", fake_proxy_config)
 
 
@@ -1619,7 +1666,7 @@ def test_get_config_callbacks_redacts_slack_webhook_urls_for_view_only_admin(cli
     }
     monkeypatch.setattr(
         ps.proxy_logging_obj.slack_alerting_instance,
-        "alert_to_webhook_url",
+        "saved_alert_to_webhook_url",
         webhooks,
         raising=False,
     )
@@ -1726,6 +1773,103 @@ def test_get_config_callbacks_redacts_email_alerting_vars_for_view_only_admin(
     assert admin_email["SMTP_USERNAME"] == "smtp-user-fixture-1234"
     assert admin_email["SMTP_PASSWORD"] != "REDACTED"
     assert admin_email["SMTP_HOST"] == "smtp.resend.com"
+
+
+def test_get_config_callbacks_returns_alert_types_before_slack_alerting_is_set_up(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import AlertType, LitellmUserRoles
+
+    _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "llm_router", None)
+
+    fake_proxy_config = MagicMock()
+    fake_proxy_config.get_config = AsyncMock(
+        return_value={
+            "litellm_settings": {"success_callback": []},
+            "general_settings": {"alerting": ["email"]},
+            "environment_variables": {},
+        }
+    )
+    monkeypatch.setattr(ps, "proxy_config", fake_proxy_config)
+    monkeypatch.setattr(
+        ps.proxy_logging_obj.slack_alerting_instance,
+        "alert_types",
+        [AlertType.llm_exceptions, AlertType.spend_reports, AlertType.model_deprecation_warnings],
+        raising=False,
+    )
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/get/config/callbacks")
+    assert response.status_code == 200
+    body = response.json()
+
+    assert body["alert_types"] == ["llm_exceptions", "spend_reports", "model_deprecation_warnings"]
+    assert "slack" not in {alert["name"] for alert in body["alerts"]}
+
+
+@pytest.mark.parametrize(
+    ("yaml_general_settings", "set_in_config"),
+    [({"alerting": []}, True), ({"alerting": ["ms_teams"]}, True), ({"alert_types": ["llm_exceptions"]}, False)],
+    ids=["config-turns-alerting-off", "config-sets-ms-teams", "config-leaves-alerting-to-the-database"],
+)
+def test_get_config_callbacks_says_whether_config_yaml_sets_the_alert_destinations(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    yaml_general_settings: dict[str, list[str] | str],
+    set_in_config: bool,
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    _install_callbacks_config(monkeypatch, mock_prisma)
+    ps.proxy_config.settings.load_yaml(yaml_general_settings)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/get/config/callbacks")
+
+    assert response.status_code == 200
+    assert response.json()["alerting_set_in_config"] is set_in_config
+
+
+def test_get_config_callbacks_returns_saved_webhook_env_references_instead_of_their_values(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import AlertType, LitellmUserRoles
+
+    _install_callbacks_config(monkeypatch, mock_prisma)
+    loaded_webhook: Final = "https://chat.example.com/hooks/exceptions-at-boot"
+    rotated_webhook: Final = "https://chat.example.com/hooks/exceptions-after-rotation"
+    stored_row: Final = {"alert_to_webhook_url": {"llm_exceptions": "os.environ/TEST_EXCEPTIONS_WEBHOOK"}}
+    booted: Final = ps.ProxyConfig()
+    booted.settings.apply_db_row("general_settings", stored_row)
+    booted.settings.apply_runtime_values({"alert_to_webhook_url": {"llm_exceptions": loaded_webhook}})
+    monkeypatch.setattr(ps, "general_settings", booted.settings)
+    slack_alerting: Final = SlackAlerting(alerting=["slack"])
+    monkeypatch.setattr(ps.proxy_logging_obj, "slack_alerting_instance", slack_alerting)
+    monkeypatch.setenv("TEST_EXCEPTIONS_WEBHOOK", rotated_webhook)
+
+    asyncio.run(booted._update_general_settings(stored_row))
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/get/config/callbacks")
+
+    assert response.status_code == 200
+    slack: Final = next(alert for alert in response.json()["alerts"] if alert["name"] == "slack")
+    assert slack["alerts_to_webhook"] == {"llm_exceptions": "os.environ/TEST_EXCEPTIONS_WEBHOOK"}
+    assert "chat.example.com" not in response.text
+    assert slack_alerting.alert_to_webhook_url == {AlertType.llm_exceptions: rotated_webhook}
 
 
 def test_get_config_callbacks_appends_runtime_only_callbacks(client, auth_as, mock_prisma, monkeypatch):

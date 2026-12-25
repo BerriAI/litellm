@@ -101,6 +101,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  #
     sanitize_error_information_for_spend_logs,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     should_store_prompts_for_call,
 )
+from litellm.proxy.spend_tracking.tag_spend_start import tags_counting_spend
 from litellm.proxy.utils import (
     FAILURE_ROW_ALREADY_WRITTEN,
     FAILURE_ROW_ALREADY_WRITTEN_KEY,
@@ -907,6 +908,7 @@ class _ProxyDBLogger(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,
     ) -> None:
+        finished_at: Final = datetime.now(timezone.utc)
         completed_cost: Final = (
             _str_keyed_fields(request_data.get("standard_logging_object")).get("cost_finalized") is True
         )
@@ -1064,6 +1066,7 @@ class _ProxyDBLogger(CustomLogger):
             user_api_key_dict=user_api_key_dict,
             original_exception=original_exception,
             start_time=actual_start_time,
+            finished_at=finished_at,
             spend_rows=tuple(
                 _failure_row_with_customer_surcharge(row_cost, row_kwargs)
                 for row_cost, row_kwargs in _failure_spend_rows(
@@ -1083,10 +1086,13 @@ class _ProxyDBLogger(CustomLogger):
         spend_rows: Sequence[tuple[float, Mapping[str, object]]],
         completed_cost: bool = False,
         request_tags: list[str] | None = None,
+        finished_at: datetime | None = None,
     ) -> None:
         """One spend row (and one key/team/user spend deduction) per ``(response_cost, kwargs)`` pair, then the
         live spend counters raised by every charged row that cost something. A completed cost settles through the
-        success path's write, which raises the counters against the kept reservation."""
+        success path's write, which raises the counters against the kept reservation. ``finished_at`` is when the
+        request failed, so a tag created while this accounting runs is not charged."""
+        failed_at: Final = finished_at or datetime.now(timezone.utc)
         exclude_user_spend: Final = excludes_team_spend_from_user(user_api_key_dict.team_id)
         if completed_cost:
             for row_cost, row_kwargs in spend_rows:
@@ -1107,9 +1113,9 @@ class _ProxyDBLogger(CustomLogger):
                     kwargs=dict(row_kwargs),
                     completion_response=original_exception,
                     start_time=start_time,
-                    end_time=datetime.now(timezone.utc),
+                    end_time=failed_at,
                     budget_reservation=user_api_key_dict.budget_reservation,
-                    request_tags=request_tags,
+                    request_tags=await tags_counting_spend(request_tags, failed_at),
                     model_access_groups=debitable_model_access_groups(
                         attributed=get_request_model_access_groups(row_kwargs),
                         served_model_id=model_id
@@ -1148,7 +1154,7 @@ class _ProxyDBLogger(CustomLogger):
                 kwargs=row_kwargs,
                 completion_response=original_exception,
                 start_time=start_time,
-                end_time=datetime.now(),
+                end_time=failed_at.astimezone().replace(tzinfo=None),  # naive local, like the row's start time
                 org_id=user_api_key_dict.org_id,
                 project_id=user_api_key_dict.project_id,
                 exclude_user_spend=exclude_user_spend,
@@ -1161,7 +1167,7 @@ class _ProxyDBLogger(CustomLogger):
         )
         if counted_rows and not ProxyUpdateSpend.disable_spend_updates():
             await self._increment_failure_spend_counters(
-                user_api_key_dict, token, end_user_id, counted_rows, start_time, customer_counters
+                user_api_key_dict, token, end_user_id, counted_rows, start_time, customer_counters, failed_at
             )
 
     async def _increment_failure_spend_counters(
@@ -1172,6 +1178,7 @@ class _ProxyDBLogger(CustomLogger):
         counted_rows: Sequence[tuple[float, Mapping[str, object]]],
         start_time: datetime,
         customer_counters: "Sequence[BudgetCounter]" = (),
+        finished_at: datetime | None = None,
     ) -> None:
         """The counters the success path raises for the same spend, sent before the client sees the error. A
         counter store slower than ``failure_counter_wait_seconds`` finishes them in the background instead of
@@ -1179,7 +1186,7 @@ class _ProxyDBLogger(CustomLogger):
         """
         increment: Final = asyncio.create_task(
             self._raise_failure_spend_counters(
-                user_api_key_dict, token, end_user_id, counted_rows, start_time, customer_counters
+                user_api_key_dict, token, end_user_id, counted_rows, start_time, customer_counters, finished_at
             )
         )
         self._pending_increments.add(increment)
@@ -1199,10 +1206,11 @@ class _ProxyDBLogger(CustomLogger):
         counted_rows: Sequence[tuple[float, Mapping[str, object]]],
         start_time: datetime,
         customer_counters: "Sequence[BudgetCounter]" = (),
+        finished_at: datetime | None = None,
     ) -> None:
         for row_cost, row_kwargs in counted_rows:
             await self._raise_row_spend_counters(
-                user_api_key_dict, token, end_user_id, row_cost, row_kwargs, start_time, customer_counters
+                user_api_key_dict, token, end_user_id, row_cost, row_kwargs, start_time, customer_counters, finished_at
             )
         await flush_post_call_redis_batches()
 
@@ -1215,6 +1223,7 @@ class _ProxyDBLogger(CustomLogger):
         row_kwargs: Mapping[str, object],
         start_time: datetime,
         customer_counters: "Sequence[BudgetCounter]" = (),
+        finished_at: datetime | None = None,
     ) -> None:
         standard_logging_object: Final = row_kwargs.get("standard_logging_object")
         sl_object: Final = (
@@ -1234,7 +1243,10 @@ class _ProxyDBLogger(CustomLogger):
                 response_cost=row_cost,
                 org_id=user_api_key_dict.org_id,
                 end_user_id=end_user_id,
-                tags=_get_request_tags_for_cost_tracking(sl_object=sl_object, metadata=dict(metadata)),
+                tags=await tags_counting_spend(
+                    _get_request_tags_for_cost_tracking(sl_object=sl_object, metadata=dict(metadata)),
+                    finished_at or datetime.now(timezone.utc),
+                ),
                 request_started_at=start_time,
                 model_access_groups=debitable_model_access_groups(
                     attributed=get_request_model_access_groups(row_kwargs),
@@ -1338,6 +1350,7 @@ class _ProxyDBLogger(CustomLogger):
                 sl_object=sl_object,
                 metadata=metadata,
             )
+            counted_tags: Final = await tags_counting_spend(tags, end_time)
             model_access_groups: Final = debitable_model_access_groups(
                 attributed=get_request_model_access_groups(kwargs),
                 served_model_id=sl_object.get("model_id") if sl_object is not None else None,
@@ -1379,7 +1392,7 @@ class _ProxyDBLogger(CustomLogger):
                             completion_response=completion_response,
                             start_time=start_time,
                             end_time=end_time,
-                            request_tags=tags,
+                            request_tags=counted_tags,
                             model_access_groups=model_access_groups,
                             project_id=project_id,
                             exclude_user_spend=exclude_user_spend,
@@ -1401,7 +1414,7 @@ class _ProxyDBLogger(CustomLogger):
                             response_cost=charged_cost,
                             team_id=team_id,
                             parent_otel_span=parent_otel_span,
-                            tags=tags,
+                            tags=counted_tags,
                             exclude_user_spend=exclude_user_spend,
                         )
                     )

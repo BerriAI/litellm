@@ -1,5 +1,6 @@
 import os
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -3254,6 +3255,106 @@ def test_route_in_additional_public_routes_exact_match():
         assert route_in_additonal_public_routes("/other") is False
 
 
+@pytest.mark.parametrize(
+    "malformed_public_routes",
+    ["/models*", "/spend/calculate", ["/api/users", 5], {"/api/users": True}],
+    ids=["wildcard_string", "plain_string", "list_with_non_string_entry", "mapping"],
+)
+@pytest.mark.parametrize("route", ["/api/users", "/spend", "/v1/chat/completions", "/models"])
+def test_route_in_additional_public_routes_malformed_value_grants_nothing(
+    malformed_public_routes: object, route: str
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": malformed_public_routes}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes(route) is False
+
+
+def test_route_in_additional_public_routes_warns_once_about_a_malformed_value(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    malformed: Final = "/only-in-the-warning-test*"
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": malformed}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level("WARNING", logger="LiteLLM Proxy"),
+    ):
+        for route in ("/models", "/api/users", "/models"):
+            route_in_additonal_public_routes(route)
+
+    warnings: Final = [record for record in caplog.records if repr(malformed) in record.getMessage()]
+    assert len(warnings) == 1
+    assert "must be a list of route strings" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("general_settings", [{}, {"public_routes": None}, {"public_routes": ["/models*"]}])
+def test_route_in_additional_public_routes_logs_nothing_for_an_unset_or_valid_value(
+    general_settings: dict[str, object], caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", general_settings),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level("WARNING", logger="LiteLLM Proxy"),
+    ):
+        route_in_additonal_public_routes("/api/users")
+
+    assert not [record for record in caplog.records if "public_routes" in record.getMessage()]
+
+
+def _yield_models_route() -> Iterator[str]:
+    yield "/models*"
+
+
+PUBLIC_ROUTES_SHAPES: Final[tuple[tuple[str, Callable[[], object], bool], ...]] = (
+    ("list", lambda: ["/models*"], True),
+    ("tuple", lambda: ("/models*",), True),
+    ("set", lambda: {"/models*"}, True),
+    ("deque", lambda: deque(["/models*"]), True),
+    ("list_of_bytes", lambda: [b"/models*"], True),
+    ("string", lambda: "/models*", False),
+    ("bytes", lambda: b"/models*", False),
+    ("mapping", lambda: {"/models*": True}, False),
+    ("dict_keys", lambda: {"/models*": True}.keys(), False),
+    ("dict_values", lambda: {"key": "/models*"}.values(), False),
+    ("generator", _yield_models_route, False),
+    ("iterator", lambda: iter(["/models*"]), False),
+    ("list_of_bytearray", lambda: [bytearray(b"/models*")], False),
+    ("list_with_number", lambda: ["/models*", 5], False),
+    ("list_with_none", lambda: ["/models*", None], False),
+    ("nested_list", lambda: [["/models*"]], False),
+)
+
+
+@pytest.mark.parametrize(
+    ("make_public_routes", "public"),
+    [(make, public) for _, make, public in PUBLIC_ROUTES_SHAPES],
+    ids=[name for name, _, _ in PUBLIC_ROUTES_SHAPES],
+)
+def test_route_in_additional_public_routes_reads_each_shape_like_the_rust_plan(
+    make_public_routes: Callable[[], object], public: bool
+) -> None:
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+    from litellm.rust_bridge._rust import RustAuth, RustAuthSettings
+
+    settings: Final = RustAuthSettings(
+        {"public_routes": make_public_routes()}, None, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": make_public_routes()}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes("/models") is public
+    assert RustAuth.is_public_route("/models", settings) is public
+
+
 def test_internal_user_can_access_key_reset_spend_route():
     """
     Regression test: team admins (role=internal_user) should pass the route-level
@@ -5500,6 +5601,7 @@ def _internal_user_check(route: str, method: str, role: LitellmUserRoles = Litel
         ("GET", "/credentials/user_connections"),
         ("POST", "/credentials/x/user_connection/start"),
         ("POST", "/credentials/x/user_connection/poll"),
+        ("POST", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/x/user_connection"),
         ("DELETE", "/credentials/a/b/user_connection"),
     ],
@@ -5515,6 +5617,7 @@ def test_internal_user_credential_connection_routes_allowed(method: str, route: 
         ("GET", "/credentials/by_name/x/user_connection"),
         ("PATCH", "/credentials/x/user_connection/start"),
         ("GET", "/credentials/x/user_connection/poll"),
+        ("GET", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/user_connections"),
         ("PATCH", "/credentials/user_connections"),
     ],
@@ -5532,6 +5635,7 @@ def test_internal_user_credential_connection_route_collisions_denied(method: str
         ("GET", "/credentials/user_connections"),
         ("POST", "/credentials/x/user_connection/start"),
         ("POST", "/credentials/x/user_connection/poll"),
+        ("POST", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/x/user_connection"),
     ],
 )
@@ -5543,6 +5647,7 @@ def test_view_only_user_denied_credential_connection_routes(method: str, route: 
 _SELF_SCOPED_CREDENTIAL_WRITES = (
     ("POST", "/credentials/x/user_connection/start"),
     ("POST", "/credentials/x/user_connection/poll"),
+    ("POST", "/credentials/x/user_connection/claude_code"),
     ("DELETE", "/credentials/x/user_connection"),
     ("POST", "/v1/mcp/server/oauth/srv-1/register"),
     ("POST", "/v1/mcp/server/srv-1/oauth-user-credential"),
@@ -5597,6 +5702,7 @@ def test_user_connection_route_registration_order_wins_over_generic_credential_r
     for method, path, expected in (
         ("DELETE", "/credentials/foo/user_connection", credential_endpoints.delete_user_connection),
         ("POST", "/credentials/foo/user_connection/start", credential_endpoints.start_user_connection),
+        ("POST", "/credentials/foo/user_connection/claude_code", credential_endpoints.claude_code_connection),
     ):
         scope = {"type": "http", "method": method, "path": path}
         match = next(
@@ -5800,3 +5906,18 @@ def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
     with pytest.raises(ProxyException) as refused:
         check()
     assert (refused.value.code, refused.value.param) == ("404", "change_request")
+
+
+@pytest.mark.parametrize(
+    ("allowed", "reachable"), [("llm_api_routes", False), ("agent_routes", False), ("management_routes", True)]
+)
+@pytest.mark.parametrize("route", ["inventory", "stop", "sources", "sources/123", "sources/123/sync"])
+def test_only_management_keys_reach_agent_discovery(route: str, allowed: str, reachable: bool) -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="admin", allowed_routes=[allowed])
+    path: Final = "/v1/agents/discovery/" + route
+    if reachable:
+        assert RouteChecks.is_virtual_key_allowed_to_call_route(path, valid_token, _mock_request("POST"))
+        return
+    with pytest.raises(HTTPException) as refused:
+        RouteChecks.is_virtual_key_allowed_to_call_route(path, valid_token, _mock_request("POST"))
+    assert refused.value.status_code == 403

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from hashlib import sha256
 from collections.abc import Iterator, Sequence
@@ -202,27 +203,37 @@ def test_a_good_call_exports_latency_histograms_on_the_shared_buckets_without_th
         assert {sample.labels["le"] for sample in _series(samples, name)} == expected, name
 
 
-def _stream(rig: _Rig, model: str) -> None:
-    response: Final = rig.gateway.request(
-        "POST",
-        "/chat/completions",
-        {"model": model, "messages": [{"role": "user", "content": f"metrics {uuid.uuid4().hex}"}], "stream": True},
-    )
-    assert response.status_code == 200, response.text
-    assert response.text.rstrip().endswith("data: [DONE]"), response.text
+def _stream(rig: _Rig, model: str) -> float:
+    body: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": f"metrics {uuid.uuid4().hex}"}],
+        "stream": True,
+    }
+    with rig.gateway.client.stream(
+        "POST", "/chat/completions", json=body, headers={"Authorization": f"Bearer {rig.gateway.key}"}
+    ) as response:
+        chunks: Final = response.iter_bytes()
+        first_chunk: Final = next(chunks)
+        first_chunk_at: Final = time.monotonic()
+        later_chunks: Final = b"".join(chunks)
+        ended_at: Final = time.monotonic()
+    text: Final = (first_chunk + later_chunks).decode()
+    assert response.status_code == 200, text
+    assert text.rstrip().endswith("data: [DONE]"), text
     assert len(rig.upstream.drain()) == 1
+    return ended_at - first_chunk_at
 
 
 def test_a_stream_reports_its_decode_time_per_token_after_the_first_as_latency_per_output_token(rig: _Rig) -> None:
-    _stream(rig, _DECODE)
+    client_decode_seconds: Final = _stream(rig, _DECODE)
     name: Final = "litellm_deployment_latency_per_output_token"
     assert [sample.value for sample in _until(rig, f"{name}_count", model_group=_DECODE)] == [1.0]
-    pauses_after_the_first_frame: Final = _STREAMED_TOKENS + 2
-    decode_seconds: Final = pauses_after_the_first_frame * _PAUSE_SECONDS
     per_token: Final = [sample.value for sample in _until(rig, f"{name}_sum", model_group=_DECODE)]
     assert len(per_token) == 1, per_token
-    assert per_token[0] >= 0.8 * decode_seconds / (_STREAMED_TOKENS - 1), (
-        f"{per_token[0]} is not the {decode_seconds}s the upstream spent after its first frame "
+    paced_seconds: Final = (_STREAMED_TOKENS - 1) * _PAUSE_SECONDS
+    assert client_decode_seconds >= paced_seconds, f"the client saw the stream paced over {client_decode_seconds}s"
+    assert per_token[0] >= 0.9 * client_decode_seconds / (_STREAMED_TOKENS - 1), (
+        f"{per_token[0]} is not the {client_decode_seconds}s the client waited after its first chunk "
         f"spread over the {_STREAMED_TOKENS - 1} tokens that followed the first"
     )
 

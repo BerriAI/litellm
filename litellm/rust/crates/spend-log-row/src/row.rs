@@ -31,6 +31,8 @@ const MCP_SPEND_LOG_MODEL_PREFIX: &str = "MCP: ";
 const MAX_SPEND_LOG_MODEL_NAME_LENGTH: usize = 256;
 const CLI_SESSION_KEY_PREFIX: &str = "cli-session";
 const JWT_SESSION_KEY_PREFIX: &str = "jwt-session";
+const JWT_SESSION_KEY_MAX_USER_ID_BYTES: usize = 512;
+const JWT_SESSION_KEY_HASHED_USER_ID_PREFIX: &str = "sha256:";
 const SPECIAL_USAGE_FIELDS: [&str; 3] = ["completion_tokens", "prompt_tokens", "total_tokens"];
 
 /// Whether the request succeeded, as the row's `status` column stores it.
@@ -115,9 +117,21 @@ pub fn is_sha256_hex(value: &str) -> bool {
 }
 
 /// The key a request from the JWT of `user_id` is logged under when the JWT maps to no virtual
-/// key, as `get_logged_api_key` names it.
-pub fn jwt_session_key(user_id: &str) -> String {
-    format!("{JWT_SESSION_KEY_PREFIX}-{user_id}")
+/// key, as `get_logged_api_key` names it. The daily rollups index this key next to the user id, so
+/// an id near Postgres's index row limit is hashed, as is one already spelled like a hashed id.
+pub fn jwt_session_key(user_id: &str) -> Option<String> {
+    if user_id.is_empty() {
+        return None;
+    }
+    if user_id.len() > JWT_SESSION_KEY_MAX_USER_ID_BYTES
+        || user_id.starts_with(JWT_SESSION_KEY_HASHED_USER_ID_PREFIX)
+    {
+        let hashed_user_id = hash_token(user_id);
+        return Some(format!(
+            "{JWT_SESSION_KEY_PREFIX}-{JWT_SESSION_KEY_HASHED_USER_ID_PREFIX}{hashed_user_id}"
+        ));
+    }
+    Some(format!("{JWT_SESSION_KEY_PREFIX}-{user_id}"))
 }
 
 /// Whether `value` is spelled as a JWT user's session key, which no key row is stored under.
@@ -133,7 +147,7 @@ fn is_non_secret_key_value(value: &str, key_alias: &Value, user_id: &str) -> boo
         || HASHED_JWT.is_match(value)
         || (value.starts_with(&format!("{CLI_SESSION_KEY_PREFIX}-"))
             && matches!(key_alias, Value::Str(alias) if alias == value))
-        || (!user_id.is_empty() && value == jwt_session_key(user_id))
+        || jwt_session_key(user_id).is_some_and(|own| own == value)
 }
 
 fn redact_logged_api_key(
@@ -891,7 +905,7 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use crate::py::{as_str, get};
-    use crate::{RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder};
+    use crate::{RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder, jwt_session_key};
 
     #[fixture]
     fn row_builder() -> SpendLogRowBuilder {
@@ -899,6 +913,19 @@ mod tests {
             RowConfig::default(),
             Arc::new(TokenRedactor::new(16, Vec::new())),
         )
+    }
+
+    #[rstest]
+    #[case::no_user_id("", None)]
+    #[case::longest_unhashed_user_id(&"a".repeat(512), Some(format!("jwt-session-{}", "a".repeat(512))))]
+    #[case::one_byte_longer(&"a".repeat(513), Some("jwt-session-sha256:02425c0f5b0dabf3d2b9115f3f7723a02ad8bcfb1534a0d231614fd42b8188f6".to_owned()))]
+    #[case::bytes_not_characters(&"é".repeat(257), Some("jwt-session-sha256:db33c4ce9e8a72562c8f24aa67b7abbabdb848426e8ddfff4ee08f6ae04d1b17".to_owned()))]
+    #[case::spelled_like_a_hashed_user_id("sha256:alice", Some("jwt-session-sha256:20fab5f88774f62dccc48ad9e4e2b42e19d9aa6fb236ffab3f315489d6654829".to_owned()))]
+    fn a_user_id_too_long_for_the_rollup_index_gets_a_hashed_session_key(
+        #[case] user_id: &str,
+        #[case] expected: Option<String>,
+    ) {
+        assert_eq!(jwt_session_key(user_id), expected);
     }
 
     fn native_row(
