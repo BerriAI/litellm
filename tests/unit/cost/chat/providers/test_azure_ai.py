@@ -20,6 +20,7 @@ from litellm.cost.chat.providers.azure_ai import (
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
 from litellm.utils import get_model_info
 
+
 def cost_per_token(
     model: str, usage: Usage, request_model: str | None = None, service_tier: str | None = None
 ) -> tuple[float, float]:

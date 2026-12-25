@@ -11,10 +11,6 @@ from litellm.utils import get_model_info
 ROUTER_FEE_ENTRY_NAMES: Final = frozenset({"model-router", "model_router"})
 
 
-def is_router_fee_entry(model: str) -> bool:
-    return model.lower().removeprefix("azure_ai/") in ROUTER_FEE_ENTRY_NAMES
-
-
 def _router_fee_entry_name(model: str) -> str:
     entry_name: Final = model.lower().removeprefix("azure_ai/")
     return entry_name if entry_name in ROUTER_FEE_ENTRY_NAMES else "model_router"

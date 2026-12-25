@@ -17,15 +17,6 @@ def token_detail_value(details: object, key: str) -> int | None:
     return value if isinstance(value, int) else None
 
 
-def get_billable_input_tokens(usage: Usage) -> int:
-    """
-    Returns the number of billable input tokens.
-    Subtracts cached tokens from prompt tokens if applicable.
-    """
-    details: Final = parse_prompt_tokens_details(usage)
-    return usage.prompt_tokens - details["cache_hit_tokens"]
-
-
 class PromptTokensDetailsResult(TypedDict):
     cache_hit_tokens: int
     cache_hit_audio_tokens: ReadOnly[int]
