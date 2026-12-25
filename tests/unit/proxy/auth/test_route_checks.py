@@ -5962,3 +5962,38 @@ def test_admin_viewer_gets_the_same_answer_on_every_subpath_of_a_no_auth_pass_th
         return outcome.split(":", 1)[0]
 
     assert status_on(route) == status_on(_NON_LLM_SUBPATH_OF_CONFIGURED_PASS_THROUGH)
+
+
+_BUILTIN_ALLOWANCE_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS: Final = (
+    "/v1/mcp/custom",
+    "/mcp-rest/custom/x",
+    "/lens/x",
+    "/v1/models/abc",
+)
+
+
+@pytest.mark.parametrize("route", _BUILTIN_ALLOWANCE_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_built_in_route_allowances_do_not_open_a_path_a_configured_pass_through_serves(route: str):
+    served_by_pass_through: Final = _outcome_for_internal_user_key(
+        route, _served_by_configured_pass_through(route), _internal_user_key(), auth=False
+    )
+    served_by_builtin: Final = _outcome_for_internal_user_key(
+        route, _served_by_builtin_handler(route), _internal_user_key(), auth=False
+    )
+
+    assert served_by_pass_through.startswith("401: Authentication Error, Only proxy admin")
+    assert served_by_builtin == "allowed"
+
+
+@pytest.mark.parametrize("route", _LLM_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_a_key_whose_allowed_routes_reach_a_configured_pass_through_path_is_admitted(route: str):
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        allowed_routes=["/v1/live", "/v1/containers/*"],
+    )
+
+    outcome: Final = _outcome_for_internal_user_key(route, _served_by_configured_pass_through(route), key, auth=False)
+
+    assert outcome == "allowed"
+

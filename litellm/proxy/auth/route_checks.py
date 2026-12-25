@@ -6,6 +6,7 @@ from typing import Final, cast
 
 import httpx
 from fastapi import HTTPException, Request, status
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -147,6 +148,7 @@ _GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
 )
 
 
+_KEY_ROUTE_GRANTS: Final = TypeAdapter(tuple[str, ...])
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
 _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
 
@@ -443,7 +445,16 @@ class RouteChecks:
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
             )
-        elif RouteChecks._serves_builtin_llm_api_route(route=route, request=request):
+        elif RouteChecks._dispatched_to_configured_pass_through(request):
+            RouteChecks._configured_pass_through_access_check(
+                user_obj=user_obj,
+                _user_role=_user_role,
+                route=route,
+                request=request,
+                valid_token=valid_token,
+                request_data=request_data,
+            )
+        elif RouteChecks.is_llm_api_route(route=route):
             pass
         elif RouteChecks.is_info_route(route=route):
             # check if user allowed to call an info route
@@ -513,18 +524,7 @@ class RouteChecks:
         ):
             pass
         elif valid_token.allowed_routes:
-            # check if route is in allowed_routes (exact match or prefix match)
-            route_allowed = False
-            for allowed_route in valid_token.allowed_routes:
-                if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
-                    route_allowed = True
-                    break
-
-                if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
-                    route_allowed = True
-                    break
-
-            if not route_allowed:
+            if not RouteChecks._key_allowed_routes_reach(route=route, valid_token=valid_token):
                 RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
         elif litellm.beta_memory_features_enabled and valid_token.user_id and re.match(r"^/v1/memory(?:/|$)", route):
             request.state.scoped_memory_only = True  # rebind-ok: request-local grant for scoped handlers
@@ -643,10 +643,44 @@ class RouteChecks:
         return RouteChecks.is_builtin_eu_jev_decision_route(route=route)
 
     @staticmethod
-    def _serves_builtin_llm_api_route(route: str, request: Request | None) -> bool:
+    def _dispatched_to_configured_pass_through(request: Request | None) -> bool:
         from .auth_utils import request_dispatched_to_pass_through_endpoint  # noqa: PLC0415  # import cycle
 
-        return not request_dispatched_to_pass_through_endpoint(request) and RouteChecks.is_llm_api_route(route=route)
+        return request_dispatched_to_pass_through_endpoint(request)
+
+    @staticmethod
+    def _serves_builtin_llm_api_route(route: str, request: Request | None) -> bool:
+        return not RouteChecks._dispatched_to_configured_pass_through(request) and RouteChecks.is_llm_api_route(
+            route=route
+        )
+
+    @staticmethod
+    def _key_allowed_routes_reach(route: str, valid_token: UserAPIKeyAuth) -> bool:
+        return any(
+            RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route)
+            or RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route)
+            for allowed_route in _KEY_ROUTE_GRANTS.validate_python(valid_token.allowed_routes or ())
+        )
+
+    @staticmethod
+    def _configured_pass_through_access_check(
+        user_obj: LiteLLM_UserTable | None,
+        _user_role: LitellmUserRoles | None,
+        route: str,
+        request: Request,
+        valid_token: UserAPIKeyAuth,
+        request_data: Mapping[str, object],
+    ) -> None:
+        if _user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value:
+            RouteChecks._check_proxy_admin_viewer_access(
+                route=route, _user_role=_user_role, request_data=request_data, request=request
+            )
+            return
+        if RouteChecks.check_passthrough_route_access(route=route, user_api_key_dict=valid_token):
+            return
+        if RouteChecks._key_allowed_routes_reach(route=route, valid_token=valid_token):
+            return
+        RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
 
     @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:
