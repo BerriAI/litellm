@@ -225,6 +225,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
+    LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY,
     DeploymentPricingResolver,
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -574,6 +575,7 @@ _PASS_THROUGH_REQUEST_STATE_KEYS: Final = (
     PASSTHROUGH_FALLBACK_STATE,
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
+    LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
@@ -855,8 +857,13 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         # downstream guardrail scans and snapshots never observe the server streaming marker.
         _parsed_body.clear()
         _parsed_body.update(server_marker_free_body)
+        requested_model: Final[object] = getattr(
+            getattr(request, "state", None), LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY, None
+        )
         managed_model: Final = get_model_from_request(
-            request_data=_parsed_body,
+            request_data={**_parsed_body, "model": requested_model}
+            if isinstance(requested_model, str)
+            else _parsed_body,
             route=get_request_route(request),
             request_headers=request.headers,
             request_query_params=request.query_params,

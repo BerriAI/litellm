@@ -1,6 +1,8 @@
 import base64
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from datetime import datetime
+from queue import SimpleQueue
 from typing import Final
 from uuid import uuid4
 
@@ -11,6 +13,8 @@ from fastapi import Request, Response
 from fastapi.testclient import TestClient
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
 from litellm.proxy import proxy_server
@@ -44,13 +48,21 @@ def proxy(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[Te
     monkeypatch.setattr(
         litellm,
         "credential_list",
-        [CredentialItem(credential_name="named", credential_info={}, credential_values=origin)],
+        [
+            CredentialItem(credential_name="named", credential_info={}, credential_values=origin),
+            CredentialItem(
+                credential_name="rotating",
+                credential_info={},
+                credential_values={**origin, "vertex_project": "renew", "vertex_credentials": '{"type":"disabled"}'},
+            ),
+        ],
     )
     params: Final = {"model": f"vertex_ai/{_MODEL}", "use_in_pass_through": True}
     router: Final = litellm.Router(
         model_list=[
             {"model_name": _MODEL, "litellm_params": {**params, **origin}},
             {"model_name": "named-model", "litellm_params": {**params, "litellm_credential_name": "named"}},
+            {"model_name": "rotating", "litellm_params": {**params, "litellm_credential_name": "rotating"}},
             {
                 "model_name": "other",
                 "litellm_params": {**params, **origin, "vertex_project": "other", "vertex_location": "us-central1"},
@@ -121,6 +133,71 @@ def test_custom_body_routes_by_the_inner_model_and_preserves_query_params(
     assert result.status_code == 200, result.text
     assert json.loads(upstream.calls.last.request.content) == {"model": _MODEL, "input": "a red balloon"}
     assert result.json()["id"] != _RAW
+
+
+class _BudgetRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.groups: Final[SimpleQueue[object]] = SimpleQueue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+        metadata: Final = as_str_mapping(params.get("metadata")) or {}
+        self.groups.put(metadata.get("model_group"))
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_alias_is_charged_to_the_requested_group(
+    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, wrapped: bool
+) -> None:
+    recorder: Final = _BudgetRecorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": _RAW, "status": "completed"})
+    body: Final = {"model": "named-model", "input": "a red balloon"}
+    result: Final = proxy.post(_SHORT, json={"custom_body": body} if wrapped else body)
+    assert result.status_code == 200, result.text
+    assert json.loads(upstream.calls.last.request.content)["model"] == _MODEL
+    assert recorder.groups.get(timeout=5) == "named-model"
+
+
+def test_poll_uses_rotated_credentials_for_the_same_project(proxy: TestClient, respx_mock: respx.MockRouter) -> None:
+    credentials: Final = CredentialAccessor.get_credential_values("named")
+    renewed: Final = CredentialItem(
+        credential_name="rotating", credential_info={}, credential_values={**credentials, "vertex_project": "renew"}
+    )
+    CredentialAccessor.upsert_credentials([renewed])
+    collection: Final = _UPSTREAM.replace("/origin/", "/renew/")
+    respx_mock.post(collection).respond(json={"id": _RAW})
+    create: Final = proxy.post(_SHORT, json={"model": "rotating", "input": "new"})
+    assert create.status_code == 200, create.text
+    upstream: Final = respx_mock.get(f"{collection}/{_RAW}").respond(json={"id": _RAW})
+    poll: Final = proxy.get(f"{_SHORT}/{create.json()['id']}")
+    assert poll.status_code == 200, poll.text
+    assert poll.json() == create.json()
+    assert upstream.calls.last.request.headers["authorization"] == " ".join(("Bearer", _TOKEN))
+
+
+def test_location_only_default_keeps_caller_credentials_and_signed_origin(
+    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key: Final = uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", key)
+    passthrough_endpoint_router.set_default_vertex_config({"vertex_location": "us-central1"})
+    caller: Final = " ".join(("Bearer", uuid4().hex))
+    headers: Final = {"x-litellm-api-key": key, "Authorization": caller}
+    path: Final = _FULL.replace("placeholder", "caller")
+    upstream: Final = respx_mock.get(f"{_UPSTREAM.replace('/origin/', '/caller/')}/{_RAW}").respond(json={"id": _RAW})
+    initial: Final = proxy.get(f"{path}/{_RAW}", headers=headers)
+    assert initial.status_code == 200, initial.text
+    poll: Final = proxy.get(f"{_SHORT}/{initial.json()['id']}", headers=headers)
+    assert poll.status_code == 200, poll.text
+    assert poll.json() == initial.json()
+    assert upstream.call_count == 2
+    assert upstream.calls.last.request.headers["authorization"] == caller
+    assert "x-litellm-api-key" not in upstream.calls.last.request.headers
 
 
 @pytest.mark.parametrize(("method", "suffix"), [("POST", "/cancel"), ("POST", ":cancel"), ("DELETE", "")])

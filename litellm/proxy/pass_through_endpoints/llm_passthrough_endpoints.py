@@ -226,6 +226,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
+    LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY,
     DeploymentPricingResolver,
     WebSocketSessionMeter,
 )
@@ -3787,6 +3788,7 @@ async def _prepare_vertex_auth_headers(
     vertex_project: str | None,
     vertex_location: str | None,
     user_api_key_dict: UserAPIKeyAuth,
+    interaction_route: InteractionRoute | None = None,
 ) -> tuple[Mapping[str, str], bool, str | None, str | None]:
     """
     Prepare authentication headers for Vertex AI pass-through requests.
@@ -3799,6 +3801,7 @@ async def _prepare_vertex_auth_headers(
         vertex_location: Vertex location
         user_api_key_dict: The caller's resolved authentication, so only the secret that
             authenticated them is stripped on the credential-less branch
+        interaction_route: The origin a follow-up request must retain
 
     Returns:
         tuple containing:
@@ -3821,6 +3824,10 @@ async def _prepare_vertex_auth_headers(
         if router_credentials is not None:
             vertex_credentials_str = None
         elif vertex_credentials is not None:
+            if interaction_route is not None and not interaction_route.accepts_credentials(
+                vertex_credentials.vertex_project, vertex_credentials.vertex_location
+            ):
+                raise HTTPException(status_code=400, detail="The originating Vertex deployment is no longer available.")
             # Use credentials from vertex_credentials
             # When vertex_credentials are provided (including default credentials),
             # use their project/location values if available
@@ -3946,13 +3953,13 @@ async def _resolve_interactions_input_routing(
 ) -> InteractionRoute:
     from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InvalidInteractionId
     from litellm.llms.vertex_ai.interactions_passthrough.routing import resolve_interaction_route
-    from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY
 
+    body: Final = await _interaction_create_body(request, endpoint)
     route: Final = await resolve_interaction_route(
         endpoint,
         vertex_project,
         vertex_location,
-        await _interaction_create_body(request, endpoint),
+        body,
         llm_router,
         call_id,
         codec,
@@ -3961,6 +3968,9 @@ async def _resolve_interactions_input_routing(
         raise HTTPException(status_code=400, detail=route.detail)
     if route.body is not None:
         setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, dict(route.body))
+        model: Final = body.get("model") if body is not None else None
+        if isinstance(model, str) and model != route.body.get("model"):
+            setattr(request.state, LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY, model)
     return route
 
 
@@ -4092,13 +4102,6 @@ async def _relay_vertex_call(
         if route is not None
         else passthrough_endpoint_router.get_vertex_credentials(project_id=routed_project, location=routed_location)
     )
-    if (
-        route
-        and vertex_credentials is not None
-        and not route.accepts_credentials(vertex_credentials.vertex_project, vertex_credentials.vertex_location)
-    ):
-        raise HTTPException(status_code=400, detail="The originating Vertex deployment is no longer available.")
-
     # Prepare authentication headers
     (
         headers,
@@ -4112,6 +4115,7 @@ async def _relay_vertex_call(
         vertex_project=routed_project,
         vertex_location=routed_location,
         user_api_key_dict=user_api_key_dict,
+        interaction_route=route,
     )
 
     base_target_url: Final = get_vertex_pass_through_handler.get_default_base_target_url(vertex_location)

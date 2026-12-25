@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -3047,7 +3048,12 @@ def _extract_model_candidates_from_request(
     )
     selects_by_interaction_id: Final = _route_matches_any_marker(route=route, markers=_INTERACTION_BY_ID_ROUTE_MARKERS)
 
-    body_model: Final = request_data.get("model")
+    vertex_body: Final = (
+        as_str_mapping(request_data.get("custom_body"))
+        if route.startswith(("/vertex_ai/", "/vertex-ai/")) and route.rstrip("/").endswith("/interactions")
+        else None
+    )
+    body_model: Final = (vertex_body or request_data).get("model")
     _append_model_candidates(
         candidates,
         _group_of_deployment_selector(body_model, llm_router)
