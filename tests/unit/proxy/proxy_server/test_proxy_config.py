@@ -3899,11 +3899,11 @@ async def test_bucket_config_reload_keeps_jwt_auth_on_when_its_restrictions_chan
     assert await _jwt_auth_after_uploads(monkeypatch, uploads) is True
 
 
-@pytest.mark.parametrize(("stored", "jwt_auth_after"), [("true", True), ("false", False)])
+@pytest.mark.parametrize("stored", ["true", "false"])
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("revision_test_environment")
-async def test_bucket_config_reload_reads_the_jwt_auth_variable_that_only_the_database_stores(
-    monkeypatch: pytest.MonkeyPatch, stored: str, jwt_auth_after: bool
+async def test_bucket_config_reload_applies_an_upload_whose_jwt_auth_variable_only_the_database_stores(
+    monkeypatch: pytest.MonkeyPatch, stored: str
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -3917,7 +3917,7 @@ async def test_bucket_config_reload_reads_the_jwt_auth_variable_that_only_the_da
 
     await proxy_config.reload_bucket_config_models()
 
-    assert proxy_server.general_settings.get("enable_jwt_auth") is jwt_auth_after
+    assert proxy_config.settings.get("enable_jwt_auth") is True
     assert _model_names(router) == {"luna-fast", "luna-new"}
 
 

@@ -9748,22 +9748,25 @@ class ProxyConfig:
         restrictions it started with, since other restrictions load at a restart.
         """
         flag: Final = uploaded.get("enable_jwt_auth")
-        if not self._upload_turns_jwt_auth_on(flag, set_by_the_file):
-            if master_key is None:
-                return _jwt_auth_flag(self._jwt_settings_at_start)
+        turned_on: Final = self._upload_turns_jwt_auth_on(flag, set_by_the_file)
+        if turned_on is None or (not turned_on and master_key is None):
+            return _jwt_auth_flag(self.settings if turned_on is None else self._jwt_settings_at_start)
+        if not turned_on:
             return _jwt_auth_flag(uploaded) if flag is None else {"enable_jwt_auth": False}
         if self.settings.get("enable_jwt_auth") is True or self._restricts_jwt_auth_as_at_start(uploaded):
             return {"enable_jwt_auth": True}
         return _EMPTY_SETTINGS_MAPPING
 
-    def _upload_turns_jwt_auth_on(self, flag: object, set_by_the_file: frozenset[str]) -> bool:
+    def _upload_turns_jwt_auth_on(self, flag: object, set_by_the_file: frozenset[str]) -> bool | None:
         """
         A variable only the DB sets is out of the environment while an upload is prepared, so it is read from the copy.
+
+        None when that variable does not turn JWT auth on: the running value stays, as it did before the copy was read.
         """
         if isinstance(flag, str) and flag.startswith(_SECRET_REFERENCE_PREFIX):
             name: Final = flag.removeprefix(_SECRET_REFERENCE_PREFIX)
             if name in self._db_environment_set_aside and name not in set_by_the_file:
-                return str_to_bool(self._db_environment_set_aside[name]) is True
+                return True if str_to_bool(self._db_environment_set_aside[name]) is True else None
         return _turns_jwt_auth_on(flag)
 
     def _restricts_jwt_auth_as_at_start(self, uploaded: Mapping[str, object]) -> bool:
