@@ -95,6 +95,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_user_object,
     get_user_role,
     is_model_cost_zero,
+    is_teamless_caller,
     is_user_proxy_admin,
     is_valid_fallback_model,
     is_video_retrieval_request,
@@ -725,6 +726,7 @@ async def _can_personal_key_owner_call_model(
         llm_router=llm_router,
         user_object=owner,
         key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+        teamless_caller=is_teamless_caller(valid_token),
     )
 
 

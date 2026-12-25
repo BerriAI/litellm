@@ -55,6 +55,7 @@ from litellm.proxy.auth.auth_checks import (
     can_key_call_resolved_model,
     can_user_call_model,
     get_user_object,
+    is_teamless_caller,
     key_model_aliases_for_auth_check,
     model_matches_any_wildcard_pattern_in_list,
     team_model_aliases_for_auth_check,
@@ -1233,6 +1234,7 @@ async def _key_may_call_model(
             llm_router=llm_router,
             user_object=owner,
             key_model_aliases=key_model_aliases_for_auth_check(user_api_key_dict),
+            teamless_caller=is_teamless_caller(user_api_key_dict),
         )
     except ModelAccessDeniedProxyException:
         return False

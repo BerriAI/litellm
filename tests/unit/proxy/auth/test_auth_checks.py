@@ -39,6 +39,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import (
     _team_soft_budget_check,
+    can_customer_access_model,
     can_key_call_model,
     can_team_access_model,
     check_opaque_inference_controls,
@@ -1865,27 +1866,28 @@ def _router_where_team_b_shares_access_groups() -> litellm.Router:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("team_id", "group", "model", "allowed"),
+    ("team_id", "role", "group", "model", "allowed"),
     [
-        (None, "nova-group", "nova", True),
-        (None, "nova-group", _TEAM_B_INTERNAL_NAME, False),
-        (None, "nova-group", "alias-to-global", True),
-        (None, "nova-group", "alias-to-internal", False),
-        (None, "wild-group", "wild/gpt-5.4-nano", True),
-        (None, "wild-group", "teamwild/gpt-5.4-nano", False),
-        (None, "other-group", "mixed", True),
-        (None, "mixed-group", "mixed", False),
-        ("team-b", "nova-group", _TEAM_B_INTERNAL_NAME, True),
-        ("team-b", "nova-group", "alias-to-internal", True),
-        ("team-b", "wild-group", "teamwild/gpt-5.4-nano", True),
-        ("team-b", "mixed-group", "mixed", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "nova-group", "nova", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "nova-group", _TEAM_B_INTERNAL_NAME, False),
+        (None, LitellmUserRoles.INTERNAL_USER, "nova-group", "alias-to-global", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "nova-group", "alias-to-internal", False),
+        (None, LitellmUserRoles.INTERNAL_USER, "wild-group", "wild/gpt-5.4-nano", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "wild-group", "teamwild/gpt-5.4-nano", False),
+        (None, LitellmUserRoles.INTERNAL_USER, "other-group", "mixed", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", False),
+        (None, LitellmUserRoles.PROXY_ADMIN, "nova-group", _TEAM_B_INTERNAL_NAME, True),
+        ("team-b", LitellmUserRoles.INTERNAL_USER, "nova-group", _TEAM_B_INTERNAL_NAME, True),
+        ("team-b", LitellmUserRoles.INTERNAL_USER, "nova-group", "alias-to-internal", True),
+        ("team-b", LitellmUserRoles.INTERNAL_USER, "wild-group", "teamwild/gpt-5.4-nano", True),
+        ("team-b", LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", True),
     ],
 )
 async def test_a_key_access_group_grants_another_teams_deployment_only_to_that_team(
-    team_id: str | None, group: str, model: str, allowed: bool
+    team_id: str | None, role: LitellmUserRoles, group: str, model: str, allowed: bool
 ):
     router: Final = _router_where_team_b_shares_access_groups()
-    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[group], team_id=team_id)
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[group], team_id=team_id, user_role=role)
 
     if allowed:
         assert await can_key_call_model(model=model, llm_model_list=None, valid_token=key, llm_router=router) is True
@@ -1894,6 +1896,61 @@ async def test_a_key_access_group_grants_another_teams_deployment_only_to_that_t
         await can_key_call_model(model=model, llm_model_list=None, valid_token=key, llm_router=router)
     assert exc_info.value.code == "403"
     assert exc_info.value.type == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "model", "allowed"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, "nova", True),
+        (LitellmUserRoles.INTERNAL_USER, _TEAM_B_INTERNAL_NAME, False),
+        (LitellmUserRoles.PROXY_ADMIN, _TEAM_B_INTERNAL_NAME, True),
+    ],
+)
+async def test_a_teamless_key_owners_access_group_grants_another_teams_deployment_only_to_admins(
+    role: LitellmUserRoles, model: str, allowed: bool
+):
+    router: Final = _router_where_team_b_shares_access_groups()
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [], "query_string": b""}
+    )
+
+    async def run_common_checks() -> bool:
+        return await common_checks(
+            request_body={"model": model},
+            team_object=None,
+            user_object=LiteLLM_UserTable(user_id="key-owner", models=["nova-group"], user_role=role),
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/chat/completions",
+            llm_router=router,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", user_id="key-owner", models=[], user_role=role),
+            request=request,
+            skip_budget_checks=True,
+        )
+
+    if allowed:
+        assert await run_common_checks() is True
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await run_common_checks()
+    assert exc_info.value.code == "403"
+
+
+@pytest.mark.parametrize(("model", "allowed"), [("nova", True), (_TEAM_B_INTERNAL_NAME, False)])
+def test_a_teamless_end_users_access_group_grants_only_deployments_no_team_owns(model: str, allowed: bool):
+    router: Final = _router_where_team_b_shares_access_groups()
+    end_user: Final = LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["nova-group"])
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[])
+
+    if allowed:
+        assert can_customer_access_model(model=model, end_user_object=end_user, llm_router=router, valid_token=key)
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        can_customer_access_model(model=model, end_user_object=end_user, llm_router=router, valid_token=key)
+    assert exc_info.value.code == "403"
 
 
 # ---------------------------------------------------------------------------
