@@ -255,12 +255,12 @@ _TURN_FRAMED_COST_MAP: Final = {
         ({}, TurnFraming(user_turn=3, tool_call=22)),
         ({"token_count_user_turn_framing": 5}, TurnFraming(user_turn=5, tool_call=22)),
         ({"token_count_tool_call_framing": 0}, TurnFraming(user_turn=3, tool_call=0)),
-        ({"token_count_framing": 500}, TurnFraming()),
-        ({"token_count_framing": 500, "token_count_user_turn_framing": 7}, TurnFraming(user_turn=7)),
+        ({"token_count_framing": 500}, TurnFraming(user_turn=3, tool_call=22)),
+        ({"token_count_framing": 500, "token_count_user_turn_framing": 7}, TurnFraming(user_turn=7, tool_call=22)),
         ({"token_count_user_turn_framing": -1, "token_count_tool_call_framing": "22"}, TurnFraming(3, 22)),
     ],
 )
-def test_an_operator_framing_replaces_the_turn_framing_measured_on_the_cost_map_host(
+def test_each_turn_framing_key_in_model_info_replaces_only_its_own_cost_map_value(
     configured: dict[str, object], expected: TurnFraming
 ) -> None:
     settings: Final = resolve_token_count_settings(

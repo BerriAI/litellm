@@ -5187,6 +5187,23 @@ async def test_a_multi_turn_conversation_counts_at_or_just_over_the_bill_on_a_ho
 
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
+async def test_an_operator_framing_keeps_the_per_turn_tokens_the_host_bills(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _single_deployment_router(
+            {"model": _PERPLEXITY_GROK_4_3, "api_base": _NATIVE_RESPONSES_BASE[_PERPLEXITY_GROK_4_3]},
+            {"token_count_framing": 204},
+        ),
+    )
+
+    counted: Final = await _route_count("utils", _earlier_pairs(6), False)
+
+    assert 538 <= counted <= 538 + _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tools", [(), (_GET_WEATHER,), _THREE_TOOLS])
 async def test_the_govcloud_mantle_grok_row_counts_like_the_commercial_row(
     monkeypatch: pytest.MonkeyPatch, tools: tuple[dict[str, object], ...]
