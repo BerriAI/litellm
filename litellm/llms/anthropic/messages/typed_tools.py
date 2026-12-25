@@ -193,10 +193,15 @@ def _computer(name: str, version: str, tool: Mapping[str, object]) -> SchemaTool
     display: Final = (
         f"a {width}x{height} pixel display" if isinstance(width, int) and isinstance(height, int) else "a display"
     )
+    clicks: Final = (
+        " Clicks take no coordinate: mouse_move to the position first, then click."
+        if version < _COMPUTER_MODIFIERS_SINCE
+        else ""
+    )
     return _function(
         name,
         f"Control {display} with the mouse and keyboard, and take screenshots to see it. Coordinates are pixels "
-        "from the top left.",
+        f"from the top left.{clicks}",
         _computer_properties(version, zoom=version >= _COMPUTER_ZOOM_SINCE and tool.get("enable_zoom") is True),
         ("action",),
     )
