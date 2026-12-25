@@ -9750,7 +9750,10 @@ class ProxyConfig:
         restrictions it started with, since other restrictions load at a restart.
         """
         if not self._upload_turns_jwt_auth_on(uploaded.get("enable_jwt_auth"), set_by_the_file):
-            return _jwt_auth_flag(self._jwt_settings_at_start if master_key is None else uploaded)
+            if master_key is not None:
+                return _jwt_auth_flag(uploaded)
+            running: Final = self.settings.get("enable_jwt_auth") is True
+            return {"enable_jwt_auth": True} if running else _jwt_auth_flag(self._jwt_settings_at_start)
         if not self._jwt_auth_off_by_the_file or self._restricts_jwt_auth_as_at_start(uploaded):
             return {"enable_jwt_auth": True}
         return _jwt_auth_flag(self._jwt_settings_at_start) if master_key is None else _EMPTY_SETTINGS_MAPPING

@@ -3905,6 +3905,23 @@ async def test_bucket_config_reload_keeps_the_jwt_auth_value_it_started_with_whe
 
 
 @pytest.mark.asyncio
+async def test_bucket_config_reload_keeps_jwt_auth_on_when_turning_it_off_would_leave_no_auth_on_a_proxy_started_without_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LUNA_JWT_AUTH", "")
+    bucket: Final = _FakeBucket(_jwt_config_set_by_a_variable("false"))
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    for variable in ("true", "false"):
+        bucket.config = _jwt_config_set_by_a_variable(variable)
+        await proxy_config.reload_bucket_config_models()
+
+    assert proxy_config.settings.get("enable_jwt_auth") is True
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_keeps_jwt_auth_on_when_its_restrictions_change_after_it_was_off_and_on_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
