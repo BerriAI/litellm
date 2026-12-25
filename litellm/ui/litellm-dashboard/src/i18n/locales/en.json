@@ -765,6 +765,7 @@
         "actions": "Actions"
       },
       "noneFound": "None found",
+      "model": "Model",
       "possible": "Possible",
       "unchecked": "Couldn't check",
       "versioned": "{{name}} (version {{version}})",

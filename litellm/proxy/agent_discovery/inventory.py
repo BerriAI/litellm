@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .health import DiscoverySourceHealth, health, stale
 from .records import Conflict, Transaction
-from .registration import Registration, Targets, registration, registrations
+from .registration import Models, Registration, Targets, model_deployments, registration, registrations
 
 
 class DiscoveredAgent(BaseModel):
@@ -44,6 +44,8 @@ class Cursor(BaseModel):
 
 
 async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, cursor: str | None) -> DiscoveryInventory:
+    from litellm.proxy.proxy_server import llm_router
+
     selected: Final = (tx.get(source_id),) if source_id else tuple(r for r in tx.records if r.state != "retired")
     records: Final = {r.source_id: r for r in selected}
     versions: Final = [(str(r.source_id), r.inventory_revision) for r in selected]
@@ -80,6 +82,8 @@ async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, curs
     ).fetchall()
     fresh: Final = frozenset(r.source_id for r in selected if stale(tx, r) is None)
     targets: Final[Targets | None] = await registrations(tx.db) if rows else {}
+    # Read after the await, so the router's live list is not reloaded midway.
+    models: Final[Models] = model_deployments(llm_router) if rows else {}
     page: Final = tuple(
         DiscoveredAgent.model_validate(
             {
@@ -89,6 +93,7 @@ async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, curs
                     str(row["external_id"]),
                     targets,
                     row["source_id"] in fresh,
+                    models,
                 ),
             }
         )

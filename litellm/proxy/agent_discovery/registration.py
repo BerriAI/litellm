@@ -1,6 +1,7 @@
 import re
-from collections.abc import Callable, Mapping
-from typing import Final, Literal
+from collections.abc import Callable, Iterator, Mapping
+from types import MappingProxyType
+from typing import Final, Literal, TypeAlias
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -12,19 +13,31 @@ from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy.agent_endpoints.agent_fields import SECRET_REFERENCES
 
 from .contracts import VERTEX_ENGINE_ID, DiscoverySource
-from .targets import Target, Targets, registrations
+from .targets import MODEL_PREFIXES, Models, Target, Targets, model_deployments, registrations
 
-__all__: Final = ("RegisteredAgent", "Registration", "Target", "Targets", "registration", "registrations")
+__all__: Final = (
+    "Models",
+    "RegisteredAgent",
+    "Registration",
+    "Target",
+    "Targets",
+    "model_deployments",
+    "registration",
+    "registrations",
+)
+Kind: TypeAlias = Literal["agent", "model"]
+_NO_MODELS: Final[Models] = MappingProxyType({})
 
 
 class RegisteredAgent(BaseModel):
     model_config = ConfigDict(frozen=True)
     name: str
     version: str | None
+    kind: Kind = "agent"
 
 
 class Registration(BaseModel):
-    """Which LiteLLM agents call a listed cloud agent. `agents` also names those that could not be ruled out."""
+    """Which LiteLLM agents and models call a listed cloud agent. `agents` also names those not ruled out."""
 
     model_config = ConfigDict(frozen=True)
     status: Literal["registered", "not_registered", "unknown"]
@@ -73,12 +86,6 @@ _PROVIDERS: Final = {
     "aws_agentcore": ("bedrock",),
     "azure_foundry": ("azure", "azure_ai"),
     "vertex_ai": ("vertex_ai",),
-}
-
-_MODEL_PREFIX: Final = {
-    "aws_agentcore": "bedrock/agentcore/",
-    "azure_foundry": "azure_ai/agents/",
-    "vertex_ai": "vertex_ai/agent_engine/",
 }
 
 
@@ -177,7 +184,7 @@ def _direct_match(source: DiscoverySource, external_id: str, target: Target) -> 
     if not isinstance(configured, str | None) or not isinstance(provider, str | None):
         return None
     model: Final = bridge_model_name(params)
-    named: Final = model.startswith(_MODEL_PREFIX[source.provider])
+    named: Final = model.startswith(MODEL_PREFIXES[source.provider])
     matched: Final = _model_match(source, external_id, model, target) if named else False
     if not named and source.provider == "azure_foundry" and _calls_agent(source, external_id, model, target):
         return None
@@ -225,18 +232,35 @@ def _verdict(source: DiscoverySource, external_id: str, mentions: Callable[[str]
     return matched
 
 
-def registration(source: DiscoverySource, external_id: str, targets: Targets | None, fresh: bool) -> Registration:
+def _entries(targets: Targets, models: Models) -> Iterator[tuple[Kind, str, tuple[Target, ...]]]:
+    """Agents, then models. They may share a name, so each is judged under its own kind."""
+    for alias, target in sorted(targets.items()):
+        yield "agent", alias, (target,)
+    for name, deployments in sorted(models.items()):
+        yield "model", name, deployments
+
+
+def registration(
+    source: DiscoverySource, external_id: str, targets: Targets | None, fresh: bool, models: Models = _NO_MODELS
+) -> Registration:
     if targets is None:
         return Registration(status="unknown", agents=(), reason="lookup_unavailable")
     mentions: Final = _mentions(source, external_id)
-    verdicts: Final = {
-        alias: _verdict(source, external_id, mentions, target) for alias, target in sorted(targets.items())
-    }
-    matched: Final = tuple(_pinned(alias, targets[alias].params) for alias, verdict in verdicts.items() if verdict)
+    verdicts: Final[tuple[tuple[Kind, str, tuple[tuple[bool | None, Target], ...]], ...]] = tuple(
+        (kind, name, tuple((_verdict(source, external_id, mentions, target), target) for target in deployments))
+        for kind, name, deployments in _entries(targets, models)
+    )
+    matched: Final = tuple(
+        _pinned(kind, name, calling)
+        for kind, name, judged in verdicts
+        if (calling := tuple(target for verdict, target in judged if verdict))
+    )
     if matched:
         return Registration(status="registered", agents=matched, reason=None)
     unresolved: Final = tuple(
-        RegisteredAgent(name=alias, version=None) for alias, verdict in verdicts.items() if verdict is None
+        RegisteredAgent(name=name, version=None, kind=kind)
+        for kind, name, judged in verdicts
+        if any(verdict is None for verdict, _ in judged)
     )
     if unresolved:
         return Registration(status="unknown", agents=unresolved, reason="unresolved_registration")
@@ -245,7 +269,11 @@ def registration(source: DiscoverySource, external_id: str, targets: Targets | N
     return Registration(status="not_registered", agents=(), reason=None)
 
 
-def _pinned(alias: str, params: Mapping[str, object]) -> RegisteredAgent:
-    model: Final = bridge_model_name(params)
-    version: Final = model.partition(":")[2] if model.startswith("azure_ai/agents/") else ""
-    return RegisteredAgent(name=alias, version=version or None)
+def _pinned(kind: Kind, name: str, calling: tuple[Target, ...]) -> RegisteredAgent:
+    models: Final = tuple(bridge_model_name(target.params) for target in calling)
+    versions: Final = frozenset(
+        model.partition(":")[2] if model.startswith("azure_ai/agents/") else "" for model in models
+    )
+    # Deployments under one name that pin different versions have no single version to show.
+    version: Final = next(iter(versions)) if len(versions) == 1 else ""
+    return RegisteredAgent(name=name, version=version or None, kind=kind)
