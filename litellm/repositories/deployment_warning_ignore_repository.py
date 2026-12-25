@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.models.deployment_warning import AdminIgnore
 from litellm.repositories.table_repositories import PrismaTableRepository
 
@@ -23,7 +23,7 @@ def parse_ignores(raw: object) -> Mapping[str, AdminIgnore]:
     try:
         return MappingProxyType(_IGNORES_ADAPTER.validate_python(json.loads(raw) if isinstance(raw, str) else raw))
     except (json.JSONDecodeError, ValidationError):
-        verbose_proxy_logger.warning("Ignoring unreadable %s row", DEPLOYMENT_WARNING_IGNORES_ROW_ID)
+        verbose_db_logger.warning("Ignoring unreadable %s row", DEPLOYMENT_WARNING_IGNORES_ROW_ID)
         return MappingProxyType({})
 
 

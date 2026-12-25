@@ -21,7 +21,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Optional
 
 from litellm._internal_context import with_service_target
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import JWT_SESSION_KEY_PREFIX, SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType
@@ -196,7 +196,7 @@ class SpendCounterReseed:
                 SpendCounterReseed._counter_row(prisma_client, counter_key), name="spend_counter"
             )
         except Exception:
-            verbose_proxy_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
+            verbose_db_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
             return None
         if row is None:
             return None
@@ -304,7 +304,7 @@ class SpendCounterReseed:
                 EndUserRepository(prisma_client).table.find_unique(where=where), name="end_user_spend"
             )
         except Exception:  # noqa: BLE001  # a failed floor read falls back to the cached spend, like from_db
-            verbose_proxy_logger.exception("SpendCounterReseed.end_user_from_db: failed for %s", counter_key)
+            verbose_db_logger.exception("SpendCounterReseed.end_user_from_db: failed for %s", counter_key)
             return None
         if row is None:
             return None
@@ -364,7 +364,7 @@ class SpendCounterReseed:
             try:
                 seeded: Final = await spend_counter_store.seed(counter_key, db_spend, increment_if_lost=False)
             except Exception:
-                verbose_proxy_logger.exception(
+                verbose_db_logger.exception(
                     "SpendCounterReseed.coalesced: failed to warm counter %s",
                     counter_key,
                 )
@@ -426,7 +426,7 @@ class SpendCounterReseed:
                 }
             )
         except Exception:  # noqa: BLE001  # any read failure (DB, stale prisma client) must degrade to the aggregate path
-            verbose_proxy_logger.exception(
+            verbose_db_logger.exception(
                 "SpendCounterReseed.window_from_table: failed for %s=%s window=%s",
                 entity_type,
                 entity_id,
@@ -494,7 +494,7 @@ class SpendCounterReseed:
                 sum={"spend": True},
             )
         except Exception:
-            verbose_proxy_logger.exception(
+            verbose_db_logger.exception(
                 "SpendCounterReseed.window_from_spend_logs: failed for %s=%s",
                 entity_type,
                 entity_id,
@@ -543,7 +543,7 @@ class SpendCounterReseed:
             try:
                 seeded: Final = await spend_counter_store.seed(counter_key, window_spend, increment_if_lost=True)
             except Exception:
-                verbose_proxy_logger.exception(
+                verbose_db_logger.exception(
                     "SpendCounterReseed.coalesced_window: failed to warm counter %s",
                     counter_key,
                 )

@@ -35459,6 +35459,8 @@ export interface components {
             litellm_settings?: {
                 [key: string]: unknown;
             } | null;
+            /** @description Log levels per facility (access, database, proxy, router, sdk, server). Unset keeps today's levels */
+            logging_settings?: components["schemas"]["LoggingSettings"] | null;
             /**
              * Model List
              * @description List of supported models on the server, with model-specific configs
@@ -43646,6 +43648,11 @@ export interface components {
             /** Path */
             path: string;
         };
+        /**
+         * LogFacility
+         * @enum {string}
+         */
+        LogFacility: "access" | "database" | "proxy" | "router" | "sdk" | "server";
         /** LoggingCallbackStatus */
         LoggingCallbackStatus: {
             /** Callbacks */
@@ -43657,6 +43664,24 @@ export interface components {
              * @enum {string}
              */
             status?: "healthy" | "unhealthy";
+        };
+        /**
+         * LoggingSettings
+         * @description The ``logging_settings`` block of the proxy config. Every field unset keeps today's levels.
+         */
+        LoggingSettings: {
+            /**
+             * Facilities
+             * @description Per-facility levels: access, database, proxy, router, sdk, server.
+             */
+            facilities?: {
+                [key: string]: "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+            };
+            /**
+             * Level
+             * @description Level for every facility without a level of its own. Unset keeps LITELLM_LOG and --debug.
+             */
+            level?: ("DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL") | null;
         };
         /**
          * Logprob

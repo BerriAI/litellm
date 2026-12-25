@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Final, TypeAlias
 from pydantic import TypeAdapter
 
 from litellm._internal_context import with_service_target
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import (
     GATEWAY_REQUESTS_MAX_ROWS_PER_UPSERT,
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
@@ -247,7 +247,7 @@ async def commit_gateway_requests_to_db(
             async with db_span("commit_gateway_requests", "LiteLLM_DailyGatewayRequests"):
                 await prisma_client.db.execute_raw(sql, *params)  # pyright: ignore[reportAny]  # untyped prisma client
         except Exception:  # noqa: BLE001 -- keep the chunks already written, hand back the rest for retry
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Gateway request tracking - statement %d of %d failed, %d rows go back for retry",
                 index + 1,
                 len(chunks),
@@ -255,9 +255,7 @@ async def commit_gateway_requests_to_db(
                 exc_info=True,
             )
             return fold_counts(chain.from_iterable(remaining.items() for remaining in chunks[index:]))
-        verbose_proxy_logger.debug(
-            "Gateway request tracking - committed %d aggregated rows in one statement", len(chunk)
-        )
+        verbose_db_logger.debug("Gateway request tracking - committed %d aggregated rows in one statement", len(chunk))
     return _NO_COUNTS
 
 
@@ -319,7 +317,7 @@ class GatewayRequestRedisBuffer:
         )
         overflowed: Final = REDIS_TRANSACTION_BUFFER_MAX_LEN > 0 and pre_trim_len > REDIS_TRANSACTION_BUFFER_MAX_LEN
         if overflowed:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Redis transaction buffer %s exceeded cap of %d; dropped %d oldest entry(s)",
                 REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2,
                 REDIS_TRANSACTION_BUFFER_MAX_LEN,
@@ -346,7 +344,7 @@ class GatewayRequestRedisBuffer:
             async for entry in self._pop_all(key):
                 entries.append(entry)
         except Exception:  # noqa: BLE001 -- fold what was already popped; unread entries stay queued in Redis
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Gateway request tracking - Redis read of %s failed, folding the entries already popped",
                 key,
                 exc_info=True,
@@ -383,7 +381,7 @@ class GatewayRequestRedisBuffer:
         uncommitted: Final = await commit_gateway_requests_to_db(prisma_client=prisma_client, snapshot=buffered)
         if not uncommitted:
             return _NO_COUNTS
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Gateway request tracking - re-queuing %d uncommitted rows to Redis for the next flush", len(uncommitted)
         )
         return await self._requeue(uncommitted)
@@ -392,7 +390,7 @@ class GatewayRequestRedisBuffer:
         try:
             await self.push(snapshot)
         except Exception:  # noqa: BLE001 -- the rows go back to the caller's accumulator instead
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Gateway request tracking - Redis re-queue failed, keeping %d rows in memory for the next flush",
                 len(snapshot),
                 exc_info=True,
@@ -425,7 +423,7 @@ async def flush_gateway_requests(
         await redis_buffer.push(snapshot)
     except Exception:  # noqa: BLE001 -- a failed flush must not stop the scheduler
         accumulator.restore(snapshot)
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Gateway request tracking - failed to buffer %d rows, retrying on the next flush",
             len(snapshot),
             exc_info=True,
@@ -434,7 +432,7 @@ async def flush_gateway_requests(
     try:
         accumulator.restore(await redis_buffer.commit_if_leader(prisma_client))
     except Exception:  # noqa: BLE001 -- entries still in Redis are drained by the next flush
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Gateway request tracking - leader drain failed, buffered rows stay in Redis for the next flush",
             exc_info=True,
         )

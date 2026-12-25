@@ -32,6 +32,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     CatalogEntitlements,
     MCPServerAccess,
@@ -9448,6 +9449,23 @@ class TestGatewaySessionAdmission:
             auth_result, *_rest = await MCPRequestHandler.process_mcp_request(self._scope(token))
         assert auth_result.user_tpm_limit == 1000
         assert auth_result.user_rpm_limit == 50
+
+    async def test_a_session_caller_refused_by_live_policy_is_still_named_as_the_requests_caller(self, monkeypatch):
+        monkeypatch.setenv("DISABLE_LLM_API_ENDPOINTS", "true")
+        token = self._access_token(user_id="blocked-user")
+        slot = RequestAuthSlot()
+        with (
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            patch("litellm.proxy.proxy_server.premium_user", True),
+            self._patch_user_reload(user_id="blocked-user", organization_id="org-123"),
+            capture_request_auth(slot),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await MCPRequestHandler.process_mcp_request(self._scope(token))
+
+        assert (exc_info.value.status_code, exc_info.value.detail) == (403, "LLM API routes are disabled for this instance.")
+        assert slot.auth is not None
+        assert (slot.auth.user_id, slot.auth.org_id) == ("blocked-user", "org-123")
 
     async def test_valid_session_admits_under_live_user_at_aggregate_scope(self):
         token = self._access_token(user_id="sso-user-42")

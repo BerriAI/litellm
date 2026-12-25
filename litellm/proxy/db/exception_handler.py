@@ -6,7 +6,7 @@ from typing import Final, Protocol, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy._types import (
     DB_CONNECTION_ERROR_TYPES,
@@ -823,7 +823,7 @@ async def call_with_db_reconnect_retry(
             _DEFAULT_RECONNECT_LOCK_TIMEOUT_SECONDS,
         )
 
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "DB transport error on read; attempting reconnect-and-retry. reason=%s error=%s",
             reason,
             first_exc,
@@ -842,7 +842,7 @@ async def call_with_db_reconnect_retry(
                 lock_timeout_seconds=resolved_lock_timeout,
             )
         except Exception as reconnect_exc:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "DB reconnect attempt raised; preserving original transport error. reason=%s reconnect_error=%s",
                 reason,
                 reconnect_exc,

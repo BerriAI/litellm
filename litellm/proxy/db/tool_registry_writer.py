@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import TOOL_DISCOVERY_COMMIT_JOB_NAME
 from litellm.proxy._types import ToolDiscoveryQueueItem
 from litellm.proxy.db.db_span import db_span
@@ -146,16 +146,16 @@ async def _write_tool_chunk(
             await prisma_client.db.execute_raw(sql, *params)  # pyright: ignore[reportAny]  # untyped prisma client
     except Exception as e:  # noqa: BLE001  # a failed statement must not stop the remaining chunks
         if can_requeue(e):
-            verbose_proxy_logger.warning("Tool discovery - retrying %d tool rows next tick. Error: %s", len(rows), e)
+            verbose_db_logger.warning("Tool discovery - retrying %d tool rows next tick. Error: %s", len(rows), e)
             return True
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "Tool discovery - dropped %d tool rows: the failed statement may have applied or the database "
             "refused the data, so re-sending it is not safe. Error: %s",
             len(rows),
             e,
         )
         return False
-    verbose_proxy_logger.debug("tool_registry_writer: upserted %d tool(s)", len(rows))
+    verbose_db_logger.debug("tool_registry_writer: upserted %d tool(s)", len(rows))
     return False
 
 
@@ -244,7 +244,7 @@ async def _key_owners_or_none(
     try:
         return await _key_owners(prisma_client, key_hashes)
     except PrismaError as e:
-        verbose_proxy_logger.error("tool_registry_writer owner lookup error: %s", e)
+        verbose_db_logger.error("tool_registry_writer owner lookup error: %s", e)
         return _NO_OWNERS
 
 
@@ -271,7 +271,7 @@ async def list_tools(
         )
         return list(await _with_owners(prisma_client, tuple(_row_to_model(row) for row in rows)))
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer list_tools error: %s", e)
+        verbose_db_logger.error("tool_registry_writer list_tools error: %s", e)
         return []
 
 
@@ -288,7 +288,7 @@ async def get_tool(
             return None
         return (await _with_owners(prisma_client, (_row_to_model(row),)))[0]
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer get_tool error: %s", e)
+        verbose_db_logger.error("tool_registry_writer get_tool error: %s", e)
         return None
 
 
@@ -334,7 +334,7 @@ async def update_tool_policy(
         )
         return await get_tool(prisma_client, tool_name)
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer update_tool_policy error: %s", e)
+        verbose_db_logger.error("tool_registry_writer update_tool_policy error: %s", e)
         return None
 
 
@@ -359,7 +359,7 @@ async def get_tools_by_names(
             for row in rows
         }
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer get_tools_by_names error: %s", e)
+        verbose_db_logger.error("tool_registry_writer get_tools_by_names error: %s", e)
         return {}
 
 
@@ -412,7 +412,7 @@ async def list_overrides_for_tool(
                 )
         return out
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer list_overrides_for_tool error: %s", e)
+        verbose_db_logger.error("tool_registry_writer list_overrides_for_tool error: %s", e)
         return []
 
 
@@ -459,13 +459,13 @@ class ToolPolicyRegistry:
                     self._blocked_tools_by_op_id[op_id] = list(blocked)
 
             self._initialized = True
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "ToolPolicyRegistry: synced %d tool policies and %d object permissions from DB",
                 len(self._tool_input_policies),
                 len(self._blocked_tools_by_op_id),
             )
         except Exception as e:
-            verbose_proxy_logger.exception("ToolPolicyRegistry sync_tool_policy_from_db error: %s", e)
+            verbose_db_logger.exception("ToolPolicyRegistry sync_tool_policy_from_db error: %s", e)
             raise
 
     def get_output_policy(self, tool_name: str) -> str:
@@ -532,7 +532,7 @@ async def add_tool_to_object_permission_blocked(
         )
         return True
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer add_tool_to_object_permission_blocked error: %s", e)
+        verbose_db_logger.error("tool_registry_writer add_tool_to_object_permission_blocked error: %s", e)
         return False
 
 
@@ -559,7 +559,7 @@ async def remove_tool_from_object_permission_blocked(
         )
         return True
     except Exception as e:
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "tool_registry_writer remove_tool_from_object_permission_blocked error: %s",
             e,
         )

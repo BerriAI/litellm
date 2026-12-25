@@ -93,6 +93,7 @@ from litellm.proxy.mcp_server.utils import (
     asgi_scope_fields,
     strip_known_server_prefix,
 )
+from litellm.proxy.request_auth_context import record_request_caller
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
@@ -1914,6 +1915,7 @@ class MCPRequestHandler:
         from litellm.proxy.auth.route_checks import RouteChecks
 
         admitted.budget_reservation = None
+        record_request_caller(admitted)
         try:
             RouteChecks.should_call_route(route=route, valid_token=admitted, request=request)
             await run_centralized_common_checks(

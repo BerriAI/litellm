@@ -9,7 +9,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from types import TracebackType
@@ -2593,3 +2593,103 @@ def test_json_logs_leave_the_active_request_trace_id_off_garbage_collection_reco
 
     assert ["trace_id" in record for record in _stderr_records(capfd)] == [False]
 
+
+
+def _json_line(logger_name: str, msg: str = "message", **extra: object) -> dict[str, object]:
+    record: Final = logging.LogRecord(
+        name=logger_name, level=logging.INFO, pathname="", lineno=0, msg=msg, args=(), exc_info=None
+    )
+    for key, value in extra.items():
+        setattr(record, key, value)
+    return json.loads(JsonFormatter().format(record))
+
+
+@pytest.mark.parametrize(
+    ("logger_name", "facility"),
+    [
+        ("LiteLLM", "sdk"),
+        ("LiteLLM Router", "router"),
+        ("LiteLLM Proxy", "proxy"),
+        ("LiteLLM Proxy.stdout", "proxy"),
+        ("LiteLLM Proxy.database", "database"),
+        ("LiteLLM Proxy.access", "access"),
+        ("uvicorn.access", "access"),
+        ("uvicorn.error", "server"),
+        ("uvicorn", "server"),
+        ("hypercorn.error", "server"),
+        ("_granian", "server"),
+        ("gunicorn.error", "server"),
+    ],
+)
+def test_json_line_names_the_facility_of_its_logger(logger_name: str, facility: str):
+    line: Final = _json_line(logger_name)
+    assert line["facility"] == facility, line
+    assert line["component"] == logger_name, "the facility field must not change the existing component field"
+
+
+@pytest.mark.parametrize(
+    "logger_name", ["httpx", "langfuse", "prisma.client", "LiteLLM Proxyish", "LiteLLMRouter", "root"]
+)
+def test_json_line_of_a_logger_outside_every_facility_has_no_facility_field(logger_name: str):
+    assert "facility" not in _json_line(logger_name)
+
+
+def test_json_line_facility_of_a_litellm_logger_cannot_be_spoofed_by_extra_or_message_content():
+    from_extra: Final = _json_line("LiteLLM Proxy.database", facility="access")
+    from_message: Final = _json_line("LiteLLM Proxy", msg='{"facility": "access", "status": 200}')
+    assert from_extra["facility"] == "database"
+    assert from_message["facility"] == "proxy", from_message
+    assert from_message["status"] == 200, "other parsed message fields keep being promoted"
+
+
+def test_json_line_of_a_logger_outside_every_facility_keeps_its_own_facility_field():
+    assert _json_line("myapp.billing", facility="payments")["facility"] == "payments"
+    assert _json_line("httpx", msg='{"facility": "edge", "status": 200}')["facility"] == "edge"
+
+
+def test_each_litellm_logger_lands_in_its_own_facility():
+    from litellm._logging import verbose_access_logger, verbose_db_logger
+    from litellm._logging_facilities import facility_of
+
+    loggers: Final = (verbose_logger, verbose_router_logger, verbose_proxy_logger, verbose_db_logger, verbose_access_logger)
+    assert [facility_of(logger.name) for logger in loggers] == ["sdk", "router", "proxy", "database", "access"]
+    assert verbose_db_logger.parent is verbose_proxy_logger and verbose_access_logger.parent is verbose_proxy_logger
+
+
+
+class _AccessMessages(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: Final[list[str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@contextlib.contextmanager
+def _access_messages() -> Iterator[list[str]]:
+    from litellm._logging import verbose_access_logger
+
+    handler: Final = _AccessMessages()
+    verbose_access_logger.addHandler(handler)
+    try:
+        yield handler.messages
+    finally:
+        verbose_access_logger.removeHandler(handler)
+
+
+def test_access_logger_still_redacts_a_record_the_access_log_middleware_did_not_scrub():
+    from litellm._logging import verbose_access_logger
+
+    with _access_messages() as messages:
+        verbose_access_logger.error("caller sent %s", "-".join(("sk", "unscrubbed", "access", "record")))
+    assert messages == ["caller sent REDACTED"]
+
+
+def test_access_logger_bounds_a_scrubbed_access_record_like_any_other_line(monkeypatch):
+    from litellm._logging import SCRUBBED_ACCESS_RECORD_LOG_EXTRA, verbose_access_logger
+
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "100")
+    with _access_messages() as messages:
+        verbose_access_logger.error("%s", "x" * 1_000, extra=SCRUBBED_ACCESS_RECORD_LOG_EXTRA)
+    assert len(messages) == 1 and messages[0].startswith("x" * 50) and len(messages[0]) < 300, messages

@@ -12,7 +12,7 @@ no-op when it is absent.
 
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 
 if TYPE_CHECKING:
     # aliased so the annotations below cannot be mistaken for collections.Counter
@@ -106,7 +106,7 @@ class SpendLogCleanupMetrics:
         except Exception as e:  # noqa: BLE001 - a metrics problem must never fail the cleanup run
             # Covers the extra being absent, a duplicate registration (repeated
             # imports under a test runner), and registry misconfiguration alike.
-            verbose_proxy_logger.warning("Could not register spend-log cleanup metrics: %s", e)
+            verbose_db_logger.warning("Could not register spend-log cleanup metrics: %s", e)
 
     @classmethod
     def record_batch(cls, table_name: str, rows_deleted: int, duration_seconds: float) -> None:

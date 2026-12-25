@@ -388,6 +388,7 @@ from litellm._logging import (
     verbose_proxy_logger,
     verbose_router_logger,
 )
+from litellm._logging_facilities import configure_logging_facilities
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import drain_post_call_redis_batches
@@ -1059,6 +1060,7 @@ from litellm.integrations.lens.config import LensController
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream
+from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware
 from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlMiddleware,
     admission_control_state,
@@ -1917,6 +1919,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     existing_database: Final = await _own_database(resources, prisma_client)
 
     init_verbose_loggers()
+    configure_logging_facilities(None)
 
     running_loop: Final = asyncio.get_running_loop()
     _bind_lens_callback_loop(resources, running_loop)
@@ -7563,6 +7566,8 @@ class ProxyConfig:
             environment_first=not self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled(),
         )
         self._bucket_config_unresolved = _unresolved_secret_names(self._bucket_config_read, config)
+        logging_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(config).get("logging_settings")
+        configure_logging_facilities(logging_settings)
 
         self._warn_on_misplaced_jwt_keys(config=config)
 
@@ -7941,6 +7946,8 @@ class ProxyConfig:
 
                         reset_audit_log_callback_cache()
                         _in_memory_loggers[:] = [cb for cb in _in_memory_loggers if not isinstance(cb, S3V2Logger)]
+
+        configure_logging_facilities(logging_settings)
 
         if redis_usage_cache is None:
             env_coordination_redis_cache: Final = await self._init_coordination_redis_env_fallback(
@@ -25188,6 +25195,7 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
+app.add_middleware(AccessLogMiddleware)
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
 
 # Added last on purpose - last-added is outermost, and the client-visible URL

@@ -584,7 +584,7 @@ async def test_cleanup_uses_logger_exception_for_full_traceback(monkeypatch):
     import litellm.proxy.db.db_transaction_queue.spend_log_cleanup as cleanup_module
 
     mock_logger = MagicMock()
-    monkeypatch.setattr(cleanup_module, "verbose_proxy_logger", mock_logger)
+    monkeypatch.setattr(cleanup_module, "verbose_db_logger", mock_logger)
 
     mock_prisma_client = MagicMock()
     _wire_tx(mock_prisma_client.db)
@@ -1321,7 +1321,7 @@ async def test_a_cancelled_run_records_aborted_and_logs_its_progress_before_re_r
     import litellm.proxy.db.db_transaction_queue.spend_log_cleanup as cleanup_module
 
     mock_logger = MagicMock()
-    monkeypatch.setattr(cleanup_module, "verbose_proxy_logger", mock_logger)
+    monkeypatch.setattr(cleanup_module, "verbose_db_logger", mock_logger)
     aborted_runs_before = _runs_recorded("aborted")
     other_runs_before = {outcome: _runs_recorded(outcome) for outcome in _OTHER_OUTCOMES}
 
@@ -1364,7 +1364,7 @@ async def test_progress_reported_for_a_cancelled_run_is_that_run_only(monkeypatc
     import litellm.proxy.db.db_transaction_queue.spend_log_cleanup as cleanup_module
 
     mock_logger = MagicMock()
-    monkeypatch.setattr(cleanup_module, "verbose_proxy_logger", mock_logger)
+    monkeypatch.setattr(cleanup_module, "verbose_db_logger", mock_logger)
 
     mock_prisma_client = MagicMock()
     _wire_tx(mock_prisma_client.db)
@@ -1387,7 +1387,7 @@ async def test_a_size_pass_that_fires_while_an_age_pass_is_running_in_the_same_p
     import litellm.proxy.db.db_transaction_queue.spend_log_cleanup as cleanup_module
 
     mock_logger = MagicMock()
-    monkeypatch.setattr(cleanup_module, "verbose_proxy_logger", mock_logger)
+    monkeypatch.setattr(cleanup_module, "verbose_db_logger", mock_logger)
 
     first_batch_done = asyncio.Event()
     second_run_done = asyncio.Event()

@@ -216,7 +216,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.management.roles.authorize import widened_by_roles, with_role_permissions
 from litellm.proxy.management.roles.feature_flag import roles_enabled
-from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.request_auth_context import record_request_caller, set_request_auth
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
     carry_team_and_user_budget_state,
@@ -2250,6 +2250,7 @@ async def _reject_from_headers_before_reading_body(
         return
     parent_otel_span: Final[Span | None] = getattr(request.state, "parent_otel_span", None)
     if cached_key.blocked is True:
+        record_request_caller(cached_key.model_copy(update={"via_virtual_key": True}))
         request_data: Final = dict(await _preflight_failure_request_data(request, route, cached_key))
         blocked: Final = ProxyException(
             message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
@@ -2289,6 +2290,7 @@ async def _reject_from_headers_before_reading_body(
     except HTTPException as rejection:
         from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
 
+        record_request_caller(rate_limited.model_copy(update={"via_virtual_key": True}))
         proxy_server_request: Final = MappingProxyType(
             {
                 "url": str(request.url),
@@ -2396,6 +2398,7 @@ async def _custom_auth_identity(
     route: str,
     parent_otel_span: Span | None,
 ) -> UserAPIKeyAuth:
+    record_request_caller(token)
     if not getattr(litellm, "enable_post_custom_auth_checks", False) and _should_enforce_custom_auth_key_models():
         await normalize_model_for_auth(request_data, token, request, route)
         request.state.requires_key_model_check = True  # rebind-ok: defer until central grants
@@ -2624,8 +2627,12 @@ async def user_api_key_auth_builder(
                 )
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
+            record_request_caller(
+                None if denied_key is None else denied_key.model_copy(update={"via_virtual_key": True})
+            )
             auth_denial.raise_denial(outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)
+        record_request_caller(authenticated)
         _set_iap_authenticated(
             request,
             _is_configured_jwt_plan(plan, None if handed_key else custom_litellm_key_header_name, route, auth_settings),
@@ -4136,6 +4143,7 @@ async def user_api_key_auth(
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
         _seed_request_user_id(request_auth, request_data, request)
+        record_request_caller(request_auth)
 
         # A body that never parsed is authenticated (so the trace carries identity
         # and this ``auth`` span) but not authorized: there is no model to check it
@@ -4165,7 +4173,7 @@ async def user_api_key_auth(
         model=request_data.get("model"),
     )
     user_api_key_auth_obj.request_route = normalize_request_route(route)
-    REQUEST_AUTH.set(user_api_key_auth_obj)
+    set_request_auth(user_api_key_auth_obj)
 
     if body_parse_exception is not None:
         await _record_unparsable_body_failure(

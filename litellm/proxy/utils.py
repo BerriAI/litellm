@@ -115,7 +115,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_shaped_proxy_exception,
     with_litellm_call_id,
 )
-from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
+from litellm.proxy.spend_tracking.spend_log_error_logger import spend_db_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
 from litellm.responses.streaming_iterator import (
@@ -169,7 +169,7 @@ from litellm import (
     Router,
 )
 from litellm._internal_context import is_tool_error_answered_to_model, service_target
-from litellm._logging import redact_string, verbose_proxy_logger
+from litellm._logging import redact_string, verbose_db_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm._uuid import uuid
 from litellm.caching.caching import DualCache, RedisCache
@@ -7562,14 +7562,14 @@ class PrismaClient:
         self.baseline_accounting_recovery_due_at = 0.0
         self.proxy_logging_obj = proxy_logging_obj
         self.token_auth: DatabaseTokenAuth | None = resolve_database_token_auth()
-        verbose_proxy_logger.debug("Creating Prisma Client..")
+        verbose_db_logger.debug("Creating Prisma Client..")
         try:
             from prisma import Prisma
             from prisma.types import DatasourceOverride
         except Exception as e:
-            verbose_proxy_logger.error("Failed to import Prisma client: %s", e)
-            verbose_proxy_logger.error("This usually means 'prisma generate' hasn't been run yet.")
-            verbose_proxy_logger.error("Please run 'prisma generate' to generate the Prisma client.")
+            verbose_db_logger.error("Failed to import Prisma client: %s", e)
+            verbose_db_logger.error("This usually means 'prisma generate' hasn't been run yet.")
+            verbose_db_logger.error("Please run 'prisma generate' to generate the Prisma client.")
             raise Exception("Unable to find Prisma binaries. Please run 'prisma generate' first.")
         token_auth: Final = self.token_auth
         writer_token_auth: Final = None if database_url_is_pooled() else token_auth
@@ -7635,7 +7635,7 @@ class PrismaClient:
                     log_prefix="[reader]",
                 )
                 self.db = RoutingPrismaWrapper(writer=writer_wrapper, reader=reader_wrapper)
-                verbose_proxy_logger.info(
+                verbose_db_logger.info(
                     "PrismaClient: read-replica routing enabled via DATABASE_URL_READ_REPLICA"
                     + (f" (with {token_auth.label} auto-refresh)" if token_auth is not None else "")
                 )
@@ -7648,7 +7648,7 @@ class PrismaClient:
                 # during the reader token mint, malformed DATABASE_URL_READ_REPLICA,
                 # and Prisma construction errors. Operator restart is required
                 # to retry read-routing once the underlying issue is resolved.
-                verbose_proxy_logger.warning(
+                verbose_db_logger.warning(
                     "Failed to initialize read replica Prisma client: %s. "
                     "Falling back to writer-only mode (no read routing) until proxy restart.",
                     e,
@@ -7702,7 +7702,7 @@ class PrismaClient:
         self._engine_confirmed_dead: bool = False
         self._engine_wait_thread: threading.Thread | None = None
         self._engine_wait_threads: tuple[threading.Thread, ...] = ()
-        verbose_proxy_logger.debug("Success - Created Prisma Client")
+        verbose_db_logger.debug("Success - Created Prisma Client")
 
     @property
     def writer_db(self) -> PrismaWrapper:
@@ -7831,7 +7831,7 @@ class PrismaClient:
             )
             expected_total_views: Final = len(expected_views)
             if ret[0]["view_count"] == expected_total_views:
-                verbose_proxy_logger.info("All necessary views exist!")
+                verbose_db_logger.info("All necessary views exist!")
                 return
             else:
                 ## check if required view exists ##
@@ -7868,7 +7868,7 @@ class PrismaClient:
                         # Find missing views
                         missing_views: Final = expected_views_set.difference(ret_view_names_set)
 
-                        verbose_proxy_logger.warning(
+                        verbose_db_logger.warning(
                             "\n\n\x1b[93mNot all views exist in db, needed for UI 'Usage' tab. Missing=%s.\nRun 'create_views.py' from https://github.com/BerriAI/litellm/tree/main/scripts/db to create missing views.\x1b[0m\n",
                             missing_views,
                         )
@@ -7922,7 +7922,7 @@ class PrismaClient:
             )
         except Exception as e:
             error_msg = f"LiteLLM Prisma Client Exception get_generic_data: {e}"
-            verbose_proxy_logger.error(error_msg)
+            verbose_db_logger.error(error_msg)
             error_msg = error_msg + f"\nException Type: {type(e)}"
             error_traceback: Final = error_msg + "\n" + traceback.format_exc()
             end_time: Final = time.time()
@@ -8069,7 +8069,7 @@ class PrismaClient:
                         hashed_token = hash_token_if_needed(  # rebind-ok: pre-existing rebinding on a rename-only line
                             token=token
                         )
-                        verbose_proxy_logger.debug("PrismaClient: find_unique for token: %s", hashed_token)
+                        verbose_db_logger.debug("PrismaClient: find_unique for token: %s", hashed_token)
                 if query_type == "find_unique" and hashed_token is not None:
                     if token is None:
                         raise HTTPException(
@@ -8218,7 +8218,7 @@ class PrismaClient:
                         response = await query_raw_rows(self.db, sql_query, limit, offset)
                 return response
             elif table_name == "spend":
-                verbose_proxy_logger.debug("PrismaClient: get_data: table_name == 'spend'")
+                verbose_db_logger.debug("PrismaClient: get_data: table_name == 'spend'")
                 if key_val is not None:
                     if query_type == "find_unique":
                         response = await SpendLogsRepository(self).table.find_unique(
@@ -8305,7 +8305,7 @@ class PrismaClient:
             error_msg: Final = prisma_query_info + str(e)
             print_verbose(error_msg)
             error_traceback: Final = error_msg + "\n" + traceback.format_exc()
-            verbose_proxy_logger.debug(error_traceback)
+            verbose_db_logger.debug(error_traceback)
             end_time: Final = time.time()
             _duration: Final = end_time - start_time
 
@@ -8350,7 +8350,7 @@ class PrismaClient:
         """
         start_time: Final = time.time()
         try:
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "PrismaClient: insert_data: %s",
                 {**data, "token": self.hash_token(token=cast("str", data["token"]))}  # cast-ok: a key token is a str
                 if data.get("token") is not None
@@ -8380,7 +8380,7 @@ class PrismaClient:
                         include={"litellm_budget_table": True},
                     )
                 )
-                verbose_proxy_logger.info("Data Inserted into Keys Table")
+                verbose_db_logger.info("Data Inserted into Keys Table")
                 return new_verification_token
             elif table_name == "user":
                 from prisma.errors import UniqueViolationError
@@ -8409,7 +8409,7 @@ class PrismaClient:
                             },
                         )
                     raise e
-                verbose_proxy_logger.info("Data Inserted into User Table")
+                verbose_db_logger.info("Data Inserted into User Table")
                 return new_user_row
             elif table_name == "team":
                 db_data = self.jsonify_team_object(db_data=data)
@@ -8420,7 +8420,7 @@ class PrismaClient:
                         "update": {},  # don't do anything if it already exists
                     },
                 )
-                verbose_proxy_logger.info("Data Inserted into Team Table")
+                verbose_db_logger.info("Data Inserted into Team Table")
                 return new_team_row
             elif table_name == "config":
                 """
@@ -8448,7 +8448,7 @@ class PrismaClient:
                 # invalidate cache so other pods see writes from save_config
                 for k in data:
                     await invalidate_config_param(k)
-                verbose_proxy_logger.info("Data Inserted into Config Table")
+                verbose_db_logger.info("Data Inserted into Config Table")
             elif table_name == "spend":
                 db_data = self.jsonify_object(data=data)
                 new_spend_row: Final = await SpendLogsRepository(self).table.upsert(
@@ -8458,7 +8458,7 @@ class PrismaClient:
                         "update": {},  # don't do anything if it already exists
                     },
                 )
-                verbose_proxy_logger.info("Data Inserted into Spend Table")
+                verbose_db_logger.info("Data Inserted into Spend Table")
                 return new_spend_row
             elif table_name == "user_notification":
                 db_data = self.jsonify_object(data=data)
@@ -8469,7 +8469,7 @@ class PrismaClient:
                         "update": {},  # don't do anything if it already exists
                     },
                 )
-                verbose_proxy_logger.info("Data Inserted into Model Request Table")
+                verbose_db_logger.info("Data Inserted into Model Request Table")
                 return new_user_notification_row
 
         except Exception as e:
@@ -8514,7 +8514,7 @@ class PrismaClient:
         """
         Update existing data
         """
-        verbose_proxy_logger.debug("PrismaClient: update_data, table_name: %s", table_name)
+        verbose_db_logger.debug("PrismaClient: update_data, table_name: %s", table_name)
         start_time: Final = time.time()
         try:
             db_data: Final = self.jsonify_object(data=data)
@@ -8531,7 +8531,7 @@ class PrismaClient:
                     data=with_settings_updated_at(db_data),
                     include=include_object_permission,
                 )
-                verbose_proxy_logger.debug("\033[91m" + f"DB Token Table update succeeded {response}" + "\033[0m")
+                verbose_db_logger.debug("\033[91m" + f"DB Token Table update succeeded {response}" + "\033[0m")
                 _data: Mapping[str, object] = {}
                 if response is not None:
                     try:
@@ -8557,9 +8557,7 @@ class PrismaClient:
                         "update": {**update_key_values},  # just update user-specified values, if it already exists
                     },
                 )
-                verbose_proxy_logger.info(
-                    "\033[91m" + f"DB User Table - update succeeded {update_user_row}" + "\033[0m"
-                )
+                verbose_db_logger.info("\033[91m" + f"DB User Table - update succeeded {update_user_row}" + "\033[0m")
                 return {"user_id": user_id, "data": update_user_row}
             elif team_id is not None or (table_name is not None and table_name == "team") and query_type == "update":
                 """
@@ -8584,9 +8582,7 @@ class PrismaClient:
                         "update": {**update_key_values},  # just update user-specified values, if it already exists
                     },
                 )
-                verbose_proxy_logger.info(
-                    "\033[91m" + f"DB Team Table - update succeeded {update_team_row}" + "\033[0m"
-                )
+                verbose_db_logger.info("\033[91m" + f"DB Team Table - update succeeded {update_team_row}" + "\033[0m")
                 return {"team_id": team_id, "data": update_team_row}
             elif (
                 table_name is not None
@@ -8637,7 +8633,7 @@ class PrismaClient:
                         },
                     )
                 await batcher.commit()
-                verbose_proxy_logger.info("\033[91m" + "DB User Table Batch update succeeded" + "\033[0m")
+                verbose_db_logger.info("\033[91m" + "DB User Table Batch update succeeded" + "\033[0m")
             elif (
                 table_name is not None
                 and table_name == "enduser"
@@ -8662,7 +8658,7 @@ class PrismaClient:
                         },
                     )
                 await batcher.commit()
-                verbose_proxy_logger.info("\033[91m" + "DB End User Table Batch update succeeded" + "\033[0m")
+                verbose_db_logger.info("\033[91m" + "DB End User Table Batch update succeeded" + "\033[0m")
             elif (
                 table_name is not None
                 and table_name == "budget"
@@ -8687,7 +8683,7 @@ class PrismaClient:
                         },
                     )
                 await batcher.commit()
-                verbose_proxy_logger.info("\033[91m" + "DB Budget Table Batch update succeeded" + "\033[0m")
+                verbose_db_logger.info("\033[91m" + "DB Budget Table Batch update succeeded" + "\033[0m")
             elif (
                 table_name is not None
                 and table_name == "team"
@@ -8710,7 +8706,7 @@ class PrismaClient:
                         },
                     )
                 await batcher.commit()
-                verbose_proxy_logger.info("\033[91m" + "DB Team Table Batch update succeeded" + "\033[0m")
+                verbose_db_logger.info("\033[91m" + "DB Team Table Batch update succeeded" + "\033[0m")
 
         except Exception as e:
             import traceback
@@ -8768,7 +8764,7 @@ class PrismaClient:
                         if user_id is not None
                         else {"token": {"in": hashed_tokens}}
                     )
-                verbose_proxy_logger.debug("deleted_tokens: %s", deleted_tokens)
+                verbose_db_logger.debug("deleted_tokens: %s", deleted_tokens)
                 return {"deleted_keys": deleted_tokens}
             elif table_name == "team" and team_id_list is not None and isinstance(team_id_list, list):
                 # admin only endpoint -> `/team/delete`
@@ -8810,15 +8806,15 @@ class PrismaClient:
     async def connect(self):
         start_time: Final = time.time()
         try:
-            verbose_proxy_logger.debug("PrismaClient: connect() called Attempting to Connect to DB")
+            verbose_db_logger.debug("PrismaClient: connect() called Attempting to Connect to DB")
             if self.db.is_connected() is False:
-                verbose_proxy_logger.debug("PrismaClient: DB not connected, Attempting to Connect to DB")
+                verbose_db_logger.debug("PrismaClient: DB not connected, Attempting to Connect to DB")
                 await self.db.connect()
         except Exception as e:
             import traceback
 
             error_msg: Final = f"LiteLLM Prisma Client Exception connect(): {e}"
-            verbose_proxy_logger.warning(error_msg)
+            verbose_db_logger.warning(error_msg)
             error_traceback: Final = error_msg + "\n" + traceback.format_exc()
             end_time: Final = time.time()
             _duration: Final = end_time - start_time
@@ -8881,7 +8877,7 @@ class PrismaClient:
     def _engine_task_finished(self, task: asyncio.Task[object]) -> None:
         self._engine_tasks = self._engine_tasks - {task}
         if not task.cancelled() and (error := task.exception()) is not None:
-            verbose_proxy_logger.error("Prisma engine background task failed: %s", error)
+            verbose_db_logger.error("Prisma engine background task failed: %s", error)
 
     async def _stop_engine_tasks(self) -> None:
         tasks: Final = tuple(self._engine_tasks)
@@ -8896,18 +8892,18 @@ class PrismaClient:
         done, _pending = await asyncio.wait({waiter}, timeout=_SHUTDOWN_RECONNECT_WAIT_SECONDS)
         if waiter not in done:
             waiter.cancel()
-            verbose_proxy_logger.warning("Shutdown stopped waiting for an in-flight DB reconnect")
+            verbose_db_logger.warning("Shutdown stopped waiting for an in-flight DB reconnect")
 
     async def aclose(self) -> None:
-        verbose_proxy_logger.debug("Disconnecting from Prisma")
+        verbose_db_logger.debug("Disconnecting from Prisma")
         try:
             await self.stop_background_tasks()
         except Exception:
-            verbose_proxy_logger.exception("Stopping database background tasks failed")
+            verbose_db_logger.exception("Stopping database background tasks failed")
         try:
             await self.disconnect()
         except Exception:
-            verbose_proxy_logger.exception("Database disconnect failed")
+            verbose_db_logger.exception("Database disconnect failed")
 
     async def stop_background_tasks(self) -> None:
         self._closing = True
@@ -8990,19 +8986,19 @@ class PrismaClient:
         try:
             probe_pid, _ = os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "PID %s is not a child process; skipping waitpid watch.",
                 pid,
             )
             return False
 
         if probe_pid == pid:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "prisma-query-engine PID %s already dead at watch start.",
                 pid,
             )
             if self._consume_expected_death(pid):
-                verbose_proxy_logger.info(
+                verbose_db_logger.info(
                     "PID %s death was planned (engine already replaced); not reconnecting.",
                     pid,
                 )
@@ -9081,14 +9077,14 @@ class PrismaClient:
         if dead_pid != self._engine_pid:
             return
         if self._consume_expected_death(dead_pid):
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "prisma-query-engine PID %s exited as part of a planned restart; "
                 "not reconnecting (engine already replaced).",
                 dead_pid,
             )
             self._cleanup_engine_watcher()
             return
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "prisma-query-engine PID %s exited (waitpid thread); triggering reconnect.",
             dead_pid,
         )
@@ -9143,14 +9139,14 @@ class PrismaClient:
             return
         dead_pid: Final = self._engine_pid
         if self._consume_expected_death(dead_pid):
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "prisma-query-engine PID %s exited (pidfd event) as part of a "
                 "planned restart; not reconnecting (engine already replaced).",
                 dead_pid,
             )
             self._cleanup_engine_watcher()
             return
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "prisma-query-engine PID %s exited (pidfd event); triggering reconnect.",
             dead_pid,
         )
@@ -9175,14 +9171,14 @@ class PrismaClient:
             except ProcessLookupError:
                 dead_pid = self._engine_pid
                 if self._consume_expected_death(dead_pid):
-                    verbose_proxy_logger.info(
+                    verbose_db_logger.info(
                         "prisma-query-engine PID %s gone as part of a planned "
                         "restart; not reconnecting (engine already replaced).",
                         dead_pid,
                     )
                     self._cleanup_engine_watcher()
                     return
-                verbose_proxy_logger.error(
+                verbose_db_logger.error(
                     "prisma-query-engine PID %s gone; triggering reconnect.",
                     dead_pid,
                 )
@@ -9195,7 +9191,7 @@ class PrismaClient:
                 )
                 return
             except (PermissionError, OSError):
-                verbose_proxy_logger.debug(
+                verbose_db_logger.debug(
                     "Cannot signal PID %s; stopping engine poll.",
                     self._engine_pid,
                 )
@@ -9234,25 +9230,25 @@ class PrismaClient:
             return
         pid: Final = self._get_engine_pid()
         if pid == 0:
-            verbose_proxy_logger.debug("Could not find prisma-query-engine PID; engine death detection unavailable.")
+            verbose_db_logger.debug("Could not find prisma-query-engine PID; engine death detection unavailable.")
             return
         self._engine_pid = pid
         self._engine_confirmed_dead = False
-        verbose_proxy_logger.info("Found prisma-query-engine at PID %s.", pid)
+        verbose_db_logger.info("Found prisma-query-engine at PID %s.", pid)
         waitpid_ok: Final = self._try_waitpid_watch(pid)
         pidfd_ok: Final = False if waitpid_ok else self._try_pidfd_watch(pid)
         if waitpid_ok:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Watching engine PID %s via waitpid thread.",
                 pid,
             )
         elif pidfd_ok:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Watching engine PID %s via pidfd.",
                 pid,
             )
         else:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Watching engine PID %s via os.kill polling.",
                 pid,
             )
@@ -9263,7 +9259,7 @@ class PrismaClient:
         """Stop watching the engine process and clean up all resources."""
         self._cleanup_engine_watcher()
         self._engine_confirmed_dead = False
-        verbose_proxy_logger.debug("Stopped engine process watcher.")
+        verbose_db_logger.debug("Stopped engine process watcher.")
 
     def _handle_writer_engine_replaced(self) -> None:
         """Re-arm the engine watcher after a planned writer-engine restart.
@@ -9321,7 +9317,7 @@ class PrismaClient:
 
         if engine_is_dead:
             dead_pid: Final = self._engine_pid
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "prisma-query-engine PID %s is dead; reconnecting.",
                 dead_pid,
             )
@@ -9331,7 +9327,7 @@ class PrismaClient:
             async def _do_heavy_reconnect() -> None:
                 db_url: Final = os.getenv("DATABASE_URL", "")
                 if not db_url:
-                    verbose_proxy_logger.error("DATABASE_URL not set; cannot recreate Prisma client.")
+                    verbose_db_logger.error("DATABASE_URL not set; cannot recreate Prisma client.")
                     raise RuntimeError("DATABASE_URL not set")
                 # Forward the entry-snapshot generation. The engine was
                 # confirmed dead, but a concurrent IAM refresh may have already
@@ -9372,12 +9368,12 @@ class PrismaClient:
             # demoting to the lightweight path.
             self._engine_confirmed_dead = False
         else:
-            verbose_proxy_logger.debug("Performing Prisma DB reconnect (engine alive or unknown).")
+            verbose_db_logger.debug("Performing Prisma DB reconnect (engine alive or unknown).")
 
             async def _do_direct_reconnect() -> None:
                 db_url: Final = os.getenv("DATABASE_URL", "")
                 if not db_url:
-                    verbose_proxy_logger.error("DATABASE_URL not set; cannot reconnect Prisma client.")
+                    verbose_db_logger.error("DATABASE_URL not set; cannot reconnect Prisma client.")
                     raise RuntimeError("DATABASE_URL not set")
                 # Probe the writer BEFORE recreating. A concurrent IAM token
                 # refresh may have just replaced the engine (issue #29176); if
@@ -9390,12 +9386,12 @@ class PrismaClient:
                 if force_recreate is False:
                     try:
                         if await self._writer_is_read_only(writer):
-                            verbose_proxy_logger.warning(
+                            verbose_db_logger.warning(
                                 "Writer answers the probe but its session is read-only "
                                 "(writes fail with SQLSTATE 25006); recreating Prisma client."
                             )
                         else:
-                            verbose_proxy_logger.info(
+                            verbose_db_logger.info(
                                 "Writer healthy on probe; skipping recreate (engine "
                                 "likely already replaced by a token refresh)."
                             )
@@ -9405,7 +9401,7 @@ class PrismaClient:
                             await self._start_engine_watcher()
                             return
                     except Exception as probe_err:
-                        verbose_proxy_logger.warning(
+                        verbose_db_logger.warning(
                             "Writer probe failed (%s); recreating Prisma client.",
                             probe_err,
                         )
@@ -9495,7 +9491,7 @@ class PrismaClient:
             and self._cooldown_applies(stale_read_engine)
             and now - self._db_last_reconnect_attempt_ts < self._db_reconnect_cooldown_seconds
         ):
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Skipping DB reconnect attempt inside lock due to cooldown. reason=%s",
                 reason,
             )
@@ -9507,21 +9503,21 @@ class PrismaClient:
         # connect) will never succeed. Force a full Prisma client recreation
         # to recover from this state.
         if self._consecutive_reconnect_failures >= self._reconnect_escalation_threshold:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Escalating to heavy reconnect after %d consecutive failures. reason=%s",
                 self._consecutive_reconnect_failures,
                 reason,
             )
             self._engine_confirmed_dead = True
 
-        verbose_proxy_logger.warning("Attempting Prisma DB reconnect. reason=%s", reason)
+        verbose_db_logger.warning("Attempting Prisma DB reconnect. reason=%s", reason)
 
         reconnect_succeeded = False
         try:
             await self._run_reconnect_cycle(timeout_seconds=timeout_seconds, force_recreate=force_recreate)
             reconnect_succeeded = True
             self._consecutive_reconnect_failures = 0
-            verbose_proxy_logger.info("Prisma DB reconnect succeeded. reason=%s", reason)
+            verbose_db_logger.info("Prisma DB reconnect succeeded. reason=%s", reason)
         except _ForcedRecreateDeclined as declined:
             # A decline is raised only when the recreate returns False, which
             # happens only at the generation guard, and the generation moves
@@ -9536,7 +9532,7 @@ class PrismaClient:
             # re-arm the dead-engine flag on the very next attempt and send a
             # healthy replacement back down the probe-free heavy path.
             self._consecutive_reconnect_failures = 0
-            verbose_proxy_logger.warning("Prisma DB reconnect declined. reason=%s detail=%s", reason, declined)
+            verbose_db_logger.warning("Prisma DB reconnect declined. reason=%s detail=%s", reason, declined)
         except Exception as reconnect_err:
             self._consecutive_reconnect_failures += 1
             # Remember WHICH engine could not be repaired, so the rest of this
@@ -9555,7 +9551,7 @@ class PrismaClient:
                 self._failed_recreate_generations = MappingProxyType(
                     {**self._failed_recreate_generations, stale_read_engine.wrapper: stale_read_engine.generation}
                 )
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Prisma DB reconnect failed (%d consecutive). reason=%s error=%s",
                 self._consecutive_reconnect_failures,
                 reason,
@@ -9601,7 +9597,7 @@ class PrismaClient:
             and self._cooldown_applies(stale_read_engine)
             and now - self._db_last_reconnect_attempt_ts < self._db_reconnect_cooldown_seconds
         ):
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Skipping DB reconnect attempt due to cooldown. reason=%s",
                 reason,
             )
@@ -9650,7 +9646,7 @@ class PrismaClient:
             raise
         if acquire_task not in done:
             await _abandon_acquire_task()
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Skipping DB reconnect attempt due to lock acquisition timeout. reason=%s timeout=%ss",
                 reason,
                 lock_timeout_seconds,
@@ -9660,7 +9656,7 @@ class PrismaClient:
         try:
             acquire_task.result()
         except Exception as lock_acquire_err:
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Skipping DB reconnect attempt due to lock acquisition error. reason=%s error=%s",
                 reason,
                 lock_acquire_err,
@@ -9680,7 +9676,7 @@ class PrismaClient:
         - A process-level watcher that detects engine death via waitpid thread, pidfd, or os.kill polling.
         """
         if self._closing or self._db_health_watchdog_enabled is not True:
-            verbose_proxy_logger.debug("Prisma DB health watchdog disabled via PRISMA_HEALTH_WATCHDOG_ENABLED")
+            verbose_db_logger.debug("Prisma DB health watchdog disabled via PRISMA_HEALTH_WATCHDOG_ENABLED")
             return
         if self._db_health_watchdog_task is not None:
             return
@@ -9690,7 +9686,7 @@ class PrismaClient:
         # the watcher tracks the writer engine.
         self.writer_db.on_engine_replaced = self._handle_writer_engine_replaced
         self._db_health_watchdog_task = asyncio.create_task(self._db_health_watchdog_loop())
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "Started Prisma DB health watchdog (interval=%ss, reconnect_cooldown=%ss, probe_timeout=%ss, reconnect_timeout=%ss)",
             self._db_health_watchdog_interval_seconds,
             self._db_reconnect_cooldown_seconds,
@@ -9710,7 +9706,7 @@ class PrismaClient:
         except asyncio.CancelledError:
             pass
         self._db_health_watchdog_task = None
-        verbose_proxy_logger.info("Stopped Prisma DB health watchdog")
+        verbose_db_logger.info("Stopped Prisma DB health watchdog")
 
     def start_view_setup_task(self) -> None:
         if self._closing or self._view_setup_task is not None:
@@ -9742,29 +9738,27 @@ class PrismaClient:
     async def _attempt_view_setup(self) -> _ViewSetupAttempt:
         try:
             if not await self._view_setup_gate_table_present():
-                verbose_proxy_logger.debug(
-                    "Waiting for table %s before creating the spend views", _VIEW_SETUP_GATE_TABLE
-                )
+                verbose_db_logger.debug("Waiting for table %s before creating the spend views", _VIEW_SETUP_GATE_TABLE)
                 return "table_missing"
             await self._set_spend_logs_row_count_in_proxy_state()
             await self.check_view_exists()
             return "ready"
         except Exception as e:
-            verbose_proxy_logger.warning("Spend view setup attempt failed, retrying until the schema settles: %s", e)
+            verbose_db_logger.warning("Spend view setup attempt failed, retrying until the schema settles: %s", e)
             return e
 
     def _log_view_setup_timeout(
         self, last_attempt: Literal["table_missing"] | Exception, deadline_seconds: float
     ) -> None:
         if isinstance(last_attempt, Exception):
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Gave up creating the spend views after %ss; the last attempt failed with: %s. "
                 "Fix that error and restart the proxy.",
                 deadline_seconds,
                 last_attempt,
             )
             return
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "Gave up creating the spend views: table %s did not appear within %ss. "
             "Run the database migrations against this database and restart the proxy.",
             _VIEW_SETUP_GATE_TABLE,
@@ -9786,7 +9780,7 @@ class PrismaClient:
                 timeout=self._db_watchdog_reconnect_timeout_seconds,
             )
         except asyncio.TimeoutError:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Reader Prisma client did not recover within %ss; reads stay on the writer.",
                 self._db_watchdog_reconnect_timeout_seconds,
             )
@@ -9832,7 +9826,7 @@ class PrismaClient:
                     timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
                 )
             else:
-                verbose_proxy_logger.debug("Prisma DB health watchdog observed non-DB error: %s", e)
+                verbose_db_logger.debug("Prisma DB health watchdog observed non-DB error: %s", e)
 
     async def recreate_read_only_writer(self, reason: str, timeout_seconds: float | None = None) -> bool:
         """Force-recreate the client behind a writer session that rejects writes
@@ -9845,14 +9839,14 @@ class PrismaClient:
             _READ_ONLY_RECREATE_BACKOFF_CAP_SECONDS,
         )
         if time.time() - self._db_read_only_recreate_ts < backoff_seconds:
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Writer session still read-only after %s recreate(s); backing off %ss. reason=%s",
                 self._db_read_only_recreate_streak,
                 backoff_seconds,
                 reason,
             )
             return False
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Writer session is read-only (writes fail with SQLSTATE 25006); recreating Prisma client. reason=%s",
             reason,
         )
@@ -9897,7 +9891,7 @@ class PrismaClient:
         try:
             await self._run_health_probe(wrapper)
         except Exception as probe_error:  # noqa: BLE001  # any failure means the database is not answering
-            verbose_proxy_logger.debug("Prisma health_check() confirmation probe failed: %s", probe_error)
+            verbose_db_logger.debug("Prisma health_check() confirmation probe failed: %s", probe_error)
             return False
         return True
 
@@ -9950,7 +9944,7 @@ class PrismaClient:
         generation_before: int,
     ) -> None:
         if await self._planned_engine_replacement_absorbed(e, wrapper, generation_before):
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Prisma health_check() connection error raced a planned query-engine replacement; "
                 "not reporting it as a DB exception: %s",
                 e,
@@ -9983,7 +9977,7 @@ class PrismaClient:
             import traceback
 
             error_msg: Final = f"LiteLLM Prisma Client Exception health_check(): {e}"
-            verbose_proxy_logger.warning(error_msg)
+            verbose_db_logger.warning(error_msg)
             error_traceback: Final = error_msg + "\n" + traceback.format_exc()
             end_time: Final = time.time()
             _duration: Final = end_time - start_time
@@ -10022,7 +10016,7 @@ class PrismaClient:
         try:
             return await _fetch_row_count()
         except Exception as e:
-            verbose_proxy_logger.error("Error getting LiteLLM_SpendLogs row count: %s", e)
+            verbose_db_logger.error("Error getting LiteLLM_SpendLogs row count: %s", e)
             return 0
 
     @backoff.on_exception(
@@ -10055,7 +10049,7 @@ class PrismaClient:
             value: Final = float(response_time_ms)
             return value if math.isfinite(value) else None
         except (ValueError, TypeError):
-            verbose_proxy_logger.warning("Invalid response_time_ms value: %s", response_time_ms)
+            verbose_db_logger.warning("Invalid response_time_ms value: %s", response_time_ms)
             return None
 
     def _clean_details(self, details: Mapping[str, object] | None) -> object:
@@ -10065,7 +10059,7 @@ class PrismaClient:
         try:
             return _DECODED_JSON.validate_python(safe_json_loads(safe_dumps(details)))
         except Exception as e:
-            verbose_proxy_logger.warning("Failed to clean details JSON: %s", e)
+            verbose_db_logger.warning("Failed to clean details JSON: %s", e)
             return None
 
     async def save_health_check_result(
@@ -10102,11 +10096,11 @@ class PrismaClient:
             # Add only non-None optional fields
             health_check_data.update({k: v for k, v in optional_fields.items() if v is not None})
 
-            verbose_proxy_logger.debug("Saving health check data: %s", health_check_data)
+            verbose_db_logger.debug("Saving health check data: %s", health_check_data)
             return await HealthCheckRepository(self).table.create(data=health_check_data)
 
         except Exception as e:
-            verbose_proxy_logger.error("Error saving health check result for model %s: %s", model_name, e)
+            verbose_db_logger.error("Error saving health check result for model %s: %s", model_name, e)
             return None
 
     async def get_health_check_history(
@@ -10134,7 +10128,7 @@ class PrismaClient:
             )
             return results
         except Exception as e:
-            verbose_proxy_logger.error("Error getting health check history: %s", e)
+            verbose_db_logger.error("Error getting health check history: %s", e)
             return []
 
     async def get_all_latest_health_checks(self) -> tuple[LatestHealthCheckRow, ...]:
@@ -10550,7 +10544,7 @@ class ProxyUpdateSpend:
             logs_to_process = await dequeue_spend_logs(prisma_client, MAX_LOGS_PER_INTERVAL)
             popped_batch = True
         if len(logs_to_process) > 0:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Spend tracking - processing %d spend logs for DB write",
                 len(logs_to_process),
             )
@@ -10576,7 +10570,7 @@ class ProxyUpdateSpend:
                     ):
                         if not base_url.endswith("/"):
                             base_url += "/"
-                        verbose_proxy_logger.debug("base_url: %s", base_url)
+                        verbose_db_logger.debug("base_url: %s", base_url)
                         json_data = json.dumps(_spend_log_export_rows(rows_to_write))
                         response = await db_writer_client.post(
                             url=base_url + "spend/update",
@@ -10605,14 +10599,14 @@ class ProxyUpdateSpend:
                                         statement_rows,
                                         isolation_budget,
                                     )
-                            verbose_proxy_logger.debug("Flushed %s logs to the DB.", len(batch))
+                            verbose_db_logger.debug("Flushed %s logs to the DB.", len(batch))
                             # Explicitly clear batch memory
                             del batch, batch_with_dates
 
                         # Items already removed from queue at start of function
                         async with prisma_client._spend_log_transactions_lock:
                             remaining_count = len(prisma_client.spend_log_transactions)
-                        verbose_proxy_logger.debug(
+                        verbose_db_logger.debug(
                             "%s logs processed. Remaining in queue: %s", len(logs_to_process), remaining_count
                         )
                     break
@@ -10620,13 +10614,13 @@ class ProxyUpdateSpend:
                     if not _is_transient_spend_log_write_error(e):
                         if PrismaDBExceptionHandler.is_prisma_error(e):
                             await requeue_spend_logs(prisma_client, proxy_logging_obj, logs_to_process)
-                            verbose_proxy_logger.warning(
+                            verbose_db_logger.warning(
                                 "Spend tracking - DB error writing spend logs, requeued %d rows for the next flush. error=%s",
                                 len(logs_to_process),
                                 str(e),
                             )
                         raise
-                    verbose_proxy_logger.warning(
+                    verbose_db_logger.warning(
                         "Spend tracking - transient DB error writing spend logs, retry %d/%d. logs_count=%d, error=%s",
                         i + 1,
                         n_retry_times,
@@ -10721,7 +10715,7 @@ async def update_spend(
     await recover_parked_spend_logs(prisma_client, proxy_logging_obj)
     # Check queue size with lock protection
     queue_size: Final = await _total_queued_spend_transactions(prisma_client)
-    verbose_proxy_logger.debug("Spend Logs transactions: %s", queue_size)
+    verbose_db_logger.debug("Spend Logs transactions: %s", queue_size)
 
     # Process spend log transactions when called directly.
     # This keeps backwards compatibility with the old behavior.
@@ -10740,9 +10734,7 @@ async def _park_spend_logs_in_redis(proxy_logging_obj: ProxyLogging, rows: Seque
     try:
         return await proxy_logging_obj.db_spend_update_writer.redis_update_buffer.store_spend_logs_in_redis(rows)
     except Exception as e:  # noqa: BLE001  # a Redis fault falls back to the in-memory queue, never loses the rows
-        verbose_proxy_logger.warning(
-            "Spend tracking - could not park spend logs in Redis, keeping them in memory: %s", e
-        )
+        verbose_db_logger.warning("Spend tracking - could not park spend logs in Redis, keeping them in memory: %s", e)
         return False
 
 
@@ -10768,7 +10760,7 @@ async def recover_parked_spend_logs(
             await proxy_logging_obj.db_spend_update_writer.redis_update_buffer.get_spend_logs_from_redis_buffer(limit)
         )
     except Exception as e:  # noqa: BLE001  # Redis being down must not stop the regular in-memory flush
-        verbose_proxy_logger.warning("Spend tracking - could not read parked spend logs from Redis: %s", e)
+        verbose_db_logger.warning("Spend tracking - could not read parked spend logs from Redis: %s", e)
         return 0
     if len(rows) == 0:
         return 0
@@ -10777,7 +10769,7 @@ async def recover_parked_spend_logs(
     except BaseException:
         await _park_spend_logs_in_redis(proxy_logging_obj, rows)
         raise
-    verbose_proxy_logger.info("Spend tracking - recovered %d parked spend log rows from Redis", len(rows))
+    verbose_db_logger.info("Spend tracking - recovered %d parked spend log rows from Redis", len(rows))
     return len(rows)
 
 
@@ -10850,7 +10842,7 @@ async def update_daily_tag_spend(
         # the active exception's traceback whenever the suppression env var
         # is unset, which would be a regression for operators who never saw
         # one here before.
-        verbose_proxy_logger.error("Error updating daily tag spend: %s", e)
+        verbose_db_logger.error("Error updating daily tag spend: %s", e)
 
 
 def _rollup_batch_never_applied(e: Exception) -> bool:
@@ -10912,7 +10904,7 @@ async def _write_spend_logs_in_python(
         )
     except asyncio.CancelledError:
         await requeue_spend_logs(prisma_client, proxy_logging_obj, logs_to_process)
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend tracking - spend log write cancelled, requeued %d rows for the next flush",
             len(logs_to_process),
         )
@@ -10929,7 +10921,7 @@ async def _write_spend_logs_in_python(
             logs_to_process=logs_to_process,
         )
     except Exception as guardrail_tracking_err:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend tracking - guardrail usage tracking failed (non-fatal): %s",
             guardrail_tracking_err,
         )
@@ -10972,7 +10964,7 @@ async def _run_spend_logs_job(
                     *tool_usage_to_process,
                     *prisma_client.tool_usage_transactions,
                 ]
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Spend tracking - database unavailable or rollup row lock timed out during tool usage "
                 "flush, requeued %s tool usage transactions for the next flush: %s",
                 len(tool_usage_to_process),
@@ -10981,7 +10973,7 @@ async def _run_spend_logs_job(
             if _rollup_failure_stops_job(tool_tracking_err):
                 raise
         else:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Spend tracking - tool usage flush failed; %s tool usage transactions dropped: %s",
                 len(tool_usage_to_process),
                 tool_tracking_err,
@@ -11004,7 +10996,7 @@ async def _run_spend_logs_job(
                     *model_usage_to_process,
                     *prisma_client.model_usage_transactions,
                 ]
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Spend tracking - database unavailable or rollup row lock timed out during model usage "
                 "flush, requeued %s model usage transactions for the next flush: %s",
                 len(model_usage_to_process),
@@ -11013,7 +11005,7 @@ async def _run_spend_logs_job(
             if _rollup_failure_stops_job(model_usage_err):
                 raise
         else:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Spend tracking - model usage flush failed; %s model usage transactions dropped: %s",
                 len(model_usage_to_process),
                 model_usage_err,
@@ -11035,7 +11027,7 @@ async def _run_spend_logs_job(
                 *unwritten_autorouter_turns.turns,
                 *prisma_client.autorouter_turn_transactions,
             ]
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend tracking - database unavailable during auto-router session rollup flush, "
             "requeued %s unwritten turn transactions for the next flush: %s",
             len(unwritten_autorouter_turns.turns),
@@ -11048,7 +11040,7 @@ async def _run_spend_logs_job(
 
         await flush_shadow_eval_funnel(prisma_client)
     except Exception as funnel_err:  # noqa: BLE001  # a drain bug must not abort the spend job
-        verbose_proxy_logger.error("Spend tracking - shadow eval funnel drain failed: %s", funnel_err)
+        verbose_db_logger.error("Spend tracking - shadow eval funnel drain failed: %s", funnel_err)
 
 
 async def _flush_autorouter_turns(
@@ -11059,7 +11051,7 @@ async def _flush_autorouter_turns(
     try:
         return await flush_autorouter_turn_transactions(prisma_client=prisma_client, transactions=turns)
     except Exception as autorouter_tracking_err:  # noqa: BLE001  # a drain bug must not abort the spend job
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "Spend tracking - auto-router session rollup drain failed; %s turn transactions dropped: %s",
             len(turns),
             autorouter_tracking_err,
@@ -11103,7 +11095,7 @@ async def _drain_spend_logs_queue_to_db(
 
     remaining: Final = await _total_queued_spend_transactions(prisma_client)
     if remaining > 0:
-        spend_log_error(
+        spend_db_error(
             "Spend tracking - %d spend log rows still queued after %d drain passes",
             remaining,
             MAX_SPEND_LOG_DRAIN_ITERATIONS,
@@ -11115,7 +11107,7 @@ async def _park_remaining_spend_logs(prisma_client: PrismaClient, proxy_logging_
     if len(rows) == 0 or await _park_spend_logs_in_redis(proxy_logging_obj, rows):
         return
     await enqueue_spend_logs(prisma_client, rows, at_head=True)
-    spend_log_error(
+    spend_db_error(
         "Spend tracking - %d spend log rows could not be written or parked in Redis and will be lost on exit",
         len(rows),
     )
@@ -11149,7 +11141,7 @@ async def monitor_spend_logs_queue(
     flush_requested: Final = asyncio.Event()
     prisma_client.spend_log_flush_requested = flush_requested  # rebind-ok: the client owns its monitor's flush signal
 
-    verbose_proxy_logger.info(
+    verbose_db_logger.info(
         "Starting spend logs queue monitor (threshold: %s, poll_interval: %ss)", threshold, base_interval
     )
 
@@ -11162,7 +11154,7 @@ async def monitor_spend_logs_queue(
 
             if queue_size > 0:
                 if queue_size >= threshold:
-                    verbose_proxy_logger.debug(
+                    verbose_db_logger.debug(
                         "Spend logs queue size (%s) reached threshold (%s), triggering processing",
                         queue_size,
                         threshold,
@@ -11170,7 +11162,7 @@ async def monitor_spend_logs_queue(
                     # Reset to base interval when threshold is reached
                     current_interval = base_interval
                 else:
-                    verbose_proxy_logger.debug(
+                    verbose_db_logger.debug(
                         "Spend logs queue size (%s) below threshold (%s), processing with backoff",
                         queue_size,
                         threshold,
@@ -11192,7 +11184,7 @@ async def monitor_spend_logs_queue(
             if await _wait_for_spend_log_flush_request(flush_requested, current_interval):
                 current_interval = base_interval
         except Exception as e:
-            spend_log_error("Error in spend logs queue monitor: %s", str(e), exc=e)
+            spend_db_error("Error in spend logs queue monitor: %s", str(e), exc=e)
             # Continue monitoring even if there's an error, with exponential backoff
             current_interval = min(current_interval * backoff_multiplier, max_backoff)
             await asyncio.sleep(current_interval)
@@ -11256,7 +11248,7 @@ async def _keep_charges_of_dropped_logs(repo: SpendLogsRepository, rows: Sequenc
             or isinstance(e, (UnicodeEncodeError, RejectedSpendLogRow))
         ):
             raise
-        spend_log_error(
+        spend_db_error(
             "Spend tracking - could not keep the charges of %d dropped spend log rows. error=%s",
             len(charged),
             str(e),
@@ -11307,7 +11299,7 @@ async def _create_spend_logs_with_poison_isolation(
         budget_left: Final = max(failure_budget - 1, 0)
         if len(rows) == 1:
             request_id: Final = rows[0].get("request_id")
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - dropping spend log row Postgres rejected. request_id=%s error=%s",
                 request_id,
                 str(e),
@@ -11316,7 +11308,7 @@ async def _create_spend_logs_with_poison_isolation(
             await _keep_charges_of_dropped_logs(repo, rows)
             return budget_left
         if budget_left <= 0:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - dropping %d spend log rows without per-row isolation; "
                 "isolation failure budget exhausted for this flush",
                 len(rows),
@@ -11326,7 +11318,7 @@ async def _create_spend_logs_with_poison_isolation(
         mid: Final = len(rows) // 2
         remaining: Final = await _create_spend_logs_with_poison_isolation(repo, rows[:mid], budget_left)
         if remaining <= 0:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - dropping %d spend log rows without per-row isolation; "
                 "isolation failure budget exhausted for this flush",
                 len(rows) - mid,

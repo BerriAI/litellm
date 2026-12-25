@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly
 
 import litellm
-from litellm._logging import verbose_logger, verbose_proxy_logger
+from litellm._logging import verbose_db_logger, verbose_logger, verbose_proxy_logger
 from litellm.constants import HEALTH_CHECK_TIMEOUT_SECONDS, PROXY_DB_LOOKUP_STALL_WINDOW_SECONDS
 from litellm.integrations.SlackAlerting.ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
@@ -2074,7 +2074,7 @@ async def _database_status_within_probe_deadline(database: Database) -> Literal[
 async def _database_status(database: Database) -> Literal["connected", "disconnected"]:
     unreachable: Final = await database.unreachable_pools(DB_READINESS_CHECK_TIMEOUT_SECONDS)
     for failure in unreachable:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "_db_health_readiness_check: the %s database pool is unreachable: %s", failure.pool, failure.cause
         )
     return "disconnected" if unreachable else "connected"

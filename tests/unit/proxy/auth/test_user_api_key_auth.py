@@ -1138,6 +1138,53 @@ async def test_virtual_key_max_budget_decides_a_queued_chat_call(monkeypatch, sp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_limits", "body", "refusal"),
+    [
+        pytest.param({"max_budget": 1.0, "spend": 5.0}, None, "budget_exceeded", id="key over its budget"),
+        pytest.param({"models": ["gpt-allowed"]}, {"model": "gpt-other"}, "key_model_access_denied", id="model"),
+    ],
+)
+async def test_a_request_refused_after_authentication_still_names_its_caller_for_the_access_log(
+    monkeypatch, rust_auth_stores: RustAuthStores, key_limits, body, refusal
+):
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    from litellm.proxy._types import ProxyErrorTypes, ProxyException
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.middleware.access_log_middleware import stored_key_hash
+    from litellm.proxy.proxy_server import hash_token
+    from litellm.proxy.request_auth_context import REQUEST_AUTH, RequestAuthSlot, capture_request_auth
+
+    route: Final = "/queue/chat/completions"
+    key: Final = "-".join(("sk", "refused", "caller"))
+    rust_auth_stores.key.rows[hash_token(key)] = {
+        "token": hash_token(key),
+        "key_alias": "refused-key",
+        "allowed_routes": [route],
+        **key_limits,
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": route, "headers": []})
+    request._url = URL(url=route)
+    if body is not None:
+        request._body = json.dumps(body).encode()
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot):
+        with pytest.raises(ProxyException) as exc_info:
+            await user_api_key_auth(request=request, api_key="Bearer " + key)
+        assert REQUEST_AUTH.get() is None, "a refused request must not seed the pre-call request identity"
+
+    assert exc_info.value.type == ProxyErrorTypes(refusal)
+    assert slot.auth is not None and slot.auth.key_alias == "refused-key"
+    assert stored_key_hash(slot.auth) == hash_token(key)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prohibited_param", ["api_base", "base_url"])
 async def test_user_api_key_auth_fails_with_prohibited_params(prohibited_param):
     """
@@ -3696,6 +3743,9 @@ async def test_customer_model_access_is_checked_against_the_model_the_route_serv
 async def test_cached_admin_service_key_applies_impersonation_header(
     monkeypatch: pytest.MonkeyPatch, blocked: bool, cached_team: bool, last_refreshed_at: float | None
 ) -> None:
+    from litellm.proxy.middleware.access_log_middleware import stored_key_hash
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+
     key: Final = "sk-cached-service-impersonation"
     subject_id: Final = "cached-impersonated-user"
     token: Final = hash_token(key)
@@ -3752,9 +3802,17 @@ async def test_cached_admin_service_key_applies_impersonation_header(
         )
 
     if blocked:
-        with pytest.raises(ProxyException) as denied:
+        slot: Final = RequestAuthSlot()
+        with capture_request_auth(slot), pytest.raises(ProxyException) as denied:
             await authenticate()
         assert denied.value.code == "403"
+        assert slot.auth is not None
+        assert (slot.auth.key_alias, slot.auth.user_id, slot.auth.team_id, stored_key_hash(slot.auth)) == (
+            "cached-service",
+            "service-key-owner",
+            actor.team_id,
+            token,
+        )
     else:
         result: Final = await authenticate()
         assert (result.user_id, result.impersonated_by) == (subject_id, "cached-service")

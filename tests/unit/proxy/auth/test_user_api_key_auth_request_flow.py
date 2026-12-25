@@ -545,6 +545,39 @@ async def test_post_custom_auth_expired_key_returns_unauthorized():
 
 
 @pytest.mark.asyncio
+async def test_a_custom_auth_caller_refused_by_the_post_custom_auth_checks_is_still_named_for_the_access_log(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+
+    async def custom_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(
+            user_id="custom-user",
+            team_id="custom-team",
+            expires=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        )
+
+    server: Final = litellm.proxy.proxy_server
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", True, raising=False)
+    monkeypatch.setattr(server, "user_custom_auth", custom_auth)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", None)
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []},
+        receive=AsyncMock(return_value={"type": "http.request", "more_body": False, "body": b'{"model": "gpt-5.6"}'}),
+    )
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot), pytest.raises(ProxyException) as refused:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+
+    assert refused.value.type == ProxyErrorTypes.expired_key
+    assert slot.auth is not None
+    assert (slot.auth.user_id, slot.auth.team_id) == ("custom-user", "custom-team")
+
+
+@pytest.mark.asyncio
 async def test_custom_auth_honors_key_level_model_access_restriction_allowed_with_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -12502,6 +12535,45 @@ async def test_rate_limited_cached_key_is_refused_before_the_body_is_read() -> N
 
     assert refusal.code == "429", refusal.message
     assert refusal.headers["rate_limited_by"] == "api_key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked, expected_code", ((True, "401"), (False, "429")), ids=("blocked", "rate-limited"))
+async def test_a_cached_key_refused_before_the_body_is_read_still_names_its_caller_for_the_access_log(
+    blocked: bool, expected_code: str
+) -> None:
+    from litellm.proxy.middleware.access_log_middleware import stored_key_hash
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "-".join(("sk", "refused", "before", "body"))
+    cached_key: Final = UserAPIKeyAuth(
+        token=hash_token(api_key),
+        key_alias="refused-early",
+        user_id="early-user",
+        blocked=blocked,
+        rpm_limit=1,
+        models=["gpt-5.6"],
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot):
+        refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)
+
+    assert refusal.code == expected_code, refusal.message
+    assert slot.auth is not None
+    assert (slot.auth.key_alias, slot.auth.user_id, stored_key_hash(slot.auth)) == (
+        "refused-early",
+        "early-user",
+        hash_token(api_key),
+    )
 
 
 @pytest.mark.asyncio
