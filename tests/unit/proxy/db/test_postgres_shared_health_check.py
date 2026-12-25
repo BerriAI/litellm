@@ -210,6 +210,28 @@ async def test_a_pod_that_cannot_read_the_saved_checks_probes_every_deployment_i
     assert pod.saves == ()
 
 
+@pytest.mark.parametrize("first_cycle", ["read_fails", "nothing_saved"])
+async def test_a_verdict_saved_before_this_pod_probed_for_itself_is_not_counted_as_a_new_failure(
+    first_cycle: str,
+) -> None:
+    pod: Final = _Pod()
+    saved_before_the_local_probe: Final = datetime.now(timezone.utc) - timedelta(seconds=30)
+    await pod.cycle(_ScriptedDatabase(wins_the_run=False, read_fails=first_cycle == "read_fails"))
+
+    await pod.cycle(
+        _ScriptedDatabase(
+            wins_the_run=False,
+            saved_checks=(
+                _saved_check("chat-1", "unhealthy", checked_at=saved_before_the_local_probe),
+                _saved_check("image-1", "unhealthy", checked_at=saved_before_the_local_probe),
+            ),
+        )
+    )
+
+    assert pod.probes == 1
+    assert pod.shared.reused_already_counted_verdicts is True
+
+
 def _row(model_id: str, status: str, checked_at: datetime, **fields: object) -> LatestHealthCheckRow:
     return LatestHealthCheckRow.model_validate(_saved_check(model_id, status, checked_at=checked_at, **fields))
 

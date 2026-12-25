@@ -161,14 +161,20 @@ class PostgresSharedHealthCheck:
             verbose_proxy_logger.warning(
                 "Could not read shared health check results from Postgres, probing here instead: %s", e
             )
-            return await probe(model_list)
+            probed_here: Final = await probe(model_list)
+            self._newest_counted_confirmation = datetime.now(timezone.utc)
+            return probed_here
         not_before: Final = datetime.now(timezone.utc) - timedelta(seconds=self._interval_seconds()) - self._lease()
         healthy, unhealthy = endpoints_from_latest_checks(model_list, rows, details=details, not_before=not_before)
         own_ids: Final = {_deployment_id(deployment) for deployment in model_list}
         newest_confirmation: Final = max(
             (row.updated_at for row in rows if row.model_id in own_ids and row.updated_at >= not_before), default=None
         )
-        if newest_confirmation is not None:
+        if newest_confirmation is None:
+            all_probed_here: Final = await with_own_deployments_covered(model_list, (healthy, unhealthy, {}), probe)
+            self._newest_counted_confirmation = datetime.now(timezone.utc)
+            return all_probed_here
+        else:
             counted: Final = self._newest_counted_confirmation
             self.reused_already_counted_verdicts = counted is not None and newest_confirmation <= counted
             self._newest_counted_confirmation = (
