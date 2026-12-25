@@ -1,8 +1,9 @@
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from itertools import groupby
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -24,6 +25,37 @@ def guardrail_names_listed_apart(guardrails: Iterable["GuardrailTypedDict"]) -> 
     running: Final = (guardrail["guardrail_name"] for guardrail in guardrails if guardrail.get("callback") is not None)
     runs: Final = Counter(name for name, _run in groupby(running))
     return frozenset(name for name, count in runs.items() if count > 1)
+
+
+def guardrail_pool_type(guardrail: "GuardrailTypedDict") -> str:
+    kind: Final = guardrail["litellm_params"]["guardrail"]
+    return "custom code" if "." in kind else kind
+
+
+def guardrail_types_by_name(guardrails: Iterable["GuardrailTypedDict"]) -> Mapping[str, tuple[str, ...]]:
+    kinds: Final = frozenset(
+        (guardrail["guardrail_name"], guardrail_pool_type(guardrail))
+        for guardrail in guardrails
+        if guardrail.get("callback") is not None
+    )
+    names: Final = sorted({name for name, _kind in kinds})
+    return MappingProxyType(
+        {name: tuple(sorted(kind for kind_name, kind in kinds if kind_name == name)) for name in names}
+    )
+
+
+def guardrail_names_mixing_types(guardrails: Iterable["GuardrailTypedDict"]) -> frozenset[str]:
+    return frozenset(name for name, kinds in guardrail_types_by_name(guardrails).items() if name and len(kinds) > 1)
+
+
+def overrides_hook_without_its_check(member: "CustomGuardrail", hook_name: str, check_name: str) -> bool:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.integrations.custom_logger import subclass_overrides_hook
+
+    cls: Final = type(member)
+    return subclass_overrides_hook(cls, hook_name, CustomGuardrail) and not subclass_overrides_hook(
+        cls, check_name, CustomGuardrail
+    )
 
 
 def proxy_load_balanced_callbacks(

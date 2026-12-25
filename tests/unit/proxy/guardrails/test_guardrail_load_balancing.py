@@ -33,7 +33,7 @@ from litellm.router_api import ChangeSet
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.guardrails import Guardrail, GuardrailEventHooks, GuardrailStreamScope
 from litellm.types.router import GuardrailTypedDict
-from litellm.types.utils import CallTypesLiteral, ModelResponseStream
+from litellm.types.utils import CallTypes, CallTypesLiteral, ModelResponseStream
 
 
 class MockGuardrail(CustomGuardrail):
@@ -1000,6 +1000,75 @@ async def test_copies_with_another_guardrail_listed_between_them_each_see_what_t
         )
     assert east.seen == [[{"role": "user", "content": "raw"}]] * 5
     assert west.seen == [[{"role": "user", "content": "masked"}]] * 5
+
+
+class DeploymentHookGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str) -> None:
+        super().__init__(guardrail_name=guardrail_name, event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.pre_runs = 0
+        self.post_runs = 0
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        self.pre_runs += 1
+        return kwargs
+
+    async def async_post_call_success_deployment_hook(
+        self, request_data: dict[str, object], response: object, call_type: CallTypes | None
+    ) -> object:
+        self.post_runs += 1
+        return response
+
+
+@pytest.mark.asyncio
+async def test_a_pooled_guardrail_that_overrides_the_deployment_hooks_runs_them_on_one_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copies: Final = (DeploymentHookGuardrail("stamp"), DeploymentHookGuardrail("stamp"))
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(model_list=[], guardrail_list=_pool("stamp", copies, "pre_call")),
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+    for _ in range(10):
+        _ = await litellm.utils.async_pre_call_deployment_hook(
+            {"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}]}, "acompletion"
+        )
+        _ = await litellm.utils.async_post_call_success_deployment_hook(
+            {"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}]},
+            litellm.ModelResponse(),
+            CallTypes.acompletion,
+        )
+    assert sum(copy.pre_runs for copy in copies) == 10
+    assert sum(copy.post_runs for copy in copies) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kinds", "runs"),
+    ((("bedrock", "litellm_content_filter"), 10), (("hooks.PIIFilterA", "hooks.PIIFilterB"), 5)),
+)
+async def test_copies_of_different_guardrail_types_under_one_name_all_run(
+    kinds: tuple[str, str], runs: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copies: Final = tuple(
+        MockGuardrail("mixed", kind, event_hook=GuardrailEventHooks.pre_call, default_on=True) for kind in kinds
+    )
+    guardrail_list: Final[list[GuardrailTypedDict]] = [
+        {"guardrail_name": "mixed", "id": kind, "callback": copy, "litellm_params": {"guardrail": kind, "mode": "pre_call"}}
+        for kind, copy in zip(kinds, copies)
+    ]
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", Router(model_list=[], guardrail_list=guardrail_list))
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+    logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    for _ in range(5):
+        await logging.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            data={"model": "test", "messages": [{"role": "user", "content": "raw"}]},
+            call_type="completion",
+        )
+    assert sum(copy.calls for copy in copies) == runs
 
 
 @pytest.mark.asyncio
