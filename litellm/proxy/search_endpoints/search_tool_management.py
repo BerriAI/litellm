@@ -58,7 +58,7 @@ def _convert_datetime_to_str(value: datetime | str | None) -> str | None:
     return value
 
 
-SecretPath: TypeAlias = tuple[str, ...]
+SecretPath: TypeAlias = tuple[str | int, ...]
 
 
 def _with_secrets_replaced(
@@ -79,30 +79,34 @@ def _with_secret_replaced(
     path: SecretPath, value: object, replace: Callable[[SecretPath, object], object], is_secret: bool
 ) -> object:
     nested: Final = as_str_mapping(value)
-    if nested is not None and len(path) < DEFAULT_MAX_RECURSE_DEPTH:
+    items: Final = as_object_list(value)
+    if len(path) >= DEFAULT_MAX_RECURSE_DEPTH or (nested is None and items is None):
+        return replace(path, value) if is_secret else value
+    if nested is not None:
         return _with_secrets_replaced(nested, replace, path, is_secret)
-    return replace(path, value) if is_secret else value
+    return [_with_secret_replaced((*path, index), item, replace, is_secret) for index, item in enumerate(items or ())]
 
 
 def _masked_secret(_path: SecretPath, value: object) -> object:
     from litellm.litellm_core_utils.litellm_logging import get_masked_values
 
-    items: Final = as_object_list(value)
-    return (
-        get_masked_values({"secret": value}, unmasked_length=4, number_of_asterisks=4)["secret"]
-        if items is None
-        else [get_masked_values({"secret": item}, unmasked_length=4, number_of_asterisks=4)["secret"] for item in items]
-    )
+    return get_masked_values({"secret": value}, unmasked_length=4, number_of_asterisks=4)["secret"]
 
 
 def _shown_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     return _with_secrets_replaced(litellm_params, _masked_secret)
 
 
+def _child(value: object, key: str | int) -> object:
+    if isinstance(key, str):
+        fields: Final = as_str_mapping(value)
+        return None if fields is None else fields.get(key)
+    items: Final = as_object_list(value)
+    return items[key] if items is not None and key < len(items) else None
+
+
 def _value_at(params: Mapping[str, object], path: SecretPath) -> object:
-    return reduce(
-        lambda value, key: None if (fields := as_str_mapping(value)) is None else fields.get(key), path, params
-    )
+    return reduce(_child, path, params)
 
 
 TeamObjectLookup: TypeAlias = Callable[[str, UserAPIKeyAuth], Awaitable[LiteLLM_TeamTable]]
@@ -404,7 +408,7 @@ async def create_search_tool(request: CreateSearchToolRequest):
             result.get("search_tool_name"),
         )
 
-        return result
+        return {**result, "litellm_params": dict(_shown_litellm_params(request.search_tool["litellm_params"]))}
     except Exception as e:
         verbose_proxy_logger.exception("Error adding search tool to db: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -534,7 +538,7 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
             result.get("search_tool_name"),
         )
 
-        return {**result, "litellm_params": request.search_tool["litellm_params"]}
+        return {**result, "litellm_params": dict(_shown_litellm_params(request.search_tool["litellm_params"]))}
     except HTTPException as e:
         raise e
     except Exception as e:

@@ -1124,7 +1124,7 @@ def test_update_search_tool_keeps_the_stored_key_the_dashboard_sends_back_masked
 
     assert response.status_code == 200
     assert shown_params["api_key"] != "tvly-stored-secret"
-    assert response.json()["litellm_params"]["api_key"] == sent_params["api_key"]
+    assert response.json()["litellm_params"]["api_key"] == _masked(expected_api_key)
     assert router.settings().search_tools[0]["litellm_params"]["api_key"] == expected_api_key
 
 
@@ -1718,6 +1718,7 @@ def _generated(prefix: str) -> str:
 
 
 class _EditOutcome(NamedTuple):
+    created_params: dict[str, object]
     shown_params: dict[str, object]
     edit_status: int
     loaded_params: dict[str, object]
@@ -1766,6 +1767,7 @@ def _create_then_edit(
         app.dependency_overrides.pop(user_api_key_auth, None)
     assert listed_params == shown_params
     return _EditOutcome(
+        created.json()["litellm_params"],
         shown_params,
         edited.status_code,
         router.settings().search_tools[0]["litellm_params"],
@@ -1850,6 +1852,7 @@ async def test_nested_secrets_are_masked_where_shown_encrypted_at_rest_and_kept_
     client_secret: Final = _generated("client")
     private_key: Final = _generated("private")
     tokens: Final = [_generated("first"), _generated("second")]
+    listed_secrets: Final = [_generated("labelled"), _generated("header"), _generated("nested")]
     sent_params: Final = {
         "search_provider": "tavily",
         "api_key": _generated("tvly"),
@@ -1859,6 +1862,9 @@ async def test_nested_secrets_are_masked_where_shown_encrypted_at_rest_and_kept_
             "credentials": {"client_id": "search-app", "private_key": private_key},
         },
         "session_tokens": tokens,
+        "api_keys": [{"label": "primary", "value": listed_secrets[0]}],
+        "extra_headers_list": [{"x-api-key": listed_secrets[1]}, {"x-search-team": "research"}],
+        "extra_meta": {"credentials": [[listed_secrets[2]]]},
     }
 
     def edit_client_id(listed: dict[str, object]) -> dict[str, object]:
@@ -1874,12 +1880,18 @@ async def test_nested_secrets_are_masked_where_shown_encrypted_at_rest_and_kept_
         "credentials": {"client_id": _masked("search-app"), "private_key": _masked(private_key)},
     }
     assert outcome.shown_params["session_tokens"] == [_masked(token) for token in tokens]
+    assert (outcome.shown_params["api_keys"], outcome.shown_params["extra_headers_list"]) == (
+        [{"label": _masked("primary"), "value": _masked(listed_secrets[0])}],
+        [{"x-api-key": _masked(listed_secrets[1])}, {"x-search-team": "research"}],
+    )
+    assert outcome.shown_params["extra_meta"] == {"credentials": [[_masked(listed_secrets[2])]]}
+    assert outcome.created_params == outcome.shown_params
     assert outcome.edit_status == 200
     assert outcome.loaded_params == {
         **sent_params,
         "extra_body": {**sent_params["extra_body"], "credentials": {"client_id": "new-app", "private_key": private_key}},
     }
-    secrets_sent: Final = (authorization, client_secret, private_key, *tokens)
+    secrets_sent: Final = (authorization, client_secret, private_key, *tokens, *listed_secrets)
     assert [secret for secret in secrets_sent if secret in json.dumps(outcome.stored_params)] == []
 
 
