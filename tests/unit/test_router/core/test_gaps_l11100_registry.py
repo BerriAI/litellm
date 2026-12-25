@@ -196,21 +196,23 @@ def test_a_deployments_token_limits_stay_off_a_shared_key_the_catalog_sets(make_
     assert _limits(override_id) == (4321, 987)
 
 
-def test_a_deployments_token_limits_fill_a_shared_key_the_catalog_does_not_list(make_core: MakeCore) -> None:
+def test_a_deployments_token_limits_stay_off_a_shared_key_the_catalog_does_not_list(make_core: MakeCore) -> None:
     backend: Final = f"hosted_vllm/{_unique()}"
+    deployment_id: Final = _unique("l11100-limits")
 
     make_core(
         model_list=[
             deployment(
                 "g",
-                _unique("l11100-limits"),
+                deployment_id,
                 model=backend,
                 model_info={"max_input_tokens": 4321, "max_output_tokens": 987},
             )
         ]
     )
 
-    assert _limits(backend) == (4321, 987)
+    assert _limits(backend) == (None, None)
+    assert _limits(deployment_id) == (4321, 987)
 
 
 def test_a_responses_model_registers_its_backend_key_with_and_without_the_responses_segment(

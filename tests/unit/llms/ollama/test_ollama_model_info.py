@@ -748,7 +748,7 @@ class TestOllamaGetModelInfo:
     def test_proxy_model_info_for_a_router_deployment_reads_what_the_server_reports(
         self, monkeypatch, model, deployment_model_info, show_status, expected
     ):
-        from litellm.proxy.auth.model_checks import deployment_model_info as proxy_model_info
+        from litellm.proxy import proxy_server
 
         show_response = {
             "capabilities": ["completion", "vision", "thinking"],
@@ -759,11 +759,10 @@ class TestOllamaGetModelInfo:
             lambda url, json, headers=None, timeout=None: DummyResponse(show_response, status_code=show_status),
         )
         litellm_params = {"model": model, "api_base": "https://ollama.test"}
-        litellm.Router(
-            model_list=[{"model_name": "cloud", "litellm_params": litellm_params, "model_info": deployment_model_info}]
-        )
+        deployment = {"model_name": "cloud", "litellm_params": litellm_params, "model_info": deployment_model_info}
+        monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
 
-        model_info = proxy_model_info(model, litellm_params)
+        model_info = proxy_server._get_proxy_model_info(model=deployment)["model_info"]
 
         assert (
             model_info.get("max_input_tokens"),
