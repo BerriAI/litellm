@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
 from litellm.proxy import proxy_server
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     _encode_interaction_response,
     _resolve_interactions_input_routing,
@@ -63,6 +64,11 @@ def proxy(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[Te
             {"model_name": _MODEL, "litellm_params": {**params, **origin}},
             {"model_name": "named-model", "litellm_params": {**params, "litellm_credential_name": "named"}},
             {"model_name": "rotating", "litellm_params": {**params, "litellm_credential_name": "rotating"}},
+            {
+                "model_name": "owned",
+                "model_info": {"team_id": "owner"},
+                "litellm_params": {**params, **origin, "vertex_project": "private"},
+            },
             {
                 "model_name": "other",
                 "litellm_params": {**params, **origin, "vertex_project": "other", "vertex_location": "us-central1"},
@@ -198,6 +204,41 @@ def test_location_only_default_keeps_caller_credentials_and_signed_origin(
     assert upstream.call_count == 2
     assert upstream.calls.last.request.headers["authorization"] == caller
     assert "x-litellm-api-key" not in upstream.calls.last.request.headers
+
+
+@pytest.mark.parametrize("team_id", ["owner", "another", None])
+def test_interaction_credentials_follow_the_authenticated_team(
+    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, team_id: str | None
+) -> None:
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, team_id=team_id, models=["owned"])
+
+    secret: Final = uuid4().hex
+    monkeypatch.setenv("LITELLM_SALT_KEY", secret)
+    monkeypatch.setattr(proxy_server, "master_key", uuid4().hex)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
+    headers: Final = {"x-litellm-api-key": uuid4().hex}
+    collection: Final = _UPSTREAM.replace("/origin/", "/private/")
+    create: Final = respx_mock.post(collection).respond(json={"id": _RAW})
+    item: Final = respx_mock.get(f"{collection}/{_RAW}").respond(json={"id": _RAW})
+    opaque: Final = InteractionIdCodec(secret.encode()).encode("private", "global", _RAW)
+    body: Final = {"model": "owned", "input": "hello"}
+    first: Final = proxy.post(_SHORT, json=body, headers=headers)
+    follow: Final = proxy.post(_SHORT, json={**body, "previous_interaction_id": opaque}, headers=headers)
+    poll: Final = proxy.get(f"{_SHORT}/{opaque}", headers=headers)
+    if team_id == "owner":
+        for response in (first, follow, poll):
+            assert response.status_code == 200, response.text
+            assert response.json()["id"] == opaque
+        assert json.loads(create.calls.last.request.content) == {
+            **body,
+            "model": _MODEL,
+            "previous_interaction_id": _RAW,
+        }
+        assert item.calls.last.request.headers["authorization"] == " ".join(("Bearer", _TOKEN))
+    else:
+        assert all(response.status_code == 401 for response in (first, follow, poll))
+        assert not respx_mock.calls
 
 
 @pytest.mark.parametrize(("method", "suffix"), [("POST", "/cancel"), ("POST", ":cancel"), ("DELETE", "")])

@@ -3950,6 +3950,7 @@ async def _resolve_interactions_input_routing(
     llm_router: litellm.Router | None,
     call_id: str,
     codec: InteractionIdCodec,
+    team_id: str | None = None,
 ) -> InteractionRoute:
     from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InvalidInteractionId
     from litellm.llms.vertex_ai.interactions_passthrough.routing import resolve_interaction_route
@@ -3963,6 +3964,7 @@ async def _resolve_interactions_input_routing(
         llm_router,
         call_id,
         codec,
+        team_id,
     )
     if isinstance(route, InvalidInteractionId):
         raise HTTPException(status_code=400, detail=route.detail)
@@ -4086,7 +4088,7 @@ async def _relay_vertex_call(
     codec: Final = _interaction_id_codec(endpoint, general_settings)
     route: Final = (
         await _resolve_interactions_input_routing(
-            endpoint, request, vertex_project, vertex_location, llm_router, call_id, codec
+            endpoint, request, vertex_project, vertex_location, llm_router, call_id, codec, user_api_key_dict.team_id
         )
         if codec is not None
         else None
@@ -4098,7 +4100,9 @@ async def _relay_vertex_call(
 
     vertex_credentials: Final = (
         route.credentials
-        or passthrough_endpoint_router.get_vertex_interaction_credentials(routed_project, routed_location)
+        or passthrough_endpoint_router.get_vertex_interaction_credentials(
+            routed_project, routed_location, user_api_key_dict.team_id
+        )
         if route is not None
         else passthrough_endpoint_router.get_vertex_credentials(project_id=routed_project, location=routed_location)
     )
