@@ -190,7 +190,6 @@ class InteractionsHTTPHandler(_BaseHTTPHandler):
                     model=model,
                     logging_obj=logging_obj,
                     interactions_api_config=interactions_api_config,
-                    custom_llm_provider=custom_llm_provider,
                 )
             else:
                 response = sync_httpx_client.post(
@@ -287,7 +286,6 @@ class InteractionsHTTPHandler(_BaseHTTPHandler):
                     model=model,
                     logging_obj=logging_obj,
                     interactions_api_config=interactions_api_config,
-                    custom_llm_provider=custom_llm_provider,
                 )
             else:
                 response = await async_httpx_client.post(
@@ -311,7 +309,6 @@ class InteractionsHTTPHandler(_BaseHTTPHandler):
         model: str | None,
         logging_obj: LiteLLMLoggingObj,
         interactions_api_config: BaseInteractionsAPIConfig,
-        custom_llm_provider: str,
     ) -> SyncInteractionsAPIStreamingIterator:
         """Create a synchronous streaming iterator.
 
@@ -323,7 +320,6 @@ class InteractionsHTTPHandler(_BaseHTTPHandler):
             model=model,
             interactions_api_config=interactions_api_config,
             logging_obj=logging_obj,
-            custom_llm_provider=custom_llm_provider,
         )
 
     def _create_async_streaming_iterator(
@@ -332,7 +328,6 @@ class InteractionsHTTPHandler(_BaseHTTPHandler):
         model: str | None,
         logging_obj: LiteLLMLoggingObj,
         interactions_api_config: BaseInteractionsAPIConfig,
-        custom_llm_provider: str,
     ) -> InteractionsAPIStreamingIterator:
         """Create an asynchronous streaming iterator.
 
@@ -344,7 +339,6 @@ class InteractionsHTTPHandler(_BaseHTTPHandler):
             model=model,
             interactions_api_config=interactions_api_config,
             logging_obj=logging_obj,
-            custom_llm_provider=custom_llm_provider,
         )
 
     # =========================================================

@@ -273,10 +273,11 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
 
     def _with_deployment_debug_info(self, error: Exception) -> Exception:
         details: Final[Mapping[str, object]] = self.logging_obj.model_call_details
+        logged_provider: Final = details.get("custom_llm_provider")
         return with_deployment_debug_info(
             error,
             self.model or self.logging_obj.model or "",
-            self.custom_llm_provider or "",
+            self.custom_llm_provider or (logged_provider if isinstance(logged_provider, str) else ""),
             details.get("litellm_params"),
         )
 
