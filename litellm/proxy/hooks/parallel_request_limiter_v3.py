@@ -2613,9 +2613,10 @@ async def caller_model_rate_limit_response(
 
 
 async def caller_has_model_rate_limits(limiter: object, user_api_key_dict: UserAPIKeyAuth, model: str) -> bool:
-    """Whether any per-model limit of the caller's, at any scope, covers ``model``."""
+    """Whether any per-model limit of the caller's, at any scope, covers ``model``. An active limiter that cannot
+    answer, such as the legacy multi-instance one, counts as a limit, since it never checked ``model``."""
     if not isinstance(limiter, ParallelRequestLimiterHook):
-        return False
+        return limiter is not None
     scoped: Final = await run_scoped(
         limiter, user_api_key_dict, MappingProxyType({"model": model}), {"kind": "sub_call"}, {"kind": "build"}
     )

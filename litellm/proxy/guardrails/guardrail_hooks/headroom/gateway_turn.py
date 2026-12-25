@@ -23,7 +23,9 @@ _REWRITABLE_KEYS: Final = (*ROW_KEYS, "system", "instructions", "tools", "tool_c
 _SENT_KEYS: Final = (*_REWRITABLE_KEYS, "model", "max_tokens", "max_output_tokens", "stream")
 # Where each wire shape carries the effort level (Chat Completions, Responses, Anthropic Messages) and the
 # levels that shape takes.
-_OPENAI_EFFORTS: Final = frozenset(get_args(REASONING_EFFORT))
+# Every level from lowest to highest; Anthropic's levels are a subset.
+_EFFORT_ORDER: Final[tuple[str, ...]] = get_args(REASONING_EFFORT)
+_OPENAI_EFFORTS: Final = frozenset(_EFFORT_ORDER)
 _EFFORT_LEVELS: Final = {
     "reasoning_effort": _OPENAI_EFFORTS,
     "reasoning": _OPENAI_EFFORTS,
@@ -220,19 +222,29 @@ def _known_level(levels: frozenset[str], value: object) -> str | None:
     return value if isinstance(value, str) and value in levels else None
 
 
+def _lowers(sent_level: object, returned_level: str | None) -> bool:
+    """Whether ``returned_level`` is below the caller's level. Headroom may lower effort, never raise it, so it never
+    spends more than the caller asked for."""
+    return (
+        returned_level is not None
+        and isinstance(sent_level, str)
+        and sent_level in _EFFORT_ORDER
+        and _EFFORT_ORDER.index(returned_level) < _EFFORT_ORDER.index(sent_level)
+    )
+
+
 def _returned_effort(levels: frozenset[str], sent: object, returned: object) -> object | None:
-    """The sent effort value carrying the level Headroom returned, or None when there is no new known level."""
+    """The sent effort value carrying the lower level Headroom returned, or None when there is no lower known level."""
     if isinstance(sent, str):
         level: Final = _known_level(levels, returned)
-        return level if level is not None and level != sent else None
+        return level if _lowers(sent, level) else None
     sent_fields: Final = as_str_mapping(sent) or {}
     returned_level: Final = _known_level(levels, (as_str_mapping(returned) or {}).get("effort"))
-    changed: Final = returned_level is not None and returned_level != sent_fields.get("effort")
-    return {**sent_fields, "effort": returned_level} if changed and "effort" in sent_fields else None
+    return {**sent_fields, "effort": returned_level} if _lowers(sent_fields.get("effort"), returned_level) else None
 
 
 def effort_rewrites(request: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
-    """Headroom may change the effort level the caller set, never add one or change the rest of its object."""
+    """Headroom may lower the effort level the caller set, never add one, raise it or change the rest of its object."""
     changed: Final = (
         (key, _returned_effort(levels, request[key], body.get(key)))
         for key, levels in _EFFORT_LEVELS.items()

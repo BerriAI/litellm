@@ -486,7 +486,7 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
         return False
     deployments: Final = llm_router.registry().deployments(model, source="for_request", request=request_data)
     if not deployments:
-        verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is not a model on this proxy", model)
+        verbose_proxy_logger.info("Headroom: keeping the requested model; %s is not a model on this proxy", model)
         return False
     if _model_guardrails_change(request_data, model, llm_router):
         verbose_proxy_logger.debug("Headroom: keeping the requested model; %s has guardrails this request lacks", model)
@@ -559,9 +559,21 @@ async def _tags_reach(
     return bool(reached)
 
 
-def _only_effort(value: object) -> bool:
+def _holds_no_prompt_text(value: object) -> bool:
+    """An effort value without an output format, the one part of an effort object that can quote the prompt. A
+    Responses ``reasoning`` object's ``summary`` is a setting, so the caller's object is kept whole."""
     fields: Final = as_str_mapping(value)
-    return fields is None or fields.keys() <= {"effort"}
+    return fields is None or "format" not in fields
+
+
+def _fallback_hops_allowed(request_data: Mapping[str, object]) -> bool:
+    """Whether the router may take at least one fallback hop for this request, the hop back to the requested model."""
+    from litellm.proxy.proxy_server import llm_router
+
+    if fallbacks_disabled_for_request(request_data):
+        return False
+    limit: Final = _with_router_settings(request_data).get("max_fallbacks", getattr(llm_router, "max_fallbacks", None))
+    return not isinstance(limit, int) or isinstance(limit, bool) or limit > 0
 
 
 def _fallbacks_to_requested(
@@ -575,7 +587,7 @@ def _fallbacks_to_requested(
     """
     from litellm.proxy.proxy_server import llm_router
 
-    requested: Final = {key: request_data[key] for key in rewritten if _only_effort(request_data[key])}
+    requested: Final = {key: request_data[key] for key in rewritten if _holds_no_prompt_text(request_data[key])}
     settings: Final = llm_router.settings() if llm_router is not None else None
     overridden: Final = _with_router_settings(request_data)
 
@@ -1173,15 +1185,13 @@ class HeadroomGuardrail(CustomGuardrail):
             effort_rewrites(request_data, body) if "reasoning_effort" in self.gateway_turn_request_fields else {}
         )
         returned: Final = body.get("model")
-        if (
-            "model" not in self.gateway_turn_request_fields
-            or not isinstance(returned, str)
-            or returned in (payload.get("model"), request_data.get("model"))
-        ):
+        if not isinstance(returned, str) or returned in (payload.get("model"), request_data.get("model")):
             return efforts
+        if "model" not in self.gateway_turn_request_fields:
+            return {}  # Headroom chose that effort for the model it would move to, not the requested one
         movable: Final = (
             self.headroom_model is None
-            and not fallbacks_disabled_for_request(request_data)
+            and _fallback_hops_allowed(request_data)
             and await _caller_may_use(request_data, returned)
         )
         return {**efforts, "model": returned} if movable else {}

@@ -4888,6 +4888,115 @@ async def test_gateway_turn_applies_an_effort_chosen_with_a_new_model_only_when_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("returned_model", "effort"),
+    [
+        pytest.param("gpt-5-mini", "high", id="effort_chosen_for_another_model"),
+        pytest.param("gpt-5", "low", id="effort_chosen_for_the_requested_model"),
+    ],
+)
+async def test_gateway_turn_without_model_moves_drops_an_effort_chosen_for_another_model(
+    monkeypatch: pytest.MonkeyPatch, returned_model: str, effort: str
+) -> None:
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"], reasoning_effort="high")
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": returned_model, "reasoning_effort": "low"},
+        gateway_turn_request_fields=frozenset({"reasoning_effort"}),
+    )
+
+    assert (data["model"], data["reasoning_effort"]) == ("gpt-5", effort)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "returned", "applied"),
+    [
+        pytest.param("low", "xhigh", "low", id="never_raised"),
+        pytest.param("high", "medium", "medium", id="lowered"),
+    ],
+)
+async def test_gateway_turn_only_lowers_the_callers_effort(
+    monkeypatch: pytest.MonkeyPatch, sent: str, returned: str, applied: str
+) -> None:
+    data: Final = _routed_request(["gpt-5"], reasoning_effort=sent)
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"reasoning_effort": returned}, gateway_turn_request_fields=frozenset({"reasoning_effort"})
+    )
+
+    assert data["reasoning_effort"] == applied
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_keeps_the_model_when_the_legacy_limiter_cannot_check_the_returned_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.hooks.parallel_request_limiter import _PROXY_MaxParallelRequestsHandler
+    from litellm.proxy.proxy_server import proxy_logging_obj
+    from litellm.proxy.utils import InternalUsageCache
+
+    legacy: Final = _PROXY_MaxParallelRequestsHandler(InternalUsageCache(dual_cache=DualCache()))
+    monkeypatch.setitem(proxy_logging_obj.proxy_hook_mapping, "parallel_request_limiter", legacy)
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"])
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"model": "gpt-5-mini"}, gateway_turn_request_fields=frozenset({"model"})
+    )
+
+    assert data["model"] == "gpt-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_fields", "sent_model"),
+    [
+        pytest.param({"max_fallbacks": 0}, {}, "gpt-5", id="router_allows_no_fallback_hop"),
+        pytest.param({}, {"max_fallbacks": 0}, "gpt-5", id="request_allows_no_fallback_hop"),
+        pytest.param({"max_fallbacks": 1}, {}, "gpt-5-mini", id="one_hop_back_to_the_requested_model"),
+    ],
+)
+async def test_gateway_turn_moves_the_request_only_when_the_router_may_fall_back_to_the_requested_model(
+    monkeypatch: pytest.MonkeyPatch,
+    router_settings: dict[str, object],
+    request_fields: dict[str, object],
+    sent_model: str,
+) -> None:
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"], **request_fields)
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini"},
+        router_settings=router_settings,
+        gateway_turn_request_fields=frozenset({"model"}),
+    )
+
+    assert data["model"] == sent_model
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_logs_at_info_when_it_keeps_a_model_the_proxy_lacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm._logging import verbose_proxy_logger
+
+    logged: Final[list[str]] = []
+    monkeypatch.setattr(verbose_proxy_logger, "info", lambda message, *args: logged.append(message % args))
+    data: Final = _routed_request(["all-proxy-models"])
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"model": "gpt-4.1-nano"}, gateway_turn_request_fields=frozenset({"model"})
+    )
+
+    assert data["model"] == "gpt-5"
+    assert "Headroom: keeping the requested model; gpt-4.1-nano is not a model on this proxy" in logged
+
+
+@pytest.mark.asyncio
 async def test_gateway_turn_keeps_the_model_when_the_caller_spent_its_budget_for_the_returned_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5073,6 +5182,24 @@ async def test_a_fallback_target_the_router_prints_in_errors_holds_no_prompt_tex
 
     assert data["output_config"] == {"effort": "low", "format": output_format}
     assert data["fallbacks"] == [{"gpt-5-mini": [{"model": "gpt-5"}]}]
+
+
+@pytest.mark.asyncio
+async def test_a_moved_responses_request_falls_back_with_the_callers_whole_reasoning_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reasoning: Final = {"effort": "high", "summary": "auto"}
+    data: Final = _routed_request(["all-proxy-models"], row_key="input", reasoning=reasoning)
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini", "reasoning": {"effort": "low"}},
+        gateway_turn_request_fields=frozenset({"model", "reasoning_effort"}),
+    )
+
+    assert data["reasoning"] == {"effort": "low", "summary": "auto"}
+    assert data["fallbacks"] == [{"gpt-5-mini": [{"model": "gpt-5", "reasoning": reasoning}]}]
 
 
 @pytest.mark.parametrize(
