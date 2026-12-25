@@ -437,12 +437,11 @@ def _intersect_tool_ceiling(own: Sequence[str] | None, ceiling: Sequence[str] | 
 class AdditiveGrantSources:
     """Where an additive caller's MCP grants come from."""
 
-    team: UserAPIKeyAuth | None  # None: the user opted out of every MCP server
-    added: UserAPIKeyAuth | None  # The user's own grants. None: nothing is added
+    sources: tuple[UserAPIKeyAuth, ...]  # the team's, then the user's own; none when the user opted out
 
     @property
-    def sources(self) -> tuple[UserAPIKeyAuth, ...]:
-        return tuple(source for source in (self.team, self.added) if source is not None)
+    def team(self) -> UserAPIKeyAuth | None:
+        return self.sources[0] if self.sources else None
 
 
 _AS_TEAM_SOURCE: Final = MappingProxyType({"mcp_grant_source": "team"})
@@ -453,6 +452,17 @@ def _user_grants_are_additive() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
 
     return general_settings_view().get("mcp_user_permissions_mode") == "additive"
+
+
+def mcp_grant_user_id(auth: UserAPIKeyAuth) -> str | None:
+    """Whose MCP grants the caller holds. Under ``additive``, a header that names a user changes attribution only."""
+    return auth.authenticated_user_id if _user_grants_are_additive() else auth.user_id
+
+
+def mcp_grant_view(auth: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    """``auth`` as access reads see it; spend and logs keep the original."""
+    user_id: Final = mcp_grant_user_id(auth)
+    return auth if user_id == auth.user_id else auth.model_copy(update=MappingProxyType({"user_id": user_id}))
 
 
 def _user_grants_only_add(auth: UserAPIKeyAuth | None) -> bool:
@@ -1821,22 +1831,25 @@ class MCPRequestHandler:
 
         if auth is None:
             return None
-        keyless_user: Final = bool((auth.mcp_admitted_user_subject or auth.is_session_token) and auth.user_id)
+        granting: Final = mcp_grant_view(auth)
+        keyless_user: Final = bool((auth.mcp_admitted_user_subject or auth.is_session_token) and granting.user_id)
         virtual_key: Final = bool(
             not keyless_user
             and auth.via_virtual_key
             and auth.api_key
             and auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
         )
-        subject: Final = policy_subject_for(auth, keyless_user=keyless_user, virtual_key=virtual_key)
+        subject: Final = policy_subject_for(granting, keyless_user=keyless_user, virtual_key=virtual_key)
         fresh: Final = bool(auth.requires_fresh_policy) or not await cached_policy_is_current(
             subject, prisma_client=prisma_client, cache=user_api_key_cache, marks=validated_policy_marks
         )
         refreshed: Final = auth.model_copy(update={"requires_fresh_policy": fresh})
-        if keyless_user and auth.user_id:
+        if keyless_user and granting.user_id:
             # A session credential (``lite login`` or a redeemed ID-JAG) has no key row, its authority is
             # sealed in the token: refresh the live user policy and keep the token's team, routes and models.
-            user_policy: Final = await MCPRequestHandler.reload_admitted_user(auth.user_id, requires_fresh_policy=fresh)
+            user_policy: Final = await MCPRequestHandler.reload_admitted_user(
+                granting.user_id, requires_fresh_policy=fresh
+            )
             refreshed.object_permission = user_policy.object_permission
             refreshed.object_permission_id = user_policy.object_permission_id
             refreshed.user_role = user_policy.user_role
@@ -2586,7 +2599,7 @@ class MCPRequestHandler:
         admission marker cannot be set via the constructor (a before-validator pops it), so each source
         resolves as an ordinary caller and cannot re-enter the admitted path."""
         scoped: Final = UserAPIKeyAuth(
-            user_id=auth.user_id,
+            user_id=mcp_grant_user_id(auth),
             end_user_id=auth.end_user_id,
             team_id=team_id,
             org_id=org_id,
@@ -2619,9 +2632,10 @@ class MCPRequestHandler:
         sources: Final = [
             MCPRequestHandler._scoped_source_auth(auth, team_id=None, org_id=auth.org_id, carry_user_grants=True)
         ]
-        if not auth.user_id or prisma_client is None:
+        user_id: Final = mcp_grant_user_id(auth)
+        if not user_id or prisma_client is None:
             return sources
-        for team_id in await MCPRequestHandler._resolve_user_team_ids(auth.user_id, auth):
+        for team_id in await MCPRequestHandler._resolve_user_team_ids(user_id, auth):
             if allowed_team_ids is not None and team_id not in allowed_team_ids:
                 continue
             team_obj = await MCPRequestHandler._roster_team_object(team_id, auth)
@@ -2652,7 +2666,8 @@ class MCPRequestHandler:
             user_api_key_cache,
         )
 
-        if prisma_client is None or not auth.user_id:
+        user_id: Final = mcp_grant_user_id(auth)
+        if prisma_client is None or not user_id:
             return None
         try:
             team_obj: Final[LiteLLM_TeamTable | None] = await get_team_object(
@@ -2670,7 +2685,7 @@ class MCPRequestHandler:
             verbose_logger.warning("MCP admitted-subject source team %r unresolvable, skipping: %s", team_id, e)
             return None
         member_user_ids: Final = {getattr(m, "user_id", None) for m in (team_obj.members_with_roles or [])} - {None}
-        if auth.user_id not in member_user_ids:
+        if user_id not in member_user_ids:
             return None
         # A team (or its owning org) over budget is not a live grantor, exactly as it is not for a key
         # pinned to it. Enforced via the SAME owners the key path uses (_team_max_budget_check /
@@ -3026,15 +3041,13 @@ class MCPRequestHandler:
         grants plus its teams'), under ``personal_key_model_access_from_teams`` a personal key (its owner's
         teams), and a caller whose user grants are additive. None for every other caller and for a source
         itself, which the single-source rules then resolve."""
-        from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
-
         if user_api_key_auth is None or user_api_key_auth.mcp_grant_source is not None:
             return None
         if is_mcp_admitted_user_subject(user_api_key_auth):
             return MCPServerAccess(
                 server_ids=tuple(await MCPRequestHandler.resolve_admitted_subject_servers(user_api_key_auth)),
             )
-        if personal_key_inherits_team_grants(user_api_key_auth):
+        if MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
             return await MCPRequestHandler.resolve_personal_key_team_servers(user_api_key_auth)
         grant: Final = None if keyless_source else await MCPRequestHandler.additive_grant_sources(user_api_key_auth)
         if grant is None:
@@ -3074,24 +3087,22 @@ class MCPRequestHandler:
         permission row cannot be loaded."""
         if not _user_grants_only_add(auth) or is_mcp_admitted_user_subject(auth):
             return None
-        if auth.mcp_grant_source is not None or not auth.user_id:
+        if auth.mcp_grant_source is not None or not mcp_grant_user_id(auth):
             return None
         permission: Final = await MCPRequestHandler._get_user_object_permission(auth)
         if permission is None or not restricts_mcp(permission):
             return None
         if SpecialMCPServerNames.no_mcp_servers.value in (permission.mcp_servers or []):
-            return AdditiveGrantSources(team=None, added=None)
-        header_mapped: Final = auth.user_id != auth.authenticated_user_id
+            return AdditiveGrantSources(sources=())
         return AdditiveGrantSources(
-            team=auth.model_copy(update=_AS_TEAM_SOURCE),
-            added=None if header_mapped else auth.model_copy(update=_AS_USER_SOURCE),
+            sources=(auth.model_copy(update=_AS_TEAM_SOURCE), auth.model_copy(update=_AS_USER_SOURCE))
         )
 
     @staticmethod
     def is_personal_key_inheriting_team_grants(auth: UserAPIKeyAuth) -> bool:
         from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
 
-        return personal_key_inherits_team_grants(auth)
+        return personal_key_inherits_team_grants(mcp_grant_view(auth))
 
     @staticmethod
     async def personal_key_team_sources(auth: UserAPIKeyAuth) -> tuple[UserAPIKeyAuth, ...]:
@@ -3108,7 +3119,7 @@ class MCPRequestHandler:
         )
 
         teams: Final = await personal_key_owner_teams(
-            valid_token=auth,
+            valid_token=mcp_grant_view(auth),
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
@@ -3162,7 +3173,7 @@ class MCPRequestHandler:
             if grant is not None and grant.team is None:
                 return ()
             marked: Final = teams if grant is None else tuple(team.model_copy(update=_AS_TEAM_SOURCE) for team in teams)
-            added: Final = () if grant is None or grant.added is None else (grant.added,)
+            added: Final = () if grant is None else grant.sources[1:]
             return tuple(await asyncio.gather(*(resolve_source(source) for source in (*marked, *added))))
 
         if not _user_grants_are_additive():
@@ -3278,7 +3289,7 @@ class MCPRequestHandler:
     async def _additive_tools(
         server_id: str, auth: UserAPIKeyAuth, team: UserAPIKeyAuth, grant: AdditiveGrantSources
     ) -> tuple[str, ...] | None:
-        grants: Final = () if grant.added is None else await MCPRequestHandler._additive_source_grants(auth, grant)
+        grants: Final = await MCPRequestHandler._additive_source_grants(auth, grant)
         if not any(source.mcp_grant_source == "user" and server_id in access.server_ids for source, access in grants):
             tools: Final = await MCPRequestHandler._single_credential_tools(server_id, team)
             return None if tools is None else tuple(tools)
@@ -3725,8 +3736,6 @@ class MCPRequestHandler:
 
             return await managed_agent_tools(server_id, user_api_key_auth)
 
-        from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
-
         try:
             # FIRST statement, mirroring get_allowed_mcp_servers: a keyless admitted subject resolves per
             # source and shares nothing with the single-credential prelude below. Ordering is the invariant:
@@ -3735,7 +3744,7 @@ class MCPRequestHandler:
                 return await MCPRequestHandler.resolve_admitted_subject_tools(server_id, user_api_key_auth)
 
             if user_api_key_auth.mcp_grant_source is None:
-                if personal_key_inherits_team_grants(user_api_key_auth):
+                if MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
                     return _as_list(
                         await MCPRequestHandler.resolve_personal_key_team_tools(server_id, user_api_key_auth)
                     )
@@ -4599,14 +4608,14 @@ class MCPRequestHandler:
         """
         from litellm.proxy.proxy_server import prisma_client
 
-        if not user_api_key_auth or not user_api_key_auth.user_id:
+        user_id: Final = mcp_grant_user_id(user_api_key_auth) if user_api_key_auth else None
+        if not user_api_key_auth or not user_id:
             return None
 
         if prisma_client is None:
             verbose_logger.debug("prisma_client is None")
             return None
 
-        user_id: Final = user_api_key_auth.user_id
         object_permission_id: Final = await MCPRequestHandler._user_object_permission_id(
             user_id, prisma_client, check_db_only=user_api_key_auth.requires_fresh_policy
         )

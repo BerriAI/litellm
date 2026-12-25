@@ -94,13 +94,14 @@ async def admitted_user_context(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKey
     on this request's tracing span. None for any other credential (a caller-passed key is never
     widened) and on reload failure, which every caller reads as "no user-level identity available"."""
 
-    user_id: Final = user_api_key_auth.user_id
-    if not is_ui_session_credential(user_api_key_auth) or user_id is None:
-        return None
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
         MCPRequestHandler,
+        mcp_grant_user_id,
     )
 
+    user_id: Final = mcp_grant_user_id(user_api_key_auth)
+    if not is_ui_session_credential(user_api_key_auth) or user_id is None:
+        return None
     try:
         admitted: Final = await MCPRequestHandler.reload_admitted_user(
             user_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
@@ -108,7 +109,10 @@ async def admitted_user_context(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKey
     except HTTPException as e:
         verbose_logger.warning("MCP dashboard session: admitted-subject reload failed for %s: %s", user_id, e.detail)
         return None
-    return admitted.model_copy(update={"parent_otel_span": user_api_key_auth.parent_otel_span})
+    acting: Final = admitted.model_copy(update={"parent_otel_span": user_api_key_auth.parent_otel_span})
+    if user_api_key_auth.user_id and user_api_key_auth.user_id != user_id:
+        acting.apply_user_attribution(user_api_key_auth.user_id)
+    return acting
 
 
 async def acting_user_auth(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKeyAuth:
@@ -140,7 +144,9 @@ async def build_effective_auth_contexts(
     one per real team backing the session, plus the session user's own admitted identity, so a grant
     made directly to the user row is as visible to the dashboard as it is to a gateway session."""
 
-    resolved_team_ids: Final = await resolve_ui_session_team_ids(user_api_key_auth)
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import mcp_grant_view
+
+    resolved_team_ids: Final = await resolve_ui_session_team_ids(mcp_grant_view(user_api_key_auth))
     team_contexts: Final = (
         [clone_user_api_key_auth_with_team(user_api_key_auth, team_id) for team_id in resolved_team_ids]
         if resolved_team_ids

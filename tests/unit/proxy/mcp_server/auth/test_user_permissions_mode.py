@@ -25,7 +25,7 @@ from litellm.proxy.mcp_server import rest_endpoints
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
-from litellm.proxy.mcp_server.ui_session_utils import granted_toolset_ids
+from litellm.proxy.mcp_server.ui_session_utils import acting_user_auth, can_access_mcp_server, granted_toolset_ids
 from litellm.types.agents import AgentResponse
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -705,20 +705,6 @@ async def test_open_servers_stay_open(world: World) -> None:
         assert await _tools("open", caller) == {"t1"}, personal
 
 
-@pytest.mark.parametrize("mapped_grant", ["servers", "optout"])
-async def test_a_mapped_header_user_adds_nothing(world: World, mapped_grant: str) -> None:
-    world.team("team", "servers")
-    world.user("alice", "servers")
-    world.user("bob", mapped_grant)
-    world.permission("perm-bob", mcp_servers=["a", "b", "x"] if mapped_grant == "servers" else ["no-mcp-servers"])
-    auth: Final = _key(team_id="team")
-    auth.apply_user_attribution("bob")
-
-    reached: Final = await _reach(auth)
-
-    assert reached == (set() if mapped_grant == "optout" else set(itertools.product(("a", "b"), ALL)))
-
-
 @pytest.mark.parametrize("grant", ["gonetoolset", "emptygroup"])
 async def test_grants_that_resolve_to_nothing_leave_the_team(world: World, grant: str) -> None:
     world.team("team", "servers")
@@ -1141,17 +1127,6 @@ async def test_a_server_nobody_grants_keeps_the_team_answer(world: World) -> Non
     assert await _tools("c", _key(team_id="team")) == ALL
 
 
-async def test_a_header_mapped_personal_key_keeps_the_owner_teams(world: World) -> None:
-    world.monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
-    world.team("team", "servers")
-    world.user("alice", "servers", teams=["team"])
-    world.user("bob", "servers", teams=["team"])
-    auth: Final = _key()
-    auth.apply_user_attribution("bob")
-
-    assert await _servers(auth) == {"a", "b"}
-
-
 @pytest.mark.parametrize("mode", [None, "additive"], ids=str)
 async def test_personal_key_owner_grant_by_mode(world: World, mode: str | None) -> None:
     world.monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
@@ -1419,3 +1394,149 @@ async def test_a_session_grant_never_takes_access_away(
         )
         before, after = await reach(teams, "nogrant"), await reach(teams, grant)
         assert after >= before, (is_open, teams, sorted(before - after))
+
+
+_OWN: Final = frozenset({"additive"})
+_HEADER_MODES: Final = ("additive", None, "restrictive")
+
+
+def _owner_and_named(world: World, mode: str | None) -> None:
+    """``alice`` owns ``x`` and is on the team of ``a``; ``bob`` owns ``c`` and is on the team of ``b``."""
+    for team_id, member, server_id in (("team", "alice", "a"), ("other", "bob", "b")):
+        world.permission(f"perm-{team_id}", mcp_servers=[server_id])
+        world.raw_team(
+            team_id, object_permission_id=f"perm-{team_id}", members_with_roles=[{"user_id": member, "role": "user"}]
+        )
+    world.user("alice", "servers", teams=["team"])
+    world.permission("perm-alice", mcp_servers=["x"])
+    world.user("bob", "bound", teams=["other"])
+    world.user("carol", "optout")
+    world.mode(mode)
+
+
+def _named(auth: UserAPIKeyAuth, user_id: str) -> UserAPIKeyAuth:
+    auth.apply_user_attribution(user_id)
+    return auth
+
+
+@pytest.mark.parametrize(
+    ("mode", "named", "expected"),
+    [
+        pytest.param("additive", "alice", {"a", "x"}, id="additive-owner"),
+        pytest.param("additive", "bob", {"a", "x"}, id="additive-another-user"),
+        pytest.param("additive", "carol", {"a", "x"}, id="additive-opted-out-user"),
+        pytest.param("additive", "nobody", {"a", "x"}, id="additive-unknown-user"),
+        pytest.param(None, "alice", set(), id="unset-owner"),
+        pytest.param(None, "bob", set(), id="unset-another-user"),
+        pytest.param(None, "carol", set(), id="unset-opted-out-user"),
+        pytest.param(None, "nobody", {"a"}, id="unset-unknown-user"),
+        pytest.param("restrictive", "bob", set(), id="restrictive-another-user"),
+        pytest.param("restrictive", "nobody", {"a"}, id="restrictive-unknown-user"),
+    ],
+)
+async def test_whose_grant_a_team_key_holds_when_a_header_names_a_user(
+    world: World, mode: str | None, named: str, expected: set[str]
+) -> None:
+    _owner_and_named(world, mode)
+    auth: Final = _named(_key(team_id="team"), named)
+
+    assert await _reach(auth) == frozenset(itertools.product(expected, ALL))
+    assert auth.user_id == named
+
+
+@pytest.mark.parametrize("mode", _HEADER_MODES, ids=["additive", "unset", "restrictive"])
+async def test_an_opted_out_owner_and_a_header_that_names_a_user_with_grants(world: World, mode: str | None) -> None:
+    _owner_and_named(world, mode)
+    world.permission("perm-alice", mcp_servers=["no-mcp-servers"])
+    world.permission("perm-bob", mcp_servers=["a"])
+
+    assert await _servers(_named(_key(team_id="team"), "bob")) == (set() if mode in _OWN else {"a"})
+
+
+@pytest.mark.parametrize("mode", _HEADER_MODES, ids=["additive", "unset", "restrictive"])
+@pytest.mark.parametrize("named", ["bob", "carol"])
+async def test_a_key_without_an_owner_and_a_header(world: World, mode: str | None, named: str) -> None:
+    _owner_and_named(world, mode)
+    world.permission("perm-bob", mcp_servers=["a", "c"] if named == "bob" else ["no-mcp-servers"])
+    restricted: Final = {"a"} if named == "bob" else set()
+
+    assert await _servers(_named(_key(team_id="team", user_id=None), named)) == ({"a"} if mode in _OWN else restricted)
+
+
+@pytest.mark.parametrize("mode", _HEADER_MODES, ids=["additive", "unset", "restrictive"])
+async def test_a_key_without_an_owner_inherits_no_teams_from_a_header(world: World, mode: str | None) -> None:
+    world.monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
+    _owner_and_named(world, mode)
+
+    assert await _servers(_named(_key("servers", user_id=None), "bob")) == ({"a"} if mode in _OWN else set())
+
+
+@pytest.mark.parametrize("mode", _HEADER_MODES, ids=["additive", "unset", "restrictive"])
+async def test_whose_teams_a_personal_key_inherits_when_a_header_names_a_user(world: World, mode: str | None) -> None:
+    world.monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
+    _owner_and_named(world, mode)
+    auth: Final = _named(_key(), "bob")
+
+    assert await _servers(auth) == ({"a", "x"} if mode in _OWN else set())
+    world.permission("perm-bob", mcp_servers=["b", "c"])
+    world.fresh()
+    assert await _servers(auth) == ({"a", "x"} if mode in _OWN else {"b"})
+
+
+@pytest.mark.parametrize("mode", _HEADER_MODES, ids=["additive", "unset", "restrictive"])
+async def test_whose_submissions_a_header_named_caller_reaches(world: World, mode: str | None) -> None:
+    submissions: Final = {"alice": "b", "bob": "c"}
+
+    async def find_servers(*, where: Mapping[str, object], **_: object) -> list[SimpleNamespace]:
+        server_id: Final = submissions.get(str(where.get("submitted_by")))
+        return [] if server_id is None else [SimpleNamespace(server_id=server_id)]
+
+    for client in (proxy_server.prisma_client.db, proxy_server.prisma_client.writer_db):
+        client.litellm_mcpservertable.find_many = AsyncMock(side_effect=find_servers)
+    world.user("alice", "nogrant")
+    world.user("bob", "nogrant")
+    world.mode(mode)
+
+    assert await _listed(_named(_key(), "bob")) == ({"b"} if mode in _OWN else {"c"})
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("additive", {"a", "x"}), (None, {"b", "x"}), ("restrictive", {"b", "x"})],
+    ids=["additive", "unset", "restrictive"],
+)
+async def test_whose_grants_a_sign_in_session_holds_when_a_header_names_a_user(
+    world: World, mode: str | None, expected: set[str]
+) -> None:
+    _owner_and_named(world, mode)
+    session: Final = _named(_session("servers", row={"mcp_servers": ["x"]}), "bob")
+
+    assert await _listed(session) == expected
+    refreshed: Final = await MCPRequestHandler.refresh_catalog_authority(session)
+    assert refreshed is not None
+    assert refreshed.user_id == "bob"
+    assert refreshed.object_permission is not None
+    assert refreshed.object_permission.mcp_servers == (["x"] if mode in _OWN else ["c"])
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("additive", {"a", "x"}), (None, {"b", "c"}), ("restrictive", {"b", "c"})],
+    ids=["additive", "unset", "restrictive"],
+)
+async def test_who_a_dashboard_session_acts_as_when_a_header_names_a_user(
+    world: World, mode: str | None, expected: set[str]
+) -> None:
+    _owner_and_named(world, mode)
+    dashboard: Final = _named(_key(team_id=UI_SESSION_TOKEN_TEAM_ID), "bob")
+
+    acting: Final = await acting_user_auth(dashboard)
+
+    assert await _listed(acting) == expected
+    assert acting.user_id == "bob"
+    reachable: Final = {s for s in SERVERS if await can_access_mcp_server(dashboard, s, _allowed)}
+    assert reachable == expected
+
+
+async def _allowed(auth: UserAPIKeyAuth) -> list[str]:
+    return await global_mcp_server_manager.get_allowed_mcp_servers(auth)

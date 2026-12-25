@@ -116,6 +116,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     MCPServerAccess,
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
+    mcp_grant_user_id,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
 from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles, profile_credentials_error
@@ -4301,7 +4302,7 @@ class MCPServerManager:
     async def _get_active_submitted_mcp_server_ids_for_user(
         self, user_api_key_auth: UserAPIKeyAuth | None
     ) -> list[str]:
-        submitter_user_id: str | None = getattr(user_api_key_auth, "user_id", None) if user_api_key_auth else None
+        submitter_user_id: Final = mcp_grant_user_id(user_api_key_auth) if user_api_key_auth else None
         if not submitter_user_id:
             return []
 
