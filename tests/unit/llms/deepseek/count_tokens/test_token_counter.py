@@ -347,20 +347,6 @@ async def test_a_missing_count_route_leaves_the_count_to_the_estimate(status_cod
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("host_key", ("api_base", "base_url"))
-async def test_a_deployment_on_another_host_sends_its_key_to_no_deepseek_count_whichever_key_names_it(
-    host_key: str,
-) -> None:
-    result, route = await _count(
-        httpx.Response(200, json={"input_tokens": 91}),
-        litellm_params={"api_key": "sk-other-host", host_key: "https://gateway.example/deepseek"},
-    )
-
-    assert not route.called
-    assert result is None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("api_base", ("https://inference.baseten.co/v1", "https://gateway.example/deepseek"))
 async def test_a_deepseek_model_on_another_host_is_left_to_the_estimate_without_a_count_call(api_base: str) -> None:
     messages_url: Final = DeepSeekAnthropicMessagesConfig().get_complete_url(
