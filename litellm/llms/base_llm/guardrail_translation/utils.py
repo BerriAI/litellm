@@ -464,11 +464,7 @@ def anthropic_tool_names(tool: object) -> tuple[str, ...]:
         return ()
     function: Final = _dict_or_none(fields.get("function")) if fields.get("type") == "function" else None
     function_name: Final = function.get("name") if function is not None else None
-    return tuple(
-        name
-        for name in (fields.get("name"), function_name, client_toolset_name(fields))
-        if isinstance(name, str) and name
-    )
+    return tuple(name for name in (fields.get("name"), function_name) if isinstance(name, str) and name)
 
 
 def client_toolset_name(tool: object) -> str | None:

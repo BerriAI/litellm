@@ -75,6 +75,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_mcp_server_name,
     anthropic_tool_name,
     anthropic_tool_names,
+    client_toolset_name,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -1672,10 +1673,11 @@ class AnthropicMessagesHandler(BaseTranslation):
         tools[].function.name for OpenAI-format tools the bridge forwards verbatim, the same for tools a
         tool_addition block defines inline, and mcp_servers[].name, which the Responses bridge sends as the MCP
         tool's server_label."""
-        declared_tools: Final = chain(list_field(data, "tools"), anthropic_inline_tool_definitions(data))
+        declared_tools: Final = tuple(chain(list_field(data, "tools"), anthropic_inline_tool_definitions(data)))
         tool_names: Final = chain.from_iterable(map(anthropic_tool_names, declared_tools))
+        toolset_names: Final = (name for name in map(client_toolset_name, declared_tools) if name)
         server_names: Final = (name for name in map(anthropic_mcp_server_name, list_field(data, "mcp_servers")) if name)
-        return [*tool_names, *server_names]
+        return [*tool_names, *toolset_names, *server_names]
 
     @classmethod
     def _extract_input_text_and_images(

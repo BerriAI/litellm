@@ -6809,3 +6809,30 @@ async def test_a_deferred_top_level_tool_is_judged_by_its_own_name_not_as_a_name
     message: Final = response.choices[0].message
     assert message.tool_calls in (None, [])
     assert "Tool 'read'" in (message.content or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["completion", "anthropic_messages"])
+async def test_a_rule_naming_a_claude_toolset_by_type_keeps_allowing_it_under_default_deny(call_type: str) -> None:
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="toolset-by-type",
+        rules=[{"id": "allow_computer_toolset", "tool_name": r"computer_toolset_.*", "decision": "allow"}],
+        default_action="deny",
+        on_disallowed_action="block",
+    )
+    data: Final = {
+        "model": "claude-sonnet-5-5",
+        "messages": [{"role": "user", "content": "Take a screenshot."}],
+        "tools": [{"type": "computer_toolset_20260801"}],
+    }
+
+    with patch.object(guardrail, "should_run_guardrail", return_value=True):
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(default_in_memory_ttl=1),
+            data=data,
+            call_type=call_type,
+        )
+
+    assert result is not None
+    assert result.get("tools") == [{"type": "computer_toolset_20260801"}]

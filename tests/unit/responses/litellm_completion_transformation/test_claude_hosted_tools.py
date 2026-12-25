@@ -4,11 +4,14 @@ from typing import Final
 
 import pytest
 
+from litellm.types.utils import Message
+
 from litellm.exceptions import UnsupportedParamsError
 from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
     claude_computer_member_call,
     openai_computer_call,
     with_computer_calls_as_declared,
+    stored_claude_reply_to_replay,
 )
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 
@@ -165,6 +168,9 @@ def test_computer_call_claude_cannot_run_is_dropped_under_drop_params() -> None:
     assert [message.get("role") for message in request["messages"]] == ["user"]
 
 
+_PROGRAMMATIC_CALLER: Final = {"type": "code_execution_20260521", "tool_id": "srvtoolu_1"}
+
+
 def _assistant_calling_computer(arguments: Mapping[str, object]) -> dict[str, object]:
     return {
         "role": "assistant",
@@ -209,3 +215,26 @@ def test_a_toolset_request_rewrites_only_saved_calls_whose_action_the_toolset_ru
     sent: Final = with_computer_calls_as_declared(request)
 
     assert sent["messages"][1]["tool_calls"] == [sent_call]
+
+
+@pytest.mark.parametrize(("replays_to_claude", "sent_caller"), [(True, _PROGRAMMATIC_CALLER), (False, None)])
+def test_a_stored_claude_tool_call_keeps_its_caller_only_on_a_turn_that_goes_back_to_claude(
+    replays_to_claude: bool, sent_caller: Mapping[str, object] | None
+) -> None:
+    stored: Final = Message(
+        role="assistant",
+        content=None,
+        tool_calls=[
+            {
+                "id": "toolu_1",
+                "type": "function",
+                "function": {"name": "lookup_order", "arguments": "{}"},
+                "caller": dict(_PROGRAMMATIC_CALLER),
+            }
+        ],
+    )
+
+    replayed: Final = stored_claude_reply_to_replay(stored, False, frozenset(), replays_to_claude)
+
+    assert replayed is not None and replayed.tool_calls
+    assert getattr(replayed.tool_calls[0], "caller", None) == sent_caller

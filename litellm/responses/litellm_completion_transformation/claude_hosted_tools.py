@@ -276,7 +276,10 @@ def openai_computer_call_for(
 
 
 def stored_claude_reply_to_replay(
-    message: Message, computer_use_requested: bool, replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall]
+    message: Message,
+    computer_use_requested: bool,
+    replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall],
+    replays_to_claude: bool = False,
 ) -> Message | None:
     tool_calls: Final = message.tool_calls or []
     if "computer_call" in replayed_claude_tool_calls or not tool_calls:
@@ -284,7 +287,7 @@ def stored_claude_reply_to_replay(
     kept: Final = [
         kept_call
         for tool_call in tool_calls
-        if (kept_call := _tool_call_for_other_models(tool_call, computer_use_requested)) is not None
+        if (kept_call := _tool_call_for_other_models(tool_call, computer_use_requested, replays_to_claude)) is not None
     ]
     if not kept and not message.content and "code_interpreter_call" not in replayed_claude_tool_calls:
         return None
@@ -292,13 +295,15 @@ def stored_claude_reply_to_replay(
 
 
 def _tool_call_for_other_models(
-    tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, computer_use_requested: bool
+    tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall,
+    computer_use_requested: bool,
+    keeps_caller: bool,
 ) -> ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall | None:
     if not isinstance(tool_call, ChatCompletionMessageToolCall):
         return tool_call
     if openai_computer_call_for(tool_call, computer_use_requested) is not None:
         return None
-    if message_field(tool_call, "caller") is None:
+    if keeps_caller or message_field(tool_call, "caller") is None:
         return tool_call
     return ChatCompletionMessageToolCall(
         function=tool_call.function,

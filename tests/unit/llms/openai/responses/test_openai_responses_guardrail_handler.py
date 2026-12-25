@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping
 from functools import reduce
 from itertools import chain
+from types import MappingProxyType
 from typing import Any, Final, List, Literal, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8729,7 +8730,7 @@ def test_a_refusal_done_event_alone_supplies_the_text_to_scan() -> None:
 
 _PERSIMMON_MASKING_FILTER: Final = BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)
 _PERSIMMON_BLOCKING_FILTER: Final = BlockedWord(keyword="persimmon", action=ContentFilterAction.BLOCK)
-_TYPED_PERSIMMON: Final = {"type": "type", "text": "a persimmon"}
+_TYPED_PERSIMMON: Final = MappingProxyType({"type": "type", "text": "a persimmon"})
 _RESENT_HOSTED_TOOL_ITEMS: Final = (
     pytest.param(
         {
@@ -8749,7 +8750,7 @@ _RESENT_HOSTED_TOOL_ITEMS: Final = (
             "call_id": "call_1",
             "status": "completed",
             "pending_safety_checks": [],
-            "action": _TYPED_PERSIMMON,
+            "action": dict(_TYPED_PERSIMMON),
         },
         id="computer_call",
     ),
@@ -8760,7 +8761,7 @@ _RESENT_HOSTED_TOOL_ITEMS: Final = (
             "call_id": "call_2",
             "status": "completed",
             "pending_safety_checks": [],
-            "actions": [{"type": "click", "button": "left", "x": 1, "y": 2}, _TYPED_PERSIMMON],
+            "actions": [{"type": "click", "button": "left", "x": 1, "y": 2}, dict(_TYPED_PERSIMMON)],
         },
         id="batched_computer_call",
     ),
@@ -8804,7 +8805,7 @@ def _computer_call_typing(field: str) -> dict[str, object]:
         "type": "computer_call",
         "status": "completed",
         "pending_safety_checks": [],
-        field: _TYPED_PERSIMMON if field == "action" else [{"type": "screenshot"}, _TYPED_PERSIMMON],
+        field: dict(_TYPED_PERSIMMON) if field == "action" else [{"type": "screenshot"}, dict(_TYPED_PERSIMMON)],
     }
 
 

@@ -1157,6 +1157,7 @@ class ModelResponseIterator:
         self._current_server_tool_id: str | None = None
         self._current_server_tool_name: str = ""
         self._server_tool_calls: tuple[_StreamedServerToolCall, ...] = ()
+        self._server_tool_use_positions: Mapping[str, tuple[int, int]] = MappingProxyType({})
         self._container_id: object = None
 
     @property
@@ -1602,6 +1603,15 @@ class ModelResponseIterator:
                             ),
                         )
                         provider_specific_fields["server_tool_calls"] = list(self._server_tool_calls)
+                        self._server_tool_use_positions = MappingProxyType(
+                            {
+                                **self._server_tool_use_positions,
+                                self._current_server_tool_id: (
+                                    self._streamed_text_length,
+                                    self.thinking_block_index + 1,
+                                ),
+                            }
+                        )
                         self._current_server_tool_id = None
                 if self.is_response_format_tool:
                     text = self._flush_response_format_buffer()
@@ -1618,6 +1628,10 @@ class ModelResponseIterator:
                 provider_specific_fields.update(stop_reason_fields)
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 provider_specific_fields.update(self._released_text_offsets())
+                if self._server_tool_use_positions and self.thinking_block_index >= 0:
+                    provider_specific_fields["server_tool_use_positions"] = {
+                        step_id: list(position) for step_id, position in self._server_tool_use_positions.items()
+                    }
                 if container:
                     provider_specific_fields["container"] = container
                     # Store container_id and re-emit code_interpreter_results

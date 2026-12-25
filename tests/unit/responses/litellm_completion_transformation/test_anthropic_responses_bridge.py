@@ -1989,6 +1989,17 @@ def _content_block_events(index: int, block: Mapping[str, object]) -> tuple[Mapp
                 {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}},
                 {"type": "content_block_stop", "index": index},
             )
+        case {"type": "thinking", "thinking": str() as thinking, "signature": str() as signature}:
+            return (
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+                },
+                {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": thinking}},
+                {"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": signature}},
+                {"type": "content_block_stop", "index": index},
+            )
         case _:
             return (
                 {"type": "content_block_start", "index": index, "content_block": block},
@@ -4619,9 +4630,34 @@ def test_a_resent_reply_with_thinking_after_a_code_step_reaches_claude_in_the_or
     ]
 
 
+def _stored_streamed_claude_turn(
+    respx_mock: respx.MockRouter, tools: Sequence[Mapping[str, object]], content: Sequence[Mapping[str, object]]
+) -> Mapping[str, object]:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(True, *content))
+    chunks: Final = list(
+        cast(
+            "litellm.CustomStreamWrapper",
+            litellm.completion(
+                model=_MODEL,
+                messages=[{"role": "user", "content": "Click the search box."}],
+                stream=True,
+                api_key="mock_api_key",
+            ),
+        )
+    )
+    return {
+        "request_id": "chatcmpl-search-turn",
+        "call_type": "aresponses",
+        "session_id": "session-search",
+        "proxy_server_request": {"model": _MODEL, "input": "Click the search box.", "tools": list(tools)},
+        "response": cast(ModelResponse, litellm.stream_chunk_builder(chunks)).model_dump(),
+    }
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_turn_streamed", [False, True], ids=["stored_reply", "stored_streamed_reply"])
 async def test_a_previous_response_id_turn_after_thinking_around_a_code_step_reaches_claude_in_written_order(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, first_turn_streamed: bool
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     written: Final = (
@@ -4632,7 +4668,11 @@ async def test_a_previous_response_id_turn_after_thinking_around_a_code_step_rea
         _thinking("sig-2"),
         _CODE_EXECUTION_ANSWER,
     )
-    stored_turn: Final = _stored_claude_turn(respx_mock, [_CODE_INTERPRETER], written)
+    stored_turn: Final = (
+        _stored_streamed_claude_turn(respx_mock, [_CODE_INTERPRETER], written)
+        if first_turn_streamed
+        else _stored_claude_turn(respx_mock, [_CODE_INTERPRETER], written)
+    )
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
         return_value=_anthropic_message({"type": "text", "text": "Yes."})
     )

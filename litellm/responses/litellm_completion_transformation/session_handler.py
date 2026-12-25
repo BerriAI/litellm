@@ -992,6 +992,7 @@ class ResponsesSessionHandler:
             replayed_claude_tool_calls=replayed_claude_tool_calls,
             computer_use_requested=requests_openai_computer_use((proxy_server_request_dict or {}).get("tools")),
             request_has_remote_mcp=_offers_remote_mcp(proxy_server_request_dict),
+            replays_to_claude=keep_tool_references,
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -1039,6 +1040,7 @@ class ResponsesSessionHandler:
         replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall] = frozenset(),
         computer_use_requested: bool = False,
         request_has_remote_mcp: bool = False,
+        replays_to_claude: bool = False,
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1077,7 +1079,11 @@ class ResponsesSessionHandler:
         replayed_messages: Final = tuple(
             kept
             for message in chat_completion_messages
-            if (kept := stored_claude_reply_to_replay(message, computer_use_requested, replayed_claude_tool_calls))
+            if (
+                kept := stored_claude_reply_to_replay(
+                    message, computer_use_requested, replayed_claude_tool_calls, replays_to_claude
+                )
+            )
             is not None
         )
         return (
