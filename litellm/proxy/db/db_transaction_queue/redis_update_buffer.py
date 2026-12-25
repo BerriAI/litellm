@@ -493,7 +493,7 @@ class RedisUpdateBuffer:
         if not _has_spend_update_transactions(transactions):
             return
         try:
-            await self.buffer.push_all(
+            (pre_trim_len,) = await self.buffer.push_all(
                 [(REDIS_UPDATE_BUFFER_KEY, (safe_dumps(transactions),))],
                 max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
                 ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
@@ -508,6 +508,15 @@ class RedisUpdateBuffer:
                         entity_type=Litellm_EntityType.TAG, entity_id=tag_name, response_cost=response_cost
                     )
                 )
+            return
+        await self._emit_new_item_added_to_redis_buffer_event(
+            queue_size=_bounded_buffer_length(
+                redis_key=REDIS_UPDATE_BUFFER_KEY,
+                pre_trim_len=pre_trim_len,
+                max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
+            ),
+            service=ServiceTypes.REDIS_SPEND_UPDATE_QUEUE,
+        )
 
     @staticmethod
     async def _restore_spend_updates_to_in_memory_queues(

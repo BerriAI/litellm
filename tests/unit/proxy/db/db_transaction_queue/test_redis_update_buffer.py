@@ -1193,3 +1193,32 @@ async def test_store_held_tag_spend_requeues_the_tag_spend_when_the_push_fails(
 
     requeued: Final = await queue.flush_and_get_aggregated_db_spend_update_transactions()
     assert requeued["tag_list_transactions"] == {"late-tag": 0.5}
+
+
+@pytest.mark.asyncio
+async def test_store_held_tag_spend_warns_about_dropped_entries_and_bounds_the_gauge(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    redis_update_buffer: RedisUpdateBuffer,
+    mock_buffer: AsyncMock,
+) -> None:
+    from litellm.proxy.db.db_transaction_queue import redis_update_buffer as buf_mod
+
+    monkeypatch.setattr(buf_mod, "REDIS_TRANSACTION_BUFFER_MAX_LEN", 2)
+    mock_buffer.push_all = AsyncMock(return_value=[4])
+    emitted: Final[list[tuple[ServiceTypes, int]]] = []
+
+    async def record_event(service: ServiceTypes, queue_size: int) -> None:
+        emitted.append((service, queue_size))
+
+    monkeypatch.setattr(redis_update_buffer, "_emit_new_item_added_to_redis_buffer_event", record_event)
+    queue: Final = await _queue_holding_tag_spend_billed_before_and_after_creation()
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        await redis_update_buffer.store_held_tag_spend_in_redis(queue, _late_tag_created_at)
+
+    assert emitted == [(ServiceTypes.REDIS_SPEND_UPDATE_QUEUE, 2)]
+    assert any(
+        REDIS_UPDATE_BUFFER_KEY in record.message and "dropped 2 oldest" in record.message for record in caplog.records
+    )
+
