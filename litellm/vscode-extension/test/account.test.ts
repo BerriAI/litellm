@@ -13,7 +13,8 @@ import {
   tooltipLines,
   type BudgetLine,
 } from "../src/account";
-import type { CredentialLookup, KeySession, SessionAccess } from "../src/session";
+import { signInModeRefusal } from "../src/policy";
+import { SessionManager, type CredentialLookup, type KeySession, type SessionAccess } from "../src/session";
 import type { SsoSession } from "../src/sso";
 
 const ROOT = "https://litellm.example.com";
@@ -216,6 +217,33 @@ describe("fetchAccount", () => {
     const keyWithoutUser = answering({ "/key/info": { info: { ...keyInfoBody.info, user_id: null } }, "/user/info": userInfoBody });
     await fetchAccount(keyWithoutUser.fetch, fixedSession("sk"), ROOT, keySession);
     expect(keyWithoutUser.urls).toEqual([`${ROOT}/key/info`]);
+  });
+
+  it("reads no budget with a saved sign-in the policy refuses", async () => {
+    const refusal = "Platform Engineering requires a LiteLLM virtual key, so the saved SSO sign-in is not used. Sign in with a virtual key";
+    const secrets = new Map<string, string>();
+    const sessions = new SessionManager({
+      secrets: {
+        get: async (key) => secrets.get(key),
+        store: async (key, value) => void secrets.set(key, value),
+        delete: async (key) => void secrets.delete(key),
+      },
+      tokens: { refresh: async () => ({ kind: "invalid_grant" }), revoke: async () => undefined },
+      now: () => 0,
+      sleep: async () => undefined,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onDidChange: () => undefined,
+      signInRefusal: (mode) => signInModeRefusal({ requiredSignIn: "key", organization: "Platform Engineering" }, mode),
+    });
+    const freshSso = { ...sso, expiresAt: 60 * 60 * 1000 };
+    await sessions.save(ROOT, freshSso);
+    const gateway = answering({ "/user/info": userInfoBody, "/key/info": keyInfoBody });
+    expect(await fetchAccount(gateway.fetch, sessions, ROOT, freshSso)).toEqual({
+      kind: "failed",
+      failure: { kind: "wrong_sign_in", message: refusal },
+      status: undefined,
+    });
+    expect(gateway.urls).toEqual([]);
   });
 
   it("fails when the gateway gives no budget at all", async () => {

@@ -15,7 +15,10 @@ import {
   type PollResponse,
   type StartedFlow,
 } from "../src/copilot";
-import type { CredentialLookup, SessionAccess } from "../src/session";
+import { describeFailure } from "../src/failures";
+import { Commands } from "../src/ids";
+import { signInModeRefusal } from "../src/policy";
+import { SessionManager, type CredentialLookup, type SessionAccess, type StoredSession } from "../src/session";
 
 const flow: StartedFlow = { userCode: "8F2K-QX7P", verificationUri: "https://github.com/login/device", expiresIn: 900, interval: 5, flowHandle: "handle-1" };
 
@@ -272,6 +275,33 @@ describe("createCopilotApi", () => {
     const result = await createCopilotApi(fetchImpl, signedIn("old", "new"), root).listConnections();
     expect(calls.map((call) => call.authorization)).toEqual(["Bearer old", "Bearer new"]);
     expect(result).toEqual({ kind: "failed", failure: { kind: "other", message: "Not Found" }, status: 404 });
+  });
+
+  it("sends nothing with a saved sign-in the policy refuses, for the seat flow and Reconnect, and says how to sign in", async () => {
+    const refusal = "Platform Engineering requires SSO sign-in for LiteLLM, so the saved virtual key is not used. Sign in with SSO";
+    const secrets = new Map<string, string>();
+    const sessions = new SessionManager({
+      secrets: {
+        get: async (key) => secrets.get(key),
+        store: async (key, value) => void secrets.set(key, value),
+        delete: async (key) => void secrets.delete(key),
+      },
+      tokens: { refresh: async () => ({ kind: "invalid_grant" }), revoke: async () => undefined },
+      now: () => 0,
+      sleep: async () => undefined,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onDidChange: () => undefined,
+      signInRefusal: (mode: StoredSession["kind"]) => signInModeRefusal({ requiredSignIn: "sso", organization: "Platform Engineering" }, mode),
+    });
+    await sessions.save(root, { kind: "key", apiKey: "sk-personal" });
+    const { fetch: fetchImpl, calls } = recordingFetch(() => json(200, { connections: [] }));
+    const api = createCopilotApi(fetchImpl, sessions, root);
+    const results = [await api.listConnections(), await api.start("copilot"), await api.poll("copilot", "h"), await api.disconnect("copilot")];
+    expect(calls).toEqual([]);
+    const failure = { kind: "wrong_sign_in", message: refusal };
+    expect(results).toEqual(results.map(() => ({ kind: "failed", failure, status: undefined })));
+    const notice = describeFailure({ kind: "wrong_sign_in", message: refusal }, { model: "This model", gateway: root, teamName: undefined, budgetResets: {} });
+    expect(notice).toEqual({ message: refusal, action: { label: "Sign in", command: Commands.signIn } });
   });
 });
 

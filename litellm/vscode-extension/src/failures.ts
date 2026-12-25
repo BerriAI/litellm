@@ -35,6 +35,7 @@ export type GatewayFailure =
   | { readonly kind: "model_not_allowed"; readonly scope: AccessScope }
   | { readonly kind: "unreachable"; readonly reason: string }
   | { readonly kind: "renewal_unavailable"; readonly reason: string }
+  | { readonly kind: "wrong_sign_in"; readonly message: string }
   | { readonly kind: "other"; readonly message: string };
 
 export interface FixAction {
@@ -273,6 +274,8 @@ export const renewalUnavailableNotice = (gateway: string): FailureNotice => ({
   action: { label: "Try again", command: Commands.retryGateway, args: [gateway] },
 });
 
+export const wrongSignInNotice = (message: string): FailureNotice => ({ message, action: { label: "Sign in", command: Commands.signIn } });
+
 const CONNECT_ACTION: FixAction = { label: "Connect Copilot seat", command: Commands.connectCopilotSeat };
 
 const reconnectAction = (credential: string): FixAction => ({
@@ -309,6 +312,8 @@ export const describeFailure = (failure: GatewayFailure, context: FailureContext
       return unreachableNotice(context.gateway);
     case "renewal_unavailable":
       return renewalUnavailableNotice(context.gateway);
+    case "wrong_sign_in":
+      return wrongSignInNotice(failure.message);
     case "other":
       return { message: failure.message, action: undefined };
   }

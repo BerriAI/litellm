@@ -41,6 +41,8 @@ export const gatewayCall = async (
       return SIGNED_OUT_FAILURE;
     case "renewal_unavailable":
       return { kind: "failed", failure: { kind: "renewal_unavailable", reason: called.reason }, status: undefined };
+    case "wrong_sign_in":
+      return { kind: "failed", failure: { kind: "wrong_sign_in", message: called.message }, status: undefined };
     case "done":
       return toApiResult(called.value);
   }

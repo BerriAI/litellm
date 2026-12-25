@@ -3,7 +3,7 @@ import { openGetStarted, registerCommands, vscodeNotifier } from "./commands";
 import { OneAtATime, createCopilotApi } from "./copilot";
 import { createGatewayClient } from "./gateway";
 import { VENDOR } from "./ids";
-import { policySource } from "./policy";
+import { policySource, signInModeRefusal } from "./policy";
 import { LiteLLMChatProvider, type InputChange } from "./provider";
 import { SESSION_KEY_PREFIX, SessionManager } from "./session";
 import { SettingsState } from "./settings";
@@ -36,6 +36,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
     log,
     onDidChange: inputsDidChange,
+    signInRefusal: (mode) => signInModeRefusal(settings.current(), mode),
   });
   const status: StatusController = new StatusController({
     fetch,

@@ -23,6 +23,7 @@ export interface TokenClient {
 export type CredentialLookup =
   | { readonly kind: "ok"; readonly apiKey: string; readonly mode: StoredSession["kind"] }
   | { readonly kind: "renewal_unavailable"; readonly reason: string }
+  | { readonly kind: "wrong_sign_in"; readonly message: string; readonly apiKey: string }
   | { readonly kind: "signed_out" };
 
 export interface SessionAccess {
@@ -40,7 +41,15 @@ export interface SessionDeps {
   readonly sleep: (milliseconds: number) => Promise<void>;
   readonly log: Logger;
   readonly onDidChange: (change: SessionChange) => void;
+  readonly signInRefusal: (mode: StoredSession["kind"]) => string | undefined;
 }
+
+type StoredState =
+  | { readonly kind: "empty" }
+  | { readonly kind: "signed_out_marker" }
+  | { readonly kind: "session"; readonly session: StoredSession };
+
+const SIGNED_OUT_MARKER = JSON.stringify({ kind: "signed_out" });
 
 export const RENEW_BEFORE_EXPIRY_MS = 5 * 60 * 1000;
 export const ROTATION_GRACE_MS = 3000;
@@ -55,6 +64,8 @@ type Renewal = { readonly kind: "settled"; readonly lookup: CredentialLookup } |
 
 const lookupAfter = (renewal: Renewal): CredentialLookup =>
   renewal.kind === "settled" ? renewal.lookup : { kind: "renewal_unavailable", reason: renewal.reason };
+
+const usableKey = (session: StoredSession): string => (session.kind === "key" ? session.apiKey : session.accessToken);
 
 const usable = (session: StoredSession): CredentialLookup =>
   session.kind === "key" ? { kind: "ok", apiKey: session.apiKey, mode: "key" } : { kind: "ok", apiKey: session.accessToken, mode: "sso" };
@@ -120,6 +131,10 @@ export class SessionManager implements SessionAccess {
     if (session === undefined) {
       return SIGNED_OUT;
     }
+    const refusal = this.refusalFor(session);
+    if (refusal !== undefined) {
+      return refusal;
+    }
     if (session.kind === "key" || session.expiresAt - this.deps.now() > RENEW_BEFORE_EXPIRY_MS) {
       return usable(session);
     }
@@ -131,6 +146,10 @@ export class SessionManager implements SessionAccess {
     const session = await this.session(root);
     if (session?.kind !== "sso") {
       return SIGNED_OUT;
+    }
+    const refusal = this.refusalFor(session);
+    if (refusal !== undefined) {
+      return refusal;
     }
     return session.accessToken === rejectedApiKey ? lookupAfter(await this.renewOnce(root)) : usable(session);
   }
@@ -160,8 +179,29 @@ export class SessionManager implements SessionAccess {
     if (session?.kind === "sso") {
       await this.deps.tokens.revoke(session);
     }
-    await this.deps.secrets.delete(sessionKey(root));
+    await this.deps.secrets.store(sessionKey(root), SIGNED_OUT_MARKER);
     this.deps.onDidChange("signed_out");
+  }
+
+  private refusalFor(session: StoredSession): CredentialLookup | undefined {
+    const message = this.deps.signInRefusal(session.kind);
+    return message === undefined ? undefined : { kind: "wrong_sign_in", message, apiKey: usableKey(session) };
+  }
+
+  private lookupFor(session: StoredSession): CredentialLookup {
+    return this.refusalFor(session) ?? usable(session);
+  }
+
+  private async storedState(root: string): Promise<StoredState> {
+    const text = await this.deps.secrets.get(sessionKey(root));
+    if (text === undefined) {
+      return { kind: "empty" };
+    }
+    if (text === SIGNED_OUT_MARKER) {
+      return { kind: "signed_out_marker" };
+    }
+    const session = parseStoredSession(text);
+    return session === undefined ? { kind: "empty" } : { kind: "session", session };
   }
 
   private renewOnce(root: string): Promise<Renewal> {
@@ -195,13 +235,21 @@ export class SessionManager implements SessionAccess {
   }
 
   private async storeRenewal(root: string, renewed: SsoSession, refreshed: SsoSession): Promise<CredentialLookup> {
-    const current = await this.session(root);
-    if (current?.kind === "sso" && current.refreshToken === renewed.refreshToken) {
-      await this.deps.secrets.store(sessionKey(root), JSON.stringify(refreshed));
-      return usable(refreshed);
+    const state = await this.storedState(root);
+    switch (state.kind) {
+      case "signed_out_marker":
+        void this.deps.tokens.revoke(refreshed);
+        return SIGNED_OUT;
+      case "session":
+        if (state.session.kind !== "sso" || state.session.refreshToken !== renewed.refreshToken) {
+          return this.lookupFor(state.session);
+        }
+        await this.deps.secrets.store(sessionKey(root), JSON.stringify(refreshed));
+        return usable(refreshed);
+      case "empty":
+        await this.deps.secrets.store(sessionKey(root), JSON.stringify(refreshed));
+        return usable(refreshed);
     }
-    void this.deps.tokens.revoke(refreshed);
-    return current === undefined ? SIGNED_OUT : usable(current);
   }
 
   private async afterInvalidGrant(root: string, spent: SsoSession): Promise<CredentialLookup> {
@@ -221,7 +269,7 @@ export class SessionManager implements SessionAccess {
       return SIGNED_OUT;
     }
     if (current.kind !== "sso" || current.refreshToken !== spent.refreshToken) {
-      return usable(current);
+      return this.lookupFor(current);
     }
     if (this.deps.now() >= deadline) {
       return "still_spent";
@@ -234,6 +282,7 @@ export class SessionManager implements SessionAccess {
 export type SessionCall<T> =
   | { readonly kind: "signed_out"; readonly renewalFailed: boolean }
   | { readonly kind: "renewal_unavailable"; readonly reason: string }
+  | { readonly kind: "wrong_sign_in"; readonly message: string; readonly apiKey: string }
   | { readonly kind: "done"; readonly value: T; readonly apiKey: string; readonly mode: StoredSession["kind"] };
 
 
@@ -244,7 +293,7 @@ export const callWithSession = async <T>(
   rejectedAsExpired: (value: T) => boolean,
 ): Promise<SessionCall<T>> => {
   const first = await sessions.credential(root);
-  if (first.kind === "renewal_unavailable") {
+  if (first.kind === "renewal_unavailable" || first.kind === "wrong_sign_in") {
     return first;
   }
   if (first.kind !== "ok") {
@@ -259,6 +308,7 @@ export const callWithSession = async <T>(
     case "ok":
       return { kind: "done", value: await call(renewed.apiKey, renewed.mode), apiKey: renewed.apiKey, mode: renewed.mode };
     case "renewal_unavailable":
+    case "wrong_sign_in":
       return renewed;
     case "signed_out":
       return { kind: "signed_out", renewalFailed: true };

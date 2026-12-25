@@ -8,6 +8,7 @@ import {
   keyRejectedNotice,
   sessionEndedNotice,
   renewalUnavailableNotice,
+  wrongSignInNotice,
   classifyThrown,
   copilotFallbackIn,
   describeFailure,
@@ -40,8 +41,7 @@ import {
   type ModelDescriptor,
   type ModelPrices,
 } from "./models";
-import { Commands } from "./ids";
-import { manualGroupRefusal, sessionRouteRefusal, signInModeRefusal, type EffectiveSettings } from "./policy";
+import { manualGroupRefusal, sessionRouteRefusal, type EffectiveSettings } from "./policy";
 import { callWithSession, type SessionAccess, type SessionChange, type StoredSession } from "./session";
 import { NO_STREAM_FACTS, observeChunk, observeChunks, responseParts, type ResponsePart, type StreamFacts } from "./stream";
 
@@ -75,7 +75,7 @@ export interface Subscription {
 
 export type InputChange = SessionChange | "settings";
 
-export type ConnectionSettings = Pick<EffectiveSettings, "blocked" | "gatewayRoot" | "lockedGateway" | "organization" | "requiredSignIn">;
+export type ConnectionSettings = Pick<EffectiveSettings, "blocked" | "gatewayRoot" | "lockedGateway" | "organization">;
 
 export interface ProviderDeps {
   readonly gateway: GatewayClient;
@@ -104,14 +104,10 @@ interface UsedCredential {
 
 type GatewayOpening = { readonly kind: "opened"; readonly stream: ChatStream } | { readonly kind: "rejected"; readonly error: unknown };
 
-type StreamOpening = GatewayOpening | { readonly kind: "wrong_sign_in"; readonly message: string };
-
-type Listing = { readonly kind: "listed"; readonly result: ModelGroupsResult } | { readonly kind: "wrong_sign_in"; readonly message: string };
-
 type OpenedStream =
   | { readonly kind: "opened"; readonly stream: ChatStream; readonly credential: UsedCredential }
   | { readonly kind: "rejected"; readonly error: unknown; readonly credential: UsedCredential }
-  | { readonly kind: "wrong_sign_in"; readonly message: string; readonly credential: UsedCredential }
+  | { readonly kind: "wrong_sign_in"; readonly message: string; readonly apiKey: string }
   | { readonly kind: "signed_out" }
   | { readonly kind: "renewal_unavailable"; readonly reason: string }
   | { readonly kind: "refused"; readonly message: string };
@@ -186,8 +182,6 @@ const isSessionRejection = (result: ModelGroupsResult): boolean => sessionReject
 
 const signedOutNotice = (mode: StoredSession["kind"], reason: string | undefined): FailureNotice =>
   mode === "key" ? keyRejectedNotice(reason) : sessionEndedNotice(reason);
-
-const wrongSignInNotice = (message: string): FailureNotice => ({ message, action: { label: "Sign in", command: Commands.signIn } });
 
 const isExpiredListing = (result: ModelGroupsResult): boolean => {
   const rejection = sessionRejection(result);
@@ -329,22 +323,18 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     if (root === undefined) {
       return [];
     }
-    const connection = this.deps.connection();
     const called = await callWithSession(
       this.deps.sessions,
       root,
-      (apiKey, mode): Promise<Listing> => {
-        const refusal = signInModeRefusal(connection, mode);
-        return refusal !== undefined
-          ? Promise.resolve({ kind: "wrong_sign_in", message: refusal })
-          : withAbortSignal(token, (signal) => this.deps.gateway.listModelGroups({ baseUrl: root, apiKey }, signal)).then(
-              (result): Listing => ({ kind: "listed", result }),
-            );
-      },
-      (listing) => listing.kind === "listed" && isExpiredListing(listing.result),
+      (apiKey) => withAbortSignal(token, (signal) => this.deps.gateway.listModelGroups({ baseUrl: root, apiKey }, signal)),
+      isExpiredListing,
     );
     if (called.kind === "renewal_unavailable") {
       throw new Error(renewalUnavailableNotice(root).message);
+    }
+    if (called.kind === "wrong_sign_in") {
+      this.noticeOnce(root, `wrong-sign-in:${called.apiKey}`, wrongSignInNotice(called.message));
+      return [];
     }
     if (called.kind === "signed_out") {
       if (called.renewalFailed) {
@@ -352,16 +342,12 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       }
       return [];
     }
-    if (called.value.kind === "wrong_sign_in") {
-      this.noticeOnce(root, `wrong-sign-in:${called.apiKey}`, wrongSignInNotice(called.value.message));
-      return [];
-    }
-    const rejection = sessionRejection(called.value.result);
+    const rejection = sessionRejection(called.value);
     if (rejection !== undefined) {
       await this.rejectSession(root, { apiKey: called.apiKey, mode: called.mode }, rejection.reason);
       return [];
     }
-    return modelsFrom(called.value.result, { kind: "session", gatewayRoot: root });
+    return modelsFrom(called.value, { kind: "session", gatewayRoot: root });
   }
 
   private openWith(config: GatewayConfig, body: ChatCompletionCreateParamsStreaming, signal: AbortSignal): Promise<GatewayOpening> {
@@ -397,16 +383,10 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       return { kind: "refused", message: refusal };
     }
     const sessionParams = { ...params, ...SESSION_REQUEST_EXTRAS };
-    const connection = this.deps.connection();
     const called = await callWithSession(
       this.deps.sessions,
       route.gatewayRoot,
-      (apiKey, mode): Promise<StreamOpening> => {
-        const modeRefusal = signInModeRefusal(connection, mode);
-        return modeRefusal !== undefined
-          ? Promise.resolve({ kind: "wrong_sign_in", message: modeRefusal })
-          : this.openWith({ baseUrl: route.gatewayRoot, apiKey }, mode === "sso" ? sessionParams : params, signal);
-      },
+      (apiKey, mode) => this.openWith({ baseUrl: route.gatewayRoot, apiKey }, mode === "sso" ? sessionParams : params, signal),
       (opening) => opening.kind === "rejected" && isExpiredSession(classifyThrown(opening.error)),
     );
     if (called.kind !== "done") {
@@ -485,7 +465,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       case "renewal_unavailable":
         return this.surface(model, { kind: "renewal_unavailable", reason: opened.reason });
       case "wrong_sign_in":
-        return new Error(this.noticeOnce(route.gatewayRoot, `wrong-sign-in:${opened.credential.apiKey}`, wrongSignInNotice(opened.message)).message);
+        return new Error(this.noticeOnce(route.gatewayRoot, `wrong-sign-in:${opened.apiKey}`, wrongSignInNotice(opened.message)).message);
       case "rejected":
         return this.thrownError(model, route, opened.error, opened.credential);
     }

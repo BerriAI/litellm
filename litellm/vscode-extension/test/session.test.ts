@@ -6,9 +6,11 @@ import {
   callWithSession,
   parseStoredSession,
   sessionKey,
+  type CredentialLookup,
   type SecretStore,
   type SessionAccess,
   type SessionChange,
+  type SessionDeps,
   type TokenClient,
 } from "../src/session";
 import type { RefreshResult, SsoSession } from "../src/sso";
@@ -58,7 +60,13 @@ interface Harness {
   readonly changeKinds: SessionChange[];
 }
 
-const harness = (refresh: (session: SsoSession) => Promise<RefreshResult>, secrets = new MemorySecrets()): Harness => {
+const ALLOW_ANY_SIGN_IN: SessionDeps["signInRefusal"] = () => undefined;
+
+const harness = (
+  refresh: (session: SsoSession) => Promise<RefreshResult>,
+  secrets = new MemorySecrets(),
+  signInRefusal = ALLOW_ANY_SIGN_IN,
+): Harness => {
   const clock = { now: NOW };
   const refreshed: SsoSession[] = [];
   const revoked: SsoSession[] = [];
@@ -86,6 +94,7 @@ const harness = (refresh: (session: SsoSession) => Promise<RefreshResult>, secre
       changes.count += 1;
       changeKinds.push(change);
     },
+    signInRefusal,
   });
   return { manager, secrets, refreshed, revoked, warnings, changes, changeKinds };
 };
@@ -186,13 +195,16 @@ describe("SessionManager.credential", () => {
   });
 });
 
+const SSO_REQUIRED = "Platform Engineering requires SSO sign-in for LiteLLM, so the saved virtual key is not used. Sign in with SSO";
+const KEY_REQUIRED = "Platform Engineering requires a LiteLLM virtual key, so the saved SSO sign-in is not used. Sign in with a virtual key";
+
 describe("two VS Code windows renewing one SSO session", () => {
   interface Window {
     readonly manager: SessionManager;
     readonly changes: SessionChange[];
   }
 
-  const windowOver = (secrets: SecretStore, tokens: TokenClient, clock: { now: number }): Window => {
+  const windowOver = (secrets: SecretStore, tokens: TokenClient, clock: { now: number }, signInRefusal = ALLOW_ANY_SIGN_IN): Window => {
     const changes: SessionChange[] = [];
     const manager = new SessionManager({
       secrets,
@@ -204,9 +216,130 @@ describe("two VS Code windows renewing one SSO session", () => {
       },
       log: { info: () => undefined, warn: () => undefined, error: () => undefined },
       onDidChange: (change) => changes.push(change),
+      signInRefusal,
     });
     return { manager, changes };
   };
+
+  interface ScriptedGateway {
+    readonly tokens: TokenClient;
+    readonly answer: (call: number, result: RefreshResult) => void;
+    readonly revoked: string[];
+  }
+
+  const scriptedGateway = (): ScriptedGateway => {
+    const answers: ((result: RefreshResult) => void)[] = [];
+    const revoked: string[] = [];
+    return {
+      revoked,
+      answer: (call, result) => {
+        const resolve = answers[call];
+        expect(resolve, `refresh call ${call} was never made`).toBeDefined();
+        resolve?.(result);
+      },
+      tokens: {
+        refresh: () => new Promise((resolve) => answers.push(resolve)),
+        revoke: async (session) => {
+          revoked.push(session.refreshToken);
+        },
+      },
+    };
+  };
+
+  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+  const sharedStore = async (): Promise<MemorySecrets> => {
+    const secrets = new MemorySecrets();
+    await secrets.store(sessionKey(ROOT), JSON.stringify(expiringSoon));
+    return secrets;
+  };
+
+  const renewedAs = (accessToken: string, refreshToken: string): RefreshResult => ({
+    kind: "ok",
+    session: { ...expiringSoon, accessToken, refreshToken, expiresAt: NOW + 3_600_000 },
+  });
+
+  it("saves the winner's tokens when they arrive after the losing window gave up and cleared the store", async () => {
+    const secrets = await sharedStore();
+    const gateway = scriptedGateway();
+    const clock = { now: NOW };
+    const winner = windowOver(secrets, gateway.tokens, clock);
+    const loser = windowOver(secrets, gateway.tokens, clock);
+    const winning = winner.manager.credential(ROOT);
+    await settle();
+    const losing = loser.manager.credential(ROOT);
+    await settle();
+    gateway.answer(1, { kind: "invalid_grant" });
+    expect(await losing).toEqual({ kind: "signed_out" });
+    expect(secrets.values.has(sessionKey(ROOT))).toBe(false);
+    gateway.answer(0, renewedAs("access-2", "refresh-2"));
+    expect(await winning).toEqual({ kind: "ok", apiKey: "access-2", mode: "sso" });
+    expect(stored(secrets)).toMatchObject({ accessToken: "access-2", refreshToken: "refresh-2" });
+    expect(await loser.manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-2", mode: "sso" });
+    expect(gateway.revoked).toEqual([]);
+  });
+
+  it("keeps the session saved first and revokes nothing when the gateway renews both windows", async () => {
+    const secrets = await sharedStore();
+    const gateway = scriptedGateway();
+    const clock = { now: NOW };
+    const first = windowOver(secrets, gateway.tokens, clock);
+    const second = windowOver(secrets, gateway.tokens, clock);
+    const firstRenewal = first.manager.credential(ROOT);
+    await settle();
+    const secondRenewal = second.manager.credential(ROOT);
+    await settle();
+    gateway.answer(0, renewedAs("access-2", "refresh-2"));
+    expect(await firstRenewal).toEqual({ kind: "ok", apiKey: "access-2", mode: "sso" });
+    gateway.answer(1, renewedAs("access-3", "refresh-3"));
+    expect(await secondRenewal).toEqual({ kind: "ok", apiKey: "access-2", mode: "sso" });
+    expect(stored(secrets)).toMatchObject({ refreshToken: "refresh-2" });
+    expect(gateway.revoked).toEqual([]);
+  });
+
+  it("stays signed out and revokes the renewed tokens when another window signed out during the refresh", async () => {
+    const secrets = await sharedStore();
+    const gateway = scriptedGateway();
+    const clock = { now: NOW };
+    const renewing = windowOver(secrets, gateway.tokens, clock);
+    const other = windowOver(secrets, gateway.tokens, clock);
+    const pending = renewing.manager.credential(ROOT);
+    await settle();
+    await other.manager.signOut(ROOT);
+    gateway.answer(0, renewedAs("access-2", "refresh-2"));
+    expect(await pending).toEqual({ kind: "signed_out" });
+    expect(await renewing.manager.session(ROOT)).toBeUndefined();
+    expect(await other.manager.credential(ROOT)).toEqual({ kind: "signed_out" });
+    expect(gateway.revoked).toEqual(["refresh-1", "refresh-2"]);
+  });
+
+  it("keeps a new sign-in another window made during the refresh and drops the renewed tokens without revoking them", async () => {
+    const secrets = await sharedStore();
+    const gateway = scriptedGateway();
+    const clock = { now: NOW };
+    const renewing = windowOver(secrets, gateway.tokens, clock);
+    const other = windowOver(secrets, gateway.tokens, clock);
+    const pending = renewing.manager.credential(ROOT);
+    await settle();
+    await other.manager.save(ROOT, { kind: "key", apiKey: "sk-new" });
+    gateway.answer(0, renewedAs("access-2", "refresh-2"));
+    expect(await pending).toEqual({ kind: "ok", apiKey: "sk-new", mode: "key" });
+    expect(stored(secrets)).toEqual({ kind: "key", apiKey: "sk-new" });
+    expect(gateway.revoked).toEqual(["refresh-1"]);
+  });
+
+  it("refuses a sign-in another window saved during the refresh when this window's policy does not allow it", async () => {
+    const secrets = await sharedStore();
+    const gateway = scriptedGateway();
+    const clock = { now: NOW };
+    const ssoOnly = windowOver(secrets, gateway.tokens, clock, (mode) => (mode === "key" ? SSO_REQUIRED : undefined));
+    const other = windowOver(secrets, gateway.tokens, clock);
+    const pending = ssoOnly.manager.credential(ROOT);
+    await settle();
+    await other.manager.save(ROOT, { kind: "key", apiKey: "sk-new" });
+    gateway.answer(0, renewedAs("access-2", "refresh-2"));
+    expect(await pending).toEqual({ kind: "wrong_sign_in", message: SSO_REQUIRED, apiKey: "sk-new" });
+  });
 
   const singleUseGateway = (winnerSavesAfterMs: number): TokenClient => {
     const state = { valid: "refresh-1", releaseWinner: (): void => undefined };
@@ -269,14 +402,40 @@ describe("SessionManager.renewAfterRejection", () => {
 });
 
 describe("SessionManager.save and signOut", () => {
-  it("revokes the session a new sign-in replaces, and revokes and deletes on sign-out", async () => {
-    const { manager, secrets, revoked } = harness(async (session) => rotated(session));
+  it("revokes the session a new sign-in replaces, and revokes and forgets it on sign-out", async () => {
+    const { manager, revoked } = harness(async (session) => rotated(session));
     await manager.save(ROOT, ssoSession());
     await manager.save(ROOT, ssoSession({ refreshToken: "refresh-new" }));
     expect(revoked.map((session) => session.refreshToken)).toEqual(["refresh-1"]);
     await manager.signOut(ROOT);
     expect(revoked.map((session) => session.refreshToken)).toEqual(["refresh-1", "refresh-new"]);
-    expect(secrets.values.size).toBe(0);
+    expect(await manager.session(ROOT)).toBeUndefined();
+    expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
+    await manager.save(ROOT, { kind: "key", apiKey: "sk-again" });
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "sk-again", mode: "key" });
+  });
+});
+
+describe("a saved sign-in the policy does not allow", () => {
+  const ssoOnly: SessionDeps["signInRefusal"] = (mode) => (mode === "key" ? SSO_REQUIRED : undefined);
+  const keyOnly: SessionDeps["signInRefusal"] = (mode) => (mode === "sso" ? KEY_REQUIRED : undefined);
+
+  it("is refused before any renewal, so an SSO session near expiry spends no refresh token", async () => {
+    const { manager, refreshed, secrets } = harness(async (session) => rotated(session), new MemorySecrets(), keyOnly);
+    await manager.save(ROOT, expiringSoon);
+    const refused: CredentialLookup = { kind: "wrong_sign_in", message: KEY_REQUIRED, apiKey: "access-1" };
+    expect(await manager.credential(ROOT)).toEqual(refused);
+    expect(await manager.renewAfterRejection(ROOT, "access-1")).toEqual(refused);
+    expect(refreshed).toEqual([]);
+    expect(stored(secrets)).toMatchObject({ refreshToken: "refresh-1" });
+  });
+
+  it("refuses a virtual key when SSO is required and still serves the allowed kind", async () => {
+    const { manager } = harness(async (session) => rotated(session), new MemorySecrets(), ssoOnly);
+    await manager.save(ROOT, { kind: "key", apiKey: "sk-old" });
+    expect(await manager.credential(ROOT)).toEqual({ kind: "wrong_sign_in", message: SSO_REQUIRED, apiKey: "sk-old" });
+    await manager.save(ROOT, ssoSession());
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-1", mode: "sso" });
   });
 });
 
@@ -368,64 +527,19 @@ describe("callWithSession", () => {
     expect(keyAccess.renewals).toEqual([]);
     expect(await callWithSession(sessions("sso", undefined), ROOT, async () => "expired", () => true)).toEqual({ kind: "signed_out", renewalFailed: true });
   });
-});
 
-describe("a refresh that finishes after the sign-in changed", () => {
-  const heldRefresh = (): { readonly tokens: TokenClient; readonly release: () => void; readonly revoked: SsoSession[] } => {
-    const gate = { open: (): void => undefined };
-    const opened = new Promise<void>((resolve) => {
-      gate.open = resolve;
-    });
-    const revoked: SsoSession[] = [];
-    return {
-      revoked,
-      release: () => gate.open(),
-      tokens: {
-        refresh: async (session) => {
-          await opened;
-          return rotated(session);
-        },
-        revoke: async (session) => {
-          revoked.push(session);
-        },
-      },
+  it("sends nothing with a sign-in the policy refuses, whether it is refused at once or at renewal", async () => {
+    const refused: CredentialLookup = { kind: "wrong_sign_in", message: SSO_REQUIRED, apiKey: "first" };
+    const calls: string[] = [];
+    const call = async (apiKey: string): Promise<string> => {
+      calls.push(apiKey);
+      return "expired";
     };
-  };
-
-  const managerWith = (tokens: TokenClient, secrets: MemorySecrets): SessionManager =>
-    new SessionManager({
-      secrets,
-      tokens,
-      now: () => NOW,
-      sleep: async () => undefined,
-      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
-      onDidChange: () => undefined,
-    });
-
-  it("does not bring back a session the developer signed out of, and revokes the tokens it got", async () => {
-    const secrets = new MemorySecrets();
-    const held = heldRefresh();
-    const manager = managerWith(held.tokens, secrets);
-    await manager.save(ROOT, expiringSoon);
-    const pending = manager.credential(ROOT);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await manager.signOut(ROOT);
-    held.release();
-    expect(await pending).toEqual({ kind: "signed_out" });
-    expect(secrets.values.has(sessionKey(ROOT))).toBe(false);
-    expect(held.revoked.map((session) => session.refreshToken)).toContain("refresh-2");
-  });
-
-  it("keeps a new sign-in made while the old session was refreshing", async () => {
-    const secrets = new MemorySecrets();
-    const held = heldRefresh();
-    const manager = managerWith(held.tokens, secrets);
-    await manager.save(ROOT, expiringSoon);
-    const pending = manager.credential(ROOT);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await manager.save(ROOT, { kind: "key", apiKey: "sk-new" });
-    held.release();
-    expect(await pending).toEqual({ kind: "ok", apiKey: "sk-new", mode: "key" });
-    expect(stored(secrets)).toEqual({ kind: "key", apiKey: "sk-new" });
+    const refusedAtOnce: SessionAccess = { ...sessions("key", undefined), credential: async () => refused };
+    expect(await callWithSession(refusedAtOnce, ROOT, call, () => true)).toEqual(refused);
+    expect(calls).toEqual([]);
+    const refusedAtRenewal: SessionAccess = { ...sessions("sso", undefined), renewAfterRejection: async () => refused };
+    expect(await callWithSession(refusedAtRenewal, ROOT, call, () => true)).toEqual(refused);
+    expect(calls).toEqual(["first"]);
   });
 });

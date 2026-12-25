@@ -4,7 +4,7 @@ import type { NamedBudget } from "./failures";
 import type { ApiResult } from "./api";
 import { createCopilotApi, seatReady, type CopilotConnection } from "./copilot";
 import { Commands, ContextKeys, type Logger } from "./ids";
-import type { EffectiveSettings } from "./policy";
+import { signInModeRefusal, type EffectiveSettings } from "./policy";
 import type { AccountContext, RequestSummary } from "./provider";
 import type { SessionAccess, StoredSession } from "./session";
 
@@ -130,7 +130,7 @@ export class StatusController implements vscode.Disposable {
     if (!current()) {
       return;
     }
-    const session = stored !== undefined && (settings.requiredSignIn === undefined || stored.kind === settings.requiredSignIn) ? stored : undefined;
+    const session = stored !== undefined && signInModeRefusal(settings, stored.kind) === undefined ? stored : undefined;
     const identity = root === undefined ? undefined : sessionIdentity(root, session);
     this.trackSession(identity);
     await this.updateSignedIn(session !== undefined);
