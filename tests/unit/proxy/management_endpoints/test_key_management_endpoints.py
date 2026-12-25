@@ -6518,10 +6518,6 @@ async def test_delete_key_fn_reports_only_the_keys_that_existed(
     _ = _install_channel(monkeypatch, Worker(UserApiKeyCache()))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _prisma_with_key_row(key_row))
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(
-        "litellm.proxy.management_endpoints.key_management_endpoints.KeyManagementEventHooks.async_key_deleted_hook",
-        AsyncMock(),
-    )
     requests: Final = {
         "keys": (KeyRequest(keys=[real_key, "sk-" + uuid4().hex]), [real_key]),
         "key_aliases": (KeyRequest(key_aliases=[key_row.key_alias, "mistyped-alias"]), [key_row.key_alias]),
@@ -6530,9 +6526,7 @@ async def test_delete_key_fn_reports_only_the_keys_that_existed(
 
     result: Final = await delete_key_fn(
         data=data,
-        user_api_key_dict=UserAPIKeyAuth(
-            user_id="admin-user", api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN.value
-        ),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN.value),
         litellm_changed_by="admin-user",
     )
 
