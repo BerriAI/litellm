@@ -400,6 +400,17 @@ def _closes_audio(audio: object) -> bool:
     return (fields.get("expires_at") if fields is not None else attribute_or_none(audio, "expires_at")) is not None
 
 
+def _carries_upstream_token(chunk: object) -> bool:
+    return any(
+        _delta_carries_token(attribute_or_none(choice, "delta"))
+        for choice in object_items(attribute_or_none(chunk, "choices"))
+    )
+
+
+def _delta_carries_token(delta: object) -> bool:
+    return any(getattr(delta, field, None) for field in _TOKEN_DELTA_FIELDS)
+
+
 def _ends_openai_chat_response(chunk: object) -> bool:
     """OpenAI and Azure audio output streams send no finish_reason, so their end shows as the audio's closing
     expires_at delta, or as the usage-only chunk that is only sent once the whole response is done."""
@@ -2298,7 +2309,9 @@ class CustomStreamWrapper:
             response_obj = self.handle_openai_chat_completion_chunk(chunk)
             if response_obj is None:
                 return _ProviderChunkEarlyReturn(None)
-            self.received_end_of_response |= _ends_openai_chat_response(chunk)
+            self.received_end_of_response = _ends_openai_chat_response(chunk) or (
+                self.received_end_of_response and not _carries_upstream_token(chunk)
+            )
             completion_obj["content"] = response_obj["text"]
             self.intermittent_finish_reason = response_obj.get("finish_reason", None)
             self.received_any_finish_reason |= response_obj["finish_reason"] is not None
@@ -2903,7 +2916,11 @@ class CustomStreamWrapper:
         )
 
     def _final_chunk_for_logging(self, processed_chunk: "ModelResponseStream") -> "ModelResponseStream | None":
-        if self.received_finish_reason is not None or self.intermittent_finish_reason is not None:
+        if (
+            self.received_finish_reason is not None
+            or self.intermittent_finish_reason is not None
+            or self.received_end_of_response
+        ):
             return processed_chunk
         if processed_chunk.choices[0].delta.content is None:
             return None
@@ -3379,7 +3396,7 @@ class CustomStreamWrapper:
                 await self.aclose()
             self._handle_stream_fallback_error(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
-            if self.received_finish_reason is None:
+            if self.received_finish_reason is None and not self.received_end_of_response:
                 await self.aclose()
                 await self._log_stream_failure_and_raise(e)
             verbose_logger.warning(

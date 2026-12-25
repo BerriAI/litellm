@@ -3420,6 +3420,100 @@ async def test_audio_reply_cut_before_its_closing_delta_still_fails(
         await _stream_audio_reply(provider, sync_mode)
 
 
+class _AudioSuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.finish_reasons: list[object] = []
+        self.logged: Final = threading.Event()
+
+    def _record(self, response_obj: object) -> None:
+        choices: Final = getattr(response_obj, "choices", None) or [None]
+        self.finish_reasons.append(getattr(choices[0], "finish_reason", None))
+        self.logged.set()
+
+    def log_success_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        self._record(response_obj)
+
+    async def async_log_success_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(response_obj)
+
+
+@pytest.mark.parametrize(
+    ("frames", "expected"),
+    [
+        pytest.param((*_SPOKEN_REPLY, _USAGE_ONLY_CHUNK, _AUDIO_CLOSE_CHUNK), "stop", id="spoken-reply"),
+        pytest.param((*_SPOKEN_REPLY, *_TOOL_CALL_REPLY[1:], _AUDIO_CLOSE_CHUNK), "tool_calls", id="spoken-then-tool"),
+        pytest.param((*_TOOL_CALL_REPLY, _USAGE_ONLY_CHUNK), "tool_calls", id="forced-tool-call"),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_audio_reply_without_a_finish_reason_logs_the_finish_reason_the_caller_got(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    frames: Sequence[Mapping[str, object]],
+    expected: str,
+    sync_mode: bool,
+) -> None:
+    """The logged response is what the response cache replays, so it must not turn a tool call turn into stop."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _AudioSuccessRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    _audio_stream_route(respx_mock, "openai", frames)
+
+    _, chunks = await _stream_audio_reply("openai", sync_mode)
+    await drain_logging_tasks()
+
+    assert _streamed_finish_reasons(chunks) == [expected]
+    assert await asyncio.to_thread(recorder.logged.wait, 10)
+    assert recorder.finish_reasons[-1] == expected
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_stream_that_sends_more_content_after_a_usage_chunk_and_is_cut_still_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _audio_stream_route(
+        respx_mock,
+        "openai",
+        (*_SPOKEN_REPLY, _USAGE_ONLY_CHUNK, _audio_choice_chunk({"audio": {"transcript": " And then"}})),
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Stream ended before a finish_reason was received"):
+        await _stream_audio_reply("openai", sync_mode)
+
+
+class _DropsAfterFrames(httpx.AsyncByteStream):
+    def __init__(self, frames: Sequence[Mapping[str, object]]) -> None:
+        self.body: Final = b"".join(f"data: {json.dumps(frame)}\n\n".encode() for frame in frames)
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+
+@pytest.mark.asyncio
+async def test_async_audio_reply_whose_connection_drops_after_its_closing_delta_ends_with_stop(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__startswith="https://api.openai.com/v1/chat/completions").mock(
+        side_effect=lambda request: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_DropsAfterFrames((*_SPOKEN_REPLY, _USAGE_ONLY_CHUNK, _AUDIO_CLOSE_CHUNK)),
+        )
+    )
+
+    _, chunks = await _stream_audio_reply("openai", sync_mode=False)
+
+    assert _streamed_finish_reasons(chunks) == ["stop"]
+
+
 _ANTHROPIC_PARTIAL_EVENTS: Final[tuple[dict[str, object], ...]] = (
     {
         "type": "message_start",
