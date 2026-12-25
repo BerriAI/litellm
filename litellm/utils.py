@@ -1482,15 +1482,14 @@ def _replayed_when_run_unstreamed(result: object, runs_unstreamed: bool) -> obje
 
 def _cached_text_completion_stream(result: object, call_type: str, kwargs: Mapping[str, object]) -> object:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+    from litellm.text_completions.streaming_iterator import CachedTextCompletionStream
 
     if call_type != CallTypes.atext_completion.value or not isinstance(result, CustomStreamWrapper):
         return result
-    return TextCompletionStreamWrapper(
-        completion_stream=result,
+    return CachedTextCompletionStream(
+        cached_stream=result,
         model=kwargs.get("model"),
         stream_options=as_str_mapping(kwargs.get("stream_options")),
-        custom_llm_provider=result.custom_llm_provider,
         usage_injected_by_proxy=kwargs.get("_litellm_strip_stream_usage") is True,
     )
 

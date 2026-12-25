@@ -4606,3 +4606,51 @@ async def test_cached_async_text_completion_stream_replays_text_completion_chunk
 
     assert miss == (["text_completion"], "four, five, six")
     assert hit == miss
+
+
+@pytest.mark.asyncio
+async def test_cached_async_text_completion_stream_keeps_cache_headers_and_logs_a_dropped_hit(monkeypatch) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.common_request_processing import _bill_partial_streamed_spend_on_disconnect
+
+    class _CacheHits(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cache_hits: Final[list[object]] = []
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+            self.cache_hits.append(kwargs.get("cache_hit"))
+
+    logged: Final = _CacheHits()
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    request: Final = {
+        "model": "gpt-3.5-turbo-instruct",
+        "prompt": f"count upward {uuid.uuid4()}",
+        "mock_response": "four, five, six",
+        "stream": True,
+        "caching": True,
+    }
+
+    async def stream_is_cached() -> None:
+        while not litellm.cache.cache.cache_dict:
+            await asyncio.sleep(0)
+
+    async def miss_is_logged() -> None:
+        while not logged.cache_hits:
+            await asyncio.sleep(0.01)
+
+    _ = [chunk async for chunk in await litellm.atext_completion(**request)]
+    await asyncio.wait_for(stream_is_cached(), timeout=5)
+    await asyncio.wait_for(miss_is_logged(), timeout=5)
+
+    hit: Final = await litellm.atext_completion(**request)
+    first_chunk: Final = await hit.__anext__()
+    logged_on_disconnect: Final = await _bill_partial_streamed_spend_on_disconnect(
+        {"litellm_logging_obj": hit.completion_stream.logging_obj}, hit
+    )
+
+    assert first_chunk.object == "text_completion"
+    assert hit._hidden_params["cache_key"]
+    assert logged_on_disconnect is True
+    assert logged.cache_hits == [False, True]

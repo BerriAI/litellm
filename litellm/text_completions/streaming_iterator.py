@@ -1,6 +1,6 @@
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, VLLM_CHOICE_FIELDS
 from litellm.litellm_core_utils.core_helpers import (
@@ -18,6 +18,9 @@ from litellm.llms.custom_httpx.stream_close import (
     close_if_supported,
 )
 from litellm.types.utils import Choices, ModelResponse, ModelResponseStream, TextChoices, TextCompletionResponse
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
 
 class _SupportsGet(Protocol):
@@ -53,7 +56,7 @@ class TextCompletionStreamWrapper:
         stream_options: Mapping[str, object] | None = None,
         custom_llm_provider: str | None = None,
         usage_injected_by_proxy: bool = False,
-    ):
+    ) -> None:
         self.completion_stream = completion_stream
         self.model = model
         self.stream_options = stream_options
@@ -189,3 +192,39 @@ class TextCompletionStreamWrapper:
         except BaseException:
             await self._aclose_after_iteration()
             raise
+
+
+class CachedTextCompletionStream(TextCompletionStreamWrapper):
+    """A cache hit replayed as text completion chunks, read by the proxy as the cached stream it wraps."""
+
+    def __init__(
+        self,
+        cached_stream: "CustomStreamWrapper",
+        model: object,
+        stream_options: Mapping[str, object] | None = None,
+        usage_injected_by_proxy: bool = False,
+    ) -> None:
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]  # the base takes an untyped stream
+            completion_stream=cached_stream,
+            model=model,
+            stream_options=stream_options,
+            custom_llm_provider=cached_stream.custom_llm_provider,
+            usage_injected_by_proxy=usage_injected_by_proxy,
+        )
+        self._cached_stream: Final = cached_stream
+
+    @property
+    def _hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
+        return self._cached_stream.hidden_params
+
+    @_hidden_params.setter
+    def _hidden_params(self, hidden_params: dict[str, object]) -> None:  # mutable-ok: API requires mutation
+        self._cached_stream.hidden_params = hidden_params
+
+    @property
+    def chunks(self) -> list[ModelResponseStream]:  # mutable-ok: disconnect billing reads the stream's own list
+        return self._cached_stream.chunks
+
+    @property
+    def messages(self) -> object:
+        return self._cached_stream.messages
