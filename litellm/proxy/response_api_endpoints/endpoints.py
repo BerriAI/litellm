@@ -2290,7 +2290,7 @@ async def _read_ws_model_from_first_frame(
         return None
     if not isinstance(model, str):
         await websocket.send_text(responses_ws_error_frame(400, "invalid_request_error", "'model' must be a string."))
-        await websocket.close(code=1008, reason="Invalid model")
+        await websocket.close(code=1008, reason="Pre-call error")
         return None
 
     return model, first_message

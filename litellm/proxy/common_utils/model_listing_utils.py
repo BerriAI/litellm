@@ -164,10 +164,13 @@ class _AnthropicNamed:
 
 
 def _configured_deployments(llm_router: Router) -> tuple[tuple[Mapping[str, object], str], ...]:
-    """The deployments `model_list` configures, never the copies the router lists under an alias or routing group"""
+    """The deployments `model_list` configures, never the copies the router lists under an alias or routing group,
+    nor a wildcard route, whose name is a pattern a request never reaches by name"""
     deployments: Final = _DEPLOYMENTS.validate_python(llm_router.registry().all() or ())
     return tuple(
-        (deployment, name) for deployment in deployments if isinstance(name := deployment.get("model_name"), str)
+        (deployment, name)
+        for deployment in deployments
+        if isinstance(name := deployment.get("model_name"), str) and "*" not in name
     )
 
 

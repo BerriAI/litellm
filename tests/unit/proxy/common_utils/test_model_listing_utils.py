@@ -419,6 +419,14 @@ def test_an_anthropic_name_that_is_not_a_non_empty_string_is_ignored(configured)
     assert ClaudeCodeRoutingNames(router).listed_anthropic_names((("gpt-plain", "gpt-plain"),)) == {}
 
 
+@pytest.mark.parametrize("pattern", ["*", "anthropic/*"])
+def test_an_anthropic_name_on_a_wildcard_route_is_ignored(pattern):
+    router = Router(model_list=[_deployment(pattern, "any-claude", model="anthropic/*")])
+
+    assert claude_code_requested_group("any-claude", router, None) is None
+    assert ClaudeCodeRoutingNames(router).listed_anthropic_names(((pattern, pattern),)) == {}
+
+
 def test_an_anthropic_name_added_after_a_lookup_resolves():
     router = Router(model_list=[_deployment("first", "claude-first")])
     assert claude_code_requested_group("claude-later", router, None) is None

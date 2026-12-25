@@ -3337,7 +3337,7 @@ class TestResponsesWSFirstFrameModelAuth:
         await responses_websocket_endpoint(websocket=ws, model=None, user_api_key_dict=UserAPIKeyAuth(api_key="hashed"))
 
         assert "'model' must be a string" in json.loads(ws.send_text.await_args.args[0])["error"]["message"]
-        assert ws.close.await_args.kwargs["code"] == 1008
+        assert ws.close.await_args.kwargs == {"code": 1008, "reason": "Pre-call error"}
 
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
