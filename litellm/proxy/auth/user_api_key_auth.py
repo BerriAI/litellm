@@ -95,7 +95,6 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_user_object,
     get_user_role,
     is_model_cost_zero,
-    is_teamless_caller,
     is_user_proxy_admin,
     is_valid_fallback_model,
     is_video_retrieval_request,
@@ -110,6 +109,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     stamp_matched_model_access_groups,
     team_member_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     team_model_aliases_for_auth_check,
+    teamless_caller_auth,
     virtual_key_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     virtual_key_max_budget_check,
     virtual_key_soft_budget_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
@@ -726,7 +726,7 @@ async def _can_personal_key_owner_call_model(
         llm_router=llm_router,
         user_object=owner,
         key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-        teamless_caller=is_teamless_caller(valid_token),
+        teamless_caller=teamless_caller_auth(valid_token),
     )
 
 
@@ -3831,6 +3831,7 @@ async def _authorize_authenticated_request_checks(
                                 register=register,
                                 register_organization=register_organization,
                                 header_names=customer_header_names,
+                                teamless_caller=teamless_caller_auth(user_api_key_auth_obj),
                             ),
                             header_names=customer_header_names,
                         )

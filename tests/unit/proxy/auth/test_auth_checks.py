@@ -1879,7 +1879,7 @@ def _router_where_team_b_shares_access_groups() -> litellm.Router:
         (None, LitellmUserRoles.INTERNAL_USER, "wild-group", "wild/gpt-5.4-nano", True),
         (None, LitellmUserRoles.INTERNAL_USER, "wild-group", "teamwild/gpt-5.4-nano", False),
         (None, LitellmUserRoles.INTERNAL_USER, "other-group", "mixed", True),
-        (None, LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", False),
         (None, LitellmUserRoles.INTERNAL_USER, "2024", "numbered", True),
         (None, LitellmUserRoles.PROXY_ADMIN, "nova-group", _TEAM_B_INTERNAL_NAME, True),
         ("team-b", LitellmUserRoles.INTERNAL_USER, "nova-group", _TEAM_B_INTERNAL_NAME, True),
@@ -1905,15 +1905,16 @@ async def test_a_key_access_group_grants_another_teams_deployment_only_to_that_t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("role", "model", "allowed"),
+    ("role", "group", "model", "allowed"),
     [
-        (LitellmUserRoles.INTERNAL_USER, "nova", True),
-        (LitellmUserRoles.INTERNAL_USER, _TEAM_B_INTERNAL_NAME, False),
-        (LitellmUserRoles.PROXY_ADMIN, _TEAM_B_INTERNAL_NAME, True),
+        (LitellmUserRoles.INTERNAL_USER, "nova-group", "nova", True),
+        (LitellmUserRoles.INTERNAL_USER, "nova-group", _TEAM_B_INTERNAL_NAME, False),
+        (LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", True),
+        (LitellmUserRoles.PROXY_ADMIN, "nova-group", _TEAM_B_INTERNAL_NAME, True),
     ],
 )
 async def test_a_teamless_key_owners_access_group_grants_another_teams_deployment_only_to_admins(
-    role: LitellmUserRoles, model: str, allowed: bool
+    role: LitellmUserRoles, group: str, model: str, allowed: bool
 ):
     router: Final = _router_where_team_b_shares_access_groups()
     request: Final = Request(
@@ -1924,7 +1925,7 @@ async def test_a_teamless_key_owners_access_group_grants_another_teams_deploymen
         return await common_checks(
             request_body={"model": model},
             team_object=None,
-            user_object=LiteLLM_UserTable(user_id="key-owner", models=["nova-group"], user_role=role),
+            user_object=LiteLLM_UserTable(user_id="key-owner", models=[group], user_role=role),
             end_user_object=None,
             global_proxy_spend=None,
             general_settings={},

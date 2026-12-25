@@ -12,7 +12,7 @@ import litellm.proxy.proxy_server as ps
 from litellm.caching.dual_cache import DualCache
 from litellm.models.budget import BudgetLimit
 from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, ProxyException, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, teamless_caller_auth
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CUSTOMER_MEMBER_ID_HEADER,
     CUSTOMER_ORG_ALIAS_HEADER,
@@ -397,6 +397,34 @@ async def test_a_customer_levels_access_group_grants_another_teams_deployment_on
         return
     with pytest.raises(ProxyException) as exc:
         await can_key_call_resolved_model(model=model, llm_model_list=None, valid_token=key, llm_router=router)
+    assert exc.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "model", "allowed"),
+    [(None, "nova", True), (None, "model_name_team-b_1234", False), ("team-b", "model_name_team-b_1234", True)],
+)
+async def test_customer_admission_lets_an_access_group_reach_another_teams_deployment_only_for_that_team(
+    team_id: str | None, model: str, allowed: bool
+) -> None:
+    hierarchy: Final = customer_hierarchy_from_member_row(_row(template={"allowed_models": ["nova-group"]}), NOW)
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[], team_id=team_id)
+
+    async def admit() -> None:
+        await check_customer_hierarchy_access(
+            hierarchy,
+            _router_with_a_team_deployment_in_a_shared_group(),
+            model,
+            "/v1/chat/completions",
+            teamless_caller=teamless_caller_auth(key),
+        )
+
+    if allowed:
+        await admit()
+        return
+    with pytest.raises(ProxyException) as exc:
+        await admit()
     assert exc.value.code == "403"
 
 

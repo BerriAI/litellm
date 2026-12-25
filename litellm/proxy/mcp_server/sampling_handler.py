@@ -777,7 +777,7 @@ async def _check_model_access(model: str, user_api_key_auth: "UserAPIKeyAuth | N
             get_project_object,
             get_team_object,
             get_user_object,
-            is_teamless_caller,
+            teamless_caller_auth,
         )
 
         try:
@@ -856,7 +856,7 @@ async def _check_model_access(model: str, user_api_key_auth: "UserAPIKeyAuth | N
                     model=model,
                     llm_router=_llm_router,
                     user_object=user_obj,
-                    teamless_caller=is_teamless_caller(user_api_key_auth),
+                    teamless_caller=teamless_caller_auth(user_api_key_auth),
                 )
 
         if _project_id and _prisma_client and _user_api_key_cache:
