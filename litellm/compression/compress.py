@@ -17,7 +17,6 @@ from litellm.caching.dual_cache import DualCache
 from litellm.compression.message_stubbing import (
     TRUNCATION_MARKER,
     UNREADABLE_TOOL_RESULT_STUB,
-    dropped_tool_result_text,
     extract_key,
     stub_message,
     stub_tool_result_text,
@@ -419,7 +418,7 @@ def _compress_around_replayed_thinking(
             if embedding_model is None or not sized_without_thinking["cache"]
             else compress_history(stripped, embedding_model)
         )
-        history_compressed: Final = "compression_skipped_reason" not in without_thinking
+        history_compressed: Final = bool(without_thinking["cache"])
         dropped_tokens: Final = (
             without_thinking["compressed_tokens"] if history_compressed else without_thinking["original_tokens"]
         )
@@ -586,8 +585,6 @@ def _stubbed_result_block(
 ) -> Mapping[str, object]:
     if position in keys:
         return {**block, "content": stub_tool_result_text(results[position], keys[position])}
-    if position in results:
-        return {**block, "content": dropped_tool_result_text(results[position])}
     return {**block, "content": _with_unreadable_parts_stubbed(block.get("content"))} if unreadable else block
 
 
@@ -596,7 +593,6 @@ def _stub_tool_results(
     index: int,
     taken_keys: AbstractSet[str],
     stubs_unreadable: bool = False,
-    readable_back: bool = True,
 ) -> tuple[Mapping[str, object], Mapping[str, str]]:
     try:
         blocks: Final = _MAPPING_LIST.validate_python(message.get("content"))
@@ -611,7 +607,6 @@ def _stub_tool_results(
     keys: Final = {
         position: extract_key({"content": text}, fallback_index=index, used_keys=claimed_keys)
         for position, text in results.items()
-        if readable_back
     }
     stubbed_blocks: Final = [
         _stubbed_result_block(block, position, keys, results, stubs_unreadable and _is_unreadable_result(block))
@@ -668,7 +663,6 @@ def _stub_every_tool_result(
     messages: Sequence[Mapping[str, object]],
     tool_exchange_spans: Sequence[AbstractSet[int]],
     stubs_unreadable: bool,
-    readable_back: bool,
 ) -> Mapping[int, tuple[Mapping[str, object], Mapping[str, str]]]:
     result_indices: Final = sorted(max(span) for span in tool_exchange_spans)
 
@@ -679,7 +673,6 @@ def _stub_every_tool_result(
             index=index,
             taken_keys=claimed,
             stubs_unreadable=stubs_unreadable,
-            readable_back=readable_back,
         )
         return claimed | results.keys(), {**stubbed, index: (stubbed_message, results)}
 
@@ -699,15 +692,8 @@ def _left_out_message(
     message: Mapping[str, object],
     index: int,
     normalized: Mapping[str, object],
-    retrieval_available: bool,
-    keeps_attachments: bool,
     taken_keys: AbstractSet[str],
 ) -> tuple[Mapping[str, object], Mapping[str, str]]:
-    if keeps_attachments and _has_attachment(message.get("content")):
-        return message, {}
-    if not retrieval_available:
-        excerpt: Final = _MAPPING.validate_python(truncate_message(dict(message), 0))
-        return (excerpt if str(excerpt.get("content", "")).strip() else message), {}
     key: Final = extract_key(dict(normalized), fallback_index=index, used_keys=set(taken_keys))
     return stub_message(dict(message), key), {key: _content_to_text(message.get("content", ""))}
 
@@ -717,13 +703,12 @@ def _kept_message(
     index: int,
     normalized: Mapping[str, object],
     truncated: Mapping[str, object] | None,
-    retrieval_available: bool,
     taken_keys: AbstractSet[str],
 ) -> tuple[Mapping[str, object], Mapping[str, str]]:
     if truncated is None:
         return message, {}
     content: Final = str(truncated.get("content", ""))
-    if not retrieval_available or TRUNCATION_MARKER not in content:
+    if TRUNCATION_MARKER not in content:
         return truncated, {}
     key: Final = extract_key(dict(normalized), fallback_index=index, used_keys=set(taken_keys))
     return {**truncated, "content": with_retrieval_hint(content, key)}, {
@@ -743,8 +728,7 @@ def compress(
     custom_llm_provider: str | None = None,
     base_model: str | None = None,
     thinking_block_binding: bool | None = None,
-    retrieval_available: bool = True,
-    stub_results_past_tokens: int | None = None,
+    stub_attachments_past_tokens: int | None = None,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -780,15 +764,10 @@ def compress(
             name, read for the same check.
         thinking_block_binding: The deployment's own
             ``supports_thinking_block_binding`` flag, which wins over the cost map.
-        retrieval_available: Whether something will answer ``litellm_content_retrieve``
-            for the stubs. Pass ``False`` when nothing will, so the request is sent unchanged
-            until it passes ``stub_results_past_tokens``, since nothing it leaves out could be
-            read back.
-        stub_results_past_tokens: Past this many tokens a request could overflow the model's
-            context window, so a left-out message holding an image or document is compressed
-            too, and with ``retrieval_available`` off the request is compressed with no way to
-            read back: left-out messages become short excerpts and left-out tool results become
-            notes that they are gone.
+        stub_attachments_past_tokens: Past this many tokens a request could overflow the
+            model's context window, so a left-out message holding an image or document is
+            stubbed too, as is a left-out tool result holding one, though only their text can
+            be read back. Below it they are sent whole.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -807,7 +786,9 @@ def compress(
         model=model,
         messages=original_messages,
     )
-    past_stub_threshold: Final = stub_results_past_tokens is not None and original_tokens > stub_results_past_tokens
+    past_stub_threshold: Final = (
+        stub_attachments_past_tokens is not None and original_tokens > stub_attachments_past_tokens
+    )
 
     # Pass through if below trigger
     if original_tokens <= compression_trigger:
@@ -819,17 +800,6 @@ def compress(
             cache={},
             tools=[],
             compression_skipped_reason="below_trigger",
-        )
-
-    if not retrieval_available and not past_stub_threshold:
-        return CompressedResult(
-            messages=original_messages,
-            original_tokens=original_tokens,
-            compressed_tokens=original_tokens,
-            compression_ratio=0.0,
-            cache={},
-            tools=[],
-            compression_skipped_reason="no_read_back",
         )
 
     replayed_thinking_index: Final = _first_replayed_thinking_index(original_messages)
@@ -854,8 +824,7 @@ def compress(
                 compression_cache=compression_cache,
                 custom_llm_provider=custom_llm_provider,
                 base_model=base_model,
-                retrieval_available=retrieval_available,
-                stub_results_past_tokens=stub_results_past_tokens,
+                stub_attachments_past_tokens=stub_attachments_past_tokens,
             )
 
         return _compress_around_replayed_thinking(
@@ -894,6 +863,10 @@ def compress(
     # Protected messages are never compressed
     protected_indices: Final = get_protected_indices(original_messages)
     kept_indices: set[int] = set(protected_indices)
+    if not past_stub_threshold:
+        kept_indices.update(
+            index for index, message in enumerate(original_messages) if _has_attachment(message.get("content"))
+        )
 
     tool_exchange_spans: list[set[int]] = []
     if _is_anthropic_call_type(call_type_str):
@@ -919,7 +892,6 @@ def compress(
         original_messages,
         tool_exchange_spans,
         stubs_unreadable=past_stub_threshold,
-        readable_back=retrieval_available,
     )
     tool_exchange_costs: Final = tuple(
         (0, 0)
@@ -956,7 +928,6 @@ def compress(
                 index=i,
                 normalized=normalized_messages[i],
                 truncated=truncated_overrides.get(i),
-                retrieval_available=retrieval_available,
                 taken_keys=used_keys,
             )
         else:
@@ -964,8 +935,6 @@ def compress(
                 msg,
                 index=i,
                 normalized=normalized_messages[i],
-                retrieval_available=retrieval_available,
-                keeps_attachments=not past_stub_threshold,
                 taken_keys=used_keys,
             )
         compressed_messages.append(dict(sent))

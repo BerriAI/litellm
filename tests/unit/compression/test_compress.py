@@ -447,34 +447,6 @@ def test_a_web_search_whose_result_comes_after_a_parallel_tool_call_keeps_the_se
     assert (result["messages"][1], result["messages"][3]) == (call_turn, search_result_turn)
 
 
-def test_without_retrieval_an_image_only_message_past_the_stub_threshold_becomes_a_note() -> None:
-    screenshot: Final = {
-        "role": "user",
-        "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}}
-        ],
-    }
-    messages: Final = [
-        screenshot,
-        {"role": "assistant", "content": "I see the screenshot."},
-        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
-        {"role": "assistant", "content": "Noted."},
-        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
-    ]
-
-    result: Final = compress(
-        messages,
-        model="gpt-4o",
-        call_type=CallTypes.anthropic_messages,
-        compression_trigger=1000,
-        compression_target=300,
-        retrieval_available=False,
-        stub_results_past_tokens=1000,
-    )
-
-    assert NON_TEXT_REMOVED_NOTE in _COMPRESSED_STUB_KEY.validate_python(result["messages"][0]["content"])
-
-
 def test_a_left_out_image_stays_until_the_request_could_overflow() -> None:
     floor_plan: Final = {
         "role": "user",
@@ -491,49 +463,20 @@ def test_a_left_out_image_stays_until_the_request_could_overflow() -> None:
         {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
     ]
 
-    def sent_floor_plan(stub_results_past_tokens: int | None) -> object:
+    def sent_floor_plan(stub_attachments_past_tokens: int | None) -> object:
         result: Final = compress(
             messages,
             model="gpt-4o",
             call_type=CallTypes.anthropic_messages,
             compression_trigger=1000,
             compression_target=300,
-            stub_results_past_tokens=stub_results_past_tokens,
+            stub_attachments_past_tokens=stub_attachments_past_tokens,
         )
         assert result["messages"][2] != messages[2]
         return result["messages"][0]
 
     assert sent_floor_plan(None) == floor_plan
     assert "iVBORw0KGgo" not in json.dumps(sent_floor_plan(1000))
-
-
-def test_past_the_stub_threshold_without_retrieval_tool_results_become_notes_with_nothing_to_read_back() -> None:
-    weather_call, weather_result = _tool_exchange("toolu_1", "get_weather", "Humidity 81 percent.\n" * 300)
-    messages: Final = [
-        {"role": "user", "content": "Check the weather."},
-        weather_call,
-        weather_result,
-        {"role": "assistant", "content": "The humidity is 81 percent."},
-        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
-    ]
-
-    result: Final = compress(
-        messages,
-        model="gpt-4o",
-        call_type=CallTypes.anthropic_messages,
-        compression_trigger=1000,
-        compression_target=300,
-        retrieval_available=False,
-        stub_results_past_tokens=1000,
-    )
-
-    sent_result: Final = _COMPRESSED_STUB_KEY.validate_python(
-        _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
-    )
-    assert result["messages"][1] == weather_call
-    assert "Humidity 81 percent." not in sent_result
-    assert "litellm_content_retrieve" not in sent_result
-    assert (result["cache"], result["tools"]) == ({}, [])
 
 
 def test_a_truncated_message_can_be_read_back_in_full() -> None:
@@ -583,7 +526,7 @@ def test_a_left_out_server_tool_turn_keeps_its_call(server_call: dict[str, objec
     assert result["messages"][1] == server_turn
 
 
-def test_a_request_past_the_read_back_threshold_stubs_image_results_too() -> None:
+def test_a_request_past_the_attachment_threshold_stubs_image_results_too() -> None:
     screenshot_call, screenshot_result = _tool_exchange(
         "toolu_1",
         "take_screenshot",
@@ -597,15 +540,14 @@ def test_a_request_past_the_read_back_threshold_stubs_image_results_too() -> Non
         {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
     ]
 
-    def sent_screenshot(stub_results_past_tokens: int | None) -> object:
+    def sent_screenshot(stub_attachments_past_tokens: int | None) -> object:
         result: Final = compress(
             messages,
             model="gpt-4o",
             call_type=CallTypes.anthropic_messages,
             compression_trigger=1000,
             compression_target=300,
-            retrieval_available=False,
-            stub_results_past_tokens=stub_results_past_tokens,
+            stub_attachments_past_tokens=stub_attachments_past_tokens,
         )
         return _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
 
@@ -613,7 +555,7 @@ def test_a_request_past_the_read_back_threshold_stubs_image_results_too() -> Non
     assert sent_screenshot(1000) != screenshot_result["content"][0]["content"]
 
 
-def test_past_the_read_back_threshold_an_image_result_keeps_its_text() -> None:
+def test_past_the_attachment_threshold_an_image_result_keeps_its_text() -> None:
     quota_text: Final = {"type": "text", "text": "QUOTA EXCEEDED for team blue"}
     screenshot_call, screenshot_result = _tool_exchange(
         "toolu_1",
@@ -637,8 +579,7 @@ def test_past_the_read_back_threshold_an_image_result_keeps_its_text() -> None:
         call_type=CallTypes.anthropic_messages,
         compression_trigger=1000,
         compression_target=300,
-        retrieval_available=False,
-        stub_results_past_tokens=1000,
+        stub_attachments_past_tokens=1000,
     )
 
     sent: Final = _TOOL_RESULT_BLOCKS.validate_python(
@@ -665,36 +606,6 @@ def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
 
     assert result["cache"]
     assert result["compressed_tokens"] <= 10_000
-
-
-def test_without_retrieval_a_request_below_the_stub_threshold_is_sent_unchanged() -> None:
-    log: Final = "Disk usage climbed past 90 percent.\n" * 300
-    notes: Final = "Here is my packing list:\n" + "socks, shirts, chargers\n" * 300
-    tool_call, tool_result = _tool_exchange("toolu_1", "read_log", log)
-    messages: Final = [
-        {"role": "user", "content": "Check the server."},
-        tool_call,
-        tool_result,
-        {"role": "assistant", "content": "The disk is nearly full."},
-        {"role": "user", "content": notes},
-        {"role": "assistant", "content": "Noted."},
-        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
-    ]
-
-    def sent(stub_results_past_tokens: int | None) -> CompressedResult:
-        return compress(
-            messages,
-            model="gpt-4o",
-            call_type=CallTypes.anthropic_messages,
-            compression_trigger=1000,
-            compression_target=500,
-            retrieval_available=False,
-            stub_results_past_tokens=stub_results_past_tokens,
-        )
-
-    below: Final = sent(None)
-    assert (below["messages"], below["cache"], below["tools"]) == (messages, {}, [])
-    assert sent(1000)["messages"] != messages
 
 
 def test_compression_whose_retrieval_tool_costs_more_than_it_saves_sends_the_session_unchanged() -> None:
@@ -927,40 +838,6 @@ def test_bound_thinking_is_dropped_once_the_history_kept_with_it_is_over_the_tri
     assert result["cache"]
     assert not _replays_any_thinking(result["messages"])
     assert result["messages"][-1] == messages[-1]
-
-
-def test_bound_thinking_dropped_without_read_back_past_the_stub_threshold_still_sends_the_compressed_history(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
-    notes: Final = "Notes on the garden:\n" + "Tomatoes need six hours of sun.\n" * 300
-    messages: Final = [
-        {"role": "user", "content": notes},
-        {"role": "assistant", "content": "Sure."},
-        {"role": "user", "content": "Call get_weather for Paris."},
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
-                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
-            ],
-        },
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}]},
-    ]
-
-    result: Final = compress(
-        messages,
-        model="gpt-4o",
-        call_type=CallTypes.anthropic_messages,
-        compression_trigger=1000,
-        compression_target=500,
-        retrieval_available=False,
-        stub_results_past_tokens=1000,
-    )
-
-    assert result["replayed_thinking_dropped"] is True
-    assert result["messages"][0]["content"] != notes
-    assert result["compressed_tokens"] < token_counter(model="gpt-4o", messages=messages)
 
 
 def _tool_round(call_id: str, output: str) -> tuple[dict[str, object], dict[str, object]]:

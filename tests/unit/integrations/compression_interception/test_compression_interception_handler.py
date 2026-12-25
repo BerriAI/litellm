@@ -880,7 +880,8 @@ async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[ob
         kwargs={**deployment, "messages": list(_LONG_SESSION)},
         call_type=CallTypes.anthropic_messages,
     )
-    assert sent is not None
+    if sent is None:
+        return _WEATHER_REPORT, False, True
     forwarded: Final = _MESSAGES.validate_python(sent["messages"])
     offered_tools: Final = _MESSAGES.validate_python(sent.get("tools", []))
     assert forwarded[1] == _LONG_SESSION[1]
@@ -983,51 +984,22 @@ async def test_a_custom_named_deployment_is_compressed_like_the_base_model_it_na
 
 
 @pytest.mark.asyncio
-async def test_a_bridged_request_on_an_unmapped_model_drops_results_once_it_could_overflow_a_typical_window() -> None:
+async def test_an_unmapped_native_model_keeps_a_left_out_image_until_a_typical_window_could_overflow() -> None:
+    floor_plan: Final = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Here is the floor plan.\n" + "The hallway carpet is beige wool.\n" * 200},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}},
+        ],
+    }
     logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
-    huge_report: Final = "Wind gusts reach 47 km/h from the north-northwest.\n" * 7000
-    session: Final = [
-        *_LONG_SESSION[:2],
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": huge_report}]},
-        *_LONG_SESSION[3:],
-    ]
 
     sent: Final = await logger.async_pre_call_deployment_hook(
-        kwargs={"model": "openai/my-company-finetune", "messages": session},
+        kwargs={"model": "anthropic/house-model", "messages": [floor_plan, *_LONG_SESSION[1:]]},
         call_type=CallTypes.anthropic_messages,
     )
 
     assert sent is not None
-    sent_result: Final = _MESSAGES.validate_python(_MESSAGES.validate_python(sent["messages"])[2]["content"])[0]
-    assert sent_result["content"] != huge_report
-    assert "tools" not in sent
-
-
-@pytest.mark.asyncio
-async def test_a_bridged_request_whole_exchanges_would_overflow_drops_results_without_offering_read_back() -> None:
-    sent_result, offers_retrieval, _sent_unchanged = await _left_out_weather_result(
-        {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": 1200}}
-    )
-
-    assert offers_retrieval is False
-    assert sent_result != _WEATHER_REPORT
-
-
-@pytest.mark.asyncio
-async def test_a_bridged_request_past_half_its_window_drops_results_without_offering_read_back() -> None:
-    whole: Final = compress(
-        list(_LONG_SESSION),
-        model="openai/gpt-5.5",
-        call_type=CallTypes.anthropic_messages,
-        compression_trigger=1000,
-        compression_target=500,
-        retrieval_available=False,
-    )
-    window_the_local_count_fills_60_percent_of: Final = int(whole["compressed_tokens"] / 0.6)
-
-    sent_result, offers_retrieval, _sent_unchanged = await _left_out_weather_result(
-        {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": window_the_local_count_fills_60_percent_of}}
-    )
-
-    assert offers_retrieval is False
-    assert sent_result != _WEATHER_REPORT
+    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
+    assert forwarded[4] != _LONG_SESSION[4]
+    assert forwarded[0] == floor_plan

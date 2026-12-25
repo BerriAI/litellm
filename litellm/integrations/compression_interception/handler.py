@@ -90,7 +90,7 @@ def _read_back_breaks_thinking(model: str, kwargs: Mapping[str, object], binds_t
     return AnthropicModelInfo.will_think(resolved_model, provider, kwargs)
 
 
-def _stub_results_past_tokens(model: str, model_info: Mapping[str, object]) -> int:
+def _stub_attachments_past_tokens(model: str, model_info: Mapping[str, object]) -> int:
     deployment_limit: Final = model_info.get("max_input_tokens")
     limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
     return int((_ASSUMED_CONTEXT_WINDOW if limit is None else limit) * _COUNTED_SHARE_OF_CONTEXT_WINDOW)
@@ -221,9 +221,10 @@ class CompressionInterceptionLogger(CustomLogger):
                 binds_thinking_to_history(name, optional_str(custom_llm_provider)) for name in (model, catalog_model)
             )
         )
-        retrieval_available: Final = self._route_answers_retrieval(model, kwargs) and not _read_back_breaks_thinking(
+        if not self._route_answers_retrieval(model, kwargs) or _read_back_breaks_thinking(
             catalog_model, kwargs, binds_thinking
-        )
+        ):
+            return None
         compressed: Final = await asyncify(compress)(
             messages=messages,
             model=model,
@@ -235,8 +236,7 @@ class CompressionInterceptionLogger(CustomLogger):
             custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
             base_model=base_model if isinstance(base_model, str) else None,
             thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
-            retrieval_available=retrieval_available,
-            stub_results_past_tokens=_stub_results_past_tokens(catalog_model, model_info),
+            stub_attachments_past_tokens=_stub_attachments_past_tokens(catalog_model, model_info),
         )
 
         cache: Final = compressed.get("cache", {})
@@ -248,8 +248,7 @@ class CompressionInterceptionLogger(CustomLogger):
         # leave ``messages`` and ``tools`` untouched — injecting an empty
         # ``tools: []`` onto a request that originally had no tools breaks
         # Anthropic Messages requests.
-        excerpted: Final = not retrieval_available and "compression_skipped_reason" not in compressed
-        if cache or excerpted or compressed.get("replayed_thinking_dropped"):
+        if cache or compressed.get("replayed_thinking_dropped"):
             kwargs["messages"] = compressed["messages"]
             if compressed_tools:
                 kwargs["tools"] = self._merge_tools(
