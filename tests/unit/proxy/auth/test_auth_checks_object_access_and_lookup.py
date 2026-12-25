@@ -116,6 +116,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.utils import get_utc_datetime
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from tests._master_key import MASTER_KEY
 from tests._support.clock_loops import AutojumpClockLoop
 from pydantic import BaseModel
@@ -438,12 +439,20 @@ def test_session_tokens_are_header_safe_and_never_look_like_virtual_keys(valid_s
         assert ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(token) is not None
 
 
+def _configured_langfuse_pass_through() -> None:
+    return None
+
+
+setattr(_configured_langfuse_pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
 @pytest.mark.asyncio
 async def test_session_token_survives_langfuse_basic_auth_parsing(valid_sso_user_defined_values):
     session_token = ExperimentalUIJWTToken.get_cli_jwt_auth_token(valid_sso_user_defined_values)
     basic_credentials = base64.b64encode(f"{session_token}:sk-lf-secret".encode()).decode()
     request = MagicMock()
     request.headers = {}
+    request.scope = {"type": "http", "endpoint": _configured_langfuse_pass_through}
 
     api_key = pass_through_key(
         request,

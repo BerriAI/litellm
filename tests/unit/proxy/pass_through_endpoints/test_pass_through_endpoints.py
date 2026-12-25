@@ -10,7 +10,7 @@ import sys
 import threading
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -1773,6 +1773,130 @@ def test_remove_unregistered_routes_keeps_overlapping_method_route() -> None:
         _registered_pass_through_routes.clear()
         _registered_pass_through_routes.update(saved_registry)
         LiteLLMRoutes.openai_routes.value[:] = saved_openai_routes
+
+
+@pytest.fixture
+def pass_through_sync_app(monkeypatch: pytest.MonkeyPatch) -> Iterator[FastAPI]:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLMRoutes
+
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    saved_openai_routes: Final = tuple(LiteLLMRoutes.openai_routes.value)
+    _registered_pass_through_routes.clear()
+    app: Final = FastAPI()
+    monkeypatch.setattr(proxy_server, "app", app)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    try:
+        yield app
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+        LiteLLMRoutes.openai_routes.value[:] = saved_openai_routes
+
+
+async def _built_in_handler() -> dict[str, str]:
+    return {"served_by": "built-in"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth", [False, True], ids=["auth false", "auth true"])
+@pytest.mark.parametrize("built_in_loaded", [True, False], ids=["built-in route on the app", "built-in not loaded yet"])
+async def test_deleting_an_entry_at_a_built_in_llm_path_leaves_the_path_an_llm_route(
+    pass_through_sync_app: FastAPI, auth: bool, built_in_loaded: bool
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    if built_in_loaded:
+        pass_through_sync_app.add_api_route("/chat/completions", _built_in_handler, methods=["POST"])
+    await initialize_pass_through_endpoints(
+        [{"id": "chat-entry", "path": "/chat/completions", "target": "http://example.com", "auth": auth}]
+    )
+
+    InitPassThroughEndpointHelpers.remove_endpoint_routes("chat-entry")
+
+    assert RouteChecks.is_llm_api_route(route="/chat/completions")
+
+
+@pytest.mark.asyncio
+async def test_a_path_stays_an_llm_route_until_its_last_protected_entry_is_deleted(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    await initialize_pass_through_endpoints(
+        [
+            {"id": "get-entry", "path": "/shared-upstream", "target": "http://example.com", "auth": True, "methods": ["GET"]},
+            {"id": "post-entry", "path": "/shared-upstream", "target": "http://example.com", "auth": True, "methods": ["POST"]},
+        ]
+    )
+
+    InitPassThroughEndpointHelpers.remove_endpoint_routes("get-entry")
+    kept_after_first_delete: Final = RouteChecks.is_llm_api_route(route="/shared-upstream")
+    InitPassThroughEndpointHelpers.remove_endpoint_routes("post-entry")
+
+    assert (kept_after_first_delete, RouteChecks.is_llm_api_route(route="/shared-upstream")) == (True, False)
+
+
+def _route_treatment(route: str) -> tuple[bool, bool, bool]:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    return (
+        RouteChecks.is_llm_api_route(route=route),
+        RouteChecks.is_auth_enforced_pass_through_route(route=route, method="GET"),
+        InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_subpath", [False, True], ids=["exact", "with subpaths"])
+async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it_was(
+    pass_through_sync_app: FastAPI, include_subpath: bool
+) -> None:
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+    pass_through_sync_app.add_api_route("/builtin-admin/{subpath:path}", _built_in_handler, methods=["GET"])
+    before: Final = (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item"))
+
+    await initialize_pass_through_endpoints(
+        [
+            {
+                "id": "admin-entry",
+                "path": "/builtin-admin",
+                "target": "http://example.com",
+                "auth": True,
+                "include_subpath": include_subpath,
+            }
+        ]
+    )
+
+    assert (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item")) == before
+
+
+@pytest.mark.asyncio
+async def test_an_entry_gives_its_path_back_once_a_switched_off_built_in_route_is_switched_on(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    from litellm.proxy.common_utils.switched_route import SwitchedRoute
+
+    switch: Final = {"off": True}
+
+    class _SwitchableRoute(SwitchedRoute):
+        @property
+        def switched_off(self) -> bool:
+            return switch["off"]
+
+    pass_through_sync_app.router.routes.append(_SwitchableRoute("/switchable", _built_in_handler, methods=["GET"]))
+    entries: Final = [
+        {"id": "switch-entry", "path": "/switchable", "target": "http://example.com", "auth": True, "methods": ["GET"]}
+    ]
+    untouched: Final = _route_treatment("/switchable")
+    await initialize_pass_through_endpoints(entries)
+    while_off: Final = _route_treatment("/switchable")
+
+    switch["off"] = False
+    await initialize_pass_through_endpoints(entries)
+
+    assert (while_off, _route_treatment("/switchable")) == ((True, True, True), untouched)
 
 
 def test_add_subpath_route_for_an_unrelated_prefix_leaves_the_route_order_untouched():
