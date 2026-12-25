@@ -3067,52 +3067,52 @@ def test_get_end_user_id_falls_back_to_deprecated_user_header_name():
 
 
 class TestCoerceUserIdToStr:
-    """Unit tests for the _coerce_user_id_to_str helper."""
+    """Unit tests for the coerce_user_id_to_str helper."""
 
     def test_plain_string_is_returned_verbatim(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("alice@example.com") == "alice@example.com"
+        assert coerce_user_id_to_str("alice@example.com") == "alice@example.com"
 
     def test_string_is_stripped(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("  bob  ") == "bob"
+        assert coerce_user_id_to_str("  bob  ") == "bob"
 
     def test_codex_opaque_identifier_is_preserved(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         codex_id = (
             "user_8a4a360c36621665b341e06fb76041d9b6def732bb183eea148d4abc9d97c1de"
             "_account__session_a2bce4a5-8887-44ef-b491-fbf0a55c6569"
         )
-        assert _coerce_user_id_to_str(codex_id) == codex_id
+        assert coerce_user_id_to_str(codex_id) == codex_id
 
     def test_none_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str(None) is None
+        assert coerce_user_id_to_str(None) is None
 
     def test_empty_string_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("") is None
-        assert _coerce_user_id_to_str("   ") is None
+        assert coerce_user_id_to_str("") is None
+        assert coerce_user_id_to_str("   ") is None
 
     def test_dict_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         payload = {
             "device_id": "abc",
             "account_uuid": "",
             "session_id": "c284b8cb",
         }
-        assert _coerce_user_id_to_str(payload) is None
+        assert coerce_user_id_to_str(payload) is None
 
     def test_list_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str(["a", "b"]) is None
+        assert coerce_user_id_to_str(["a", "b"]) is None
 
     def test_json_encoded_dict_string_passes_through_by_default(self):
         """JSON-encoded dict strings are preserved unless opt-in flag is on.
@@ -3121,7 +3121,7 @@ class TestCoerceUserIdToStr:
         intentionally pass JSON-encoded user identifiers keep working.
         """
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         blob = (
             '{"device_id":"d5abe9199ee7759a0558974e9371e78c7b38d7621aae26d6609c1de61af6afb0",'
@@ -3130,13 +3130,13 @@ class TestCoerceUserIdToStr:
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = False
         try:
-            assert _coerce_user_id_to_str(blob) == blob
+            assert coerce_user_id_to_str(blob) == blob
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_json_encoded_dict_string_returns_none_when_validation_enabled(self):
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         # Same broken shape we saw in spend logs, but pre-stringified to JSON.
         blob = (
@@ -3146,49 +3146,49 @@ class TestCoerceUserIdToStr:
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = True
         try:
-            assert _coerce_user_id_to_str(blob) is None
+            assert coerce_user_id_to_str(blob) is None
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_json_encoded_list_string_passes_through_by_default(self):
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = False
         try:
-            assert _coerce_user_id_to_str('["a","b"]') == '["a","b"]'
+            assert coerce_user_id_to_str('["a","b"]') == '["a","b"]'
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_json_encoded_list_string_returns_none_when_validation_enabled(self):
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = True
         try:
-            assert _coerce_user_id_to_str('["a","b"]') is None
+            assert coerce_user_id_to_str('["a","b"]') is None
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_int_returns_str(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str(12345) == "12345"
+        assert coerce_user_id_to_str(12345) == "12345"
 
     def test_bool_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         # bool is an int subclass — reject explicitly, never produce "True"/"False".
-        assert _coerce_user_id_to_str(True) is None
-        assert _coerce_user_id_to_str(False) is None
+        assert coerce_user_id_to_str(True) is None
+        assert coerce_user_id_to_str(False) is None
 
     def test_brace_string_that_isnt_json_is_kept(self):
         """A string starting with `{` but failing to parse stays as-is."""
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("{not json") == "{not json"
+        assert coerce_user_id_to_str("{not json") == "{not json"
 
 
 class TestGetEndUserIdDropsMalformedBodyValues:

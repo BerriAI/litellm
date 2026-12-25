@@ -2581,13 +2581,13 @@ def _get_customer_id_from_standard_headers(
     for standard_header in STANDARD_CUSTOMER_ID_HEADERS:
         for header_name, header_value in request_headers.items():
             if header_name.lower() == standard_header.lower():
-                user_id_str = _coerce_user_id_to_str(header_value)
+                user_id_str = coerce_user_id_to_str(header_value)
                 if user_id_str:
                     return user_id_str
     return None
 
 
-def _coerce_user_id_to_str(value: object) -> str | None:
+def coerce_user_id_to_str(value: object) -> str | None:
     """Return a usable end-user identifier string, or None if the value isn't one.
 
     Always drops non-string structured values (dict/list/tuple/set) because
@@ -2656,20 +2656,20 @@ def get_end_user_id_from_request_body(
         if isinstance(custom_header_name_to_check, list):
             headers_lower: Final = {k.lower(): v for k, v in request_headers.items()}
             for expected_header in custom_header_name_to_check:
-                user_id_str = _coerce_user_id_to_str(headers_lower.get(expected_header))
+                user_id_str = coerce_user_id_to_str(headers_lower.get(expected_header))
                 if user_id_str:
                     return user_id_str
 
         elif isinstance(custom_header_name_to_check, str):
             for header_name, header_value in request_headers.items():
                 if header_name.lower() == custom_header_name_to_check.lower():
-                    user_id_str = _coerce_user_id_to_str(header_value)
+                    user_id_str = coerce_user_id_to_str(header_value)
                     if user_id_str:
                         return user_id_str
 
     # Check 3: 'user' field in request_body (commonly OpenAI)
     if "user" in request_body:
-        user_id_str = _coerce_user_id_to_str(request_body["user"])
+        user_id_str = coerce_user_id_to_str(request_body["user"])
         if user_id_str:
             return user_id_str
 
@@ -2686,13 +2686,13 @@ def get_end_user_id_from_request_body(
 
     # Check 4: 'litellm_metadata.user' in request_body (commonly Anthropic)
     litellm_metadata: Final = _as_dict(request_body.get("litellm_metadata"))
-    user_id_str = _coerce_user_id_to_str(litellm_metadata.get("user"))
+    user_id_str = coerce_user_id_to_str(litellm_metadata.get("user"))
     if user_id_str:
         return user_id_str
 
     # Check 5: 'metadata.user_id' in request_body (another common pattern)
     metadata_dict: Final = _as_dict(request_body.get("metadata"))
-    user_id_str = _coerce_user_id_to_str(metadata_dict.get("user_id"))
+    user_id_str = coerce_user_id_to_str(metadata_dict.get("user_id"))
     if user_id_str:
         return user_id_str
 
@@ -2701,7 +2701,7 @@ def get_end_user_id_from_request_body(
     # Only use this for end-user identification in trusted environments where you control
     # the calling application. For untrusted callers, prefer using headers or server-side
     # middleware to set the end_user_id to prevent impersonation.
-    user_id_str = _coerce_user_id_to_str(request_body.get("safety_identifier"))
+    user_id_str = coerce_user_id_to_str(request_body.get("safety_identifier"))
     if user_id_str:
         return user_id_str
 

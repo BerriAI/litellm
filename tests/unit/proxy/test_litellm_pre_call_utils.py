@@ -403,6 +403,7 @@ async def test_stamped_auth_object_reflects_header_derived_identity():
         ("unknown-end-user", {}, None),
         ("known-end-user", {}, "known-end-user"),
         ("unknown-end-user", {"end_user_budget_id": "key-default-budget"}, "unknown-end-user"),
+        ('{"device_id": "d1"}', {"end_user_budget_id": "key-default-budget"}, None),
     ],
 )
 async def test_user_header_end_user_is_validated_when_validation_is_on(
@@ -410,7 +411,7 @@ async def test_user_header_end_user_is_validated_when_validation_is_on(
 ):
     """With validate_end_user_id_in_db on, an end user that auth found unknown in the DB must not come back
     through user_header_name and get billed, while a known one, or one the key's default end-user budget
-    covers, still does."""
+    covers, still does. A JSON-shaped header value is never an end user, as auth already treats it."""
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
     from litellm.redis.stores.auth_cache import AuthObject

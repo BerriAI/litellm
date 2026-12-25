@@ -128,6 +128,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import (
+    coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
     reject_unopted_credential_document,
@@ -3797,8 +3798,11 @@ async def _validated_header_end_user_id(
     from litellm.proxy.auth.auth_checks import get_key_end_user_budget_id, resolve_and_validate_end_user_id
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
+    end_user_id: Final = coerce_user_id_to_str(header_user) if litellm.validate_end_user_id_in_db else header_user
+    if end_user_id is None:
+        return None
     return await resolve_and_validate_end_user_id(
-        raw_end_user_id=header_user,
+        raw_end_user_id=end_user_id,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         parent_otel_span=user_api_key_dict.parent_otel_span,
