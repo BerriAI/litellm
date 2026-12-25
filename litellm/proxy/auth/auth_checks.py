@@ -123,7 +123,6 @@ from litellm.proxy.common_utils.customer_usage import customer_usage_key_fields,
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    get_tags_from_request_body,
     safe_get_request_headers,
     safe_get_request_query_params,
 )
@@ -1461,13 +1460,8 @@ async def common_checks(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
         )
-        opaque_tags: Final = tuple(
-            dict.fromkeys(
-                (
-                    *get_tags_from_request_body(_typed_request_body(request_body)),
-                    *LiteLLMProxyRequestSetup.get_inherited_tags(valid_token),
-                )
-            )
+        opaque_tags: Final = LiteLLMProxyRequestSetup.request_and_inherited_tags(
+            _typed_request_body(request_body), valid_token
         )
         if prisma_client is not None and opaque_tags:
             opaque_tag_objects: Final = await read_tag_objects_batch(
@@ -8422,10 +8416,10 @@ async def _tag_max_budget_check(
         BudgetExceededError if any tag is over its max budget.
         Triggers a budget alert if any tag is over its max budget.
     """
-    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
     await tag_max_budget_check_for_tags(
-        tags=get_tags_from_request_body(request_body=request_body),
+        tags=LiteLLMProxyRequestSetup.request_and_inherited_tags(request_body, valid_token),
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
@@ -8538,7 +8532,6 @@ async def _organization_project_tag_model_budget_check(
 ) -> None:
     if valid_token is None or prisma_client is None or not (enforce or model):
         return
-    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
     from litellm.proxy.proxy_server import model_max_budget_limiter
 
@@ -8557,14 +8550,7 @@ async def _organization_project_tag_model_budget_check(
         if project_object is not None and project_model_max_budget
         else {}
     )
-    tags: Final = list(
-        dict.fromkeys(
-            (
-                *get_tags_from_request_body(request_body=request_body),
-                *LiteLLMProxyRequestSetup.get_inherited_tags(valid_token),
-            )
-        )
-    )
+    tags: Final = LiteLLMProxyRequestSetup.request_and_inherited_tags(request_body, valid_token)
     tag_objects: Final = (
         await get_tag_objects_batch(
             tag_names=tags,

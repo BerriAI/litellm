@@ -159,6 +159,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     decode_json_within_nesting_limit,
     detach_request_parsed_body,
+    get_tags_from_request_body,
     safe_get_request_headers,
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
@@ -3017,6 +3018,15 @@ class LiteLLMProxyRequestSetup:
         return tuple(tag for tag in inherited if isinstance(tag, str) and not is_system_tag(tag))
 
     @staticmethod
+    def request_and_inherited_tags(
+        request_body: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth | None
+    ) -> tuple[str, ...]:
+        inherited: Final = (
+            () if user_api_key_dict is None else LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
+        )
+        return tuple(dict.fromkeys((*get_tags_from_request_body(request_body), *inherited)))
+
+    @staticmethod
     def caller_metadata(value: object) -> dict[str, object]:
         if not isinstance(value, dict):
             return {}
@@ -5725,7 +5735,6 @@ def _apply_resolved_guardrails_to_metadata(
 
 
 def _policy_match_tags(request_data: Mapping[str, object], metadata_variable_name: str) -> list[str] | None:
-    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
     from litellm.router_strategy.tag_based_routing import without_baggage_mapped_tags
 
     tags: Final = without_baggage_mapped_tags(

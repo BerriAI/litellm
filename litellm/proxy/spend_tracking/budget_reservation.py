@@ -55,7 +55,11 @@ from litellm.proxy.common_utils.timezone_utils import (
     get_budget_reset_settings,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
-from litellm.proxy.litellm_pre_call_utils import CURSOR_CHAT_COMPLETIONS_ROUTE, is_chat_completions_body
+from litellm.proxy.litellm_pre_call_utils import (
+    CURSOR_CHAT_COMPLETIONS_ROUTE,
+    LiteLLMProxyRequestSetup,
+    is_chat_completions_body,
+)
 from litellm.proxy.spend_tracking.customer_cost_margin import (
     apply_customer_cost_margin_to_estimate,
     key_customer_cost_margin,
@@ -823,6 +827,7 @@ async def _get_budget_counters(
     counters.extend(
         await _get_tag_budget_counters(
             request_body=request_body,
+            valid_token=valid_token,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
@@ -897,14 +902,14 @@ async def _get_end_user_budget_counter(
 
 async def _get_tag_budget_counters(
     request_body: Mapping[str, object],
+    valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
 ) -> list[_BudgetCounter]:
     from litellm.proxy.auth.auth_checks import get_tag_objects_batch
-    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
 
-    tag_names: Final = _dedupe_tags(get_tags_from_request_body(request_body=request_body))
+    tag_names: Final = LiteLLMProxyRequestSetup.request_and_inherited_tags(request_body, valid_token)
     if not tag_names:
         return []
 
@@ -975,17 +980,6 @@ def _model_access_group_counter(group: str, budget: ModelAccessGroupBudget | Non
         entity_type="Model access group",
         entity_id=group,
     )
-
-
-def _dedupe_tags(tags: list[str]) -> list[str]:
-    seen: Final = set()
-    deduped_tags: Final = []
-    for tag in tags:
-        if tag in seen:
-            continue
-        seen.add(tag)
-        deduped_tags.append(tag)
-    return deduped_tags
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)

@@ -117,6 +117,51 @@ async def test_deferred_chat_reserves_key_team_and_header_tag_budgets(
 
 
 @pytest.mark.asyncio
+async def test_chat_completions_reserves_the_tags_a_key_inherits_from_its_team_and_project(
+    spend_counter_state, native_budgets_on, monkeypatch
+):
+    import litellm.proxy.proxy_server as proxy
+
+    _, cache = spend_counter_state
+    store = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(proxy, "spend_counter_store", store)
+    install_native_owner(store)
+    tags = ("key-tag", "team-tag", "project-tag")
+    for tag in tags:
+        await cache.async_set_cache(
+            key=AuthObject.tag(tag),
+            value=LiteLLM_TagTable(
+                tag_name=tag, spend=0, litellm_budget_table=LiteLLM_BudgetTable(max_budget=1)
+            ).model_dump(),
+        )
+    route = "/v1/chat/completions"
+    auth = UserAPIKeyAuth(
+        metadata={"tags": ["key-tag"]},
+        team_metadata={"tags": ["team-tag"]},
+        project_metadata={"tags": ["project-tag"]},
+    )
+    auth_body = _request_body()
+    LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(auth_body, auth)
+    await _reserve_budget_after_common_checks(
+        auth,
+        auth_body,
+        route,
+        None,
+        None,
+        None,
+        object(),
+        cache,
+        ProxyLogging(user_api_key_cache=cache),
+        False,
+        {},
+        request=Request({"type": "http", "method": "POST", "path": route, "headers": []}),
+    )
+    assert {entry["counter_key"] for entry in auth.budget_reservation["entries"]} == {
+        f"spend:tag:{tag}" for tag in tags
+    }
+
+
+@pytest.mark.asyncio
 async def test_should_seed_and_update_end_user_and_tag_counters_without_reservation(
     spend_counter_state,
 ):

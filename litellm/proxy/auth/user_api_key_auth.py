@@ -185,7 +185,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     apply_model_name_aliases,
     can_rewrite_request_model,
     dispatched_url_model,
-    get_tags_from_request_body,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
@@ -3611,14 +3610,7 @@ async def _reserve_budget_after_common_checks(
             request=request,
         )
         if deferred and request is not None:
-            tags: Final = tuple(
-                dict.fromkeys(
-                    (
-                        *get_tags_from_request_body(request_data),
-                        *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_auth_obj),
-                    )
-                )
-            )
+            tags: Final = LiteLLMProxyRequestSetup.request_and_inherited_tags(request_data, user_api_key_auth_obj)
 
             async def reserve_chat(
                 *, request_body: Mapping[str, object]

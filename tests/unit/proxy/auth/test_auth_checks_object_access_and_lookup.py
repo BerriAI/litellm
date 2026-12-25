@@ -5346,6 +5346,49 @@ async def test_common_checks_rejects_a_spent_mapped_tag_whatever_non_list_tags_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/queue/chat/completions"])
+@pytest.mark.parametrize(
+    "inherited_from",
+    [
+        {"team_id": "team-1", "team_metadata": {"tags": ["cost-center"]}},
+        {"team_id": "team-1", "project_id": "project-1", "project_metadata": {"tags": ["cost-center"]}},
+    ],
+    ids=["team_tag", "project_tag"],
+)
+async def test_common_checks_rejects_a_spent_tag_the_key_inherits_from_its_team_or_project(
+    route: str, inherited_from: dict[str, object], rust_auth_stores: RustAuthStores
+):
+    from litellm.proxy.auth.auth_checks import common_checks
+    from litellm.proxy.utils import ProxyLogging
+
+    rust_auth_stores.tag.seed("cost-center", _tag_db_row("cost-center", max_budget=0.00001))
+
+    async def spent_tag_spend(counter_key, fallback_spend, max_budget=None, **kwargs):
+        return 0.0000191 if counter_key == "spend:tag:cost-center" else fallback_spend
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.get_current_spend", spent_tag_spend),
+        pytest.raises(litellm.BudgetExceededError) as exc_info,
+    ):
+        await common_checks(
+            request_body={"model": "gpt-4o", "messages": [{"role": "user", "content": "Say hi"}]},
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route=route,
+            llm_router=None,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
+            valid_token=UserAPIKeyAuth(token="test-token", **inherited_from),
+            request=Request({"type": "http", "method": "POST", "path": route, "headers": []}),
+        )
+    assert exc_info.value.entity_id == "cost-center"
+    assert exc_info.value.current_cost == 0.0000191
+
+
+@pytest.mark.asyncio
 async def test_get_team_object_raises_404_when_not_found(monkeypatch: pytest.MonkeyPatch):
     from fastapi import HTTPException
 
