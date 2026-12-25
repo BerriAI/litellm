@@ -159,14 +159,17 @@ def _inherited_kwargs(
     return {key: value for key, value in base_kwargs.items() if key not in dropped}
 
 
-def _renders_its_own_prompt(model: str, overrides: Mapping[str, object]) -> bool:
-    return "prompt_id" in overrides or routes_through_a_prompt_manager(model)
+def _renders_its_own_prompt(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> bool:
+    names_another_prompt: Final = "prompt_id" in overrides and overrides["prompt_id"] != plan.base_kwargs.get(
+        "prompt_id"
+    )
+    return names_another_prompt or routes_through_a_prompt_manager(model)
 
 
 def _attempt_request(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> Mapping[str, object]:
     inherited: Final = _inherited_kwargs(plan.base_kwargs, plan.original_model, model, overrides)
     applied: Final = plan.applied_prompt_template
-    if not _renders_its_own_prompt(model, overrides):
+    if not _renders_its_own_prompt(plan, model, overrides):
         reused: Final = (
             _NO_OVERRIDES
             if applied is None

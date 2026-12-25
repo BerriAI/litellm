@@ -420,7 +420,7 @@ class CallState:
     stream_response: "Mapping[str, ModelResponse] | None" = None
     parent_otel_span: "Span | None" = None
     context_compaction_state: "CompactionState | None" = field(default=None, metadata=wire("_context_compaction_state"))
-    prompt_management_applied: PromptManagement | None = field(
+    prompt_management_applied: PromptManagement | PromptTemplateRendered | None = field(
         default=None, metadata=wire(PROMPT_MANAGEMENT_APPLIED_FIELD)
     )
 

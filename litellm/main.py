@@ -917,7 +917,7 @@ async def acompletion(
 
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))  # cast-ok: read from untyped kwargs
     model_routes_through_a_prompt_manager: Final = routes_through_a_prompt_manager(model)
-    prompt_integration: Final = model.split("/", 1)[0]
+    prompt_integration: Final = model.split("/", 1)[0] if model else ""
     each_fallback_applies_its_own_prompt: Final = fallbacks is not None and not model_routes_through_a_prompt_manager
     prompt_management_logger: Final = (
         litellm_logging_obj.get_custom_logger_for_prompt_management(
@@ -5200,7 +5200,7 @@ def completion(
         else None
     )
     messages_before_the_prompt_hook: Final = tuple(messages) if prompt_hook_logging_obj is not None else ()
-    prompt_integration: Final = model.split("/", 1)[0]
+    prompt_integration: Final = model.split("/", 1)[0] if model else ""
     prompt_hook_result: Final = (
         None
         if prompt_hook_logging_obj is None

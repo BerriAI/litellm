@@ -1164,6 +1164,36 @@ async def test_a_different_registered_prompt_manager_still_runs_after_a_prompt_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_fallback_repeating_the_first_models_prompt_id_gets_its_rendered_template_once(
+    asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text(f"---\n---\nSystem: {BRIEF_SYSTEM}\n")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_invalid_key())
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
+    )
+    request: Final = {
+        "model": "dotprompt/openai/gpt-6.1-sol",
+        "prompt_id": "brief",
+        "messages": [{"role": "user", "content": "What color is the sky?"}],
+        "api_key": "openai-key",
+        "fallbacks": [{"model": "anthropic/claude-haiku-4-5", "prompt_id": "brief", "api_key": "anthropic-key"}],
+    }
+
+    if asynchronous:
+        _ = await python_acompletion(**request)
+    else:
+        _ = python_completion(**request)
+
+    (fallback_call,) = anthropic_route.calls
+    assert fallback_call.request.content.decode().count(BRIEF_SYSTEM) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
 async def test_prompt_prefixed_template_that_fails_to_render_raises_before_any_attempt(
     asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
