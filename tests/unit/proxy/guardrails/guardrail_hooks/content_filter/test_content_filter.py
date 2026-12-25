@@ -4057,3 +4057,23 @@ async def test_streaming_hook_releases_the_held_tail_before_an_upstream_error() 
     assert "".join(_streamed_text(chunk, 0) for chunk in delivered) == _LONG_TAIL.replace(
         "persimmon", "[KEYWORD_REDACTED]"
     )
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_records_a_responses_api_stream_the_upstream_cut_short() -> None:
+    async def cut_short() -> AsyncGenerator[OutputTextDeltaEvent, None]:
+        yield OutputTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA, item_id="msg_1", output_index=0, content_index=0, delta="a"
+        )
+        raise _UpstreamStreamError("Upstream generation aborted")
+
+    request_data: Final[dict[str, object]] = {}
+    guarded: Final = _fruit_word_filter().async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"), response=cut_short(), request_data=request_data
+    )
+    with pytest.raises(_UpstreamStreamError):
+        await anext(guarded)
+
+    assert [
+        entry["guardrail_status"] for entry in request_data["metadata"]["standard_logging_guardrail_information"]
+    ] == ["guardrail_failed_to_respond"]

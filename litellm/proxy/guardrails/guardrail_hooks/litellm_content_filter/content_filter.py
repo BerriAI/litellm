@@ -183,6 +183,11 @@ def _streamed_choice_index(choice: StreamingChoices | TextChoices) -> int:
     return index if isinstance(index, int) else 0
 
 
+async def _replayed(items: Sequence[_StreamItemT]) -> AsyncGenerator[_StreamItemT, None]:
+    for item in items:
+        yield item
+
+
 def _is_choiceless_chunk(item: object) -> bool:
     return isinstance(item, (ModelResponseStream, TextCompletionResponse)) and not item.choices
 
@@ -2315,6 +2320,29 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _merge_detections(detections: Sequence[ContentFilterDetection]) -> tuple[ContentFilterDetection, ...]:
         return tuple(detection for index, detection in enumerate(detections) if detection not in detections[:index])
 
+    async def _filtered_responses_stream(
+        self,
+        response: AsyncIterable[object],
+        request_data: dict[str, object],  # mutable-ok: the per-request state dict every guardrail hook shares
+        start_time: datetime,
+    ) -> tuple[object, ...]:
+        from litellm.llms.openai.responses.guardrail_translation.handler import rewrite_buffered_responses_stream
+
+        try:
+            events: Final = [event async for event in response]
+        except Exception as e:
+            self._log_guardrail_information(
+                request_data=request_data,
+                detections=[],
+                status="guardrail_failed_to_respond",
+                start_time=start_time,
+                masked_entity_count={},
+                exception_str=str(e),
+                duration=0.0,
+            )
+            raise
+        return await rewrite_buffered_responses_stream(_replayed(events), self, request_data)
+
     async def async_post_call_streaming_iterator_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2334,17 +2362,15 @@ class ContentFilterGuardrail(CustomGuardrail):
         and the UI Request Lifecycle panel. Mirrors apply_guardrail's finally-block
         contract.
         """
+        start_time: Final = datetime.now()
         if is_responses_api_route(user_api_key_dict.request_route):
-            from litellm.llms.openai.responses.guardrail_translation.handler import rewrite_buffered_responses_stream
-
-            for event in await rewrite_buffered_responses_stream(response, self, request_data):
+            for event in await self._filtered_responses_stream(response, request_data, start_time):
                 yield event
             return
 
         state_by_choice: Final[dict[tuple[int, str], _StreamedChoiceState]] = {}
         plan: Final = self._streamed_scan_plan()
 
-        start_time: Final = datetime.now()
         scan_seconds: float = 0.0  # rebind-ok: accumulates per-chunk scan time across the stream
         detections: list[ContentFilterDetection] = []
         masked_entity_count: Final[dict[str, int]] = {}
