@@ -106,6 +106,9 @@ def test_migration_entrypoint_upgrades_an_older_schema_so_the_proxy_serves_mcp_t
             assert sorted(tool["name"] for tool in tools.json()["tools"]) == sorted(ARTIFACT_TOOL_NAMES), tools.text
 
 
+FULL_CATALOG_READ: Final = '%WHERE%"approval_status"%'
+
+
 def catalog_query_count(database_url: str, where_pattern: str = "%") -> int:
     rows: Final = read_rows(
         "SELECT coalesce(sum(calls), 0)::bigint AS calls FROM pg_stat_statements "
@@ -122,7 +125,6 @@ def catalog_query_count(database_url: str, where_pattern: str = "%") -> int:
 def test_scheduled_reload_skips_unchanged_yaml_catalog_and_reloads_after_db_write(
     gateway: Gateway, tmp_path: Path, record_property: Callable[[str, int], None]
 ) -> None:
-    full_catalog_read: Final = '%WHERE%"approval_status"%'
     scheduled_backfill_read: Final = '%WHERE%"oauth2_flow" IS NULL%'
     with fresh_database() as database_url, paginated_mcp_peer(page_size=3) as peer:
         deploy_pending_migrations(database_url)
@@ -145,7 +147,7 @@ def test_scheduled_reload_skips_unchanged_yaml_catalog_and_reloads_after_db_writ
         with psycopg.connect(database_url, autocommit=True) as connection:
             connection.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
             with owned_proxy(gateway, tmp_path / "scheduled", environment, config=config, database_setup=()) as proxy:
-                initial_reads: Final = catalog_query_count(database_url, full_catalog_read)
+                initial_reads: Final = catalog_query_count(database_url, FULL_CATALOG_READ)
                 assert initial_reads > 0
                 initial_ticks: Final = catalog_query_count(database_url, scheduled_backfill_read)
                 eventually(
@@ -153,14 +155,14 @@ def test_scheduled_reload_skips_unchanged_yaml_catalog_and_reloads_after_db_writ
                     lambda calls: calls >= initial_ticks + 3,
                     seconds=30,
                 )
-                unchanged_reads: Final = catalog_query_count(database_url, full_catalog_read) - initial_reads
+                unchanged_reads: Final = catalog_query_count(database_url, FULL_CATALOG_READ) - initial_reads
                 record_property("full_catalog_reads_after_three_unchanged_ticks", unchanged_reads)
                 assert unchanged_reads == 0
 
                 connection.execute('DELETE FROM "LiteLLM_MCPServerTable" WHERE FALSE')
                 changed_reads: Final = (
                     eventually(
-                        lambda: catalog_query_count(database_url, full_catalog_read),
+                        lambda: catalog_query_count(database_url, FULL_CATALOG_READ),
                         lambda calls: calls > initial_reads,
                         seconds=30,
                     )
@@ -174,12 +176,12 @@ def test_scheduled_reload_skips_unchanged_yaml_catalog_and_reloads_after_db_writ
 
 
 def yaml_catalog_reloads(gateway: Gateway, database_url: str) -> int:
-    initial_reloads: Final = catalog_query_count(database_url)
+    initial_reloads: Final = catalog_query_count(database_url, FULL_CATALOG_READ)
     for _ in range(3):
         tools: Final = gateway.request("GET", "/mcp-rest/tools/list", params={"mcp_server_name": "pages"})
         assert tools.status_code == 200, tools.text
         assert len(tools.json()["tools"]) == 3, tools.text
-    return catalog_query_count(database_url) - initial_reloads
+    return catalog_query_count(database_url, FULL_CATALOG_READ) - initial_reloads
 
 
 def test_upgrade_seeds_the_catalog_for_yaml_only_mcp_servers(
