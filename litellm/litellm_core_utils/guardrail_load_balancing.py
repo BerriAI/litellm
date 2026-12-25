@@ -2,7 +2,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from itertools import groupby
+from itertools import groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -48,13 +48,20 @@ def guardrail_names_mixing_types(guardrails: Iterable["GuardrailTypedDict"]) -> 
     return frozenset(name for name, kinds in guardrail_types_by_name(guardrails).items() if name and len(kinds) > 1)
 
 
-def overrides_hook_without_its_check(member: "CustomGuardrail", hook_name: str, check_name: str) -> bool:
+LITELLM_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
+
+
+def custom_code_overrides_hook_without_its_check(member: "CustomGuardrail", hook_name: str, check_name: str) -> bool:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.integrations.custom_logger import subclass_overrides_hook
 
     cls: Final = type(member)
-    return subclass_overrides_hook(cls, hook_name, CustomGuardrail) and not subclass_overrides_hook(
-        cls, check_name, CustomGuardrail
+    below_base: Final = takewhile(lambda klass: klass is not CustomGuardrail, cls.__mro__)
+    hook_owner: Final = next((klass for klass in below_base if hook_name in vars(klass)), None)
+    return (
+        hook_owner is not None
+        and hook_owner.__module__.partition(".")[0] not in LITELLM_PACKAGES
+        and not subclass_overrides_hook(cls, check_name, CustomGuardrail)
     )
 
 

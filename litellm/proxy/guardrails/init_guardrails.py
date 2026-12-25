@@ -186,16 +186,16 @@ def _populate_router_guardrail_list(guardrail_list: list[Guardrail], router: Rou
     listed_apart: Final = guardrail_names_listed_apart(router_guardrail_list)
     for name in sorted(listed_apart):
         verbose_proxy_logger.warning(
-            "Guardrails named %r have another guardrail listed between them, so every one of them runs on each "
-            "check, as before load balancing. List them next to each other to load balance them",
+            "Guardrails named %r have another guardrail listed between them, so they are not load balanced and run "
+            "as they did before load balancing. List them next to each other to load balance them",
             name,
         )
     for name, types in guardrail_types_by_name(router_guardrail_list).items():
         if not name or len(types) < 2 or name in listed_apart:
             continue
         verbose_proxy_logger.warning(
-            "Guardrails named %r are different guardrail types (%s), so every one of them runs on each check, as "
-            "before load balancing. Give each type its own guardrail_name, or use one type under a name to load "
+            "Guardrails named %r are different guardrail types (%s), so they are not load balanced and run as they "
+            "did before load balancing. Give each type its own guardrail_name, or use one type under a name to load "
             "balance it",
             name,
             ", ".join(types),

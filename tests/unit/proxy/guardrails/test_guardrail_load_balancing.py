@@ -25,6 +25,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.guardrails import guardrail_registry
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPI
+from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.llm_shield_proxy import LLMShieldProxyGuardrail
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
@@ -1042,6 +1043,64 @@ async def test_a_pooled_guardrail_that_overrides_the_deployment_hooks_runs_them_
         )
     assert sum(copy.pre_runs for copy in copies) == 10
     assert sum(copy.post_runs for copy in copies) == 10
+
+
+async def _fake_llm_shield(
+    url: str, headers: Mapping[str, str], json: Mapping[str, list[str]], timeout: float
+) -> httpx.Response:
+    swap: Final = ("alice@example.com", "[EMAIL_1]") if url.endswith("/redact") else ("[EMAIL_1]", "alice@example.com")
+    return httpx.Response(
+        status_code=200,
+        json={"texts": [text.replace(*swap) for text in json["texts"]]},
+        request=httpx.Request("POST", url),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_copy_mode", ("post_call", "pre_call"))
+async def test_a_pooled_llm_shield_behind_the_deployment_hooks_masks_and_restores_every_request(
+    second_copy_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modes: Final = (["pre_call", "post_call"], second_copy_mode)
+    copies: Final = tuple(
+        LLMShieldProxyGuardrail(
+            api_key="test-key", api_base="http://shield.test", guardrail_name="shield", event_hook=mode
+        )
+        for mode in modes
+    )
+    for copy in copies:
+        copy.async_handler.post = _fake_llm_shield
+    guardrail_list: Final[list[GuardrailTypedDict]] = [
+        {
+            "guardrail_name": "shield",
+            "id": str(index),
+            "callback": copy,
+            "litellm_params": {"guardrail": "llm_shield_proxy", "mode": mode},
+        }
+        for index, (copy, mode) in enumerate(zip(copies, modes))
+    ]
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", Router(model_list=[], guardrail_list=guardrail_list))
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+    for _ in range(20):
+        sent: Final = await litellm.utils.async_pre_call_deployment_hook(
+            {
+                "model": "gpt-test",
+                "messages": [{"role": "user", "content": "Repeat alice@example.com"}],
+                "guardrails": ["shield"],
+                "litellm_metadata": {},
+            },
+            "acompletion",
+        )
+        assert sent is not None
+        assert sent["messages"] == [{"role": "user", "content": "Repeat [EMAIL_1]"}]
+        reply: Final = litellm.ModelResponse(
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "Repeat [EMAIL_1]"}}]
+        )
+        restored: Final = await litellm.utils.async_post_call_success_deployment_hook(
+            sent, reply, CallTypes.acompletion
+        )
+        assert isinstance(restored, litellm.ModelResponse)
+        assert restored.choices[0].message.content == "Repeat alice@example.com"
 
 
 @pytest.mark.asyncio
