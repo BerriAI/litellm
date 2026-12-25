@@ -3755,9 +3755,9 @@ async def test_backfill_team_member_budget_entries_empty_members():
     mock_prisma.db.litellm_teammembership.create_many.assert_not_awaited()
 
 
-def _lookup_matching(user_id: str | None) -> Callable[[str], Awaitable[str | None]]:
-    async def user_id_for_email(_email: str) -> str | None:
-        return user_id
+def _lookup_in(user_ids_by_email: Mapping[str, str]) -> Callable[[str], Awaitable[str | None]]:
+    async def user_id_for_email(email: str) -> str | None:
+        return user_ids_by_email.get(email)
 
     return user_id_for_email
 
@@ -3772,6 +3772,10 @@ async def _lookup_finding_several_users(_email: str) -> str | None:
 
 async def _lookup_that_fails(_email: str) -> str | None:
     raise ConnectionError("the database is unreachable")
+
+
+async def _lookup_that_is_cancelled(_email: str) -> str | None:
+    raise asyncio.CancelledError
 
 
 async def _bulk_member_add_rows(
@@ -3801,7 +3805,7 @@ async def test_bulk_member_add_row_reports_the_user_added_by_a_spaced_email_only
         [Member(role="user", user_email=sent_email)],
         [LiteLLM_UserTable(user_id="user-3"), added_user],
         strict_organization_membership,
-        _lookup_matching("user-1") if strict_organization_membership else _lookup_that_must_not_run,
+        _lookup_in({sent_email.strip(): "user-1"}) if strict_organization_membership else _lookup_that_must_not_run,
     )
     assert [row.updated_user for row in rows] == [added_user.model_dump() if strict_organization_membership else None]
 
@@ -3838,7 +3842,7 @@ async def test_bulk_member_add_row_for_a_skipped_spaced_email_names_no_user_that
         + [Member(role="user", **other_member) for other_member in other_members],
         [LiteLLM_UserTable(user_id=user_id, user_email="USER1@example.com") for user_id in written_user_ids],
         True,
-        _lookup_matching("user-1"),
+        _lookup_in({"user1@example.com": "user-1"}),
     )
     assert rows[0].updated_user is None
 
@@ -3849,7 +3853,7 @@ async def test_bulk_member_add_row_for_a_user_id_sent_with_a_spaced_email_names_
         [Member(role="user", user_id="user-9", user_email=" user1@example.com ")],
         [LiteLLM_UserTable(user_id="user-1", user_email="user1@example.com")],
         True,
-        _lookup_matching("user-1"),
+        _lookup_in({"user1@example.com": "user-1"}),
     )
     assert [row.updated_user for row in rows] == [None]
 
@@ -3874,15 +3878,42 @@ async def test_bulk_member_add_row_names_a_user_listed_by_id_and_by_a_spaced_ema
         [Member(role="user", user_id="user-1"), Member(role="user", user_email=" USER1@example.com ")],
         [added_user],
         True,
-        _lookup_matching("user-1"),
+        _lookup_in({"USER1@example.com": "user-1"}),
     )
     assert [row.updated_user for row in rows] == [added_user.model_dump(), added_user.model_dump()]
 
 
 @pytest.mark.asyncio
+async def test_bulk_member_add_row_for_a_spaced_email_names_the_written_user_the_lookup_matches_among_several() -> None:
+    written_users: Final = [
+        LiteLLM_UserTable(user_id="user-1", user_email="USER1@example.com"),
+        LiteLLM_UserTable(user_id="user-2", user_email="User1@example.com"),
+        LiteLLM_UserTable(user_id="user-3", user_email="uSER1@example.com"),
+    ]
+    rows: Final = await _bulk_member_add_rows(
+        [Member(role="user", user_email=" user1@example.com ")],
+        written_users,
+        True,
+        _lookup_in({"user1@example.com": "user-2"}),
+    )
+    assert [row.updated_user for row in rows] == [written_users[1].model_dump()]
+
+
+@pytest.mark.asyncio
+async def test_bulk_member_add_row_lookup_that_is_cancelled_stays_cancelled() -> None:
+    with pytest.raises(asyncio.CancelledError):
+        await _bulk_member_add_rows(
+            [Member(role="user", user_email=" USER1@example.com ")],
+            [LiteLLM_UserTable(user_id="user-1", user_email="user1@example.com")],
+            True,
+            _lookup_that_is_cancelled,
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "user_id_for_email",
-    [_lookup_matching(None), _lookup_matching("user-2"), _lookup_finding_several_users, _lookup_that_fails],
+    [_lookup_in({}), _lookup_in({"\u00c4MY@example.com": "user-2"}), _lookup_finding_several_users, _lookup_that_fails],
     ids=["matching_no_user", "matching_a_user_that_was_not_written", "finding_several_users", "failing"],
 )
 async def test_bulk_member_add_row_for_a_spaced_email_names_no_user_the_lookup_does_not_match(
