@@ -9,10 +9,18 @@ from pydantic_core import ErrorDetails
 from typing_extensions import assert_never
 
 import litellm
+from litellm.litellm_core_utils.cloud_storage_security import s3_object_location
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS, VectorStoreSearchQueryImage
+from litellm.types.vector_stores import (
+    RETRIEVAL_QUERY_PARAMS,
+    VectorStoreSearchQueryImage,
+    VectorStoreSearchQueryImageBase64,
+    VectorStoreSearchQueryImageURL,
+)
 
-_QUERY_IMAGE: Final = TypeAdapter(VectorStoreSearchQueryImage)
+_QUERY_IMAGE: Final[TypeAdapter[VectorStoreSearchQueryImageBase64 | VectorStoreSearchQueryImageURL]] = TypeAdapter(
+    VectorStoreSearchQueryImage
+)
 _Query = TypeVar("_Query", bound=str | Sequence[str])
 _CALLER_QUERY_PARAMS: Final = ("query_image", *RETRIEVAL_QUERY_PARAMS)
 _BASE64_LINE_BREAKS: Final = str.maketrans("", "", "\r\n")
@@ -71,7 +79,7 @@ def _has_text(query: object) -> bool:
 
 
 def _problem(detail: ErrorDetails) -> str:
-    location: Final = ".".join(("query_image", *(str(part) for part in detail["loc"])))
+    location: Final = ".".join(("query_image", *(str(part) for part in detail["loc"][1:])))
     return f"{location}: {detail['msg']}"
 
 
@@ -90,8 +98,10 @@ def _validated_query_image(query_image: object) -> ImageSearchQuery | InvalidQue
         return InvalidQueryImage(
             problems=tuple(_problem(detail) for detail in error.errors(include_url=False, include_input=False))
         )
-    if not _is_base64(image["data"]):
+    if image["type"] == "base64" and not _is_base64(image["data"]):
         return InvalidQueryImage(problems=("query_image.data: not valid base64",))
+    if image["type"] == "url" and s3_object_location(image["url"]) is None:
+        return InvalidQueryImage(problems=("query_image.url: not an s3://<bucket>/<key> URL",))
     return ImageSearchQuery(image=image)
 
 
@@ -162,7 +172,7 @@ def _error_message(error: SearchQueryError) -> str:
             return (
                 f"Invalid query_image: {'; '.join(problems)}. Expected "
                 '{"type": "base64", "media_type": "image/jpeg" | "image/png" | "image/gif" | "image/webp", '
-                '"data": "<base64>"}.'
+                '"data": "<base64>"} or {"type": "url", "url": "s3://<bucket>/<key>"}.'
             )
         case QueryImageUnsupported(custom_llm_provider=provider):
             return (

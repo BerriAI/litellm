@@ -1,10 +1,13 @@
+import base64
+import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from itertools import chain, product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -12,10 +15,13 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
+from litellm.litellm_core_utils.cloud_storage_security import s3_object_location
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
+from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_off_loop_if_aws
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.types.integrations.rag.bedrock_knowledgebase import (
     BedrockKBContent,
@@ -44,6 +50,7 @@ from litellm.types.vector_stores import (
     VectorStoreSearchImageMediaType,
     VectorStoreSearchOptionalRequestParams,
     VectorStoreSearchQueryImage,
+    VectorStoreSearchQueryImageBase64,
     VectorStoreSearchResponse,
     VectorStoreSearchResult,
 )
@@ -181,14 +188,78 @@ _RETRIEVAL_QUERY_UNSUPPORTED: Final = (
 )
 
 
+_QUERY_IMAGE_MAX_BYTES: Final = 5 * 1024 * 1024
+_EMPTY_BODY_SHA256: Final = hashlib.sha256(b"").hexdigest()
+_RANGE_NOT_SATISFIABLE: Final = 416
+_S3_ERROR_FIELDS: Final = (re.compile(r"<Code>([^<]*)</Code>"), re.compile(r"<Message>([^<]*)</Message>"))
+_CONTENT_RANGE_TOTAL: Final = re.compile(r"bytes \d+-\d+/(\d+)")
+_SNIFFED_IMAGE_MEDIA_TYPES: Final[Mapping[str, VectorStoreSearchImageMediaType]] = MappingProxyType(
+    {"png": "image/png", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
+)
+
+
 class _QueryImageParams(TypedDict, total=False):
     query_image: ReadOnly[VectorStoreSearchQueryImage | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _S3ImageRead:
+    uri: str
+    region: str
+    url: str
+    headers: Mapping[str, str]
+
+
+def _query_image_error(message: str) -> BadRequestError:
+    return BadRequestError(message=message, model="", llm_provider="bedrock")
+
+
+def _s3_error(response: httpx.Response) -> str:
+    matches: Final = (pattern.search(response.text) for pattern in _S3_ERROR_FIELDS)
+    fields: Final = tuple(match.group(1) for match in matches if match is not None)
+    return ": ".join(fields) or f"HTTP {response.status_code}"
+
+
+def _s3_object_size(response: httpx.Response) -> int:
+    total: Final = _CONTENT_RANGE_TOTAL.fullmatch(next(iter(response.headers.get_list("content-range")), ""))
+    return len(response.content) if total is None else int(total.group(1))
+
+
+def _s3_query_image(read: _S3ImageRead, response: httpx.Response) -> VectorStoreSearchQueryImageBase64:
+    from litellm.litellm_core_utils.token_counter import get_image_type
+
+    if response.status_code == _RANGE_NOT_SATISFIABLE:
+        raise _query_image_error(f"query_image {read.uri} is an empty S3 object")
+    if response.status_code >= 300:
+        bucket_region: Final = next(iter(response.headers.get_list("x-amz-bucket-region")), read.region)
+        elsewhere: Final = (
+            "" if bucket_region == read.region else f". The bucket is in {bucket_region}, not the store's {read.region}"
+        )
+        raise BedrockError(
+            status_code=max(response.status_code, 400),
+            message=f"Could not read query_image {read.uri} from S3: {_s3_error(response).rstrip('.')}{elsewhere}",
+            headers=response.headers,
+        )
+    size: Final = _s3_object_size(response)
+    if size > _QUERY_IMAGE_MAX_BYTES:
+        raise _query_image_error(
+            f"query_image {read.uri} is {size} bytes, over the {_QUERY_IMAGE_MAX_BYTES} byte limit "
+            "Bedrock sets on an image query"
+        )
+    media_type: Final = _SNIFFED_IMAGE_MEDIA_TYPES.get(get_image_type(response.content) or "")
+    if media_type is None:
+        raise _query_image_error(f"query_image {read.uri} is not a PNG, JPEG, GIF, or WebP image")
+    return VectorStoreSearchQueryImageBase64(
+        type="base64", media_type=media_type, data=base64.b64encode(response.content).decode()
+    )
 
 
 def _retrieval_query(query: str, params: _QueryImageParams) -> BedrockKBRetrievalQuery:
     query_image: Final = params.get("query_image")
     if query_image is None:
         return BedrockKBRetrievalQuery(text=query)
+    if query_image["type"] == "url":
+        raise _query_image_error(f"query_image {query_image['url']} was not read from S3 before the search")
     return BedrockKBRetrievalQuery(
         type="IMAGE",
         image={"format": _BEDROCK_IMAGE_FORMATS[query_image["media_type"]], "inlineContent": query_image["data"]},
@@ -288,6 +359,70 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
 
     def get_supported_openai_params(self, model: str) -> list[VECTOR_STORE_OPENAI_PARAMS]:
         return ["filters", "max_num_results", "ranking_options", "query_image"]
+
+    def _s3_image_read(self, params: _QueryImageParams, litellm_params: Mapping[str, object]) -> _S3ImageRead | None:
+        query_image: Final = params.get("query_image")
+        if query_image is None or query_image["type"] == "base64":
+            return None
+        location: Final = s3_object_location(query_image["url"])
+        if location is None:
+            raise _query_image_error(f"query_image.url {query_image['url']} is not an s3://<bucket>/<key> URL")
+        region_param: Final = litellm_params.get("aws_region_name")
+        region: Final[str] = self.get_aws_region_name_for_non_llm_api_calls(
+            aws_region_name=region_param if isinstance(region_param, str) else None
+        )
+        url: Final = (
+            f"https://s3.{region}.{get_aws_dns_suffix(region)}/{location.bucket}/{quote(location.key, safe='/~')}"
+        )
+        ensure_optional_import("botocore")
+        from botocore.auth import S3SigV4Auth
+        from botocore.awsrequest import AWSRequest
+
+        request: Final = AWSRequest(  # any-ok: botocore AWSRequest is untyped
+            method="GET",
+            url=url,
+            headers={"x-amz-content-sha256": _EMPTY_BODY_SHA256, "Range": f"bytes=0-{_QUERY_IMAGE_MAX_BYTES}"},
+        )
+        S3SigV4Auth(self.resolve_s3_credentials(litellm_params, region), "s3", region).add_auth(request)
+        return _S3ImageRead(
+            uri=query_image["url"], region=region, url=url, headers=MappingProxyType(dict(request.headers))
+        )
+
+    def resolve_search_params(
+        self,
+        vector_store_id: str,
+        vector_store_search_optional_params: VectorStoreSearchOptionalRequestParams,
+        api_base: str,
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+        get: Callable[[str, Mapping[str, object]], httpx.Response],
+    ) -> VectorStoreSearchOptionalRequestParams:
+        read: Final = self._s3_image_read(vector_store_search_optional_params, litellm_params)
+        if read is None:
+            return vector_store_search_optional_params
+        return {
+            **vector_store_search_optional_params,
+            "query_image": _s3_query_image(read, get(read.url, read.headers)),
+        }
+
+    async def aresolve_search_params(
+        self,
+        vector_store_id: str,
+        vector_store_search_optional_params: VectorStoreSearchOptionalRequestParams,
+        api_base: str,
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+        get: Callable[[str, Mapping[str, object]], Awaitable[httpx.Response]],
+    ) -> VectorStoreSearchOptionalRequestParams:
+        read: Final = await run_off_loop_if_aws(
+            self, self._s3_image_read, vector_store_search_optional_params, litellm_params
+        )
+        if read is None:
+            return vector_store_search_optional_params
+        return {
+            **vector_store_search_optional_params,
+            "query_image": _s3_query_image(read, await get(read.url, read.headers)),
+        }
 
     def _map_operator_to_aws(self, operator: str) -> str:
         return _AWS_COMPARISON_OPERATORS.get(operator, operator)

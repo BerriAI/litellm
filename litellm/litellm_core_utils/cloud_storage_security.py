@@ -80,7 +80,7 @@ _S3_SCHEME: Final = "s3://"
 _S3_MEDIA_PART_TYPES: Final = frozenset(
     {"image_url", "file", "input_image", "input_file", "computer_screenshot", "image", "document"}
 )
-_GEMINI_MEDIA_PART_KEYS: Final = frozenset({"file_data", "fileData"})
+_MEDIA_PART_KEYS: Final = frozenset({"file_data", "fileData", "query_image"})
 _MEDIA_URI_KEYS: Final = frozenset({"url", "image_url", "file_id", "file_url", "file_data", "file_uri", "fileUri"})
 _ENCODED_FILE_ID_PREFIXES: Final = ("file-", "batch_")
 _EMBEDDED_S3_URI: Final = re.compile(r"s3://[^;]*")
@@ -88,6 +88,8 @@ _MODEL_FILE_ID_MAPPING_KEY: Final = "model_file_id_mapping"
 _KEYS_THAT_MAY_HOLD_A_FILE_ID: Final = frozenset({"file_id", "file_url", "file_uri", "fileUri"})
 _KEYS_THAT_MAY_HIDE_AN_S3_URI: Final = _KEYS_THAT_MAY_HOLD_A_FILE_ID | {_MODEL_FILE_ID_MAPPING_KEY}
 _SCALAR_TYPES: Final = frozenset({int, float, bool, type(None)})
+_S3_BUCKET_NAME: Final = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+_DOT_SEGMENTS: Final = frozenset({".", ".."})
 _OBJECT_TUPLE: Final = TypeAdapter(tuple[object, ...])
 
 
@@ -134,7 +136,7 @@ class _BodyNode:
 
 def _is_media_part(fields: Mapping[str, object], key: str | None) -> bool:
     part_type: Final = fields.get("type")
-    return (isinstance(part_type, str) and part_type in _S3_MEDIA_PART_TYPES) or key in _GEMINI_MEDIA_PART_KEYS
+    return (isinstance(part_type, str) and part_type in _S3_MEDIA_PART_TYPES) or key in _MEDIA_PART_KEYS
 
 
 def _child_nodes(node: _BodyNode) -> Iterator[_BodyNode]:
@@ -191,6 +193,25 @@ def _s3_object_key(uri: str) -> str | None:
         return None
     _, separator, object_key = uri.removeprefix(_S3_SCHEME).partition("/")
     return object_key if separator else None
+
+
+@dataclass(frozen=True, slots=True)
+class S3ObjectLocation:
+    bucket: str
+    key: str
+
+
+def _is_s3_object_key(key: str) -> bool:
+    return bool(key) and _DOT_SEGMENTS.isdisjoint(key.split("/"))
+
+
+def s3_object_location(uri: str) -> S3ObjectLocation | None:
+    bucket: Final = _s3_bucket(uri)
+    key: Final = _s3_object_key(uri)
+    if bucket is None or key is None:
+        return None
+    named: Final = _S3_BUCKET_NAME.fullmatch(bucket) is not None and _is_s3_object_key(key)
+    return S3ObjectLocation(bucket=bucket, key=key) if named else None
 
 
 def _outside_managed_prefixes(object_key: str) -> bool:

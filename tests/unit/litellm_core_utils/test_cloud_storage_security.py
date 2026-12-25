@@ -203,6 +203,11 @@ def _gemini_turn(*parts: object) -> dict[str, object]:
             _user_turn(1, 2.5, True, None, {"type": "image_url", "image_url": {"url": _MANAGED_UPLOAD}}),
             id="numbers-before-the-media-part",
         ),
+        pytest.param({"query_image": {"type": "url", "url": _MANAGED_UPLOAD}}, id="vector-store-query-image"),
+        pytest.param(
+            {"extra_body": {"query_image": {"type": "url", "url": _MANAGED_UPLOAD}}},
+            id="vector-store-query-image-in-extra-body",
+        ),
     ),
 )
 def test_s3_media_uris_finds_an_s3_object_on_every_media_surface(request_body: dict[str, object]):

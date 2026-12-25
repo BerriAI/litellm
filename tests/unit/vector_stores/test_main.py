@@ -10,6 +10,7 @@ model_dump() it (the #19550 serialization trap).
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import pathlib
 import threading
@@ -20,6 +21,7 @@ from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
+import openai
 import pytest
 import requests
 import requests_mock as requests_mock_lib
@@ -270,6 +272,156 @@ def test_search_drops_query_image_for_a_provider_without_image_search_when_drop_
     posted: Final = json.loads(client.post.call_args.kwargs["data"])
     assert posted["query"] == "red circle"
     assert "query_image" not in posted
+
+
+_S3_QUERY_IMAGE: Final = {"type": "url", "url": "s3://media-bucket/dir/red circle.jpg"}
+_S3_OBJECT_URL: Final = "https://s3.us-west-2.amazonaws.com/media-bucket/dir/red%20circle.jpg"
+_BEDROCK_RETRIEVE_URL: Final = "https://bedrock-agent-runtime.us-west-2.amazonaws.com/knowledgebases/kb123/retrieve"
+_PNG_BYTES: Final = b"\x89PNG\r\n\x1a\n" + bytes(range(24))
+
+
+def _s3_and_bedrock(s3_object: httpx.Response, sent: list[httpx.Request]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)  # mutable-ok: records what the search sent
+        if request.method == "GET" and str(request.url) == _S3_OBJECT_URL:
+            return s3_object
+        if request.method == "POST" and str(request.url) == _BEDROCK_RETRIEVE_URL:
+            return httpx.Response(200, json={"retrievalResults": []})
+        return httpx.Response(599, text=f"unexpected {request.method} {request.url}")
+
+    return httpx.MockTransport(respond)
+
+
+async def _search_by_s3_query_image(
+    asynchronous: bool, query_image: Mapping[str, str], s3_object: httpx.Response, sent: list[httpx.Request]
+) -> None:
+    transport: Final = _s3_and_bedrock(s3_object, sent)
+    search_kwargs: Final = {
+        "vector_store_id": "kb123",
+        "custom_llm_provider": "bedrock",
+        "query_image": query_image,
+        "aws_region_name": "us-west-2",
+        "aws_access_key_id": "test-key-id",
+        "aws_secret_access_key": "secret",
+    }
+    if asynchronous:
+        await litellm.vector_stores.asearch(**search_kwargs, client=AsyncHTTPHandler(transport=transport))
+    else:
+        search(**search_kwargs, client=HTTPHandler(client=httpx.Client(transport=transport)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+async def test_search_by_an_s3_query_image_sends_the_objects_bytes_to_bedrock(asynchronous: bool):
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: the transport appends each request it serves
+    s3_object: Final = httpx.Response(206, content=_PNG_BYTES, headers={"content-range": "bytes 0-31/32"})
+
+    await _search_by_s3_query_image(asynchronous, _S3_QUERY_IMAGE, s3_object, sent)
+
+    s3_read, retrieve = sent
+
+    assert (s3_read.method, str(s3_read.url)) == ("GET", _S3_OBJECT_URL)
+    assert s3_read.headers["range"] == "bytes=0-5242880"
+    assert "/us-west-2/s3/aws4_request" in s3_read.headers["authorization"]
+    assert (retrieve.method, str(retrieve.url)) == ("POST", _BEDROCK_RETRIEVE_URL)
+    assert json.loads(retrieve.content)["retrievalQuery"] == {
+        "type": "IMAGE",
+        "image": {"format": "png", "inlineContent": base64.b64encode(_PNG_BYTES).decode()},
+    }
+
+
+_S3_SIGNATURE_MISMATCH: Final = (
+    "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match"
+    "</Message><AWSAccessKeyId>test-key-id</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256</StringToSign></Error>"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("s3_response", "status_code", "message"),
+    [
+        pytest.param(
+            {
+                "status_code": 206,
+                "content": b"\xff\xd8\xff" + bytes(29),
+                "headers": {"content-range": "bytes 0-31/5242881"},
+            },
+            400,
+            "is 5242881 bytes, over the 5242880 byte limit",
+            id="over-bedrocks-image-limit",
+        ),
+        pytest.param(
+            {"status_code": 206, "content": b"warehouse safety", "headers": {"content-range": "bytes 0-15/16"}},
+            400,
+            "is not a PNG, JPEG, GIF, or WebP image",
+            id="not-an-image",
+        ),
+        pytest.param({"status_code": 416}, 400, "is an empty S3 object", id="empty-object"),
+        pytest.param(
+            {"status_code": 403, "text": "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"},
+            403,
+            "from S3: AccessDenied: Access Denied",
+            id="access-denied",
+        ),
+        pytest.param(
+            {"status_code": 403, "text": _S3_SIGNATURE_MISMATCH},
+            403,
+            "from S3: SignatureDoesNotMatch: The request signature we calculated does not match",
+            id="signature-mismatch",
+        ),
+        pytest.param(
+            {
+                "status_code": 301,
+                "text": "<Error><Code>PermanentRedirect</Code><Message>Use its endpoint</Message></Error>",
+                "headers": {"x-amz-bucket-region": "eu-west-1"},
+            },
+            400,
+            "from S3: PermanentRedirect: Use its endpoint. The bucket is in eu-west-1, not the store's us-west-2",
+            id="bucket-in-another-region",
+        ),
+    ],
+)
+async def test_search_by_an_s3_query_image_bedrock_cannot_use_fails_before_the_search(
+    asynchronous: bool, s3_response: dict[str, object], status_code: int, message: str
+):
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: the transport appends each request it serves
+
+    with pytest.raises(openai.APIStatusError) as exc_info:
+        await _search_by_s3_query_image(asynchronous, _S3_QUERY_IMAGE, httpx.Response(**s3_response), sent)
+
+    assert exc_info.value.status_code == status_code
+    assert message in str(exc_info.value)
+    assert "test-key-id" not in str(exc_info.value)
+    assert [request.method for request in sent] == ["GET"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://media-bucket.s3.us-west-2.amazonaws.com/dir/red.jpg",
+        "S3://media-bucket/dir/red.jpg",
+        "s3://media-bucket",
+        "s3://media-bucket/",
+        "s3://Media_Bucket/dir/red.jpg",
+        "s3://media%2Dbucket/dir/red.jpg",
+        "s3://media-bucket/dir/../secret.jpg",
+    ],
+)
+async def test_search_rejects_a_query_image_url_that_names_no_s3_object_without_reading_anything(
+    asynchronous: bool, url: str
+):
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: the transport appends each request it serves
+    s3_object: Final = httpx.Response(206, content=_PNG_BYTES)
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await _search_by_s3_query_image(asynchronous, {"type": "url", "url": url}, s3_object, sent)
+
+    assert exc_info.value.status_code == 400
+    assert "query_image.url: not an s3://<bucket>/<key> URL" in str(exc_info.value)
+    assert sent == []
 
 
 PROXY_STAMPED_METADATA: Final = {

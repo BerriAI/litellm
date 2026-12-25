@@ -65,12 +65,24 @@ class VectorStoreInfoRequest(LiteLLMBaseModel):
 VectorStoreSearchImageMediaType: TypeAlias = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
 
 
-class VectorStoreSearchQueryImage(TypedDict):
+class VectorStoreSearchQueryImageBase64(TypedDict):
     """Base64 image to search a multimodal vector store with, in place of a text query"""
 
     type: ReadOnly[Literal["base64"]]
     media_type: ReadOnly[VectorStoreSearchImageMediaType]
     data: ReadOnly[str]
+
+
+class VectorStoreSearchQueryImageURL(TypedDict):
+    """s3:// image that LiteLLM reads with the vector store's credentials and searches with as base64"""
+
+    type: ReadOnly[Literal["url"]]
+    url: ReadOnly[str]
+
+
+VectorStoreSearchQueryImage: TypeAlias = Annotated[
+    VectorStoreSearchQueryImageBase64 | VectorStoreSearchQueryImageURL, Field(discriminator="type")
+]
 
 
 class VectorStoreResultImageSource(TypedDict):

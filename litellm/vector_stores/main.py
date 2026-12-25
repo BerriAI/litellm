@@ -590,7 +590,7 @@ def search(
         max_num_results: Maximum number of results to return (1-50, default 10).
         ranking_options: Optional ranking options for search.
         rewrite_query: Whether to rewrite the natural language query for vector search.
-        query_image: A base64 image to search with in place of query, on providers that support it.
+        query_image: A base64 image or s3:// image URL to search with in place of query, on providers that support it.
 
     Returns:
         VectorStoreSearchResponse containing the search results.
