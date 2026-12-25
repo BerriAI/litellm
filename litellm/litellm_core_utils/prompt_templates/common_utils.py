@@ -10,11 +10,10 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from dataclasses import dataclass
 from itertools import accumulate, chain, groupby, takewhile
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
 
-import litellm
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, GEMINI_FILE_INSPECTION_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
@@ -634,30 +633,64 @@ def content_parts(message: Mapping[str, object]) -> Sequence[object]:
     return _CONTENT_PARTS.validate_python(content) if isinstance(content, list) else ()
 
 
-def _has_pdf_file_part(message: Mapping[str, object]) -> bool:
-    return any(is_pdf_file_part(part) for part in content_parts(message))
+def is_anthropic_pdf_document(block: object) -> bool:
+    match block:
+        case {
+            "type": "document",
+            "source": {"type": "base64", "data": str() as data, "media_type": str() as media_type},
+        } if data and media_type:
+            return media_type.startswith("application/pdf")
+        case {"type": "document", "source": {"type": "base64", "data": str() as data}} if data:
+            return True
+        case _:
+            return False
+
+
+_Message = TypeVar("_Message", bound=Mapping[str, object])
+
+
+def _has_pdf_part(message: Mapping[str, object], is_pdf: Callable[[object], bool]) -> bool:
+    return any(is_pdf(part) for part in content_parts(message))
+
+
+def _message_without_pdf_parts(message: _Message, is_pdf: Callable[[object], bool]) -> _Message:
+    if not _has_pdf_part(message, is_pdf):
+        return message
+    kept: Final = [part for part in content_parts(message) if not is_pdf(part)]
+    return cast(_Message, {**message, "content": kept})  # cast-ok: same message with fewer content parts
+
+
+def _is_pdf_only_user_turn(message: Mapping[str, object], is_pdf: Callable[[object], bool]) -> bool:
+    parts: Final = content_parts(message)
+    return message.get("role") == "user" and bool(parts) and all(is_pdf(part) for part in parts)
+
+
+def _messages_without_pdf_parts(messages: Sequence[_Message], is_pdf: Callable[[object], bool]) -> tuple[_Message, ...]:
+    return tuple(
+        _message_without_pdf_parts(message, is_pdf)
+        for message in messages
+        if not _is_pdf_only_user_turn(message, is_pdf)
+    )
 
 
 def messages_have_pdf_file_part(messages: Sequence[Mapping[str, object]]) -> bool:
-    return any(_has_pdf_file_part(message) for message in messages)
+    return any(_has_pdf_part(message, is_pdf_file_part) for message in messages)
 
 
-def _message_without_pdf_file_parts(message: AllMessageValues) -> AllMessageValues:
-    if not _has_pdf_file_part(message):
-        return message
-    kept: Final = [part for part in content_parts(message) if not is_pdf_file_part(part)]
-    return cast(AllMessageValues, {**message, "content": kept})  # cast-ok: same message with fewer content parts
+def messages_without_pdf_file_parts(messages: Sequence[_Message]) -> tuple[_Message, ...]:
+    return _messages_without_pdf_parts(messages, is_pdf_file_part)
 
 
-def _is_pdf_only_user_turn(message: AllMessageValues) -> bool:
-    parts: Final = content_parts(message)
-    return message["role"] == "user" and bool(parts) and all(is_pdf_file_part(part) for part in parts)
+def messages_have_user_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+    return any(message.get("role") == "user" for message in messages)
 
 
-def messages_without_pdf_file_parts(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
-    return tuple(
-        _message_without_pdf_file_parts(message) for message in messages if not _is_pdf_only_user_turn(message)
-    )
+def messages_have_anthropic_pdf_document(messages: Sequence[Mapping[str, object]]) -> bool:
+    return any(_has_pdf_part(message, is_anthropic_pdf_document) for message in messages)
+
+
+def messages_without_anthropic_pdf_documents(messages: Sequence[_Message]) -> tuple[_Message, ...]:
+    return _messages_without_pdf_parts(messages, is_anthropic_pdf_document)
 
 
 _CONTENT_PART: Final = TypeAdapter(Mapping[str, object])
@@ -783,24 +816,6 @@ def audio_or_image_in_message_content(message: AllMessageValues) -> bool:
 _audio_or_image_in_message_content = audio_or_image_in_message_content
 
 
-def convert_openai_message_to_only_content_messages(
-    messages: list[AllMessageValues],
-) -> list[dict[str, str]]:
-    """
-    Converts OpenAI messages to only content messages
-
-    Used for calling guardrails integrations which expect string content
-    """
-    converted_messages: Final[list[dict[str, str]]] = []
-    user_roles: Final = ["user", "tool", "function"]
-    for message in messages:
-        if message.get("role") in user_roles:
-            converted_messages.append({"role": "user", "content": convert_content_list_to_str(message)})
-        elif message.get("role") == "assistant":
-            converted_messages.append({"role": "assistant", "content": convert_content_list_to_str(message)})
-    return converted_messages
-
-
 def get_content_from_model_response(response: ModelResponse | dict) -> str:
     """
     Gets content from model response
@@ -824,33 +839,6 @@ def get_content_from_model_response(response: ModelResponse | dict) -> str:
         elif isinstance(choice, StreamingChoices):
             content += getattr(choice, "delta", {}).get("content", "") or ""
     return content
-
-
-def detect_first_expected_role(
-    messages: list[AllMessageValues],
-) -> Literal["user", "assistant"] | None:
-    """
-    Detect the first expected role based on the message sequence.
-
-    Rules:
-    1. If messages list is empty, assume 'user' starts
-    2. If first message is from assistant, expect 'user' next
-    3. If first message is from user, expect 'assistant' next
-    4. If first message is system, look at the next non-system message
-
-    Returns:
-        str: Either 'user' or 'assistant'
-        None: If no 'user' or 'assistant' messages provided
-    """
-    if not messages:
-        return "user"
-
-    for message in messages:
-        if message["role"] == "system":
-            continue
-        return "user" if message["role"] == "assistant" else "assistant"
-
-    return None
 
 
 _TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text"})
@@ -1607,6 +1595,80 @@ def strip_litellm_internal_message_fields(message: AllMessageValues) -> AllMessa
     return _message_without_fields(message, LITELLM_INTERNAL_MESSAGE_FIELDS)
 
 
+_TEXT_OFFSET_KEY: Final = "text_offset"
+FORWARDED_TEXT_OFFSETS_KEY: Final = "thinking_text_offsets"
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def thinking_block_without_text_offset(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    if fields is None or _TEXT_OFFSET_KEY not in fields:
+        return block
+    return {key: value for key, value in fields.items() if key != _TEXT_OFFSET_KEY}
+
+
+def _text_offsets(fields: Mapping[str, object]) -> tuple[object, ...]:
+    return tuple(
+        (as_str_mapping(block) or _NO_FIELDS).get(_TEXT_OFFSET_KEY)
+        for block in as_object_list(fields.get("thinking_blocks")) or ()
+    )
+
+
+def _provider_fields(message: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(message.get("provider_specific_fields")) or _NO_FIELDS
+
+
+def _with_plain_thinking_blocks(fields: Mapping[str, object]) -> Mapping[str, object]:
+    blocks: Final = as_object_list(fields.get("thinking_blocks"))
+    if blocks is None:
+        return fields
+    return {**fields, "thinking_blocks": [thinking_block_without_text_offset(block) for block in blocks]}
+
+
+def without_text_offsets(message: AllMessageValues) -> AllMessageValues:
+    """Drop the ``text_offset`` litellm puts on a thinking block written after text, which no upstream accepts."""
+    provider_fields: Final = _provider_fields(message)
+    if all(offset is None for offset in (*_text_offsets(message), *_text_offsets(provider_fields))):
+        return message
+    return cast(  # cast-ok: the same message with each thinking block minus text_offset
+        AllMessageValues,
+        {
+            **_with_plain_thinking_blocks(message),
+            **({"provider_specific_fields": _with_plain_thinking_blocks(provider_fields)} if provider_fields else {}),
+        },
+    )
+
+
+def with_text_offsets_beside_thinking_blocks(message: AllMessageValues) -> AllMessageValues:
+    """
+    ``without_text_offsets`` for an endpoint that can be another LiteLLM proxy. The offsets
+    move to ``provider_specific_fields``, which every LiteLLM version ignores or drops
+    before a provider call, so only a proxy that reads them restores the written order.
+    """
+    offsets: Final = _text_offsets(
+        {"thinking_blocks": with_forwarded_text_offsets(message, message.get("thinking_blocks"))}
+    )
+    plain: Final = without_text_offsets(message)
+    if all(offset is None for offset in offsets):
+        return plain
+    return cast(  # cast-ok: the same message with one more provider_specific_fields entry
+        AllMessageValues,
+        {**plain, "provider_specific_fields": {**_provider_fields(plain), FORWARDED_TEXT_OFFSETS_KEY: list(offsets)}},
+    )
+
+
+def with_forwarded_text_offsets(message: Mapping[str, object], thinking_blocks: object) -> object:
+    """The thinking blocks with the offsets ``with_text_offsets_beside_thinking_blocks`` moved off them."""
+    offsets: Final = as_object_list(_provider_fields(message).get(FORWARDED_TEXT_OFFSETS_KEY))
+    blocks: Final = as_object_list(thinking_blocks)
+    if offsets is None or blocks is None or len(offsets) != len(blocks):
+        return thinking_blocks
+    return [
+        block if fields is None or offset is None else {**fields, _TEXT_OFFSET_KEY: offset}
+        for block, fields, offset in zip(blocks, map(as_str_mapping, blocks), offsets)
+    ]
+
+
 _REPLAYED_TOOL_CALL_RESPONSE_ONLY_FIELDS: Final = frozenset({"index", "caller"})
 
 
@@ -1660,40 +1722,6 @@ def filter_value_from_dict(dictionary: dict, key: str, depth: int = 0) -> Mappin
                 if isinstance(item, dict):
                     filter_value_from_dict(item, key, depth + 1)
     return dictionary
-
-
-def migrate_file_to_image_url(
-    message: "ChatCompletionFileObject",
-) -> "ChatCompletionImageObject":
-    """
-    Migrate file to image_url
-    """
-    from litellm.types.llms.openai import (
-        ChatCompletionImageObject,
-        ChatCompletionImageUrlObject,
-    )
-
-    file_sub: Final = message.get("file")
-    if file_sub is None:
-        raise litellm.BadRequestError(
-            message="Content block has type='file' but is missing the required 'file' field",
-            model=None,
-            llm_provider=None,
-        )
-    file_id: Final = file_sub.get("file_id")
-    file_data: Final = file_sub.get("file_data")
-    format: Final = file_sub.get("format")
-    if not file_id and not file_data:
-        raise ValueError("file_id and file_data are both None")
-    image_url_object: Final = ChatCompletionImageObject(
-        type="image_url",
-        image_url=ChatCompletionImageUrlObject(
-            url=cast(str, file_id or file_data),
-        ),
-    )
-    if format and isinstance(image_url_object["image_url"], dict):
-        image_url_object["image_url"]["format"] = format
-    return image_url_object
 
 
 def get_last_user_message(messages: list[AllMessageValues]) -> str | None:
@@ -1792,42 +1820,6 @@ def add_system_prompt_to_messages(
 
     system_message: Final[AllMessageValues] = {"role": "system", "content": system_prompt}
     return [system_message, *messages]
-
-
-def convert_prefix_message_to_non_prefix_messages(
-    messages: list[AllMessageValues],
-) -> list[AllMessageValues]:
-    """
-    For models that don't support {prefix: true} in messages, we need to convert the prefix message to a non-prefix message.
-
-    Use prompt:
-
-    {"role": "assistant", "content": "value", "prefix": true} -> [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-        },
-        {
-            "role": "assistant",
-            "content": message["content"],
-        },
-    ]
-
-    do this in place
-    """
-    new_messages: Final[list[AllMessageValues]] = []
-    for message in messages:
-        if message.get("prefix"):
-            new_messages.append(
-                {
-                    "role": "system",
-                    "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-                }
-            )
-            new_messages.append({**{k: v for k, v in message.items() if k != "prefix"}})
-        else:
-            new_messages.append(message)
-    return new_messages
 
 
 def _extract_base64_data(image_url: str) -> str:

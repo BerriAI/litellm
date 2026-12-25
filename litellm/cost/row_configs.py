@@ -53,7 +53,9 @@ def _supports_prefixed(provider: str, *things: str) -> Mapping[str, str]:
 
 ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
     {
-        "anthropic_chat_model_config": RowConfigType(AnthropicChatModelCostMapConfig),
+        "anthropic_chat_model_config": RowConfigType(
+            AnthropicChatModelCostMapConfig, MappingProxyType(_prefixed("anthropic", "computer_use_tool_type"))
+        ),
         "gemini_chat_model_config": RowConfigType(
             GeminiChatModelCostMapConfig,
             MappingProxyType(
@@ -86,6 +88,8 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
                         "converse_supports_strict_tools",
                         "invoke_takes_openai_chat_body",
                         "output_config_effort_ceiling",
+                        "supports_converse_ultrafast_service_tier",
+                        "supports_converse_unsigned_reasoning_replay",
                         "supports_tool_call_streaming",
                     ),
                     **_supports_prefixed(

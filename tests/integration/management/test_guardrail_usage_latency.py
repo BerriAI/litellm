@@ -22,7 +22,7 @@ from integration._support.client import (
     object_value,
     string_value,
 )
-from integration._support.database import read_rows, scratch_database
+from integration._support.database import read_rows, scratch_database, write_rows
 from integration._support.guardrail_run_probe import MARKER
 from integration._support.openai_wire import answering_model_discovery, chat_reply, responses_reply
 from integration._support.process import (
@@ -67,6 +67,7 @@ _GENERIC_MODES: Final[Mapping[str, JsonValue]] = {
 _SCRIPTED_MODES: Final[Mapping[str, JsonValue]] = {
     "invalid": "pre_call",
     "only-invalid": "pre_call",
+    "huge": "pre_call",
     "untimed": "pre_call",
     "not-run": ["pre_call", "post_call"],
     "split": "pre_call",
@@ -336,6 +337,16 @@ def test_negative_and_non_finite_durations_are_left_out_of_the_average(rig: _Rig
     _assert_overview_matches_detail(rig, "only-invalid", untimed)
 
 
+def test_a_huge_finite_duration_is_left_out_of_the_average_and_later_runs_still_count(rig: _Rig) -> None:
+    before: Final = tuple(_call(rig, "huge", _scripted({"duration": 0.25})) for _ in range(2))
+    counted: Final = _settled(rig, "huge", 2)
+    after: Final = tuple(_call(rig, "huge", _scripted({"duration": seconds})) for seconds in (1e306, 0.75))
+    assert before + after == (200,) * 4, (before, after)
+    detail: Final = _settled(rig, "huge", 4)
+    assert (counted["avgLatency"], detail["avgLatency"]) == (250.0, pytest.approx(1250 / 3, abs=0.1)), (counted, detail)
+    _assert_overview_matches_detail(rig, "huge", detail)
+
+
 def test_untimed_runs_count_as_evaluated_but_never_as_zero_latency(rig: _Rig) -> None:
     untimed_statuses: Final = tuple(_call(rig, "untimed", _scripted({"status": "success"})) for _ in range(3))
     assert untimed_statuses == (200, 200, 200), untimed_statuses
@@ -442,3 +453,46 @@ def test_a_guardrail_removed_from_config_keeps_its_average_on_the_overview(gatew
     assert stored["avgLatency"] == 250.0, stored
     assert (detail["requestsEvaluated"], detail["avgLatency"]) == (2, 250.0), detail
     assert (row["id"], row["requestsEvaluated"], row["avgLatency"]) == (name, 2, 250.0), row
+
+
+def test_a_database_without_the_latency_columns_still_counts_runs_and_reports_no_average(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    name: Final = f"unmigrated-{uuid.uuid4().hex[:12]}"
+    window: Final = _window()
+    declared: Final[JsonValue] = [
+        {"guardrail_name": name, "litellm_params": {"guardrail": _PROBE, "mode": "pre_call", "default_on": True}}
+    ]
+    with wire_server(answering_model_discovery(_provider)) as provider, scratch_database("unmigrated_latency") as url:
+        config: Final = _config(tmp_path / "config.yaml", provider.url, declared)
+        (tmp_path / "migrated").mkdir()
+        (tmp_path / "unmigrated").mkdir()
+        with owned_proxy(gateway, tmp_path / "migrated", {"DATABASE_URL": url}, config=config):
+            pass
+        write_rows(
+            'ALTER TABLE "LiteLLM_DailyGuardrailMetrics" DROP COLUMN "total_latency_ms", DROP COLUMN "latency_count"',
+            (),
+            database_url=url,
+        )
+        with owned_proxy(
+            gateway,
+            tmp_path / "unmigrated",
+            {"DATABASE_URL": url, "DISABLE_SCHEMA_UPDATE": "true"},
+            config=config,
+            database_setup=(),
+        ) as unmigrated:
+            statuses: Final = tuple(
+                unmigrated.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": _MODEL, "messages": [{"role": "user", "content": _scripted({"duration": seconds})}]},
+                ).status_code
+                for seconds in (0.125, 0.375)
+            )
+            detail: Final = eventually(
+                lambda: _detail(unmigrated, name, window), lambda body: body["requestsEvaluated"] == 2, seconds=70
+            )
+            row: Final = _overview_row(unmigrated, name, window)
+    assert statuses == (200, 200), statuses
+    assert (detail["requestsEvaluated"], detail["avgLatency"]) == (2, None), detail
+    assert (row["requestsEvaluated"], row["avgLatency"]) == (2, None), row

@@ -3130,7 +3130,14 @@ def test_non_dict_provider_fields_sent_with_a_backend_finish_reason_still_end_th
 
 @pytest.mark.parametrize(
     ("upstream_finish_reason", "expected"),
-    [("stop", "tool_calls"), ("eos", "tool_calls"), ("repetition", "tool_calls"), ("max_tokens", "length")],
+    [
+        ("stop", "tool_calls"),
+        ("eos", "tool_calls"),
+        ("max_tokens", "length"),
+        pytest.param("repetition", "stop", id="unmapped-reason-leaves-the-cut-off-call-unreported"),
+        pytest.param("insufficient_system_resource", "stop", id="resource-failure-leaves-the-cut-off-call-unreported"),
+        pytest.param("network_error", "stop", id="network-failure-leaves-the-cut-off-call-unreported"),
+    ],
 )
 def test_finish_reason_sent_with_the_last_tool_call_delta_reaches_the_caller_as_an_openai_value(
     logging_obj: Logging, upstream_finish_reason: str, expected: str
