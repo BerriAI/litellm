@@ -117,11 +117,12 @@ def _routing_tags_after_hooks(
 ) -> dict[str, object]:  # mutable-ok: router mutates it
     """Spend tags only label the call. The caller's `&tag` and `!tag` policy routes, and so does a tag a pre-call
     hook added when it is a constraint or a deployment of the model carries it."""
-    if inherited is None:
-        return dict(metadata)
-    constraints: Final = tuple(tag for tag in inherited if _is_constraint(tag, tag_routing_prefix))
     tags: Final = metadata.get("tags")
-    kept: Final = frozenset(tag for tag in inherited if isinstance(tag, str))
+    if inherited is None and not isinstance(tags, list):
+        return dict(metadata)
+    caller_tags: Final = inherited or ()
+    constraints: Final = tuple(tag for tag in caller_tags if _is_constraint(tag, tag_routing_prefix))
+    kept: Final = frozenset(tag for tag in caller_tags if isinstance(tag, str))
     added: Final = (
         tuple(
             tag

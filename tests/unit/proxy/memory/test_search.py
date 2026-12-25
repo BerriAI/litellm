@@ -258,12 +258,19 @@ class _AddDictTag(CustomLogger):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook", (_RenameKeyTag(), _AddDictTag()), ids=("renamed", "dictionary"))
+@pytest.mark.parametrize(
+    ("hook", "caller"),
+    (
+        (_RenameKeyTag(), UserAPIKeyAuth(metadata={"tags": ["release"]})),
+        (_AddDictTag(), UserAPIKeyAuth(metadata={"tags": ["release"]})),
+        (_RenameKeyTag(), UserAPIKeyAuth()),
+    ),
+    ids=("renamed", "dictionary", "untagged caller"),
+)
 async def test_a_hook_tag_no_deployment_carries_only_labels_the_embedding(
-    hook: CustomLogger, monkeypatch: pytest.MonkeyPatch
+    hook: CustomLogger, caller: UserAPIKeyAuth, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "callbacks", [hook])
-    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release"]})
     router: Final = Router(
         model_list=[
             {
