@@ -119,6 +119,43 @@ async def test_failover_lands_on_other_deployment_when_flag_on():
     assert response._hidden_params["model_id"] == "B"
 
 
+def test_sync_completion_fails_over_to_another_deployment():
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "gpt-4o",
+                    "api_key": "bad",
+                    "mock_response": Exception("region-A down"),
+                    "weight": 1,
+                },
+                "model_info": {"id": "A"},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "gpt-4o",
+                    "api_key": "good",
+                    "mock_response": "ok from B",
+                    "weight": 0,
+                },
+                "model_info": {"id": "B"},
+            },
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        enable_weighted_failover=True,
+    )
+
+    response: Final = router.completion(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+    )
+
+    assert response._hidden_params["model_id"] == "B"
+
+
 @pytest.mark.asyncio
 async def test_failover_chain_three_deployments():
     """A and B fail, request succeeds on C."""
