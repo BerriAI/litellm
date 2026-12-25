@@ -312,12 +312,10 @@ async def test_a_configured_drop_list_passes_on_only_its_parameter_names_and_war
 
 
 @pytest.mark.parametrize(
-    ("configured", "shown"),
-    [(7, "7"), (True, "True"), ("temperature", "'temperature'"), ({"temperature": True}, "{'temperature': True}")],
-    ids=["int", "bool", "string", "object"],
+    ("configured", "shown"), [(7, "7"), (True, "True"), (0.5, "0.5")], ids=["int", "bool", "float"]
 )
 @pytest.mark.asyncio
-async def test_a_configured_drop_list_that_is_not_a_list_is_left_out_with_a_warning(
+async def test_a_configured_drop_list_that_is_a_number_is_left_out_with_a_warning(
     configured: object, shown: str
 ) -> None:
     sent, warnings = await _sent_and_drop_list_warnings(
@@ -326,6 +324,28 @@ async def test_a_configured_drop_list_that_is_not_a_list_is_left_out_with_a_warn
 
     assert "additional_drop_params" not in sent
     assert warnings == (_ignored_warning(shown),)
+
+
+@pytest.mark.parametrize("configured", ["negative_prompt", {"temperature": True}], ids=["string", "object"])
+@pytest.mark.asyncio
+async def test_a_configured_string_or_object_drop_list_reaches_the_call_as_configured(configured: object) -> None:
+    sent, warnings = await _sent_and_drop_list_warnings(
+        {**_proxy_request("configured"), "additional_drop_params": configured}
+    )
+
+    assert (sent["additional_drop_params"], warnings) == (configured, ())
+
+
+@pytest.mark.asyncio
+async def test_a_call_holding_a_configured_list_in_place_of_the_client_one_is_read_as_configured() -> None:
+    client_request: Final = _proxy_request("configured", additional_drop_params=["temperature"])
+
+    sent, warnings = await _sent_and_drop_list_warnings(
+        {**client_request, "additional_drop_params": ["temperature", 5]}
+    )
+
+    assert sent["additional_drop_params"] == ["temperature"]
+    assert warnings == (_ignored_warning("5"),)
 
 
 @pytest.mark.parametrize(

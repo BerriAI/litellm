@@ -396,9 +396,10 @@ def resolve_tool_fields(
     return _resolve_malformed_fields(data, _malformed_tool_fields(data), candidates)
 
 
-def _sent_by_the_client(kwargs: Mapping[str, object], field: str) -> bool:
+def _the_call_holds_the_client_drop_list(kwargs: Mapping[str, object]) -> bool:
     proxy_request: Final = as_str_mapping(kwargs.get("proxy_server_request")) or {}
-    return field in (as_str_mapping(proxy_request.get("body")) or {})
+    body: Final = as_str_mapping(proxy_request.get("body")) or {}
+    return "additional_drop_params" in body and body["additional_drop_params"] == kwargs.get("additional_drop_params")
 
 
 def _drop_param_entries(value: object) -> tuple[object, ...] | None:
@@ -415,20 +416,25 @@ def _with_only_the_named_drop_params(data: Mapping[str, object]) -> Mapping[str,
     return {**data, "additional_drop_params": [entry for entry in entries if isinstance(entry, str)]}
 
 
-def _with_a_configured_drop_list_read_as_names(kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    if _malformed_additional_drop_params(kwargs) is None or _sent_by_the_client(kwargs, "additional_drop_params"):
-        return kwargs
+def _warn_about_ignored_drop_params(ignored: tuple[object, ...], model: object) -> None:
+    verbose_logger.warning(
+        _IGNORED_DROP_PARAMS_WARNING, _one_log_line(", ".join(map(repr, ignored))), _one_log_line(str(model))
+    )
+
+
+def _with_a_configured_drop_list_the_call_can_read(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     configured: Final = kwargs.get("additional_drop_params")
     entries: Final = _drop_param_entries(configured)
-    ignored: Final = (
-        (configured,) if entries is None else tuple(entry for entry in entries if not isinstance(entry, str))
-    )
-    verbose_logger.warning(
-        _IGNORED_DROP_PARAMS_WARNING,
-        _one_log_line(", ".join(map(repr, ignored))),
-        _one_log_line(str(kwargs.get("model"))),
-    )
-    return _with_only_the_named_drop_params(kwargs)
+    if entries is not None:
+        ignored: Final = tuple(entry for entry in entries if not isinstance(entry, str))
+        if not ignored:
+            return kwargs
+        _warn_about_ignored_drop_params(ignored, kwargs.get("model"))
+        return _with_only_the_named_drop_params(kwargs)
+    if not isinstance(configured, (int, float)):
+        return kwargs
+    _warn_about_ignored_drop_params((configured,), kwargs.get("model"))
+    return _without_additional_drop_params(kwargs)
 
 
 def resolve_deployment_request_fields(
@@ -436,11 +442,11 @@ def resolve_deployment_request_fields(
 ) -> Mapping[str, object] | MalformedField:
     if "proxy_server_request" not in kwargs:
         return kwargs
-    request: Final = _with_a_configured_drop_list_read_as_names(kwargs)
+    from_the_client: Final = _the_call_holds_the_client_drop_list(kwargs)
+    request: Final = kwargs if from_the_client else _with_a_configured_drop_list_the_call_can_read(kwargs)
+    drop_list: Final = (_malformed_additional_drop_params(request),) if from_the_client else ()
     tool_fields: Final = _malformed_tool_fields(request) if route in ROUTES_WITH_TOOLS else ()
-    return _resolve_malformed_fields(
-        request, (_malformed_additional_drop_params(request), *tool_fields), lambda: (drop_policy(request),)
-    )
+    return _resolve_malformed_fields(request, (*drop_list, *tool_fields), lambda: (drop_policy(request),))
 
 
 _ToolT = TypeVar("_ToolT")
