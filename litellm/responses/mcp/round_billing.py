@@ -183,8 +183,9 @@ def billed_for_every_round(
 
 
 def _costing(usage: ResponseAPIUsage | Usage | None, total_cost: float | None) -> ResponseAPIUsage | Usage | None:
-    """The summed `usage.cost` counts each round's fixed margin, so it shows the bill of every round instead."""
-    if usage is None or total_cost is None or not isinstance(getattr(usage, "cost", None), (int, float)):
+    """A Responses `usage.cost` is litellm's bill, and the summed one counts each round's fixed margin, so it shows the
+    bill of every round instead. A chat `usage.cost` is the provider's own figure, so it stays summed."""
+    if not isinstance(usage, ResponseAPIUsage) or total_cost is None or not isinstance(usage.cost, (int, float)):
         return usage
     return usage.model_copy(update={"cost": total_cost})
 

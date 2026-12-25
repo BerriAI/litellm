@@ -1497,8 +1497,8 @@ async def test_streamed_emulated_file_search_reports_the_search_progress_like_na
         for event in events
         if getattr(event, "output_index", None) == 0
     ]
-    opened: Final = next(event for event in events if event.type == "response.output_item.added")
-    assert opened.item.status == "in_progress"
+    opened: Final = next(event for event in events if event.type == "response.output_item.added").item.model_dump()
+    assert (opened["status"], opened["queries"]) == ("in_progress", [])
     assert search_events == [
         ("response.output_item.added", search_call_id),
         ("response.file_search_call.in_progress", search_call_id),

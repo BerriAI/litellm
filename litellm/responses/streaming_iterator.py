@@ -2558,7 +2558,7 @@ def opening_item_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
         case "reasoning":
             return {**payload, "summary": []}
         case "file_search_call":
-            return {**payload, "status": "in_progress"}
+            return {**payload, "status": "in_progress", "queries": [], "results": None, "search_results": None}
         case _:
             return payload
 

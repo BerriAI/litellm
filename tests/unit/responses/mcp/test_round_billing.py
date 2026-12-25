@@ -10,7 +10,10 @@ from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import CostBreakdown, ModelResponse, Usage
 
 
-def _round(response_id: str, response_cost: object, served_from_cache: bool = False) -> ResponsesAPIResponse:
+def _round(
+    response_id: str, response_cost: object, served_from_cache: bool = False, usage_cost: float | None = None
+) -> ResponsesAPIResponse:
+    usage: Final = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
     response: Final = ResponsesAPIResponse.model_validate(
         MappingProxyType(
             {
@@ -20,7 +23,7 @@ def _round(response_id: str, response_cost: object, served_from_cache: bool = Fa
                 "status": "completed",
                 "model": "gpt-5.6",
                 "output": (),
-                "usage": MappingProxyType({"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}),
+                "usage": MappingProxyType(usage if usage_cost is None else {**usage, "cost": usage_cost}),
             }
         )
     )
@@ -189,6 +192,59 @@ def test_the_fixed_margin_is_charged_once_per_request_across_charged_rounds(
     assert breakdown["total_cost"] == pytest.approx(request_cost)
     assert breakdown["margin_fixed_amount"] == pytest.approx(0.001)
     assert breakdown["margin_total_amount"] == pytest.approx(request_margin)
+
+
+_ROUND_WITH_A_FIXED_MARGIN: Final[CostBreakdown] = {
+    "input_cost": 0.0015,
+    "output_cost": 0.0005,
+    "total_cost": 0.0032,
+    "margin_percent": 0.1,
+    "margin_fixed_amount": 0.001,
+    "margin_total_amount": 0.0012,
+}
+
+
+def test_the_summed_usage_cost_shows_the_request_bill_with_the_fixed_margin_once():
+    billed: Final = billed_for_every_round(
+        first=_round("resp_first", 0.0032, usage_cost=0.0032),
+        first_breakdown=_ROUND_WITH_A_FIXED_MARGIN,
+        final=_round("resp_final", 0.0032, usage_cost=0.0032),
+        final_breakdown={**_ROUND_WITH_A_FIXED_MARGIN},
+    )
+
+    assert billed.usage is not None
+    assert billed.usage.cost == pytest.approx(0.0032 + 0.0032 - 0.001)
+    assert billed.usage.cost == pytest.approx(billed.hidden_params["response_cost"])
+
+
+def test_rounds_whose_usage_carries_no_cost_merge_into_usage_with_no_cost():
+    billed: Final = billed_for_every_round(
+        first=_round("resp_first", 0.0032), first_breakdown=None, final=_round("resp_final", 0.0098), final_breakdown=None
+    )
+
+    assert billed.usage is not None
+    assert billed.usage.cost is None
+
+
+def test_chat_rounds_keep_the_providers_own_usage_cost_summed():
+    def chat_round(response_id: str, provider_cost: float, bill: float) -> ModelResponse:
+        response: Final = ModelResponse(
+            id=response_id,
+            model="gpt-5.6",
+            usage=Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cost=provider_cost),
+        )
+        response.hidden_params["response_cost"] = bill
+        return response
+
+    billed: Final = billed_for_every_round(
+        first=chat_round("chat_first", 0.00025, 0.0003),
+        first_breakdown=None,
+        final=chat_round("chat_final", 0.00031, 0.0004),
+        final_breakdown=None,
+    )
+
+    assert billed.usage.cost == pytest.approx(0.00025 + 0.00031)
+    assert billed.hidden_params["response_cost"] == pytest.approx(0.0003 + 0.0004)
 
 
 def test_rounds_with_different_fixed_fees_charge_the_final_rounds_fee_once():
