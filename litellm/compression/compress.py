@@ -14,23 +14,43 @@ from litellm.compression.message_stubbing import (
     stub_message,
     truncate_message,
 )
-from litellm.compression.retrieval_tool import build_retrieval_tool
+from litellm.compression.retrieval_tool import (
+    build_responses_retrieval_tool,
+    build_retrieval_tool,
+)
 from litellm.compression.scoring.bm25 import bm25_score_messages
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.compression import CompressedResult
 from litellm.types.utils import CallTypes
 
 # CallTypes that produce Anthropic-shaped messages (structured content blocks).
-# Everything else is treated as OpenAI chat-completions shape.
 _ANTHROPIC_CALL_TYPES: Final = frozenset({CallTypes.anthropic_messages.value})
-# CallTypes that are valid targets for compression.  Compression operates on
-# message-shaped inputs, so we only accept call types whose payload is a list
-# of role/content messages.
+# CallTypes that produce OpenAI Responses API input items (messages, function_call,
+# function_call_output, reasoning, etc. — e.g. OpenAI Agents SDK to_input_list()).
+_RESPONSES_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.responses.value,
+        CallTypes.aresponses.value,
+    }
+)
+# Responses API tool-output item types whose payload lives in `output` and can
+# be stubbed/truncated in place while preserving `call_id` linkage.
+_RESPONSES_COMPRESSIBLE_TOOL_OUTPUT_TYPES: Final = frozenset(
+    {
+        "function_call_output",
+        "custom_tool_call_output",
+        "local_shell_call_output",
+    }
+)
+# CallTypes that are valid targets for compression.
 _SUPPORTED_CALL_TYPES: Final = frozenset(
     {
         CallTypes.completion.value,
         CallTypes.acompletion.value,
         CallTypes.anthropic_messages.value,
+        CallTypes.responses.value,
+        CallTypes.aresponses.value,
     }
 )
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
@@ -48,15 +68,23 @@ def _is_anthropic_call_type(call_type: str) -> bool:
     return call_type in _ANTHROPIC_CALL_TYPES
 
 
+def _is_responses_call_type(call_type: str) -> bool:
+    return call_type in _RESPONSES_CALL_TYPES
+
+
 def _build_retrieval_tools(keys: list[str], call_type: str) -> list[dict[str, object]]:
     """
     Build retrieval tool definitions in the target request schema.
 
-    - Chat-completions call types: keep OpenAI function-tool schema.
-    - Anthropic messages call type: remap to Anthropic's custom tool schema.
+    - Chat-completions call types: OpenAI function-tool schema.
+    - Responses call types: OpenAI Responses flat function-tool schema.
+    - Anthropic messages call type: Anthropic custom tool schema.
     """
     if not keys:
         return []
+
+    if _is_responses_call_type(call_type):
+        return [dict(build_responses_retrieval_tool(keys))]
 
     openai_tools: Final = [build_retrieval_tool(keys)]
     if not _is_anthropic_call_type(call_type):
@@ -91,13 +119,58 @@ def _content_to_text(content: object) -> str:
             # Push list items in reverse order so they are processed left-to-right.
             for element in reversed(item):
                 stack.append(element)
-        elif isinstance(item, dict):
-            item_type = item.get("type")
-            if item_type == "text":
-                parts.append(str(item.get("text", "")))
+        elif (item_map := as_str_mapping(item)) is not None:
+            item_type = item_map.get("type")
+            if item_type in ("text", "input_text", "output_text", "summary_text", "reasoning_text"):
+                parts.append(str(item_map.get("text", "")))
+            elif item_type == "refusal":
+                parts.append(str(item_map.get("refusal", "")))
             elif item_type == "tool_result":
-                stack.append(item.get("content", ""))
+                stack.append(item_map.get("content", ""))
     return " ".join(parts)
+
+
+def _extract_item_text(msg: Mapping[str, object]) -> str:
+    """Extract plain text from a Chat Completions, Anthropic, or Responses API item."""
+    item_type: Final = msg.get("type")
+    if item_type in _RESPONSES_COMPRESSIBLE_TOOL_OUTPUT_TYPES:
+        return _content_to_text(msg.get("output", ""))
+    if item_type == "function_call":
+        return " ".join(str(part) for part in (msg.get("name"), msg.get("arguments")) if part)
+    if item_type == "custom_tool_call":
+        return " ".join(str(part) for part in (msg.get("name"), msg.get("input")) if part)
+    if item_type == "reasoning":
+        parts: Final = [
+            text
+            for text in (
+                _content_to_text(msg.get("summary", "")),
+                _content_to_text(msg.get("content", "")),
+                _content_to_text(msg.get("encrypted_content", "")),
+            )
+            if text
+        ]
+        return " ".join(parts)
+    return _content_to_text(msg.get("content", ""))
+
+
+def _is_compressible_responses_item(msg: Mapping[str, object]) -> bool:
+    """Return True when a Responses API item carries stubbable text payload."""
+    item_type: Final = msg.get("type")
+    if item_type in _RESPONSES_COMPRESSIBLE_TOOL_OUTPUT_TYPES:
+        return True
+    if item_type is None or item_type == "message":
+        return isinstance(msg.get("role"), str) and "content" in msg
+    return False
+
+
+def _count_messages_tokens(
+    model: str,
+    messages: Sequence[Mapping[str, object]],
+    call_type: str,
+) -> int:
+    if not _is_responses_call_type(call_type):
+        return token_counter(model=model, messages=messages)
+    return sum(token_counter(model=model, text=_extract_item_text(msg)) for msg in messages)
 
 
 def _normalize_messages_for_compression(
@@ -122,7 +195,7 @@ def _normalize_messages_for_compression(
         normalized_messages.append(
             {
                 **msg,
-                "content": _content_to_text(msg.get("content", "")),
+                "content": _extract_item_text(msg),
             }
         )
     return normalized_messages, original_messages
@@ -241,7 +314,9 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     row up to it, so rewriting any row inside that prefix turns the next request's
     cache read into a cache write.
     """
-    system_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "system")
+    system_indices: Final = tuple(
+        index for index, msg in enumerate(messages) if msg.get("role", "") in ("system", "developer")
+    )
     last_user: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")[-1:]
     assistant_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "assistant")
     return tuple(dict.fromkeys(system_indices + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages)))
@@ -482,13 +557,22 @@ def _select_kept_indices_for_budget(
             truncated = truncate_message(original_messages[idx], remaining)
             truncated_tokens = token_counter(
                 model=model,
-                text=truncated.get("content", "") or "",
+                text=_extract_item_text(truncated),
             )
             truncated_overrides[idx] = truncated
             kept_indices.add(idx)
             current_tokens += truncated_tokens
 
     return kept_indices, truncated_overrides
+
+
+def _structural_responses_indices(
+    original_messages: Sequence[Mapping[str, object]],
+    call_type: str,
+) -> set[int]:
+    if not _is_responses_call_type(call_type):
+        return set()
+    return {idx for idx, msg in enumerate(original_messages) if not _is_compressible_responses_item(msg)}
 
 
 def _get_dropped_tool_span_indices(kept_indices: set[int], tool_exchange_spans: list[set[int]]) -> set[int]:
@@ -530,6 +614,9 @@ def compress(
               chat-completions shape (default)
             - ``CallTypes.anthropic_messages`` — Anthropic Messages shape
               (structured content blocks + atomic tool exchanges)
+            - ``CallTypes.responses`` / ``CallTypes.aresponses`` — OpenAI
+              Responses API input item list (e.g. OpenAI Agents SDK
+              ``result.to_input_list()``)
         compression_trigger: Only compress if input exceeds this token count.
         compression_target: Target token count after compression.
             Defaults to ``compression_trigger // 2``.
@@ -560,9 +647,10 @@ def compress(
     if compression_target is None:
         compression_target = compression_trigger * 7 // 10
 
-    original_tokens: Final = token_counter(
+    original_tokens: Final = _count_messages_tokens(
         model=model,
         messages=original_messages,
+        call_type=call_type_str,
     )
 
     # Pass through if below trigger
@@ -637,6 +725,7 @@ def compress(
     # Protected messages are never compressed
     protected_indices: Final = get_protected_indices(original_messages)
     kept_indices: set[int] = set(protected_indices)
+    kept_indices.update(_structural_responses_indices(original_messages, call_type_str))
 
     tool_exchange_spans: list[set[int]] = []
     if _is_anthropic_call_type(call_type_str):
@@ -683,16 +772,17 @@ def compress(
             compressed_messages.append(truncated_overrides.get(i, msg))
         else:
             key = extract_key(normalized_messages[i], fallback_index=i, used_keys=used_keys)
-            content = _content_to_text(msg.get("content", ""))
+            content = _extract_item_text(msg)
             cache[key] = content
             compressed_messages.append(stub_message(msg, key))
 
     # Build retrieval tool in the target request schema
     tools: Final = _build_retrieval_tools(list(cache.keys()), call_type=call_type_str)
 
-    compressed_tokens: Final = token_counter(
+    compressed_tokens: Final = _count_messages_tokens(
         model=model,
         messages=compressed_messages,
+        call_type=call_type_str,
     )
 
     return CompressedResult(

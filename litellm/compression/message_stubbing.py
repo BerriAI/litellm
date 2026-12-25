@@ -3,9 +3,11 @@ Replace messages with compact stubs and extract human-readable keys.
 """
 
 import re
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.compression.content_detection import detect_content_type
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
 # Patterns for extracting file paths from content
 _FILE_PATH_PATTERNS: Final = [
@@ -51,17 +53,70 @@ def extract_key(message: dict, fallback_index: int, used_keys: set[str]) -> str:
     return key
 
 
-def stub_message(message: dict, key: str) -> dict[str, object]:
+_RESPONSES_TOOL_OUTPUT_TYPES: Final = frozenset(
+    {
+        "function_call_output",
+        "custom_tool_call_output",
+        "local_shell_call_output",
+    }
+)
+_RESPONSES_STRUCTURED_BLOCK_TYPES: Final = frozenset({"input_text", "output_text", "refusal"})
+
+
+def _flatten_content(raw: object) -> str:
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        parts: Final[list[str]] = []
+        for item in raw:
+            mapping = as_str_mapping(item)
+            if mapping is not None:
+                parts.append(str(mapping.get("text") or mapping.get("refusal") or ""))
+            else:
+                parts.append(str(item))
+        return " ".join(parts)
+    return ""
+
+
+def _is_responses_structured_content(raw: object) -> bool:
+    if not isinstance(raw, list):
+        return False
+    for item in raw:
+        mapping = as_str_mapping(item)
+        if mapping is not None and mapping.get("type") in _RESPONSES_STRUCTURED_BLOCK_TYPES:
+            return True
+    return False
+
+
+def _replace_message_text(message: Mapping[str, object], new_text: str) -> Mapping[str, object]:
+    if message.get("type") in _RESPONSES_TOOL_OUTPUT_TYPES:
+        if isinstance(message.get("output"), list):
+            return {**message, "output": [{"type": "input_text", "text": new_text}]}
+        return {**message, "output": new_text}
+
+    raw_content: Final = message.get("content")
+    if _is_responses_structured_content(raw_content):
+        if message.get("role") == "assistant":
+            return {**message, "content": [{"type": "output_text", "text": new_text, "annotations": []}]}
+        return {**message, "content": [{"type": "input_text", "text": new_text}]}
+
+    return {**message, "content": new_text}
+
+
+def _raw_message_text(message: Mapping[str, object]) -> str:
+    if message.get("type") in _RESPONSES_TOOL_OUTPUT_TYPES:
+        return _flatten_content(message.get("output", ""))
+    return _flatten_content(message.get("content", ""))
+
+
+def stub_message(message: Mapping[str, object], key: str) -> dict[str, object]:
     """
     Replace message content with a compact stub.
 
-    Returns a new message dict with the same role but content replaced
-    with a short description referencing the retrieval tool.
+    Returns a new message dict with the same role/type/call_id metadata and its
+    text payload replaced with a short description referencing the retrieval tool.
     """
-    content = message.get("content", "")
-    if isinstance(content, list):
-        content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
-
+    content: Final = _raw_message_text(message)
     line_count: Final = content.count("\n") + 1
     content_type: Final = detect_content_type(content)
 
@@ -70,10 +125,10 @@ def stub_message(message: dict, key: str) -> dict[str, object]:
         f"Use litellm_content_retrieve tool to get full content.]"
     )
 
-    return {**message, "content": stub_content}
+    return dict(_replace_message_text(message, stub_content))
 
 
-def truncate_message(message: dict, max_tokens: int) -> dict:
+def truncate_message(message: Mapping[str, object], max_tokens: int) -> dict[str, object]:
     """
     Truncate a message's content to approximately max_tokens by keeping
     the first 70% and last 30% of lines with a separator in between.
@@ -85,15 +140,13 @@ def truncate_message(message: dict, max_tokens: int) -> dict:
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
     """
-    content = message.get("content", "")
-    if isinstance(content, list):
-        content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    content: Final = _raw_message_text(message)
 
     # Rough conversion: 1 token ≈ 3 characters
     target_chars: Final = max(100, max_tokens * 3)
 
     if len(content) <= target_chars:
-        return {**message, "content": content}
+        return dict(_replace_message_text(message, content))
 
     lines: Final = content.split("\n")
 
@@ -102,11 +155,11 @@ def truncate_message(message: dict, max_tokens: int) -> dict:
     target_lines: Final = max(2, target_chars // avg_line_len)
 
     if len(lines) <= target_lines:
-        return {**message, "content": content}
+        return dict(_replace_message_text(message, content))
 
     first_count: Final = (target_lines * 7) // 10
     last_count: Final = target_lines - first_count
     truncated: Final = (
         "\n".join(lines[:first_count]) + "\n...[truncated for context window]...\n" + "\n".join(lines[-last_count:])
     )
-    return {**message, "content": truncated}
+    return dict(_replace_message_text(message, truncated))

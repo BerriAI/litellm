@@ -287,6 +287,261 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
     assert result["cache"] == {"message_1": recipe_context}
 
 
+def test_developer_role_is_protected() -> None:
+    messages: Final = [
+        {"role": "developer", "content": "Follow repo rules"},
+        {"role": "user", "content": "old question"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "live instruction"},
+    ]
+
+    assert sorted(get_protected_indices(messages)) == [0, 2, 3]
+
+
+@pytest.mark.parametrize("call_type", [CallTypes.responses, CallTypes.aresponses, "responses", "aresponses"])
+def test_compress_responses_api_agent_history(call_type: CallTypes | str) -> None:
+    old_file_output: Final = "# legacy_recipes.py\n" + ("def bake_cake():\n    return 'sugar'\n" * 600)
+    old_list_output: Final = "unrelated gardening tips " * 600
+    old_assistant_text: Final = "Here is a long summary about gardening and baking. " * 400
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_123",
+        "encrypted_content": "opaque_blob",
+        "summary": [{"type": "summary_text", "text": "Checking legacy recipes"}],
+    }
+    fn_call_1: Final = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "read_file",
+        "arguments": '{"path": "legacy_recipes.py"}',
+        "status": "completed",
+    }
+    fn_call_2: Final = {
+        "type": "function_call",
+        "id": "fc_2",
+        "call_id": "call_2",
+        "name": "search_notes",
+        "arguments": '{"q": "garden"}',
+        "status": "completed",
+    }
+    developer_msg: Final = {"role": "developer", "content": "You are a coding assistant."}
+    latest_assistant: Final = {
+        "type": "message",
+        "id": "msg_latest",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Done checking.", "annotations": []}],
+    }
+    live_user: Final = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Fix the authentication token verification bug."}],
+    }
+
+    history: Final = [
+        developer_msg,
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check recipes " * 400}]},
+        reasoning_item,
+        fn_call_1,
+        {"type": "function_call_output", "call_id": "call_1", "output": old_file_output},
+        fn_call_2,
+        {
+            "type": "function_call_output",
+            "call_id": "call_2",
+            "output": [{"type": "input_text", "text": old_list_output}],
+        },
+        {
+            "type": "message",
+            "id": "msg_old",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": old_assistant_text, "annotations": []}],
+        },
+        latest_assistant,
+        live_user,
+    ]
+
+    result: Final = compress(
+        messages=history,
+        model="gpt-4o",
+        call_type=call_type,
+        compression_trigger=500,
+        compression_target=80,
+    )
+
+    assert len(result["messages"]) == len(history)
+    assert result["compressed_tokens"] < result["original_tokens"]
+    assert result["compression_ratio"] > 0.0
+
+    # Protected & structural Responses items stay verbatim
+    assert result["messages"][0] == developer_msg
+    assert result["messages"][2] == reasoning_item
+    assert result["messages"][3] == fn_call_1
+    assert result["messages"][5] == fn_call_2
+    assert result["messages"][8] == latest_assistant
+    assert result["messages"][9] == live_user
+
+    # Structured user message preserves input_text block shape
+    stubbed_user = result["messages"][1]
+    assert stubbed_user["role"] == "user"
+    assert isinstance(stubbed_user["content"], list)
+    assert stubbed_user["content"][0]["type"] == "input_text"
+    assert "litellm_content_retrieve" in stubbed_user["content"][0]["text"]
+
+    # String function_call_output stubs `output` without adding illegal `content`
+    stubbed_fn_out_1 = result["messages"][4]
+    assert stubbed_fn_out_1["type"] == "function_call_output"
+    assert stubbed_fn_out_1["call_id"] == "call_1"
+    assert "content" not in stubbed_fn_out_1
+    assert isinstance(stubbed_fn_out_1["output"], str)
+    assert "legacy_recipes.py" in stubbed_fn_out_1["output"]
+    assert result["cache"]["legacy_recipes.py"] == old_file_output
+
+    # List function_call_output preserves list[input_text] shape
+    stubbed_fn_out_2 = result["messages"][6]
+    assert stubbed_fn_out_2["type"] == "function_call_output"
+    assert stubbed_fn_out_2["call_id"] == "call_2"
+    assert "content" not in stubbed_fn_out_2
+    assert isinstance(stubbed_fn_out_2["output"], list)
+    assert stubbed_fn_out_2["output"][0]["type"] == "input_text"
+    assert "litellm_content_retrieve" in stubbed_fn_out_2["output"][0]["text"]
+
+    # Older structured assistant message preserves output_text block shape
+    stubbed_asst = result["messages"][7]
+    assert stubbed_asst["role"] == "assistant"
+    assert isinstance(stubbed_asst["content"], list)
+    assert stubbed_asst["content"][0]["type"] == "output_text"
+    assert stubbed_asst["content"][0]["annotations"] == []
+    assert "litellm_content_retrieve" in stubbed_asst["content"][0]["text"]
+
+    # Retrieval tool uses flat Responses API function tool schema (no nested `function` key)
+    assert len(result["tools"]) == 1
+    tool = result["tools"][0]
+    assert tool["type"] == "function"
+    assert tool["name"] == "litellm_content_retrieve"
+    assert "function" not in tool
+    assert set(tool["parameters"]["properties"]["key"]["enum"]) == set(result["cache"].keys())
+
+
+def test_compress_responses_api_below_trigger_passes_through() -> None:
+    history: Final = [
+        {"role": "developer", "content": "Short system prompt"},
+        {"type": "function_call", "call_id": "call_1", "name": "ping", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "pong"},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+    ]
+
+    result: Final = compress(
+        messages=history,
+        model="claude-sonnet-4-5",
+        call_type=CallTypes.responses,
+        compression_trigger=1000,
+    )
+
+    assert result["messages"] == history
+    assert result["cache"] == {}
+    assert result["tools"] == []
+    assert result["compression_skipped_reason"] == "below_trigger"
+    assert result["original_tokens"] > 0
+    assert result["compressed_tokens"] == result["original_tokens"]
+
+
+def test_compress_responses_api_truncates_relevant_function_call_output() -> None:
+    relevant_lines: Final = "\n".join(
+        f"auth_token_check_line_{i}: verify authentication token signature" for i in range(400)
+    )
+    history: Final = [
+        {"type": "function_call", "call_id": "call_auth", "name": "read_file", "arguments": '{"path": "auth.py"}'},
+        {"type": "function_call_output", "call_id": "call_auth", "output": relevant_lines},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix auth_token_check"}]},
+    ]
+
+    result: Final = compress(
+        messages=history,
+        model="gpt-4o",
+        call_type=CallTypes.responses,
+        compression_trigger=100,
+        compression_target=300,
+    )
+
+    truncated_out = result["messages"][1]
+    assert truncated_out["type"] == "function_call_output"
+    assert truncated_out["call_id"] == "call_auth"
+    assert "content" not in truncated_out
+    assert isinstance(truncated_out["output"], str)
+    assert "...[truncated for context window]..." in truncated_out["output"]
+    assert result["compressed_tokens"] < result["original_tokens"]
+
+
+def test_compress_responses_api_counts_reasoning_encrypted_content() -> None:
+    encrypted_blob: Final = " ".join(f"enc_block_{i}_payload" for i in range(200))
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_enc",
+        "summary": [],
+        "encrypted_content": encrypted_blob,
+    }
+    history: Final = [
+        {"role": "developer", "content": "Be helpful."},
+        reasoning_item,
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": " ".join(f"garden_note_{i}" for i in range(120))}],
+        },
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix auth bug"}]},
+    ]
+
+    result: Final = compress(
+        messages=history,
+        model="gpt-4o",
+        call_type=CallTypes.responses,
+        compression_trigger=800,
+        compression_target=100,
+    )
+
+    assert result.get("compression_skipped_reason") is None
+    assert result["original_tokens"] >= 800
+    assert result["messages"][1] == reasoning_item
+    assert result["compressed_tokens"] < result["original_tokens"]
+
+
+def test_compress_responses_api_preserves_structured_content_for_refusal_only_assistant() -> None:
+    long_refusal: Final = " ".join(f"policy_refusal_detail_{i}" for i in range(200))
+    history: Final = [
+        {"role": "developer", "content": "Be helpful."},
+        {
+            "type": "message",
+            "id": "msg_refusal",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "refusal", "refusal": long_refusal}],
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Latest reply", "annotations": []}],
+        },
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix auth bug"}]},
+    ]
+
+    result: Final = compress(
+        messages=history,
+        model="gpt-4o",
+        call_type=CallTypes.responses,
+        compression_trigger=200,
+        compression_target=80,
+    )
+
+    stubbed_refusal = result["messages"][1]
+    assert stubbed_refusal["role"] == "assistant"
+    assert isinstance(stubbed_refusal["content"], list)
+    assert stubbed_refusal["content"][0]["type"] == "output_text"
+    assert stubbed_refusal["content"][0]["annotations"] == []
+    assert "litellm_content_retrieve" in stubbed_refusal["content"][0]["text"]
+
+
 _TURN_ONE: Final = (
     {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 300},
     {"role": "assistant", "content": "Noted."},
