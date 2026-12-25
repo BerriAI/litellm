@@ -10,7 +10,7 @@ Pins (PR2):
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -219,6 +219,39 @@ def test_every_chat_completions_alias_gives_a_mistral_sdk_client_usage(
     chunks = _streamed_chunks(client, auth_as, "mistral-large-4-0", "mistral-client-python/3.5.0", path=path)
 
     assert _usage_by_finish_reason(chunks) == [("stop", MISTRAL_STREAM_USAGE)]
+
+
+def test_a_mistral_sdk_client_gets_the_finish_chunk_before_a_callback_error_after_the_reply(
+    client: TestClient,
+    auth_as: AuthAs,
+    mistral_and_azure_streams: list[dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.utils import ProxyLogging
+
+    class _FailsAfterTheReply(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: object, response: AsyncIterator[object], request_data: dict[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            raise RuntimeError("callback failed after the reply")
+
+    monkeypatch.setattr(litellm, "callbacks", [_FailsAfterTheReply()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    payload = {"model": "mistral-large-4-0", "messages": [{"role": "user", "content": "ping"}], "stream": True}
+    with auth_as():
+        response = client.post(
+            "/v1/chat/completions", json=payload, headers={"user-agent": "mistral-client-python/3.5.0"}
+        )
+    ProxyLogging._callback_capabilities_cache.clear()
+    raw_frames = response.text.split("\n\n")
+    frames = [json.loads(frame.removeprefix("data: ")) for frame in raw_frames if frame.startswith("data: {")]
+
+    assert [frame["choices"][0]["finish_reason"] for frame in frames if frame.get("choices")][-1] == "stop"
+    assert "error" in frames[-1]
 
 
 def _without_ids(chunks: list[dict[str, object]]) -> list[dict[str, object]]:

@@ -121,3 +121,23 @@ async def test_mistral_shaped_stream_puts_every_field_on_a_chunk_with_a_choice(
     items: Sequence[object], sent: list[tuple[object, ...]]
 ) -> None:
     assert await _sent(items) == sent
+
+
+@pytest.mark.asyncio
+async def test_mistral_shaped_stream_sends_the_held_finish_chunk_before_a_late_error() -> None:
+    async def upstream() -> AsyncIterator[object]:
+        yield _text("pong")
+        yield _finish()
+        raise RuntimeError("callback failed after the reply")
+
+    sent: Final[list[tuple[object, ...]]] = []
+
+    async def consume() -> None:
+        async for item in mistral_shaped_stream(upstream()):
+            assert isinstance(item, ModelResponseStream)
+            sent.append(tuple((choice.delta.content, choice.finish_reason) for choice in item.choices))
+
+    with pytest.raises(RuntimeError, match="callback failed after the reply"):
+        await consume()
+
+    assert sent == [(("pong", None),), ((None, "stop"),)]

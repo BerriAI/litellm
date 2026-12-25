@@ -88,22 +88,27 @@ async def mistral_shaped_stream(stream: AsyncIterator[object]) -> AsyncIterator[
     carried: Mapping[str, object] = {}  # rebind-ok: fields a choiceless chunk leaves for the next chunk with a choice
     usage: Mapping[str, object] = {}  # rebind-ok: the usage the stream has reported so far
     last_chunk: ModelResponseStream | None = None  # rebind-ok: held from the first finish on, to take the usage
-    async for chunk in stream:
-        if not isinstance(chunk, ModelResponseStream):
-            yield chunk
-            continue
-        if _carries_no_choice(chunk):
-            usage = {**usage, **_usage_of(chunk)}
-            carried = {**carried, **_fields_beside_the_choices(chunk)}
-            continue
+    try:
+        async for chunk in stream:
+            if not isinstance(chunk, ModelResponseStream):
+                yield chunk
+                continue
+            if _carries_no_choice(chunk):
+                usage = {**usage, **_usage_of(chunk)}
+                carried = {**carried, **_fields_beside_the_choices(chunk)}
+                continue
+            if last_chunk is not None:
+                yield last_chunk
+                last_chunk = _with_fields(chunk, carried)
+            elif _finishes_a_choice(chunk):
+                last_chunk = _with_fields(chunk, carried)
+            else:
+                yield _with_fields(chunk, carried)
+            carried = {}
+    except Exception:
         if last_chunk is not None:
-            yield last_chunk
-            last_chunk = _with_fields(chunk, carried)
-        elif _finishes_a_choice(chunk):
-            last_chunk = _with_fields(chunk, carried)
-        else:
-            yield _with_fields(chunk, carried)
-        carried = {}
+            yield _with_fields(last_chunk, {**carried, **usage})
+        raise
     if last_chunk is None:
         return
     yield _with_fields(last_chunk, {**carried, **(usage or _reported_usage(last_chunk))})
