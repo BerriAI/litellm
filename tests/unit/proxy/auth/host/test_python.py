@@ -24,7 +24,7 @@ from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable
+from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable, ProxyException
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth import jwt as proxy_jwt
@@ -217,6 +217,54 @@ async def test_a_session_token_carries_the_email_on_its_user_row(
 
     assert key is not None
     assert (key.user_id, key.user_role, key.user_email) == ("u1", user_role, "stored@example.com")
+
+
+FIRST_CREATED: Final = datetime(2026, 3, 1, 9, 30, 15, 123000, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("minted_for", "stored", "admitted"),
+    [
+        (FIRST_CREATED, FIRST_CREATED, True),
+        (FIRST_CREATED, FIRST_CREATED.replace(tzinfo=None), True),
+        (FIRST_CREATED.replace(tzinfo=None), FIRST_CREATED, True),
+        (FIRST_CREATED, FIRST_CREATED.replace(microsecond=124000), False),
+        (FIRST_CREATED, datetime(2026, 3, 2, 8, 0, tzinfo=timezone.utc), False),
+        (FIRST_CREATED, None, False),
+        (None, datetime(2026, 3, 2, 8, 0, tzinfo=timezone.utc), True),
+    ],
+    ids=[
+        "same-row",
+        "same-row-read-without-tz",
+        "same-row-minted-without-tz",
+        "row-created-again-a-millisecond-later",
+        "row-created-again-a-day-later",
+        "row-with-no-creation-time",
+        "token-minted-before-stamping",
+    ],
+)
+async def test_a_session_token_is_admitted_only_for_the_user_row_it_was_minted_for(
+    rust_auth_stores: RustAuthStores,
+    monkeypatch: pytest.MonkeyPatch,
+    minted_for: datetime | None,
+    stored: datetime | None,
+    admitted: bool,
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-user-row")
+    rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": "internal_user", "created_at": stored}
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=minted_for)
+    )
+    host: Final = _host(prisma_client=MagicMock(spec=PrismaClient))
+
+    if admitted:
+        key: Final = await host.ui_key(minted)
+        assert key is not None and key.user_id == "u1"
+        return
+    with pytest.raises(ProxyException) as refused:
+        await host.ui_key(minted)
+    assert (refused.value.code, refused.value.message) == ("401", "Authentication Error, user 'u1' no longer exists.")
 
 
 @pytest.mark.asyncio

@@ -4490,6 +4490,7 @@ class ExperimentalUIJWTToken:
             expires=expires,
             max_budget=max_budget,
             user_id=user_info.user_id,
+            user_created_at=user_info.created_at,
             team_id=_team_id,
             team_alias=team_alias,
             team_models=list(team_models) if team_models is not None else [],

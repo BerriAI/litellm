@@ -22,6 +22,7 @@ import json
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from types import MappingProxyType
 from typing import Annotated, Final
 
@@ -91,6 +92,7 @@ class _GatewaySessionData(LiteLLMBaseModel):
     models: list[str] = Field(default_factory=list)
     teams: tuple[str, ...] = ()
     team_details: object | None = None
+    user_created_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +326,7 @@ def _validate_login(flow: Mapping[str, object]) -> _GatewayLogin | _OAuthError:
         user_id=session_data.user_id,
         user_role=session_data.user_role.value,
         models=session_data.models,
+        created_at=session_data.user_created_at,
     )
     return _GatewayLogin(user_info=user_info, team_id=team_id, team=selected_team)
 

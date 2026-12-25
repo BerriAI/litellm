@@ -160,6 +160,7 @@ def mint_admin_session(user: LiteLLM_UserTable) -> AdminSession:
         key_name="LiteAdmin Slack",
         key_alias="LiteAdmin Slack",
         user_id=user.user_id,
+        user_created_at=user.created_at,
         user_role=LitellmUserRoles.PROXY_ADMIN,
         models=TypeAdapter(list[str]).validate_python(user.model_dump().get("models", [])),
         expires=expires,

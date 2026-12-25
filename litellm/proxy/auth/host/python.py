@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -201,6 +201,16 @@ def _attributes(team: LiteLLM_TeamTableCachedObj) -> Mapping[str, object]:
     return vars(team)
 
 
+def _utc(moment: datetime) -> datetime:
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+
+
+def _minted_for_an_earlier_user_row(key: UserAPIKeyAuth, user: LiteLLM_UserTable) -> bool:
+    if key.user_created_at is None:
+        return False
+    return user.created_at is None or _utc(user.created_at) != _utc(key.user_created_at)
+
+
 @dataclass(frozen=True, slots=True)
 class PythonAuthHost:
     route: str
@@ -358,6 +368,9 @@ class PythonAuthHost:
             UserLookup(user_id=key.user_id), team_id=key.team_id
         )
         match outcome:
+            case ResolvedGrants(user_object=LiteLLM_UserTable() as user) if _minted_for_an_earlier_user_row(key, user):
+                with refusals_fail_authentication():
+                    raise_public(UserGone(user_id=user.user_id))
             case ResolvedGrants(user_object=LiteLLM_UserTable() as user, team_object=team, team_membership=membership):
                 return UserAPIKeyAuth.model_validate(
                     MappingProxyType(

@@ -1006,3 +1006,73 @@ def test_auto_login_from_a_terminal_signs_in_to_the_team_env_var_without_a_team_
             )
         assert f"Successfully generated JWT for team: {hinted_team}" in printed, printed
         assert TEAM_PROMPT not in printed, printed
+
+
+def _lite_login_key(proxy: OwnedProxy, idp: Idp, home: Path, subject: str) -> str:
+    home.mkdir()
+    with _lite(proxy.gateway, home, ("login",), {}) as run:
+        _sign_in_from_the_terminal(OneWorkerProxy(idp, proxy), run, subject)
+        printed: Final = run.printed_once_exited()
+    assert run.process.poll() == 0, printed
+    with _lite(proxy.gateway, home, ("auth", "print-token"), {}) as helper:
+        token: Final = helper.printed_once_exited().strip()
+    assert helper.process.poll() == 0, token
+    return token
+
+
+def _claude_code_key(proxy: OwnedProxy, idp: Idp, subject: str) -> str:
+    gateway: Final = proxy.gateway
+    grant: Final = _device_authorization(gateway)
+    login_id: Final = parse_qs(urlparse(grant.verification_uri).query)["key"][0]
+    with _browser() as browser:
+        authorize: Final = _assert_idp_redirect(gateway, idp, browser.get(grant.verification_uri), login_id)
+        callback: Final = _walk_idp(browser, f"{authorize}&{urlencode({'login_hint': subject})}")
+        done: Final = _complete_in_browser(browser, callback, grant.user_code)
+    assert done.status_code == 200 and CLI_SUCCESS_PAGE_TITLE in done.text, f"{done.status_code} {done.text}"
+    issued: Final = _device_token(gateway, grant)
+    assert issued.status_code == 200, f"{issued.status_code} {issued.text}"
+    return string_value(JSON_OBJECT.validate_json(issued.content)["access_token"])
+
+
+def _signed_in_key(route: str, proxy: OwnedProxy, idp: Idp, home: Path, subject: str) -> str:
+    match route:
+        case "lite-login":
+            return _lite_login_key(proxy, idp, home, subject)
+        case _:
+            return _claude_code_key(proxy, idp, subject)
+
+
+def _message_status(proxy: Gateway, key: str) -> int:
+    return proxy.request(
+        "POST",
+        "/v1/messages",
+        {"model": MESSAGE_MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "refused"}]},
+        key=key,
+    ).status_code
+
+
+@pytest.mark.parametrize("route", ("lite-login", "claude-code"))
+@pytest.mark.parametrize("recreated_by", ("user-new", "sso-sign-in"))
+def test_a_login_key_stays_refused_once_its_user_is_deleted_and_created_again(
+    ui_disabled: OwnedProxy, idp: Idp, provider: SharedProvider, tmp_path: Path, route: str, recreated_by: str
+) -> None:
+    proxy: Final = ui_disabled.gateway
+    subject: Final = f"cli-sso-recreated-{uuid.uuid4().hex[:12]}"
+    first_key: Final = _signed_in_key(route, ui_disabled, idp, tmp_path / "first", subject)
+    _send_message(proxy, provider, first_key)
+
+    deleted: Final = proxy.request("POST", "/user/delete", {"user_ids": [subject]})
+    assert deleted.status_code == 200, deleted.text
+    assert eventually(lambda: _message_status(proxy, first_key), lambda status: status == 401, seconds=10) == 401
+    if recreated_by == "user-new":
+        created: Final = proxy.request(
+            "POST",
+            "/user/new",
+            {"user_id": subject, "user_email": f"{subject}@example.com", "user_role": "internal_user"},
+        )
+        assert created.status_code == 200, created.text
+    second_key: Final = _signed_in_key(route, ui_disabled, idp, tmp_path / "again", subject)
+
+    assert [_message_status(proxy, first_key) for _ in range(4)] == [401] * 4
+    assert provider.received() == ()
+    _send_message(proxy, provider, second_key)
