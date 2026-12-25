@@ -26,6 +26,15 @@ from typing import (
 from openai.types.responses import ResponseFunctionToolCall, ResponseFunctionWebSearch, ResponseOutputRefusal
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 from openai.types.responses.response_create_params import ResponseInputParam
+from openai.types.responses.response_reasoning_item import (
+    Content as ReasoningContent,
+)
+from openai.types.responses.response_reasoning_item import (
+    ResponseReasoningItem,
+)
+from openai.types.responses.response_reasoning_item import (
+    Summary as ReasoningSummary,
+)
 from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomParam
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
@@ -4541,6 +4550,7 @@ class LiteLLMCompletionResponsesConfig:
         | OutputToolSearchCall
         | OutputToolSearchOutput
         | ResponseCompactionItem
+        | ResponseReasoningItem
     ]:
         responses_output: list[
             GenericResponseOutputItem
@@ -4553,17 +4563,23 @@ class LiteLLMCompletionResponsesConfig:
             | OutputToolSearchCall
             | OutputToolSearchOutput
             | ResponseCompactionItem
+            | ResponseReasoningItem
         ] = []
 
         responses_output.extend(LiteLLMCompletionResponsesConfig._extract_compaction_output_items(choices))
         reasoning_items: Final = LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(
-            chat_completion_response, choices
+            chat_completion_response,
+            choices,
+            responses_api_request=responses_api_request,
         )
         message_items: Final = LiteLLMCompletionResponsesConfig._extract_message_output_items(
             chat_completion_response, choices
         )
         written_order: Final = LiteLLMCompletionResponsesConfig._reasoning_and_text_in_written_order(
-            choices, reasoning_items, message_items
+            choices,
+            reasoning_items,
+            message_items,
+            responses_api_request=responses_api_request,
         )
         leading_reasoning: Final = sum(1 for item in (written_order or ())[:1] if item.type == "reasoning")
         responses_output.extend(reasoning_items if written_order is None else written_order[:leading_reasoning])
@@ -4675,10 +4691,50 @@ class LiteLLMCompletionResponsesConfig:
         return encode_thinking_blocks(thinking_blocks, late_hosted_tool_results)
 
     @staticmethod
+    def _requests_reasoning_summary(
+        responses_api_request: ResponsesAPIOptionalRequestParams | None,
+    ) -> bool:
+        if not responses_api_request:
+            return False
+        reasoning: Final = responses_api_request.get("reasoning")
+        return isinstance(reasoning, Mapping) and bool(reasoning.get("summary"))
+
+    @staticmethod
+    def _reasoning_output_item(
+        *,
+        item_id: str,
+        reasoning_text: str,
+        status: ResponsesAPIStatus | None,
+        encrypted_content: str | None,
+        include_summary: bool,
+    ) -> ResponseReasoningItem:
+        item_status: Final[Literal["in_progress", "completed", "incomplete"] | None] = (
+            None if status is None else status if status in ("in_progress", "completed", "incomplete") else "completed"
+        )
+        if include_summary:
+            return ResponseReasoningItem(
+                id=item_id,
+                type="reasoning",
+                status=item_status,
+                summary=[ReasoningSummary(type="summary_text", text=reasoning_text)] if reasoning_text else [],
+                encrypted_content=encrypted_content,
+            )
+        return ResponseReasoningItem(
+            id=item_id,
+            type="reasoning",
+            status=item_status,
+            summary=[],
+            content=[ReasoningContent(type="reasoning_text", text=reasoning_text)] if reasoning_text else [],
+            encrypted_content=encrypted_content,
+        )
+
+    @staticmethod
     def _extract_reasoning_output_items(
         chat_completion_response: ModelResponse,
         choices: list[Choices],
-    ) -> list[GenericResponseOutputItem]:
+        responses_api_request: ResponsesAPIOptionalRequestParams | None = None,
+    ) -> list[ResponseReasoningItem]:
+        include_summary: Final = LiteLLMCompletionResponsesConfig._requests_reasoning_summary(responses_api_request)
         for choice in choices:
             if hasattr(choice, "message") and choice.message:
                 message = choice.message
@@ -4695,21 +4751,12 @@ class LiteLLMCompletionResponsesConfig:
                 if reasoning_content or encrypted_content:
                     # Only check the first choice for reasoning content
                     return [
-                        GenericResponseOutputItem(
-                            type="reasoning",
-                            id=mint_reasoning_item_id(),
+                        LiteLLMCompletionResponsesConfig._reasoning_output_item(
+                            item_id=mint_reasoning_item_id(),
+                            reasoning_text=reasoning_content,
                             status=LiteLLMCompletionResponsesConfig.responses_status_for_choice(choice),
-                            role="assistant",
-                            content=[
-                                OutputText(
-                                    type="output_text",
-                                    text=text,
-                                    annotations=[],
-                                )
-                                for text in (reasoning_content,)
-                                if text
-                            ],
                             encrypted_content=encrypted_content,
+                            include_summary=include_summary,
                         )
                     ]
         return []
@@ -4717,9 +4764,10 @@ class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def _reasoning_and_text_in_written_order(
         choices: Sequence[Choices],
-        reasoning_items: Sequence[GenericResponseOutputItem],
+        reasoning_items: Sequence[ResponseReasoningItem],
         message_items: Sequence[GenericResponseOutputItem | OutputImageGenerationCall],
-    ) -> tuple[GenericResponseOutputItem, ...] | None:
+        responses_api_request: ResponsesAPIOptionalRequestParams | None = None,
+    ) -> tuple[GenericResponseOutputItem | ResponseReasoningItem, ...] | None:
         """
         A model can write thinking, text, thinking, text in one turn, and each
         thinking block is signed over what came before it. Such a turn becomes
@@ -4764,17 +4812,14 @@ class LiteLLMCompletionResponsesConfig:
         first_run: Final = next(index for index, run in enumerate(runs) if run)
         parts_after_last_thinking: Final = bool(other_parts) and not written[-1][0]
         late_results: Final = decode_late_hosted_tool_results(getattr(reasoning, "encrypted_content", None))
+        include_summary: Final = LiteLLMCompletionResponsesConfig._requests_reasoning_summary(responses_api_request)
         reasoning_by_run: Final = tuple(
-            reasoning.model_copy(
-                update={
-                    "id": reasoning.id if index == first_run else mint_reasoning_item_id(),
-                    "content": [
-                        OutputText(type="output_text", text=text, annotations=[])
-                        for text in ("".join(str(block.get("thinking") or "") for block in run),)
-                        if text
-                    ],
-                    "encrypted_content": encode_thinking_blocks(run, late_results if index == first_run else ()),
-                }
+            LiteLLMCompletionResponsesConfig._reasoning_output_item(
+                item_id=reasoning.id if index == first_run else mint_reasoning_item_id(),
+                reasoning_text="".join(str(block.get("thinking") or "") for block in run),
+                status=reasoning.status,
+                encrypted_content=encode_thinking_blocks(run, late_results if index == first_run else ()),
+                include_summary=include_summary,
             )
             for index, run in enumerate(runs)
         )

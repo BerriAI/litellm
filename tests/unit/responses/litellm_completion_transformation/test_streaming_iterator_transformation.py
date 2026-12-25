@@ -19,6 +19,7 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from openai.types.responses import ResponseReasoningItem
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -96,13 +97,15 @@ class _FakeStreamWrapper:
 
 
 def _build_iterator(
-    chunks: Iterable[ModelResponseStream], litellm_metadata: dict[str, object] | None = None
+    chunks: Iterable[ModelResponseStream],
+    litellm_metadata: dict[str, object] | None = None,
+    responses_api_request: dict[str, object] | None = None,
 ) -> LiteLLMCompletionStreamingIterator:
     return LiteLLMCompletionStreamingIterator(
         model="claude-haiku-4-5",
         litellm_custom_stream_wrapper=_FakeStreamWrapper(chunks),
         request_input="What is the weather in San Francisco?",
-        responses_api_request={},
+        responses_api_request=responses_api_request or {},
         custom_llm_provider="anthropic",
         litellm_metadata=litellm_metadata or {},
     )
@@ -3058,3 +3061,59 @@ async def test_a_message_written_before_a_cut_tool_call_says_incomplete_in_both_
     assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
     assert done_statuses == ["incomplete"]
     assert [item.status for item in events[-1].response.output if item.type == "message"] == ["incomplete"]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    ("responses_api_request", "expect_summary"),
+    [
+        pytest.param({}, False, id="default"),
+        pytest.param({"reasoning": {"summary": "auto"}}, True, id="summary_requested"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_streamed_reasoning_items_match_openai_schema(
+    sync_mode: bool, responses_api_request: dict[str, object], expect_summary: bool
+) -> None:
+    iterator: Final = _build_iterator(
+        [
+            _thinking_chunk("2 + 2 is 4.", "sig-4", None),
+            _chunk("4", finish_reason="stop"),
+        ],
+        responses_api_request=responses_api_request,
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    done_items: Final = [
+        event.item
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and event.item.type == "reasoning"
+    ]
+    completed_items: Final = [
+        item for item in events[-1].response.output if getattr(item, "type", None) == "reasoning"
+    ]
+    assert len(done_items) == 1
+    assert len(completed_items) == 1
+
+    done_dumped: Final = done_items[0].model_dump(exclude_none=True)
+    done_validated: Final = ResponseReasoningItem.model_validate(done_dumped)
+    assert "role" not in done_dumped
+    assert done_validated.encrypted_content is not None
+    assert all("annotations" not in part for part in done_dumped.get("content") or ())
+
+    completed_dumped: Final = completed_items[0].model_dump(exclude_none=True)
+    completed_validated: Final = ResponseReasoningItem.model_validate(completed_dumped)
+    assert "role" not in completed_dumped
+    assert completed_validated.id == done_validated.id
+    assert completed_validated.status == "completed"
+    assert completed_validated.encrypted_content == done_validated.encrypted_content
+    if expect_summary:
+        assert [(part.type, part.text) for part in completed_validated.summary] == [("summary_text", "2 + 2 is 4.")]
+        assert not completed_validated.content
+    else:
+        assert completed_validated.summary == []
+        assert completed_validated.content is not None
+        assert [(part.type, part.text) for part in completed_validated.content] == [("reasoning_text", "2 + 2 is 4.")]
+        assert all("annotations" not in part for part in completed_dumped["content"])
+
