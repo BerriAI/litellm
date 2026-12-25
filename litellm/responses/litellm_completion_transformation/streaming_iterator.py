@@ -2,7 +2,7 @@ import time
 import uuid
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from itertools import filterfalse
+from itertools import filterfalse, groupby
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
@@ -109,6 +109,10 @@ from litellm.types.utils import (
 from litellm.types.utils import Delta as ChatCompletionDelta
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _text_offset_of(delta: tuple[int, str]) -> int:
+    return delta[0]
 
 
 def _int_or_zero(value: object) -> int:
@@ -290,7 +294,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._open_message_text_parts: list[str] = []  # mutable-ok: text streamed into the open message item
         self._closed_message_text_length: int = 0
         self._closed_message_text_lengths: list[int] = []  # mutable-ok: grows once per closed message item
-        self._streamed_reasoning_runs: tuple[tuple[int, str], ...] = ()
+        self._streamed_reasoning_deltas: tuple[tuple[int, str], ...] = ()
         self._reasoning_first_chunk: int = 0
         self._closed_message_ids: list[str] = []  # mutable-ok: grows once per closed message item
         self._closed_reasoning_ids: list[str] = []  # mutable-ok: grows once per closed reasoning item
@@ -1248,13 +1252,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _streamed_unsigned_reasoning_blocks(self) -> tuple[Mapping[str, object], ...]:
         return tuple(
-            {"type": "thinking", "thinking": text, **({"text_offset": offset} if offset else {})}
-            for offset, text in (*self._streamed_reasoning_runs, *self._open_reasoning_run())
+            {
+                "type": "thinking",
+                "thinking": "".join(text for _, text in deltas),
+                **({"text_offset": offset} if offset else {}),
+            }
+            for offset, deltas in groupby(self._streamed_reasoning_deltas, key=_text_offset_of)
         )
-
-    def _open_reasoning_run(self) -> tuple[tuple[int, str], ...]:
-        text: Final = "".join(self._accumulated_reasoning_content_parts)
-        return ((self._closed_message_text_length, text),) if self._reasoning_active and text else ()
 
     def _split_where_the_stream_split(self, response: ModelResponse) -> ModelResponse:
         """
@@ -1654,10 +1658,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             reasoning_content=reasoning_content,
         )
         self._pending_response_events.extend([text_done_event, part_done_event, reasoning_output_item_done_event])
-        self._streamed_reasoning_runs = (
-            *self._streamed_reasoning_runs,
-            (self._closed_message_text_length, reasoning_content),
-        )
         self._reasoning_done_emitted = True
         self._reasoning_active = False
 
@@ -1883,6 +1883,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
             if self._cached_reasoning_item_id is None:
                 self._cached_reasoning_item_id = mint_reasoning_item_id()
+            self._streamed_reasoning_deltas = (
+                *self._streamed_reasoning_deltas,
+                (self._closed_message_text_length, reasoning_content),
+            )
 
             return ReasoningSummaryTextDeltaEvent(
                 type=ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,

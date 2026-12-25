@@ -3043,6 +3043,26 @@ async def test_unsigned_reasoning_streamed_after_text_closes_the_message_and_ope
     ), "an item is done before the next one is added"
 
 
+def test_unsigned_reasoning_streamed_on_both_sides_of_a_tool_call_after_text_is_all_in_the_completed_response() -> None:
+    iterator: Final = _build_iterator(
+        [
+            _chunk("I will check Linz first. "),
+            _unsigned_reasoning_chunk("Linz or Graz? "),
+            _tool_call_chunk(),
+            _unsigned_reasoning_chunk("Linz."),
+            _chunk("", finish_reason="tool_calls"),
+        ]
+    )
+
+    events: Final = list(iterator)
+
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert "".join(item.content[0].text for item in completed if item.type == "reasoning") == "".join(
+        event.delta for event in events if event.type == "response.reasoning_summary_text.delta"
+    )
+    assert [item.type for item in completed][0] == "message"
+
+
 def test_a_disconnect_during_unsigned_reasoning_after_text_keeps_that_reasoning_in_the_partial_response() -> None:
     plan: Final = "I will check Linz first. "
     iterator: Final = _build_iterator(
