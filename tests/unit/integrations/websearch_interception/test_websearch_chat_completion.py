@@ -8,6 +8,7 @@ litellm.acompletion() for transparent server-side web search execution.
 import asyncio
 import datetime
 import json
+import threading
 from collections.abc import Mapping
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1013,6 +1014,7 @@ class _SuccessRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.litellm_params_by_call_type: Final[dict[object, Mapping[str, object]]] = {}  # mutable-ok: collects logged calls
+        self.completion_logged: Final = threading.Event()
 
     async def async_log_success_event(
         self,
@@ -1024,6 +1026,8 @@ class _SuccessRecorder(CustomLogger):
         params: Final = kwargs.get("litellm_params")
         if isinstance(params, Mapping):
             self.litellm_params_by_call_type[kwargs.get("call_type")] = params
+        if kwargs.get("call_type") == "acompletion":
+            self.completion_logged.set()
 
 
 @pytest.mark.asyncio
@@ -1067,11 +1071,8 @@ async def test_the_chat_follow_up_logs_under_its_own_record_id_beside_the_reques
             },
         },
     )
-    for _ in range(50):
-        await GLOBAL_LOGGING_WORKER.flush()
-        if "acompletion" in recorder.litellm_params_by_call_type:
-            break
-        await asyncio.sleep(0.1)
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert await asyncio.to_thread(recorder.completion_logged.wait, 30)
 
     assert perplexity_search.call_count == 1
     followup: Final = recorder.litellm_params_by_call_type["acompletion"]
