@@ -1,5 +1,6 @@
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Final, NoReturn
 
@@ -11,6 +12,7 @@ from litellm_proxy_extras.request_log_indexes import (
     RequestLogIndex,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
+    lifted_time_limits,
 )
 
 PACKAGE: Final = Path(__file__).resolve().parents[3] / "litellm" / "proxy-extras" / "litellm_proxy_extras"
@@ -279,3 +281,49 @@ class TestEnsureRequestLogIndexesWithoutAUsableDriver:
             raise psycopg.OperationalError("connection to server at writer failed: Connection refused")
 
         assert ensure_request_log_indexes(self.DATABASE_URL, "public", connect=connect) is False
+
+
+class _ServerSession:
+    """A session that stops answering once `gone` is set, as when a pooler or the server drops it mid-build."""
+
+    def __init__(self, gone: threading.Event, closed_once_gone: bool) -> None:
+        self._gone = gone
+        self._closed_once_gone = closed_once_gone
+
+    @property
+    def closed(self) -> bool:
+        return self._closed_once_gone and self._gone.is_set()
+
+    def execute(self, query: object, params: object = None) -> "_ServerSession":
+        if self._gone.is_set():
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+        return self
+
+    def fetchall(self) -> list[tuple[str, str]]:
+        return [("statement_timeout", "0"), ("lock_timeout", "0"), ("transaction_timeout", "0")]
+
+
+class TestLiftedTimeLimits:
+    def test_a_timeout_that_cannot_be_put_back_is_logged_and_never_raised(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        gone: Final = threading.Event()
+        session: Final = _ServerSession(gone, closed_once_gone=False)
+
+        with caplog.at_level(logging.WARNING, logger="litellm_proxy_extras"):
+            with lifted_time_limits(session):  # pyright: ignore[reportArgumentType]  # a stand-in session with no server
+                gone.set()
+
+        warnings: Final = tuple(record.getMessage() for record in caplog.records if record.levelno == logging.WARNING)
+        assert len(warnings) == 1
+        assert "stay on the pooled server connection" in warnings[0]
+
+    def test_a_session_the_server_already_ended_has_nothing_put_back(self, caplog: pytest.LogCaptureFixture) -> None:
+        gone: Final = threading.Event()
+        session: Final = _ServerSession(gone, closed_once_gone=True)
+
+        with caplog.at_level(logging.WARNING, logger="litellm_proxy_extras"):
+            with lifted_time_limits(session):  # pyright: ignore[reportArgumentType]  # a stand-in session with no server
+                gone.set()
+
+        assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == []
