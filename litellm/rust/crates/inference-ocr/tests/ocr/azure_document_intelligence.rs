@@ -507,7 +507,7 @@ async fn other_azure_query_options_reach_the_analyze_query(#[case] options: Valu
 )]
 #[case::features_in_api_base_add_to_the_request(
     LAYOUT_MODEL,
-    "/?features=formulas,%20styleFont",
+    "/?Features=formulas,%20styleFont",
     2,
     json!({"features": ["styleFont", "queryFields"], "queryFields": ["Total"]}),
     [Some(4), Some(2)]

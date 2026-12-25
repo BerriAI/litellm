@@ -704,7 +704,7 @@ fn requested_features(url: &str) -> Vec<String> {
     Url::parse(url)
         .map(|url| {
             url.query_pairs()
-                .filter(|(name, _)| name == FEATURES_PARAM)
+                .filter(|(name, _)| name.eq_ignore_ascii_case(FEATURES_PARAM))
                 .flat_map(|(_, features)| {
                     features
                         .split(',')
