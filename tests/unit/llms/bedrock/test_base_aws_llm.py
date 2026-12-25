@@ -21,9 +21,11 @@ from typing import Any, Dict, Final, Optional
 from unittest.mock import MagicMock, Mock, patch
 
 from botocore.awsrequest import AWSPreparedRequest, AWSRequest
+from botocore.client import BaseClient
 from botocore.auth import SigV4Auth
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.stub import ANY, Stubber
 
 import litellm
 from litellm.llms.bedrock.base_aws_llm import (
@@ -3724,22 +3726,47 @@ def test_resolve_credentials_forwards_static_keys_role_session_and_external_id()
     assert credentials.access_key == "ASIAASSUMED"
 
 
+_WEB_IDENTITY_ROLE_ARN: Final = "arn:aws:iam::123456789012:role/litellm-web-identity"
+
+
+def _stubbed_sts_client() -> tuple[BaseClient, Stubber]:
+    sts: Final = boto3.client(
+        "sts", region_name="us-east-1", aws_access_key_id="unused", aws_secret_access_key="unused"
+    )
+    return sts, Stubber(sts)
+
+
+def _web_identity_login(
+    sts: BaseClient, external_id_param: str | None, external_id_env: str | None
+) -> Credentials:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    env_external_id: Final = {} if external_id_env is None else {"AWS_EXTERNAL_ID": external_id_env}
+    env: Final = {
+        **_os_environ_without_aws_keys(),
+        "LITELLM_TEST_OIDC_TOKEN": "header.payload.signature",
+        **env_external_id,
+    }
+    auth_params: Final = AwsAuthParams(
+        aws_web_identity_token="oidc/env/LITELLM_TEST_OIDC_TOKEN",
+        aws_role_name=_WEB_IDENTITY_ROLE_ARN,
+        aws_session_name="litellm-session",
+        aws_external_id=external_id_param,
+    )
+    with patch.dict(os.environ, env, clear=True), patch("boto3.client", return_value=sts):
+        return BaseAWSLLM().resolve_credentials(auth_params, "us-east-1")
+
+
 @pytest.mark.parametrize(
     ("deployment_external_id", "env_external_id"),
     [("litellm-external-id", None), (None, "litellm-external-id-from-env")],
     ids=["deployment-param", "env-var"],
 )
 def test_web_identity_login_succeeds_with_external_id_set(
-    deployment_external_id: str | None, env_external_id: str | None
+    deployment_external_id: str | None, env_external_id: str | None, caplog: pytest.LogCaptureFixture
 ) -> None:
     """STS AssumeRoleWithWebIdentity has no ExternalId, so a configured one must not stop the login before STS."""
-    from botocore.stub import ANY, Stubber
-
-    from litellm.types.llms.bedrock import AwsAuthParams
-
-    role_arn: Final = "arn:aws:iam::123456789012:role/litellm-web-identity"
-    sts: Final = boto3.client("sts", region_name="us-east-1", aws_access_key_id="unused", aws_secret_access_key="unused")
-    stubber: Final = Stubber(sts)
+    sts, stubber = _stubbed_sts_client()
     stubber.add_response(
         "assume_role_with_web_identity",
         {
@@ -3752,31 +3779,58 @@ def test_web_identity_login_succeeds_with_external_id_set(
             "PackedPolicySize": 10,
         },
         {
-            "RoleArn": role_arn,
+            "RoleArn": _WEB_IDENTITY_ROLE_ARN,
             "RoleSessionName": "litellm-session",
             "WebIdentityToken": "header.payload.signature",
             "DurationSeconds": 3600,
             "Policy": ANY,
         },
     )
-    external_id_env: Final = {} if env_external_id is None else {"AWS_EXTERNAL_ID": env_external_id}
-    env: Final = {
-        **_os_environ_without_aws_keys(),
-        "LITELLM_TEST_OIDC_TOKEN": "header.payload.signature",
-        **external_id_env,
-    }
-    auth_params: Final = AwsAuthParams(
-        aws_web_identity_token="oidc/env/LITELLM_TEST_OIDC_TOKEN",
-        aws_role_name=role_arn,
-        aws_session_name="litellm-session",
-        aws_external_id=deployment_external_id,
-    )
 
-    with patch.dict(os.environ, env, clear=True), patch("boto3.client", return_value=sts), stubber:
-        credentials: Final = BaseAWSLLM().resolve_credentials(auth_params, "us-east-1")
+    with stubber, caplog.at_level("WARNING"):
+        credentials: Final = _web_identity_login(sts, deployment_external_id, env_external_id)
 
     stubber.assert_no_pending_responses()
     assert credentials.access_key == "web-identity-key"
+    assert any("AWS_EXTERNAL_ID" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("deployment_external_id", "env_external_id"),
+    [("litellm-external-id", None), (None, "litellm-external-id-from-env")],
+    ids=["deployment-param", "env-var"],
+)
+def test_web_identity_access_denied_names_the_unsendable_external_id(
+    deployment_external_id: str | None, env_external_id: str | None
+) -> None:
+    """A trust policy requiring sts:ExternalId can never pass a web identity login, so the error must say why."""
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_client_error(
+        "assume_role_with_web_identity",
+        service_error_code="AccessDenied",
+        service_message="Not authorized to perform sts:AssumeRoleWithWebIdentity",
+        http_status_code=403,
+    )
+
+    with stubber, pytest.raises(AwsAuthError) as raised:
+        _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    assert raised.value.status_code == 403
+    assert "AccessDenied" in raised.value.message
+    assert "AWS_EXTERNAL_ID" in raised.value.message
+
+
+def test_web_identity_access_denied_without_external_id_keeps_the_sts_error() -> None:
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_client_error(
+        "assume_role_with_web_identity",
+        service_error_code="AccessDenied",
+        service_message="Not authorized to perform sts:AssumeRoleWithWebIdentity",
+        http_status_code=403,
+    )
+
+    with stubber, pytest.raises(ClientError, match="AccessDenied"):
+        _web_identity_login(sts, None, None)
 
 
 @pytest.mark.parametrize(
