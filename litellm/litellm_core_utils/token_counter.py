@@ -2859,7 +2859,7 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
     if "input_schema" not in tool and is_custom_tool_fields(tool.get("type"), function, custom):
         yield _custom_tool_definition(custom if custom is not None else tool)
         return
-    declarations: Final = tool.get("function_declarations") or tool.get("functionDeclarations")
+    declarations: Final = tool.get("functionDeclarations") or tool.get("function_declarations")
     if isinstance(declarations, list):
         for declaration in declarations:
             if isinstance(declaration, Mapping):
@@ -2895,7 +2895,7 @@ def _custom_tool_definition(custom: Mapping[str, object]) -> Mapping[str, object
     }
 
 
-_FUNCTION_PARAMETERS_KEYS: Final = ("parameters", "parametersJsonSchema", "parameters_json_schema")
+_FUNCTION_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters_json_schema", "parameters")
 
 
 def _format_single_function_definition(function: Mapping[str, object]) -> tuple[str, ...]:

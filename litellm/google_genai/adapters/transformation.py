@@ -114,19 +114,6 @@ class _GenAIFunctionDeclaration(TypedDict, total=False):
     parameters_json_schema: ReadOnly[object]
 
 
-class _GenAITool(TypedDict, total=False):
-    functionDeclarations: ReadOnly[Sequence[_GenAIFunctionDeclaration]]
-    function_declarations: ReadOnly[Sequence[_GenAIFunctionDeclaration]]
-
-
-class _GenAIFunctionCallingConfig(TypedDict, total=False):
-    mode: ReadOnly[str]
-
-
-class _GenAIToolConfig(TypedDict, total=False):
-    functionCallingConfig: ReadOnly[_GenAIFunctionCallingConfig]
-
-
 class _GenAISystemInstruction(TypedDict, total=False):
     parts: ReadOnly[Sequence[Mapping[str, str]]]
 
@@ -135,6 +122,11 @@ _EMPTY_STR_MAPPING: Final[Mapping[str, str]] = MappingProxyType({})
 _RESPONSE_MIME_TYPE_KEYS: Final = ("responseMimeType", "response_mime_type")
 _RESPONSE_SCHEMA_KEYS: Final = ("responseJsonSchema", "response_json_schema", "responseSchema", "response_schema")
 _TOOL_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters_json_schema", "parameters")
+_FUNCTION_DECLARATIONS_KEYS: Final = ("functionDeclarations", "function_declarations")
+_FUNCTION_CALLING_CONFIG_KEYS: Final = ("functionCallingConfig", "function_calling_config")
+_TOOL_CHOICE_BY_MODE: Final[Mapping[str, ChatCompletionToolChoiceValues]] = MappingProxyType(
+    {"AUTO": "auto", "ANY": "required", "NONE": "none"}
+)
 _JSON_MIME_TYPE: Final = "application/json"
 _TEXT_MIME_TYPE: Final = "text/plain"
 _RESPONSE_FORMAT_CONFIG_KEYS: Final = frozenset({*_RESPONSE_MIME_TYPE_KEYS, *_RESPONSE_SCHEMA_KEYS})
@@ -160,6 +152,7 @@ _GENAI_INLINE_DATA: Final = TypeAdapter(_GenAIInlineData)
 _GENAI_FILE_DATA: Final = TypeAdapter(_GenAIFileData)
 _GENAI_FUNCTION_RESPONSE: Final = TypeAdapter(_GenAIFunctionResponse)
 _GENAI_FUNCTION_CALL: Final = TypeAdapter(_GenAIRequestFunctionCall)
+_GENAI_FUNCTION_DECLARATIONS: Final = TypeAdapter(tuple[_GenAIFunctionDeclaration, ...])
 _GenAIMessagePart: TypeAlias = ChatCompletionTextObject | ChatCompletionImageObject | ChatCompletionFileObject
 
 
@@ -180,12 +173,11 @@ def _first_present(config: Mapping[str, object], keys: Sequence[str]) -> object 
     return next((config[key] for key in keys if config.get(key) is not None), None)
 
 
-def _function_declarations(tool: _GenAITool) -> Sequence[_GenAIFunctionDeclaration]:
-    if "functionDeclarations" in tool:
-        return tool["functionDeclarations"]
-    if "function_declarations" in tool:
-        return tool["function_declarations"]
-    return ()
+def _function_declarations(tool: object) -> Sequence[_GenAIFunctionDeclaration]:
+    fields: Final = as_str_mapping(tool)
+    if fields is None:
+        return ()
+    return _validated(_GENAI_FUNCTION_DECLARATIONS, _first_present(fields, _FUNCTION_DECLARATIONS_KEYS)) or ()
 
 
 GOOGLE_GENAI_CONFIG_FIELDS: Final = ("config", "generationConfig", "generation_config")
@@ -757,7 +749,7 @@ class GoogleGenAIAdapter:
 
     def _transform_google_genai_tools_to_openai(
         self,
-        tools: Sequence[_GenAITool],
+        tools: Sequence[object],
     ) -> list[ChatCompletionToolParam]:
         """Transform Google GenAI tools to OpenAI tools format"""
         openai_tools: Final = list[_JsonDict]()
@@ -782,16 +774,14 @@ class GoogleGenAIAdapter:
 
     def _transform_google_genai_tool_config_to_openai(
         self,
-        tool_config: _GenAIToolConfig,
+        tool_config: object,
     ) -> ChatCompletionToolChoiceValues | None:
         """Transform Google GenAI tool_config to OpenAI tool_choice"""
-        function_calling_config: Final = tool_config.get("functionCallingConfig", {})
-        mode: Final = function_calling_config.get("mode", "AUTO")
-
-        mode_mapping: Final = {"AUTO": "auto", "ANY": "required", "NONE": "none"}
-
-        tool_choice: Final = mode_mapping.get(mode, "auto")
-        return cast(ChatCompletionToolChoiceValues, tool_choice)
+        calling_config: Final = as_str_mapping(
+            _first_present(as_str_mapping(tool_config) or _EMPTY_STR_MAPPING, _FUNCTION_CALLING_CONFIG_KEYS)
+        )
+        mode: Final = calling_config.get("mode") if calling_config is not None else None
+        return _TOOL_CHOICE_BY_MODE.get(mode, "auto") if isinstance(mode, str) else "auto"
 
     def _transform_contents_to_messages(
         self,
