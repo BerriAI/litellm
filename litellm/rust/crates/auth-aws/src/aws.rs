@@ -644,7 +644,10 @@ async fn build_provider(
                     .session_tags
                     .as_ref()
                     .is_some_and(|tags| !tags.is_empty());
-            if !attributed && running_as.is_target(web_identity_role.as_deref()).await {
+            if !attributed
+                && session_name.is_none()
+                && running_as.is_target(web_identity_role.as_deref()).await
+            {
                 return Ok(loader.ambient().await);
             }
             let sdk_config = loader.sts_config(&resolved, sts_region).await;
@@ -654,14 +657,19 @@ async fn build_provider(
                 &resolved.access_key_id,
                 &resolved.secret_access_key,
             ) {
-                return Ok(SharedCredentialsProvider::new(IrsaCrossAccount {
-                    sdk_config,
-                    token_file,
-                    irsa_role: irsa_role.clone(),
-                    role,
-                    session_name,
-                    external_id: resolved.external_id,
-                    session_tags: resolved.session_tags,
+                let same_role = same_role_arns(&role, irsa_role);
+                return Ok(SharedCredentialsProvider::new(AssumedRole {
+                    provider: SharedCredentialsProvider::new(IrsaCrossAccount {
+                        sdk_config,
+                        token_file,
+                        irsa_role: irsa_role.clone(),
+                        role,
+                        session_name,
+                        external_id: resolved.external_id,
+                        session_tags: resolved.session_tags,
+                    }),
+                    fallback: (same_role && !attributed).then_some(running_as),
+                    web_identity_role: web_identity_role.clone(),
                 }));
             }
             let builder = aws_config::sts::AssumeRoleProvider::builder(role)
@@ -675,8 +683,11 @@ async fn build_provider(
                 None => builder,
             };
             Ok(SharedCredentialsProvider::new(AssumedRole {
-                provider: builder.configure(&sdk_config).build().await,
+                provider: SharedCredentialsProvider::new(
+                    builder.configure(&sdk_config).build().await,
+                ),
                 fallback: (web_identity_role.is_none() && !attributed).then_some(running_as),
+                web_identity_role: None,
             }))
         }
         AwsAuthFlow::WebIdentity {
@@ -735,10 +746,13 @@ impl RunningAs {
     }
 }
 
+/// An AssumeRole provider that, when STS denies a role the gateway already runs as and nothing
+/// requires the session to be attributed, signs with the ambient credentials instead.
 #[derive(Debug)]
 struct AssumedRole {
-    provider: aws_config::sts::AssumeRoleProvider,
+    provider: SharedCredentialsProvider,
     fallback: Option<RunningAs>,
+    web_identity_role: Option<String>,
 }
 
 impl ProvideCredentials for AssumedRole {
@@ -756,8 +770,14 @@ impl ProvideCredentials for AssumedRole {
             match &self.fallback {
                 Some(running_as)
                     if format!("{error:?}").contains("AccessDenied")
-                        && running_as.is_target(None).await =>
+                        && running_as
+                            .is_target(self.web_identity_role.as_deref())
+                            .await =>
                 {
+                    tracing::warn!(
+                        role = %running_as.role,
+                        "AssumeRole was denied for the role the gateway already runs as, so the request is signed with the ambient credentials"
+                    );
                     running_as
                         .loader
                         .ambient()
@@ -2638,6 +2658,89 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["AssumeRole"]
         );
+    }
+
+    #[rstest::rstest]
+    #[case::allowed(false, "role-access", &["AssumeRole"])]
+    #[case::denied(true, "ambient-access", &["AssumeRole", "GetCallerIdentity"])]
+    #[tokio::test]
+    async fn an_explicit_session_name_assumes_the_role_the_gateway_runs_as_and_falls_back_when_denied(
+        #[case] denied: bool,
+        #[case] expected_key: &str,
+        #[case] expected_actions: &[&str],
+    ) {
+        let sts = Sts {
+            deny_assume_role: denied,
+            caller_arns: Arc::new(std::sync::Mutex::new(vec![Some(
+                "arn:aws:sts::123456789012:assumed-role/target/gateway",
+            )])),
+            ..Sts::default()
+        };
+        let source = AwsCredentialSource::Chain(Box::new(AwsAuthConfig {
+            role_name: Some(TARGET_ROLE.into()),
+            session_name: Some("named".into()),
+            ..AwsAuthConfig::default()
+        }));
+
+        let credentials = source
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), expected_key);
+        let sent = sts.sent();
+        assert_eq!(
+            sent.iter().map(StsRequest::action).collect::<Vec<_>>(),
+            expected_actions
+        );
+        assert_eq!(sent[0].form["RoleSessionName"], "named");
+    }
+
+    #[rstest::rstest]
+    #[case::allowed(false, "role-access")]
+    #[case::denied(true, "ambient-access")]
+    #[tokio::test]
+    async fn an_explicit_session_name_on_the_irsa_role_assumes_it_and_falls_back_when_denied(
+        #[case] denied: bool,
+        #[case] expected_key: &str,
+    ) {
+        let token_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token_file.path(), "irsa.jwt.value").unwrap();
+        let token_path = token_file.path().to_str().unwrap().to_owned();
+        let sts = Sts {
+            deny_assume_role: denied,
+            caller_arns: Arc::new(std::sync::Mutex::new(vec![None])),
+            ..Sts::default()
+        };
+        let source = AwsCredentialSource::Chain(Box::new(AwsAuthConfig {
+            role_name: Some(TARGET_ROLE.into()),
+            session_name: Some("named".into()),
+            ..AwsAuthConfig::default()
+        }));
+
+        let credentials = source
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &|name: &str| match name {
+                    AWS_WEB_IDENTITY_TOKEN_FILE => Some(token_path.clone()),
+                    AWS_ROLE_ARN => Some(TARGET_ROLE.to_owned()),
+                    _ => None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), expected_key);
+        let [web, _, assume] = sts.sent().try_into().unwrap();
+        assert_eq!(web.form["RoleSessionName"], "named");
+        assert_eq!(assume.form["RoleSessionName"], "named");
     }
 
     #[rstest::rstest]

@@ -1304,7 +1304,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         caller's key skips both. ``aws_session_name`` defaults inside this fetcher rather than in
         ``get_credentials`` so the cache key stays stable when the caller does not supply one.
         """
-        if not (aws_session_tags or require_session_attribution) and self._is_already_running_as_role(
+        if not (aws_session_tags or aws_session_name) and self._is_already_running_as_role(
             aws_role_name, ssl_verify=ssl_verify
         ):
             verbose_logger.debug(
@@ -1327,6 +1327,16 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             ssl_verify=ssl_verify,
             require_session_attribution=require_session_attribution,
         )
+
+    def _ambient_credentials_after_denied_self_assume(
+        self, aws_role_name: str, error: str
+    ) -> tuple[Credentials, int | None]:
+        verbose_logger.warning(
+            "AssumeRole failed for %s (%s). Caller is already running as this role; falling back to ambient credentials.",
+            aws_role_name,
+            error,
+        )
+        return self._auth_with_env_vars()
 
     @tracer.wrap()
     def _auth_with_aws_role(
@@ -1390,6 +1400,12 @@ class BaseAWSLLM(SignsRequestsWithAWS):
 
             except Exception as e:
                 verbose_logger.debug("Failed to assume role via IRSA: %s", e)
+                if (
+                    aws_role_name == irsa_role_arn
+                    and "AccessDenied" in str(e)
+                    and not (aws_session_tags or require_session_attribution)
+                ):
+                    return self._ambient_credentials_after_denied_self_assume(aws_role_name, str(e))
                 if "AccessDenied" in str(e) and "is not authorized to perform: sts:AssumeRole" in str(e):
                     # Provide a more helpful error message for trust policy issues
                     verbose_logger.error(
@@ -1437,14 +1453,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
                 if not (aws_session_tags or require_session_attribution) and self._is_already_running_as_role(
                     aws_role_name, ssl_verify=ssl_verify
                 ):
-                    verbose_logger.warning(
-                        "AssumeRole failed for %s (%s). "
-                        "Caller is already running as this role; "
-                        "falling back to ambient credentials.",
-                        aws_role_name,
-                        error_str,
-                    )
-                    return self._auth_with_env_vars()
+                    return self._ambient_credentials_after_denied_self_assume(aws_role_name, error_str)
                 # Genuine permission error — re-raise
                 verbose_logger.error(
                     "AssumeRole AccessDenied for %s and caller is NOT the same role. Re-raising. Error: %s",
