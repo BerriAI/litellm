@@ -1,3 +1,8 @@
+import json
+from dataclasses import dataclass, field
+from typing import Literal
+from openai.types.responses import ResponseOutputItem
+from pydantic import TypeAdapter
 import time
 import uuid
 from bisect import bisect_right
@@ -211,6 +216,20 @@ _WEB_SEARCH_PROGRESS_EVENTS: Final = (
 )
 
 
+_OUTPUT_ITEM = TypeAdapter(ResponseOutputItem)
+
+
+@dataclass(slots=True)
+class _OpenOutputItem:
+    index: int
+    id: str
+    kind: Literal["message", "reasoning"]
+    text_parts: list[str] = field(default_factory=list)
+    annotations: list[dict] = field(default_factory=list)
+    thinking_blocks: list[dict] = field(default_factory=list)
+    refusal_parts: list[str] = field(default_factory=list)
+
+
 class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     """
     Async iterator for processing streaming responses from the Responses API.
@@ -306,6 +325,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._arrived_web_search_call_ids: tuple[str, ...] = ()
         self._tool_search = tool_search_routing(request_tools)
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
+        self._output_index_by_item_id = {}
+        self._emitted_sequence_number = 0
+        self._final_events_queued = False
+        self._open_item = None
+        self._streamed_items = {}
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
 
@@ -1502,42 +1526,30 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         return reply
 
     def common_done_event_logic(self, sync_mode: bool = True) -> BaseLiteLLMOpenAIResponseObject:
-        if not self.litellm_model_response or isinstance(self.litellm_model_response, TextCompletionResponse):
+        if self.litellm_model_response is None:
             self.litellm_model_response = self._with_compaction_summary(self.create_litellm_model_response())
-        if self.litellm_model_response:
+        if self.litellm_model_response is None:
+            if sync_mode:
+                raise StopIteration
+            raise StopAsyncIteration
+        if not self._final_events_queued:
+            self._final_events_queued = True
+            status = LiteLLMCompletionResponsesConfig._map_chat_completion_finish_reason_to_responses_status(
+                self.litellm_model_response.choices[0].finish_reason
+            )
+            self._queue_held_annotations()
+            self._close_output_item(status)
+            self._queue_reasoning_item_holding_late_search_results()
             self._queue_compaction_item_added()
             self._queue_compaction_item_done()
-            self._queue_held_annotations()
-            self._queue_reasoning_item_holding_late_search_results()
-            if self._pending_response_events:
-                return self._pending_response_events.pop(0)
-            # If tool calls exist, emit tool events before finishing/response.completed.
-            if isinstance(self.litellm_model_response, ModelResponse):
-                self._queue_final_tool_call_done_events(self.litellm_model_response)
-            if self._pending_tool_events:
-                return self._pending_tool_events.pop(0)
-
-            done_event: Final = self.return_default_done_events(self.litellm_model_response)
-            if done_event:
-                return done_event
-        else:
-            if sync_mode:
-                raise StopIteration
-            else:
-                raise StopAsyncIteration
-
-        self.finished = self.is_stream_finished()
-        response_completed_event: Final = self._emit_terminal_response_event(self.litellm_model_response)
-        if response_completed_event:
-            # Latch so wrappers (FallbackResponsesStreamWrapper) + proxy
-            # container-ownership hook can read completed_response.
-            self.completed_response = response_completed_event
-            return response_completed_event
-        else:
-            if sync_mode:
-                raise StopIteration
-            else:
-                raise StopAsyncIteration
+            self._queue_final_tool_call_done_events(self.litellm_model_response)
+            self._pending_response_events.extend(self._pending_tool_events)
+            self._pending_tool_events.clear()
+        if self._pending_response_events:
+            return self._pending_response_events.pop(0)
+        self.finished = True
+        self.completed_response = self._emit_terminal_response_event(self.litellm_model_response)
+        return self.completed_response
 
     def _ensure_output_item_for_chunk(self, chunk: ModelResponseStream) -> None:
         # Change: Never return a value, just enqueue output item events
@@ -1635,7 +1647,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self,
     ) -> ResponsesAPIStreamingResponse | ResponseCompletedEvent | BaseLiteLLMOpenAIResponseObject:
         async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
-            return self._stamp_sequence_number(await self._anext_unstamped_event())
+            return self._stamp_sequence_number(self._record_streamed_item(await self._anext_unstamped_event()))
 
     async def _anext_unstamped_event(
         self,
@@ -1680,13 +1692,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                                 self._reserve_web_search_indexes(src)
                                 self._queue_arrived_tool_search_outputs()
                         self._queue_web_search_calls_opening_the_output(chunk)
-                        self._queue_reasoning_written_after_text(chunk)
-                        self._ensure_output_item_for_chunk(chunk)
                         # Proceed to transformation
                         self.collected_chat_completion_chunks.append(
                             self._snapshot_chunk_for_stream_chunk_builder(received)
                         )
-                        self._queue_reasoning_done_events_on_reasoning_end(chunk)
                         self._queue_arrived_web_search_calls(chunk)
                         self._queue_chunk_events(chunk)
 
@@ -1707,7 +1716,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def __next__(
         self,
     ) -> ResponsesAPIStreamingResponse | ResponseCompletedEvent | BaseLiteLLMOpenAIResponseObject:
-        return self._stamp_sequence_number(self._next_unstamped_event())
+        return self._stamp_sequence_number(self._record_streamed_item(self._next_unstamped_event()))
 
     def _next_unstamped_event(
         self,
@@ -1747,16 +1756,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             self._reserve_web_search_indexes(src)
                             self._queue_arrived_tool_search_outputs()
                     self._queue_web_search_calls_opening_the_output(chunk)
-                    self._queue_reasoning_written_after_text(chunk)
-                    self._ensure_output_item_for_chunk(chunk)
                     # Always snapshot before returning any pending events so that
                     # finish_reason (e.g. content_filter) is captured even when
-                    # _ensure_output_item_for_chunk queues events on the same chunk.
+                    # the item lifecycle queues events on the same chunk.
                     # This mirrors the async path (see __anext__).
                     self.collected_chat_completion_chunks.append(
                         self._snapshot_chunk_for_stream_chunk_builder(received)
                     )
-                    self._queue_reasoning_done_events_on_reasoning_end(chunk)
                     self._queue_arrived_web_search_calls(chunk)
                     self._queue_chunk_events(chunk)
                     if self._pending_response_events:
@@ -1770,13 +1776,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             raise e
 
     def _queue_chunk_events(self, chunk: ModelResponseStream) -> None:
-        self._hold_chunk_annotations(chunk)
         self._queue_streamed_tool_search_calls(chunk)
-        response_api_chunk: Final = self._transform_chat_completion_chunk_to_response_api_chunk(chunk)
-        if response_api_chunk:
-            self._pending_response_events.append(response_api_chunk)
-        if self.sent_message_item_added_event:
-            self._queue_held_annotations()
+        self._queue_item_lifecycle_events(chunk)
 
     def _hold_chunk_annotations(self, chunk: ModelResponseStream) -> None:
         chunk_annotations: Final = (getattr(chunk.choices[0].delta, "annotations", None) or ()) if chunk.choices else ()
@@ -1894,24 +1895,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         return chat_completion_delta.content or ""
 
     def _output_with_streamed_item_ids(self, responses_api_response: ResponsesAPIResponse) -> tuple[object, ...]:
-        """
-        Reuse the item IDs already emitted by the incremental streaming events in the
-        ``response.completed`` snapshot, so a streaming client that replays the snapshot
-        sends back the same IDs it observed mid-stream.
-        """
-        message_aligned: Final = _output_items_with_ids(
-            tuple(responses_api_response.output or ()),
-            "message",
-            (*self._closed_message_ids, self._cached_item_id),
-        )
-        reasoning_aligned: Final = _output_items_with_ids(
-            message_aligned,
-            "reasoning",
-            (*self._closed_reasoning_ids, self._cached_reasoning_item_id),
-        )
-        compaction_aligned: Final = _output_items_with_ids(reasoning_aligned, "compaction", (self._compaction_item_id,))
-        streamed_items: Final = filterfalse(self._is_unstreamed_empty_message, compaction_aligned)
-        return tuple(sorted(streamed_items, key=self._streamed_output_position))
+        return tuple(self._streamed_items[idx] for idx in sorted(self._streamed_items))
 
     def _is_unstreamed_empty_message(self, item: object) -> bool:
         if getattr(item, "type", None) != "message" or self._message_output_index is not None:
@@ -2043,3 +2027,167 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             )
         else:
             return None
+
+    def _record_streamed_item(self, event):
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
+            item = event.item
+            raw = item.model_dump() if hasattr(item, "model_dump") else item
+            try:
+                self._streamed_items[event.output_index] = _OUTPUT_ITEM.validate_python(raw)
+            except ValueError:
+                self._streamed_items[event.output_index] = item
+        return event
+
+    def _queue_event(self, event_type: str, **fields) -> None:
+        self._pending_response_events.append(BaseLiteLLMOpenAIResponseObject(type=event_type, **fields))
+
+    def _open_output_item(self, kind: Literal["message", "reasoning"]) -> _OpenOutputItem:
+        if self._open_item is not None and self._open_item.kind == kind:
+            return self._open_item
+        self._close_output_item()
+        item_id = f"msg_{uuid.uuid4()}" if kind == "message" else mint_reasoning_item_id()
+        self.sent_output_item_added_event = True
+        if kind == "reasoning":
+            self._reasoning_active = True
+            self._reasoning_done_emitted = False
+        reserved = self._reasoning_output_index if kind == "reasoning" else None
+        if reserved is not None and reserved not in self._output_index_by_item_id.values():
+            self._output_index_by_item_id[item_id] = reserved  # index reserved when the output opened with reasoning
+        item = _OpenOutputItem(self._get_or_assign_output_index(item_id), item_id, kind)
+        self._open_item = item
+        payload = {"id": item.id, "type": kind, "status": "in_progress"}
+        if kind == "message":
+            payload.update(role="assistant", content=[])
+        else:
+            payload["summary"] = []
+        self._queue_event(
+            "response.output_item.added", output_index=item.index, item=BaseLiteLLMOpenAIResponseObject(**payload)
+        )
+        if kind == "message":
+            self._queue_event(
+                "response.content_part.added",
+                output_index=item.index,
+                item_id=item.id,
+                content_index=0,
+                part=BaseLiteLLMOpenAIResponseObject(type="output_text", text="", annotations=[]),
+            )
+        else:
+            self._queue_event(
+                "response.reasoning_summary_part.added",
+                output_index=item.index,
+                item_id=item.id,
+                summary_index=0,
+                part=BaseLiteLLMOpenAIResponseObject(type="summary_text", text=""),
+            )
+        return item
+
+    def _close_output_item(self, status: str = "completed") -> None:
+        item = self._open_item
+        if item is None:
+            return
+        self._open_item = None
+        if item.kind == "reasoning":
+            self._reasoning_active = False
+            self._reasoning_done_emitted = True
+        text = "".join(item.text_parts)
+        common = {"output_index": item.index, "item_id": item.id}
+        if item.kind == "message":
+            part = BaseLiteLLMOpenAIResponseObject(type="output_text", text=text, annotations=item.annotations)
+            self._queue_event("response.output_text.done", **common, content_index=0, text=text)
+            self._queue_event("response.content_part.done", **common, content_index=0, part=part)
+            payload = {
+                "id": item.id,
+                "type": "message",
+                "role": "assistant",
+                "status": status,
+                "content": [part.model_dump()],
+            }
+        else:
+            part = BaseLiteLLMOpenAIResponseObject(type="summary_text", text=text)
+            self._queue_event("response.reasoning_summary_text.done", **common, summary_index=0, text=text)
+            self._queue_event("response.reasoning_summary_part.done", **common, summary_index=0, part=part)
+            payload = {"id": item.id, "type": "reasoning", "status": status, "summary": [part.model_dump()]}
+        if item.kind == "message" and item.refusal_parts:
+            refusal = "".join(item.refusal_parts)
+            part = BaseLiteLLMOpenAIResponseObject(type="refusal", refusal=refusal)
+            self._queue_event("response.refusal.done", **common, content_index=1, refusal=refusal)
+            self._queue_event("response.content_part.done", **common, content_index=1, part=part)
+            payload["content"].append(part.model_dump())
+        if item.kind == "reasoning":
+            signed = [block for block in item.thinking_blocks if block.get("signature") or block.get("data")]
+            if signed:
+                payload["encrypted_content"] = json.dumps(signed, separators=(",", ":"))
+        self._queue_event(
+            "response.output_item.done", output_index=item.index, item=BaseLiteLLMOpenAIResponseObject(**payload)
+        )
+
+    def _queue_item_lifecycle_events(self, chunk: ModelResponseStream) -> None:
+        if not chunk.choices:
+            return
+        delta = chunk.choices[0].delta
+        reasoning = getattr(delta, "reasoning_content", None)
+        thinking_blocks = getattr(delta, "thinking_blocks", None) or []
+        if reasoning or thinking_blocks:
+            item = self._open_output_item("reasoning")
+            item.thinking_blocks.extend(thinking_blocks)
+        if reasoning:
+            item.text_parts.append(reasoning)
+            self._queue_event(
+                "response.reasoning_summary_text.delta",
+                output_index=item.index,
+                item_id=item.id,
+                summary_index=0,
+                delta=reasoning,
+            )
+        if delta.content or getattr(delta, "annotations", None):
+            item = self._open_output_item("message")
+            if delta.content:
+                item.text_parts.append(delta.content)
+                self._queue_event(
+                    "response.output_text.delta",
+                    output_index=item.index,
+                    item_id=item.id,
+                    content_index=0,
+                    delta=delta.content,
+                )
+            annotations = getattr(delta, "annotations", None)
+            if annotations:
+                converted = LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
+                    annotations
+                )
+                for annotation in converted:
+                    value = annotation.model_dump()
+                    if value in item.annotations:
+                        continue
+                    idx = len(item.annotations)
+                    item.annotations.append(value)
+                    self._queue_event(
+                        "response.output_text.annotation.added",
+                        output_index=item.index,
+                        item_id=item.id,
+                        content_index=0,
+                        annotation_index=idx,
+                        annotation=value,
+                    )
+        refusal = openai_chat_refusal_text(delta)
+        if refusal is not None:
+            item = self._open_output_item("message")
+            if not item.refusal_parts:
+                self._queue_event("response.content_part.added", output_index=item.index,
+                                  item_id=item.id, content_index=1,
+                                  part=BaseLiteLLMOpenAIResponseObject(type="refusal", refusal=""))
+            item.refusal_parts.append(refusal)
+            self._queue_event("response.refusal.delta", output_index=item.index, item_id=item.id,
+                              content_index=1, delta=refusal)
+        if delta.tool_calls:
+            self._close_output_item()
+            self._queue_tool_call_delta_events(delta.tool_calls)
+            self._pending_response_events.extend(self._pending_tool_events)
+            self._pending_tool_events.clear()
+
+    def _get_or_assign_output_index(self, item_id):
+        if item_id is None:
+            raise ValueError("Output item identity required")
+        if item_id not in self._output_index_by_item_id:
+            self._output_index_by_item_id[item_id] = self._allocate_output_index()
+        return self._output_index_by_item_id[item_id]
