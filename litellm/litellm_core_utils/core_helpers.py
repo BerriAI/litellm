@@ -737,6 +737,20 @@ def get_metadata_variable_name_from_kwargs(
     return "litellm_metadata" if "litellm_metadata" in kwargs else "metadata"
 
 
+_PROVIDER_OWNED_METADATA_CALL_TYPES: Final = frozenset(
+    {"anthropic_messages", "aanthropic_messages", "responses", "aresponses"}
+)
+
+
+def logged_litellm_metadata(kwargs: Mapping[str, object], call_type: str | None, default: object = None) -> object:
+    """The request's `metadata` is the provider's own field on Messages and Responses calls, so they log a copy of
+    `litellm_metadata` as LiteLLM's metadata. Every other call type logs `metadata`, or `default` when it is absent."""
+    litellm_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata"))
+    if call_type in _PROVIDER_OWNED_METADATA_CALL_TYPES and isinstance(litellm_metadata, dict):
+        return litellm_metadata.copy()
+    return kwargs.get("metadata", default)
+
+
 def max_retries_per_request_hit(kwargs: Mapping[str, object], num_retries_per_request: int | None) -> bool:
     if num_retries_per_request is None:
         return False

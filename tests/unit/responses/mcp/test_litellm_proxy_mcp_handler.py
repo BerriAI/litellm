@@ -1228,6 +1228,7 @@ _OPTED_OUT: Final = MappingProxyType(
             **_CLIENT_MAY_OPT_OUT,
             "headers": {"litellm-disable-message-redaction": "true"},
             "path": "/v1/chat/completions",
+            "call_type": "acompletion",
             "added_later": {"litellm_metadata": {"applied_guardrails": ["content-filter"]}},
         },
     }
@@ -1278,6 +1279,7 @@ async def _model_request_log(redacted_by: str) -> Logging:
     body: Final = settings.pop("body", {})
     headers: Final = settings.pop("headers", None)
     path: Final = settings.pop("path", "/v1/responses")
+    call_type: Final = settings.pop("call_type", "aresponses")
     added_later: Final = settings.pop("added_later", {})
     data: Final = await add_litellm_data_to_request(
         data={"model": "gpt-4o-mini", "input": "hi", "litellm_call_id": "model-request", **body},
@@ -1286,7 +1288,7 @@ async def _model_request_log(redacted_by: str) -> Logging:
         proxy_config=ProxyConfig(),
     )
     request_log, _ = function_setup(
-        original_function="aresponses", rules_obj=Rules(), start_time=datetime.now(), **data, **added_later
+        original_function=call_type, rules_obj=Rules(), start_time=datetime.now(), **data, **added_later
     )
     return request_log
 

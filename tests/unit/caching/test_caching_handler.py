@@ -612,6 +612,69 @@ async def test_a_responses_cache_hit_on_a_chat_only_provider_logs_once(monkeypat
     assert logged_cache_hits[1:] == [True], logged_cache_hits
 
 
+def _sent_with_both_metadata_buckets(call: str) -> Callable[..., Awaitable[object]]:
+    buckets: Final = {
+        "metadata": {"spend_logs_metadata": {"source": "metadata"}, "team_id": "metadata-team"},
+        "litellm_metadata": {"spend_logs_metadata": {"source": "litellm_metadata"}, "team_id": "litellm-team"},
+        "caching": True,
+    }
+    if call == "aresponses":
+        return lambda: aresponses(
+            model="openai/gpt-6.3-astra", input="cache hit metadata", mock_response="ok", **buckets
+        )
+    if call == "anthropic_messages":
+        return lambda: litellm.anthropic_messages(
+            model="anthropic/claude-sonnet-5-6",
+            messages=[{"role": "user", "content": "cache hit metadata"}],
+            max_tokens=16,
+            mock_response="ok",
+            **buckets,
+        )
+    return lambda: litellm.acompletion(
+        model="openai/gpt-6.3-astra",
+        messages=[{"role": "user", "content": "cache hit metadata"}],
+        mock_response="ok",
+        **buckets,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "logged_bucket"),
+    [
+        ("aresponses", "litellm_metadata"),
+        ("anthropic_messages", "litellm_metadata"),
+        ("acompletion", "metadata"),
+    ],
+)
+async def test_a_cache_hit_logs_the_same_litellm_metadata_as_the_miss(
+    monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache, call: str, logged_bucket: str
+) -> None:
+    logged: Final[list[tuple[object, object, object]]] = []
+
+    class Recorder(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = TypeAdapter(Mapping[str, object]).validate_python(kwargs["standard_logging_object"])
+            metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(payload["metadata"])
+            logged.append((payload["cache_hit"], metadata["spend_logs_metadata"], metadata["team_id"]))
+
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [Recorder()])
+    send: Final = _sent_with_both_metadata_buckets(call)
+
+    for _ in range(2):
+        await send()
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        await drain_logging_tasks()
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    expected: Final = ({"source": logged_bucket}, f"{logged_bucket.removesuffix('_metadata')}-team")
+    assert logged == [(None, *expected), (True, *expected)], logged
+
+
 @pytest.mark.parametrize(
     "send",
     [

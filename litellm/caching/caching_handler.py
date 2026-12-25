@@ -92,6 +92,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     get_parent_otel_span_from_kwargs,
     json_contains,
+    logged_litellm_metadata,
     require_attributes,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -1748,7 +1749,7 @@ class LLMCachingHandler:
             "logger_fn": kwargs.get("logger_fn", None),
             "acompletion": is_async,
             "api_base": kwargs.get("api_base", ""),
-            "metadata": kwargs.get("metadata", {}),
+            "metadata": logged_litellm_metadata(kwargs, logging_obj.call_type, {}),
             "model_info": kwargs.get("model_info", {}),
             "proxy_server_request": kwargs.get("proxy_server_request", None),
             "stream_response": kwargs.get("stream_response", {}),

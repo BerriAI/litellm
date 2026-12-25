@@ -10267,11 +10267,11 @@ def test_get_standard_logging_metadata_merges_recorded_applied_guardrails():
     assert result["applied_guardrails"] == ["guard-a", "blocker"]
 
 
-def test_function_setup_metadata_takes_precedence_over_litellm_metadata():
+def test_function_setup_litellm_metadata_takes_precedence_over_the_anthropic_metadata_field():
     """
-    Test that when BOTH metadata and litellm_metadata are present (e.g., user sets
-    Anthropic API metadata AND proxy adds litellm_metadata), metadata is used as
-    litellm_params["metadata"] and litellm_metadata is stored separately.
+    When BOTH metadata and litellm_metadata are present on /v1/messages (the caller sets
+    Anthropic's own metadata AND the proxy adds litellm_metadata), litellm_metadata is logged
+    as litellm_params["metadata"], since metadata is the provider's field there.
     """
     import litellm
 
@@ -10297,10 +10297,7 @@ def test_function_setup_metadata_takes_precedence_over_litellm_metadata():
 
     litellm_params = logging_obj.model_call_details.get("litellm_params", {})
 
-    # When both are present, metadata should be the explicit "metadata" dict
-    metadata = litellm_params.get("metadata")
-    assert metadata is not None
-    assert metadata.get("user_id") == "anthropic-user-id"
+    assert litellm_params.get("metadata") == {"user_api_key_hash": "sk-hashed-xyz", "user_api_key_team_id": "team-xyz"}
 
     # litellm_metadata should be preserved separately for merge_litellm_metadata()
     litellm_metadata = litellm_params.get("litellm_metadata")

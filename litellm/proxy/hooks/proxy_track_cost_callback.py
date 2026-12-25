@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Final, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeAlias, cast
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -230,6 +230,22 @@ def _proxy_stamped_metadata(request_data: Mapping[str, object], request_route: s
         else metadata_variable_name_for_request(request_route, request_data)
     )
     return _str_keyed_fields(request_data.get(proxy_bucket))
+
+
+def _failure_row_bucket(
+    request_data: Mapping[str, object], request_route: str | None
+) -> Literal["metadata", "litellm_metadata"]:
+    return "metadata" if request_route is None else metadata_variable_name_for_request(request_route, request_data)
+
+
+def _failure_row_metadata(
+    request_data: Mapping[str, object], request_route: str | None
+) -> dict[str, object]:  # mutable-ok: the failure hook stamps the caller's metadata dict in place
+    if _failure_row_bucket(request_data, request_route) == "litellm_metadata":
+        return dict(_str_keyed_fields(request_data.get("litellm_metadata")))
+    return cast(  # cast-ok: the hook updates the request metadata dictionary in place
+        "dict[str, object]", request_data.get("metadata") or {}
+    )
 
 
 def _proxy_stamped_used_client_oauth_token(
@@ -660,11 +676,12 @@ def _failure_spend_request(
     request_route: str | None,
     billable_entries: tuple[Mapping[str, object], ...],
 ) -> Mapping[str, object]:
+    bucket: Final = _failure_row_bucket(request_data, request_route)
     litellm_metadata: Final = _str_keyed_fields(request_data.get("litellm_metadata"))
     stamped: Final = {
         **{
             k: v
-            for k, v in _str_keyed_fields(request_data.get("metadata")).items()
+            for k, v in _str_keyed_fields(request_data.get(bucket)).items()
             if k not in PROXY_STAMPED_AGENT_METADATA_KEYS
         },
         **_routed_metadata_fallback(request_data),
@@ -681,7 +698,7 @@ def _failure_spend_request(
     params: Final = _str_keyed_fields(request_data.get("litellm_params"))
     params_metadata: Final = _str_keyed_fields(params.get("metadata"))
     existing: Final = {**with_guardrails, **({"tags": params_metadata["tags"]} if params_metadata.get("tags") else {})}
-    held: Final = request_data.get("metadata")
+    held: Final = request_data.get("metadata") if bucket == "metadata" else None
     _apply_failure_metadata(held, existing)
     logging_obj: Final = request_data.get("litellm_logging_obj")
     return {
@@ -963,9 +980,7 @@ class _ProxyDBLogger(CustomLogger):
             include_custom=_bills_all_guardrail_entries_on_failure(),
         )
 
-        existing_metadata: Final = cast(  # cast-ok: the hook updates the request metadata dictionary in place
-            "dict[str, object]", request_view.get("metadata") or {}
-        )
+        existing_metadata: Final = _failure_row_metadata(request_view, request_route)
         _apply_failure_metadata(
             existing_metadata,
             {
