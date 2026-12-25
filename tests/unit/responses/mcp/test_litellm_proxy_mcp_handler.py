@@ -2971,6 +2971,8 @@ UPSTREAM_TOOLS: Final = MappingProxyType(
         "docs_b": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
         "notes": (MCPTool(name="find", description="notes find", inputSchema={"type": "object"}),),
         "clock2": (MCPTool(name="get_time", description="clock2 get_time", inputSchema={"type": "object"}),),
+        "search": (MCPTool(name="web_search", inputSchema={"type": "object"}),),
+        "bsrv": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
     }
 )
 CLOCK_SHOWING_TIME_AS_WEATHER: Final = MCPServer(
@@ -3542,7 +3544,9 @@ async def _shown_and_ran(
             user_api_key_auth=user,
         )
         assert call_tool.await_args is not None
-        routed: Final = manager.get_mcp_server_by_name(call_tool.await_args.kwargs["server_name"])
+        routed: Final = manager.server_for_tool_call(
+            call_tool.await_args.kwargs["server_name"], call_tool.await_args.kwargs["name"]
+        )
     shown: Final = next(tool for tool in tools if tool.name == called)
     assert routed is not None
     return shown.description, (routed.server_id, call_tool.await_args.kwargs["name"])
@@ -3563,6 +3567,29 @@ async def test_a_call_to_a_name_two_servers_list_runs_the_tool_the_model_was_sho
     )
 
     assert ran == {None: ("srv-1", "add"), "notes find": ("srv-8", "find")}[shown]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held", "called", "ran"),
+    [
+        (("srv-10", "srv-11"), "gqK-web_search", ("srv-10", "web_search")),
+        (("srv-10", "srv-11"), "bQz-lookup", ("srv-11", "lookup")),
+        (("srv-11", "srv-3"), "bQz-lookup", ("srv-11", "lookup")),
+    ],
+)
+async def test_a_call_runs_on_the_server_whose_short_prefix_it_was_listed_under(
+    monkeypatch: pytest.MonkeyPatch, held: tuple[str, ...], called: str, ran: tuple[str, str]
+):
+    monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "true")
+    servers: Final = (
+        MCPServer(server_id="srv-10", name="search", alias="search", short_prefix="gqK", transport=MCPTransport.http),
+        MCPServer(server_id="srv-11", name="bsrv", server_name="search", short_prefix="bQz", transport=MCPTransport.http),
+        MCPServer(server_id="srv-3", name="clock", alias="clock", short_prefix="cLk", transport=MCPTransport.http),
+    )
+    _shown, routed = await _shown_and_ran(monkeypatch, _key_holding(*held), (_entry("litellm_proxy"),), servers, called)
+
+    assert routed == ran
 
 
 @pytest.mark.asyncio

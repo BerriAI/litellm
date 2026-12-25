@@ -36,10 +36,13 @@ from litellm.litellm_core_utils.redact_messages import (
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.result_conversion import url_elicitation_as_error_result
 from litellm.proxy.mcp_server.utils import (
+    MCP_TOOL_PREFIX_SEPARATOR,
+    get_server_prefix,
     iter_known_server_prefixes,
     iter_known_tool_name_spellings,
     logging_safe_mcp_headers,
     match_known_tool_name,
+    normalize_server_name,
     split_server_prefix_from_name,
     strip_known_server_prefix,
 )
@@ -172,8 +175,13 @@ def _bare_tool_name(listed_name: str, server: MCPServer | None) -> str:
     return strip_known_server_prefix(resolved_tool_name, server)
 
 
-def _routing_name(server: MCPServer) -> str:
-    """The name ``get_mcp_server_by_name`` resolves back to ``server``, since it matches aliases first."""
+def _routing_name(listed_name: str, server: MCPServer) -> str:
+    """The name a call to ``listed_name`` resolves back to ``server``: the prefix it was listed under, which names one
+    server, else (a display name carries no prefix) the alias first, since get_mcp_server_by_name matches aliases
+    before server names."""
+    prefix: Final = normalize_server_name(get_server_prefix(server))
+    if listed_name.startswith(prefix + MCP_TOOL_PREFIX_SEPARATOR):
+        return prefix
     return server.alias or server.server_name or server.name
 
 
@@ -642,8 +650,12 @@ class LiteLLM_Proxy_MCP_Handler:
         seen_names: Final[set[str]] = set()
         deduplicated_tools: Final[list[MCPTool]] = []
         tool_server_map: Final[dict[str, str]] = {}
+        owners: Final = _aligned_owners(mcp_tools, listed_by)
+        one_server: Final = (
+            len(allowed_mcp_servers) == 1 and len(frozenset(owner.server_id for owner in owners if owner)) <= 1
+        )
 
-        for tool, owner in zip(mcp_tools, _aligned_owners(mcp_tools, listed_by)):
+        for tool, owner in zip(mcp_tools, owners):
             if isinstance(tool, dict):
                 tool_name = tool.get("name")
             else:
@@ -652,10 +664,10 @@ class LiteLLM_Proxy_MCP_Handler:
             if tool_name and tool_name not in seen_names:
                 seen_names.add(tool_name)
                 deduplicated_tools.append(tool)
-                if len(allowed_mcp_servers) == 1:
+                if one_server:
                     tool_server_map[tool_name] = allowed_mcp_servers[0]
                 elif owner is not None:
-                    tool_server_map[tool_name] = _routing_name(owner)
+                    tool_server_map[tool_name] = _routing_name(tool_name, owner)
                 else:
                     _, tool_server_map[tool_name] = split_server_prefix_from_name(tool_name)
 
