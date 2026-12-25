@@ -984,7 +984,7 @@ async fn a_post_call_guarded_adjustment_that_times_out_is_counted_once(
             amount: Number::Int(50),
             ttl: Some(Duration::from_secs(60)),
         },
-        "Window-guarded token adjustment failed".to_owned(),
+        "RateLimitCounter(team)".to_owned(),
     ));
     request.flush_post().await;
 

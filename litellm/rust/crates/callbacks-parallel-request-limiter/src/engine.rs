@@ -1826,21 +1826,22 @@ impl Engine {
                     self.store.guarded_increment_now(&guarded),
                 )
                 .await;
-            let warn = |error| {
-                tracing::warn!(
-                    "Window-guarded token adjustment failed for {}: {}",
-                    python_counter(&increment.counter),
-                    Failure::from(error)
-                );
-            };
             let may_have_applied = match settled {
                 Some(Settled::Applied) => continue,
                 Some(Settled::NotApplied(error)) => {
-                    warn(error);
+                    tracing::warn!(
+                        "Window-guarded token adjustment failed for {}: {}",
+                        python_counter(&increment.counter),
+                        Failure::from(error)
+                    );
                     false
                 }
                 Some(Settled::MayHaveApplied(error)) => {
-                    warn(error);
+                    tracing::warn!(
+                        "Window-guarded token adjustment for {} may have applied in Redis, so it is counted in memory only: {}",
+                        python_counter(&increment.counter),
+                        Failure::from(error)
+                    );
                     true
                 }
                 None => false,

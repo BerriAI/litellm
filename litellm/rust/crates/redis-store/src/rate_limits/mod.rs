@@ -300,7 +300,7 @@ impl RateLimits {
         self: &Arc<Self>,
         request: &RequestRedis,
         increment: GuardedIncrement,
-        failed: String,
+        counter: String,
     ) -> bool {
         let settlement = self.retryable_settlement();
         let Some(declared) =
@@ -326,13 +326,21 @@ impl RateLimits {
             match settled {
                 Settled::Applied => {}
                 Settled::NotApplied(error) => {
-                    crate::failure_log::redis_failure!(&error, failed);
+                    crate::failure_log::redis_failure!(
+                        &error,
+                        format!("Window-guarded token adjustment failed for {counter}")
+                    );
                     if positive {
                         store.increment(&plain).await;
                     }
                 }
                 Settled::MayHaveApplied(error) => {
-                    crate::failure_log::redis_failure!(&error, failed);
+                    crate::failure_log::redis_failure!(
+                        &error,
+                        format!(
+                            "Window-guarded token adjustment for {counter} may have applied in Redis, so it is counted in memory only"
+                        )
+                    );
                     if positive {
                         store.increment_many_local(std::slice::from_ref(&plain));
                     }
