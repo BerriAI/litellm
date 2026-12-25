@@ -1257,10 +1257,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     DefaultTeamSSOParams,
     LiteLLM_UpperboundKeyGenerateParams,
 )
-from litellm.types.proxy.management_endpoints.user_requests import (
-    default_internal_user_params_error,
-    internal_user_budget_duration_error,
-)
+from litellm.types.proxy.management_endpoints.user_requests import default_internal_user_params_error
 from litellm.types.proxy.model_deprecation import (
     DEFAULT_DEPRECATION_WARN_DAYS,
     ModelDeprecationResponse,
@@ -6243,11 +6240,7 @@ def _as_settings_mapping(value: object) -> Mapping[str, SettingsJsonValue]:
 
 def _default_user_budget_settings_error(settings: Mapping[str, object]) -> str | None:
     default_user_params: Final = settings.get("default_internal_user_params")
-    errors: Final = (
-        None if default_user_params is None else default_internal_user_params_error(default_user_params),
-        internal_user_budget_duration_error(settings.get("internal_user_budget_duration")),
-    )
-    return next((error for error in errors if error is not None), None)
+    return None if default_user_params is None else default_internal_user_params_error(default_user_params)
 
 
 _SSO_ENVIRONMENT_VARIABLES: Final = frozenset(SSO_FIELD_ENV_VARS.values())
@@ -7763,7 +7756,13 @@ class ProxyConfig:
                         and (budget_error := default_internal_user_params_error(_UNTYPED_VALUE.validate_python(value)))
                         is not None
                     ):
-                        raise ValueError(budget_error)
+                        if isinstance(value, dict):
+                            raise ValueError(budget_error)
+                        verbose_proxy_logger.error(
+                            "litellm_settings.default_internal_user_params is not an object, so /user/new and SSO "
+                            "sign-in cannot use it. It still applies as before: %s",
+                            budget_error,
+                        )
                     litellm.default_internal_user_params = (
                         (
                             {**value, "max_budget": float(value["max_budget"])}
@@ -7771,7 +7770,7 @@ class ProxyConfig:
                             else value
                         )
                         if isinstance(value, dict)
-                        else None
+                        else value
                     )
                     verbose_proxy_logger.debug(
                         "%s setting litellm.%s=%s%s",
@@ -7780,10 +7779,6 @@ class ProxyConfig:
                         _redact_general_setting_value(key, litellm.default_internal_user_params, is_full_admin=False),
                         reset_color_code,
                     )
-                elif key == "internal_user_budget_duration" and (
-                    duration_error := internal_user_budget_duration_error(_UNTYPED_VALUE.validate_python(value))
-                ):
-                    raise ValueError(duration_error)
                 elif key == "custom_provider_map":
                     from litellm.utils import custom_llm_setup
 

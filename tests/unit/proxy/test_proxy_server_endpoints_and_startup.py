@@ -14121,14 +14121,13 @@ async def test_delete_config_general_settings_emits_deleted_audit_log(monkeypatc
             "Invalid budget_duration 'banana'",
         ),
         ({"default_internal_user_params": "banana"}, "default_internal_user_params: Input should be an object"),
-        ({"internal_user_budget_duration": "banana"}, "internal_user_budget_duration: Invalid budget_duration"),
-        ({"default_internal_user_params": {"budget_duration": "30d"}, "internal_user_budget_duration": "1mo"}, None),
+        ({"default_internal_user_params": {"budget_duration": "30d"}}, None),
         (
             {"default_internal_user_params": {"budget_limits": [{"budget_duration": "1d", "max_budget": 2}]}},
             None,
         ),
     ],
-    ids=["bad-scalar", "bad-window", "not-an-object", "bad-internal-user-duration", "good-scalars", "good-window"],
+    ids=["bad-scalar", "bad-window", "not-an-object", "good-scalar", "good-window"],
 )
 def test_update_config_refuses_a_default_user_budget_that_user_new_refuses(
     _update_config_setup, litellm_settings, expected_error

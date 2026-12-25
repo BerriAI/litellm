@@ -126,14 +126,5 @@ def default_internal_user_params_error(params: object) -> str | None:
     return None
 
 
-def internal_user_budget_duration_error(value: object) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        return "internal_user_budget_duration: Input should be a valid string"
-    error: Final = budget_duration_error(value)
-    return None if error is None else f"internal_user_budget_duration: {error}"
-
-
 class LiteLLM_UserTableWithKeyCount(LiteLLM_UserTable):
     key_count: int = 0
