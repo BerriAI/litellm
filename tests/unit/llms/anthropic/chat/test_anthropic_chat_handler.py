@@ -5912,6 +5912,40 @@ async def test_anthropic_chat_raises_the_gateway_timeout_when_the_guessed_resend
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("resend_failure", [_rate_limited, _server_error], ids=["429", "500"])
+async def test_anthropic_chat_raises_the_resends_own_error_once_a_guessed_resend_has_answered_for_that_host(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    resend_failure: Callable[[], httpx.Response],
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    request: Final = _unsigned_reasoning_request(gateway_base, stream=False)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                _rejection("Invalid Anthropic Messages API request"),
+                httpx.Response(200, json=_DONE_MESSAGE),
+                _rejection("Invalid Anthropic Messages API request"),
+                resend_failure(),
+            ]
+        )
+        answered: Final = await _replies(request, is_async=is_async, stream=False)
+        with pytest.raises((litellm.RateLimitError, litellm.InternalServerError)) as caught:
+            _ = await _replies(request, is_async=is_async, stream=False)
+
+    assert answered[0].choices[0].message.content == "done"
+    assert caught.value.status_code == resend_failure().status_code
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+        ["tool_use"],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_anthropic_chat_raises_the_unreadable_answer_when_the_guessed_resend_answers_200_with_broken_json(
     monkeypatch: pytest.MonkeyPatch, is_async: bool, gateway_base: str
 ) -> None:

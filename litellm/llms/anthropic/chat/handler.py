@@ -450,6 +450,7 @@ class _UnsignedThinkingMemory(Protocol):
 _UNSIGNED_THINKING_MEMORY_SECONDS: Final = 3600
 _ACCEPTS_UNSIGNED_THINKING: Final = "accepts"
 _REJECTS_UNSIGNED_THINKING: Final = "rejects"
+_GUESSED_RESEND_ANSWERED: Final = "guessed resend answered"
 _TARGETS_UNSIGNED_THINKING_SUPPORT: Final[_UnsignedThinkingMemory] = InMemoryCache(
     max_size_in_memory=1000, default_ttl=_UNSIGNED_THINKING_MEMORY_SECONDS
 )
@@ -492,11 +493,18 @@ def _remember_unsigned_thinking_acceptance(
     target: _RequestTarget,
     memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
 ) -> None:
-    if memory.get_cache(target.key) is not None:
+    if memory.get_cache(target.key) not in (None, _GUESSED_RESEND_ANSWERED):
         return
     if messages_without_unsignable_thinking(request.get("messages")) is None:
         return
     memory.set_cache(target.key, _ACCEPTS_UNSIGNED_THINKING)
+
+
+def _remember_guessed_resend_answered(
+    target: _RequestTarget, memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT
+) -> None:
+    if memory.get_cache(target.key) is None:
+        memory.set_cache(target.key, _GUESSED_RESEND_ANSWERED)
 
 
 def _request_the_target_accepts(
@@ -559,6 +567,7 @@ class _RequestRepair:
     request: Mapping[str, object]
     remember_unsigned_thinking_rejection: bool = False
     error_if_resend_fails: AnthropicError | None = None
+    remember_guessed_resend_answered: bool = False
 
 
 def _repaired_request(
@@ -585,7 +594,8 @@ def _repaired_request(
             request=without_unsigned_thinking,
             remember_unsigned_thinking_rejection=is_anthropic_invalid_thinking_signature_error(error_text),
         )
-    if memory.get_cache(target.key) == _ACCEPTS_UNSIGNED_THINKING:
+    remembered: Final = memory.get_cache(target.key)
+    if remembered == _ACCEPTS_UNSIGNED_THINKING:
         return None
     verbose_logger.warning(
         "%s at %s answered %s to a request carrying unsigned thinking blocks, so LiteLLM resent it once without "
@@ -594,7 +604,11 @@ def _repaired_request(
         urlparse(target.api_base).hostname,
         error.status_code,
     )
-    return _RequestRepair(request=without_unsigned_thinking, error_if_resend_fails=error)
+    return _RequestRepair(
+        request=without_unsigned_thinking,
+        error_if_resend_fails=None if remembered == _GUESSED_RESEND_ANSWERED else error,
+        remember_guessed_resend_answered=True,
+    )
 
 
 _MAX_REQUEST_REPAIRS: Final = 3
@@ -646,6 +660,8 @@ def _send_repairing_rejected_requests(
         )
         if repair.remember_unsigned_thinking_rejection:
             _remember_unsigned_thinking_rejection(target)
+        if repair.remember_guessed_resend_answered:
+            _remember_guessed_resend_answered(target)
         return repaired_response
     _remember_unsigned_thinking_acceptance(request, target)
     return response
@@ -677,6 +693,8 @@ async def _asend_repairing_rejected_requests(
         )
         if repair.remember_unsigned_thinking_rejection:
             _remember_unsigned_thinking_rejection(target)
+        if repair.remember_guessed_resend_answered:
+            _remember_guessed_resend_answered(target)
         return repaired_response
     _remember_unsigned_thinking_acceptance(request, target)
     return response
