@@ -5246,6 +5246,15 @@ def test_a_max_request_size_mb_left_unresolved_by_a_config_reload_still_applies_
     assert response.status_code == 413, response.text
 
 
+@pytest.mark.parametrize(("stored_limit", "limit"), [("0", 0), ("-1", -1), ("-inf", float("-inf")), ("2.5", 2.5)])
+def test_a_zero_negative_or_fractional_max_request_size_mb_reaches_the_size_checks_unchanged(
+    stored_limit: str, limit: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"max_request_size_mb": stored_limit})
+
+    assert litellm.proxy.proxy_server.configured_max_request_size_mb() == limit
+
+
 def test_a_quoted_max_request_size_mb_still_refuses_a_larger_request_body(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"max_request_size_mb": "1"})
     monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
