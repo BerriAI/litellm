@@ -1189,12 +1189,8 @@ _STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECT
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
 
 
-def stream_usage_settings_for_client(general_settings: Mapping[str, object], user_agent: str) -> Mapping[str, object]:
-    """Mistral's API reports usage on every stream unasked, so its SDKs never send stream_options and Mistral Vibe
-    fails a turn that streams no usage"""
-    if general_settings.get("always_include_stream_usage") is False or not is_mistral_sdk_user_agent(user_agent):
-        return general_settings
-    return {**general_settings, "always_include_stream_usage": True}
+def _chat_without_stream_options(data: Mapping[str, object], route_type: str) -> bool:
+    return route_type == CallTypes.acompletion.value and "stream_options" not in data
 
 
 def stream_usage_tracking_updates(
@@ -1202,12 +1198,16 @@ def stream_usage_tracking_updates(
     general_settings: Mapping[str, object],
     route_type: str,
     supports_stream_options: Callable[[], bool],
+    *,
+    client_expects_usage_unasked: bool = False,
 ) -> Mapping[str, object]:
     scrub: Final = {flag: False for flag in _STREAM_USAGE_FLAGS if flag in data}
     if data.get("stream", False) is not True:
         return scrub
     always_include: Final = general_settings.get("always_include_stream_usage")
     stream_options: Final = data.get("stream_options")
+    if client_expects_usage_unasked and always_include is not False and _chat_without_stream_options(data, route_type):
+        return {**scrub, "stream_options": {"include_usage": True}, STREAM_USAGE_INJECTED_FIELD: True}
     if always_include is True:
         if "stream_options" not in data:
             return {**scrub, "stream_options": {"include_usage": True}, STREAM_USAGE_INJECTED_FIELD: True}
@@ -4155,15 +4155,14 @@ class ProxyBaseLLMRequestProcessing:
         self.data.update(
             stream_usage_tracking_updates(
                 data=self.data,
-                general_settings=stream_usage_settings_for_client(
-                    general_settings, request.headers.get("user-agent", "")
-                ),
+                general_settings=general_settings,
                 route_type=route_type,
                 supports_stream_options=lambda: model_deployments_support_stream_options(
                     model=self.data.get("model"),
                     llm_router=llm_router,
                     team_id=user_api_key_dict.team_id,
                 ),
+                client_expects_usage_unasked=is_mistral_sdk_user_agent(request.headers.get("user-agent", "")),
             )
         )
         ### CALL HOOKS ### - modify/reject incoming data before calling the model

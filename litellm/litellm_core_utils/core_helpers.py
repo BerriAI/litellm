@@ -77,7 +77,9 @@ def is_opencode_user_agent(user_agent: str) -> bool:
 
 
 def is_mistral_sdk_user_agent(user_agent: str) -> bool:
-    """Mistral's SDKs send `mistral-client-<language>/<version>`, and Mistral Vibe `mistral-client-python/Mistral-Vibe/<version>`"""
+    """Mistral's SDKs send `mistral-client-<language>/<version>`, and Mistral Vibe `mistral-client-python/Mistral-Vibe/<version>`.
+    Mistral's API puts usage on every stream's finish chunk without stream_options, so these clients never ask for it
+    """
     return user_agent.startswith("mistral-client-")
 
 

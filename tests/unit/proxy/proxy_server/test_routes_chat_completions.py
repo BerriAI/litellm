@@ -126,31 +126,72 @@ def test_an_azure_chat_stream_cut_answers_the_client_with_the_error_line_alone(c
     assert done == "data: [DONE]"
 
 
-@pytest.mark.parametrize(
-    ("user_agent", "general_settings", "streams_usage"),
-    [
-        ("mistral-client-python/Mistral-Vibe/3.2.9", {}, True),
-        ("mistral-client-python/3.5.0", {}, True),
-        ("mistral-client-typescript/4.3.0", {}, True),
-        ("mistral-client-python/Mistral-Vibe/3.2.9", {"always_include_stream_usage": False}, False),
-        ("OpenAI/Python 2.8.1", {}, False),
-    ],
-    ids=["vibe", "python-sdk", "typescript-sdk", "vibe-admin-turned-usage-off", "openai-sdk"],
-)
-def test_a_mistral_sdk_client_gets_stream_usage_without_asking_for_it(
-    client, auth_as, mistral_stream, monkeypatch, user_agent, general_settings, streams_usage
-):
-    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
-    payload = {"model": "mistral-large-4-0", "messages": [{"role": "user", "content": "ping"}], "stream": True}
+def _streamed_chunks(client, auth_as, model: str, user_agent: str, **request: object) -> list[dict[str, object]]:
+    payload = {"model": model, "messages": [{"role": "user", "content": "ping"}], "stream": True, **request}
     with auth_as():
         response = client.post("/v1/chat/completions", json=payload, headers={"user-agent": user_agent})
     *chunks, done = response.text.removesuffix("\n\n").split("\n\n")
-    usages = [usage for chunk in chunks if (usage := json.loads(chunk.removeprefix("data: ")).get("usage"))]
     assert response.status_code == 200
     assert done == "data: [DONE]"
-    assert [{key: usage[key] for key in MISTRAL_STREAM_USAGE} for usage in usages] == (
-        [MISTRAL_STREAM_USAGE] if streams_usage else []
+    return [json.loads(chunk.removeprefix("data: ")) for chunk in chunks]
+
+
+def _usage_by_finish_reason(chunks: list[dict[str, object]]) -> list[tuple[object, dict[str, object]]]:
+    return [
+        (chunk["choices"][0]["finish_reason"] if chunk["choices"] else None, {key: usage[key] for key in MISTRAL_STREAM_USAGE})
+        for chunk in chunks
+        if (usage := chunk.get("usage"))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "user_agent", "general_settings", "usage"),
+    [
+        ("mistral-large-4-0", "mistral-client-python/Mistral-Vibe/3.2.9", {}, [("stop", MISTRAL_STREAM_USAGE)]),
+        ("mistral-large-4-0", "mistral-client-python/3.5.0", {}, [("stop", MISTRAL_STREAM_USAGE)]),
+        ("mistral-large-4-0", "mistral-client-typescript/4.3.0", {}, [("stop", MISTRAL_STREAM_USAGE)]),
+        ("gpt-5.4-mini", "mistral-client-python/Mistral-Vibe/3.2.9", {}, [("stop", MISTRAL_STREAM_USAGE)]),
+        ("mistral-large-4-0", "mistral-client-python/Mistral-Vibe/3.2.9", {"always_include_stream_usage": False}, []),
+        ("gpt-5.4-mini", "mistral-client-python/Mistral-Vibe/3.2.9", {"always_include_stream_usage": False}, []),
+        ("mistral-large-4-0", "OpenAI/Python 2.8.1", {}, []),
+        ("gpt-5.4-mini", "OpenAI/Python 2.8.1", {}, []),
+    ],
+    ids=[
+        "vibe-mistral",
+        "python-sdk-mistral",
+        "typescript-sdk-mistral",
+        "vibe-azure",
+        "vibe-mistral-admin-turned-usage-off",
+        "vibe-azure-admin-turned-usage-off",
+        "openai-sdk-mistral",
+        "openai-sdk-azure",
+    ],
+)
+def test_a_mistral_sdk_client_gets_usage_on_the_finish_chunk_without_asking_for_it(
+    client, auth_as, mistral_and_azure_streams, monkeypatch, model, user_agent, general_settings, usage
+):
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+
+    chunks = _streamed_chunks(client, auth_as, model, user_agent)
+
+    assert _usage_by_finish_reason(chunks) == usage
+    assert all(chunk["choices"] for chunk in chunks)
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+def test_a_mistral_sdk_client_turning_usage_off_still_has_the_provider_count_it(
+    client, auth_as, mistral_and_azure_streams
+):
+    chunks = _streamed_chunks(
+        client,
+        auth_as,
+        "gpt-5.4-mini",
+        "mistral-client-python/3.5.0",
+        stream_options={"include_usage": False},
     )
+
+    assert _usage_by_finish_reason(chunks) == []
+    assert [request["stream_options"] for request in mistral_and_azure_streams] == [{"include_usage": True}]
 
 
 @pytest.mark.parametrize("path", _CHAT_PATHS)

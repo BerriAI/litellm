@@ -665,11 +665,22 @@ def azure_stream_cut(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRout
         monkeypatch.setattr(proxy_server, name, value)
 
 
+
 MISTRAL_STREAM_USAGE: Final = {"prompt_tokens": 22, "completion_tokens": 18, "total_tokens": 40}
 
 
+def _sse_chunk(model: str, choices: list[dict[str, object]], **extra: object) -> str:
+    import json
+
+    body: Final = {"id": "stream", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": choices}
+    return f"data: {json.dumps({**body, **extra})}\n\n"
+
+
 @pytest.fixture
-def mistral_stream(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
+def mistral_and_azure_streams(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> list[dict[str, object]]:
+    """A Mistral deployment that streams usage on its finish chunk unasked, as api.mistral.ai does, and an Azure one
+    that opens with a choiceless content filter chunk and streams usage only when asked. Returns the Azure request
+    bodies the proxy sent."""
     import json
 
     import httpx
@@ -678,30 +689,52 @@ def mistral_stream(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     from litellm import Router
     from litellm.proxy import proxy_server
 
-    def _chunk(choice: dict[str, object], **extra: object) -> str:
-        body: Final = {
-            "id": "mistral-stream",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": "mistral-large-4-0",
-            "choices": [{"index": 0, **choice}],
-            **extra,
-        }
-        return f"data: {json.dumps(body)}\n\n"
-
-    api_base: Final = "https://mistral.example/v1"
-    respx_mock.post(f"{api_base}/chat/completions").mock(
+    mistral_base: Final = "https://mistral.example/v1"
+    respx_mock.post(f"{mistral_base}/chat/completions").mock(
         return_value=httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
             content="".join(
                 (
-                    _chunk({"delta": {"role": "assistant", "content": "pong"}, "finish_reason": None}),
-                    _chunk({"delta": {"content": ""}, "finish_reason": "stop"}, usage=MISTRAL_STREAM_USAGE),
+                    _sse_chunk(
+                        "mistral-large-4-0",
+                        [{"index": 0, "delta": {"role": "assistant", "content": "pong"}, "finish_reason": None}],
+                    ),
+                    _sse_chunk(
+                        "mistral-large-4-0",
+                        [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}],
+                        usage=MISTRAL_STREAM_USAGE,
+                    ),
                     "data: [DONE]\n\n",
                 )
             ),
         )
+    )
+    azure_requests: Final[list[dict[str, object]]] = []  # mutable-ok: the fixture records each upstream request
+
+    def _azure_stream(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        azure_requests.append(body)
+        asked_for_usage: Final = (body.get("stream_options") or {}).get("include_usage") is True
+        chunks: Final = (
+            _sse_chunk(
+                "",
+                [],
+                prompt_filter_results=[{"prompt_index": 0, "content_filter_results": {"hate": {"filtered": False}}}],
+            ),
+            _sse_chunk(
+                "gpt-5.4-mini",
+                [{"index": 0, "delta": {"role": "assistant", "content": "pong"}, "finish_reason": None}],
+            ),
+            _sse_chunk("gpt-5.4-mini", [{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+            *((_sse_chunk("gpt-5.4-mini", [], usage=MISTRAL_STREAM_USAGE),) if asked_for_usage else ()),
+            "data: [DONE]\n\n",
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(chunks))
+
+    azure_base: Final = "https://streams.openai.azure.example"
+    respx_mock.post(url__regex=rf"^{azure_base}/openai/deployments/[^/]+/chat/completions").mock(
+        side_effect=_azure_stream
     )
     router: Final = Router(
         model_list=[
@@ -709,11 +742,21 @@ def mistral_stream(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
                 "model_name": "mistral-large-4-0",
                 "litellm_params": {
                     "model": "mistral/mistral-large-4-0",
-                    "api_base": api_base,
+                    "api_base": mistral_base,
                     "api_key": "mistral-key",
                     "max_retries": 0,
                 },
-            }
+            },
+            {
+                "model_name": "gpt-5.4-mini",
+                "litellm_params": {
+                    "model": "azure/gpt-5.4-mini",
+                    "api_base": azure_base,
+                    "api_key": "azure-key",
+                    "api_version": "2024-10-21",
+                    "max_retries": 0,
+                },
+            },
         ],
         num_retries=0,
     )
@@ -726,3 +769,4 @@ def mistral_stream(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
         ("user_model", None),
     ):
         monkeypatch.setattr(proxy_server, name, value)
+    return azure_requests
