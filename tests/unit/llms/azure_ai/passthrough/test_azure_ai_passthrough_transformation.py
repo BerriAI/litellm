@@ -10,7 +10,7 @@ import pytest
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.azure_ai.passthrough.transformation import AzureAIPassthroughConfig
+from litellm.llms.azure_ai.passthrough.transformation import AzureAIPassthroughConfig, foundry_relay_admission
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import EmbeddingResponse, ImageResponse, LlmProviders, ModelResponse
@@ -777,3 +777,48 @@ async def test_streaming_responses_relay_flush_reaches_the_success_callbacks_wit
 
     assert probe.logged_call_type == "allm_passthrough_route"
     assert probe.logged_cost == pytest.approx(1000 * info["input_cost_per_token"] + 100 * info["output_cost_per_token"])
+
+
+_IMAGE: Final = "data:image/png;base64,iVBORw0KGgo="
+_MIXED_INPUT: Final = {"content": [{"type": "text", "text": "a cat"}, {"type": "image_url", "image_url": {"url": _IMAGE}}]}
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize(
+    ("body", "admitted"),
+    [
+        pytest.param(
+            {"model": "Cohere-Embed-V5-Pro", "texts": ["hello", "world"], "input_type": "search_document"},
+            {"input": ["hello", "world"], "input_type": "search_document"},
+            id="texts",
+        ),
+        pytest.param({"images": [_IMAGE], "input_type": "image"}, {"input": [_IMAGE], "input_type": "image"}, id="images"),
+        pytest.param(
+            {"inputs": [_MIXED_INPUT], "input_type": "search_document", "max_tokens": 512},
+            {"input": [_MIXED_INPUT], "input_type": "search_document"},
+            id="inputs",
+        ),
+        pytest.param({"texts": "hello"}, {"input": []}, id="texts that are not a list"),
+    ],
+)
+def test_cohere_embed_relay_is_admitted_as_an_embedding_of_its_texts_images_and_inputs(
+    version: str, body: Mapping[str, object], admitted: Mapping[str, object]
+) -> None:
+    admission: Final = foundry_relay_admission(f"cohere-embed/providers/cohere/{version}/embed", body)
+
+    assert admission.call_type == "aembedding"
+    assert dict(admission.request) == admitted
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "body"),
+    [
+        ("cohere-rerank/providers/cohere/v2/rerank", {"query": "q", "documents": ["a"]}),
+        ("openai/deployments/gpt/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+    ],
+)
+def test_other_foundry_relays_are_admitted_with_their_body_unchanged(endpoint: str, body: Mapping[str, object]) -> None:
+    admission: Final = foundry_relay_admission(endpoint, body)
+
+    assert admission.call_type == "allm_passthrough_route"
+    assert admission.request is body

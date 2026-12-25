@@ -1939,3 +1939,185 @@ def test_router_model_passthrough_metadata_keeps_non_object_spend_logs_metadata_
     )
 
     assert get_passthrough_router_request_metadata(caller, request)["spend_logs_metadata"] == expected
+
+
+_FOUNDRY_BASE: Final = "https://relay-limits.services.ai.azure.com"
+_COHERE_EMBED_BODY: Final = {
+    "model": "Cohere-Embed-V5-Pro",
+    "texts": ["The quick brown fox jumps over the lazy dog near the river bank. " * 26],
+    "input_type": "search_document",
+    "embedding_types": ["float"],
+}
+_COHERE_EMBED_ANSWER: Final = {
+    "id": "embed-1",
+    "embeddings": {"float": [[0.1, 0.2]]},
+    "texts": _COHERE_EMBED_BODY["texts"],
+    "meta": {"billed_units": {"input_tokens": 365}},
+}
+
+
+def _cohere_embed_deployment(model_group: str, **limits: int) -> Mapping[str, object]:
+    return {
+        "model_name": model_group,
+        "litellm_params": {
+            "model": "azure_ai/Cohere-Embed-V5-Pro",
+            "api_base": _FOUNDRY_BASE,
+            "api_key": "relay-limits-foundry-key",
+            **limits,
+        },
+    }
+
+
+def _relay_limited_proxy(monkeypatch: pytest.MonkeyPatch, *extra_groups: Mapping[str, object]) -> Router:
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=proxy_server.user_api_key_cache)
+    proxy_logging._add_proxy_hooks()  # pyright: ignore[reportPrivateUsage]  # the startup registration of the rate limiter
+    router: Final = Router(
+        model_list=[_cohere_embed_deployment("cohere-embed"), *extra_groups],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    return router
+
+
+async def _relay_cohere_embed(caller: UserAPIKeyAuth, model_group: str = "cohere-embed") -> object:
+    from fastapi import Response
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import azure_proxy_route
+
+    relay: Final = f"{model_group}/providers/cohere/v2/embed"
+    body: Final = json.dumps(_COHERE_EMBED_BODY).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/azure_ai/{relay}",
+        "raw_path": f"/azure_ai/{relay}".encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return await azure_proxy_route(
+        endpoint=relay, request=Request(scope, receive), fastapi_response=Response(), user_api_key_dict=caller
+    )
+
+
+def _relay_caller(**limits: int) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key=hash_token(f"relay-limits-{uuid4()}"), **limits)  # pyright: ignore[reportArgumentType]  # pydantic fields by keyword
+
+
+@pytest.mark.asyncio
+async def test_router_model_relay_refuses_a_cohere_embed_that_does_not_fit_the_key_tpm_limit(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    _relay_limited_proxy(monkeypatch)
+    upstream: Final = respx_mock.post(url__startswith=f"{_FOUNDRY_BASE}/providers/cohere/v2/embed").mock(
+        return_value=httpx.Response(200, json=_COHERE_EMBED_ANSWER)
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await asyncio.create_task(_relay_cohere_embed(_relay_caller(tpm_limit=20)))
+
+    assert refused.value.status_code == 429
+    assert "Limit type: tokens" in str(refused.value.detail)
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_router_model_relay_counts_each_call_against_the_key_rpm_limit(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    _relay_limited_proxy(monkeypatch)
+    upstream: Final = respx_mock.post(url__startswith=f"{_FOUNDRY_BASE}/providers/cohere/v2/embed").mock(
+        return_value=httpx.Response(200, json=_COHERE_EMBED_ANSWER)
+    )
+    caller: Final = _relay_caller(rpm_limit=1)
+
+    first: Final = await asyncio.create_task(_relay_cohere_embed(caller))
+    with pytest.raises(HTTPException) as refused:
+        await asyncio.create_task(_relay_cohere_embed(caller))
+
+    assert getattr(first, "status_code", None) == 200
+    assert refused.value.status_code == 429
+    assert "Limit type: requests" in str(refused.value.detail)
+    assert upstream.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_router_model_relay_settles_its_reservation_to_the_billed_tokens(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import estimate_tokens_for_request
+
+    _relay_limited_proxy(monkeypatch)
+    respx_mock.post(url__startswith=f"{_FOUNDRY_BASE}/providers/cohere/v2/embed").mock(
+        return_value=httpx.Response(200, json=_COHERE_EMBED_ANSWER)
+    )
+    reserved: Final = estimate_tokens_for_request(
+        {"model": "cohere-embed", "input": _COHERE_EMBED_BODY["texts"], "input_type": "search_document"},
+        call_type="aembedding",
+    )
+    billed: Final = _COHERE_EMBED_ANSWER["meta"]["billed_units"]["input_tokens"]
+    caller: Final = _relay_caller(tpm_limit=billed + reserved)
+
+    first: Final = await asyncio.create_task(_relay_cohere_embed(caller))
+    await GLOBAL_LOGGING_WORKER.flush()
+    second: Final = await asyncio.create_task(_relay_cohere_embed(caller))
+
+    assert reserved > billed, "the second call fits only once the first is settled from its estimate to its bill"
+    assert [getattr(first, "status_code", None), getattr(second, "status_code", None)] == [200, 200]
+
+
+@pytest.mark.asyncio
+async def test_router_model_relay_lets_a_key_with_one_parallel_slot_send_calls_one_after_another(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _relay_limited_proxy(monkeypatch)
+    respx_mock.post(url__startswith=f"{_FOUNDRY_BASE}/providers/cohere/v2/embed").mock(
+        return_value=httpx.Response(200, json=_COHERE_EMBED_ANSWER)
+    )
+    caller: Final = _relay_caller(max_parallel_requests=1)
+
+    statuses: Final = [
+        getattr(await asyncio.create_task(_relay_cohere_embed(caller)), "status_code", None) for _ in range(3)
+    ]
+
+    assert statuses == [200, 200, 200]
+
+
+@pytest.mark.asyncio
+async def test_router_model_relay_gives_back_the_parallel_slot_of_a_call_the_router_refused(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+    _relay_limited_proxy(monkeypatch, _cohere_embed_deployment("cohere-embed-capped", rpm=1))
+    respx_mock.post(url__startswith=f"{_FOUNDRY_BASE}/providers/cohere/v2/embed").mock(
+        return_value=httpx.Response(200, json=_COHERE_EMBED_ANSWER)
+    )
+    caller: Final = _relay_caller(max_parallel_requests=1)
+
+    capped: Final = await asyncio.create_task(_relay_cohere_embed(caller, "cohere-embed-capped"))
+    with pytest.raises(litellm.RateLimitError) as refused:
+        await asyncio.create_task(_relay_cohere_embed(caller, "cohere-embed-capped"))
+    answered: Final = await asyncio.create_task(_relay_cohere_embed(caller))
+
+    assert getattr(capped, "status_code", None) == 200
+    assert not isinstance(refused.value, ProxyRateLimitError), "the router, not the key's limit, refuses the second call"
+    assert getattr(answered, "status_code", None) == 200

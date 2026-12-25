@@ -17,9 +17,12 @@ from litellm.llms.azure_ai.common_utils import (
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.passthrough.transformation import (
     BasePassthroughConfig,
+    RelayAdmission,
     RelayShape,
+    default_relay_admission,
     logged_relay_shape,
     model_group_from,
+    relay_admission,
     relayed_body,
     strip_leading_model_segment,
 )
@@ -27,6 +30,7 @@ from litellm.llms.cohere.embed.transformation import (
     CohereEmbeddingRowShape,
     CohereImageTokenBilling,
     cohere_embedding_response,
+    embedding_request_from_cohere,
 )
 from litellm.rust_bridge.ocr.entrypoints import NATIVE_OCR_PASSTHROUGH_RESPONSE, NativeOcrPassthroughResponse
 from litellm.types.llms.openai import AllMessageValues
@@ -113,9 +117,18 @@ def cohere_embed_relay_response(body: Mapping[str, object]) -> EmbeddingResponse
 FOUNDRY_RELAY_SHAPES: Final = (
     RelayShape("/rerank", CallTypes.arerank, RerankResponse.model_validate),
     RelayShape("/providers/blackforestlabs/v1/flux-2-pro", CallTypes.aimage_generation, ImageResponse.model_validate),
-    RelayShape("/providers/cohere/v1/embed", CallTypes.aembedding, cohere_embed_relay_response),
-    RelayShape("/providers/cohere/v2/embed", CallTypes.aembedding, cohere_embed_relay_response),
+    RelayShape(
+        "/providers/cohere/v1/embed", CallTypes.aembedding, cohere_embed_relay_response, embedding_request_from_cohere
+    ),
+    RelayShape(
+        "/providers/cohere/v2/embed", CallTypes.aembedding, cohere_embed_relay_response, embedding_request_from_cohere
+    ),
 )
+
+
+def foundry_relay_admission(endpoint: str, request_data: Mapping[str, object]) -> RelayAdmission:
+    admission: Final = relay_admission(FOUNDRY_RELAY_SHAPES, endpoint, request_data)
+    return admission if admission is not None else default_relay_admission(request_data)
 
 
 class AzureAIPassthroughConfig(AzureFoundryModelInfo, BasePassthroughConfig):

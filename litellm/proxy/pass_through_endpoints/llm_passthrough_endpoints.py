@@ -87,6 +87,8 @@ from litellm.llms.azure.passthrough.transformation import (
     foreign_azure_deployment,
     is_azure_body_model_inference_endpoint,
 )
+from litellm.llms.azure_ai.passthrough.transformation import foundry_relay_admission
+from litellm.llms.base_llm.passthrough.transformation import RelayAdmission, default_relay_admission
 from litellm.llms.bedrock.passthrough.transformation import is_bedrock_streaming_endpoint
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.deepgram.common_utils import (
@@ -145,6 +147,7 @@ from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     model_deployments_support_stream_options,
     open_sse_before_first_byte,
+    release_pre_call_hold,
     resolve_litellm_call_id,
 )
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
@@ -2821,9 +2824,9 @@ def _is_bedrock_agent_runtime_route(endpoint: str) -> bool:
 
 
 def _is_bedrock_agent_runtime_passthrough_disabled() -> bool:
-    from litellm.proxy.proxy_server import general_settings
+    from litellm.proxy.proxy_server import general_settings_view
 
-    setting: Final = general_settings.get("disable_bedrock_agent_runtime_passthrough")
+    setting: Final = general_settings_view().get("disable_bedrock_agent_runtime_passthrough")
     if isinstance(setting, str):
         return str_to_bool(setting) is True
     return setting is True
@@ -2939,12 +2942,17 @@ def is_azure_ai_search_service_level_index_create(method: str, endpoint: str) ->
     return path == "indexes" or path.endswith("/indexes")
 
 
-async def _relay_upstream_bytes(upstream: AsyncGenerator[bytes, bytes]) -> AsyncGenerator[bytes, None]:
+async def _relay_upstream_bytes(
+    upstream: AsyncGenerator[bytes, bytes], release: Callable[[], Awaitable[None]]
+) -> AsyncGenerator[bytes, None]:
     try:
         async for chunk in upstream:
             yield chunk
     finally:
-        await upstream.aclose()
+        try:
+            await upstream.aclose()
+        finally:
+            await release()
 
 
 async def _relay_response_bytes(upstream: httpx.Response) -> AsyncGenerator[bytes, None]:
@@ -2961,6 +2969,13 @@ async def _relay_upstream_response(upstream: httpx.Response) -> Response:
         status_code=upstream.status_code,
         headers=HttpPassThroughEndpointHelpers.get_response_headers(headers=upstream.headers, custom_headers=None),
     )
+
+
+async def _relayed_then_released(upstream: httpx.Response, release: Callable[[], Awaitable[None]]) -> Response:
+    try:
+        return await _relay_upstream_response(upstream)
+    finally:
+        await release()
 
 
 async def _relay_azure_router_model(
@@ -2989,7 +3004,32 @@ async def _relay_azure_router_model(
         request_body=request_body,
         is_streaming_request=is_streaming_request,
         user_api_key_dict=user_api_key_dict,
+        admission=foundry_relay_admission(endpoint, request_body),
     )
+
+
+async def _admit_relay_call(
+    admission: RelayAdmission,
+    model: str,
+    litellm_metadata: Mapping[str, object],
+    litellm_call_id: str,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> Mapping[str, object]:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    admitted_request: Final[dict[str, object]] = {  # mutable-ok: the proxy's pre-call hooks take the request dict
+        **admission.request,
+        "model": model,
+        "litellm_call_id": litellm_call_id,
+        "metadata": dict(litellm_metadata),
+    }
+    await proxy_logging_obj.pre_call_hook(
+        user_api_key_dict=user_api_key_dict,
+        data=admitted_request,
+        call_type=admission.call_type,
+        skip_guardrails=True,
+    )
+    return admitted_request
 
 
 async def _relay_router_model(
@@ -3000,9 +3040,17 @@ async def _relay_router_model(
     request_body: Mapping[str, object],
     is_streaming_request: bool,
     user_api_key_dict: UserAPIKeyAuth,
+    admission: RelayAdmission,
 ) -> Response:
     from litellm.proxy.litellm_pre_call_utils import passthrough_request_headers
+    from litellm.proxy.proxy_server import proxy_logging_obj
 
+    litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
+    litellm_metadata: Final = get_passthrough_router_request_metadata(user_api_key_dict, request)
+    admitted_request: Final = await _admit_relay_call(
+        admission, model, litellm_metadata, litellm_call_id, user_api_key_dict
+    )
+    release_slot: Final = partial(proxy_logging_obj.arelease_max_parallel_requests, user_api_key_dict)
     try:
         result: Final = _DECODED_JSON.validate_python(
             await llm_router.allm_passthrough_route(
@@ -3021,12 +3069,14 @@ async def _relay_router_model(
                 params=None,
                 headers=None,
                 cookies=None,
-                litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
+                litellm_metadata=litellm_metadata,
+                litellm_call_id=litellm_call_id,
             )
         )
     except httpx.HTTPStatusError as upstream_error:
         return await _relay_upstream_response(upstream_error.response)
     except Exception as error:
+        await release_pre_call_hold(proxy_logging_obj, admitted_request, error, user_api_key_dict)
         rejection: Final = entra_rejection_in(error)
         if rejection is None:
             raise
@@ -3038,13 +3088,13 @@ async def _relay_router_model(
         ) from error
 
     if not is_streaming_request:
-        return await _relay_upstream_response(cast(httpx.Response, result))
+        return await _relayed_then_released(cast(httpx.Response, result), release_slot)
 
     if inspect.isasyncgen(result):
         sse_headers: Final = {"content-type": "text/event-stream"}
         return StreamingResponse(
             content=wrap_passthrough_sse_bytes_with_keepalive_pings(
-                stream=_relay_upstream_bytes(result),
+                stream=_relay_upstream_bytes(result, release_slot),
                 ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
                 upstream_headers=sse_headers,
             ),
@@ -3055,7 +3105,7 @@ async def _relay_router_model(
     upstream_stream: Final = cast(AsyncPassthroughStreamingResponse, result)
     return StreamingResponse(
         content=wrap_passthrough_sse_bytes_with_keepalive_pings(
-            stream=_relay_upstream_bytes(upstream_stream),
+            stream=_relay_upstream_bytes(upstream_stream, release_slot),
             ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
             upstream_headers=upstream_stream.headers,
         ),
@@ -3122,6 +3172,7 @@ async def relay_nvidia_nim_request(
             request_body=request_body,
             is_streaming_request=is_streaming_request,
             user_api_key_dict=user_api_key_dict,
+            admission=default_relay_admission(request_body),
         ),
         ping_interval_seconds=(litellm.sse_keepalive_ping_interval_seconds if is_streaming_request else None),
     )
