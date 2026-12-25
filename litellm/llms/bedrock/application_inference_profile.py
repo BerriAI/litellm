@@ -65,7 +65,7 @@ _GEOGRAPHY_BY_REGION_PREFIX: Final = (
 )
 _ASIA_PACIFIC_GEOGRAPHIES: Final = (
     ("jp", frozenset({"ap-northeast-1", "ap-northeast-3"})),
-    ("au", frozenset({"ap-southeast-2", "ap-southeast-4"})),
+    ("au", frozenset({"ap-southeast-2", "ap-southeast-4", "ap-southeast-6"})),
     ("in", frozenset({"ap-south-1", "ap-south-2"})),
 )
 _LOOKUP_TIMEOUTS: Final = httpx.Timeout(PROFILE_LOOKUP_TIMEOUT, connect=PROFILE_LOOKUP_CONNECT_TIMEOUT)

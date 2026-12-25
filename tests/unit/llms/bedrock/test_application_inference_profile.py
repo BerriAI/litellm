@@ -545,6 +545,7 @@ def _control_plane_listing(*regions: str) -> Callable[[httpx.Request], httpx.Res
         pytest.param("us-gov-west-1", ("us-gov-east-1", "us-gov-west-1"), "us-gov", id="copy_of_us_gov"),
         pytest.param("ap-northeast-1", ("ap-northeast-1", "ap-northeast-3"), "jp", id="copy_of_jp"),
         pytest.param("ap-southeast-2", ("ap-southeast-2", "ap-southeast-4"), "au", id="copy_of_au"),
+        pytest.param("ap-southeast-6", ("ap-southeast-2", "ap-southeast-4", "ap-southeast-6"), "au", id="au_copy_in_nz"),
         pytest.param("ap-south-1", ("ap-south-1", "ap-south-2"), "in", id="copy_of_in"),
         pytest.param("ap-northeast-1", ("ap-northeast-1", "ap-south-1", "ap-southeast-1"), "apac", id="copy_of_apac"),
         pytest.param("us-east-1", ("us-east-1", "eu-west-1", "us-west-2"), None, id="regions_in_two_geographies"),
