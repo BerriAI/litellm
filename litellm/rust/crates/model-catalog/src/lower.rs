@@ -111,10 +111,13 @@ impl EntryWire {
 }
 
 fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
-    wire.tier_rows
-        .iter()
-        .flatten()
-        .any(|row| row.range.is_some() && row.prices.iter().any(|price| price.flat.meter == *meter))
+    wire.tier_rows.iter().flatten().any(|row| {
+        row.range.is_some()
+            && row
+                .prices
+                .iter()
+                .any(|price| price.flat.meter == *meter && !price.flat.has_suffix())
+    })
 }
 
 /// Whether Python ignores a flat price because the row has token tiers. A tier supplies input and
@@ -1024,6 +1027,26 @@ mod tests {
                 (CACHE_READ, Standard, second, 3e-6),
                 (CACHE_WRITE, Standard, Band::Base, 1e-6),
                 (CACHE_WRITE, Standard, second, 3e-6),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::latency_optimized("input_cost_per_token_latency_optimized")]
+    #[case::priority("input_cost_per_token_priority")]
+    #[case::batches("input_cost_per_token_batches")]
+    fn tiers_that_price_input_only_at_a_suffix_keep_the_flat_prices(#[case] suffixed_key: &str) {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [{"range": [0, 256000], suffixed_key: 1e-6}]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
             ]
         );
     }
