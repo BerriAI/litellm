@@ -184,6 +184,43 @@ async def test_a_tag_added_by_a_pre_call_hook_picks_the_deployment_that_embeds_t
     assert served == {(1.0, 0.0)}, "the hook's tag must route the embedding even when the key carries its own tags"
 
 
+class _RenameKeyTag(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
+        return {**data, "metadata": {**data["metadata"], "tags": ["renamed"]}}
+
+
+class _AddDictTag(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
+        return {**data, "metadata": {**data["metadata"], "tags": [*data["metadata"]["tags"], {"cost-center": "42"}]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", (_RenameKeyTag(), _AddDictTag()), ids=("renamed", "dictionary"))
+async def test_a_hook_tag_no_deployment_carries_only_labels_the_embedding(
+    hook: CustomLogger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release"]})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "<API_KEY>",
+                    "mock_response": [1.0, 0.0],
+                    "tags": ["other-pool"],
+                },
+            }
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    embedder: Final = router_embedder(router, "embed", caller, ProxyLogging(UserApiKeyCache()))
+
+    assert await embedder(("note",)) == ((1.0, 0.0),), "a tag that selects no deployment must not fail the embedding"
+
+
 class _ReplaceTagsWithHookTag(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         return {**data, "metadata": {**data["metadata"], "tags": ["hook-pool"]}}
