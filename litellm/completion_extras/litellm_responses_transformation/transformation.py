@@ -539,6 +539,29 @@ def _reasoning_item_from_output_item(item: object, *, keeps_raw_text: bool = Fal
     return None
 
 
+def _readable_reasoning(items: Iterable[_BuiltReasoningItem], *, reads_raw_text: bool = True) -> str:
+    return " ".join(
+        chain.from_iterable(
+            tuple(part["text"] for part in item["summary"] if part["text"])
+            or tuple(part["text"] for part in item.get("content", ()) if reads_raw_text)
+            for item in items
+        )
+    )
+
+
+def _returned_reasoning_items(
+    items: Sequence[_BuiltReasoningItem], *, keeps_raw_text: bool
+) -> tuple[_BuiltReasoningItem, ...]:
+    return tuple(
+        item
+        if keeps_raw_text
+        else _BuiltReasoningItem(
+            id=item["id"], type="reasoning", encrypted_content=item["encrypted_content"], summary=item["summary"]
+        )
+        for item in items
+    )
+
+
 def _reasoning_items_from_output_items(
     output_items: Sequence[object], *, keeps_raw_text: bool = False
 ) -> tuple[_BuiltReasoningItem, ...]:
@@ -756,6 +779,21 @@ _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
     ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA.value,
 )
+
+
+def _stream_content_part(chunk: _StreamEvent) -> tuple[int | None, int]:
+    return _stream_output_index(chunk), _stream_content_index(chunk)
+
+
+_RAW_REASONING_DELTA_EVENT: Final = "response.reasoning_text.delta"
+_REASONING_DELTA_EVENTS: Final = (
+    ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA.value,
+    _RAW_REASONING_DELTA_EVENT,
+)
+_REASONING_SUMMARY_EVENTS: Final = (
+    ResponsesAPIStreamEvents.RESPONSE_PART_ADDED.value,
+    ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA.value,
+)
 _USAGE_BEARING_EVENT_TYPES: Final = ("response.completed", "response.incomplete")
 
 
@@ -860,6 +898,10 @@ def _reasoning_done_stream_chunk(
             )
         ]
     )
+
+
+def _reasoning_text_stream_chunk(text: str) -> ModelResponseStream:
+    return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=text))])
 
 
 def _shift_annotation(annotation: Mapping[str, object], offset: int) -> ChatCompletionAnnotation:
@@ -1930,13 +1972,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         item_id=item.id,
                         encrypted_content=getattr(item, "encrypted_content", None),
                         summary_raw=item.summary,
-                        content_raw=item.content if keeps_every_reasoning_item else None,
+                        content_raw=item.content,
                     ),
                 )
-                reasoning_content = " ".join(
-                    s["text"]
-                    for s in chain.from_iterable(built["summary"] for built in pending_reasoning_items)
-                    if s.get("text")
+                reasoning_content = _readable_reasoning(
+                    pending_reasoning_items, reads_raw_text=not keeps_every_reasoning_item
                 )
 
             elif isinstance(item, ResponseOutputMessage):
@@ -1954,7 +1994,12 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         annotations=annotations,
                         reasoning_items=cast(
                             list[ChatCompletionReasoningItem] | None,
-                            (list(pending_reasoning_items) or None),
+                            list(
+                                _returned_reasoning_items(
+                                    pending_reasoning_items, keeps_raw_text=keeps_every_reasoning_item
+                                )
+                            )
+                            or None,
                         ),
                     )
 
@@ -2034,7 +2079,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             choices=choices,
             tool_calls=accumulated_tool_calls,
             trailing_reasoning_content=reasoning_content,
-            trailing_reasoning_items=pending_reasoning_items,
+            trailing_reasoning_items=_returned_reasoning_items(
+                pending_reasoning_items, keeps_raw_text=keeps_every_reasoning_item
+            ),
             tool_search_items=tool_search_items,
             structured_output=structured_output,
         )
@@ -2051,19 +2098,14 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
     ) -> "Choices":
         from litellm.types.utils import Choices, Message
 
-        reasoning_items: Final = _reasoning_items_from_output_items(
-            output_items, keeps_raw_text=keeps_raw_reasoning_text
-        )
-        reasoning_content: Final = " ".join(
-            summary_block["text"]
-            for reasoning_item in reasoning_items
-            for summary_block in reasoning_item["summary"]
-            if summary_block.get("text")
-        )
+        reasoning_items: Final = _reasoning_items_from_output_items(output_items, keeps_raw_text=True)
+        reasoning_content: Final = _readable_reasoning(reasoning_items, reads_raw_text=not keeps_raw_reasoning_text)
         message: Final = Message(
             content=None if tool_search_items else "",
             reasoning_content=reasoning_content if reasoning_content else None,
-            reasoning_items=_as_chat_reasoning_items(reasoning_items),
+            reasoning_items=_as_chat_reasoning_items(
+                _returned_reasoning_items(reasoning_items, keeps_raw_text=keeps_raw_reasoning_text)
+            ),
             provider_specific_fields=_tool_search_provider_fields(tool_search_items),
         )
         return Choices(message=message, finish_reason=finish_reason, index=0)
@@ -2650,8 +2692,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._structured_output: Final = structured_output
         self._first_message_item_done: bool = False
         self._message_phases: Mapping[int, Phase] = MappingProxyType({})
-        self._reasoning_summary_streamed: bool = False
         self._summary_streamed_outputs: frozenset[int | None] = frozenset()
+        self._raw_reasoning_streamed_outputs: frozenset[int | None] = frozenset()
+        self._last_raw_reasoning_part: tuple[int | None, int] | None = None
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
         self._streamed_content_length: int = 0
         self._content_part_offsets: Mapping[tuple[int, int], int] = MappingProxyType({})
@@ -2707,7 +2750,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         replays_openai_history: bool = False,
         structured_output: bool = False,
         item_phase: Phase | None = None,
-        reasoning_summary_streamed: bool = False,
+        follows_streamed_reasoning: bool = False,
         keeps_raw_reasoning_text: bool = False,
         annotation_offset: int = 0,
     ) -> "ModelResponseStream":
@@ -2717,11 +2760,11 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         Args:
             parsed_chunk: Dict containing the Responses API event chunk
             tool_call_index_map: Per-stream output_index -> sequential tool_call index map
-            keeps_raw_reasoning_text: Keep a reasoning item's raw `reasoning_text`, which only Messages clients read
+            keeps_raw_reasoning_text: Keep raw `reasoning_text` on `reasoning_items`, where only Messages clients read it
             replays_openai_history: Record the completed output's item sequence for the next turn
             structured_output: Only the first message item became content
             item_phase: Phase of the message item this chunk belongs to
-            reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
+            follows_streamed_reasoning: Whether earlier chunks already streamed another part's reasoning text
             annotation_offset: Length of the content streamed before the annotated content part
 
         Returns:
@@ -2935,16 +2978,17 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                     )
                 ]
             )
-        elif event_type == "response.reasoning_summary_part.added" and reasoning_summary_streamed:
+        elif event_type == "response.reasoning_summary_part.added" and follows_streamed_reasoning:
             return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=" "))])
-        elif event_type == "response.reasoning_summary_text.delta":
+        elif event_type in _REASONING_DELTA_EVENTS:
             content_part = parsed_chunk.get("delta", None)
             if content_part:
+                separator: Final = " " if follows_streamed_reasoning else ""
                 return ModelResponseStream(
                     choices=[
                         StreamingChoices(
                             index=0,
-                            delta=Delta(reasoning_content=content_part),
+                            delta=Delta(reasoning_content=f"{separator}{content_part}"),
                         )
                     ]
                 )
@@ -3043,6 +3087,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             if self._streams_reasoning_signatures
             else None
         )
+        unstreamed_reasoning: Final = "" if self._streams_reasoning_signatures else self._unstreamed_reasoning(event)
         output_index: Final = _stream_output_index(event) or 0
         unstreamed_tool_arguments: Final = (
             _complete_tool_arguments(event)
@@ -3051,9 +3096,11 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         )
         translated: Final = (
             self._empty_content_chunk()
-            if self._is_message_content_after_structured_answer(event)
+            if self._is_message_content_after_structured_answer(event) or self._leaves_out_reasoning(event)
             else reasoning_chunk
             if reasoning_chunk is not None
+            else _reasoning_text_stream_chunk(unstreamed_reasoning)
+            if unstreamed_reasoning
             else _tool_arguments_stream_chunk(unstreamed_tool_arguments, self._tool_call_index_map[output_index])
             if unstreamed_tool_arguments
             else OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
@@ -3062,7 +3109,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 replays_openai_history=self._replays_openai_history,
                 structured_output=self._structured_output,
                 item_phase=self._item_phase(event),
-                reasoning_summary_streamed=self._reasoning_summary_streamed,
+                follows_streamed_reasoning=self._follows_streamed_reasoning(event),
                 keeps_raw_reasoning_text=self._streams_reasoning_signatures,
                 annotation_offset=self._content_part_offset(event),
             )
@@ -3072,10 +3119,60 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             self._tool_arguments_streamed_outputs = self._tool_arguments_streamed_outputs | {output_index}
         if self._structured_output and _is_message_item_done(event):
             self._first_message_item_done = True
-        if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
-            self._reasoning_summary_streamed = True
-            self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
+        self._remember_streamed_reasoning(event)
+        if unstreamed_reasoning:
+            self._raw_reasoning_streamed_outputs = self._raw_reasoning_streamed_outputs | {_stream_output_index(event)}
         return self._with_served_service_tier(self._with_stream_scoped_id(translated))
+
+    def _leaves_out_reasoning(self, chunk: _StreamEvent) -> bool:
+        """Chat has one field for an item's raw reasoning and its summary, so only the first to stream is sent.
+        Messages clients send reasoning back, so they only get raw text on a finished item with its signature."""
+        event_type: Final = _responses_event_type(chunk)
+        output_index: Final = _stream_output_index(chunk)
+        if event_type == _RAW_REASONING_DELTA_EVENT:
+            return self._streams_reasoning_signatures or (
+                output_index is not None and output_index in self._summary_streamed_outputs
+            )
+        return (
+            event_type in _REASONING_SUMMARY_EVENTS
+            and output_index is not None
+            and output_index in self._raw_reasoning_streamed_outputs
+        )
+
+    def _unstreamed_reasoning(self, chunk: _StreamEvent) -> str:
+        """The text of a finished reasoning item that had no deltas, as when a whole reply is replayed as a stream."""
+        streamed_outputs: Final = self._summary_streamed_outputs | self._raw_reasoning_streamed_outputs
+        output_index: Final = _stream_output_index(chunk)
+        may_have_streamed: Final = (
+            bool(streamed_outputs)
+            if output_index is None
+            else output_index in streamed_outputs or None in streamed_outputs
+        )
+        if _responses_event_type(chunk) != ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE.value or may_have_streamed:
+            return ""
+        reasoning: Final = _readable_reasoning(
+            _reasoning_items_from_output_items((chunk.get("item"),), keeps_raw_text=True)
+        )
+        return f" {reasoning}" if reasoning and streamed_outputs else reasoning
+
+    def _follows_streamed_reasoning(self, chunk: _StreamEvent) -> bool:
+        if not self._summary_streamed_outputs and not self._raw_reasoning_streamed_outputs:
+            return False
+        event_type: Final = _responses_event_type(chunk)
+        if event_type == _RAW_REASONING_DELTA_EVENT:
+            return _stream_content_part(chunk) != self._last_raw_reasoning_part
+        return event_type == ResponsesAPIStreamEvents.RESPONSE_PART_ADDED.value
+
+    def _remember_streamed_reasoning(self, chunk: _StreamEvent) -> None:
+        event_type: Final = _responses_event_type(chunk)
+        if event_type not in _REASONING_DELTA_EVENTS or not chunk.get("delta") or self._leaves_out_reasoning(chunk):
+            return
+        output_index: Final = _stream_output_index(chunk)
+        if event_type == _RAW_REASONING_DELTA_EVENT:
+            self._raw_reasoning_streamed_outputs = self._raw_reasoning_streamed_outputs | {output_index}
+            self._last_raw_reasoning_part = _stream_content_part(chunk)
+        else:
+            self._summary_streamed_outputs = self._summary_streamed_outputs | {output_index}
 
     def _with_missing_usage_counts_filled(self, event: _StreamEvent) -> _StreamEvent:
         if _responses_event_type(event) not in _USAGE_BEARING_EVENT_TYPES:

@@ -1534,21 +1534,22 @@ def _raw_delta(text: str, content_index: int = 0) -> Mapping[str, object]:
 
 def _bridged_chat_replies(
     reply: Mapping[str, object], reasoning_events: Sequence[Mapping[str, object]]
-) -> tuple[ModelResponse, ModelResponse]:
+) -> tuple[ModelResponse, ModelResponse, ModelResponse]:
+    """The whole reply, its stream, and the stream LiteLLM replays from a whole reply for models it does not know."""
     answer_events: Final = (
         ({"type": "response.output_text.delta", "output_index": 1, "content_index": 0, "delta": "391"},)
-        if reply["status"] == "completed"
+        if reply["output"][-1]["type"] == "message"
         else ()
     )
     events: Final = (
         {"type": "response.created", "response": {**reply, "status": "in_progress", "output": []}},
         *reasoning_events,
+        {"type": "response.output_item.done", "output_index": 0, "item": reply["output"][0]},
         *answer_events,
         {"type": f"response.{reply['status']}", "response": reply},
     )
     sse: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
     request: Final = {
-        "model": "openai/responses/local-model",
         "api_base": "https://local.example/v1",
         "api_key": "test-key",
         "messages": [{"role": "user", "content": "What is 17 * 23?"}],
@@ -1561,9 +1562,14 @@ def _bridged_chat_replies(
 
     with respx.mock(assert_all_called=True) as router:
         router.post("https://local.example/v1/responses").mock(side_effect=respond)
-        whole: Final = litellm.completion(**request)
-        rebuilt: Final = litellm.stream_chunk_builder(chunks=list(litellm.completion(**request, stream=True)))
-    return whole, cast(ModelResponse, rebuilt)
+        whole: Final = litellm.completion(model="openai/responses/local-model", **request)
+        streamed, replayed = (
+            litellm.stream_chunk_builder(chunks=list(litellm.completion(model=model, **request, stream=True)))
+            for model in ("openai/responses/gpt-4o", "openai/responses/local-model")
+        )
+        streams_upstream: Final = [bool(json.loads(call.request.content).get("stream")) for call in router.calls]
+    assert streams_upstream == [False, True, False]
+    return whole, cast(ModelResponse, streamed), cast(ModelResponse, replayed)
 
 
 @pytest.mark.parametrize(
@@ -1629,13 +1635,73 @@ def test_bridged_chat_returns_raw_reasoning_text_as_reasoning_content(
 
     replies: Final = _bridged_chat_replies(_reasoning_reply(status, output), reasoning_events)
 
-    assert [reply.choices[0].message.reasoning_content for reply in replies] == [expected, expected]
-    assert [reply.choices[0].message.content or "" for reply in replies] == (
-        ["391", "391"] if status == "completed" else ["", ""]
+    assert [reply.choices[0].message.reasoning_content for reply in replies] == [expected] * 3
+    assert [reply.choices[0].message.content or "" for reply in replies] == ["391" if status == "completed" else ""] * 3
+    assert ["content" in item for reply in replies for item in reply.choices[0].message.reasoning_items or ()] == [
+        False
+    ] * 3
+
+
+def test_bridged_tool_call_turn_returns_raw_reasoning_text_only_as_reasoning_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    reasoning: Final = {
+        "type": "reasoning",
+        "id": "rs_local",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "I need the weather."}],
+    }
+    tool_call: Final = {
+        "type": "function_call",
+        "id": "fc_local",
+        "call_id": "call_local",
+        "name": "get_weather",
+        "arguments": "{}",
+        "status": "completed",
+    }
+
+    replies: Final = _bridged_chat_replies(
+        _reasoning_reply("completed", (reasoning, tool_call)), (_raw_delta("I need the weather."),)
     )
-    assert [
-        "content" in item for reply in replies for item in reply.choices[0].message.reasoning_items or ()
-    ] == [False, False]
+
+    assert replies[0].choices[0].message.tool_calls[0].function.name == "get_weather"
+    assert [reply.choices[0].message.reasoning_content for reply in replies] == ["I need the weather."] * 3
+    assert ["content" in item for reply in replies for item in reply.choices[0].message.reasoning_items or ()] == [
+        False
+    ] * 3
+
+
+def test_signed_raw_reasoning_adds_no_space_to_the_next_items_summary() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=None, sync_stream=True, streams_reasoning_signatures=True
+    )
+    signed: Final = {
+        "type": "reasoning",
+        "id": "rs_signed",
+        "encrypted_content": "gAAAA_signed",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "17 * 20 is 340."}],
+    }
+    events: Final = (
+        {"type": "response.output_item.done", "output_index": 0, "item": signed},
+        {"type": "response.reasoning_summary_part.added", "output_index": 1, "summary_index": 0},
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 1,
+            "summary_index": 0,
+            "delta": "Added 51.",
+        },
+    )
+
+    deltas: Final = [iterator.chunk_parser(event).choices[0].delta for event in events]
+
+    assert deltas[0].thinking_blocks[0]["thinking"] == "17 * 20 is 340."
+    assert "".join(getattr(delta, "reasoning_content", None) or "" for delta in deltas) == "Added 51."
 
 
 def test_a_summary_streamed_after_its_raw_reasoning_is_not_added_to_it() -> None:
@@ -1655,6 +1721,75 @@ def test_a_summary_streamed_after_its_raw_reasoning_is_not_added_to_it() -> None
 
     assert rebuilt.choices[0].message.reasoning_content == "17 * 20 is 340, plus 51. So 391."
     assert rebuilt.choices[0].message.content == "391"
+
+
+@pytest.mark.parametrize("reasoning_events", [_summary_delta("Multiplied it."), (_raw_delta("Multiplied it."),)])
+@pytest.mark.parametrize("index_left_out_of", ["deltas", "finished_item"])
+def test_reasoning_is_streamed_once_when_a_provider_leaves_out_output_index(
+    reasoning_events: Sequence[Mapping[str, object]], index_left_out_of: str
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    finished: Final = {
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {"type": "reasoning", "id": "rs", "summary": [{"type": "summary_text", "text": "Multiplied it."}]},
+    }
+    events: Final = tuple(
+        {key: value for key, value in event.items() if key != "output_index" or not left_out}
+        for event, left_out in (
+            *((event, index_left_out_of == "deltas") for event in reasoning_events),
+            (finished, index_left_out_of == "finished_item"),
+        )
+    )
+
+    rebuilt: Final = litellm.stream_chunk_builder(chunks=[iterator.chunk_parser(event) for event in events])
+
+    assert rebuilt.choices[0].message.reasoning_content == "Multiplied it."
+
+
+def test_a_summary_after_another_items_raw_reasoning_is_kept_without_output_index() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    events: Final = tuple(
+        {key: value for key, value in event.items() if key != "output_index"}
+        for event in (_raw_delta("17 * 20 is 340."), *_summary_delta("Added 51."))
+    )
+
+    rebuilt: Final = litellm.stream_chunk_builder(chunks=[iterator.chunk_parser(event) for event in events])
+
+    assert rebuilt.choices[0].message.reasoning_content == "17 * 20 is 340. Added 51."
+
+
+def test_raw_reasoning_found_only_on_finished_items_keeps_the_items_apart() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    events: Final = tuple(
+        {
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": {
+                "type": "reasoning",
+                "id": f"rs_{output_index}",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": text}],
+            },
+        }
+        for output_index, text in enumerate(("17 * 20 is 340.", "Plus 51."))
+    )
+
+    rebuilt: Final = litellm.stream_chunk_builder(chunks=[iterator.chunk_parser(event) for event in events])
+
+    assert rebuilt.choices[0].message.reasoning_content == "17 * 20 is 340. Plus 51."
 
 
 def _cited_message(item_id: str, text: str, cited: str, url: str) -> Mapping[str, object]:
@@ -5523,7 +5658,16 @@ def test_reasoning_output_item_done_with_summary_signs_the_thinking_text():
             id="summary",
         ),
         pytest.param(
-            (_raw_delta("Oslo is "), _raw_delta("colder.")),
+            (
+                _raw_delta("Oslo is "),
+                _raw_delta("colder."),
+                {
+                    "type": "response.reasoning_text.done",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": "Oslo is colder.",
+                },
+            ),
             {"summary": [], "content": [{"type": "reasoning_text", "text": "Oslo is colder."}]},
             id="raw_text",
         ),
@@ -5563,11 +5707,43 @@ def test_streamed_reasoning_reaches_messages_clients_once_with_its_signature(
     )
 
     sse_events: Final = list(AnthropicStreamWrapper(completion_stream=iter(chunks), model="chatgpt/gpt-5.5"))
-    deltas: Final = [event["delta"] for event in sse_events if event.get("type") == "content_block_delta"]
-    assert "".join(d.get("thinking", "") for d in deltas if d["type"] == "thinking_delta") == "Oslo is colder."
-    assert [d["signature"] for d in deltas if d["type"] == "signature_delta"] == [
-        encrypted_reasoning_signature(encrypted)
+    deltas: Final = [
+        (event["index"], event["delta"]) for event in sse_events if event.get("type") == "content_block_delta"
     ]
+    thinking: Final = [(index, d["thinking"]) for index, d in deltas if d["type"] == "thinking_delta"]
+    signatures: Final = [(index, d["signature"]) for index, d in deltas if d.get("signature")]
+    assert "".join(text for _, text in thinking) == "Oslo is colder."
+    assert signatures == [(thinking[0][0], encrypted_reasoning_signature(encrypted))]
+
+
+def test_unsigned_raw_reasoning_stays_out_of_messages_replies() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    item: Final = {
+        "type": "reasoning",
+        "id": "rs_unsigned",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "Oslo is colder."}],
+    }
+    parser: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=None, sync_stream=True, streams_reasoning_signatures=True
+    )
+    finished: Final = {"type": "response.output_item.done", "output_index": 0, "item": item}
+    streamed: Final = [parser.chunk_parser(event).choices[0].delta for event in (_raw_delta("Oslo is colder."), finished)]
+    whole: Final = LiteLLMResponsesTransformationHandler._convert_response_output_to_choices(
+        output_items=[
+            ResponseReasoningItem.model_validate(item),
+            ResponseFunctionToolCall(type="function_call", call_id="call_1", name="get_weather", arguments="{}"),
+        ],
+        keeps_every_reasoning_item=True,
+    )
+
+    messages: Final = (*streamed, whole[0].message)
+    assert [getattr(message, "reasoning_content", None) for message in messages] == [None] * 3
+    assert [getattr(message, "thinking_blocks", None) for message in messages] == [None] * 3
 
 
 def test_reasoning_item_repeated_at_stream_end_reaches_messages_clients_once():
