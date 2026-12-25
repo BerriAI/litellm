@@ -241,8 +241,10 @@ class OneEndpointShardedRedis(RedisCache):
     """A sharded database behind one endpoint: it answers MGET across slots like one Redis but refuses
     a script whose keys sit in more than one slot, as Redis Software does with clustering on."""
 
+    refusal: str = "CROSSSLOT Keys in request don't hash to the same slot"
+
     def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
-        _refuse_keys_across_slots(keys)
+        self._refuse_keys_across_slots(keys)
         return super().run_sync_script(script, keys, args)
 
     def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]:
@@ -251,15 +253,20 @@ class OneEndpointShardedRedis(RedisCache):
         async def checked(
             keys: Sequence[str], args: Sequence[str | bytes | int | float], client: object = None
         ) -> object:
-            _refuse_keys_across_slots(keys)
+            self._refuse_keys_across_slots(keys)
             return await run(keys, args, client)
 
         return checked
 
+    def _refuse_keys_across_slots(self, keys: Sequence[str]) -> None:
+        if len({key_slot(key.encode()) for key in keys}) > 1:
+            raise ResponseError(self.refusal)
 
-def _refuse_keys_across_slots(keys: Sequence[str]) -> None:
-    if len({key_slot(key.encode()) for key in keys}) > 1:
-        raise ResponseError("CROSSSLOT Keys in request don't hash to the same slot")
+
+class ProxyRefusingScriptsAcrossShards(OneEndpointShardedRedis):
+    """A Redis proxy in front of several servers, which refuses such a script with an error of its own."""
+
+    refusal = "ERR keys of a script must live on one server behind this proxy"
 
 
 def _worker(redis: RedisCache) -> LeastBusyLoggingHandler:
@@ -277,10 +284,11 @@ def _started(deployment_id: str, call_id: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("server", [OneEndpointShardedRedis, ProxyRefusingScriptsAcrossShards])
 async def test_a_sharded_server_behind_one_endpoint_still_spreads_picks_and_counts_started_calls(
-    redis_server: OwnedRedis,
+    redis_server: OwnedRedis, server: type[OneEndpointShardedRedis]
 ) -> None:
-    redis: Final = OneEndpointShardedRedis(host=redis_server.host, port=redis_server.port)
+    redis: Final = server(host=redis_server.host, port=redis_server.port)
     workers: Final = tuple(_worker(redis) for _ in range(4))
 
     picks: Final = [

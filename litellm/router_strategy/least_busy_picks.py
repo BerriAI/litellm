@@ -6,7 +6,7 @@ from typing import Final, NamedTuple, Protocol, TypeVar
 
 from pydantic import TypeAdapter
 
-from litellm.caching.redis_cache import RedisCache
+from litellm.caching.redis_cache import RedisCache, is_redis_reply
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 
@@ -99,7 +99,9 @@ def in_event_loop() -> bool:
 
 
 def _refused_across_slots(answer: object) -> bool:
-    return isinstance(answer, Exception) and str(answer).startswith("CROSSSLOT")
+    """Redis answered the joined script with an error: CROSSSLOT from a sharded endpoint, or a Redis proxy that
+    takes no script across shards, both of which still serve the counters' plain MGET."""
+    return isinstance(answer, Exception) and is_redis_reply(answer)
 
 
 def _answer(answer: _T | Exception) -> _T:
@@ -167,11 +169,11 @@ def _at_least_counted(candidates: Sequence[Candidate], counts: Sequence[int | No
 
 
 class RedisPicks:
-    """``SharedPicks`` in one Lua call over the deployments' picks and their in-flight counters. A server whose keys sit in several slots refuses that call:
-    Redis Cluster always, and a sharded database behind one endpoint answers CROSSSLOT, after which this
-    store splits as well. Split, it reads the counters first so only the reservation step stays atomic, and
-    a started pick lingers ``started_grace_ms`` past its count, since a pick may have read the counters
-    before that count and the picks after it."""
+    """``SharedPicks`` in one Lua call over the deployments' picks and their in-flight counters. A server whose
+    keys sit in several slots refuses that call: Redis Cluster always, and a sharded database behind one endpoint
+    or a Redis proxy answers it with an error, after which this store splits as well. Split, it reads the
+    counters first so only the reservation step stays atomic, and a started pick lingers ``started_grace_ms``
+    past its count, since a pick may have read the counters before that count and the picks after it."""
 
     __slots__ = ("_split", "redis", "started_grace_ms", "ttl_ms")
 

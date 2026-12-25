@@ -501,7 +501,7 @@ async def _getset_existing_before_redis_6_2(
     return previous
 
 
-def _is_redis_reply(exc: BaseException) -> bool:
+def is_redis_reply(exc: BaseException) -> bool:
     """A reply that proves Redis answers. A replica refusing a write is the old primary mid-failover, so it does not."""
     try:
         reply, failover = _redis_reply_error_types()
@@ -516,7 +516,7 @@ def _fail_circuit_breaker(health: RedisHealth | None, admission: _BreakerAdmissi
     if _is_redis_health_failure(exc):
         health.failed(admission.admission, exc)
         return
-    if _is_redis_reply(exc):
+    if is_redis_reply(exc):
         _exit_circuit_breaker(admission)
 
 
