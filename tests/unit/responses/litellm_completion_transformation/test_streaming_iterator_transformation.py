@@ -2975,6 +2975,77 @@ async def test_thinking_streamed_after_text_opens_a_new_reasoning_item_after_the
     ]
 
 
+def _unsigned_reasoning_chunk(reasoning: str) -> ModelResponseStream:
+    return ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="gemini-3-flash-preview",
+        object="chat.completion.chunk",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="", reasoning_content=reasoning))],
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("opening_reasoning", [(), ("Which warehouse first?",)])
+@pytest.mark.asyncio
+async def test_unsigned_reasoning_streamed_after_text_closes_the_message_and_opens_a_new_reasoning_item(
+    sync_mode: bool, opening_reasoning: tuple[str, ...]
+) -> None:
+    plan: Final = "I will check Linz first. "
+    iterator: Final = _build_iterator(
+        [
+            *map(_unsigned_reasoning_chunk, opening_reasoning),
+            _chunk(plan),
+            _unsigned_reasoning_chunk("Linz or Graz? "),
+            _unsigned_reasoning_chunk("Linz."),
+            _chunk("Checking Linz now.", finish_reason="stop"),
+        ]
+    )
+
+    events: Final = list(iterator) if sync_mode else [event async for event in iterator]
+
+    written: Final = [
+        *(("reasoning", text) for text in opening_reasoning),
+        ("message", plan),
+        ("reasoning", "Linz or Graz? Linz."),
+        ("message", "Checking Linz now."),
+    ]
+    done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [(item.type, item.content[0].text) for item in completed] == written
+    assert [
+        (item.id, item.type, item.summary[0]["text"] if item.type == "reasoning" else item.content[0]["text"])
+        for item in done_items
+    ] == [(item.id, kind, text) for item, (kind, text) in zip(completed, written, strict=True)]
+    opened: Final = {
+        event.item.id: event.output_index for event in events if event.type == "response.output_item.added"
+    }
+    assert list(opened.values()) == list(range(len(written))), "each item opens at the next output index"
+    assert [
+        (event.type, event.output_index, event.delta)
+        for event in events
+        if event.type in ("response.output_text.delta", "response.reasoning_summary_text.delta")
+    ] == [
+        *(
+            ("response.reasoning_summary_text.delta", index, text)
+            for index, text in enumerate(opening_reasoning)
+        ),
+        ("response.output_text.delta", len(opening_reasoning), plan),
+        ("response.reasoning_summary_text.delta", len(opening_reasoning) + 1, "Linz or Graz? "),
+        ("response.reasoning_summary_text.delta", len(opening_reasoning) + 1, "Linz."),
+        ("response.output_text.delta", len(opening_reasoning) + 2, "Checking Linz now."),
+    ], "a delta is written to the item that is open when it arrives"
+    assert [
+        (event.type, event.output_index)
+        for event in events
+        if event.type in ("response.output_item.added", "response.output_item.done")
+    ] == [
+        pair
+        for index in range(len(written))
+        for pair in (("response.output_item.added", index), ("response.output_item.done", index))
+    ], "an item is done before the next one is added"
+
+
 @pytest.mark.asyncio
 async def test_a_stream_that_sent_all_thinking_before_the_text_completes_with_the_items_it_streamed() -> None:
     plan: Final = "I will check Linz first. "

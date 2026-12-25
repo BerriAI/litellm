@@ -290,6 +290,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._open_message_text_parts: list[str] = []  # mutable-ok: text streamed into the open message item
         self._closed_message_text_length: int = 0
         self._closed_message_text_lengths: list[int] = []  # mutable-ok: grows once per closed message item
+        self._streamed_reasoning_runs: tuple[tuple[int, str], ...] = ()
         self._reasoning_first_chunk: int = 0
         self._closed_message_ids: list[str] = []  # mutable-ok: grows once per closed message item
         self._closed_reasoning_ids: list[str] = []  # mutable-ok: grows once per closed reasoning item
@@ -1167,6 +1168,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         content: Final = getattr(litellm_complete_object.choices[0].message, "content", "") or ""
         return content[self._closed_message_text_length :]
 
+    def _reasoning_follows_open_text(self, delta: ChatCompletionDelta | None) -> bool:
+        blocks: Final = attribute_items(delta, "thinking_blocks")
+        if blocks:
+            return any((as_str_mapping(block) or {}).get("text_offset") for block in blocks)
+        return bool(getattr(delta, "reasoning_content", None)) and any(self._open_message_text_parts)
+
     def _queue_reasoning_written_after_text(self, chunk: ModelResponseStream) -> None:
         """
         A model can write thinking, text, thinking in one turn, and each thinking
@@ -1177,10 +1184,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if (
             self._reasoning_active
             or not self.sent_content_part_added_event
-            or not any(
-                (as_str_mapping(block) or {}).get("text_offset")
-                for block in attribute_items(_first_delta(chunk), "thinking_blocks")
-            )
+            or not self._reasoning_follows_open_text(_first_delta(chunk))
         ):
             return
         item_id: Final = self._message_item_id()
@@ -1242,6 +1246,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._reasoning_first_chunk = len(self.collected_chat_completion_chunks)
         self.sent_output_item_added_event = False
 
+    def _streamed_unsigned_reasoning_blocks(self) -> tuple[Mapping[str, object], ...]:
+        return tuple(
+            {"type": "thinking", "thinking": text, **({"text_offset": offset} if offset else {})}
+            for offset, text in self._streamed_reasoning_runs
+        )
+
     def _split_where_the_stream_split(self, response: ModelResponse) -> ModelResponse:
         """
         The terminal output splits a message at each thinking block's ``text_offset``.
@@ -1252,7 +1262,16 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         blocks: Final = tuple(
             filter(None, map(as_str_mapping, attribute_items(getattr(choice, "message", None), "thinking_blocks")))
         )
-        if not isinstance(choice, Choices) or not any("text_offset" in block for block in blocks):
+        if not isinstance(choice, Choices):
+            return response
+        if not blocks and self._closed_message_text_lengths:
+            unsigned_message: Final = choice.message.model_copy(
+                update={"thinking_blocks": list(self._streamed_unsigned_reasoning_blocks())}
+            )
+            return response.model_copy(
+                update={"choices": [choice.model_copy(update={"message": unsigned_message}), *response.choices[1:]]}
+            )
+        if not any("text_offset" in block for block in blocks):
             return response
         cuts: Final = (0, *self._closed_message_text_lengths)
         streamed: Final = tuple(
@@ -1631,6 +1650,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             reasoning_content=reasoning_content,
         )
         self._pending_response_events.extend([text_done_event, part_done_event, reasoning_output_item_done_event])
+        self._streamed_reasoning_runs = (
+            *self._streamed_reasoning_runs,
+            (self._closed_message_text_length, reasoning_content),
+        )
         self._reasoning_done_emitted = True
         self._reasoning_active = False
 
