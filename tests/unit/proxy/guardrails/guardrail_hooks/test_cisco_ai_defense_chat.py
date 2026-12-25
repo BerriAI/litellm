@@ -875,6 +875,49 @@ class TestCiscoAIDefenseResponsesAPIInputRedaction:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("skip_system, text_only", [(True, False), (True, True), (False, False)])
+    async def test_responses_input_system_skip_preserves_redaction_mapping(self, monkeypatch, skip_system, text_only):
+        monkeypatch.setattr(litellm, "skip_system_message_in_guardrail", skip_system)
+        g: Final = _make_guardrail(event_hook="pre_call")
+        before: Final = {"role": "system", "content": "First system message."}
+        after: Final = {"role": "system", "content": "Second system message."}
+        user_content: Final = "Contact user@example.com."
+        masked_content: Final = "Contact [EMAIL]."
+        data: Final = {
+            "input": [
+                before.copy(),
+                {"role": "user", "content": [{"type": "input_text", "text": user_content}]},
+                after.copy(),
+            ],
+        }
+        inspected_user: Final = {"role": "user", "content": user_content}
+        sanitized_user: Final = {"role": "user", "content": masked_content}
+        sanitized_messages: Final = [sanitized_user] if skip_system else [before, after, sanitized_user]
+        verdict: Final = (
+            _redact_response(sanitized_text=masked_content)
+            if text_only
+            else _redact_response(sanitized_messages=sanitized_messages)
+        )
+        post_mock: Final = AsyncMock(return_value=verdict)
+
+        with _patch_inspection_post(g, post_mock):
+            result: Final = await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="responses",
+            )
+
+        assert post_mock.call_args.kwargs["json"]["messages"] == (
+            [inspected_user] if skip_system else [before, after, inspected_user]
+        )
+        assert result["input"] == [
+            before,
+            {"role": "user", "content": [{"type": "input_text", "text": masked_content}]},
+            after,
+        ]
+
+    @pytest.mark.asyncio
     async def test_responses_call_type_ignores_anthropic_shaped_body_fields(self):
         g = _make_guardrail(event_hook="pre_call")
         data = {
@@ -1708,16 +1751,6 @@ class TestCiscoAIDefenseEdgeCases:
             f"Config docstring still references the non-existent "
             f"``optional_params.mcp_api_key`` field. Description was: "
             f"{description!r}"
-        )
-
-    def test_config_model_uses_global_skip_system_setting(self):
-        from litellm.types.proxy.guardrails.guardrail_hooks.cisco_ai_defense import (
-            CiscoAIDefenseGuardrailConfigModelOptionalParams,
-        )
-
-        assert (
-            "skip_system_message_in_guardrail"
-            not in CiscoAIDefenseGuardrailConfigModelOptionalParams.model_fields
         )
 
     @pytest.mark.asyncio

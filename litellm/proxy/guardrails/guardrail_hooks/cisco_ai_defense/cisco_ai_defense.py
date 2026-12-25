@@ -40,8 +40,8 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
-from litellm.litellm_core_utils.core_helpers import iter_items
-from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
+from litellm.litellm_core_utils.core_helpers import as_object_list, iter_items, str_param
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import is_system_message, parts_of
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     tool_calls_with_server_tool_calls,
@@ -1747,6 +1747,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 rewritten: Final = self._merge_redacted_responses_input(
                     request_input,
                     sanitized_messages,
+                    skip_system_messages=skip_system_message,
                 )
                 if rewritten is not None:
                     request_data["input"] = rewritten
@@ -1764,7 +1765,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return True
         if sanitized_text:
             if uses_input:
-                rewritten_input: Final = self._rewrite_responses_input_text(request_input, sanitized_text)
+                rewritten_input: Final = self._rewrite_responses_input_text(
+                    request_input, sanitized_text, skip_system_messages=skip_system_message
+                )
                 if rewritten_input is not None:
                     request_data["input"] = rewritten_input
                     return True
@@ -1876,6 +1879,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         cls,
         original_input: object,
         sanitized_messages: list[dict[str, object]],
+        *,
+        skip_system_messages: bool = False,
     ) -> object | None:
         """Merge sanitized text into Responses API input without dropping fields."""
         if isinstance(original_input, str):
@@ -1883,14 +1888,15 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return None
             text = sanitized_messages[0].get("content")
             return text if isinstance(text, str) else None
-        if not isinstance(original_input, list):
+        input_items: Final = as_object_list(original_input)
+        if input_items is None:
             return None
 
-        has_message_items = any(isinstance(item, dict) and "role" in item for item in original_input)
+        has_message_items: Final = any(is_str_keyed_dict(item) and "role" in item for item in input_items)
         if has_message_items:
             eligible: list[tuple[int, dict[str, object], str, str]] = []
-            for index, item in enumerate(original_input):
-                if not isinstance(item, dict):
+            for index, item in enumerate(input_items):
+                if not is_str_keyed_dict(item) or (skip_system_messages and is_system_message(item)):
                     continue
                 role = item.get("role")
                 effective_role = role if isinstance(role, str) else "user"
@@ -1900,7 +1906,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 eligible.append((index, item, effective_role, scanned_content))
             if len(eligible) != len(sanitized_messages):
                 return None
-            merged: Final = list(original_input)
+            merged: Final = list(input_items)
             for (index, item, effective_role, scanned_content), sanitized in zip(eligible, sanitized_messages):
                 if effective_role != sanitized.get("role"):
                     return None
@@ -2452,44 +2458,42 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 target = (item, "text")
         return target
 
-    @staticmethod
-    def _rewrite_responses_input_text(original_input: object, sanitized_text: str) -> object | None:
-        """Apply ``sanitized_text`` to a Responses API ``input`` value.
-
-        Handles plain string, list of message items (rewrites the last
-        user item's first text part), and flat list of content parts.
-        Returns ``None`` if no text part could be rewritten.
-        """
-        if CiscoAIDefenseGuardrail._contains_input_json_part(original_input):
-            return None
+    @classmethod
+    def _rewrite_responses_input_text(
+        cls, original_input: object, sanitized_text: str, *, skip_system_messages: bool = False
+    ) -> object | None:
+        """Apply a text-only mask when the inspected Responses input has one text source."""
         if isinstance(original_input, str):
             return sanitized_text
-        if not isinstance(original_input, list):
+        input_items: Final = as_object_list(original_input)
+        if input_items is None:
             return None
 
-        text_types: Final = CiscoAIDefenseGuardrail._TEXT_PART_TYPES
-        has_messages: Final = any(isinstance(i, dict) and "role" in i for i in original_input)
-
-        if has_messages:
-            if len(original_input) != 1:
-                return None
-            item = original_input[0]
-            if not isinstance(item, dict) or item.get("role") != "user":
-                return None
-            content = item.get("content")
-            if isinstance(content, str):
-                return [{**item, "content": sanitized_text}]
-            if isinstance(content, list) and len(content) == 1:
-                part = content[0]
-                if isinstance(part, dict) and part.get("type") in text_types:
-                    return [{**item, "content": [{**part, "text": sanitized_text}]}]
+        eligible_items: Final = [
+            (index, item)
+            for index, item in enumerate(input_items)
+            if not (skip_system_messages and is_system_message(item))
+        ]
+        if len(eligible_items) != 1:
             return None
-
-        if len(original_input) == 1:
-            part = original_input[0]
-            if isinstance(part, dict) and part.get("type") in text_types:
-                return [{**part, "text": sanitized_text}]
-        return None
+        index, item = eligible_items[0]
+        if not is_str_keyed_dict(item) or cls._contains_input_json_part(item):
+            return None
+        has_messages: Final = any(is_str_keyed_dict(i) and "role" in i for i in input_items)
+        if not has_messages:
+            return [{**item, "text": sanitized_text}] if item.get("type") in cls._TEXT_PART_TYPES else None
+        if item.get("role") != "user":
+            return None
+        content: Final = item.get("content")
+        content_parts: Final = as_object_list(content)
+        if content_parts is not None and len(content_parts) != 1:
+            return None
+        rewritten_content: Final = cls._replace_single_text_part(content, sanitized_text)
+        if rewritten_content is None:
+            return None
+        rewritten_input: Final = list(input_items)
+        rewritten_input[index] = {**item, "content": rewritten_content}
+        return rewritten_input
 
     @staticmethod
     def _contains_input_json_part(value: object) -> bool:
@@ -2601,7 +2605,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
     def _extract_inspect_messages_from_request(
         self,
-        data: dict,
+        data: Mapping[str, object],
         *,
         call_type: str | None = None,
     ) -> list[dict[str, str]]:
@@ -2620,19 +2624,13 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             if instructions_text and not skip_system_message:
                 messages.append({"role": "system", "content": instructions_text})
 
-        raw_messages: Final = data.get("messages") or []
+        raw_messages: Final = iter_items(data.get("messages") or ())
         for message in raw_messages:
-            if not isinstance(message, dict):
+            if not is_str_keyed_dict(message):
                 continue
-            role = message.get("role")
-            if not role:
+            if not isinstance(role := message.get("role"), str) or not role:
                 continue
-            if (
-                skip_system_message
-                and not is_anthropic_messages
-                and isinstance(role, str)
-                and role.lower() == "system"
-            ):
+            if skip_system_message and not is_anthropic_messages and role.lower() == "system":
                 continue
             parts: list[str] = []
             text = self._normalize_message_content(message.get("content"))
@@ -2647,7 +2645,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             # message-shaped dicts (with role + nested content array), or
             # a flat list of content-part dicts. Flatten properly so the
             # scan sees every text segment, not just the top-level ones.
-            messages.extend(self._flatten_responses_input(data.get("input")))
+            messages.extend(self._flatten_responses_input(data.get("input"), skip_system_messages=skip_system_message))
 
         if not messages and data.get("prompt") is not None:
             prompt_text: Final = self._normalize_message_content(data.get("prompt"))
@@ -2669,7 +2667,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return call_types[0].value if call_types else None
 
     @staticmethod
-    def _flatten_responses_input(input_value: object) -> list[dict[str, str]]:
+    def _flatten_responses_input(input_value: object, *, skip_system_messages: bool = False) -> list[dict[str, str]]:
         """Flatten the OpenAI Responses API ``input`` into chat-message form.
 
         Recognized shapes:
@@ -2687,19 +2685,18 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return []
         if isinstance(input_value, str):
             return [{"role": "user", "content": input_value}]
-        if not isinstance(input_value, list):
+        input_items: Final = as_object_list(input_value)
+        if input_items is None:
             text = str(input_value)
             return [{"role": "user", "content": text}] if text else []
 
-        if any(isinstance(item, dict) and "role" in item for item in input_value):
+        if any(is_str_keyed_dict(item) and "role" in item for item in input_items):
             result: Final[list[dict[str, str]]] = []
-            for item in input_value:
-                if not isinstance(item, dict):
+            for item in input_items:
+                if not is_str_keyed_dict(item) or (skip_system_messages and is_system_message(item)):
                     continue
-                role = item.get("role") or "user"
-                text = CiscoAIDefenseGuardrail._normalize_message_content([item])
-                if text:
-                    result.append({"role": role, "content": text})
+                if item_text := CiscoAIDefenseGuardrail._normalize_message_content([item]):
+                    result.append({"role": str_param(item, "role") or "user", "content": item_text})
             return result
 
         text = CiscoAIDefenseGuardrail._normalize_message_content(input_value)

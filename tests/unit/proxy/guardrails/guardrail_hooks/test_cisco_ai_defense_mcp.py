@@ -891,3 +891,70 @@ async def test_cisco_native_hook_through_logging_preserves_sanitized_result(acti
     # sanitized_text cannot be aligned to the full MCP response structure.
     assert returned.is_error is True
     assert "Blocked by Cisco AI Defense" in returned.content[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("includes_structured_mask", [True, False])
+async def test_cisco_native_hook_masks_structured_result_or_blocks_incomplete_mask(includes_structured_mask):
+    from mcp.types import CallToolResult, TextContent
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    guardrail: Final = _make_guardrail(inspection_type="mcp", event_hook="pre_mcp_call")
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    email: Final = "user@example.com"
+    result: Final = CallToolResult(
+        content=[TextContent(type="text", text=f"Contact: {email}")],
+        structured_content={"email": email, "count": 1},
+        is_error=False,
+    )
+    original_result: Final = result.model_dump(by_alias=True, exclude_none=True)
+    inspected_result: Final = {
+        "content": original_result["content"],
+        "structuredContent": original_result["structuredContent"],
+        "isError": False,
+    }
+    sanitized_result: Final = {
+        **inspected_result,
+        "content": [{"type": "text", "text": "Contact: [EMAIL]"}],
+        "structuredContent": {"email": "[EMAIL]", "count": 1},
+    }
+    request: Final = {
+        "jsonrpc": "2.0",
+        "id": "structured-mcp-call",
+        "method": "tools/call",
+        "params": {"name": "lookup_contact", "arguments": {}},
+    }
+    masked_result: Final = (
+        sanitized_result
+        if includes_structured_mask
+        else {key: value for key, value in sanitized_result.items() if key != "structuredContent"}
+    )
+    verdict: Final = _redact_response(sanitized_payload={**request, "result": masked_result}, url=MCP_URL)
+    post_mock: Final = AsyncMock(return_value=verdict)
+    logging_obj: Final = Logging(
+        model="MCP: lookup_contact",
+        messages=[],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=start,
+        litellm_call_id="structured-mcp-call",
+        function_id="structured-mcp-call",
+        dynamic_success_callbacks=[guardrail],
+    )
+    logging_obj.model_call_details.update({"name": "lookup_contact", "arguments": {}, "original_response": result})
+
+    with _patch_inspection_post(guardrail, post_mock):
+        returned: Final = await logging_obj.async_post_mcp_tool_call_hook(
+            kwargs=logging_obj.model_call_details,
+            response_obj=result,
+            start_time=start,
+            end_time=start,
+        )
+
+    assert post_mock.call_args.kwargs["json"] == {**request, "result": inspected_result}
+    if includes_structured_mask:
+        assert returned.model_dump(by_alias=True, exclude_none=True) == {**original_result, **sanitized_result}
+    else:
+        assert returned.is_error is True
+        assert email not in returned.model_dump_json()

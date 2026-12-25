@@ -147,17 +147,18 @@ class _CiscoAIDefenseMcpMixin:
             )
             return None
 
-        mcp_tool_response: Final = self._extract_mcp_tool_call_response(response_obj)
+        original_response: Final = kwargs.get("original_response")
+        mcp_tool_response: Final = (
+            original_response if original_response is not None else self._extract_mcp_tool_call_response(response_obj)
+        )
         if mcp_tool_response is None:
             verbose_proxy_logger.debug("Cisco AI Defense guardrail: no MCP tool response payload to scan, skipping")
             return None
 
-        original_response: Final = kwargs.get("original_response")
         try:
             await self._inspect_mcp_response(
                 request_data=request_data,
                 response=mcp_tool_response,
-                redact_response_obj=(original_response if original_response is not None else mcp_tool_response),
             )
         except HTTPException as exc:
             blocking_response = self._build_blocking_mcp_response(detail=exc.detail, original_response_obj=response_obj)
@@ -326,7 +327,6 @@ class _CiscoAIDefenseMcpMixin:
         request_data: dict[str, object],
         response: object,
         user_api_key_dict: UserAPIKeyAuth | None = None,
-        redact_response_obj: object = None,
     ) -> object:
         del user_api_key_dict  # carried via logging metadata, not the wire payload
         url: Final = f"{self.api_base}{self.inspect_path}"
@@ -358,7 +358,7 @@ class _CiscoAIDefenseMcpMixin:
             request_data=request_data,
             context=_ScanContext(surface="mcp", direction="output"),
             start_time=start_time,
-            response_obj=(response if redact_response_obj is None else redact_response_obj),
+            response_obj=response,
         )
 
     def _build_mcp_request_payload(
