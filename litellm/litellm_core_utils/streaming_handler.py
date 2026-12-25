@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
+    served_from_cache,
     set_extra_attribute,
     set_hidden_param,
     stored_attribute,
@@ -169,6 +170,7 @@ _GCHUNK_VALUE_FIELDS: Final[tuple[str, ...]] = (
 )
 _ABSENT_FIELD: Final = object()
 _CompleteStreamingResponse = ModelResponse | TextCompletionResponse | ModelResponseStream | None
+_BuiltResponse = TypeVar("_BuiltResponse")
 _USAGE_COST_HEADER_PROVIDERS: Final[frozenset[str]] = frozenset(
     {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE_GO.value}
 )
@@ -208,6 +210,13 @@ def _stamp_usage_cost(
     if chunk_hidden is not None and UPSTREAM_USAGE_COST in complete_hidden:
         chunk_hidden[UPSTREAM_USAGE_COST] = complete_hidden[UPSTREAM_USAGE_COST]
     stamp_litellm_bill_on_usage(usage_chunk, usage, float(bill))
+
+
+def bill_cache_replay_at_zero(stream: object, built: _BuiltResponse) -> _BuiltResponse:
+    usage: Final[object] = getattr(built, "usage", None)
+    if usage is not None and served_from_cache(stream):
+        stamp_litellm_bill_on_usage(built, usage, 0.0)
+    return built
 
 
 def _stamp_served_service_tier(response: ModelResponseStream, complete_streaming_response: ModelResponse) -> None:
@@ -2964,34 +2973,30 @@ class CustomStreamWrapper:
         except Exception:
             return None
 
-    def _bill_replayed_cache_hit(self, built: _CompleteStreamingResponse) -> _CompleteStreamingResponse:
-        usage: Final[object] = getattr(built, "usage", None)
-        if self.custom_llm_provider == "cached_response" and usage is not None:
-            stamp_litellm_bill_on_usage(built, usage, 0.0)
-        return built
-
     def _build_complete_streaming_response(self) -> _CompleteStreamingResponse:
         try:
-            return self._bill_replayed_cache_hit(
+            return bill_cache_replay_at_zero(
+                self,
                 litellm.stream_chunk_builder(
                     chunks=self.chunks,
                     messages=self.messages,
                     logging_obj=self.logging_obj,
                     count_prompt_tokens=self.count_prompt_tokens,
-                )
+                ),
             )
         except Exception as e:
             return self._builder_failure_response(e)
 
     async def _async_build_complete_streaming_response(self) -> _CompleteStreamingResponse:
         try:
-            return self._bill_replayed_cache_hit(
+            return bill_cache_replay_at_zero(
+                self,
                 await asyncify(litellm.stream_chunk_builder)(
                     chunks=self.chunks,
                     messages=self.messages,
                     logging_obj=self.logging_obj,
                     count_prompt_tokens=self.count_prompt_tokens,
-                )
+                ),
             )
         except Exception as e:
             return self._builder_failure_response(e)

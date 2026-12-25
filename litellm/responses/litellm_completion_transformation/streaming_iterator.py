@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
     _ThinkingChunk,  # pyright: ignore[reportPrivateUsage]  # the chunk shape get_combined_thinking_content reads
     should_skip_partial_stream_rebuild,
 )
+from litellm.litellm_core_utils.streaming_handler import bill_cache_replay_at_zero
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_call_fields,
     anthropic_server_tool_calls,
@@ -1059,9 +1060,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def create_litellm_model_response(self) -> ModelResponse | None:
         response: Final = cast(
             ModelResponse | None,
-            stream_chunk_builder(
-                chunks=self.collected_chat_completion_chunks,
-                logging_obj=self.litellm_logging_obj,
+            bill_cache_replay_at_zero(
+                self.litellm_custom_stream_wrapper,
+                stream_chunk_builder(
+                    chunks=self.collected_chat_completion_chunks,
+                    logging_obj=self.litellm_logging_obj,
+                ),
             ),
         )
         if response is not None and self._accumulated_provider_specific_fields:

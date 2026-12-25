@@ -9871,3 +9871,48 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
         if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
     ]
     assert outputs == expected
+
+
+@pytest.mark.asyncio
+async def test_bridged_stream_cache_hit_reports_the_zero_cost_it_bills(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm._uuid import uuid
+    from litellm.caching.caching import Cache
+    from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+        LiteLLMCompletionStreamingIterator,
+    )
+
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    messages: Final = [{"role": "user", "content": f"bridged cache cost {uuid.uuid4()}"}]
+
+    async def completed_cost() -> object:
+        chat_stream: Final = await litellm.acompletion(
+            model="anthropic/claude-sonnet-5-5",
+            messages=messages,
+            mock_response="Thursday looks driest, so plan the walking tour then.",
+            stream=True,
+            caching=True,
+            api_key="test-key",
+        )
+        iterator: Final = LiteLLMCompletionStreamingIterator(
+            model="anthropic/claude-sonnet-5-5",
+            litellm_custom_stream_wrapper=chat_stream,
+            request_input=messages[0]["content"],
+            responses_api_request={},
+            custom_llm_provider="anthropic",
+        )
+        events: Final = [event async for event in iterator]
+        for _ in range(200):
+            await asyncio.gather(*_PENDING_CACHE_WRITES)
+            if cache.cache.cache_dict:
+                break
+            await asyncio.sleep(0.05)
+        completed: Final = next(event for event in events if event.type == "response.completed")
+        return completed.response.usage.cost
+
+    miss_cost: Final = await completed_cost()
+    hit_cost: Final = await completed_cost()
+
+    assert isinstance(miss_cost, float) and miss_cost > 0
+    assert hit_cost == 0.0
