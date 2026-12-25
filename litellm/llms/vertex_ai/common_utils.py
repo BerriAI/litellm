@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache, partial
-from itertools import accumulate, chain, islice, starmap, takewhile
+from itertools import accumulate, chain, islice, repeat, starmap, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
@@ -993,13 +993,56 @@ def _defs_bytes_inlined_within(body: Mapping[str, JsonValue], defs: Mapping[str,
     return inlined_defs_bytes_at_least(body, defs, bytes_left + 1, estimate_bytes=estimate_sent_json_bytes)
 
 
+def _ref_name(branch: JsonValue) -> str | None:
+    match branch:
+        case {"$ref": str() as ref}:
+            return ref.split("/")[-1]
+        case _:
+            return None
+
+
+def _refs_merged_as_branches(branch: JsonValue, depth: int = 0) -> frozenset[str]:
+    match branch:
+        case {"anyOf": list() as branches} if depth <= DEFAULT_MAX_RECURSE_DEPTH:
+            return frozenset[str]().union(*(_refs_merged_as_branches(inner, depth + 1) for inner in branches))
+        case _:
+            return frozenset(filter(None, (_ref_name(branch),)))
+
+
+def _refs_in_typed_unions(node: JsonValue) -> frozenset[str]:
+    match node:
+        case {"type": _, "anyOf": list() as branches}:
+            return frozenset[str]().union(*map(_refs_merged_as_branches, branches))
+        case _:
+            return frozenset()
+
+
+def _grown_by_the_newest_roots(
+    reached_and_newest: tuple[frozenset[str], frozenset[str]], defs: Mapping[str, JsonValue]
+) -> tuple[frozenset[str], frozenset[str]]:
+    reached, newest = reached_and_newest
+    found: Final = frozenset[str]().union(*(_refs_merged_as_branches(defs.get(name)) for name in newest)) - reached
+    return reached | found, found
+
+
+def _defs_merged_into_typed_unions(body: Mapping[str, JsonValue], defs: Mapping[str, JsonValue]) -> frozenset[str]:
+    nodes: Final = _json_nodes(cast(JsonValue, [body, *defs.values()]))  # cast-ok: the tool's schema parts are JSON
+    direct: Final = frozenset[str]().union(*map(_refs_in_typed_unions, nodes))
+    steps: Final = accumulate(repeat(defs), _grown_by_the_newest_roots, initial=(direct, direct))
+    return next(reached for reached, newest in steps if not newest)
+
+
 def _schema_parts_gemini_receives(
     body: Mapping[str, JsonValue], defs: Mapping[str, JsonValue], bytes_left: int, types_keeping_enums: AbstractSet[str]
 ) -> tuple[dict[str, JsonValue], Mapping[str, object], int]:
     received_body: Final = _node_gemini_receives(body, types_keeping_enums)
+    merged_defs: Final = _defs_merged_into_typed_unions(body, defs)
     received_defs: Final = defs_with_alias_chains_shortened(
         received_body,
-        {name: _schema_gemini_receives(definition, types_keeping_enums) for name, definition in defs.items()},
+        {
+            name: _schema_gemini_receives(definition, types_keeping_enums, keeps_enum=name in merged_defs)
+            for name, definition in defs.items()
+        },
     )
     return received_body, received_defs, _defs_bytes_inlined_within(received_body, received_defs, bytes_left)
 
@@ -1022,8 +1065,10 @@ def _schema_parts_to_inline_within(
 
 
 def _gemini_receives_every_part(body: Mapping[str, JsonValue], defs: Mapping[str, JsonValue]) -> bool:
+    merged_defs: Final = _defs_merged_into_typed_unions(body, defs)
     return _node_gemini_receives(body, _TYPES_KEEPING_ENUMS) == body and all(
-        _schema_gemini_receives(definition, _TYPES_KEEPING_ENUMS) == definition for definition in defs.values()
+        _schema_gemini_receives(definition, _TYPES_KEEPING_ENUMS, keeps_enum=name in merged_defs) == definition
+        for name, definition in defs.items()
     )
 
 
@@ -1350,7 +1395,7 @@ def _gemini_receives(keyword: object, node: Mapping[str, JsonValue], types_keepi
 
 
 def _subschemas_gemini_receives(
-    keyword: str, value: JsonValue, types_keeping_enums: AbstractSet[str], depth: int
+    keyword: str, value: JsonValue, types_keeping_enums: AbstractSet[str], depth: int, merges_branches: bool
 ) -> JsonValue:
     match keyword, value:
         case "properties", dict() as properties:
@@ -1360,17 +1405,24 @@ def _subschemas_gemini_receives(
             }
         case "items", dict() as items:
             return _schema_gemini_receives(items, types_keeping_enums, depth + 1)
-        case "anyOf" | "oneOf" | "allOf", list() as branches:
+        case "anyOf", list() as branches:
+            return [
+                _schema_gemini_receives(branch, types_keeping_enums, depth + 1, keeps_enum=merges_branches)
+                for branch in branches
+            ]
+        case "oneOf" | "allOf", list() as branches:
             return [_schema_gemini_receives(branch, types_keeping_enums, depth + 1) for branch in branches]
         case _:
             return value
 
 
 def _node_gemini_receives(
-    node: Mapping[str, JsonValue], types_keeping_enums: AbstractSet[str], depth: int = 0
+    node: Mapping[str, JsonValue], types_keeping_enums: AbstractSet[str], depth: int = 0, keeps_enum: bool = False
 ) -> dict[str, JsonValue]:
     received: Final = {
-        keyword: value for keyword, value in node.items() if _gemini_receives(keyword, node, types_keeping_enums)
+        keyword: value
+        for keyword, value in node.items()
+        if (keeps_enum and keyword == "enum") or _gemini_receives(keyword, node, types_keeping_enums)
     }
     kept: Final = (
         {keyword: received.get(keyword) for keyword in node}
@@ -1379,16 +1431,20 @@ def _node_gemini_receives(
     )
     return {
         keyword: _enum_holding_the_same_types(value)
-        if keyword == "enum" and _build_drops_untyped_enum(node)
-        else _subschemas_gemini_receives(keyword, value, types_keeping_enums, depth)
+        if keyword == "enum" and not keeps_enum and _build_drops_untyped_enum(node)
+        else _subschemas_gemini_receives(
+            keyword, value, types_keeping_enums, depth, merges_branches=keeps_enum or "type" in node
+        )
         for keyword, value in kept.items()
     }
 
 
-def _schema_gemini_receives(schema: JsonValue, types_keeping_enums: AbstractSet[str], depth: int = 0) -> JsonValue:
+def _schema_gemini_receives(
+    schema: JsonValue, types_keeping_enums: AbstractSet[str], depth: int = 0, keeps_enum: bool = False
+) -> JsonValue:
     if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
         return schema
-    return _node_gemini_receives(schema, types_keeping_enums, depth)
+    return _node_gemini_receives(schema, types_keeping_enums, depth, keeps_enum)
 
 
 def _keyword_sends_a_ref_as_written(keyword: str, value: JsonValue, depth: int) -> bool:

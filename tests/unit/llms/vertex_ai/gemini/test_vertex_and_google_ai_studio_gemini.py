@@ -863,6 +863,44 @@ def test_a_tool_whose_shared_enum_the_build_drops_maps_the_same_when_its_copy_pa
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("field", "code"),
+    [
+        ({"$ref": "#/$defs/Code"}, {"type": "string", "anyOf": [{"enum": ["red", "green", "blue", 0]}]}),
+        ({"$ref": "#/$defs/Code"}, {"type": "integer", "anyOf": [{"enum": [1, 2, 3]}, {"minimum": 100}]}),
+        ({"type": "string", "anyOf": [{"$ref": "#/$defs/Code"}]}, {"enum": ["red", "green", "blue", 0]}),
+        ({"type": "integer", "anyOf": [{"$ref": "#/$defs/Code"}]}, {"type": "number", "enum": [1, 2, 3]}),
+        ({"type": "integer", "anyOf": [{"$ref": "#/$defs/Code"}]}, {"type": ["number"], "enum": [1, 2, 3]}),
+        ({"type": "string", "anyOf": [{"anyOf": [{"$ref": "#/$defs/Code"}]}]}, {"enum": ["red", "green", "blue", 0]}),
+    ],
+    ids=[
+        "inline-mixed-enum-under-a-string",
+        "inline-enum-under-an-integer",
+        "shared-mixed-enum-under-a-string",
+        "number-enum-under-an-integer",
+        "number-list-enum",
+        "nested-union",
+    ],
+)
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_shared_def_merged_into_a_typed_union_keeps_its_enum_when_an_extension_takes_the_copy_past_the_limit(
+    config: VertexGeminiConfig, model: str, field: dict[str, object], code: dict[str, object]
+) -> None:
+    def mapped_tools(extension_size: int) -> object:
+        return config.map_openai_params(
+            non_default_params={
+                "tools": [_codes_tool("codes", 150, field, {**code, "x-codes": list(range(extension_size))})]
+            },
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )["tools"]
+
+    assert mapped_tools(20_000) == mapped_tools(1)
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
 def test_an_untyped_enum_beside_prefix_items_maps_the_same_when_an_extension_takes_its_copy_past_the_limit(
     config: VertexGeminiConfig,
