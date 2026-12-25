@@ -79,7 +79,11 @@ from litellm.proxy.auth.auth_checks import (
 from litellm.proxy.auth.auth_exception_handler import (
     _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # one auth-failure mapping, shared with user_api_key_auth
 )
-from litellm.proxy.auth.auth_utils import carries_client_side_overrides, route_in_additonal_public_routes
+from litellm.proxy.auth.auth_utils import (
+    carries_client_side_overrides,
+    get_request_route,
+    route_in_additonal_public_routes,
+)
 from litellm.proxy.auth.user_api_key_auth import (
     UserAPIKeyAuth,
     is_no_auth_dev_mode,
@@ -3046,8 +3050,9 @@ async def _responses_websocket_session(
         return
 
     proxy_logging_obj.leave_responses_websocket_reservation_to_close()
-    socket_path: Final = websocket.scope.get("path")
-    socket_route: Final = socket_path if isinstance(socket_path, str) and socket_path else _RESPONSES_WS_ROUTE
+    socket_route: Final = get_request_route(
+        Request(scope={"path": _RESPONSES_WS_ROUTE, **websocket.scope, "type": "http"})
+    )
     refused_turns: Final = _RefusedTurns()
     unfinished_turn: Final = asyncio.Event()
     relay_crashed: Final = asyncio.Event()

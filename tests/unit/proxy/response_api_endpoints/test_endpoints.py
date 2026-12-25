@@ -3277,9 +3277,13 @@ class TestResponsesWSFirstFrameModelAuth:
             "last",
         ]
 
-    @pytest.mark.parametrize(("path", "answered"), [("/responses", True), ("/v1/responses", False)])
+    @pytest.mark.parametrize(
+        ("root_path", "path", "answered"),
+        [("", "/responses", True), ("", "/v1/responses", False), ("/genai", "/genai/responses", True)],
+        ids=["public-route", "other-route", "public-route-under-root-path"],
+    )
     def test_turn_without_user_is_answered_only_on_the_socket_route_the_operator_made_public(
-        self, monkeypatch: pytest.MonkeyPatch, path: str, answered: bool
+        self, monkeypatch: pytest.MonkeyPatch, root_path: str, path: str, answered: bool
     ) -> None:
         import litellm.proxy.proxy_server as ps
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
@@ -3333,7 +3337,7 @@ class TestResponsesWSFirstFrameModelAuth:
         monkeypatch.setitem(
             app.dependency_overrides, user_api_key_auth_websocket, lambda: UserAPIKeyAuth(api_key=MASTER_KEY)
         )
-        with TestClient(app).websocket_connect(f"{path}?model={model}") as websocket:
+        with TestClient(app, root_path=root_path).websocket_connect(f"{path}?model={model}") as websocket:
             websocket.send_json({"type": "response.create", "model": model, "input": "no user"})
             reply: Final = websocket.receive_json()
 
