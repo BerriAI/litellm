@@ -884,11 +884,13 @@ def _search_with_follow_up(
         return page
     try:
         with logging_obj.preserving_original_request_for_retry():
-            follow_up: Final = _search_page(provider_config, send(again.params), logging_obj)
+            follow_up_response: Final = send(again.params)
+            follow_up: Final = _search_page(provider_config, follow_up_response, logging_obj)
     except _FOLLOW_UP_SEARCH_ERRORS as error:
         verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
         return page
     logging_obj.record_recovered_provider_errors(())
+    provider_config.search_again_answered(follow_up_response)
     return _fuller_page(page, follow_up, again.keep)
 
 
@@ -907,11 +909,13 @@ async def _asearch_with_follow_up(
         return page
     try:
         with logging_obj.preserving_original_request_for_retry():
-            follow_up: Final = _search_page(provider_config, await send(again.params), logging_obj)
+            follow_up_response: Final = await send(again.params)
+            follow_up: Final = _search_page(provider_config, follow_up_response, logging_obj)
     except _FOLLOW_UP_SEARCH_ERRORS as error:
         verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
         return page
     logging_obj.record_recovered_provider_errors(())
+    provider_config.search_again_answered(follow_up_response)
     return _fuller_page(page, follow_up, again.keep)
 
 

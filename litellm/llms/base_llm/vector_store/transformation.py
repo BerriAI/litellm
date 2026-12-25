@@ -342,6 +342,9 @@ class BaseVectorStoreConfig:
     ) -> SearchAgain | None:
         return None
 
+    def search_again_answered(self, response: httpx.Response) -> None:
+        return None
+
     def calculate_vector_store_cost(
         self,
         response: VectorStoreSearchResponse,

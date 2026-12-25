@@ -12,7 +12,12 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    decoded_json_object,
+    drops_unsupported_params,
+    keyword_arguments,
+)
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig, SearchAgain
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
@@ -212,9 +217,17 @@ def _text_filter_finds_every_text_hit(hits: tuple[BedrockKBRetrievalResult, ...]
     )
 
 
+_FILLED_STORES: Final[set[str]] = set()  # mutable-ok: per-process memory of stores a text-only follow-up filled
+
+
 def _text_hits_filter(sent_filter: object) -> Mapping[str, object]:
     text_only: Final[Mapping[str, object]] = {"equals": {"key": _MODALITY_KEY, "value": "TEXT"}}
-    return text_only if sent_filter is None else {"andAll": [sent_filter, text_only]}
+    if sent_filter is None:
+        return text_only
+    members: Final = as_object_list(decoded_json_object(sent_filter).get("andAll"))
+    if sent_filter == text_only or (members is not None and text_only in members):
+        return decoded_json_object(sent_filter)
+    return {"andAll": [sent_filter, text_only]}
 
 
 _BEDROCK_IMAGE_FORMATS: Final[Mapping[VectorStoreSearchImageMediaType, BedrockKBImageFormat]] = MappingProxyType(
@@ -231,6 +244,12 @@ _RETRIEVAL_QUERY_UNSUPPORTED: Final = (
 
 class _QueryImageParams(TypedDict, total=False):
     query_image: ReadOnly[VectorStoreSearchQueryImage | None]
+
+
+def _filters_text_first(url: str, params: _QueryImageParams, retrieval_config: object) -> bool:
+    if url not in _FILLED_STORES or "rerankingConfiguration" in _vector_search_configuration(retrieval_config):
+        return False
+    return "query_image" not in params or params["query_image"] is None
 
 
 def _retrieval_query(query: str, params: _QueryImageParams) -> BedrockKBRetrievalQuery:
@@ -522,6 +541,10 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
             _item_assignment_target(_setdefault_target(retrieval_config).setdefault("vectorSearchConfiguration", {}))[
                 "filter"
             ] = filters
+        if _filters_text_first(url, vector_store_search_optional_params, retrieval_config):
+            _item_assignment_target(_setdefault_target(retrieval_config).setdefault("vectorSearchConfiguration", {}))[
+                "filter"
+            ] = dict(_text_hits_filter(_vector_search_configuration(retrieval_config).get("filter")))
         if retrieval_config:
             request_body["retrievalConfiguration"] = cast(BedrockKBRetrievalConfiguration, retrieval_config)
         user_context: Final = self._user_context(caller_sources)
@@ -621,6 +644,9 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
                 status_code=response.status_code,
                 headers=response.headers,
             )
+
+    def search_again_answered(self, response: httpx.Response) -> None:
+        _FILLED_STORES.add(str(response.request.url))
 
     def search_again(
         self,

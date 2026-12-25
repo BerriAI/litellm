@@ -1,6 +1,7 @@
 import json
 import time
 import traceback
+from uuid import uuid4
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
@@ -1233,6 +1234,7 @@ class _MultimodalKnowledgeBase:
         self.first_answer_seconds: Final = first_answer_seconds
         self.searches: Final[list[dict[str, object]]] = []
         self.read_timeouts: Final[list[object]] = []
+        self.knowledge_base_id: Final = uuid4().hex[:10].upper()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         search: Final = json.loads(request.read()).get("retrievalConfiguration", {}).get("vectorSearchConfiguration", {})
@@ -1255,7 +1257,7 @@ async def _search_multimodal_knowledge_base(
     asynchronous: bool, knowledge_base: _MultimodalKnowledgeBase, **search: object
 ) -> list[str]:
     request_kwargs: Final = {
-        "vector_store_id": "T37J8R4WTM",
+        "vector_store_id": knowledge_base.knowledge_base_id,
         "query": "red circle",
         "custom_llm_provider": "bedrock",
         "aws_access_key_id": "test_access_key",
@@ -1441,3 +1443,39 @@ async def test_text_search_with_a_timeout_that_is_not_a_number_still_searches(as
     )
 
     assert len(hits) == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_later_text_searches_on_a_filled_store_send_the_text_filter_first(asynchronous: bool) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IIITTTT", teams="aaaaaba")
+
+    first: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2)
+    later: Final = await _search_multimodal_knowledge_base(
+        asynchronous, knowledge_base, max_num_results=2, filters={"type": "eq", "key": "team", "value": "a"}
+    )
+    image_search: Final = await _search_multimodal_knowledge_base(
+        asynchronous, knowledge_base, max_num_results=2, query="", query_image=QUERY_IMAGE
+    )
+
+    assert first == ["text at rank 3", "text at rank 4"]
+    assert later == ["text at rank 3", "text at rank 4"]
+    assert image_search == ["image", "image"]
+    assert [search.get("filter") for search in knowledge_base.searches] == [
+        None,
+        TEXT_ONLY_FILTER,
+        {"andAll": [{"equals": {"key": "team", "value": "a"}}, TEXT_ONLY_FILTER]},
+        None,
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_a_store_whose_follow_up_failed_is_not_filtered_first(asynchronous: bool) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IIITT", failing_filters=True)
+
+    await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2)
+    hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2)
+
+    assert hits == []
+    assert [search.get("filter") for search in knowledge_base.searches] == [None, TEXT_ONLY_FILTER, None, TEXT_ONLY_FILTER]
