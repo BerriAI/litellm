@@ -104,7 +104,7 @@ from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.socket_logging import SocketLogging
-from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_send, redact_key_query_param
+from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_send, redact_key_query_suffix
 from litellm.llms.anthropic.common_utils import (
     anthropic_accepts_user_id,
     anthropic_upstream_user_id_limit,
@@ -190,6 +190,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     filter_iap_provider_headers,
     filter_iap_provider_query,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
+    logged_request_url,
     matches_proxy_key_header,
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
@@ -1010,7 +1011,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_dict),
                 COMMITTED_BUDGET_SPEND_PARAM: user_api_key_dict.committed_budget_spend or CommittedBudgetSpend(),
                 "proxy_server_request": {
-                    "url": redact_key_query_param(str(request.url)),
+                    "url": logged_request_url(request),
                     "method": request.method,
                     "body": copy.copy(_parsed_body),  # use copy instead of deepcopy
                     "headers": redact_credential_headers(request.headers),
@@ -2304,9 +2305,8 @@ async def pass_through_request(
                         media_type="application/json",
                     )
 
-        logging_url: Final = redact_key_query_param(
-            str(url.copy_merge_params(requested_query_params or {}))  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
-        )
+        sent_url: Final = url.copy_merge_params(requested_query_params or {})  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
+        logging_url: Final = redact_key_query_suffix(str(sent_url), sent_url.query.decode())
 
         outgoing_body: Final = cast("Mapping[str, object] | None", _parsed_body)  # cast-ok: json
         outbound_headers, upstream_body = _filtered_upstream_request(

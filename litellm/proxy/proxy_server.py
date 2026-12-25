@@ -478,7 +478,6 @@ from litellm.litellm_core_utils.sensitive_data_masker import (
     mask_sensitive_keys,
 )
 from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
-from litellm.litellm_core_utils.url_utils import redact_key_query_param
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.context_management.inference_view import (
     InferenceRequestView,
@@ -858,6 +857,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
     drop_client_set_user_api_key_fields,
+    logged_request_url,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
@@ -21674,7 +21674,7 @@ async def async_queue_request(
 
         # Include original request and headers in the data
         data["proxy_server_request"] = {
-            "url": redact_key_query_param(str(request.url)),
+            "url": logged_request_url(request),
             "method": request.method,
             "headers": safe_get_request_headers(request).copy(),
             "body": copy.copy(data),  # use copy instead of deepcopy
@@ -21714,7 +21714,7 @@ async def async_queue_request(
         queued_metadata["user_api_key_team_object_permission_id"] = getattr(
             user_api_key_dict, "team_object_permission_id", None
         )
-        queued_metadata["endpoint"] = redact_key_query_param(str(request.url))
+        queued_metadata["endpoint"] = logged_request_url(request)
         LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
             headers=_headers, data=data, _metadata_variable_name="metadata"
         )

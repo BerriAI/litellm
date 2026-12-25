@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.url_utils import (
     join_api_base,
     redact_key_query,
     redact_key_query_param,
+    redact_key_query_suffix,
     validate_url,
 )
 
@@ -1403,4 +1404,31 @@ def test_redact_key_query_param_masks_every_key_value_and_leaves_urls_without_on
 )
 def test_redact_key_query_masks_a_bare_query_string(query: str, logged: str) -> None:
     assert redact_key_query(query) == logged
+
+
+@pytest.mark.parametrize(
+    "url, query, logged",
+    [
+        (
+            f"http://localhost:4000/v1beta/models/gemini?x:generateContent?key={_QUERY_KEY}",
+            f"key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/gemini?x:generateContent?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models/gemini#x:generateContent?alt=sse&key={_QUERY_KEY}",
+            f"alt=sse&key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/gemini#x:generateContent?alt=sse&key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models?key={_QUERY_KEY}",
+            "pageSize=5",
+            f"http://localhost:4000/v1beta/models?key={REDACTED_HEADER_VALUE}",
+        ),
+        ("http://localhost:4000/v1beta/models", "", "http://localhost:4000/v1beta/models"),
+    ],
+)
+def test_redact_key_query_suffix_masks_the_sent_query_whatever_the_path_holds(
+    url: str, query: str, logged: str
+) -> None:
+    assert redact_key_query_suffix(url, query) == logged
 

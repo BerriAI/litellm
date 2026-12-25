@@ -136,6 +136,13 @@ def redact_key_query_param(url: str) -> str:
     return f"{base}?{masked}{hash_mark}{fragment}"
 
 
+def redact_key_query_suffix(url: str, query: str) -> str:
+    suffix: Final = f"?{query}"
+    if query and url.endswith(suffix):
+        return f"{url.removesuffix(suffix)}?{redact_key_query(query)}"
+    return redact_key_query_param(url)
+
+
 def is_https_url_with_host(url: str) -> bool:
     try:
         parsed_url: Final = urlsplit(url)

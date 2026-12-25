@@ -15673,10 +15673,17 @@ _QUERY_KEY: Final = "query-key-of-the-caller"
 
 
 @pytest.mark.asyncio
-async def test_native_generate_content_logs_its_url_with_the_query_key_masked() -> None:
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+        "/v1beta/models/gemini?x:streamGenerateContent",
+        "/v1beta/models/gemini#x:streamGenerateContent",
+    ],
+)
+async def test_native_generate_content_logs_its_url_with_the_query_key_masked(path: str) -> None:
     from litellm.proxy.proxy_server import ProxyConfig
 
-    path: Final = "/v1beta/models/gemini-3.8-flash:streamGenerateContent"
     request: Final = Request(
         {
             "type": "http",
