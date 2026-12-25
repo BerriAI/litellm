@@ -42,7 +42,7 @@ from litellm.llms.vertex_ai.common_utils import (
     supports_response_json_schema,
     validate_vertex_location,
     vertex_request_labels_from_litellm_params,
-    with_forced_bare_root_unions_on_parameters,
+    with_forced_bare_root_unions_google_accepts,
 )
 from litellm.llms.vertex_ai.count_tokens import handler as vertex_count_tokens_handler
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
@@ -3562,21 +3562,27 @@ def test_map_function_shares_one_anyof_merge_budget_across_the_request_tools():
     assert entries[1] == {"anyOf": [{"type": "object", "properties": _ENTRY_PROPERTIES, "nullable": True}]}
 
 
+def _root_ref_to(union: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {"$ref": "#/$defs/Choice", "$defs": {"Choice": union}}
+
+
 def test_forced_bare_root_unions_share_one_anyof_merge_budget_across_the_declarations():
     declarations: Final = [
         {
             "name": f"tool_{n}",
-            "parametersJsonSchema": {
-                "anyOf": [
-                    {"type": "object", "properties": {"entry": _entry_whose_merge_adds_about_6_kb()}},
-                    {"type": "object", "properties": {"other": {"type": "string"}}},
-                ]
-            },
+            "parametersJsonSchema": _root_ref_to(
+                {
+                    "anyOf": [
+                        {"type": "object", "properties": {"entry": _entry_whose_merge_adds_about_6_kb()}},
+                        {"type": "object", "properties": {"other": {"type": "string"}}},
+                    ]
+                }
+            ),
         }
         for n in range(4)
     ]
 
-    converted: Final = with_forced_bare_root_unions_on_parameters(
+    converted: Final = with_forced_bare_root_unions_google_accepts(
         [{"function_declarations": declarations}], {"functionCallingConfig": {"mode": "ANY"}}, False
     )
 
@@ -3601,17 +3607,19 @@ def test_forced_bare_root_unions_skip_anyof_merges_whose_enum_copies_pass_the_re
         "function_declarations": [
             {
                 "name": "lookup",
-                "parametersJsonSchema": {
-                    "anyOf": [
-                        {"type": "object", "properties": {"field": _PARENT_FIELDS_A_SINGLE_TYPE_DROPS}},
-                        {"type": "object", "properties": {"other": {"type": "string"}}},
-                    ]
-                },
+                "parametersJsonSchema": _root_ref_to(
+                    {
+                        "anyOf": [
+                            {"type": "object", "properties": {"field": _PARENT_FIELDS_A_SINGLE_TYPE_DROPS}},
+                            {"type": "object", "properties": {"other": {"type": "string"}}},
+                        ]
+                    }
+                ),
             }
         ]
     }
 
-    converted: Final = with_forced_bare_root_unions_on_parameters(
+    converted: Final = with_forced_bare_root_unions_google_accepts(
         [pinned_tool, forced_tool], {"functionCallingConfig": {"mode": "ANY"}}, False
     )
 

@@ -1340,14 +1340,15 @@ def _declarations(model: str, tool_choice: str, extra_body: dict[str, object] | 
     ],
 )
 @pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-4-argon"])
-def test_a_tool_call_forced_through_extra_body_keeps_a_bare_root_union_tool_as_tool_choice_does(
+def test_a_tool_call_forced_through_extra_body_sends_a_bare_root_union_tool_as_tool_choice_does(
     model: str, extra_body: dict[str, object] | None, forced: bool
 ) -> None:
     lookup, weather = _declarations(model, "auto", extra_body)
     forced_lookup, forced_weather = _declarations(model, "required", None)
     free_lookup, _ = _declarations(model, "auto", None)
 
-    assert "parameters" in forced_lookup and "parametersJsonSchema" in free_lookup
+    assert "properties" in forced_lookup["parametersJsonSchema"]
+    assert "properties" not in free_lookup["parametersJsonSchema"]
     assert lookup == (forced_lookup if forced else free_lookup)
     assert weather == forced_weather
 
@@ -1376,7 +1377,7 @@ def test_gemini_serializes_schema_constrained_tool_choice(
     )
 
     assert body["toolConfig"]["functionCallingConfig"]["mode"] == mode
-    assert "parameters" in body["tools"][0]["function_declarations"][0]
+    assert "properties" in body["tools"][0]["function_declarations"][0]["parametersJsonSchema"]
 
 
 @pytest.mark.parametrize(

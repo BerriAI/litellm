@@ -136,6 +136,7 @@ from ..common_utils import (
     has_const,
     parameters_json_schema_for,
     supports_response_json_schema,
+    with_branch_properties_on_root,
     with_enums_that_fit,
     with_merges_that_fit,
     with_pins_that_fit,
@@ -904,7 +905,7 @@ def _parameters_json_schema(
     json_schema: Final = None if parameters is None else parameters_json_schema_for(parameters, pin_consts)
     if json_schema is None or declared_function_name(tool) not in forced_function_names:
         return json_schema
-    return None if has_bare_root_union(json_schema) else json_schema
+    return with_branch_properties_on_root(json_schema) if has_bare_root_union(json_schema) else json_schema
 
 
 def _parameters_json_schemas(

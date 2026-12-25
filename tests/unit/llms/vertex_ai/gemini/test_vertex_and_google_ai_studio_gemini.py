@@ -4399,8 +4399,8 @@ _ROOT_ONE_OF: Final = {"oneOf": [_LOOKUP_BY_A, _LOOKUP_BY_B]}
 @pytest.mark.parametrize(
     ("lookup_parameters", "tool_choice", "expected_field"),
     [
-        (_ROOT_ONE_OF, "required", "parameters"),
-        (_ROOT_ONE_OF, {"type": "function", "function": {"name": "lookup"}}, "parameters"),
+        (_ROOT_ONE_OF, "required", "parametersJsonSchema"),
+        (_ROOT_ONE_OF, {"type": "function", "function": {"name": "lookup"}}, "parametersJsonSchema"),
         (
             {"$ref": "#/$defs/Lookup", "$defs": {"Lookup": {"anyOf": [_LOOKUP_BY_A, _LOOKUP_BY_B]}}},
             "required",
@@ -4429,7 +4429,7 @@ _ROOT_ONE_OF: Final = {"oneOf": [_LOOKUP_BY_A, _LOOKUP_BY_B]}
         "required-root-all-of",
     ],
 )
-def test_vertex_keeps_a_union_root_tool_on_parameters_when_the_call_can_be_forced_to_it(
+def test_vertex_sends_a_union_root_tool_on_the_field_google_accepts_for_the_tool_choice(
     lookup_parameters: Mapping[str, object], tool_choice: str | dict[str, object], expected_field: str
 ) -> None:
     request_params: Final = VertexGeminiConfig().map_openai_params(
@@ -4448,6 +4448,87 @@ def test_vertex_keeps_a_union_root_tool_on_parameters_when_the_call_can_be_force
 
     assert {field for field in ("parameters", "parametersJsonSchema") if field in lookup} == {expected_field}
     assert weather == {"name": "weather", "parameters": _WEATHER_VERTEX_PARAMETERS}
+
+
+_CARD_DEF: Final = {
+    "type": "object",
+    "properties": {"kind": {"type": "string", "enum": ["card"]}, "number": {"type": "string"}},
+    "required": ["kind", "number"],
+}
+_BANK_DEF: Final = {
+    "type": "object",
+    "properties": {"kind": {"type": "string", "enum": ["bank"]}, "iban": {"type": "string"}},
+    "required": ["kind", "iban"],
+}
+_KIND_EITHER: Final = {"anyOf": [{"type": "string", "enum": ["card"]}, {"type": "string", "enum": ["bank"]}]}
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected_properties"),
+    [
+        (
+            {"anyOf": [{"$ref": "#/$defs/Card"}, {"$ref": "#/$defs/Bank"}], "$defs": {"Card": _CARD_DEF, "Bank": _BANK_DEF}},
+            {"kind": _KIND_EITHER, "number": {"type": "string"}, "iban": {"type": "string"}},
+        ),
+        (
+            {
+                "oneOf": [{"$ref": "#/$defs/Card"}, {"$ref": "#/$defs/Bank"}],
+                "discriminator": {"propertyName": "kind"},
+                "$defs": {"Card": _CARD_DEF, "Bank": _BANK_DEF},
+            },
+            {"kind": _KIND_EITHER, "number": {"type": "string"}, "iban": {"type": "string"}},
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "object", "properties": {"note": {"type": "string"}, "a": {"type": "integer"}}},
+                    {"type": "object", "properties": {"note": {"type": "string"}, "b": {"type": "boolean"}}},
+                    {"type": "null"},
+                ]
+            },
+            {"note": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "boolean"}},
+        ),
+    ],
+    ids=["pydantic-union", "pydantic-discriminated-union", "shared-and-null-branches"],
+)
+@pytest.mark.parametrize(
+    "tool_choice", ["required", "validated", {"type": "function", "function": {"name": "pay"}}], ids=str
+)
+def test_vertex_gives_a_forced_union_root_tool_each_branch_property_at_its_root(
+    parameters: dict[str, object], expected_properties: dict[str, object], tool_choice: str | dict[str, object]
+) -> None:
+    declaration: Final = _forced_pay_declaration(parameters, tool_choice)
+
+    assert declaration["parametersJsonSchema"] == {**parameters, "type": "object", "properties": expected_properties}
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"anyOf": [{"required": ["a"]}, {"required": ["b"]}]},
+        {"$ref": "#/$defs/Method", "$defs": {"Method": {"anyOf": [_CARD_DEF, _BANK_DEF]}}},
+    ],
+    ids=["no-branch-properties", "root-ref"],
+)
+def test_vertex_keeps_a_forced_union_root_tool_on_parameters_when_it_has_no_root_to_give_properties(
+    parameters: dict[str, object],
+) -> None:
+    declaration: Final = _forced_pay_declaration(parameters, "required")
+
+    assert "parameters" in declaration and "parametersJsonSchema" not in declaration
+
+
+def _forced_pay_declaration(parameters: dict[str, object], tool_choice: str | dict[str, object]) -> dict[str, object]:
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={
+            "tool_choice": tool_choice,
+            "tools": [{"type": "function", "function": {"name": "pay", "parameters": deepcopy(parameters)}}],
+        },
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+    return request_params["tools"][0]["function_declarations"][0]
 
 
 @pytest.mark.parametrize(
@@ -4532,7 +4613,18 @@ _PINNED_PAYMENTS: Final = {
         (
             {"anyOf": [_CARD_PAYMENT, _BANK_PAYMENT]},
             {"type": "function", "function": {"name": "pay"}},
-            {"name": "pay", "parameters": _PINNED_PAYMENTS},
+            {
+                "name": "pay",
+                "parametersJsonSchema": {
+                    **_PINNED_PAYMENTS,
+                    "type": "object",
+                    "properties": {
+                        "kind": {"anyOf": [{"type": "string", "enum": ["card"]}, {"type": "string", "enum": ["bank"]}]},
+                        "number": {"type": "string"},
+                        "iban": {"type": "string"},
+                    },
+                },
+            },
         ),
         (
             {"$ref": "#/$defs/Card", "$defs": {"Card": _CARD_PAYMENT}},

@@ -1442,6 +1442,45 @@ def has_bare_root_union(json_schema: Mapping[str, JsonValue]) -> bool:
     return any(map(_is_union, chain)) and not any("properties" in schema for schema in chain)
 
 
+_UNION_KEYWORDS: Final = ("anyOf", "oneOf")
+
+
+def _union_branches(schema: Mapping[str, JsonValue]) -> tuple[JsonValue, ...]:
+    branch_lists: Final = (schema.get(keyword) for keyword in _UNION_KEYWORDS)
+    return tuple(chain.from_iterable(branches for branches in branch_lists if isinstance(branches, list)))
+
+
+def _branch_properties(branch: JsonValue, defs: Mapping[str, JsonValue]) -> tuple[tuple[str, JsonValue], ...]:
+    resolved: Final = (_root_ref_chain(branch, defs) or ()) if isinstance(branch, dict) else ()
+    property_maps: Final = (schema.get("properties") for schema in resolved)
+    return tuple(
+        chain.from_iterable(properties.items() for properties in property_maps if isinstance(properties, dict))
+    )
+
+
+def _one_schema_for(schemas: Sequence[JsonValue]) -> JsonValue:
+    distinct: Final = tuple(schema for position, schema in enumerate(schemas) if schema not in schemas[:position])
+    return distinct[0] if len(distinct) == 1 else {"anyOf": list(distinct)}
+
+
+def with_branch_properties_on_root(json_schema: Mapping[str, JsonValue]) -> Mapping[str, JsonValue] | None:
+    defs: Final = json_schema.get("$defs")
+    named_properties: Final = tuple(
+        chain.from_iterable(
+            _branch_properties(branch, defs if isinstance(defs, dict) else {})
+            for branch in _union_branches(json_schema)
+        )
+    )
+    names: Final = tuple(dict.fromkeys(name for name, _ in named_properties))
+    if not names:
+        return None
+    properties: Final = {
+        name: _one_schema_for(tuple(schema for property_name, schema in named_properties if property_name == name))
+        for name in names
+    }
+    return {**json_schema, "type": "object", "properties": properties}
+
+
 _FORCING_MODES: Final = frozenset({"ANY", "VALIDATED"})
 
 
@@ -1481,6 +1520,9 @@ def _declaration_for(
         return declaration, merge_budget
     if not _forces(function_calling_config, declaration.get("name")):
         return declaration, merge_budget
+    with_root_properties: Final = with_branch_properties_on_root(json_schema)
+    if with_root_properties is not None:
+        return {**declaration, "parametersJsonSchema": dict(with_root_properties)}, merge_budget
     kept: Final = {key: value for key, value in declaration.items() if key != "parametersJsonSchema"}
     parameters, budget_left = _vertex_parameters(json_schema, send_integer_enums, merge_budget)
     return {**kept, "parameters": dict(parameters)}, budget_left
@@ -1522,7 +1564,7 @@ def _with_forced_bare_root_unions_within(
             return tools, merge_budget
 
 
-def with_forced_bare_root_unions_on_parameters(
+def with_forced_bare_root_unions_google_accepts(
     tools: JsonValue, tool_config: JsonValue, send_integer_enums: bool
 ) -> JsonValue:
     return with_merges_that_fit(partial(_with_forced_bare_root_unions_within, tools, tool_config, send_integer_enums))
