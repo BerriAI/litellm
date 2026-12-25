@@ -4570,6 +4570,41 @@ def test_build_json_schema_leaves_names_whose_branches_pair_their_values_as_sent
     assert build_json_schema(schema, pin_consts=False) == schema
 
 
+_CONTACT_BRANCHES: Final = (
+    {"properties": {"kind": {"const": "email"}, "address": {"type": "string"}}, "required": ["address"]},
+    {"properties": {"kind": {"const": "phone"}, "number": {"type": "string"}}, "required": ["number"]},
+)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param({"type": "object", "anyOf": list(_CONTACT_BRANCHES), "required": ["kind"]}, id="inline-branches"),
+        pytest.param(
+            {
+                "$defs": {"Email": _CONTACT_BRANCHES[0], "Phone": _CONTACT_BRANCHES[1]},
+                "anyOf": [{"$ref": "#/$defs/Email"}, {"$ref": "#/$defs/Phone"}],
+                "required": ["kind"],
+            },
+            id="ref-branches",
+        ),
+    ],
+)
+def test_build_json_schema_leaves_a_node_whose_branches_require_other_names_as_sent(
+    schema: dict[str, JsonValue],
+) -> None:
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
+def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
+    schema: Final = {
+        "anyOf": [{**branch, "required": ["name"]} for branch in _NAME_BRANCHES],
+        "required": ["name"],
+    }
+
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": _NAME_AS_ENUMS}
+
+
 def test_build_json_schema_declares_names_that_vary_in_separate_branch_groups() -> None:
     schema: Final = {
         "anyOf": [{"properties": {"kind": {"const": "text"}}}, {"properties": {"kind": {"const": "count"}}}],

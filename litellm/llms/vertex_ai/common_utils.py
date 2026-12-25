@@ -1881,6 +1881,26 @@ def _missing_required_names(schema: Mapping[str, JsonValue], declared_above: fro
     return tuple(dict.fromkeys(name for name in required if isinstance(name, str) and name not in declared_names))
 
 
+def _requires_names_beyond(schema: Mapping[str, JsonValue], required: frozenset[str]) -> bool:
+    branch_required: Final = schema.get("required")
+    return isinstance(branch_required, list) and any(
+        isinstance(name, str) and name not in required for name in branch_required
+    )
+
+
+def _branches_require_more(levels: Sequence[_JsonSchemaBranchLevel], schema: Mapping[str, JsonValue]) -> bool:
+    node_required: Final = schema.get("required")
+    required: Final = (
+        frozenset(name for name in node_required if isinstance(name, str))
+        if isinstance(node_required, list)
+        else _NO_NAMES
+    )
+    branches: Final = chain.from_iterable(level.branches for level in levels[1:])
+    return any(
+        _requires_names_beyond(branch.schema, required) for branch in branches if not _excludes_objects(branch.schema)
+    )
+
+
 def _hoisted_properties(
     schema: Mapping[str, JsonValue], root: Mapping[str, JsonValue], budget: _HoistBudget, declared_above: frozenset[str]
 ) -> tuple[Mapping[str, JsonValue], _HoistBudget]:
@@ -1893,6 +1913,8 @@ def _hoisted_properties(
     search_left: Final = budget.search - (entry_limit - levels[-1].entries_left) * len(missing)
     if search_left < 0:
         return _EMPTY_SCHEMA, _HoistBudget(0, budget.copies)
+    if _branches_require_more(levels, schema):
+        return _EMPTY_SCHEMA, _HoistBudget(search_left, budget.copies)
     branches: Final = chain.from_iterable(level.branches for level in levels[1:])
     found: Final = sorted(
         _branch_property_definitions(branches, _covered_names(levels, names)), key=lambda item: item[0]
@@ -2075,7 +2097,8 @@ def build_json_schema(parameters: Mapping[str, JsonValue], pin_consts: bool = Tr
     every alternative that can match an object must define it, only those alternatives' definitions are
     copied, several definitions become their `anyOf` only when they are alternatives, and no alternative
     defines it beside another declared name whose definition also differs between branches, since Gemini
-    keeps no pairing between the copies. A `const` or
+    keeps no pairing between the copies. A node whose branches require a name the node itself does not
+    require gets no copy, since Gemini ignores `required` inside branches once the node declares the name. A `const` or
     `enum` holding a boolean, null, object or array is not copied, since Gemini enforces only string and
     number enums. Copies follow the order of `required`. Gemini accepts a name an enclosing anyOf, oneOf or
     allOf node declares, and a `$defs` or `definitions` entry no `$ref` reaches, so both stay as sent. A
