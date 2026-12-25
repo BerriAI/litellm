@@ -1240,7 +1240,7 @@ async def test_each_failed_insert_during_a_database_outage_uses_up_an_attempt_of
         await _wait_for_audit_retries()
 
     assert [row["id"] for row in audit_log_store.rows] == ["audit-0", "audit-3", "audit-4"]
-    assert audit_log_store.attempts == 5, "after the grouped insert fails, each insert carries one write until one works"
+    assert audit_log_store.attempts == 5, "after a failed insert each one carries a single write until one works"
     assert audit_failure_metric.callback_names == ["audit_log_database"] * 2
 
 
