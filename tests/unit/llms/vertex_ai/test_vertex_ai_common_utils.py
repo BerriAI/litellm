@@ -22,10 +22,6 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
-    _JSON_SCHEMA_HOIST_BUDGET,
-    _JSON_SCHEMA_SEARCH_BUDGET,
-    _MAX_JSON_SCHEMA_HOISTS_PER_PATH,
-    _GEMINI_MAX_JSON_SCHEMA_DEPTH,
     MAX_ANYOF_MERGE_GROWTH_BYTES,
     GeminiRowFlag,
     VertexAITokenCounter,
@@ -50,6 +46,12 @@ from litellm.llms.vertex_ai.common_utils import (
     with_forced_bare_root_unions_on_parameters,
 )
 from litellm.llms.vertex_ai.count_tokens import handler as vertex_count_tokens_handler
+from litellm.llms.vertex_ai.json_schema_branch_copies import (
+    _GEMINI_MAX_JSON_SCHEMA_DEPTH,
+    _JSON_SCHEMA_HOIST_BUDGET,
+    _JSON_SCHEMA_SEARCH_BUDGET,
+    _MAX_JSON_SCHEMA_HOISTS_PER_PATH,
+)
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
 from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
 
@@ -4596,6 +4598,41 @@ def test_build_json_schema_leaves_a_node_whose_branches_require_other_names_as_s
     assert build_json_schema(schema, pin_consts=False) == schema
 
 
+@pytest.mark.parametrize(
+    "branch_rule",
+    [
+        pytest.param({"additionalProperties": False}, id="closed-branch"),
+        pytest.param({"maxProperties": 1}, id="max-properties"),
+        pytest.param({"not": {"properties": {"name": {"const": "People"}}}}, id="not"),
+        pytest.param({"dependentRequired": {"name": ["note"]}}, id="dependent-required"),
+    ],
+)
+def test_build_json_schema_leaves_a_node_whose_branch_carries_another_rule_as_sent(
+    branch_rule: dict[str, JsonValue],
+) -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"id": {"type": "integer"}},
+        "anyOf": [{**_NAME_BRANCHES[0], **branch_rule}, _NAME_BRANCHES[1]],
+        "required": ["id", "name"],
+    }
+
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
+def test_build_json_schema_leaves_one_of_alternatives_no_value_tells_apart_as_sent() -> None:
+    schema: Final = {
+        "type": "object",
+        "oneOf": [
+            {"properties": {"name": {"type": "string"}, "a": {"type": "string"}}},
+            {"properties": {"name": {"type": "string"}, "b": {"type": "string"}}},
+        ],
+        "required": ["name"],
+    }
+
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
 def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
     schema: Final = {
         "anyOf": [{**branch, "required": ["name"]} for branch in _NAME_BRANCHES],
@@ -4607,8 +4644,10 @@ def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
 
 def test_build_json_schema_declares_names_that_vary_in_separate_branch_groups() -> None:
     schema: Final = {
-        "anyOf": [{"properties": {"kind": {"const": "text"}}}, {"properties": {"kind": {"const": "count"}}}],
-        "oneOf": [{"properties": {"value": {"type": "string"}}}, {"properties": {"value": {"type": "integer"}}}],
+        "allOf": [
+            {"anyOf": [{"properties": {"kind": {"const": "text"}}}, {"properties": {"kind": {"const": "count"}}}]},
+            {"anyOf": [{"properties": {"value": {"type": "string"}}}, {"properties": {"value": {"type": "integer"}}}]},
+        ],
         "required": ["kind", "value"],
     }
 
