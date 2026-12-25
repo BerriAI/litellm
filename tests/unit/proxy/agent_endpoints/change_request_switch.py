@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import pytest
 
-_VARIABLE = "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS"
+from litellm.proxy import proxy_server
+
+_SETTING = "enable_change_requests"
 
 
-def switch_change_requests(monkeypatch: pytest.MonkeyPatch, on: bool | None) -> None:
-    """Turns agent change requests on or off for one test. None leaves the switch unset."""
+def switch_change_requests(monkeypatch: pytest.MonkeyPatch, on: bool | str | None) -> None:
+    """Sets the general setting for one test. None leaves it unset."""
     if on is None:
-        monkeypatch.delenv(_VARIABLE, raising=False)
+        monkeypatch.delitem(proxy_server.general_settings, _SETTING, raising=False)
     else:
-        monkeypatch.setenv(_VARIABLE, "true" if on else "false")
+        monkeypatch.setitem(proxy_server.general_settings, _SETTING, on)

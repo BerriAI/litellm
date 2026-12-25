@@ -35,6 +35,7 @@ from litellm.router_strategy.auto_router.baseline_request import (
     BASELINE_PARAMETERS,
     capture_baseline_parameters,
 )
+from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import GenericLiteLLMParams, LiteLLM_Params
 from litellm.types.utils import API_KEY_UPSTREAM_PARAMS, AdminApiKeySecretReference, ModelResponse
@@ -188,6 +189,8 @@ class _PlanRequest(_RequestOptions):
     output_config: Mapping[str, JsonValue] | None = None
     speed: Literal["fast", "standard"] | None = None
     service_tier: Literal["auto", "standard_only"] | None = None
+    resumption: Mapping[str, JsonValue] | None = None
+    server_timeout_minutes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -780,9 +783,18 @@ def _supported_provider_key(api_key: str) -> bool:
     return bool(api_key) and not is_anthropic_oauth_key(api_key)
 
 
+_PROMPT_NEUTRAL_BETAS: Final = frozenset({ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value})
+
+
+def _prompt_neutral_betas(value: str) -> bool:
+    """Whether every beta in the header only changes how the response is delivered, never the prompt's tokens or cache"""
+    betas: Final = frozenset(beta.strip() for beta in value.split(","))
+    return betas <= _PROMPT_NEUTRAL_BETAS
+
+
 def supported_prediction_headers(headers: Mapping[str, str]) -> bool:
     return all(
-        name.lower() != "anthropic-beta"
+        (name.lower() != "anthropic-beta" or _prompt_neutral_betas(value))
         and (name.lower() != "anthropic-version" or value == DEFAULT_ANTHROPIC_API_VERSION)
         for name, value in headers.items()
     )

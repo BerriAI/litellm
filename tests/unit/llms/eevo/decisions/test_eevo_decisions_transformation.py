@@ -231,6 +231,64 @@ async def test_a_systemone_image_is_named_once_when_the_caller_state_holds_a_pos
     assert json.dumps(body["state"]).count(image_name) == 1, body["state"]
 
 
+@pytest.mark.parametrize(
+    ("instructions", "sent_instructions"),
+    [
+        ("the dent in litellm_image_2", "the dent in {second}"),
+        ({"find": "dent", "in": ["litellm_image_2"]}, {"find": "dent", "in": ["{second}"]}),
+        ("the dent in litellm_image_2, not litellm_image_20", "the dent in {second}, not litellm_image_20"),
+        ("the dent in old_litellm_image_2", "the dent in old_litellm_image_2"),
+        ("the dent in litellm_image_2, not litellm_image_3", "the dent in {second}, not litellm_image_3"),
+    ],
+    ids=("text", "nested", "longer-number", "caller-asset", "no-such-image"),
+)
+@pytest.mark.asyncio
+async def test_a_box_question_searches_the_image_it_asks_about_when_the_caller_state_holds_a_position_name(
+    instructions: object, sent_instructions: object, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+    state: Final = "The export was saved as litellm_image_1"
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=state,
+        questions={**_QUESTIONS, "label": {"type": "box", "instructions": instructions}},
+        assets={"old_litellm_image_2": dict(_PHOTO_ASSET)},
+        images=("data:image/png;base64,iVBO", "data:image/png;base64,iVBP"),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    name_of: Final = {asset["data_base64"]: name for name, asset in body["assets"].items()}
+    first, second = name_of["iVBO"], name_of["iVBP"]
+    assert body["state"] == f"{state}\n\nlitellm_image_1: {first}\n\nlitellm_image_2: {second}"
+    assert body["questions"]["label"]["instructions"] == json.loads(
+        json.dumps(sent_instructions).replace("{second}", second)
+    )
+    assert not any(name in json.dumps([state, instructions]) for name in (first, second)), body
+
+
+@pytest.mark.asyncio
+async def test_an_image_keeps_its_name_when_the_caller_text_only_holds_the_name_of_a_dropped_image(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+    state: Final = "The export was saved as litellm_image_1"
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=state,
+        questions=_QUESTIONS,
+        images=("data:image/gif;base64,R0lGODlh", "data:image/png;base64,iVBO"),
+        api_key="caller-key",
+        drop_params=True,
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["assets"] == {"litellm_image_2": {"type": "image", "format": "png", "data_base64": "iVBO"}}
+    assert body["state"] == f"{state}\n\nlitellm_image_2"
+
+
 @pytest.mark.asyncio
 async def test_ten_or_more_images_get_same_width_names_so_no_name_is_a_prefix_of_another(
     respx_mock: respx.MockRouter,

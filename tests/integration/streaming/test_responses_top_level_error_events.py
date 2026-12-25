@@ -126,25 +126,35 @@ async def test_async_openai_sdk_codex_chat_stream_top_level_rate_limit_is_a_thro
 
 
 @pytest.mark.parametrize(
-    ("code", "message", "status", "client_code"),
+    ("code", "message", "status", "client_code", "logged_code"),
     [
-        pytest.param("insufficient_quota", _QUOTA_MESSAGE, 429, "429", id="insufficient_quota"),
-        pytest.param("server_error", _SERVER_MESSAGE, 500, "500", id="server_error"),
-        pytest.param("invalid_prompt", "Invalid prompt: your prompt was flagged.", 400, "400", id="invalid_prompt"),
+        pytest.param("insufficient_quota", _QUOTA_MESSAGE, 429, "429", "429", id="insufficient_quota"),
+        pytest.param("server_error", _SERVER_MESSAGE, 500, "500", "500", id="server_error"),
+        pytest.param(
+            "invalid_prompt",
+            "Invalid prompt: your prompt was flagged.",
+            400,
+            "400",
+            "invalid_prompt",
+            id="invalid_prompt",
+        ),
         pytest.param(
             "context_length_exceeded",
             "Your input exceeds the context window of this model.",
             400,
             "context_length_exceeded",
+            "400",
             id="context_length_exceeded",
         ),
-        pytest.param("503", "The engine is currently overloaded.", 503, "503", id="decimal_503"),
-        pytest.param("brand_new_error_code", "Something new went wrong upstream.", 500, "500", id="unknown_code"),
-        pytest.param("", "An error with an empty code.", 500, "500", id="empty_code"),
+        pytest.param("503", "The engine is currently overloaded.", 503, "503", "503", id="decimal_503"),
+        pytest.param(
+            "brand_new_error_code", "Something new went wrong upstream.", 500, "500", "500", id="unknown_code"
+        ),
+        pytest.param("", "An error with an empty code.", 500, "500", "500", id="empty_code"),
     ],
 )
 def test_top_level_error_code_sets_the_chat_status_and_keeps_the_provider_message(
-    gateway: Gateway, code: str, message: str, status: int, client_code: str
+    gateway: Gateway, code: str, message: str, status: int, client_code: str, logged_code: str
 ) -> None:
     response, _ = _chat(gateway, openai_error_stream(_identity(), code, message))
     assert response.status_code == status, response.text
@@ -152,7 +162,6 @@ def test_top_level_error_code_sets_the_chat_status_and_keeps_the_provider_messag
     assert error["code"] == client_code, error
     client_message: Final = string_value(error["message"])
     assert message in client_message and SENTINEL_PREFIX not in client_message, client_message
-    logged_code: Final = code if status == 400 else str(status)
     _assert_failure_logged(response.headers["x-litellm-call-id"], logged_code, message)
 
 

@@ -97,6 +97,7 @@ MCP_TOOL_CALL_EVENTS: Final = frozenset(
 # field to suppress a guardrail on the direct-SDK path that never reaches the
 # proxy's metadata sanitizer.
 _PRE_CALL_EXECUTED_TOKEN: Final = secrets.token_hex(16)
+_WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN}"
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
@@ -542,6 +543,16 @@ def _record_guardrail_marker(
                 meta[PRE_CALL_EXECUTED_GUARDRAILS_KEY] = [marker]
             return
     data["metadata"] = {PRE_CALL_EXECUTED_GUARDRAILS_KEY: [marker]}
+
+
+def record_web_search_denied(
+    data: dict[str, object],  # mutable-ok: the request payload the marker is recorded on
+) -> None:
+    _record_guardrail_marker(data, _WEB_SEARCH_DENIED_MARKER)
+
+
+def web_search_was_denied(data: Mapping[str, object]) -> bool:
+    return _request_carries_marker(data, _WEB_SEARCH_DENIED_MARKER)
 
 
 _RESPONSE_METADATA_KEYS: Final = frozenset(

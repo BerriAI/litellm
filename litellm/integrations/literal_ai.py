@@ -85,6 +85,7 @@ class LiteralAILogger(CustomBatchLogger):
             batch_size=int(batch_size) if batch_size else None,
         )
         self._flush_timer: threading.Timer | None = None
+        self._retry_waits_for_timer = False
         atexit.register(LiteralAILogger._send_remaining_steps, weakref.ref(self))
 
     def log_success_event(
@@ -103,8 +104,7 @@ class LiteralAILogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if self._sync_batch_is_due():
-                self._send_batch()
+            self._send_full_batch()
             if self.log_queue:
                 self._schedule_flush()
         except Exception:
@@ -122,8 +122,7 @@ class LiteralAILogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if self._sync_batch_is_due():
-                self._send_batch()
+            self._send_full_batch()
             if self.log_queue:
                 self._schedule_flush()
         except Exception:
@@ -135,8 +134,17 @@ class LiteralAILogger(CustomBatchLogger):
         if logger is not None:
             logger._send_batch()
 
-    def _sync_batch_is_due(self) -> bool:
-        return len(self.log_queue) >= self.batch_size or time.time() - self.last_flush_time >= self.flush_interval
+    def _send_full_batch(self) -> None:
+        """Upload at most one full batch on the caller's thread, the flush timer sends leftovers and retries."""
+        if self._retry_waits_for_timer:
+            self._requeue_steps(())
+            return
+        if len(self.log_queue) < self.batch_size:
+            return
+        steps: Final = self._take_steps(self.batch_size)
+        if steps and not self._upload_steps(steps):
+            self._retry_waits_for_timer = True
+            self._requeue_steps(steps)
 
     @staticmethod
     def _send_steps_left_waiting(logger_ref: "weakref.ref[LiteralAILogger]") -> None:
@@ -183,10 +191,13 @@ class LiteralAILogger(CustomBatchLogger):
         self.last_flush_time = time.time()
         while steps := self._take_steps(self.batch_size):
             if not self._upload_steps(steps):
+                self._retry_waits_for_timer = True
                 self._requeue_steps(steps)
                 return
+        self._retry_waits_for_timer = False
 
     def _upload_steps(self, steps: Sequence[Mapping[str, object]]) -> bool:
+        """False when the steps should be uploaded again."""
         url: Final = f"{self.literalai_api_url}/api/graphql"
         query: Final = self._steps_query_builder(steps)
         variables: Final = self._steps_variables_builder(steps)
@@ -199,6 +210,11 @@ class LiteralAILogger(CustomBatchLogger):
                 },
                 headers=self.headers,
             )
+        except (TypeError, ValueError):
+            verbose_logger.exception(
+                "Literal AI Layer Error - dropping %s steps that cannot be sent as JSON", len(steps)
+            )
+            return True
         except Exception:
             verbose_logger.exception("Literal AI Layer Error")
             return False

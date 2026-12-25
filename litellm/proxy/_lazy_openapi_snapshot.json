@@ -2771,6 +2771,216 @@
           "title": "AgentCardSignature",
           "type": "object"
         },
+        "AgentChangeDetail": {
+          "description": "One change as the caller may see it. Only an admin gets the comparison.",
+          "properties": {
+            "actions": {
+              "items": {
+                "enum": [
+                  "deploy",
+                  "reject",
+                  "withdraw"
+                ],
+                "type": "string"
+              },
+              "title": "Actions",
+              "type": "array"
+            },
+            "config": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Config"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "created_by": {
+              "title": "Created By",
+              "type": "string"
+            },
+            "current_version": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Current Version"
+            },
+            "decided_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Decided At"
+            },
+            "decided_by": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Decided By"
+            },
+            "diff": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Diff"
+            },
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "baseline",
+                "admin_create",
+                "admin_edit",
+                "delete",
+                "rollback",
+                "proposal_create",
+                "proposal_edit"
+              ],
+              "title": "Kind",
+              "type": "string"
+            },
+            "made_from": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Made From"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Note"
+            },
+            "resource_id": {
+              "title": "Resource Id",
+              "type": "string"
+            },
+            "resource_type": {
+              "const": "agent",
+              "title": "Resource Type",
+              "type": "string"
+            },
+            "restored_from": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Restored From"
+            },
+            "status": {
+              "enum": [
+                "proposed",
+                "withdrawn",
+                "deployed",
+                "rejected"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "suggested_change": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Suggested Change"
+            },
+            "team_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Id"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          "required": [
+            "id",
+            "resource_type",
+            "resource_id",
+            "team_id",
+            "kind",
+            "made_from",
+            "version",
+            "restored_from",
+            "status",
+            "created_by",
+            "created_at",
+            "decided_by",
+            "decided_at",
+            "note",
+            "config",
+            "diff",
+            "suggested_change",
+            "current_version",
+            "actions"
+          ],
+          "title": "AgentChangeDetail",
+          "type": "object"
+        },
         "AgentConfig": {
           "properties": {
             "access_group_ids": {
@@ -6803,6 +7013,85 @@
           "tags": [
             "agents"
           ]
+        }
+      },
+      "/v1/agents/{agent_id}/rollback": {
+        "post": {
+          "description": "Bring back an earlier version of an agent as its newest one. It keeps the credentials it has now.",
+          "operationId": "rollback_agent_v1_agents__agent_id__rollback_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "agent_id",
+              "required": true,
+              "schema": {
+                "title": "Agent Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "Which earlier version an admin brings back, and the version they were looking at.",
+                  "properties": {
+                    "expected_version": {
+                      "maximum": 2147483647,
+                      "minimum": 0,
+                      "title": "Expected Version",
+                      "type": "integer"
+                    },
+                    "version": {
+                      "maximum": 2147483647,
+                      "minimum": 0,
+                      "title": "Version",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "expected_version"
+                  ],
+                  "title": "Restore",
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/AgentChangeDetail"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Rollback Agent",
+          "tags": [
+            "agents"
+          ],
+          "x-litellm-route-category": "management"
         }
       }
     }
@@ -11760,6 +12049,83 @@
             "output_tokens"
           ],
           "title": "ExtractionUsage",
+          "type": "object"
+        },
+        "GoogleDecisionsResponse": {
+          "additionalProperties": true,
+          "properties": {
+            "answers": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "discriminator": {
+                      "mapping": {
+                        "box": "#/components/schemas/BoxAnswer",
+                        "choice": "#/components/schemas/SingleOrMultiChoiceAnswer",
+                        "noul": "#/components/schemas/NoulAnswer",
+                        "score": "#/components/schemas/ScoreAnswer"
+                      },
+                      "propertyName": "type"
+                    },
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/NoulAnswer"
+                      },
+                      {
+                        "$ref": "#/components/schemas/SingleOrMultiChoiceAnswer"
+                      },
+                      {
+                        "$ref": "#/components/schemas/ScoreAnswer"
+                      },
+                      {
+                        "$ref": "#/components/schemas/BoxAnswer"
+                      }
+                    ]
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Answers"
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/GoogleDecisionsUsage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "title": "GoogleDecisionsResponse",
+          "type": "object"
+        },
+        "GoogleDecisionsUsage": {
+          "additionalProperties": true,
+          "properties": {
+            "total_input_tokens": {
+              "title": "Total Input Tokens",
+              "type": "integer"
+            },
+            "total_output_tokens": {
+              "title": "Total Output Tokens",
+              "type": "integer"
+            },
+            "total_tokens": {
+              "title": "Total Tokens",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "total_input_tokens",
+            "total_output_tokens",
+            "total_tokens"
+          ],
+          "title": "GoogleDecisionsUsage",
           "type": "object"
         },
         "JsonValue": {},
@@ -16767,6 +17133,547 @@
             }
           ],
           "summary": "Ask named questions about a state (System One format)",
+          "tags": [
+            "decisions"
+          ]
+        }
+      },
+      "/v1beta/decisions": {
+        "post": {
+          "description": "Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works\nby pointing its `base_url` at the proxy.\n\n`model` is any decision model in the proxy model list. Gemini models get the request as sent. Decision models of\nother providers take this format too, and LiteLLM joins the text blocks in order, puts the media after them, and\ntranslates the answers back. For those, a `document` block, a block field such as `resolution`, or an audio or\nvideo block given by `uri` is refused with a 400 unless the request, the deployment or the proxy sets\n`drop_params` or `best_effort`. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "operationId": "google_decisions_v1beta_decisions_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "input": [
+                    {
+                      "text": "Customer wrote: I was charged twice for order #4411 and want one charge refunded.",
+                      "type": "text"
+                    }
+                  ],
+                  "model": "gemini-decision-2",
+                  "questions": {
+                    "frustration": {
+                      "criteria": [
+                        "calm",
+                        "mildly annoyed",
+                        "angry"
+                      ],
+                      "instructions": "How frustrated is the customer?",
+                      "type": "score"
+                    },
+                    "is_refund_request": {
+                      "criteria": {
+                        "false_description": "anything else",
+                        "true_description": "asks for money back"
+                      },
+                      "instructions": "Is the customer asking for a refund?",
+                      "type": "noul"
+                    },
+                    "urgency": {
+                      "criteria": {
+                        "high": "needs action today",
+                        "low": "can wait a week"
+                      },
+                      "instructions": "How urgent is this?",
+                      "type": "choice"
+                    }
+                  }
+                },
+                "schema": {
+                  "additionalProperties": true,
+                  "properties": {
+                    "input": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "discriminator": {
+                            "propertyName": "type"
+                          },
+                          "oneOf": [
+                            {
+                              "additionalProperties": true,
+                              "properties": {
+                                "text": {
+                                  "title": "Text",
+                                  "type": "string"
+                                },
+                                "type": {
+                                  "const": "text",
+                                  "title": "Type",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "text"
+                              ],
+                              "title": "GoogleDecisionsText",
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": true,
+                              "properties": {
+                                "data": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ],
+                                  "description": "Base64-encoded bytes",
+                                  "title": "Data"
+                                },
+                                "mime_type": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ],
+                                  "title": "Mime Type"
+                                },
+                                "type": {
+                                  "enum": [
+                                    "image",
+                                    "audio",
+                                    "video",
+                                    "document"
+                                  ],
+                                  "title": "Type",
+                                  "type": "string"
+                                },
+                                "uri": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ],
+                                  "description": "A URL. Other providers than Gemini take it for images and documents only",
+                                  "title": "Uri"
+                                }
+                              },
+                              "required": [
+                                "type"
+                              ],
+                              "title": "GoogleDecisionsMedia",
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        {
+                          "items": {
+                            "discriminator": {
+                              "propertyName": "type"
+                            },
+                            "oneOf": [
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "text": {
+                                    "title": "Text",
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "const": "text",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "title": "GoogleDecisionsText",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "data": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Base64-encoded bytes",
+                                    "title": "Data"
+                                  },
+                                  "mime_type": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Mime Type"
+                                  },
+                                  "type": {
+                                    "enum": [
+                                      "image",
+                                      "audio",
+                                      "video",
+                                      "document"
+                                    ],
+                                    "title": "Type",
+                                    "type": "string"
+                                  },
+                                  "uri": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "A URL. Other providers than Gemini take it for images and documents only",
+                                    "title": "Uri"
+                                  }
+                                },
+                                "required": [
+                                  "type"
+                                ],
+                                "title": "GoogleDecisionsMedia",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "type": "array"
+                        }
+                      ],
+                      "description": "Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent, other providers get the text blocks joined in order",
+                      "title": "Input"
+                    },
+                    "model": {
+                      "description": "A decision model from the proxy model_list",
+                      "title": "Model",
+                      "type": "string"
+                    },
+                    "questions": {
+                      "additionalProperties": {
+                        "discriminator": {
+                          "propertyName": "type"
+                        },
+                        "oneOf": [
+                          {
+                            "additionalProperties": true,
+                            "properties": {
+                              "criteria": {
+                                "anyOf": [
+                                  {
+                                    "additionalProperties": true,
+                                    "properties": {
+                                      "false_description": {
+                                        "anyOf": [
+                                          {
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "null"
+                                          }
+                                        ],
+                                        "title": "False Description"
+                                      },
+                                      "true_description": {
+                                        "anyOf": [
+                                          {
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "null"
+                                          }
+                                        ],
+                                        "title": "True Description"
+                                      }
+                                    },
+                                    "title": "GoogleNoulCriteria",
+                                    "type": "object"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "instructions": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "additionalProperties": true,
+                                    "properties": {
+                                      "text": {
+                                        "title": "Text",
+                                        "type": "string"
+                                      },
+                                      "type": {
+                                        "const": "text",
+                                        "title": "Type",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "text"
+                                    ],
+                                    "title": "GoogleDecisionsText",
+                                    "type": "object"
+                                  },
+                                  {
+                                    "items": {
+                                      "additionalProperties": true,
+                                      "properties": {
+                                        "text": {
+                                          "title": "Text",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "const": "text",
+                                          "title": "Type",
+                                          "type": "string"
+                                        }
+                                      },
+                                      "required": [
+                                        "type",
+                                        "text"
+                                      ],
+                                      "title": "GoogleDecisionsText",
+                                      "type": "object"
+                                    },
+                                    "type": "array"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "title": "Instructions"
+                              },
+                              "type": {
+                                "const": "noul",
+                                "title": "Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type"
+                            ],
+                            "title": "GoogleNoulQuestion",
+                            "type": "object"
+                          },
+                          {
+                            "additionalProperties": true,
+                            "properties": {
+                              "criteria": {
+                                "additionalProperties": {
+                                  "type": "string"
+                                },
+                                "description": "Candidate labels mapped to a description of each",
+                                "title": "Criteria",
+                                "type": "object"
+                              },
+                              "instructions": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "additionalProperties": true,
+                                    "properties": {
+                                      "text": {
+                                        "title": "Text",
+                                        "type": "string"
+                                      },
+                                      "type": {
+                                        "const": "text",
+                                        "title": "Type",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "text"
+                                    ],
+                                    "title": "GoogleDecisionsText",
+                                    "type": "object"
+                                  },
+                                  {
+                                    "items": {
+                                      "additionalProperties": true,
+                                      "properties": {
+                                        "text": {
+                                          "title": "Text",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "const": "text",
+                                          "title": "Type",
+                                          "type": "string"
+                                        }
+                                      },
+                                      "required": [
+                                        "type",
+                                        "text"
+                                      ],
+                                      "title": "GoogleDecisionsText",
+                                      "type": "object"
+                                    },
+                                    "type": "array"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "title": "Instructions"
+                              },
+                              "type": {
+                                "const": "choice",
+                                "title": "Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "criteria"
+                            ],
+                            "title": "GoogleChoiceQuestion",
+                            "type": "object"
+                          },
+                          {
+                            "additionalProperties": true,
+                            "properties": {
+                              "criteria": {
+                                "description": "Scale levels from lowest to highest",
+                                "items": {
+                                  "type": "string"
+                                },
+                                "title": "Criteria",
+                                "type": "array"
+                              },
+                              "instructions": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "additionalProperties": true,
+                                    "properties": {
+                                      "text": {
+                                        "title": "Text",
+                                        "type": "string"
+                                      },
+                                      "type": {
+                                        "const": "text",
+                                        "title": "Type",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "type",
+                                      "text"
+                                    ],
+                                    "title": "GoogleDecisionsText",
+                                    "type": "object"
+                                  },
+                                  {
+                                    "items": {
+                                      "additionalProperties": true,
+                                      "properties": {
+                                        "text": {
+                                          "title": "Text",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "const": "text",
+                                          "title": "Type",
+                                          "type": "string"
+                                        }
+                                      },
+                                      "required": [
+                                        "type",
+                                        "text"
+                                      ],
+                                      "title": "GoogleDecisionsText",
+                                      "type": "object"
+                                    },
+                                    "type": "array"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "title": "Instructions"
+                              },
+                              "type": {
+                                "const": "score",
+                                "title": "Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "criteria"
+                            ],
+                            "title": "GoogleScoreQuestion",
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "description": "Named noul, choice and score questions. Each key becomes a key in the answers",
+                      "title": "Questions",
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "input",
+                    "questions",
+                    "model"
+                  ],
+                  "title": "GoogleDecisionsRequest",
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/GoogleDecisionsResponse",
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "title": "Response Google Decisions V1Beta Decisions Post",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Ask named questions about an input (Google Decisions format)",
           "tags": [
             "decisions"
           ]
@@ -53826,6 +54733,10 @@
               "title": "Index",
               "type": "integer"
             },
+            "text_offset": {
+              "title": "Text Offset",
+              "type": "integer"
+            },
             "type": {
               "const": "redacted_thinking",
               "title": "Type",
@@ -53942,6 +54853,10 @@
                 }
               ],
               "title": "Signature"
+            },
+            "text_offset": {
+              "title": "Text Offset",
+              "type": "integer"
             },
             "thinking": {
               "title": "Thinking",

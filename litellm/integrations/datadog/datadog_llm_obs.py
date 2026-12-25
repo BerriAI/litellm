@@ -8,14 +8,15 @@ API Reference: https://docs.datadoghq.com/llm_observability/setup/api/?tab=examp
 
 import asyncio
 import json
+import math
 import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -25,6 +26,7 @@ from litellm.cost.shared.cache_tokens import (
     extract_cache_creation_tokens,
     extract_cache_read_tokens,
 )
+from litellm.cost.shared.decisions_pricing import DECISIONS_CALL_TYPES
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.datadog.datadog_handler import (
     get_datadog_base_url_from_env,
@@ -42,6 +44,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     handle_any_messages_to_chat_completion_str_messages_conversion,
 )
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -79,6 +82,7 @@ _EMPTY_MESSAGE: Final[Message] = {"role": "", "content": ""}
 _MAX_PARSED_TOOL_ARGUMENT_CHARS: Final = 256 * 1024
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
 _DECODED_RESPONSE: Final = TypeAdapter(object)
+_DecisionAnswers: TypeAlias = dict[str, dict[str, object]] | tuple[dict[str, object], ...]
 _SAFE_REDACTED_MESSAGE_ROLES: Final = frozenset(
     {"agent", "assistant", "developer", "function", "model", "system", "tool", "user"}
 )
@@ -135,6 +139,37 @@ def _router_span_fields(
             and not (redact_prompt_text and record_field in PROMPT_QUOTING_ROUTING_DECISION_FIELDS)
         }
     )
+
+
+class _DecidedResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    answers: _DecisionAnswers
+
+
+def _decision_answers(standard_logging_payload: StandardLoggingPayload) -> _DecisionAnswers:
+    if standard_logging_payload.get("call_type") not in DECISIONS_CALL_TYPES:
+        return ()
+    try:
+        return _DecidedResponse.model_validate(standard_logging_payload.get("response")).answers
+    except ValidationError:
+        return ()
+
+
+def _answers_by_question(answers: _DecisionAnswers) -> Mapping[str, Mapping[str, object]]:
+    if not isinstance(answers, tuple):
+        return answers
+    names: Final = tuple(name for answer in answers if isinstance(name := answer.get("name"), str))
+    positions: Final = tuple(str(position) for position in range(len(answers)))
+    return dict(zip(names if len(frozenset(names)) == len(answers) else positions, answers, strict=True))
+
+
+def _decision_confidence(standard_logging_payload: StandardLoggingPayload) -> Mapping[str, float]:
+    return {
+        question: confidence
+        for question, answer in _answers_by_question(_decision_answers(standard_logging_payload)).items()
+        if isinstance(confidence := answer.get("confidence"), (int, float)) and math.isfinite(confidence)
+    }
 
 
 def _guardrail_entries(guardrail_information: object) -> tuple[Mapping[str, object], ...]:
@@ -766,7 +801,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         if standard_logging_payload is None:
             raise Exception("DataDogLLMObs: standard_logging_object is not set")
 
-        raw_metadata: Final = kwargs.get("litellm_params", {}).get("metadata", {})
+        litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or _EMPTY_MAPPING
+        raw_metadata: Final = litellm_params.get("metadata")
         metadata: Final = raw_metadata if isinstance(raw_metadata, dict) else {}
         redact_payload: Final = self._payload_logging_is_off(kwargs)
 
@@ -784,7 +820,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         error_info: Final = self._assemble_error_info(standard_logging_payload)
 
         raw_parent_id: Final = metadata.get("parent_id")
-        metadata_parent_id: Final[str | None] = str(raw_parent_id) if raw_parent_id else None
+        metadata_parent_id: Final[str | None] = f"{raw_parent_id}" if raw_parent_id else None
 
         tool_definitions: Final = (
             () if redact_payload else _to_dd_tool_definitions(standard_logging_payload.get("model_parameters"))
@@ -812,6 +848,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         }
 
         metrics: Final = self._assemble_metrics(standard_logging_payload, tool_output_tokens)
+        session_id: Final = get_sent_session_id(litellm_params)
 
         payload: Final[LLMObsPayload] = LLMObsPayload(
             parent_id=metadata_parent_id if metadata_parent_id else "undefined",
@@ -824,6 +861,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             metrics=metrics,
             status="error" if error_info else "ok",
             tags=span_tags,
+            **({"session_id": session_id} if session_id else {}),
         )
 
         apm_trace_id: Final = self._get_apm_trace_id()
@@ -950,6 +988,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
         for now this handles logging /chat/completions responses
         """
+
+        if answers := _decision_answers(standard_logging_payload):
+            return (Message(role="assistant", content=safe_dumps(answers)),)
 
         response_obj = standard_logging_payload.get("response")
         if response_obj is None:
@@ -1101,6 +1142,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         standard_logging_metadata: Final = (
             _metadata_without_prompt_carriers(raw_metadata) if redact_prompt_text else raw_metadata
         )
+        decision_confidence: Final = (
+            _EMPTY_MAPPING if redact_prompt_text else _decision_confidence(standard_logging_payload)
+        )
         return {
             "model_name": standard_logging_payload.get("model", "unknown"),
             "model_provider": standard_logging_payload.get("custom_llm_provider", "unknown"),
@@ -1119,6 +1163,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             "spend_metrics": dict(self._get_spend_metrics(standard_logging_payload)),
             **standard_logging_metadata,
             **(router_fields or _EMPTY_MAPPING),
+            **({"decision_confidence": decision_confidence} if decision_confidence else _EMPTY_MAPPING),
             **(
                 {"_dd": {**_mapping_field(standard_logging_metadata, "_dd"), "cost_tags": list(cost_tags)}}
                 if cost_tags

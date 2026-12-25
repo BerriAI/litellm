@@ -25,6 +25,7 @@ from litellm.proxy.common_utils.token_count_settings import resolve_token_count_
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CompletionTokensDetailsWrapper,
+    LlmProviders,
     PromptTokensDetailsWrapper,
     SearchFreeRequests,
     Usage,
@@ -88,10 +89,15 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("fireworks_ai/rune", "decisions", ("/v1/systemone",)),
         ("fal_ai/alibaba/happy-wan/prime/text-to-video", "video_generation", ("/v1/videos",)),
         ("fal_ai/alibaba/happy-wan/prime/image-to-video", "video_generation", ("/v1/videos",)),
         ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
         ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
+        ("cysuo/deepseek-v4.1-flash", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
+        ("cysuo/deepseek-v4.1-flash-1017", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
+        ("cysuo/ernie-5.5-flash-preview", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
+        ("cysuo/glm-5.1", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
     ),
 )
 def test_registry_models_resolve_on_their_published_endpoints(
@@ -114,6 +120,37 @@ def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: Non
     assert litellm.cost_per_token(model=model, usage_object=usage) == pytest.approx(
         (10 * row["input_cost_per_audio_token"], 12 * row["output_cost_per_audio_token"])
     )
+
+
+@pytest.mark.parametrize(
+    "model",
+    (
+        "cysuo/deepseek-v4-pro-0813",
+        "cysuo/deepseek-v4.1-flash",
+        "cysuo/deepseek-v4.1-flash-1017",
+        "cysuo/ernie-5.5-flash-preview",
+        "cysuo/glm-5.3",
+    ),
+)
+def test_cysuo_bills_cached_prompt_tokens_at_its_cache_read_rate(
+    local_model_cost_map: None, prices: CostMap, model: str
+) -> None:
+    input_rate: Final = prices[model]["input_cost_per_token"]
+    output_rate: Final = prices[model]["output_cost_per_token"]
+    cache_rate: Final = prices[model]["cache_read_input_token_cost"]
+    assert isinstance(input_rate, float) and isinstance(output_rate, float) and isinstance(cache_rate, float)
+    assert 0 < cache_rate < input_rate < output_rate
+
+    costs: Final = litellm.cost_per_token(
+        model=model,
+        usage_object=Usage(
+            prompt_tokens=19,
+            completion_tokens=11,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=7),
+        ),
+    )
+
+    assert costs == pytest.approx((12 * input_rate + 7 * cache_rate, 11 * output_rate))
 
 
 @pytest.mark.parametrize(
@@ -1275,6 +1312,64 @@ def test_opencode_go_gpt_luna_bills_12h_cache_writes_above_30m(
     )
 
 
+AZURE_GPT_5_6_LUNA_ROWS: Final = (
+    "azure/gpt-5.6-luna",
+    "azure/gpt-5.6-luna-2026-07-09",
+    "azure_ai/gpt-5.6-luna",
+    "azure_ai/gpt-5.6-luna-2026-07-09",
+)
+
+
+def _azure_luna_priority_cost(model: str, prompt_tokens: int, details: CacheCreationTokenDetails | None) -> float:
+    provider, _, name = model.partition("/")
+    usage: Final = Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=1_000,
+        total_tokens=prompt_tokens + 1_000,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            cached_tokens=50_000,
+            cache_creation_tokens=100_000,
+            cache_creation_token_details=details,
+        ),
+    )
+    return completion_cost(
+        completion_response=litellm.ModelResponse(model=name, usage=usage),
+        model=model,
+        custom_llm_provider=provider,
+        service_tier="priority",
+    )
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "expected"),
+    (
+        pytest.param(
+            200_000,
+            50_000 * 0.4e-6 + 50_000 * 0.04e-6 + 100_000 * 0.5e-6 + 1_000 * 2.4e-6,
+            id="up_to_272k",
+        ),
+        pytest.param(
+            300_000,
+            150_000 * 0.8e-6 + 50_000 * 0.08e-6 + 100_000 * 1.0e-6 + 1_000 * 3.6e-6,
+            id="above_272k",
+        ),
+    ),
+)
+@pytest.mark.parametrize("ttl", ("12h", "unspecified"))
+@pytest.mark.parametrize("model", AZURE_GPT_5_6_LUNA_ROWS)
+def test_azure_gpt_5_6_luna_priority_bills_every_token_at_the_priority_meters(
+    local_model_cost_map: None, model: str, ttl: str, prompt_tokens: int, expected: float
+) -> None:
+    """Azure's eastus Global priority meters for 5.6 luna are $0.40 input, $0.04 cached input, $0.50 cache write and $2.40
+    output
+    per 1M tokens up to 272k prompt tokens, and $0.80, $0.08, $1.00 and $3.60 above it. Azure lists no separate
+    priority meter for a 12h write, so a 12h write bills at the priority write meter (prices.azure.com retail
+    price feed, serviceName Foundry Models, read 2026-12-24)."""
+    details: Final = CacheCreationTokenDetails(ephemeral_12h_input_tokens=100_000) if ttl == "12h" else None
+
+    assert _azure_luna_priority_cost(model, prompt_tokens, details) == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
 def test_tencent_tokenhub_deepseek_rows_bill_half_rate_outside_weekday_peak_hours(path: Path):
     """Tencent TokenHub applies the DeepSeek weekday peak windows and half-rate off-peak prices
@@ -1809,6 +1904,32 @@ def test_azure_ai_claude_rows_priced_for_web_search_say_they_support_it(path: Pa
     assert unflagged == (), unflagged
 
 
+_ANTHROPIC_BILLED_PROVIDERS: Final = ("anthropic", "anthropic_google_cloud")
+_CLAUDE_PLATFORM_PREFIX: Final = "bedrock/claude_platform/"
+
+
+def _anthropic_billing_group(key: str, row: dict[str, JsonValue]) -> str | None:
+    if key.startswith(_CLAUDE_PLATFORM_PREFIX):
+        return _CLAUDE_PLATFORM_PREFIX
+    return next((provider for provider in _ANTHROPIC_BILLED_PROVIDERS if row.get("litellm_provider") == provider), None)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_anthropic_rows_that_support_web_search_price_it(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    web_search_rows: Final = {
+        key: row
+        for key, row in prices.items()
+        if isinstance(row, dict)
+        and row.get("supports_web_search") is True
+        and _anthropic_billing_group(key, row) is not None
+    }
+    groups: Final = frozenset(_anthropic_billing_group(key, row) for key, row in web_search_rows.items())
+    assert groups == {*_ANTHROPIC_BILLED_PROVIDERS, _CLAUDE_PLATFORM_PREFIX}, groups
+    unpriced: Final = tuple(key for key, row in web_search_rows.items() if not row.get("search_context_cost_per_query"))
+    assert unpriced == (), unpriced
+
+
 @pytest.mark.parametrize(
     ("model", "supports_vision", "supports_video_input", "supports_audio_input"),
     (
@@ -1929,6 +2050,36 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert {base for _, base in rows} >= set(BEDROCK_CONVERSE_MISTRAL_TOOL_CHOICE_MODELS)
 
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
+
+
+def _bedrock_claude_fields_sent_to_aws(model: str) -> Mapping[str, object]:
+    optional_params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="bedrock",
+        reasoning_effort="max",
+        context_management={"edits": [{"type": "clear_tool_uses_20250919"}]},
+    )
+    config: Final = ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders.BEDROCK)
+    assert config is not None
+    body: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "How many primes are below 60?"}],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+    converse_fields: Final = body.get("additionalModelRequestFields")
+    fields: Final = converse_fields if isinstance(converse_fields, dict) else body
+    return MappingProxyType({key: fields.get(key) for key in ("thinking", "output_config", "context_management")})
+
+
+def test_india_sonnet_5_6_profile_sends_aws_its_reasoning_effort_and_context_management() -> None:
+    india: Final = _bedrock_claude_fields_sent_to_aws("in.anthropic.claude-sonnet-5-6")
+    us: Final = _bedrock_claude_fields_sent_to_aws("us.anthropic.claude-sonnet-5-6")
+
+    assert (india["thinking"], india["output_config"]) == (us["thinking"], us["output_config"])
+    assert india["output_config"] == {"effort": "max"}
+    assert india["context_management"] == {"edits": [{"type": "clear_tool_uses_20250919"}]}
 
 
 def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_window(prices: CostMap) -> None:

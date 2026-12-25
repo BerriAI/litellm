@@ -14,7 +14,7 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._internal_context import nested_failure_spares_request_span
+from litellm._internal_context import is_tool_error_answered_to_model, nested_failure_spares_request_span
 from litellm._logging import verbose_logger
 from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, KUBERNETES_POD_ROUTING_KEY, REDACTED_BY_LITELLM
 from litellm.integrations._types.open_inference import (
@@ -2519,6 +2519,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         )
         self._create_guardrail_span(kwargs=kwargs, context=guardrail_ctx)
         if nested_failure_spares_request_span():
+            if is_tool_error_answered_to_model(kwargs.get("exception")):
+                self._record_metrics(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # _record_metrics and this handler's times are untyped
             return
 
         # Do NOT end parent span - it should be managed by its creator

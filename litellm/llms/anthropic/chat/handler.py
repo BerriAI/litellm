@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 import httpx
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 import litellm.litellm_core_utils
@@ -32,6 +33,7 @@ from litellm.exceptions import with_provider_reply
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
+from litellm.litellm_core_utils.prompt_templates.common_utils import FORWARDED_TEXT_OFFSETS_KEY
 from litellm.llms.base_llm.base_utils import (
     RESPONSE_FORMAT_ENVELOPE_NAME_KEYS,
     ResponseFormatSchema,
@@ -119,6 +121,11 @@ _STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK: Final = (
     "disallowed feature structured_outputs",
 )
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
+
+
+class _StreamedServerToolCall(ChatCompletionToolCallChunk):
+    tool_calls_before: ReadOnly[int]
+    """How many regular tool calls Claude wrote before this one, since a streamed reply keeps no shared index."""
 
 
 def _loads_stream_chunk(payload: str) -> dict[str, object] | None:
@@ -1067,6 +1074,10 @@ class AnthropicChatCompletion(BaseLLM):
         pass
 
 
+class _TextOffset(TypedDict, total=False):
+    text_offset: ReadOnly[int]
+
+
 class ModelResponseIterator:
     def __init__(
         self,
@@ -1110,6 +1121,10 @@ class ModelResponseIterator:
         self._withheld_answer_close: str = ""
         self._streamed_answer_keys: frozenset[str] | None = None
         self._held_prose: str = ""
+        self._streamed_text_length: int = 0
+        self._text_offset_sent_for_block: int | None = None
+        self._offsets_after_held_prose: Mapping[int, int] = MappingProxyType({})
+        self._offsets_after_released_prose: Mapping[int, int] = MappingProxyType({})
         self._schemaless_input_started: bool = False
 
         # For handling partial JSON chunks from fragmentation
@@ -1138,7 +1153,7 @@ class ModelResponseIterator:
         self.tool_results: list[dict[str, object]] = []
         self._current_server_tool_id: str | None = None
         self._current_server_tool_name: str = ""
-        self._server_tool_calls: tuple[ChatCompletionToolCallChunk, ...] = ()
+        self._server_tool_calls: tuple[_StreamedServerToolCall, ...] = ()
         self._container_id: object = None
 
     @property
@@ -1244,6 +1259,7 @@ class ModelResponseIterator:
                         type="thinking",
                         thinking=thinking_content,
                         index=self.thinking_block_index,
+                        **self._written_after_text(),
                     )
                 ]
                 provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -1252,7 +1268,11 @@ class ModelResponseIterator:
             if isinstance(signature, str) and signature:
                 thinking_blocks = [
                     ChatCompletionThinkingBlock(
-                        type="thinking", thinking="", signature=signature, index=self.thinking_block_index
+                        type="thinking",
+                        thinking="",
+                        signature=signature,
+                        index=self.thinking_block_index,
+                        **self._written_after_text(),
                     )
                 ]
                 provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -1283,6 +1303,26 @@ class ModelResponseIterator:
             reasoning_content,
         )
 
+    def _written_after_text(self) -> _TextOffset:
+        """
+        A thinking block is signed over the text written before it, so a block
+        that follows text carries the length of that text as ``text_offset``.
+        Only its first streamed fragment does, since a client that adds up the
+        deltas of a stream adds up their numbers too. Prose held back in JSON
+        mode does not count, since a JSON answer replaces it. If it is released
+        instead, ``_released_text_offsets`` sends the lengths that include it.
+        """
+        if self._held_prose:
+            self._offsets_after_held_prose = {
+                **self._offsets_after_held_prose,
+                self.thinking_block_index: self._streamed_text_length + len(self._held_prose),
+            }
+        text_before: Final = self._streamed_text_length
+        if not text_before or self._text_offset_sent_for_block == self.thinking_block_index:
+            return _TextOffset()
+        self._text_offset_sent_for_block = self.thinking_block_index
+        return _TextOffset(text_offset=text_before)
+
     def _handle_redacted_thinking_content(
         self,
         content_block_start: ContentBlockStart,
@@ -1296,6 +1336,7 @@ class ModelResponseIterator:
                 type="redacted_thinking",
                 data=content_block_start["content_block"]["data"],
                 index=self.thinking_block_index,
+                **self._written_after_text(),
             )
         ]
         provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -1549,7 +1590,7 @@ class ModelResponseIterator:
                             provider_specific_fields["web_search_calls"] = self._web_search_call_snapshot()
                         self._server_tool_calls = (
                             *self._server_tool_calls,
-                            ChatCompletionToolCallChunk(
+                            _StreamedServerToolCall(
                                 id=self._current_server_tool_id,
                                 type="function",
                                 function=ChatCompletionToolCallFunctionChunk(
@@ -1557,6 +1598,7 @@ class ModelResponseIterator:
                                     arguments=args or json.dumps(server_tool_input),
                                 ),
                                 index=len(self._server_tool_calls),
+                                tool_calls_before=self.tool_index + 1,
                             ),
                         )
                         provider_specific_fields["server_tool_calls"] = list(self._server_tool_calls)
@@ -1575,6 +1617,7 @@ class ModelResponseIterator:
                 finish_reason, usage, container, stop_reason_fields = self._handle_message_delta(chunk)
                 provider_specific_fields.update(stop_reason_fields)
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
+                provider_specific_fields.update(self._released_text_offsets())
                 if container:
                     provider_specific_fields["container"] = container
                     # Store container_id and re-emit code_interpreter_results
@@ -1628,6 +1671,7 @@ class ModelResponseIterator:
                 text=text + self._settle_held_prose(tool_use), tool_use=tool_use
             )
             refusal_fields: Final = refusal_params(provider_specific_fields)
+            self._streamed_text_length += len(text)
 
             returned_chunk: Final = ModelResponseStream(
                 choices=[
@@ -1739,14 +1783,30 @@ class ModelResponseIterator:
     def _settle_held_prose(self, tool_use: ChatCompletionToolCallChunk | None) -> str:
         if tool_use is None or tool_use.get("id") is None or self.current_content_block_type != "tool_use":
             return ""
-        held: Final = self._held_prose
-        self._held_prose = ""
-        return "" if tool_use.get("function", {}).get("name") == RESPONSE_FORMAT_TOOL_NAME else held
+        return self._take_held_prose(dropped=tool_use.get("function", {}).get("name") == RESPONSE_FORMAT_TOOL_NAME)
 
     def _release_held_prose(self) -> str:
+        return self._take_held_prose(dropped=self.converted_response_format_tool)
+
+    def _take_held_prose(self, *, dropped: bool) -> str:
         held: Final = self._held_prose
+        if not dropped:
+            self._offsets_after_released_prose = {
+                **self._offsets_after_released_prose,
+                **self._offsets_after_held_prose,
+            }
         self._held_prose = ""
-        return "" if self.converted_response_format_tool else held
+        self._offsets_after_held_prose = MappingProxyType({})
+        return "" if dropped else held
+
+    def _released_text_offsets(self) -> Mapping[str, object]:
+        if not self._offsets_after_released_prose:
+            return {}
+        return {
+            FORWARDED_TEXT_OFFSETS_KEY: [
+                self._offsets_after_released_prose.get(index) for index in range(self.thinking_block_index + 1)
+            ]
+        }
 
     def _withhold_answer_close(self, text: str) -> str:
         pending: Final = self._withheld_answer_close + text

@@ -17,6 +17,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -89,6 +90,7 @@ def _async_endpoint(endpoint: object) -> Callable[..., Awaitable[object]]:
     return require_attributes(callable_of(endpoint), _AsyncEndpoint, "__call__")
 
 
+_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _PER_REQUEST_ROUTER_SETTINGS: Final = (
     "fallbacks",
     "context_window_fallbacks",
@@ -1219,7 +1221,10 @@ async def _route_request_single_attempt(
         # Map generationConfig to config parameter for Google GenAI compatibility
         if "generationConfig" in data and "config" not in data:
             data["config"] = data.pop("generationConfig")
-    if "api_key" in data or "api_base" in data:
+    request_fields: Final = _REQUEST_FIELDS.validate_python(data)
+    if not is_blank_credential(request_fields.get("api_key")) or not is_blank_credential(
+        request_fields.get("api_base")
+    ):
         if llm_router is not None:
             return _named_endpoint(llm_router, route_type)(**data)
         else:

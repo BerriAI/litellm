@@ -34,6 +34,7 @@ from litellm.proxy._types import (
     ReconcileOutcome,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.model_checks import AvailableModels
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.management_endpoints.model_management_endpoints import (
@@ -3118,8 +3119,8 @@ class TestModelInfoEndpoint:
             patch("litellm.proxy.proxy_server.llm_router") as mock_router,
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch(
-                "litellm.proxy.utils.get_available_models_for_user",
-                new=AsyncMock(return_value=["gpt-4", "claude-3", "gpt-3.5-turbo"]),
+                "litellm.proxy.utils.get_available_model_listing_for_user",
+                new=AsyncMock(return_value=AvailableModels(("gpt-4", "claude-3", "gpt-3.5-turbo"))),
             ),
             patch("litellm.get_llm_provider", return_value=(None, "openai", None, None)),
         ):
@@ -3157,8 +3158,8 @@ class TestModelInfoEndpoint:
             patch("litellm.proxy.proxy_server.llm_router") as mock_router,
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch(
-                "litellm.proxy.utils.get_available_models_for_user",
-                new=AsyncMock(return_value=["gpt-4"]),
+                "litellm.proxy.utils.get_available_model_listing_for_user",
+                new=AsyncMock(return_value=AvailableModels(("gpt-4",))),
             ),
         ):
             mock_router.get_fully_blocked_model_names.return_value = set()
@@ -3192,8 +3193,8 @@ class TestModelInfoEndpoint:
             patch("litellm.proxy.proxy_server.llm_router") as mock_router,
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch(
-                "litellm.proxy.utils.get_available_models_for_user",
-                new=AsyncMock(return_value=["team-model-1"]),
+                "litellm.proxy.utils.get_available_model_listing_for_user",
+                new=AsyncMock(return_value=AvailableModels(("team-model-1",))),
             ),
             patch("litellm.get_llm_provider", return_value=(None, "custom", None, None)),
         ):

@@ -78,6 +78,8 @@ class CostMapSource:
     def remote(url: str, *, local_only: bool, offline: bool, use_http_settings: bool) -> CostMapSource | None: ...
     @property
     def shown_url(self) -> str: ...
+    @property
+    def reads_a_local_file(self) -> bool: ...
     def fetch_blocking(self, policy: FetchPolicy) -> RustFetched | RustFetchFailed: ...
 
 @final
@@ -2285,6 +2287,9 @@ class Budgets:
     ) -> Execution: ...
 
 def billable_service_tier(requested: str | None, served: str | None) -> str | None: ...
+def cost_per_second(
+    model: str, custom_llm_provider: str | None, duration: float = 0.0, row: Mapping[str, object] | None = None
+) -> tuple[float, float]: ...
 def budget_check_decision(check: BudgetCheck) -> JsonValue: ...
 
 @final
@@ -2961,6 +2966,7 @@ __all__ = [
     "claude_code_picker_accepts",
     "claude_code_read_back",
     "completion",
+    "cost_per_second",
     "drain_post_call_redis_batches",
     "embedding",
     "fips_build",
