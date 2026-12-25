@@ -2973,6 +2973,8 @@ UPSTREAM_TOOLS: Final = MappingProxyType(
         "clock2": (MCPTool(name="get_time", description="clock2 get_time", inputSchema={"type": "object"}),),
         "search": (MCPTool(name="web_search", inputSchema={"type": "object"}),),
         "bsrv": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
+        "github": (MCPTool(name="issues", inputSchema={"type": "object"}),),
+        "gh_y": (MCPTool(name="issues", inputSchema={"type": "object"}),),
     }
 )
 CLOCK_SHOWING_TIME_AS_WEATHER: Final = MCPServer(
@@ -3593,6 +3595,48 @@ async def test_a_call_runs_on_the_server_whose_short_prefix_it_was_listed_under(
     _shown, routed = await _shown_and_ran(monkeypatch, _key_holding(*held), (_entry("litellm_proxy"),), servers, called)
 
     assert routed == ran
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("called", ["list_issues", "github-issues"])
+async def test_a_call_runs_only_on_the_server_it_was_checked_against_when_two_servers_answer_to_one_name(
+    monkeypatch: pytest.MonkeyPatch, called: str
+):
+    servers: Final = (
+        MCPServer(server_id="srv-12", name="github", server_name="github", transport=MCPTransport.http),
+        MCPServer(
+            server_id="srv-13",
+            name="gh_y",
+            server_name="gh_y",
+            alias="github",
+            transport=MCPTransport.http,
+            tool_name_to_display_name={"issues": "list_issues"} if called == "list_issues" else None,
+        ),
+        CLOCK_SHOWING_TIME_AS_WEATHER,
+    )
+    user: Final = _key_holding("srv-13", "srv-3")
+    async with _serving_the_gateway(monkeypatch, user, _no_toolset_grants, servers=servers):
+        _tools, tool_server_map = await LiteLLM_Proxy_MCP_Handler.process_mcp_tools_without_openai_transform(
+            user, [_entry("litellm_proxy")]
+        )
+        from litellm.proxy.mcp_server import mcp_server_manager
+
+        manager: Final = mcp_server_manager.global_mcp_server_manager
+        call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="ran")]))
+        monkeypatch.setattr(manager, "call_tool", call_tool)
+        await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map=tool_server_map,
+            tool_calls=[{"id": "call-1", "function": {"name": called, "arguments": "{}"}}],
+            user_api_key_auth=user,
+        )
+        ran_on: Final = tuple(
+            routed.server_id
+            for call in call_tool.await_args_list
+            for routed in (manager.server_for_tool_call(call.kwargs["server_name"], call.kwargs["name"]),)
+            if routed is not None
+        )
+
+    assert "srv-12" not in ran_on
 
 
 @pytest.mark.asyncio

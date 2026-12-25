@@ -1149,6 +1149,9 @@ class LiteLLM_Proxy_MCP_Handler:
                     )
                 ):
                     raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
+                runs_on: Final = global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name)
+                if mcp_server is not None and runs_on is not None and runs_on.server_id != mcp_server.server_id:
+                    raise ValueError(f"Tool {tool_name} names more than one MCP server")
 
                 start_time = datetime.now()
                 logging_input: Sequence[Mapping[str, object]] = [
@@ -1244,9 +1247,7 @@ class LiteLLM_Proxy_MCP_Handler:
                     except Exception:
                         verbose_logger.exception("Failed to run pre_call for MCP tool logging")
 
-                logged_server = (
-                    global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name) or mcp_server
-                )
+                logged_server = runs_on or mcp_server
                 standard_logging_mcp_tool_call: StandardLoggingMCPToolCall = {
                     "name": sanitized_tool_name,
                     "arguments": parsed_arguments,
