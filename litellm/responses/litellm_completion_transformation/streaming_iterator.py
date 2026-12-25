@@ -581,6 +581,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
         if call.id not in self._tool_output_index_by_call_id:
             self._queue_held_annotations()
+            if execution is None:
+                self._close_items_written_before_a_code_step()
         output_index: Final = self._get_or_assign_tool_output_index(call.id)
         if execution is None:
             self._queue_streamed_code_interpreter_call(call.id, output_index, call.function.arguments)
@@ -1337,6 +1339,33 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             )
         ):
             return
+        self._close_open_message()
+
+    def _close_items_written_before_a_code_step(self) -> None:
+        """
+        Claude signs each thinking block over the code steps written before it,
+        so a code step in a reply that thinks ends the reasoning or message item
+        open before it, and whatever comes after the step streams as a new item.
+        """
+        if self._reasoning_active and not self._reasoning_done_emitted:
+            self._close_open_reasoning()
+        elif self.sent_content_part_added_event and (self._reasoning_done_emitted or self._closed_reasoning_ids):
+            self._close_open_message()
+
+    def _close_open_reasoning(self) -> None:
+        self._queue_reasoning_done_events()
+        if self._cached_reasoning_item_id is not None and self._reasoning_output_index is not None:
+            self._closed_item_output_indexes[self._cached_reasoning_item_id] = self._reasoning_output_index
+            self._closed_reasoning_ids.append(self._cached_reasoning_item_id)
+        self._cached_reasoning_item_id = None
+        self._reasoning_item_id = None
+        self._reasoning_output_index = None
+        self._reasoning_done_emitted = False
+        self._accumulated_reasoning_content_parts = []
+        self._reasoning_first_chunk = len(self.collected_chat_completion_chunks)
+        self.sent_output_item_added_event = False
+
+    def _close_open_message(self) -> None:
         item_id: Final = self._message_item_id()
         output_index: Final = self._message_index()
         text: Final = "".join(self._open_message_text_parts)

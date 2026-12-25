@@ -5116,9 +5116,9 @@ class LiteLLMCompletionResponsesConfig:
     ) -> tuple[GenericResponseOutputItem | OutputCodeInterpreterCall, ...]:
         """
         Claude signs each thinking block over everything written before it,
-        hosted steps included, so a reply with thinking written after a code
-        step becomes reasoning, message, and step items in the order written.
-        Empty when no thinking follows a step.
+        hosted steps included, so a reply that thinks and runs code becomes
+        reasoning, message, and step items in the order written, as its stream
+        did. Empty when the reply has no thinking or a step has no position.
         """
         match choices, reasoning_items:
             case [choice], [reasoning]:
@@ -5138,7 +5138,7 @@ class LiteLLMCompletionResponsesConfig:
             for step in server_steps
             if (position := positions.get(step.id)) is not None
         )
-        if not any(mark.thinking_position < len(blocks) for mark in placed_steps):
+        if not blocks or not placed_steps or len(placed_steps) < len(server_steps):
             return ()
         marks: Final = tuple(
             sorted(

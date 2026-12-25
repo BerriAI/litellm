@@ -4601,11 +4601,12 @@ def _thinking(signature: str) -> dict[str, str]:
     ],
     ids=["text_before_the_step", "step_between_thinking", "text_on_both_sides_of_the_step"],
 )
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 def test_a_resent_reply_with_thinking_after_a_code_step_reaches_claude_in_the_order_it_was_written(
-    respx_mock: respx.MockRouter, written: tuple[Mapping[str, object], ...]
+    respx_mock: respx.MockRouter, written: tuple[Mapping[str, object], ...], stream: bool
 ) -> None:
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
-        side_effect=[_anthropic_message(*written), _anthropic_message({"type": "text", "text": "Done."})]
+        side_effect=[_anthropic_turn(stream, *written), _anthropic_message({"type": "text", "text": "Done."})]
     )
     asked: Final = {"role": "user", "content": "Compute 2**100 and check it."}
     request: Final = {
@@ -4616,11 +4617,12 @@ def test_a_resent_reply_with_thinking_after_a_code_step_reaches_claude_in_the_or
         "api_key": "mock_api_key",
     }
 
-    first: Final = litellm.responses(input=[asked], **request)
+    first: Final = litellm.responses(input=[asked], stream=stream, **request)
+    first_output: Final = list(first)[-1].response.output if stream else first.output
     litellm.responses(
         input=[
             asked,
-            *(item.model_dump(exclude_none=True) for item in first.output),
+            *(item.model_dump(exclude_none=True) for item in first_output),
             {"role": "user", "content": "Is that right?"},
         ],
         **request,
@@ -4630,6 +4632,55 @@ def test_a_resent_reply_with_thinking_after_a_code_step_reaches_claude_in_the_or
     assert [(block["type"], block.get("signature"), block.get("text")) for block in resent] == [
         (block["type"], block.get("signature"), block.get("text")) for block in written
     ]
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        (_thinking("sig-1"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _thinking("sig-2"), _CODE_EXECUTION_ANSWER),
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Running it. "},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            {"type": "text", "text": "It ran."},
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Running it. "},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (_thinking("sig-1"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+    ],
+    ids=["step_between_thinking", "text_on_both_sides_of_the_step", "no_thinking_after_the_step", "step_then_answer"],
+)
+def test_a_streamed_claude_reply_that_thinks_and_runs_code_streams_the_items_it_completes_with(
+    respx_mock: respx.MockRouter, written: tuple[Mapping[str, object], ...]
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(True, *written))
+
+    events: Final = list(
+        litellm.responses(
+            model=_MODEL,
+            input="Compute 2**100 and check it.",
+            tools=[_CODE_INTERPRETER],
+            reasoning={"effort": "high"},
+            include=["reasoning.encrypted_content"],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    streamed: Final = sorted(
+        (event for event in events if event.type == "response.output_item.done"), key=lambda event: event.output_index
+    )
+    assert [(event.item.type, event.item.id) for event in streamed] == [
+        (item.type, item.id) for item in events[-1].response.output
+    ], "a client that keeps the streamed items holds the same items as the completed response"
 
 
 def _stored_streamed_claude_turn(
