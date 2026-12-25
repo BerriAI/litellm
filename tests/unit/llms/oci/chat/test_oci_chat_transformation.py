@@ -1,6 +1,7 @@
 import datetime
 import copy
 import logging
+import re
 from typing import Final
 import httpx
 import pytest
@@ -12,6 +13,7 @@ import litellm
 
 from litellm import ModelResponse
 from litellm.constants import DEFAULT_OCI_CHAT_MAX_TOKENS
+from litellm.llms.oci.chat.generic import handle_generic_response
 from litellm.llms.oci.chat.transformation import (
     OCIChatConfig,
     OCIRequestWrapper,
@@ -653,7 +655,7 @@ class TestOCIChatConfig:
         # Usage.completion_tokens_details.reasoning_tokens.
         assert result.usage.completion_tokens_details is not None
         assert result.usage.completion_tokens_details.reasoning_tokens == 20
-        assert result.usage.prompt_tokens_details is None
+        assert result.usage.prompt_tokens_details.cached_tokens == 10
 
     def test_transform_response_with_tool_calls(self):
         """
@@ -1227,6 +1229,44 @@ class TestOCIReasoningEffort:
         )
         usage = result.usage  # type: ignore[attr-defined]
         assert usage.completion_tokens_details is None
+
+
+@pytest.mark.parametrize("model", ["xai.grok-4.3", "xai.grok-4.6", "xai.grok-4.20-reasoning"])
+def test_generic_response_bills_cached_prompt_tokens_at_the_cache_read_rate(local_model_cost_map, model):
+    oci_response: Final = {
+        "modelId": model,
+        "modelVersion": "1.0",
+        "chatResponse": {
+            "apiFormat": "GENERIC",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "ASSISTANT", "content": [{"type": "TEXT", "text": "ok"}]},
+                    "finishReason": "STOP",
+                }
+            ],
+            "timeCreated": "2026-12-25T00:00:00Z",
+            "usage": {
+                "promptTokens": 1253,
+                "completionTokens": 1,
+                "totalTokens": 1254,
+                "promptTokensDetails": {"cachedTokens": 1152},
+            },
+        },
+    }
+    result: Final = handle_generic_response(
+        json_data=oci_response,
+        model=model,
+        model_response=ModelResponse(),
+        raw_response=httpx.Response(status_code=200, json=oci_response),
+    )
+    row: Final = litellm.model_cost[f"oci/{model}"]
+    expected: Final = (
+        101 * row["input_cost_per_token"] + 1152 * row["cache_read_input_token_cost"] + row["output_cost_per_token"]
+    )
+
+    assert result.usage.prompt_tokens_details.cached_tokens == 1152
+    assert litellm.completion_cost(completion_response=result, model=f"oci/{model}") == pytest.approx(expected)
 
 
 class TestOCIStreamingSignedBody:
@@ -2146,6 +2186,44 @@ class TestReasoningEffortGating:
                 model="xai.grok-4.20-reasoning",
                 drop_params=False,
             )
+
+    @pytest.mark.parametrize(
+        ("model", "effort"), [("xai.grok-4.6", "none"), ("xai.grok-4.7", "disable"), ("xai.grok-4.3", "xhigh")]
+    )
+    def test_an_effort_the_row_does_not_list_is_dropped_under_drop_params(self, local_model_cost_map, model, effort):
+        result = OCIChatConfig().map_openai_params(
+            non_default_params={"reasoning_effort": effort, "temperature": 0.1},
+            optional_params={},
+            model=model,
+            drop_params=True,
+        )
+        assert "reasoningEffort" not in result
+        assert result["temperature"] == 0.1
+
+    @pytest.mark.parametrize(("model", "effort"), [("xai.grok-4.6", "none"), ("xai.grok-4.3", "xhigh")])
+    def test_an_effort_the_row_does_not_list_raises_without_drop_params(
+        self, local_model_cost_map, monkeypatch, model, effort
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        with pytest.raises(OCIError, match=rf"reasoning_effort.*{effort}.*{re.escape(model)}"):
+            OCIChatConfig().map_openai_params(
+                non_default_params={"reasoning_effort": effort},
+                optional_params={},
+                model=model,
+                drop_params=False,
+            )
+
+    @pytest.mark.parametrize(
+        ("model", "effort"), [("xai.grok-4.6", "low"), ("xai.grok-4.7", "high"), ("xai.grok-4.3", "none")]
+    )
+    def test_an_effort_the_row_lists_is_forwarded(self, local_model_cost_map, model, effort):
+        result = OCIChatConfig().map_openai_params(
+            non_default_params={"reasoning_effort": effort},
+            optional_params={},
+            model=model,
+            drop_params=True,
+        )
+        assert result["reasoningEffort"] == effort
 
     @pytest.mark.parametrize(
         "model", ["openai.gpt-5", "google.gemini-2.5-flash", "openai.gpt-oss-120b", "meta.llama-3.3-70b-instruct"]

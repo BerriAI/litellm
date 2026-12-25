@@ -39,6 +39,7 @@ from litellm.types.utils import (
     Delta,
     ModelResponse,
     ModelResponseStream,
+    PromptTokensDetailsWrapper,
     StreamingChoices,
     Usage,
 )
@@ -356,11 +357,15 @@ def handle_generic_response(
     reasoning_tokens: int | None = None
     if oci_usage.completionTokensDetails and oci_usage.completionTokensDetails.reasoningTokens is not None:
         reasoning_tokens = oci_usage.completionTokensDetails.reasoningTokens
+    cached_tokens: Final = oci_usage.promptTokensDetails.cachedTokens if oci_usage.promptTokensDetails else None
     model_response.usage = Usage(
         prompt_tokens=oci_usage.promptTokens,
         completion_tokens=oci_usage.completionTokens or 0,
         total_tokens=oci_usage.totalTokens,
         reasoning_tokens=reasoning_tokens,
+        prompt_tokens_details=(
+            PromptTokensDetailsWrapper(cached_tokens=cached_tokens) if cached_tokens is not None else None
+        ),
     )
 
     return model_response

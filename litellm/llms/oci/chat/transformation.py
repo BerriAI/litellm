@@ -320,9 +320,25 @@ def _normalize_response_format(selected_params: dict[str, object], vendor: OCIVe
     selected_params["responseFormat"] = {"type": "JSON_OBJECT" if fmt == "JSON" else fmt}
 
 
-def _model_supports_reasoning_effort(model: str) -> bool:
+def _declared_reasoning_efforts(model: str) -> tuple[str, ...] | None:
     name: Final = model[4:] if model.lower().startswith("oci/") else model
-    return declared_reasoning_efforts_for_model(name, "oci") != ()
+    return declared_reasoning_efforts_for_model(name, "oci")
+
+
+def _model_supports_reasoning_effort(model: str) -> bool:
+    return _declared_reasoning_efforts(model) != ()
+
+
+def _unsupported_reasoning_effort_reason(model: str, effort: object) -> str | None:
+    declared: Final = _declared_reasoning_efforts(model)
+    if declared is None:
+        return None
+    if declared == ():
+        return "the model map lists no reasoning_effort levels for it, so OCI would reject reasoningEffort"
+    requested: Final = "none" if isinstance(effort, str) and effort.lower() == "disable" else effort
+    if isinstance(requested, str) and requested.lower() in declared:
+        return None
+    return f"the model map lists only {', '.join(declared)} for it, so OCI would reject reasoningEffort {effort!r}"
 
 
 def get_vendor_from_model(model: str) -> OCIVendors:
@@ -455,21 +471,19 @@ class OCIChatConfig(BaseConfig):
         )
         for key, value in request_params.items():
             alias = param_map.get(key)
-            if key == "reasoning_effort" and alias and not _model_supports_reasoning_effort(model):
+            if (
+                key == "reasoning_effort"
+                and alias
+                and (unsupported_effort := _unsupported_reasoning_effort_reason(model, value)) is not None
+            ):
                 if drop_params or litellm.drop_params:
-                    warn_dropped_reasoning(
-                        key,
-                        value,
-                        model,
-                        "the model map lists no reasoning_effort levels for it, so OCI would reject reasoningEffort.",
-                        drop_params_gated=True,
-                    )
+                    warn_dropped_reasoning(key, value, model, f"{unsupported_effort}.", drop_params_gated=True)
                     continue
                 raise OCIError(
                     status_code=400,
                     message=(
-                        f"param `reasoning_effort` is not supported on OCI model `{model}` "
-                        "(the model rejects reasoningEffort); set drop_params=True to omit it"
+                        f"param `reasoning_effort` value {value!r} is not supported on OCI model `{model}` "
+                        f"({unsupported_effort}); set drop_params=True to omit it"
                     ),
                 )
             if alias is False:

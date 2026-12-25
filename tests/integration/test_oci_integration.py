@@ -112,7 +112,7 @@ class _M(NamedTuple):
 CHAT_MODELS = [
     pytest.param(_M("meta.llama-3.3-70b-instruct", 64), id="meta"),
     pytest.param(_M("google.gemini-2.5-flash", 200, reasoning=True), id="google"),
-    pytest.param(_M("xai.grok-3-mini", 100, reasoning=True), id="xai"),
+    pytest.param(_M("xai.grok-4.3", 100, reasoning=True), id="xai"),
     pytest.param(_M("cohere.command-latest", 64, tool_choice=None), id="cohere"),
 ]
 
