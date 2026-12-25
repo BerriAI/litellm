@@ -4,6 +4,7 @@ import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event"
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import AddAgentForm from "./add_agent_form";
 import * as networking from "@/components/networking";
+import { toast } from "@/lib/toast";
 import type { AgentCreateInfo } from "@/components/networking";
 import { chooseSelectOption, renderWithProviders as render } from "../../../../../tests/test-utils";
 
@@ -482,10 +483,13 @@ describe("AddAgentForm submit payload", () => {
     expect(await screen.findByText(/agent_identity_provider: okta and okta_org/)).toBeInTheDocument();
   });
 
-  it("requires a custom authorization server for an autonomous-only Okta agent", async () => {
+  it("shows the API's reason when it refuses an Okta agent", async () => {
     const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     const issuer = "https://example.okta.com";
+    const reason = "Autonomous mode requires a custom Okta authorization server issuer";
     vi.mocked(networking.apiClient.get).mockResolvedValue([issuer]);
+    vi.mocked(networking.createAgentCall).mockRejectedValue(new Error(JSON.stringify({ detail: reason })));
+    vi.mocked(toast.error).mockClear();
     renderForm();
     await screen.findByLabelText("Agent Name");
     await openAgentTypeMenu(user);
@@ -494,12 +498,15 @@ describe("AddAgentForm submit payload", () => {
     await chooseSelectOption(user, screen.getByLabelText("Identity Provider"), "Okta");
     await chooseSelectOption(user, screen.getByLabelText("Trusted Okta Authorization Server"), issuer);
     fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "0oa1AgentClient" } });
-    await user.click(screen.getByRole("button", { name: /^Next/ }));
-    expect(await screen.findByText("Choose a custom authorization server for autonomous execution.")).toBeVisible();
-    await chooseSelectOption(user, screen.getByLabelText("Execution Mode"), "On behalf of a user");
+
     await goToLastStepAndCreate(user);
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(`Failed to create agent: ${reason}`));
     expect(createdPayload().identity).toMatchObject({ provider: "okta", issuer });
-    expect(createdPayload().execution_mode).toBe("delegated");
+    expect(createdPayload().execution_mode).toBe("autonomous");
+    await user.click(screen.getByRole("button", { name: /Create Agent/ }));
+    await waitFor(() => expect(networking.createAgentCall).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(networking.createAgentCall).mock.calls[1][1]).toEqual(createdPayload());
   });
 
   it("sends a custom Okta-bound agent without a synthesized agent card", async () => {
@@ -671,5 +678,66 @@ describe("AddAgentForm submit payload", () => {
       }),
     );
     expect(networking.createAgentCall).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("AddAgentForm filled in by the caller", () => {
+  beforeEach(() => {
+    vi.mocked(networking.getAgentCreateMetadata).mockResolvedValue([a2aInfo, langgraphInfo]);
+    vi.mocked(networking.createAgentCall).mockReset().mockResolvedValue({ agent_id: "agent-1", agent_name: "Found" });
+    vi.mocked(networking.getAgentsList).mockReset().mockResolvedValue({ agents: [] });
+    vi.mocked(networking.keyListCall).mockReset().mockResolvedValue({ keys: [] });
+    vi.mocked(networking.modelAvailableCall).mockReset().mockResolvedValue({ data: [] });
+    vi.mocked(networking.keyCreateForAgentCall)
+      .mockReset()
+      .mockResolvedValue({ key: "created-key" } as never);
+  });
+
+  it("holds Next until the given type's fields load, then checks the required ones", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const metadata = Promise.withResolvers<AgentCreateInfo[]>();
+    vi.mocked(networking.getAgentCreateMetadata).mockReturnValue(metadata.promise);
+    render(
+      <AddAgentForm
+        visible={true}
+        onClose={vi.fn()}
+        accessToken="tok"
+        onSuccess={vi.fn()}
+        initial={{ agentType: "langgraph", values: { agent_name: "Found" } }}
+      />,
+    );
+    const next = await screen.findByRole("button", { name: /^Next/ });
+    expect(next).toBeDisabled();
+    metadata.resolve([a2aInfo, langgraphInfo]);
+    await waitFor(() => expect(next).toBeEnabled());
+    await user.click(next);
+    expect(await screen.findByText(/enter API Base/i)).toBeVisible();
+  });
+
+  it("starts on the given type with the given values, and sends them", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const values = { agent_name: "Found", api_base: "https://found.example", assistant_id: "asst-7" };
+    render(
+      <AddAgentForm
+        visible={true}
+        onClose={vi.fn()}
+        accessToken="tok"
+        onSuccess={vi.fn()}
+        initial={{ agentType: "langgraph", values }}
+      />,
+    );
+    expect(await screen.findByDisplayValue("asst-7")).toBeVisible();
+    expect(screen.getByDisplayValue("Found")).toBeVisible();
+    await goToLastStepAndCreate(user);
+    expect(createdPayload()).toMatchObject({
+      agent_name: "Found",
+      litellm_params: { api_base: "https://found.example", model: "langgraph/asst-7" },
+    });
+  });
+
+  it("starts empty on the A2A type when nothing is given", async () => {
+    renderForm();
+    expect(await screen.findByText("A2A Agent")).toBeVisible();
+    expect(screen.queryByDisplayValue("Found")).not.toBeInTheDocument();
   });
 });

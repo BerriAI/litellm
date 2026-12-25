@@ -4875,6 +4875,19 @@ def test_background_response_settings_refresh_and_respect_config(
     assert proxy_server.polling_cache_ttl == (900 if config_owned else 3600)
 
 
+def test_bad_stored_background_mode_still_applies_the_other_litellm_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "public_model_groups", None)
+    config: Final = proxy_server.ProxyConfig()
+
+    config._apply_litellm_settings_db_values(
+        {"responses": {"background_mode": {"ttl": "soon"}}, "public_model_groups": ["house-model"]}
+    )
+
+    assert litellm.public_model_groups == ["house-model"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "started_at,window_start",
