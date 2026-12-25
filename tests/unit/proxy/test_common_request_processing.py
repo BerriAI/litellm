@@ -14836,13 +14836,57 @@ class TestApplyStreamUsageTracking:
         assert data["stream_options"] == {"include_usage": True}
         assert data["_litellm_stream_usage_injected"] is False
 
-    def test_flag_true_respects_client_explicit_include_usage_false(self):
-        data = {"stream": True, "stream_options": {"include_usage": False}}
+    @pytest.mark.parametrize("route_type", ["acompletion", "atext_completion"])
+    @pytest.mark.parametrize(
+        ("client_stream_options", "expected_stream_options"),
+        [
+            ({"include_usage": False}, {"include_usage": True}),
+            ({"include_usage": None}, {"include_usage": True}),
+            (None, {"include_usage": True}),
+            (
+                {"include_usage": False, "include_obfuscation": True},
+                {"include_usage": True, "include_obfuscation": True},
+            ),
+        ],
+    )
+    def test_flag_true_requests_usage_upstream_and_hides_it_from_a_client_that_turned_it_off(
+        self,
+        route_type: str,
+        client_stream_options: dict[str, bool | None] | None,
+        expected_stream_options: dict[str, bool],
+    ):
+        data: Final = {"stream": True, "stream_options": client_stream_options}
+
+        _apply_stream_usage_tracking(
+            data=data,
+            general_settings={"always_include_stream_usage": True},
+            route_type=route_type,
+        )
+
+        assert data["stream_options"] == expected_stream_options
+        assert data["_litellm_strip_stream_usage"] is True
+        assert data["_litellm_stream_usage_injected"] is True
+
+    def test_flag_true_leaves_a_client_opt_out_alone_on_routes_without_usage_tracking(self):
+        data: Final = {"stream": True, "stream_options": {"include_usage": False}}
+
+        _apply_stream_usage_tracking(
+            data=data,
+            general_settings={"always_include_stream_usage": True},
+            route_type="anthropic_messages",
+        )
+
+        assert data["stream_options"] == {"include_usage": False}
+        assert "_litellm_strip_stream_usage" not in data
+
+    def test_flag_true_leaves_a_client_opt_out_alone_when_a_deployment_lacks_stream_options(self):
+        data: Final = {"stream": True, "stream_options": {"include_usage": False}}
 
         _apply_stream_usage_tracking(
             data=data,
             general_settings={"always_include_stream_usage": True},
             route_type="acompletion",
+            supports_stream_options=lambda: False,
         )
 
         assert data["stream_options"] == {"include_usage": False}

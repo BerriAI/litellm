@@ -12,7 +12,7 @@ import pytest
 import yaml
 from hypothesis import HealthCheck, Phase, example, given, settings
 from hypothesis import strategies as st
-from integration._support.client import Gateway, eventually, object_value, string_value
+from integration._support.client import Gateway, eventually, list_value, object_value, string_value
 from integration._support.database import read_rows
 from integration._support.process import graceful_stop_seconds, owned_proxy
 from integration._support.wire import Reply, Request, wire_server
@@ -334,6 +334,80 @@ def test_stream_usage_the_deployment_adds_keeps_one_empty_choice(gateway: Gatewa
         requests: Final = wire.drain()
         assert len(requests) == 1
         assert json.loads(requests[0].body)["stream_options"]["include_usage"] is True
+
+
+def _usage_only_when_asked(request: Request) -> Reply:
+    body: Final = JSON_OBJECT.validate_json(request.body)
+    stream_options: Final = body.get("stream_options")
+    asked: Final = isinstance(stream_options, dict) and stream_options.get("include_usage") is True
+    identity: Final = string_value(object_value(list_value(body["messages"])[0])["content"])
+    frames: Final = text_stream(identity)
+    return Reply(
+        content_type="text/event-stream",
+        chunks=frames if asked else tuple(frame for frame in frames if b'"usage"' not in frame),
+    )
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 180)
+def test_always_include_stream_usage_bills_the_provider_usage_a_caller_turned_off(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with wire_server(_usage_only_when_asked) as wire:
+        shared_config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config: Final = {
+            **shared_config,
+            "model_list": [
+                {
+                    "model_name": "usage-opt-out",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o-mini",
+                        "api_key": "synthetic-usage-opt-out-key",
+                        "api_base": wire.url + "/v1",
+                        "input_cost_per_token": 0.001,
+                        "output_cost_per_token": 0.002,
+                    },
+                }
+            ],
+            "general_settings": {**shared_config["general_settings"], "always_include_stream_usage": True},
+        }
+        path: Final = tmp_path / "always-include-stream-usage.yaml"
+        path.write_text(yaml.safe_dump(config))
+        with owned_proxy(gateway, tmp_path, {}, config=path) as candidate:
+            for caller_options in (
+                {"stream_options": {"include_usage": False}},
+                {"stream_options": {"include_usage": None}},
+                {"stream_options": None},
+            ):
+                identity: Final = "usage-opt-out-" + uuid.uuid4().hex
+                with OpenAI(
+                    api_key=candidate.key,
+                    base_url=str(candidate.client.base_url).rstrip("/") + "/v1",
+                    timeout=30,
+                    max_retries=0,
+                ) as client:
+                    stream: Final = client.chat.completions.create(
+                        model="usage-opt-out",
+                        messages=[{"role": "user", "content": identity}],
+                        stream=True,
+                        extra_body=caller_options,
+                    )
+                    with stream:
+                        chunks: Final = tuple(stream)
+                assert _streamed_text(chunks) == "Hello 雪 café"
+                assert _usage_chunk_shapes(chunks) == []
+                requests: Final = wire.drain()
+                assert len(requests) == 1
+                assert json.loads(requests[0].body)["stream_options"]["include_usage"] is True
+                rows: Final = eventually(
+                    lambda identity=identity: candidate.rows(
+                        'SELECT spend, prompt_tokens, completion_tokens FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
+                        (identity,),
+                    ),
+                    lambda values: len(values) == 1,
+                    seconds=70,
+                )
+                assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"]) == (11, 4), caller_options
+                assert float(rows[0]["spend"]) == pytest.approx(0.019)
 
 
 @pytest.mark.covers("other.streaming.messages_bridge.empty_choices_usage_chunk_completes_stream")
