@@ -1264,6 +1264,17 @@ def extract_model_name_from_bedrock_arn(model: str) -> str:
     return model
 
 
+_BEDROCK_ARN_RESOURCE_TYPE: Final = re.compile(r"(?:^|/)arn:aws[a-z-]*:bedrock:[a-z0-9-]*:\d*:(?P<type>[a-z-]+)/")
+_MODEL_NAMING_ARN_RESOURCE_TYPES: Final = frozenset({"foundation-model", "inference-profile"})
+
+
+def bedrock_arn_names_no_model(model: str) -> bool:
+    """True for an ARN that ends in an opaque resource id (an application inference profile, provisioned,
+    custom, or imported model) rather than a model id, which Bedrock CountTokens cannot count."""
+    arn: Final = _BEDROCK_ARN_RESOURCE_TYPE.search(model)
+    return arn is not None and arn.group("type") not in _MODEL_NAMING_ARN_RESOURCE_TYPES
+
+
 def is_bedrock_application_inference_profile_arn(model: str) -> bool:
     """
     An application inference profile ARN ends in an opaque id with no provider

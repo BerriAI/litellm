@@ -45,9 +45,10 @@ PROFILE_LOOKUP_WORKERS: Final = 32
 PROFILE_CACHE_CAP: Final = 10_000
 PROFILE_LOOKUP_FAILED_WARNING: Final = (
     "Could not look up the model behind Bedrock application inference profile %s (%s), so a request whose budget "
-    "thinking it rejects is retried with adaptive thinking until LiteLLM calls bedrock:GetInferenceProfile again "
-    "in %d seconds. Grant the deployment's AWS credentials bedrock:GetInferenceProfile on the profile, or set "
-    "model_info.base_model on the deployment, to send the thinking shape of the model it fronts."
+    "thinking it rejects is retried with adaptive thinking, and its token counts are estimated locally, until "
+    "LiteLLM calls bedrock:GetInferenceProfile again in %d seconds. Grant the deployment's AWS credentials "
+    "bedrock:GetInferenceProfile on the profile, or set model_info.base_model on the deployment, to send the "
+    "thinking shape and count the tokens of the model it fronts."
 )
 _AWS_ERROR_TYPE_HEADER: Final = "x-amzn-errortype"
 _APPLICATION_INFERENCE_PROFILE_ARN: Final = re.compile(

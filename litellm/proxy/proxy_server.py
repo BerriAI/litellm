@@ -17093,7 +17093,27 @@ def _tokenizer_base_model(deployment: _TokenCountDeployment) -> str | None:
     return base_model.split("/", 1)[-1]
 
 
-def _token_count_settings_model(deployment: _TokenCountDeployment, request_model: str) -> tuple[str, str | None]:
+_PROFILE_LOOKUP_PARAMS: Final = frozenset({"api_key", "api_base", "metadata", "litellm_metadata"})
+
+
+async def _claude_model_behind_profile(model: str, params: Mapping[str, object]) -> str | None:
+    _, arn_marker, arn_rest = model.partition("arn:")
+    if not arn_marker:
+        return None
+    from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
+    from litellm.llms.bedrock.application_inference_profile import aclaude_model_behind_profile
+
+    return await aclaude_model_behind_profile(
+        f"arn:{arn_rest}",
+        {
+            key: value
+            for key, value in params.items()
+            if (key in AWS_CREDENTIAL_KWARGS_KEYS or key in _PROFILE_LOOKUP_PARAMS) and value is not None
+        },
+    )
+
+
+async def _token_count_settings_model(deployment: _TokenCountDeployment, request_model: str) -> tuple[str, str | None]:
     params: Final = deployment.get("litellm_params", {})
     base_model: Final = _deployment_base_model(deployment)
     if base_model is not None:
@@ -17101,6 +17121,9 @@ def _token_count_settings_model(deployment: _TokenCountDeployment, request_model
     model: Final = _non_empty_str(params.get("model"))
     if model is None:
         return request_model, None
+    profile_model: Final = await _claude_model_behind_profile(model, params)
+    if profile_model is not None:
+        return profile_model, None
     return model, _non_empty_str(params.get("custom_llm_provider"))
 
 
@@ -17969,7 +17992,9 @@ async def _count_request_tokens(
     deployment_view: Final = _TOKEN_COUNT_DEPLOYMENT.validate_python(
         deployment or count_route.usable_deployment() or {}
     )
-    cost_map_row: Final = await asyncify(cost_map_entry)(*_token_count_settings_model(deployment_view, request.model))
+    cost_map_row: Final = await asyncify(cost_map_entry)(
+        *(await _token_count_settings_model(deployment_view, request.model))
+    )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,

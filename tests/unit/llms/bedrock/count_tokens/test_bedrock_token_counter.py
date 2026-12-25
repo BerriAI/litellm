@@ -166,6 +166,61 @@ async def test_bedrock_runtime_count_is_kept_when_it_answers() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "model_to_use",
+    (
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/19w42m9n3ke0",
+        "invoke/anthropic/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/19w42m9n3ke0",
+        "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/19w42m9n3ke0",
+        "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/abcdef123456",
+        "arn:aws:bedrock:us-east-1:123456789012:custom-model/anthropic.claude-haiku-4-5-20251001-v1:0/abcdef123456",
+        "arn:aws:bedrock:us-east-1:123456789012:imported-model/abcdef123456",
+    ),
+)
+async def test_arn_ending_in_a_resource_id_is_left_to_the_local_estimate_without_calling_bedrock(
+    model_to_use: str,
+) -> None:
+    bedrock: Final = _Bedrock(
+        runtime=(400, {"message": "The provided model identifier is invalid."}), mantle=(404, {"message": "no"})
+    )
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use, messages=MESSAGES, contents=None, deployment=DEPLOYMENT, request_model="profile"
+    )
+
+    assert (result, bedrock.requests) == (None, ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arn", "model_id"),
+    (
+        ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-6", "anthropic.claude-sonnet-4-6"),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6",
+            "us.anthropic.claude-sonnet-4-6",
+        ),
+    ),
+)
+async def test_arn_naming_a_model_counts_on_runtime_the_way_that_model_id_does(arn: str, model_id: str) -> None:
+    by_arn: Final = _Bedrock(runtime=(200, {"inputTokens": 1353}), mantle=(200, {"input_tokens": 1336}))
+    by_id: Final = _Bedrock(runtime=(200, {"inputTokens": 1353}), mantle=(200, {"input_tokens": 1336}))
+
+    arn_result: Final = await _counter(by_arn).count_tokens(
+        model_to_use=arn, messages=MESSAGES, contents=None, deployment=DEPLOYMENT, request_model="sonnet"
+    )
+    await _counter(by_id).count_tokens(
+        model_to_use=model_id, messages=MESSAGES, contents=None, deployment=DEPLOYMENT, request_model="sonnet"
+    )
+
+    assert arn_result is not None
+    assert arn_result.total_tokens == 1353
+    assert [request.url.raw_path for request in by_arn.requests] == [
+        request.url.raw_path for request in by_id.requests
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("model_to_use", "runtime", "expected_hosts", "expected_tokens"),
     (
         ("us.anthropic.claude-sonnet-4-6", (200, {"inputTokens": 1353}), (RUNTIME_HOST,), 1353),

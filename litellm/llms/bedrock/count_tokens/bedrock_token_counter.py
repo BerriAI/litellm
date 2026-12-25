@@ -26,6 +26,7 @@ from litellm.llms.base_llm.base_utils import BaseTokenCounter, deployment_litell
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
+    bedrock_arn_names_no_model,
     bedrock_capability_model,
     get_bedrock_base_model,
     is_bedrock_mantle_route,
@@ -281,7 +282,7 @@ class BedrockTokenCounter(BaseTokenCounter):
         chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
         count_options: Mapping[str, JsonValue] = MappingProxyType({}),
     ) -> TokenCountResponse | None:
-        if not messages:
+        if not messages or bedrock_arn_names_no_model(model_to_use):
             return None
         rendered_messages: Final = without_unrendered_blocks(messages)
 
