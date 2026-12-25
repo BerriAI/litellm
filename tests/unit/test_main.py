@@ -16396,6 +16396,49 @@ async def _openai_completion(use_async: bool, **request_params: object) -> litel
     return await litellm.acompletion(**request) if use_async else litellm.completion(**request)
 
 
+
+def _cached_luna_chat_answer() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 2709,
+                "completion_tokens": 3,
+                "total_tokens": 2712,
+                "prompt_tokens_details": {"cached_tokens": 2554},
+            },
+        },
+    )
+
+
+def test_a_litellm_proxy_chat_call_bills_cached_tokens_like_the_same_direct_call_with_per_call_prices(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delitem(litellm.model_cost, "litellm_proxy/openai/gpt-6-luna", raising=False)
+    respx_mock.post("https://proxy.example/v1/chat/completions").mock(return_value=_cached_luna_chat_answer())
+    respx_mock.post("https://openai.example/v1/chat/completions").mock(return_value=_cached_luna_chat_answer())
+    prices: Final = {"input_cost_per_token": 0.0001, "output_cost_per_token": 0.0004}
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    proxied: Final = litellm.completion(
+        model="litellm_proxy/openai/gpt-6-luna",
+        messages=messages,
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        **prices,
+    )
+    direct: Final = litellm.completion(
+        model="openai/gpt-6-luna", messages=messages, api_base="https://openai.example/v1", api_key="caller-key", **prices
+    )
+
+    assert direct._hidden_params["response_cost"] < 2709 * 0.0001
+    assert proxied._hidden_params["response_cost"] == pytest.approx(direct._hidden_params["response_cost"])
+
 class _PreCallParamsRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()

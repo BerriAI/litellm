@@ -9,7 +9,7 @@ import litellm
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields
 from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
+from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders, ModelInfo
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
@@ -109,7 +109,9 @@ def per_call_model_info(
         "mode": mode,
         "supported_openai_params": None,
     }
-    row: Final = _priced_for_mode(_catalog_row(model, custom_llm_provider) or unmapped, mode)
+    row: Final = litellm.utils.without_overridden_price_variants(
+        _priced_for_mode(_catalog_row(model, custom_llm_provider) or unmapped, mode), custom
+    )
     catalog: Final = (
         {
             **without_cache_thresholds_the_entry_replaces(row, registered),
@@ -168,6 +170,17 @@ def _cost_map_entry(key: str) -> Mapping[str, object] | None:
 
 
 def _catalog_row(model: str, custom_llm_provider: str) -> ModelInfo | None:
+    """A ``litellm_proxy`` model is priced by the cost map row of the model the proxy serves, the row a Router
+    registers for it, so the rates a call leaves unset do not depend on whether a Router was built first."""
+    row: Final = _model_info(model, custom_llm_provider)
+    if custom_llm_provider != LlmProviders.LITELLM_PROXY.value or (
+        row is not None and row.get("litellm_provider") != custom_llm_provider
+    ):
+        return row
+    return _model_info(model, None) or row
+
+
+def _model_info(model: str, custom_llm_provider: str | None) -> ModelInfo | None:
     try:
         return litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model

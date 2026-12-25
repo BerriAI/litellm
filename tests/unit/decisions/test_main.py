@@ -807,6 +807,69 @@ async def test_per_call_prices_set_the_cost_of_a_litellm_proxy_systemone_call(re
     assert response._hidden_params["response_cost"] == pytest.approx(_CALLER_PRICED_COST)
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prices",
+    [dict(_CALLER_PRICES), {"output_cost_per_token": 0.0004}],
+    ids=["both-prices", "output-price-only"],
+)
+async def test_a_litellm_proxy_decisions_call_bills_its_per_call_prices_like_the_same_direct_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, prices: Mapping[str, float]
+) -> None:
+    monkeypatch.delitem(litellm.model_cost, "litellm_proxy/openai/gpt-6-luna", raising=False)
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_OPENAI_PREDICATE_RESPONSE, headers={"x-litellm-response-cost": "0.00042"}
+    )
+    respx_mock.post("https://openai.example/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    proxied: Final = await litellm.adecisions(
+        model="litellm_proxy/openai/gpt-6-luna",
+        **_PROXY_COST_REQUEST,
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        **prices,
+    )
+    direct: Final = await litellm.adecisions(
+        model="openai/gpt-6-luna",
+        **_PROXY_COST_REQUEST,
+        api_base="https://openai.example/v1",
+        api_key="caller-key",
+        **prices,
+    )
+
+    assert direct._hidden_params["response_cost"] < _INPUT_TOKENS * 0.0001 + _OUTPUT_TOKENS * 0.0004
+    assert proxied._hidden_params["response_cost"] == pytest.approx(direct._hidden_params["response_cost"])
+
+
+@pytest.mark.asyncio
+async def test_a_per_call_input_price_bills_every_input_token_past_the_long_context_threshold(
+    respx_mock: respx.MockRouter,
+) -> None:
+    long_input_tokens: Final = 300_000
+    respx_mock.post("https://openai.example/v1/decisions").respond(
+        json={
+            **_OPENAI_PREDICATE_RESPONSE,
+            "usage": {
+                "input_tokens": long_input_tokens,
+                "output_tokens": _OUTPUT_TOKENS,
+                "total_tokens": long_input_tokens + _OUTPUT_TOKENS,
+            },
+        }
+    )
+
+    response: Final = await litellm.adecisions(
+        model="openai/gpt-6-luna",
+        **_PROXY_COST_REQUEST,
+        api_base="https://openai.example/v1",
+        api_key="caller-key",
+        **_CALLER_PRICES,
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        long_input_tokens * 0.0001 + _OUTPUT_TOKENS * 0.0004
+    )
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("prices", "billed"),
