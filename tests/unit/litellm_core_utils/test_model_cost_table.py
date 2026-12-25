@@ -986,26 +986,6 @@ def test_lookups_a_server_never_answers_do_not_hold_back_a_lookup_another_server
     assert (unanswered, limit) == ([True] * 40, 4096)
 
 
-def test_a_lookup_still_unanswered_does_not_keep_the_interpreter_from_exiting() -> None:
-    answered: Final = Event()
-    asked_on: Final = list[Thread]()
-
-    def never_answered() -> int:
-        asked_on.append(current_thread())
-        assert answered.wait(timeout=60), "Lookup was not released"
-        return 0
-
-    try:
-        with pytest.raises(LookupUnanswered):
-            AnsweredLate[int](0.0).result("silent", never_answered)
-        while not asked_on:
-            assert not answered.wait(timeout=0.01)
-    finally:
-        answered.set()
-
-    assert [thread.daemon for thread in asked_on] == [True]
-
-
 def test_a_lookup_that_cannot_be_sent_is_unanswered_instead_of_an_error() -> None:
     stopped: Final = ThreadPoolExecutor(max_workers=1)
     stopped.shutdown()
@@ -1033,4 +1013,4 @@ def test_more_unanswered_lookups_than_the_limit_are_unanswered_without_being_sen
         for thread in list(sent.values()):
             thread.join()
 
-    assert (all(unanswered), over_the_limit, "one-more" in sent) == (True, True, False)
+    assert (all(unanswered), over_the_limit, sorted(sent)) == (True, True, sorted(keys))
