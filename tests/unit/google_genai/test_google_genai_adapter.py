@@ -1550,7 +1550,7 @@ def test_tools_transformation_skips_a_tool_with_no_function_declaration_list(ski
     [
         {"function_declarations": "get_weather"},
         {"functionDeclarations": ["get_weather"]},
-        {"function_declarations": [{"name": "lookup_time"}, None]},
+        {"function_declarations": [{"name": "lookup_time"}, 7]},
     ],
 )
 def test_tools_transformation_answers_400_for_function_declarations_google_rejects(malformed_tool: object):
@@ -1562,9 +1562,14 @@ def test_tools_transformation_answers_400_for_function_declarations_google_rejec
         )
 
 
-def test_tools_transformation_reads_a_declaration_tuple_and_a_null_description():
+def test_tools_transformation_reads_a_declaration_tuple_skipping_null_items_and_a_null_description():
     tools: Final = [
-        {"function_declarations": ({"name": "get_weather", "description": None, "parameters_json_schema": {"type": "object"}},)}
+        {
+            "function_declarations": (
+                {"name": "get_weather", "description": None, "parameters_json_schema": {"type": "object"}},
+                None,
+            )
+        }
     ]
 
     completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(

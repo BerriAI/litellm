@@ -182,7 +182,8 @@ def _function_declarations(tool: object) -> tuple[Mapping[str, object], ...] | _
         return ()
     if not isinstance(declarations, (list, tuple)):
         return _InvalidGenAIField("tools[].functionDeclarations")
-    mappings: Final = tuple(as_str_mapping(item) for item in _GENAI_CONTENT_PARTS.validate_python(declarations))
+    items: Final = tuple(item for item in _GENAI_CONTENT_PARTS.validate_python(declarations) if item is not None)
+    mappings: Final = tuple(as_str_mapping(item) for item in items)
     if any(mapping is None for mapping in mappings):
         return _InvalidGenAIField("tools[].functionDeclarations[]")
     return tuple(mapping for mapping in mappings if mapping is not None)
