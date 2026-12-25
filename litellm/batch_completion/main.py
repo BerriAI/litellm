@@ -169,6 +169,13 @@ def _each_with_a_model(deployments: tuple[Mapping[str, object], ...], model: str
     return deployments
 
 
+def _behind_the_agent_prefix(deployment: Mapping[str, object]) -> Mapping[str, object]:
+    model: Final = deployment["model"]
+    if not isinstance(model, str) or not model.startswith(_LITELLM_AGENT_PREFIX):
+        return deployment
+    return MappingProxyType({**deployment, "model": model.removeprefix(_LITELLM_AGENT_PREFIX)})
+
+
 def _served_through(
     entries: Sequence[KeywordArguments], deployment: Mapping[str, object]
 ) -> tuple[Mapping[str, object], ...]:
@@ -178,9 +185,12 @@ def _served_through(
     served_name: Final = agent_model.removeprefix(_LITELLM_AGENT_PREFIX)
     served: Final = _deployments_named(entries, served_name)
     if not served:
-        return (MappingProxyType({**deployment, "model": served_name}),)
+        return (_behind_the_agent_prefix(deployment),)
     agent_params: Final = without(deployment, "model")
-    return tuple(MappingProxyType({**target, **agent_params}) for target in _each_with_a_model(served, served_name))
+    return tuple(
+        _behind_the_agent_prefix(MappingProxyType({**target, **agent_params}))
+        for target in _each_with_a_model(served, served_name)
+    )
 
 
 def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[str, object], ...]:

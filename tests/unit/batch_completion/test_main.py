@@ -450,9 +450,34 @@ async def test_a_model_list_name_with_the_agent_prefix_calls_its_own_deployment(
     assert [json.loads(call.request.content)["model"] for call in support_route.calls] == ["support-model"]
 
 
+_ANTHROPIC_AGENT: Final = {"model": "litellm_agent/anthropic/claude-haiku-5-5", "api_key": "anthropic-key"}
+
+
 @pytest.mark.parametrize("acompletion", [False, True])
+@pytest.mark.parametrize(
+    "requested_model,model_list",
+    [
+        ("agent", [{"model_name": "agent", "litellm_params": _ANTHROPIC_AGENT}]),
+        (
+            "anthropic/claude-haiku-5-5",
+            [{"model_name": "anthropic/claude-haiku-5-5", "litellm_params": _ANTHROPIC_AGENT}],
+        ),
+        (
+            "agent",
+            [
+                {"model_name": "agent", "litellm_params": {"model": "litellm_agent/served"}},
+                {"model_name": "served", "litellm_params": _ANTHROPIC_AGENT},
+            ],
+        ),
+    ],
+    ids=["direct", "named after the model behind its prefix", "routed to another agent"],
+)
 async def test_a_model_list_agent_deployment_keeps_the_prompt_caching_the_caller_asked_for(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    acompletion: bool,
+    requested_model: str,
+    model_list: list[object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
@@ -472,17 +497,12 @@ async def test_a_model_list_agent_deployment_keeps_the_prompt_caching_the_caller
     await _complete(
         acompletion,
         {
-            "model": "agent",
+            "model": requested_model,
             "messages": [
                 {"role": "system", "content": "You answer in colors. " * 400},
                 {"role": "user", "content": "What color is the sky?"},
             ],
-            "model_list": [
-                {
-                    "model_name": "agent",
-                    "litellm_params": {"model": "litellm_agent/anthropic/claude-haiku-5-5", "api_key": "anthropic-key"},
-                }
-            ],
+            "model_list": model_list,
             "cache_control_injection_points": [{"location": "message", "role": "system"}],
             "max_retries": 0,
         },
