@@ -4,7 +4,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
@@ -397,7 +397,7 @@ async def _estimate_hold(
         request_body=request_body,
         route=route,
         llm_router=llm_router,
-        team_id=caller.team_id,
+        caller=caller,
         raw_body=raw_body,
         path_params=path_params,
     )
@@ -511,12 +511,18 @@ async def _forwards_subscription_oauth(
         hierarchical_settings.get("model_group_alias") if hierarchical_settings is not None else None,
     )
     if llm_router is not None:
-        deployments: Final = llm_router.registry().deployments(
-            served_model, source="routable", request={"metadata": {"user_api_key_team_id": valid_token.team_id}}
+        registry: Final = llm_router.registry()
+        deployments: Final = registry.deployments(
+            served_model, source="routable", request=_routing_request(valid_token)
         )
         if not deployments or any(_uses_operator_oauth(deployment["litellm_params"]) for deployment in deployments):
             return False
-        upstreams: Final = llm_router.registry().resolve(served_model, kind="upstreams", team_id=valid_token.team_id)
+        upstreams: Final = tuple(
+            chain.from_iterable(
+                registry.resolve(group, kind="upstreams", team_id=valid_token.team_id)
+                for group in dict.fromkeys(deployment["model_name"] for deployment in deployments)
+            )
+        )
         return bool(upstreams) and all(provider == "anthropic" for _, provider in upstreams)
     try:
         return litellm.get_llm_provider(model=served_model)[1] == "anthropic"
@@ -1430,7 +1436,11 @@ def _bound(
     models: Final = _get_request_models(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
-    priced: Final = tuple(_priced_groups(models, llm_router, caller))
+    priced: Final = tuple(
+        chain.from_iterable(
+            ((model, group) for group in routed) for model, routed in _routed_groups(models, llm_router, caller).items()
+        )
+    )
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
     per_model: Final = tuple(_model_shapes(group, llm_router) for _, group in priced)
     offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
@@ -1448,30 +1458,42 @@ def _bound(
     return model_cost_inputs.bound(document, tuple(chain.from_iterable(shapes.rows for shapes in per_model)))
 
 
-def _priced_groups(
+def _routed_groups(
     models: Sequence[str], llm_router: Router | None, caller: UserAPIKeyAuth | None
-) -> Iterator[tuple[str, str]]:
-    """Each requested model with every router group it is priced at. A team's model is held under the internal
+) -> Mapping[str, tuple[str, ...]]:
+    """Each requested model's router groups, the ones routing can send this caller's request to. The name is resolved
+    through the key's and team's aliases first, as the request will be, and a team's model is held under the internal
     group name each of its deployments has, since routing sends the team's public name, or a teamless proxy admin's
     call to it, only to those deployments."""
-    for model in models:
-        yield from ((model, group) for group in _team_model_groups(model, llm_router, caller) or (model,))
+    return MappingProxyType({model: _caller_groups(model, llm_router, caller) for model in models})
 
 
-def _team_model_groups(model: str, llm_router: Router | None, caller: UserAPIKeyAuth | None) -> tuple[str, ...]:
-    if llm_router is None or caller is None:
+def _caller_groups(model: str, llm_router: Router | None, caller: UserAPIKeyAuth | None) -> tuple[str, ...]:
+    if caller is None:
+        return (model,)
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target
+
+    target: Final = caller_alias_target(model, caller, llm_router)
+    return _team_model_groups(target, llm_router, caller) or (target,)
+
+
+def _team_model_groups(model: str, llm_router: Router | None, caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    if llm_router is None:
         return ()
     registry: Final = llm_router.registry()
-    request: Final = MappingProxyType(
-        {"metadata": MappingProxyType({"user_api_key_team_id": caller.team_id, "user_api_key_auth": caller})}
-    )
     if not _may_route_to_team_deployments(registry, model, caller.team_id):
         return ()
     try:
-        deployments: Final = registry.deployments(model, source="for_request", request=request)
+        deployments: Final = registry.deployments(model, source="for_request", request=_routing_request(caller))
     except litellm.BadRequestError:
         return ()
     return tuple(dict.fromkeys(deployment["model_name"] for deployment in deployments))
+
+
+def _routing_request(caller: UserAPIKeyAuth) -> Mapping[str, object]:
+    return MappingProxyType(
+        {"metadata": MappingProxyType({"user_api_key_team_id": caller.team_id, "user_api_key_auth": caller})}
+    )
 
 
 def _may_route_to_team_deployments(registry: RouterRegistry, model: str, team_id: str | None) -> bool:
@@ -1726,7 +1748,7 @@ async def count_request_input_tokens(
     request_body: dict[str, object],
     route: str,
     llm_router: Router | None,
-    team_id: str | None,
+    caller: UserAPIKeyAuth | None,
     raw_body: bytes | None = None,
     path_params: Mapping[str, object] | None = None,
 ) -> Mapping[str, int | None]:
@@ -1738,11 +1760,24 @@ async def count_request_input_tokens(
     )
     if not models:
         return MappingProxyType({})
+    team_id: Final = caller.team_id if caller is not None else None
+    groups: Final = _routed_groups(models, llm_router, caller)
     counted_models: Final = MappingProxyType(
-        {model: models_counted_for(model, llm_router, team_id) for model in models}
+        {
+            model: tuple(
+                dict.fromkeys(chain.from_iterable(models_counted_for(group, llm_router, team_id) for group in routed))
+            )
+            for model, routed in groups.items()
+        }
     )
     served_models: Final = (
-        tuple(dict.fromkeys(chain.from_iterable(models_served_for(model, llm_router, team_id) for model in models)))
+        tuple(
+            dict.fromkeys(
+                chain.from_iterable(
+                    models_served_for(group, llm_router, team_id) for group in chain.from_iterable(groups.values())
+                )
+            )
+        )
         if "contents" in request_body
         else ()
     )
