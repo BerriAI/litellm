@@ -8,7 +8,7 @@ declared in the test config:
   - oci-cohere-command   (oci/cohere.command-latest)
   - oci-llama            (oci/meta.llama-3.3-70b-instruct)
   - oci-gemini           (oci/google.gemini-2.5-flash)
-  - oci-grok             (oci/xai.grok-3-mini)
+  - oci-grok             (oci/xai.grok-4.3)
   - oci-embed            (oci/cohere.embed-v4.0)
 
 Skipped unless:
