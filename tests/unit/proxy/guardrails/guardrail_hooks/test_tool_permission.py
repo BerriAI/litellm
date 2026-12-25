@@ -2223,7 +2223,7 @@ class TestToolPermissionGuardrailContainerUploads:
     @pytest.mark.asyncio
     async def test_keeps_a_rejected_file_out_of_the_deployment_health_metrics(self) -> None:
         guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
-        litellm_params: dict[str, object] = {}
+        litellm_params: Final[dict[str, object]] = {}
         request: Final = {
             **self._request(),
             "litellm_logging_obj": SimpleNamespace(model_call_details={"litellm_params": litellm_params}),
