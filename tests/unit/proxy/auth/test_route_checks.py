@@ -5354,6 +5354,41 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             {"allowed_passthrough_routes": ["/svc/public"]},
             id="registered-endpoint-grant",
         ),
+        pytest.param(
+            "/svc/public/%2e%2e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/%2E%2E/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-uppercase-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/.%2e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-mixed-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/%252e%252e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public%2F..%2Fadmin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-encoded-slashes",
+        ),
+        pytest.param(
+            "/svc/public/%2e%2e/%2e%2e/admin",
+            {"allowed_passthrough_routes": ["/svc"]},
+            id="registered-endpoint-grant-encoded-dot-segments-past-the-endpoint",
+        ),
+        pytest.param(
+            "/svc/x/%2e%2e/admin/users",
+            {"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-encoded-dot-segments",
+        ),
     ],
 )
 def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
@@ -5374,8 +5409,10 @@ def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
     [
         ("/fal_ai/fal-ai/x/../flux/schnell", "/fal_ai/fal-ai/flux"),
         ("/svc/admin/../public/items", "/svc/public"),
+        ("/svc/public/%2e%2e/public/items", "/svc/public"),
+        ("/svc/public/items%2Fv2", "/svc/public"),
     ],
-    ids=["fal-ai", "registered-endpoint"],
+    ids=["fal-ai", "registered-endpoint", "registered-endpoint-encoded-dot-segments", "registered-endpoint-encoded-slash"],
 )
 def test_a_dot_segment_route_that_resolves_inside_the_grant_is_allowed(  # test-quality-ok: allowed path returns None, not raising is the observable
     route: str, allowed_route: str

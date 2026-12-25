@@ -163,6 +163,19 @@ def _url_path(path: str) -> str:
         return path
 
 
+def _upstream_routes(route: str) -> tuple[str, ...]:
+    """
+    ``route`` as an upstream may serve it: as is and after each further percent-decoding, each also with its dot
+    segments resolved, since the forwarder leaves an escaped ``..`` in place for the upstream to decode.
+    """
+    decodings: Final = (
+        tuple(accumulate(range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), lambda path, _: _url_path(path), initial=route))
+        if "%" in route
+        else (route,)
+    )
+    return (*decodings, *(posixpath.normpath(path) for path in decodings))
+
+
 def is_proxy_credential_pass_through_route(route: str) -> bool:
     return any(route == prefix or route.startswith(prefix + "/") for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES)
 
@@ -915,6 +928,8 @@ class RouteChecks:
             dict.fromkeys(
                 chain.from_iterable(
                     RouteChecks._proxy_credential_forwarded_routes(forwarded)
+                    if is_proxy_credential_pass_through_route(forwarded)
+                    else _upstream_routes(forwarded)
                     for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
                 )
             )
