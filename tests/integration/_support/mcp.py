@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import queue
+import ssl
 import sys
 import time
 from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping
@@ -375,7 +376,7 @@ def jsonrpc_error(identity: object, code: int, message: str) -> Reply:
 
 
 @contextmanager
-def scripted_peer(*tools: ScriptedTool) -> Iterator[McpPeer]:
+def scripted_peer(*tools: ScriptedTool, tls: ssl.SSLContext | None = None) -> Iterator[McpPeer]:
     """Raw JSON-RPC peer for shapes the SDK server cannot produce: half-written bodies, stalls, wire errors."""
     observed: Final[queue.Queue[dict[str, object]]] = queue.Queue()
     by_name: Final = {tool.name: tool for tool in tools}
@@ -417,7 +418,7 @@ def scripted_peer(*tools: ScriptedTool) -> Iterator[McpPeer]:
             return reply
         return Reply(content_type="text/event-stream", body=b"event: message\ndata: " + reply.body + b"\n\n")
 
-    with wire_server(provider) as wire:
+    with wire_server(provider, tls=tls) as wire:
         yield McpPeer(wire.url + "/mcp", observed)
 
 

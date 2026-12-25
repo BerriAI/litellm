@@ -40,6 +40,7 @@ from litellm.proxy._types import (
     UpdateUserRequestNoUserIDorEmail,
     UserAPIKeyAuth,
 )
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 SERVER_ONLY_MARKERS = (
     "requires_fresh_policy",
@@ -717,6 +718,41 @@ def test_mcp_metadata_accepts_a_boolean_skip_tool_output_validation(
     )
 
     assert parsed.mcp_info == {"skip_tool_output_validation": value}
+
+
+@pytest.mark.parametrize("settings_model", (NewMCPServerRequest, UpdateMCPServerRequest, MCPServer))
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, "no", "", "/etc/ssl/certs/internal-ca.pem", None])
+def test_mcp_metadata_rejects_a_non_boolean_ssl_verify(
+    settings_model: type[NewMCPServerRequest] | type[UpdateMCPServerRequest] | type[MCPServer], value: object
+) -> None:
+    payload: Final = {
+        "server_id": "test",
+        "name": "test",
+        "transport": "http",
+        "url": "https://example.com/mcp",
+        "mcp_info": {"ssl_verify": value},
+    }
+
+    with pytest.raises(ValidationError):
+        settings_model.model_validate(payload)
+
+
+@pytest.mark.parametrize("settings_model", (NewMCPServerRequest, UpdateMCPServerRequest, MCPServer))
+@pytest.mark.parametrize("value", [True, False])
+def test_mcp_metadata_accepts_a_boolean_ssl_verify(
+    settings_model: type[NewMCPServerRequest] | type[UpdateMCPServerRequest] | type[MCPServer], value: bool
+) -> None:
+    parsed: Final = settings_model.model_validate(
+        {
+            "server_id": "test",
+            "name": "test",
+            "transport": "http",
+            "url": "https://example.com/mcp",
+            "mcp_info": {"ssl_verify": value},
+        }
+    )
+
+    assert parsed.mcp_info == {"ssl_verify": value}
 
 
 @pytest.mark.parametrize("request_model", (NewMCPServerRequest, UpdateMCPServerRequest))

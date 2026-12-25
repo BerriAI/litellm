@@ -272,7 +272,7 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.slack_alerting import AlertType
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.llms.custom_http import httpxSpecialProvider
+from litellm.types.llms.custom_http import VerifyTypes, httpxSpecialProvider
 from litellm.types.mcp import (
     DEFAULT_SUBJECT_TOKEN_TYPE,
     MCPAuth,
@@ -424,7 +424,7 @@ _UpstreamSessionKey: TypeAlias = tuple[
     str,
     str,
     str,
-    tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool],
+    tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool, VerifyTypes | None],
 ]
 
 
@@ -1206,7 +1206,10 @@ async def _mcp_server_reachability(
         return "unknown", "Server reachability requires an HTTP URL without embedded credentials"
 
     async def probe() -> None:
-        handler: Final = get_async_httpx_client(llm_provider="mcp_reachability")
+        handler: Final = get_async_httpx_client(
+            llm_provider="mcp_reachability",
+            params=None if server.ssl_verify is None else {"ssl_verify": server.ssl_verify},
+        )
         async with handler.client.stream(
             "GET",
             url,

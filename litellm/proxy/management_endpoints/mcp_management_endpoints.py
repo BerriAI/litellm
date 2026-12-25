@@ -1702,6 +1702,18 @@ if MCP_AVAILABLE:
                 },
             )
 
+        if (payload.mcp_info or {}).get("ssl_verify") is False:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": (
+                        "mcp_info.ssl_verify: false cannot be submitted via the user registration workflow. "
+                        "Ask a proxy admin to turn off certificate verification for this server via "
+                        "POST or PUT /v1/mcp/server or in config.yaml."
+                    )
+                },
+            )
+
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
         validate_and_normalize_mcp_server_payload(payload)

@@ -45,6 +45,8 @@ def _validate_mcp_protocol_metadata(value: dict[str, object]) -> dict[str, objec
         TypeAdapter[MCPUpstreamProtocol](MCPUpstreamProtocol).validate_python(value["protocol_version"])
     if "skip_tool_output_validation" in value:
         TypeAdapter[bool](bool).validate_python(value["skip_tool_output_validation"], strict=True)
+    if "ssl_verify" in value:
+        TypeAdapter[bool](bool).validate_python(value["ssl_verify"], strict=True)
     if "resource_uri_match" in value:
         TypeAdapter[MCPResourceURIMatch](MCPResourceURIMatch).validate_python(value["resource_uri_match"])
     if "tools_list_cache_ttl_seconds" in value:
@@ -444,6 +446,11 @@ class MCPServer(LiteLLMBaseModel):
     @property
     def skip_tool_output_validation(self) -> bool:
         return (self.mcp_info or {}).get("skip_tool_output_validation") is True
+
+    @property
+    def ssl_verify(self) -> bool | None:
+        configured: Final[object] = (self.mcp_info or {}).get("ssl_verify")
+        return configured if isinstance(configured, bool) else None
 
     @property
     def resource_uri_match(self) -> MCPResourceURIMatch:
