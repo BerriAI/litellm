@@ -183,6 +183,22 @@ async def record_container_owners_from_responses_response(
             )
 
 
+def require_container_owner_scope(user_api_key_dict: UserAPIKeyAuth) -> str:
+    owner: Final = get_primary_resource_owner_scope(user_api_key_dict)
+    if owner is None:
+        # Admins with identity (the common path: master-key auth populates
+        # ``user_id`` + ``api_key``) pass, so admin-created containers are
+        # still tracked. Truly identity-less admins (no user_id / team_id /
+        # org_id / api_key / token) can't be uniquely stamped on the row —
+        # stamping a placeholder would collapse every such caller into a
+        # shared owner, the cross-tenant primitive we explicitly avoid.
+        raise HTTPException(
+            status_code=403,
+            detail="Unable to record container ownership: caller has no identity scope.",
+        )
+    return owner
+
+
 async def record_container_owner(
     response: object,
     user_api_key_dict: UserAPIKeyAuth,
@@ -192,19 +208,7 @@ async def record_container_owner(
     if container_id is None:
         verbose_proxy_logger.warning("Skipping container ownership tracking because provider response has no id")
         return response
-    owner: Final = get_primary_resource_owner_scope(user_api_key_dict)
-    if owner is None:
-        # Admins with identity (the common path: master-key auth populates
-        # ``user_id`` + ``api_key``) flow through the normal record path
-        # below so admin-created containers are still tracked. Truly
-        # identity-less admins (no user_id / team_id / org_id / api_key /
-        # token) can't be uniquely stamped on the row — stamping a
-        # placeholder would collapse every such caller into a shared
-        # owner, the cross-tenant primitive we explicitly avoid.
-        raise HTTPException(
-            status_code=403,
-            detail="Unable to record container ownership: caller has no identity scope.",
-        )
+    owner: Final = require_container_owner_scope(user_api_key_dict)
 
     original_container_id, resolved_provider = decode_container_id_for_ownership(container_id, custom_llm_provider)
     model_object_id: Final = _container_model_object_id(original_container_id, resolved_provider)

@@ -24,6 +24,7 @@ from litellm.proxy.container_endpoints.ownership import (
     get_container_forwarding_params,
     list_owned_containers,
     record_container_owner,
+    require_container_owner_scope,
 )
 
 router: Final = APIRouter()
@@ -90,6 +91,8 @@ async def create_container(
         user_temperature,
         version,
     )
+
+    require_container_owner_scope(user_api_key_dict)
 
     # Read request body
     data: Final = await read_request_body(request=request)

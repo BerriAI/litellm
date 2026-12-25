@@ -132,3 +132,46 @@ def test_list_containers_pages_upstream_until_non_admin_keys_see_their_container
     assert body["last_id"] == "cntr_owned"
     assert body["has_more"] is False
     assert _forwarded_pages(processor_cls) == [(None, 100), ("cntr_other", 100)]
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [UserAPIKeyAuth(), UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)],
+    ids=["no_identity", "admin_with_no_identity"],
+)
+def test_create_container_refuses_a_caller_it_cannot_record_as_owner_before_the_provider_create(monkeypatch, auth):
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", PROXY_SERVER_STUB)
+    provider_create = AsyncMock(return_value=_container("cntr_unowned"))
+    monkeypatch.setattr(
+        endpoints,
+        "ProxyBaseLLMRequestProcessing",
+        MagicMock(return_value=SimpleNamespace(base_process_llm_request=provider_create)),
+    )
+
+    response = _client(auth).post("/v1/containers", json={"name": "unowned"})
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Unable to record container ownership: caller has no identity scope."
+    provider_create.assert_not_awaited()
+
+
+def test_create_container_sends_a_key_only_caller_upstream_and_records_the_key_as_owner(monkeypatch):
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", PROXY_SERVER_STUB)
+    table = AsyncMock()
+    table.find_unique.return_value = None
+    monkeypatch.setattr(
+        ownership,
+        "_get_prisma_client",
+        AsyncMock(return_value=SimpleNamespace(db=SimpleNamespace(litellm_managedobjecttable=table))),
+    )
+    processor_cls = MagicMock(
+        return_value=SimpleNamespace(base_process_llm_request=AsyncMock(return_value=_container("cntr_created")))
+    )
+    monkeypatch.setattr(endpoints, "ProxyBaseLLMRequestProcessing", processor_cls)
+
+    response = _client(UserAPIKeyAuth(token="hashed-key")).post("/v1/containers", json={"name": "keyed"})
+
+    assert response.status_code == 200
+    assert response.json()["id"] == "cntr_created"
+    processor_cls.assert_called_once()
+    assert table.create.await_args.kwargs["data"]["created_by"] == "key:hashed-key"
