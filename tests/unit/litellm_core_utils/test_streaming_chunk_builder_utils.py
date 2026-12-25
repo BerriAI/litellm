@@ -3613,3 +3613,100 @@ def test_rebuilt_gemini_stream_keeps_every_signature_and_the_whole_server_side_t
             }
         ],
     }
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        TextChoices(
+            index=2,
+            text="Hello",
+            finish_reason="length",
+        ),
+        {
+            "index": 2,
+            "text": "Hello",
+            "finish_reason": "length",
+        },
+    ],
+    ids=["text-choices-instance", "dictionary"],
+)
+def test_text_completion_response_preserves_streaming_choices(choice):
+    response = TextCompletionResponse(
+        id="fixture",
+        created=1,
+        model="fixture",
+        choices=[choice],
+        stream=True,
+    )
+
+    assert response.object == "text_completion.chunk"
+    assert len(response.choices) == 1
+    assert response.choices[0].index == 2
+    assert response.choices[0].text == "Hello"
+    assert response.choices[0].finish_reason == "length"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_text_completion_response_preserves_empty_choices(stream):
+    response = TextCompletionResponse(
+        id="fixture",
+        created=1,
+        model="fixture",
+        choices=[],
+        stream=stream,
+    )
+
+    assert response.choices == []
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_text_completion_response_defaults_choices_when_omitted(stream):
+    response = TextCompletionResponse(
+        id="fixture",
+        created=1,
+        model="fixture",
+        stream=stream,
+    )
+
+    assert len(response.choices) == 1
+    assert response.choices[0].index == 0
+    assert response.choices[0].text is None
+    assert response.choices[0].finish_reason is None
+
+
+def test_stream_chunk_builder_reconstructs_streaming_text_completion():
+    chunks = [
+        TextCompletionResponse(
+            id="fixture",
+            created=1,
+            model="fixture",
+            stream=True,
+            choices=[
+                TextChoices(
+                    index=0,
+                    text="Hel",
+                    finish_reason=None,
+                )
+            ],
+        ),
+        TextCompletionResponse(
+            id="fixture",
+            created=1,
+            model="fixture",
+            stream=True,
+            choices=[
+                TextChoices(
+                    index=0,
+                    text="lo",
+                    finish_reason="stop",
+                )
+            ],
+        ),
+    ]
+
+    response = litellm.stream_chunk_builder(chunks=chunks)
+
+    assert response is not None
+    assert len(response.choices) == 1
+    assert response.choices[0].text == "Hello"
+    assert response.choices[0].finish_reason == "stop"

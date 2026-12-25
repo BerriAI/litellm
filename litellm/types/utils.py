@@ -2755,21 +2755,21 @@ class TextCompletionResponse(OpenAIObject):
     ) -> None:
         if stream:
             object = "text_completion.chunk"
-            choices = [TextChoices()]
         else:
             object = "text_completion"
-            if choices is not None and isinstance(choices, list):
-                new_choices: Final = []
-                for choice in choices:
-                    _new_choice = None
-                    if isinstance(choice, TextChoices):
-                        _new_choice = choice
-                    elif isinstance(choice, dict):
-                        _new_choice = TextChoices(**choice)
-                    new_choices.append(_new_choice)
-                choices = new_choices
-            else:
-                choices = [TextChoices()]
+
+        if choices is not None and isinstance(choices, list):
+            new_choices: Final = []
+            for choice in choices:
+                _new_choice = None
+                if isinstance(choice, TextChoices):
+                    _new_choice = choice
+                elif isinstance(choice, dict):
+                    _new_choice = TextChoices(**choice)
+                new_choices.append(_new_choice)
+            choices = new_choices
+        else:
+            choices = [TextChoices()]
         if object is not None:
             object = object
         if id is None:
