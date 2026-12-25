@@ -2918,9 +2918,12 @@ async def test_a_slow_image_download_leaves_token_counting_room_whatever_the_gro
     download_started: Final = threading.Event()
     release_download: Final = threading.Event()
 
+    download_hold_expired: Final = threading.Event()
+
     def _held_image(_request: httpx.Request) -> httpx.Response:
         download_started.set()
-        release_download.wait(30)
+        if not release_download.wait(30):
+            download_hold_expired.set()
         return httpx.Response(200, content=image_bytes)
 
     await offload_token_count(len)("warm the limiter")
@@ -2930,11 +2933,13 @@ async def test_a_slow_image_download_leaves_token_counting_room_whatever_the_gro
         try:
             assert await asyncio.to_thread(download_started.wait, 30)
             other_caller: Final = await asyncio.wait_for(offload_token_count(len)("another caller"), timeout=30)
+            held_while_served: Final = not download_hold_expired.is_set()
         finally:
             release_download.set()
             await slow
 
     assert other_caller == len("another caller")
+    assert held_while_served
 
 
 async def _key_pinned_to(router: Router, deployment_id: str) -> Mapping[str, str]:
@@ -2997,10 +3002,12 @@ async def test_a_group_without_itpm_routes_while_every_token_counting_slot_is_bu
     )
     release_slots: Final = threading.Event()
     slots_held: Final = threading.Semaphore(0)
+    slot_hold_expired: Final = threading.Event()
 
-    def _hold_a_slot() -> bool:
+    def _hold_a_slot() -> None:
         slots_held.release()
-        return release_slots.wait(30)
+        if not release_slots.wait(30):
+            slot_hold_expired.set()
 
     await offload_token_count(len)("warm the limiter")
     busy: Final = tuple(
@@ -3013,11 +3020,13 @@ async def test_a_group_without_itpm_routes_while_every_token_counting_slot_is_bu
             router.acompletion(model="unlimited", messages=[{"role": "user", "content": "hi"}], mock_response="hi"),
             timeout=30,
         )
+        held_while_served: Final = not slot_hold_expired.is_set()
     finally:
         release_slots.set()
         await asyncio.gather(*busy)
 
     assert answer.choices[0].message.content == "hi"
+    assert held_while_served
 
 
 @pytest.mark.asyncio
@@ -3199,6 +3208,27 @@ async def test_a_transcription_is_charged_for_its_prompt_and_not_a_stray_input(
         )
 
     assert answer.text == "hello"
+
+
+@pytest.mark.asyncio
+async def test_an_interaction_is_charged_for_its_input_and_not_a_stray_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider_call: Final = AsyncMock(return_value={"id": "interaction"})
+    monkeypatch.setattr(litellm.interactions, "acreate", provider_call)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "interactions",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 100},
+                "model_info": {"id": uuid4().hex},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
+        await router.acreate_interaction(model="interactions", input=_INPUT_PAST_40_TOKENS * 20, prompt="hi")
+
+    provider_call.assert_not_called()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call", [_aembedding, _embedding], ids=lambda call: call.__name__)

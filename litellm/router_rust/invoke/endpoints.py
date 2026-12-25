@@ -258,6 +258,9 @@ ROUTING_KEYS: Final = frozenset(
 )
 
 
+_INPUT_SENDING_HOST_OPS: Final = frozenset({"interactions.acreate", "interactions.create"})
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class Plan:
     """How one endpoint runs its routed attempts."""
@@ -304,7 +307,11 @@ class Plan:
             return ("messages",)
         if self.kind == "text":
             return ("prompt",)
-        if self.kind == "embedding" or self.handler in ("aresponses", "responses"):
+        if (
+            self.kind == "embedding"
+            or self.handler in ("aresponses", "responses")
+            or self.host_op in _INPUT_SENDING_HOST_OPS
+        ):
             return ("input",)
         return ITPM_INPUT_FIELDS
 
