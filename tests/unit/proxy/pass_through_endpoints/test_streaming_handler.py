@@ -691,7 +691,8 @@ def test_a_flat_priced_fal_submit_relayed_as_a_stream_is_billed_its_request_pric
     assert kwargs["custom_llm_provider"] == "fal_ai"
 
 
-GEMINI_STREAM_URL: Final = "https://generativelanguage.example/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+GEMINI_ORIGIN: Final = "https://generativelanguage.example"
+GEMINI_STREAM_URL: Final = f"{GEMINI_ORIGIN}/v1beta/models/gemini-3.8-flash:streamGenerateContent"
 CALLER_METADATA: Final = {"user_api_key_alias": "alert-key", "user_api_key_team_alias": "alert-team"}
 ROUTED_METADATA: Final = {**CALLER_METADATA, "model_group": "vertex-alias", "deployment": "vertex_ai/gemini-3.8-flash"}
 
@@ -761,7 +762,7 @@ async def test_a_pass_through_stream_cut_mid_way_raises_its_error_naming_the_ups
 
     debug_info: Final = getattr(error, "litellm_debug_info", None)
     assert isinstance(debug_info, str)
-    assert f"API Base: `{GEMINI_STREAM_URL}`" in debug_info
+    assert f"API Base: `{GEMINI_ORIGIN}`" in debug_info
     assert "Model: gemini-3.8-flash\n" in debug_info
     assert "Key Name: `alert-key`\nTeam: `alert-team`" in debug_info
     assert all(line in debug_info for line in deployment_lines), debug_info

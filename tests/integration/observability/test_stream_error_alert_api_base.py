@@ -673,7 +673,8 @@ def test_gemini_pass_through_stream_cut_alert_names_the_upstream_and_the_caller(
         assert [request.target.split("?")[0] for request in wire.drain()] == [GEMINI_STREAM_PATH]
     assert seen.text == PARTIAL_TEXT and seen.failure, seen
     alert: Final = alert_naming(alerting.alerts, caller.key_alias)
-    assert api_base_line(alert) == f"API Base: `{wire.url}{GEMINI_STREAM_PATH}`", alert
+    assert api_base_line(alert) == f"API Base: `{wire.url}`", alert
+    assert "\nModel: gemini-3.8-flash\n" in alert, alert
     assert f"Key Name: `{caller.key_alias}`\nTeam: `{caller.team_alias}`" in alert, alert
     assert GEMINI_PASS_THROUGH_KEY not in alert and caller.key not in alert, alert
 

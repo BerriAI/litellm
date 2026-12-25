@@ -16590,3 +16590,59 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
 
+
+class _CutRawUpstream(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"partial"
+        raise httpx.ReadError("Response payload is not completed")
+
+
+@pytest.mark.asyncio
+async def test_a_raw_pass_through_stream_cut_mid_way_raises_its_error_naming_the_upstream_and_the_caller() -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _relay_passthrough_response_bytes
+
+    path_secret: Final = uuid.uuid4().hex
+    started: Final = datetime(2026, 1, 1)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=started,
+        litellm_call_id="0c6f2f1e-8a77-4d0e-9b55-2a7f1f7c3d21",
+        function_id="raw-cut",
+    )
+    logging_obj.update_environment_variables(
+        model="unknown",
+        user="unknown",
+        optional_params={},
+        litellm_params={"metadata": {"user_api_key_alias": "raw-key", "user_api_key_team_alias": "raw-team"}},
+        call_type="pass_through_endpoint",
+    )
+    upstream: Final = httpx.Response(
+        200,
+        stream=_CutRawUpstream(),
+        request=httpx.Request("POST", f"https://agent.example:8443/v1/hooks/{path_secret}/stream?key={path_secret}"),
+    )
+
+    with pytest.raises(httpx.ReadError, match="Response payload is not completed") as raised:
+        _ = [
+            chunk
+            async for chunk in _relay_passthrough_response_bytes(
+                response=upstream,
+                request_body={},
+                url_route=str(upstream.url),
+                start_time=started,
+                logging_obj=logging_obj,
+                custom_llm_provider=None,
+                success_handler_kwargs={},
+                raw_response=True,
+            )
+        ]
+
+    debug_info: Final = getattr(raised.value, "litellm_debug_info", None)
+    assert isinstance(debug_info, str)
+    assert "API Base: `https://agent.example:8443`" in debug_info
+    assert "Key Name: `raw-key`\nTeam: `raw-team`" in debug_info
+    assert path_secret not in debug_info
+

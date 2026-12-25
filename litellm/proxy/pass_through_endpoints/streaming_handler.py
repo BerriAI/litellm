@@ -91,7 +91,12 @@ def _custom_llm_provider_of(litellm_logging_obj: LiteLLMLoggingObj) -> str | Non
     return custom_llm_provider if isinstance(custom_llm_provider, str) else None
 
 
-def _with_upstream_debug_info(error: Exception, litellm_logging_obj: LiteLLMLoggingObj, upstream_url: str) -> Exception:
+def _upstream_origin(upstream_url: str) -> str:
+    upstream: Final = httpx.URL(upstream_url)
+    return f"{upstream.scheme}://{upstream.netloc.decode()}" if upstream.host else ""
+
+
+def with_upstream_debug_info(error: Exception, litellm_logging_obj: LiteLLMLoggingObj, upstream_url: str) -> Exception:
     call_details: Final = as_str_mapping(litellm_logging_obj.model_call_details) or {}
     litellm_params: Final = as_str_mapping(call_details.get("litellm_params")) or {}
     logged_model: Final = litellm_logging_obj.model
@@ -104,7 +109,7 @@ def _with_upstream_debug_info(error: Exception, litellm_logging_obj: LiteLLMLogg
         error,
         model,
         _custom_llm_provider_of(litellm_logging_obj) or "",
-        {**litellm_params, "api_base": upstream_url},
+        {**litellm_params, "api_base": _upstream_origin(upstream_url)},
     )
 
 
@@ -370,7 +375,7 @@ class PassThroughStreamingHandler:
         except Exception as e:
             verbose_proxy_logger.error("Error in chunk_processor: %s", e)
             if on_upstream_error is None:
-                _ = _with_upstream_debug_info(e, litellm_logging_obj, url_route)
+                _ = with_upstream_debug_info(e, litellm_logging_obj, url_route)
             else:
                 _ = on_upstream_error(e)
             if response.status_code < 400:
