@@ -17,6 +17,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Final, TypedDict
@@ -581,9 +582,7 @@ class TestCappedLoopReturnsTerminalResponse:
         assert fingerprints == []
         assert max_loops >= 1
 
-        depth, max_loops, fingerprints = BaseLLMHTTPHandler._get_agentic_loop_settings(
-            kwargs={"max_agentic_loops": 1}
-        )
+        depth, max_loops, fingerprints = BaseLLMHTTPHandler._get_agentic_loop_settings(kwargs={"max_agentic_loops": 1})
 
         assert max_loops == 1
         assert BaseLLMHTTPHandler._check_agentic_loop_safety(
@@ -926,7 +925,10 @@ class TestFailedSearchEndsTheTurn:
             "text",
         ]
         assert result["content"][0]["input"] == {"query": "fails"}
-        assert result["content"][1]["content"] == {"type": "web_search_tool_result_error", "error_code": "too_many_requests"}
+        assert result["content"][1]["content"] == {
+            "type": "web_search_tool_result_error",
+            "error_code": "too_many_requests",
+        }
         assert result["content"][2]["input"] == {"query": "works"}
         assert result["content"][3]["content"][0]["url"] == "https://example.com"
 
@@ -1175,9 +1177,7 @@ class TestRebuiltStreamIsWellFormed:
     def test_search_blocks_reach_the_client(self):
         events = _stream_events(self._capped_search_turn())
 
-        started_types = [
-            event["content_block"]["type"] for event in events if event["type"] == "content_block_start"
-        ]
+        started_types = [event["content_block"]["type"] for event in events if event["type"] == "content_block_start"]
 
         assert started_types == ["server_tool_use", "web_search_tool_result", "text"]
 
@@ -1187,8 +1187,7 @@ class TestRebuiltStreamIsWellFormed:
         result_block = next(
             event["content_block"]
             for event in events
-            if event["type"] == "content_block_start"
-            and event["content_block"]["type"] == "web_search_tool_result"
+            if event["type"] == "content_block_start" and event["content_block"]["type"] == "web_search_tool_result"
         )
 
         assert result_block["tool_use_id"] == "srvtoolu_01"
@@ -1286,7 +1285,9 @@ class TestACappedTurnEndsWithTheModelAnswer:
         assert all(SEARCH_LIMIT_ERROR_CODE not in json.dumps(body) for body in bodies[:-1])
 
     @pytest.mark.asyncio
-    async def test_last_call_blocks_tool_calls_when_search_was_the_only_tool(self, anthropic_messages_upstream, perplexity_search):
+    async def test_last_call_blocks_tool_calls_when_search_was_the_only_tool(
+        self, anthropic_messages_upstream, perplexity_search
+    ):
         response = await self._ask(tools=[get_litellm_web_search_tool()])
 
         last_request = anthropic_messages_upstream.bodies[-1]
@@ -1323,7 +1324,13 @@ class TestACappedTurnEndsWithTheModelAnswer:
             ({"type": "tool", "name": "get_weather"}, {"type": "tool", "name": "get_weather"}),
             ({"type": "auto"}, {"type": "auto"}),
         ],
-        ids=["forcing the search", "forcing some tool", "forcing one search at a time", "forcing a client tool", "auto"],
+        ids=[
+            "forcing the search",
+            "forcing some tool",
+            "forcing one search at a time",
+            "forcing a client tool",
+            "auto",
+        ],
     )
     async def test_a_forced_choice_the_search_satisfied_does_not_force_the_call_that_reads_the_results(
         self, anthropic_messages_upstream, perplexity_search, tool_choice, follow_up_tool_choice
@@ -1649,7 +1656,7 @@ WORLD_CUP_QUESTION: Final = "Who won the last World Cup?"
 def _converse_reply_searching_while_search_is_offered(request: httpx.Request) -> httpx.Response:
     body: Final = json.loads(request.content)
     tools: Final = (body.get("toolConfig") or {}).get("tools") or []
-    blocks: Final = [block for message in body["messages"] for block in message["content"]]
+    blocks: Final = list(chain.from_iterable(message["content"] for message in body["messages"]))
     searches_done: Final = sum("toolResult" in block for block in blocks)
     if not tools and any("toolUse" in block or "toolResult" in block for block in blocks):
         return httpx.Response(400, json={"message": "The toolConfig field must be defined when using toolUse blocks."})
@@ -1744,6 +1751,28 @@ async def test_bedrock_turn_that_reaches_the_agentic_loop_cap_ends_with_the_mode
 
     assert answer == WORLD_CUP_ANSWER
     assert [call.response.status_code for call in converse.calls] == [200, 200, 200]
+    assert perplexity_search.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_bedrock_turn_at_the_cap_ends_without_an_error_when_converse_would_reject_the_last_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, perplexity_search: respx.Route
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
+    monkeypatch.setattr(litellm, "bedrock_neutralize_orphaned_tool_blocks", False)
+    monkeypatch.setattr(litellm, "modify_params", False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    converse: Final = respx_mock.post(url__regex=BEDROCK_CONVERSE_URL).mock(
+        side_effect=_converse_reply_searching_while_search_is_offered
+    )
+
+    answer: Final = await _bedrock_chat_answer()
+
+    assert answer == ""
+    assert [call.response.status_code for call in converse.calls] == [200, 200]
     assert perplexity_search.call_count == 1
 
 
@@ -2058,9 +2087,7 @@ async def test_responses_pinned_openai_chat_completion_bills_every_search_round_
     perplexity_search: respx.Route,
 ):
     recorder: Final = _ModelSpendRowRecorder(rows_expected=_model_calls_in_a_turn_that_reaches_the_cap(loops_allowed))
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder])
     litellm.in_memory_llm_clients_cache.flush_cache()
     responses_route: Final = respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
         side_effect=_responses_reply_asking_for_another_search_until_enough_results
@@ -2095,9 +2122,7 @@ async def test_streamed_responses_pinned_openai_chat_completion_bills_every_sear
     perplexity_search: respx.Route,
 ):
     recorder: Final = _ModelSpendRowRecorder(rows_expected=2)
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder])
     litellm.in_memory_llm_clients_cache.flush_cache()
     respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
         side_effect=_responses_reply_asking_for_another_search_until_enough_results
@@ -2143,9 +2168,7 @@ async def test_responses_pinned_openai_chat_completion_bills_each_served_round_o
     perplexity_search: respx.Route,
 ):
     recorder: Final = _ModelSpendRowRecorder(rows_expected=2 if stream else 2 * rounds_served + 1)
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder])
     litellm.in_memory_llm_clients_cache.flush_cache()
     respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
         side_effect=_responses_reply_failing_after(rounds_served)
@@ -2326,7 +2349,9 @@ async def test_responses_pinned_openai_chat_completion_prices_each_round_of_its_
     respx_mock: respx.MockRouter,
     perplexity_search: respx.Route,
 ):
-    expected_cost: Final = _price_of_rounds_priced_one_by_one(_model_calls_in_a_turn_that_reaches_the_cap(loops_allowed))
+    expected_cost: Final = _price_of_rounds_priced_one_by_one(
+        _model_calls_in_a_turn_that_reaches_the_cap(loops_allowed)
+    )
     parker: Final = _ProxyParksTheRequestSuccessLog()
     recorder: Final = _ModelSpendRowRecorder(rows_expected=1)
     monkeypatch.setattr(
@@ -2368,11 +2393,11 @@ async def test_streamed_responses_pinned_openai_chat_completion_prices_each_roun
     respx_mock: respx.MockRouter,
     perplexity_search: respx.Route,
 ):
-    expected_cost: Final = _price_of_rounds_priced_one_by_one(_model_calls_in_a_turn_that_reaches_the_cap(loops_allowed))
-    recorder: Final = _ModelSpendRowRecorder(rows_expected=2)
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder]
+    expected_cost: Final = _price_of_rounds_priced_one_by_one(
+        _model_calls_in_a_turn_that_reaches_the_cap(loops_allowed)
     )
+    recorder: Final = _ModelSpendRowRecorder(rows_expected=2)
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder])
     litellm.in_memory_llm_clients_cache.flush_cache()
     respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(side_effect=_long_context_round_reply)
 
@@ -2772,9 +2797,7 @@ async def test_chat_completion_bridged_for_a_reasoning_summary_bills_every_web_s
     perplexity_search: respx.Route,
 ):
     recorder: Final = _ModelSpendRowRecorder(rows_expected=_model_calls_in_a_turn_that_reaches_the_cap(1))
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder])
     litellm.in_memory_llm_clients_cache.flush_cache()
     respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
         side_effect=_responses_reply_asking_for_another_search_until_enough_results
@@ -2822,9 +2845,7 @@ def _responses_route_for_a_signed_in_deployment(
     (tmp_path / "auth.json").write_text(
         json.dumps({"access_token": "token", "account_id": "acct", "expires_at": 4102444800})
     )
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=[model.split("/", 1)[0]])]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=[model.split("/", 1)[0]])])
     litellm.in_memory_llm_clients_cache.flush_cache()
     return respx_mock.post(url__startswith=responses_url).mock(
         side_effect=_responses_reply_asking_for_another_search_until_enough_results
@@ -2903,7 +2924,12 @@ def _tool_names(tools: Sequence[Mapping[str, object]]) -> list[object]:
         ("openai", {"model": "openai/gpt-5.6", "model_info": {"mode": "responses"}}, False),
         ("openai", {"model": "openai/gpt-5.6"}, True),
     ],
-    ids=["azure responses model", "chatgpt", "deployment pinned to mode responses", "route_all_chat_openai_to_responses"],
+    ids=[
+        "azure responses model",
+        "chatgpt",
+        "deployment pinned to mode responses",
+        "route_all_chat_openai_to_responses",
+    ],
 )
 async def test_chat_completion_ending_in_a_responses_api_turns_web_search_options_into_the_search_tool(
     provider: str,
