@@ -77737,7 +77737,7 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html",
+        "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_web_search": true
     },
     "bedrock_mantle/openai.gpt-5.6-luna": {
@@ -77897,7 +77897,7 @@
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html",
+        "source": "https://aws.amazon.com/bedrock/pricing/",
         "supported_modalities": [
             "text",
             "image"
@@ -77944,7 +77944,7 @@
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html",
+        "source": "https://aws.amazon.com/bedrock/pricing/",
         "supported_modalities": [
             "text",
             "image"
