@@ -13,8 +13,9 @@ const ROUTING_PREFIXES: [&str; 8] = [
 ];
 
 /// The geo prefixes of a cross-region inference profile id such as `us.anthropic.claude-x`
-pub const CROSS_REGION_INFERENCE_PREFIXES: [&str; 8] =
-    ["global", "us", "eu", "apac", "jp", "au", "ca", "us-gov"];
+pub const CROSS_REGION_INFERENCE_PREFIXES: [&str; 9] = [
+    "global", "us", "eu", "apac", "jp", "au", "ca", "in", "us-gov",
+];
 
 /// Port of Python's `strip_bedrock_routing_prefix`.
 pub fn strip_bedrock_routing_prefix(model: &str) -> &str {
@@ -145,6 +146,7 @@ mod tests {
     )]
     #[case::cross_region("us.anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
     #[case::canada_cross_region("ca.anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
+    #[case::india_cross_region("in.anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
     #[case::gov_cross_region("us-gov.anthropic.claude-x-v1:0", "anthropic.claude-x-v1:0")]
     #[case::routed_cross_region(
         "bedrock/converse/us.anthropic.claude-x-v1:0",

@@ -1215,32 +1215,6 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return "".join(digits) if digits else None
 
-    def _check_patterns(self, text: str) -> tuple[str, str, ContentFilterAction] | None:
-        """
-        Check text against all compiled regex patterns.
-
-        Args:
-            text: Text to check
-
-        Returns:
-            Tuple of (matched_text, pattern_name, action) if match found, None otherwise
-        """
-        checksum_windows: Final = functools.cache(functools.partial(self._checksum_windows, text))
-        for pattern_entry in self.compiled_patterns:
-            spans = [
-                span
-                for span in self._find_pattern_spans(text, pattern_entry)
-                if not self._fails_checksum(span, pattern_entry, checksum_windows)
-            ]
-            if spans:
-                start, end = spans[0]
-                matched_text = text[start:end]
-                pattern_name = pattern_entry["pattern_name"]
-                action = pattern_entry["action"]
-                verbose_proxy_logger.debug("Pattern '%s' matched: %s...", pattern_name, matched_text[:20])
-                return (matched_text, pattern_name, action)
-        return None
-
     def _check_conditional_categories(
         self, text: str, exceptions: Sequence[str]
     ) -> tuple[str, str, str, ContentFilterAction] | None:
@@ -1837,20 +1811,6 @@ class ContentFilterGuardrail(CustomGuardrail):
         translating escaped '*' into '.?'.
         """
         return re.escape(keyword).replace(r"\*", ".?")
-
-    def _mask_content(self, text: str, pattern_name: str) -> str:
-        """
-        Mask sensitive content in text.
-
-        Args:
-            text: Text containing sensitive content
-            pattern_name: Name of the pattern that matched
-
-        Returns:
-            Text with sensitive content masked
-        """
-        redaction_tag: Final = self.pattern_redaction_format.format(pattern_name=pattern_name.upper())
-        return redaction_tag
 
     async def _process_images(self, images: list[str], detections: list[ContentFilterDetection]) -> None:
         """

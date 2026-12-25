@@ -163,6 +163,13 @@ resource "litellm_team_member_add" "budget_example" {
 
 Removing `budget_duration`, `tpm_limit`, `rpm_limit`, or `allowed_models` from the configuration clears that setting on every member through `/team/member_update`.
 
+Refresh reads the team from `/team/info`. A member the proxy no longer has drops out of state and is added back by the next apply, and a changed role or a changed setting that this resource sets shows as drift. A setting the configuration leaves out is not refreshed. `user_id` and `user_email` only identify a member and are not refreshed: a member with a `user_id` is matched by that ID, and a member with only a `user_email` is matched by email, so give a member a `user_id` if its email can change on the proxy.
+
+## Attribute Reference
+
+* `max_budget_in_team_configured` - Whether `max_budget_in_team` is set in the configuration, which is how the provider tells an omitted budget from an explicit `0`. Refresh sets it to `false` when the configuration sets a budget and the proxy has none for a member, so the next plan writes the budget back.
+* `member_settings_in_sync` - Whether every member has the same value for the settings this resource sets. The settings in state come from one member, so refresh sets this to `false` when members differ and the next apply writes the configured settings to every member.
+
 ## Import
 
 Team members can be imported using a composite ID of the team ID and user ID:

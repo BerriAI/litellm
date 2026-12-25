@@ -202,7 +202,22 @@ class TestLaunchProxy:
             start_folder / "credentials" / "key"
         )
 
-    @pytest.mark.parametrize("setting", ["SSL_CERT_DIR", "AWS_DATA_PATH"])
+    def test_relative_config_and_log_paths_still_point_into_the_callers_folder(self, tmp_path, monkeypatch):
+        start_folder = tmp_path / "project"
+        (start_folder / "lite").mkdir(parents=True)
+        (start_folder / "lite" / "config.yaml").write_text("caller's config")
+        monkeypatch.chdir(start_folder)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(Path("lite") / "config.yaml", 12345, Path("lite") / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_arguments = mock_popen.call_args.args[0]
+        config_argument = proxy_arguments[proxy_arguments.index("--config") + 1]
+        assert (proxy_folder / config_argument).read_text() == "caller's config"
+        assert Path(mock_popen.call_args.kwargs["stdout"].name).samefile(start_folder / "lite" / "proxy.log")
+
+    @pytest.mark.parametrize("setting", ["SSL_CERT_DIR", "AWS_DATA_PATH", "PYTHONPATH"])
     def test_every_relative_folder_in_a_path_list_still_points_into_the_callers_folder(
         self, tmp_path, monkeypatch, setting
     ):

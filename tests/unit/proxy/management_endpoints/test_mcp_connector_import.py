@@ -17,7 +17,7 @@ from litellm.proxy.management_endpoints.mcp_connector_import import (
     convert_connector_entries,
     sanitize_connector_name,
 )
-from litellm.proxy.mcp_server.mcp_catalog import _read_catalog
+from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
 from litellm.types.mcp import MCPAuth, MCPTransport
 
 
@@ -228,7 +228,7 @@ class TestConvertMcpServersList:
 
 
 class TestConvertCatalogEntries:
-    CATALOG: Final = _read_catalog(True)["servers"]
+    CATALOG: Final = load_mcp_catalog()["servers"]
 
     def _convert(
         self,

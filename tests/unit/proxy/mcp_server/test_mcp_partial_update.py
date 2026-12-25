@@ -982,6 +982,45 @@ async def test_toolset_audit_falls_back_only_after_a_failed_snapshot(
         fallback.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audited", [True, False])
+async def test_editing_a_toolset_that_was_just_deleted_reports_it_missing(audited: bool) -> None:
+    from typing import Final
+
+    from litellm.proxy.mcp_server.toolset_db import update_mcp_toolset
+    from litellm.types.mcp_server.mcp_toolset import MCPToolset, UpdateMCPToolsetRequest
+
+    client: Final = _mock_toolset_prisma()
+    client.db.litellm_mcptoolsettable.update = AsyncMock(return_value=None)
+    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    tx.litellm_mcptoolsettable.find_unique = AsyncMock(return_value=None)
+    tx.litellm_mcptoolsettable.update = AsyncMock(return_value=None)
+    snapshots: Final[list[MCPToolset]] = []
+
+    saved: Final = await update_mcp_toolset(
+        client,
+        UpdateMCPToolsetRequest(toolset_id="gone", description="updated"),
+        "user",
+        snapshot_before=snapshots.append if audited else None,
+    )
+
+    assert saved is None
+    assert snapshots == []
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_toolset_that_is_already_gone_reports_it_missing() -> None:
+    from typing import Final
+
+    from litellm.proxy.mcp_server.toolset_db import delete_mcp_toolset
+
+    client: Final = _mock_toolset_prisma()
+    client.db.litellm_mcptoolsettable.delete = AsyncMock(return_value=None)
+
+    assert await delete_mcp_toolset(client, "gone") is None
+
+
 async def _run_toolset_update(payload: dict) -> dict:
     """The columns PUT /v1/mcp/toolset writes for this payload, minus the audit stamp
     every write carries. The prisma double is injected, so nothing is patched."""
@@ -1038,60 +1077,10 @@ def _conflict_row(server_id: str = "other-server"):
     )
 
 
-@pytest.mark.asyncio
-async def test_find_identifier_conflict_reports_alias_hit():
-    """A stored row matching the incoming alias yields a conflict naming it.
-
-    Case-insensitive and cross-field matching is exercised end to end against
-    real Postgres by test_duplicate_alias_is_rejected_so_tool_prefixes_cannot_collide.
-    """
-    from litellm.proxy.mcp_server.db import (
-        find_mcp_server_identifier_conflict,
-    )
-
-    mock_prisma = _mock_prisma()
-    mock_prisma.db.litellm_mcpservertable.find_first = AsyncMock(return_value=_conflict_row())
-
-    conflict = await find_mcp_server_identifier_conflict(
-        mock_prisma, server_name="new-name", alias="taken", exclude_server_id="my-server"
-    )
-
-    assert conflict is not None
-    assert conflict.field == "alias"
-    assert conflict.value == "taken"
-    assert conflict.server_id == "other-server"
 
 
-@pytest.mark.asyncio
-async def test_find_identifier_conflict_reports_server_name_when_alias_is_free():
-    """alias is checked first so the reported field is deterministic; a clean
-    alias does not mask a colliding server_name."""
-    from litellm.proxy.mcp_server.db import (
-        find_mcp_server_identifier_conflict,
-    )
-
-    mock_prisma = _mock_prisma()
-    mock_prisma.db.litellm_mcpservertable.find_first = AsyncMock(side_effect=[None, _conflict_row()])
-
-    conflict = await find_mcp_server_identifier_conflict(
-        mock_prisma, server_name="taken", alias="free", exclude_server_id=None
-    )
-
-    assert conflict is not None
-    assert conflict.field == "server_name"
 
 
-@pytest.mark.asyncio
-async def test_find_identifier_conflict_returns_none_when_free():
-    from litellm.proxy.mcp_server.db import (
-        find_mcp_server_identifier_conflict,
-    )
-
-    conflict = await find_mcp_server_identifier_conflict(
-        _mock_prisma(), server_name="fresh", alias="fresh", exclude_server_id=None
-    )
-
-    assert conflict is None
 
 
 @pytest.mark.asyncio

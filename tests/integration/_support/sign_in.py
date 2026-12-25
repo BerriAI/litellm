@@ -14,7 +14,11 @@ def signed_in(gateway: Gateway, scenario: Scenario, user_id: str) -> str:
     email: Final = f"{user_id}@example.com"
     password: Final = f"Aa1!{uuid.uuid4().hex}"
     gateway.post("/user/update", {"user_id": user_id, "user_email": email, "password": password})
-    write_rows('UPDATE "LiteLLM_UserTable" SET password_reset_required = false WHERE user_id = %s', (user_id,))
+    write_rows(
+        'UPDATE "LiteLLM_UserTable" SET password_reset_required = false WHERE user_id = %s',
+        (user_id,),
+        database_url=gateway.database_url,
+    )
     response: Final = gateway.client.post("/v2/login", json={"username": email, "password": password})
     assert response.status_code == 200, response.text
     claims: Final = jwt.decode(string_value(response.json()["token"]), options={"verify_signature": False})

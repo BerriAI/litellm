@@ -158,6 +158,7 @@ class StatementMarkerScanner:
         self._statements: Final[dict[bytes, frozenset[bytes]]] = {}
         self._buffer = b""
         self._startup = True
+        self.executions = 0
 
     def feed(self, chunk: bytes) -> Generator[frozenset[bytes]]:
         self._buffer += chunk
@@ -183,7 +184,9 @@ class StatementMarkerScanner:
             elif message[:1] == b"B":
                 fields: Final = payload.split(b"\x00", 2)
                 prepared: Final = self._statements.get(fields[1], frozenset()) if len(fields) > 1 else frozenset()
-                yield prepared | self._matches(payload)
+                bound: Final = prepared | self._matches(payload)
+                self.executions += bool(bound)
+                yield bound
             elif message[:1] == b"Q":
                 yield self._matches(payload)
             elif message[:1] == b"C" and payload[:1] == b"S":
@@ -191,6 +194,50 @@ class StatementMarkerScanner:
 
     def _matches(self, query: bytes) -> frozenset[bytes]:
         return frozenset(marker for marker in self._markers if marker in query)
+
+
+class ExecutionCountingRelay:
+    """Counts how often a named prepared statement carrying ``marker`` is run, however often it was prepared."""
+
+    def __init__(self, upstream_host: str, upstream_port: int, marker: bytes) -> None:
+        self.port: Final = allocate_port()
+        self._upstream_host: Final = upstream_host
+        self._upstream_port: Final = upstream_port
+        self._marker: Final = marker
+        self._server: Final = LoopbackServer(self.port, self._serve)
+        self._scanners: tuple[StatementMarkerScanner, ...] = ()
+
+    @property
+    def executions(self) -> int:
+        return sum(scanner.executions for scanner in self._scanners)
+
+    def start(self) -> None:
+        self._server.start()
+
+    def stop(self) -> None:
+        self._server.stop()
+
+    async def _serve(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
+        server_reader, server_writer = await asyncio.open_connection(self._upstream_host, self._upstream_port)
+        scanner: Final = StatementMarkerScanner((self._marker,))
+        self._scanners = (*self._scanners, scanner)
+
+        async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, inspect: bool) -> None:
+            try:
+                while chunk := await reader.read(65536):
+                    if inspect:
+                        tuple(scanner.feed(chunk))
+                    writer.write(chunk)
+                    await writer.drain()
+            except (ConnectionError, asyncio.IncompleteReadError):
+                return
+            finally:
+                await close_writer(writer)
+
+        await asyncio.gather(
+            forward(client_reader, server_writer, True),
+            forward(server_reader, client_writer, False),
+        )
 
 
 class TriggerScanner:
@@ -492,6 +539,18 @@ def held_statement_relay(
     try:
         relay.start()
         yield relay, _relayed_url(database_url, relay.port)
+    finally:
+        relay.stop()
+
+
+@contextmanager
+def execution_counting_relay(database_url: str, marker: bytes) -> Generator[tuple[ExecutionCountingRelay, str]]:
+    parts: Final = urlsplit(database_url)
+    assert parts.hostname is not None and parts.port is not None, database_url
+    relay: Final = ExecutionCountingRelay(parts.hostname, parts.port, marker)
+    try:
+        relay.start()
+        yield relay, plaintext_database_url(_relayed_url(database_url, relay.port))
     finally:
         relay.stop()
 
