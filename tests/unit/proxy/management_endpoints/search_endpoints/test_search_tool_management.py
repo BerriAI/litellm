@@ -1506,7 +1506,15 @@ async def test_master_key_rotation_reencrypts_only_values_the_current_key_decryp
     legacy_params = {"search_provider": "perplexity", "api_key": "pplx-legacy"}
     table = _InMemorySearchToolsTable(
         [
-            _stored_row("encrypted-id", "encrypted", {"api_key": encrypt_value_helper("tvly-new"), "timeout": 30}),
+            _stored_row(
+                "encrypted-id",
+                "encrypted",
+                {
+                    "api_key": encrypt_value_helper("tvly-new"),
+                    "timeout": 30,
+                    "extra_headers": {"Authorization": encrypt_value_helper("Bearer nested")},
+                },
+            ),
             _stored_row("legacy-id", "legacy", dict(legacy_params)),
             _stored_row("foreign-id", "foreign", {"api_key": foreign_ciphertext}),
         ]
@@ -1518,6 +1526,7 @@ async def test_master_key_rotation_reencrypts_only_values_the_current_key_decryp
 
     encrypted_params = table.rows["encrypted-id"].litellm_params
     assert decrypt_if_encrypted_with(encrypted_params["api_key"], new_key) == "tvly-new"
+    assert decrypt_if_encrypted_with(encrypted_params["extra_headers"]["Authorization"], new_key) == "Bearer nested"
     assert encrypted_params["timeout"] == 30
     assert table.rows["legacy-id"].litellm_params == legacy_params
     assert table.rows["foreign-id"].litellm_params == {"api_key": foreign_ciphertext}
@@ -1803,13 +1812,18 @@ async def test_an_edit_that_changes_where_the_keys_go_never_gets_the_stored_secr
     )
 
 
+@pytest.mark.parametrize(
+    "setting_change",
+    [{"input_cost_per_query": 0.02}, {"timeout": 45}, {"max_retries": 3}],
+    ids=["cost", "timeout", "max-retries"],
+)
 @pytest.mark.asyncio
-async def test_a_dashboard_cost_edit_keeps_the_stored_secrets(salt_key):
+async def test_an_edit_of_a_setting_that_does_not_move_the_keys_keeps_the_stored_secrets(salt_key, setting_change):
     sent_params: Final = _agentcore_params()
 
-    _, loaded_params, _, _ = _create_then_edit(sent_params, lambda listed: {**listed, "input_cost_per_query": 0.02})
+    _, loaded_params, _, _ = _create_then_edit(sent_params, lambda listed: {**listed, **setting_change})
 
-    assert loaded_params == {**sent_params, "input_cost_per_query": 0.02}
+    assert loaded_params == {**sent_params, **setting_change}
 
 
 @pytest.mark.asyncio
@@ -1821,10 +1835,12 @@ async def test_a_secret_header_is_masked_where_shown_and_kept_across_a_dashboard
         "extra_headers": {"Authorization": authorization, "x-search-team": "research"},
     }
 
-    shown_params, loaded_params, _, _ = _create_then_edit(sent_params, lambda listed: listed)
+    shown_params, loaded_params, _, table = _create_then_edit(sent_params, lambda listed: listed)
 
     assert shown_params["extra_headers"] == {"Authorization": _masked(authorization), "x-search-team": "research"}
     assert loaded_params == sent_params
+    stored_headers: Final = next(iter(table.rows.values())).litellm_params["extra_headers"]
+    assert authorization not in json.dumps(stored_headers)
 
 
 def test_test_connection_on_a_proxy_search_tool_calls_the_downstream_tool_it_names(

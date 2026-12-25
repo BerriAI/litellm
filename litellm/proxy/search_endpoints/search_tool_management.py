@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Final, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -22,6 +22,7 @@ from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.search_endpoints.search_tool_registry import (
     SearchToolRegistry,
     keep_loaded_search_tools_that_do_not_decrypt,
+    nested_litellm_params,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.search import (
@@ -55,18 +56,6 @@ def _convert_datetime_to_str(value: datetime | str | None) -> str | None:
     return value
 
 
-_NESTED_PARAMS: Final = TypeAdapter(Mapping[str, object])
-
-
-def _nested_params(value: object) -> Mapping[str, object] | None:
-    if not isinstance(value, Mapping):
-        return None
-    try:
-        return _NESTED_PARAMS.validate_python(value)
-    except ValidationError:
-        return None
-
-
 def _shown_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     from litellm.litellm_core_utils.litellm_logging import get_masked_values, has_sensitive_keyword
 
@@ -74,7 +63,7 @@ def _shown_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, 
     return {
         key: (
             get_masked_values(nested, unmasked_length=4, number_of_asterisks=4)
-            if not has_sensitive_keyword(key) and (nested := _nested_params(value)) is not None
+            if not has_sensitive_keyword(key) and (nested := nested_litellm_params(value)) is not None
             else value
         )
         for key, value in masked.items()
@@ -391,16 +380,16 @@ class UpdateSearchToolRequest(LiteLLMBaseModel):
 
 
 _SEARCH_TOOL_LITELLM_PARAMS: Final = TypeAdapter(SearchToolLiteLLMParams)
-_SETTINGS_AN_EDIT_MAY_CHANGE_WHILE_KEEPING_SECRETS: Final = frozenset({"input_cost_per_query"})
+_SETTINGS_THAT_DO_NOT_MOVE_SECRETS: Final = frozenset(
+    {"input_cost_per_query", "timeout", "max_retries", "search_tool_name"}
+)
 
 
 def _settings_other_than(params: Mapping[str, object], secret_keys: frozenset[str]) -> Mapping[str, object]:
     return {
         key: value
         for key, value in params.items()
-        if key not in secret_keys
-        and key not in _SETTINGS_AN_EDIT_MAY_CHANGE_WHILE_KEEPING_SECRETS
-        and value is not None
+        if key not in secret_keys and key not in _SETTINGS_THAT_DO_NOT_MOVE_SECRETS and value is not None
     }
 
 
