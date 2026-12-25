@@ -922,12 +922,119 @@ async def test_run_model_health_check_leaves_a_wildcard_base_model_off_the_model
             }
         )
         health: Final = await asyncio.wait_for(events.get(), timeout=10)
+        await litellm.acompletion(
+            model=f"openai/{health['model']}",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base="https://wildcard-health.example/v1",
+            api_key="test-key",
+        )
+        chat: Final = await asyncio.wait_for(events.get(), timeout=10)
 
     assert "error" not in result, result
+    assert health["response_cost"] == chat["response_cost"]
     assert health["response_cost"] != (
         usage["prompt_tokens"] * base_row["input_cost_per_token"]
         + usage["completion_tokens"] * base_row["output_cost_per_token"]
     )
+
+
+_AZURE_EMBEDDING_REPLY: Final = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "model": "health-probe-embedder",
+    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+}
+
+
+def _azure_chat_or_embedding_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200, json=_AZURE_EMBEDDING_REPLY if request.url.path.endswith("/embeddings") else _AZURE_CHAT_REPLY
+    )
+
+
+def _token_cap_values(request: httpx.Request) -> dict[str, object]:
+    return {key: value for key, value in json.loads(request.content).items() if "token" in key}
+
+
+_AZURE_HEALTH_PARAMS: Final = {
+    "api_base": "https://health-test.openai.azure.com",
+    "api_version": "2025-04-01-preview",
+    "api_key": "test-key",
+}
+
+
+def _own_cost_map_row(monkeypatch: pytest.MonkeyPatch, name: str, row: dict[str, object]) -> None:
+    for key in (name, f"azure/{name}"):
+        monkeypatch.setitem(litellm.model_cost, key, {**row, "litellm_provider": "azure"})
+
+
+@pytest.mark.asyncio
+async def test_run_model_health_check_picks_the_reasoning_cap_by_the_model_info_base_model(monkeypatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    _own_cost_map_row(monkeypatch, "health-probe-reasoner", {"mode": "chat", "supports_reasoning": True})
+    caps: Final = {"health_check_max_tokens_reasoning": 64, "health_check_max_tokens_non_reasoning": 8}
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        route: Final = respx_mock.post(url__startswith="https://health-test.").mock(side_effect=_azure_reply)
+        alias_result: Final = await hc_module._run_model_health_check(
+            {
+                "litellm_params": {"model": "azure/litellm-qa-reasoner-alias", **_AZURE_HEALTH_PARAMS},
+                "model_info": {"base_model": "azure/health-probe-reasoner", **caps},
+            }
+        )
+        named_result: Final = await hc_module._run_model_health_check(
+            {"litellm_params": {"model": "azure/health-probe-reasoner", **_AZURE_HEALTH_PARAMS}, "model_info": caps}
+        )
+
+    assert "error" not in alias_result, alias_result
+    assert "error" not in named_result, named_result
+    alias_request, named_request = (call.request for call in route.calls)
+    assert _token_cap_values(named_request)
+    assert _token_cap_values(alias_request) == _token_cap_values(named_request)
+
+
+@pytest.mark.asyncio
+async def test_run_model_health_check_probes_an_embedding_base_model_as_an_embedding(monkeypatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    _own_cost_map_row(monkeypatch, "health-probe-embedder", {"mode": "embedding", "input_cost_per_token": 1e-08})
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        route: Final = respx_mock.post(url__startswith="https://health-test.").mock(
+            side_effect=_azure_chat_or_embedding_reply
+        )
+        alias_result: Final = await hc_module._run_model_health_check(
+            {
+                "litellm_params": {"model": "azure/litellm-qa-embed-alias", **_AZURE_HEALTH_PARAMS},
+                "model_info": {"base_model": "azure/health-probe-embedder"},
+            }
+        )
+        named_result: Final = await hc_module._run_model_health_check(
+            {"litellm_params": {"model": "azure/health-probe-embedder", **_AZURE_HEALTH_PARAMS}, "model_info": {}}
+        )
+
+    assert "error" not in alias_result, alias_result
+    assert "error" not in named_result, named_result
+    alias_request, named_request = (call.request for call in route.calls)
+    assert named_request.url.path.endswith("/embeddings")
+    assert alias_request.url.path.endswith("/embeddings")
+
+
+def test_health_check_caps_a_probe_of_another_model_by_that_model_not_the_deployment_base_model(monkeypatch):
+    _own_cost_map_row(monkeypatch, "health-probe-reasoner", {"mode": "chat", "supports_reasoning": True})
+
+    probe_params: Final = update_litellm_params_for_health_check(
+        model_info={
+            "base_model": "azure/health-probe-reasoner",
+            "health_check_max_tokens_reasoning": 64,
+            "health_check_max_tokens_non_reasoning": 8,
+        },
+        litellm_params={"model": "azure/litellm-qa-other-deployment"},
+        deployment_model="azure/litellm-qa-reasoner-alias",
+    )
+
+    assert probe_params["max_tokens"] == 8
 
 
 def test_autodetected_embedding_skips_reasoning_effort():
