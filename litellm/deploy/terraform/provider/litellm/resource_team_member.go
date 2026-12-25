@@ -324,9 +324,11 @@ func resourceLiteLLMTeamMemberDelete(d *schema.ResourceData, m interface{}) erro
 	client := m.(*Client)
 
 	deleteData := map[string]interface{}{
-		"user_id":    d.Get("user_id").(string),
-		"user_email": d.Get("user_email").(string),
-		"team_id":    d.Get("team_id").(string),
+		"user_id": d.Get("user_id").(string),
+		"team_id": d.Get("team_id").(string),
+	}
+	if userEmail := d.Get("user_email").(string); userEmail != "" {
+		deleteData["user_email"] = userEmail
 	}
 
 	log.Printf("[DEBUG] Delete team member request payload: %+v", deleteData)

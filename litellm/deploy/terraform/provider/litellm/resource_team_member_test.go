@@ -120,6 +120,65 @@ func TestTeamMemberDeleteTreatsAlreadyRemovedMemberAsDeleted(t *testing.T) {
 	}
 }
 
+func newTeamRosterDeleteServer(t *testing.T, roster []teamRosterMember) (*httptest.Server, *[]teamRosterMember) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			UserID    *string `json:"user_id"`
+			UserEmail *string `json:"user_email"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("member_delete body: %v", err)
+		}
+		kept := roster[:0:0]
+		for _, member := range roster {
+			sameID := request.UserID != nil && *request.UserID == member.UserID
+			sameEmail := request.UserEmail != nil && *request.UserEmail == member.UserEmail
+			if !sameID && !sameEmail {
+				kept = append(kept, member)
+			}
+		}
+		roster = kept
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &roster
+}
+
+func TestTeamMemberDeleteKeepsTeammatesWithTheSameEmail(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		stateEmail    string
+		teammateEmail string
+	}{
+		{"both emails empty", "", ""},
+		{"only the removed member has an email", "user@example.com", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, roster := newTeamRosterDeleteServer(t, []teamRosterMember{
+				{UserID: "user-1", UserEmail: "user@example.com", Role: "user"},
+				{UserID: "user-2", UserEmail: tc.teammateEmail, Role: "user"},
+			})
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMTeamMember().Schema, map[string]interface{}{
+				"team_id":    "team-1",
+				"user_id":    "user-1",
+				"user_email": tc.stateEmail,
+				"role":       "user",
+			})
+			d.SetId("team-1:user-1")
+
+			if err := resourceLiteLLMTeamMemberDelete(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("delete failed: %v", err)
+			}
+
+			if len(*roster) != 1 || (*roster)[0].UserID != "user-2" {
+				t.Fatalf("team roster after removing user-1 = %+v, want only user-2", *roster)
+			}
+		})
+	}
+}
+
 func TestTeamMemberAddDeleteTreatsAlreadyRemovedMembersAsDeleted(t *testing.T) {
 	for _, tc := range teamMemberDeleteCases {
 		t.Run(tc.name, func(t *testing.T) {
