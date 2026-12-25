@@ -2530,42 +2530,55 @@ async def get_end_user_object(
     ):
         return None
 
-    # Fetch from database
     try:
-        response: Final = await bounded_db_lookup(
-            EndUserRepository(prisma_client).find_with_budget_and_object_permission(end_user_id), name="end_user"
-        )
-
-        if response is None:
-            raise Exception
-
-        end_user_row: Final = await _apply_default_budget_to_end_user(
-            end_user_obj=response,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=parent_otel_span,
-        )
-
-        await user_api_key_cache.async_set_cache(
-            key=_key,
-            value=end_user_row,
-            model_type=LiteLLM_EndUserTable,
-            ttl=get_management_object_ttl(user_api_key_cache),
-        )
-
-        if key_end_user_budget_id is None:
-            return end_user_row
-
-        return await _apply_default_budget_to_end_user(
-            end_user_obj=end_user_row,
+        return await _load_end_user_row(
+            end_user_id=end_user_id,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             parent_otel_span=parent_otel_span,
             key_end_user_budget_id=key_end_user_budget_id,
         )
-
     except Exception:
         return None
+
+
+async def _load_end_user_row(
+    end_user_id: str,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    key_end_user_budget_id: str | None,
+) -> LiteLLM_EndUserTable | None:
+    response: Final = await bounded_db_lookup(
+        EndUserRepository(prisma_client).find_with_budget_and_object_permission(end_user_id), name="end_user"
+    )
+    if response is None:
+        return None
+
+    end_user_row: Final = await _apply_default_budget_to_end_user(
+        end_user_obj=response,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=parent_otel_span,
+    )
+
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.end_user(end_user_id),
+        value=end_user_row,
+        model_type=LiteLLM_EndUserTable,
+        ttl=get_management_object_ttl(user_api_key_cache),
+    )
+
+    if key_end_user_budget_id is None:
+        return end_user_row
+
+    return await _apply_default_budget_to_end_user(
+        end_user_obj=end_user_row,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=parent_otel_span,
+        key_end_user_budget_id=key_end_user_budget_id,
+    )
 
 
 _END_USER_VALIDATION_NEGATIVE_TTL: Final = 60
@@ -2599,9 +2612,9 @@ async def resolve_and_validate_end_user_id(
     we still preserve the id so that budget is applied downstream; otherwise
     we return None.
 
-    DB lookups reuse ``get_end_user_object`` / ``get_user_object`` so they
-    share the same cache as the rest of the auth path instead of adding new
-    raw Prisma queries.
+    DB lookups share the end-user and user row caches with the rest of the
+    auth path. A lookup that fails is not cached, so the next request asks
+    the database again.
     """
     if raw_end_user_id is None:
         return None
@@ -2618,47 +2631,97 @@ async def resolve_and_validate_end_user_id(
     if cached == "invalid":
         return raw_end_user_id if has_default_budget else None
 
-    is_valid: Final = await _end_user_id_exists_in_db(
+    lookup: Final = await _look_up_end_user_id(
         end_user_id=raw_end_user_id,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         parent_otel_span=parent_otel_span,
         proxy_logging_obj=proxy_logging_obj,
-        route=route,
     )
 
-    await user_api_key_cache.async_set_cache(
-        key=cache_key,
-        value="valid" if is_valid else "invalid",
-        ttl=(_END_USER_VALIDATION_POSITIVE_TTL if is_valid else _END_USER_VALIDATION_NEGATIVE_TTL),
-    )
+    match lookup:
+        case "found":
+            await user_api_key_cache.async_set_cache(
+                key=cache_key, value="valid", ttl=_END_USER_VALIDATION_POSITIVE_TTL
+            )
+            return raw_end_user_id
+        case "missing":
+            await user_api_key_cache.async_set_cache(
+                key=cache_key, value="invalid", ttl=_END_USER_VALIDATION_NEGATIVE_TTL
+            )
+            return raw_end_user_id if has_default_budget else None
+        case "failed":
+            return raw_end_user_id if has_default_budget else None
 
-    return raw_end_user_id if is_valid or has_default_budget else None
+
+_EndUserLookup: TypeAlias = Literal["found", "missing", "failed"]
 
 
-async def _end_user_id_exists_in_db(
+async def _look_up_end_user_id(
     end_user_id: str,
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
-    parent_otel_span: Span | None = None,
-    proxy_logging_obj: ProxyLogging | None = None,
-    route: str = "",
-) -> bool:
-    """True when the id matches an EndUser, User, or user_email row."""
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging | None,
+) -> _EndUserLookup:
+    """Whether the id matches an EndUser, User, or user_email row, or a lookup failed before that was known."""
+    end_user_table: Final = await _look_up_end_user_table(
+        end_user_id=end_user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=parent_otel_span,
+    )
+    if end_user_table == "found":
+        return end_user_table
+
+    user_table: Final = await _look_up_user_table(
+        end_user_id=end_user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if user_table == "found":
+        return user_table
+
+    return "failed" if "failed" in (end_user_table, user_table) else "missing"
+
+
+async def _look_up_end_user_table(
+    end_user_id: str,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+) -> _EndUserLookup:
+    cached_row: Final = await user_api_key_cache.async_get_cache(
+        key=AuthObject.end_user(end_user_id),
+        model_type=LiteLLM_EndUserTable,
+    )
+    if cached_row is not None:
+        return "found"
+
     try:
-        end_user_obj: Final = await get_end_user_object(
+        end_user_row: Final = await _load_end_user_row(
             end_user_id=end_user_id,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             parent_otel_span=parent_otel_span,
-            proxy_logging_obj=proxy_logging_obj,
-            route=route,
+            key_end_user_budget_id=None,
         )
-        if end_user_obj is not None:
-            return True
     except Exception as e:
-        verbose_proxy_logger.debug("end_user validation: get_end_user_object lookup failed: %s", e)
+        verbose_proxy_logger.debug("end_user validation: end-user row lookup failed: %s", e)
+        return "failed"
 
+    return "missing" if end_user_row is None else "found"
+
+
+async def _look_up_user_table(
+    end_user_id: str,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging | None,
+) -> _EndUserLookup:
     try:
         user_obj: Final = await get_user_object(
             user_id=end_user_id,
@@ -2670,12 +2733,13 @@ async def _end_user_id_exists_in_db(
             check_db_only=False,
             user_email=end_user_id if "@" in end_user_id else None,
         )
-        if user_obj is not None:
-            return True
+    except UserNotFoundError:
+        return "missing"
     except Exception as e:
         verbose_proxy_logger.debug("end_user validation: get_user_object lookup failed: %s", e)
+        return "failed"
 
-    return False
+    return "missing" if user_obj is None else "found"
 
 
 async def _load_tag_registry(
