@@ -5976,6 +5976,36 @@ async def test_anthropic_chat_raises_the_resends_own_error_when_the_guessed_rese
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_anthropic_chat_stops_guessing_once_a_host_whose_guessed_resend_answered_accepts_the_reasoning(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    request: Final = _unsigned_reasoning_request(gateway_base, stream=False)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                _rejection("Invalid Anthropic Messages API request"),
+                httpx.Response(200, json=_DONE_MESSAGE),
+                httpx.Response(200, json=_DONE_MESSAGE),
+                _rejection(_IMAGE_REJECTION),
+            ]
+        )
+        _ = await _replies(request, is_async=is_async, stream=False)
+        _ = await _replies(request, is_async=is_async, stream=False)
+        with pytest.raises(litellm.BadRequestError) as caught:
+            _ = await _replies(request, is_async=is_async, stream=False)
+
+    assert _IMAGE_REJECTION in str(caught.value)
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+        ["thinking", "tool_use"],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_anthropic_chat_raises_the_unreadable_answer_when_the_guessed_resend_answers_200_with_broken_json(
     monkeypatch: pytest.MonkeyPatch, is_async: bool, gateway_base: str
 ) -> None:
