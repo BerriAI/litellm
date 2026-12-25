@@ -24,6 +24,7 @@ import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
 from litellm.integrations.custom_guardrail import guardrail_scope
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.llms.anthropic.common_utils import verifies_claude_thinking_signatures
 from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts, unappliable_request_rewrite
@@ -48,7 +49,7 @@ _JSON_OBJECTS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _PLACEHOLDER_TEXT: Final = "x"
 _PLACEHOLDER_IMAGE_DATA: Final = "iVBORw0KGgo="
 _UNPROBED_PARAMS: Final = frozenset({"messages", "stream", "stream_options", "user", "metadata", "n"})
-_ROUTING_KEYS: Final = ("model", "custom_llm_provider", "api_base", "base_model")
+_ROUTING_KEYS: Final = ("model", "custom_llm_provider", "api_base", "base_model", "use_litellm_proxy")
 _BODY_NEUTRAL_PARAMS: Final = frozenset(
     {"api_key", "rpm", "tpm", "max_parallel_requests", "timeout", "stream_timeout", "num_retries", "max_retries"}
 )
@@ -191,11 +192,31 @@ def _model_groups(request: Mapping[str, object], settings: FallbackSettings | No
     return _closure((model,), (), _fallback_lists(request, settings))
 
 
-def _provider_and_model(model: str, provider_hint: str | None) -> tuple[str, str] | None:
+def _declared_provider_and_model(model: str, provider_hint: str | None) -> tuple[str, str] | None:
     if provider_hint is not None and provider_hint in LlmProvidersSet:
         return provider_hint, model.removeprefix(f"{provider_hint}/")
     prefix, separator, rest = model.partition("/")
     return (prefix, rest) if separator and prefix in LlmProvidersSet else None
+
+
+def _inferred_provider_and_model(model: str, provider_hint: str | None, api_base: str | None) -> tuple[str, str] | None:
+    try:
+        resolved_model, provider = resolve_model_and_provider_for_metadata(model, provider_hint, api_base)
+    except litellm.BadRequestError:
+        return None
+    return provider, resolved_model
+
+
+def _provider_and_model(litellm_params: Mapping[str, object], model: str) -> tuple[str, str] | None:
+    if (
+        litellm_params.get("use_litellm_proxy") is True
+        or litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default()
+    ):
+        return LlmProviders.LITELLM_PROXY.value, model.removeprefix(f"{LlmProviders.LITELLM_PROXY.value}/")
+    provider_hint: Final = _optional_str(litellm_params.get("custom_llm_provider"))
+    return _declared_provider_and_model(model, provider_hint) or _inferred_provider_and_model(
+        model, provider_hint, _optional_str(litellm_params.get("api_base"))
+    )
 
 
 def _unresolved(model: str, model_info: Mapping[str, object], primary: bool) -> _Target:
@@ -205,7 +226,7 @@ def _unresolved(model: str, model_info: Mapping[str, object], primary: bool) -> 
 def _target(litellm_params: Mapping[str, object], model_info: Mapping[str, object], primary: bool) -> _Target:
     model: Final = _optional_str(litellm_params.get("model")) or ""
     api_base: Final = _optional_str(litellm_params.get("api_base"))
-    resolved: Final = _provider_and_model(model, _optional_str(litellm_params.get("custom_llm_provider")))
+    resolved: Final = _provider_and_model(litellm_params, model)
     if resolved is None:
         return _unresolved(model, model_info, primary)
     provider, target_model = resolved

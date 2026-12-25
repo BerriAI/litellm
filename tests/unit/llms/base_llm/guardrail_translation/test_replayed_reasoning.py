@@ -57,6 +57,10 @@ DEPLOYMENTS: Final = {
     "voyage-embeddings": {"model": "voyage/voyage-3.5"},
     "lemonade": {"model": "lemonade/qwen3", "api_base": "http://lemonade.internal:8000/api/v1"},
     "github-copilot": {"model": "github_copilot/gpt-5.5"},
+    "claude-unprefixed": {"model": "claude-haiku-5-5"},
+    "openai-unprefixed": {"model": "gpt-5.5"},
+    "gpt-on-groq-base": {"model": "gpt-5.5", "api_base": "https://api.groq.com/openai/v1"},
+    "claude-through-litellm-proxy": {"model": "anthropic/claude-sonnet-4-5", "use_litellm_proxy": True},
 }
 
 
@@ -212,6 +216,11 @@ EVERY_SHAPE: Final = {
         ("openai", REASONING_CONTENT),
         ("openai", THINKING_PART),
         ("openai", THINK_CHUNK),
+        ("openai-unprefixed", REASONING_CONTENT),
+        ("openai-unprefixed", THINKING_PART),
+        ("openai-unprefixed", THINK_CHUNK),
+        ("gpt-on-groq-base", THINKING_PART),
+        ("claude-through-litellm-proxy", UNSIGNED_BLOCK),
         ("azure", REASONING_CONTENT),
         ("azure", UNSIGNED_BLOCK),
         ("azure", STORED_REASONING),
@@ -246,10 +255,14 @@ async def test_chat_masks_replayed_reasoning_in_the_field_the_target_sends(
     ("model_group", "assistant_turn"),
     [
         ("claude", EVERY_SHAPE),
+        ("claude-unprefixed", EVERY_SHAPE),
         ("mistral-7b", EVERY_SHAPE),
         ("", EVERY_SHAPE),
         ("openai", UNSIGNED_BLOCK),
         ("openai", STORED_REASONING),
+        ("openai-unprefixed", UNSIGNED_BLOCK),
+        ("openai-unprefixed", STORED_REASONING),
+        ("gpt-on-groq-base", REASONING_CONTENT),
         ("deepseek", THINKING_PART),
         ("deepseek", STORED_REASONING),
         ("gemini", UNSIGNED_BLOCK),
@@ -562,7 +575,18 @@ def _messages_request(model_group: str, thinking_block: dict[str, object]) -> di
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_group",
-    ["deepseek", "minimax", "tencent", "bigmodel", "kimi-anthropic", "moonshot", "vllm", "magistral", "openai"],
+    [
+        "deepseek",
+        "minimax",
+        "tencent",
+        "bigmodel",
+        "kimi-anthropic",
+        "moonshot",
+        "vllm",
+        "magistral",
+        "openai",
+        "openai-unprefixed",
+    ],
 )
 async def test_messages_masks_a_replayed_thinking_block_the_target_sends(
     model_group: str, targets: litellm.Router
@@ -578,7 +602,7 @@ async def test_messages_masks_a_replayed_thinking_block_the_target_sends(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_group", ["claude", "mistral-7b"])
+@pytest.mark.parametrize("model_group", ["claude", "claude-unprefixed", "mistral-7b"])
 @pytest.mark.parametrize("signature", [None, SIGNATURE])
 async def test_messages_leaves_a_thinking_block_the_target_drops_or_verifies_unscanned(
     model_group: str, signature: str | None, targets: litellm.Router
@@ -724,7 +748,9 @@ def _minted_item(thinking: str) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_group", ["deepseek", "moonshot", "vllm", "kimi-anthropic", "magistral", "openai"])
+@pytest.mark.parametrize(
+    "model_group", ["deepseek", "moonshot", "vllm", "kimi-anthropic", "magistral", "openai", "openai-unprefixed"]
+)
 async def test_responses_masks_a_replayed_reasoning_summary_the_target_sends(
     model_group: str, targets: litellm.Router
 ) -> None:
@@ -736,7 +762,7 @@ async def test_responses_masks_a_replayed_reasoning_summary_the_target_sends(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_group", ["claude", "mistral-7b"])
+@pytest.mark.parametrize("model_group", ["claude", "claude-unprefixed", "mistral-7b"])
 async def test_responses_leaves_a_summary_the_target_drops_unscanned(model_group: str, targets: litellm.Router) -> None:
     guardrail: Final = CanaryMaskingGuardrail()
     data: Final = _responses_request(model_group, _summary_item(CANARY))
@@ -801,7 +827,7 @@ async def test_responses_never_scans_minted_thinking_when_the_requested_group_ve
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_group", ["claude", "deepseek"])
+@pytest.mark.parametrize("model_group", ["claude", "claude-unprefixed", "deepseek"])
 async def test_responses_leaves_minted_thinking_the_target_verifies_or_drops_unscanned(
     model_group: str, targets: litellm.Router
 ) -> None:
@@ -812,6 +838,35 @@ async def test_responses_leaves_minted_thinking_the_target_verifies_or_drops_uns
 
     assert data["input"][1] == _minted_item(f"Plan {CANARY}")
     assert not guardrail.saw_canary()
+
+
+_ReasoningHandler = OpenAIChatCompletionsHandler | AnthropicMessagesHandler | OpenAIResponsesHandler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler", "request_body"),
+    [
+        (_chat_handler, _chat_request("claude-unprefixed", EVERY_SHAPE)),
+        (
+            _messages_handler,
+            _messages_request(
+                "claude-unprefixed", {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+            ),
+        ),
+        (_messages_handler, _messages_request("claude-unprefixed", {"type": "thinking", "thinking": f"Plan {CANARY}"})),
+        (_responses_handler, _responses_request("claude-unprefixed", _minted_item(f"Plan {CANARY}"))),
+        (_responses_handler, _responses_request("claude-unprefixed", _summary_item(CANARY))),
+    ],
+)
+async def test_a_blocking_guardrail_lets_an_unprefixed_claude_deployment_continue_with_its_thinking(
+    handler: Callable[[litellm.Router], _ReasoningHandler], request_body: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = deepcopy(request_body)
+
+    await handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    assert {key: data[key] for key in request_body} == request_body
 
 
 class CountingMaskingGuardrail(CanaryMaskingGuardrail):
