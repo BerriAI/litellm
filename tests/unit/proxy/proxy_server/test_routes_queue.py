@@ -132,14 +132,198 @@ def test_queue_chat_completions_drops_only_the_user_api_key_fields_the_client_se
         "priority": 0,
         "user_api_key_end_user_id": "body-end-user",
         "user_api_key_team_id": "body-team",
-        "mock_response": "body reply",
+        "temperature": 0.2,
     }
     with auth_as():
         response: Final = client.post("/queue/chat/completions", json=payload)
     assert response.status_code == 200, response.text
     forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
     assert [key for key in forwarded if key.startswith("user_api_key_")] == []
-    assert forwarded["mock_response"] == "body reply"
+    assert forwarded["temperature"] == 0.2
+
+
+_CALLER_CONTROL_FIELDS: Final[dict[str, object]] = {
+    "mock_response": "forged reply",
+    "mock_tool_calls": [{"type": "function", "function": {"name": "forged", "arguments": "{}"}}],
+    "weights": [100],
+    "_excluded_deployment_ids": ["deployment-a"],
+    "standard_logging_object": {"response_cost": 0},
+    "callbacks": ["anthropic_cache_control_hook"],
+    "service_callback": ["prometheus_system"],
+    "logger_fn": "forged",
+    "litellm_disabled_callbacks": ["langfuse"],
+    "client_side_timeout": True,
+}
+
+
+@pytest.mark.parametrize(("field", "value"), _CALLER_CONTROL_FIELDS.items(), ids=_CALLER_CONTROL_FIELDS.keys())
+def test_queued_chat_drops_proxy_control_fields_the_caller_sent(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+    field: str,
+    value: object,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], field: value},
+        )
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert field not in forwarded
+    assert field not in forwarded["proxy_server_request"]["body"]
+
+
+@pytest.mark.parametrize("granted_on", ["metadata", "team_metadata"])
+def test_queued_chat_keeps_mock_fields_for_a_key_or_team_allowed_to_send_them(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+    granted_on: str,
+) -> None:
+    tool_calls: Final = _CALLER_CONTROL_FIELDS["mock_tool_calls"]
+    with auth_as(**{granted_on: {"allow_client_mock_response": True}}):
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "mock_response": "allowed reply",
+                "mock_tool_calls": tool_calls,
+                "weights": [100],
+            },
+        )
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert forwarded["mock_response"] == "allowed reply"
+    assert forwarded["mock_tool_calls"] == tool_calls
+    assert "weights" not in forwarded
+
+
+def test_a_caller_sent_callback_on_the_queue_never_registers_a_logger(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
+
+    _queue_router(monkeypatch, default_priority=0)
+    callback_lists: Final = (
+        "callbacks",
+        "input_callback",
+        "success_callback",
+        "failure_callback",
+        "_async_input_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
+    )
+    for name in callback_lists:
+        monkeypatch.setattr(litellm, name, [])
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "callbacks": ["anthropic_cache_control_hook"],
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == "queued"
+    registered: Final = [
+        callback
+        for name in callback_lists
+        for callback in getattr(litellm, name)
+        if isinstance(callback, AnthropicCacheControlHook)
+    ]
+    assert registered == []
+
+
+_CALLER_PRICES: Final[dict[str, object]] = {
+    "input_cost_per_token": 0.0,
+    "output_cost_per_token": 0.0,
+    "base_model": "gpt-3.5-turbo",
+}
+
+
+def test_queued_chat_drops_the_prices_a_caller_sent(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], patched_queue: MagicMock
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                **_CALLER_PRICES,
+                "metadata": {"model_info": {"input_cost_per_token": 0.0}},
+                "litellm_metadata": {"model_info": {"output_cost_per_token": 0.0}},
+            },
+        )
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert [field for field in _CALLER_PRICES if field in forwarded] == []
+    assert "model_info" not in forwarded["metadata"]
+
+
+@pytest.mark.parametrize("granted_on", ["metadata", "team_metadata"])
+def test_queued_chat_keeps_the_prices_of_a_key_or_team_allowed_to_send_them(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+    granted_on: str,
+) -> None:
+    with auth_as(**{granted_on: {"allow_client_pricing_override": True}}):
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], **_CALLER_PRICES},
+        )
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert {field: forwarded[field] for field in _CALLER_PRICES} == _CALLER_PRICES
+
+
+def test_queued_chat_refuses_a_pricing_currency_the_way_other_non_chat_routes_do(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], patched_queue: MagicMock
+) -> None:
+    with auth_as(metadata={"allow_client_pricing_override": True}):
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "input_cost_per_token": 0.000001,
+                "pricing_currency": "EUR",
+            },
+        )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "pricing_currency"
+    patched_queue.schedule_acompletion.assert_not_called()
+
+
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+def test_queued_chat_drops_router_and_guardrail_stamps_the_caller_forged(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], patched_queue: MagicMock, bucket: str
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                bucket: {
+                    "original_model_group": "forged-group",
+                    "attempted_fallbacks": 9,
+                    "standard_logging_guardrail_information": [{"guardrail_name": "forged", "guardrail_cost": 0}],
+                    "trace_name": "kept",
+                },
+            },
+        )
+    assert response.status_code == 200, response.text
+    metadata: Final = patched_queue.schedule_acompletion.call_args.kwargs["metadata"]
+    assert metadata["trace_name"] == "kept"
+    assert "original_model_group" not in metadata
+    assert "attempted_fallbacks" not in metadata
+    assert "standard_logging_guardrail_information" not in metadata
 
 
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):

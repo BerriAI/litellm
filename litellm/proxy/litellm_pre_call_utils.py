@@ -1038,6 +1038,16 @@ def _key_or_team_allows_client_mock_response(
     )
 
 
+def strip_untrusted_root_controls(
+    data: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    mock_allowed: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
+    for field in _UNTRUSTED_ROOT_CONTROL_FIELDS:
+        if not (mock_allowed and field in _CLIENT_MOCK_CONTROL_FIELDS):
+            data.pop(field, None)
+
+
 def drop_client_set_user_api_key_fields(
     fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
 ) -> None:
@@ -1252,6 +1262,30 @@ def _strip_router_reserved_metadata(
             verbose_proxy_logger.debug(
                 "Stripped router-reserved metadata field from request body: %s.%s", metadata_key, field
             )
+
+
+async def sanitize_client_billing_fields(
+    data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
+    request: Request,
+    user_api_key_dict: UserAPIKeyAuth,
+    pricing_rates: ReferenceRateLookup = reference_rates,
+) -> None:
+    """Drop or convert the caller's prices and drop the billing stamps only the proxy writes.
+
+    Runs after any JSON-string metadata is parsed into a dict, so the metadata strips see it.
+    """
+    if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
+        _strip_client_pricing_overrides(data)
+    if PRICING_CURRENCY_FIELD in data:
+        usd_prices: Final = await _usd_request_prices(
+            _REQUEST_FIELDS.validate_python(data),
+            get_request_route_template(request) or get_request_route(request),
+            pricing_rates,
+        )
+        del data[PRICING_CURRENCY_FIELD]  # rebind-ok: data is an out-param
+        data.update(usd_prices)
+    strip_client_guardrail_information(data)
+    _strip_router_reserved_metadata(data)
 
 
 def get_metadata_variable_name(request: Request, data: Mapping[str, object] | None = None) -> str:
@@ -3827,13 +3861,9 @@ async def add_litellm_data_to_request(
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
-    _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
     drop_client_set_user_api_key_fields(_body)
-    for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
-        if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
-            continue
-        data.pop(_internal_key, None)
+    strip_untrusted_root_controls(_body, user_api_key_dict)
     _reject_url_valued_destinations(data)
     _raw_metadata_by_field: Final = {
         _metadata_field: _DECODED_JSON.validate_python(data.pop(_metadata_field))
@@ -4062,19 +4092,7 @@ async def add_litellm_data_to_request(
     # metadata (sent via multipart/form-data or extra_body) wouldn't be a
     # dict yet at the earlier strip point and the isinstance(dict) guard
     # would silently skip the field.
-    if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
-        _strip_client_pricing_overrides(data)
-    if PRICING_CURRENCY_FIELD in data:
-        usd_prices: Final = await _usd_request_prices(
-            _REQUEST_FIELDS.validate_python(data),
-            get_request_route_template(request) or get_request_route(request),
-            pricing_rates,
-        )
-        del data[PRICING_CURRENCY_FIELD]  # rebind-ok: data is an out-param
-        for field, price in usd_prices.items():
-            data[field] = price  # rebind-ok: data is an out-param
-    strip_client_guardrail_information(data)
-    _strip_router_reserved_metadata(data)
+    await sanitize_client_billing_fields(_body, request, user_api_key_dict, pricing_rates)
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
