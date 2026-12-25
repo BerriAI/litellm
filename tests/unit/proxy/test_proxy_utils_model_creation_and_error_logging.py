@@ -11,6 +11,7 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.caching.caching import DualCache
+from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.exceptions import InternalServerError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -6655,3 +6656,43 @@ def test_create_model_info_response_reads_supported_endpoints_per_model_when_dep
     }
 
     assert listed == {"shared-id-first": ("/v1/first",), "shared-id-second": ("/v1/second",)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "session_fields", "expected_sent_session"),
+    [
+        pytest.param({"x-litellm-trace-id": "trace-only"}, {"session_id": "trace-only"}, None, id="trace id only"),
+        pytest.param({}, {"session_id": "generated-id", SESSION_ID_GENERATED_METADATA_KEY: True}, None, id="generated id"),
+        pytest.param(
+            {"x-litellm-session-id": "real-session"}, {"session_id": "real-session"}, "real-session", id="sent session"
+        ),
+    ],
+)
+async def test_refused_speech_call_logs_only_the_session_the_caller_sent(
+    headers: Mapping[str, str],
+    session_fields: Mapping[str, object],
+    expected_sent_session: str | None,
+) -> None:
+    from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
+
+    session_id: Final = str(session_fields["session_id"])
+    request_data: Final[dict[str, object]] = {
+        "model": "unknown-speech-model",
+        "input": "hi",
+        "litellm_trace_id": session_id,
+        "litellm_session_id": session_id,
+        "proxy_server_request": {"url": "http://proxy/v1/audio/speech", "method": "POST", "headers": dict(headers)},
+        "metadata": {"trace_id": session_id, **session_fields, "headers": dict(headers)},
+    }
+
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/audio/speech"),
+        route="/v1/audio/speech",
+        original_exception=HTTPException(status_code=400, detail="Invalid model name passed in"),
+        dispatched_call_type="aspeech",
+    )
+
+    logged_params: Final = request_data["litellm_logging_obj"].model_call_details["litellm_params"]
+    assert get_sent_session_id(logged_params) == expected_sent_session, logged_params
