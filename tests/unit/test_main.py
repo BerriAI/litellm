@@ -17085,7 +17085,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
     if custom_llm_provider == "opencode_go":
         return "with_provider_config"
     if custom_llm_provider == "bedrock_mantle":
-        return "with_provider_config"
+        return "bedrock_mantle"
     if custom_llm_provider == "a2a":
         return "with_provider_config"
     if custom_llm_provider == "gigachat":

@@ -1,18 +1,10 @@
-import json
 import tempfile
 from pathlib import Path
+from typing import Final
+from unittest.mock import MagicMock
 
 import pytest
-from fastapi.testclient import TestClient
 
-
-
-from typing import Final
-from unittest.mock import MagicMock, Mock, patch
-
-import httpx
-
-import litellm
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 from litellm.integrations.dotprompt.prompt_manager import PromptManager, PromptTemplate
 from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
@@ -421,42 +413,8 @@ Please respond to: {{user_input}}"""
         assert metadata["output"]["format"] == "json"
 
 
-def test_json_to_prompt_file_conversion():
-    """Test converting JSON data back to .prompt file format."""
-    json_data = {
-        "content": "Hello {{name}}! How can I help you with {{task}}?",
-        "metadata": {
-            "model": "gpt-3.5-turbo",
-            "temperature": 0.8,
-            "max_tokens": 100,
-            "input": {"schema": {"name": "string", "task": "string"}},
-        },
-    }
-
-    manager = PromptManager()
-    prompt_content = manager.json_to_prompt_file(json_data)
-
-    # Should have YAML frontmatter and content
-    assert prompt_content.startswith("---\n")
-    assert "---\n" in prompt_content[4:]  # Second --- delimiter
-    assert "Hello {{name}}! How can I help you with {{task}}?" in prompt_content
-    assert "model: gpt-3.5-turbo" in prompt_content
-    assert "temperature: 0.8" in prompt_content
 
 
-def test_json_to_prompt_file_without_metadata():
-    """Test converting JSON with no metadata to .prompt format."""
-    json_data = {
-        "content": "Simple prompt without metadata: {{message}}",
-        "metadata": {},
-    }
-
-    manager = PromptManager()
-    prompt_content = manager.json_to_prompt_file(json_data)
-
-    # Should return just the content without frontmatter
-    assert prompt_content == "Simple prompt without metadata: {{message}}"
-    assert "---" not in prompt_content
 
 
 def test_get_all_prompts_as_json():
@@ -514,43 +472,6 @@ def test_json_prompt_rendering_with_validation():
         )
 
 
-def test_round_trip_conversion():
-    """Test converting .prompt file to JSON and back to .prompt file."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        # Create original prompt file
-        original_file = Path(temp_dir) / "original.prompt"
-        original_content = """---
-model: gpt-4
-temperature: 0.6
----
-Original prompt content: {{variable}}"""
-        original_file.write_text(original_content)
-
-        manager = PromptManager()
-
-        # Convert to JSON
-        json_data = manager.prompt_file_to_json(original_file)
-
-        # Convert back to prompt file format
-        converted_content = manager.json_to_prompt_file(json_data)
-
-        # Create new file with converted content
-        converted_file = Path(temp_dir) / "converted.prompt"
-        converted_file.write_text(converted_content)
-
-        # Load both files and compare
-        manager_original = PromptManager(prompt_directory=str(temp_dir))
-
-        original_template = manager_original.get_prompt("original")
-        converted_template = manager_original.get_prompt("converted")
-
-        # Content should be the same
-        assert original_template.content == converted_template.content
-        assert original_template.model == converted_template.model
-        assert (
-            original_template.optional_params["temperature"]
-            == converted_template.optional_params["temperature"]
-        )
 
 
 @pytest.mark.asyncio

@@ -1,8 +1,11 @@
-from typing import FrozenSet, Optional
+from typing import Final, FrozenSet, Optional
+from uuid import uuid4
 
 import pytest
 
-from tests.integration._support.actors import Actor
+from tests.integration._support.actors import Actor, GatewayClient
+from tests.integration._support.client import Scenario
+from tests.integration._support.database import write_rows
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -103,3 +106,25 @@ async def test_team_list_own_query(
     assert visible == set(expected_visible), (
         f"{actor.value}: expected {sorted(expected_visible)}, " f"got {sorted(visible)}"
     )
+
+
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"], ids=["U+0085", "U+2028", "U+2029"])
+async def test_team_list_finds_the_teams_of_a_user_id_with_a_unicode_line_separator(
+    separator: str, gateway_client: GatewayClient, scenario: Scenario
+) -> None:
+    prefix: Final = f"team-list-{uuid4().hex}"
+    user_id: Final = f"{prefix}{separator}end"
+    scenario.cleanups.callback(
+        write_rows, 'DELETE FROM "LiteLLM_UserTable" WHERE starts_with(user_id, %s)', (prefix,)
+    )
+    team_id: Final = scenario.team(members_with_roles=[{"role": "user", "user_id": user_id}])
+    scenario.team(members_with_roles=[{"role": "user", "user_id": scenario.user()}])
+
+    resp: Final = await gateway_client.get(
+        "/team/list",
+        params={"user_id": user_id},
+        headers={"Authorization": f"Bearer {scenario.gateway.key}"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert [team["team_id"] for team in resp.json()] == [team_id]

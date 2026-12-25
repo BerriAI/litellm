@@ -11,6 +11,8 @@ from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR as _HIDDEN_PARAMS_ATTR,
 )
 from litellm.litellm_core_utils.hidden_params import (
+    RouterWrappedStream,
+    get_hidden_params_storage,
     set_hidden_params,
 )
 
@@ -110,7 +112,8 @@ class HiddenParamsAsyncIteratorWrapper:
 
     def __init__(self, inner: object) -> None:
         self.inner = inner
-        self._hidden_params: dict[str, object] = {}
+        shared: Final = get_hidden_params_storage(inner) if isinstance(inner, RouterWrappedStream) else None
+        self._hidden_params: dict[str, object] = shared if isinstance(shared, dict) else {}
 
     @property
     def _inner(self) -> object:
@@ -137,6 +140,8 @@ class HiddenParamsAsyncIteratorWrapper:
 def prepare_response_for_header_attachment(response: object) -> object | None:
     if response is None:
         return None
+    if isinstance(response, RouterWrappedStream):
+        return HiddenParamsAsyncIteratorWrapper(response)
     if _dict_or_none(response) is not None or hasattr(response, "_hidden_params"):
         return response
     if hasattr(response, "__anext__"):

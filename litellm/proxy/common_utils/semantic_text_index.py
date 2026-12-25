@@ -16,6 +16,7 @@ from pydantic import ConfigDict, TypeAdapter
 
 from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -99,17 +100,43 @@ def _is_constraint(tag: object, tag_routing_prefix: str) -> bool:
     return isinstance(tag, str) and tag.removeprefix(tag_routing_prefix).startswith(("&", "!"))
 
 
+_NO_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _deployment_tags(deployments: Sequence[Mapping[str, object]]) -> frozenset[str]:
+    params: Final = (as_str_mapping(deployment.get("litellm_params")) or _NO_PARAMS for deployment in deployments)
+    tags: Final = chain.from_iterable(_TAGS.validate_python(param.get("tags") or ()) for param in params)
+    return frozenset(tag for tag in tags if isinstance(tag, str))
+
+
 def _routing_tags_after_hooks(
-    metadata: Mapping[str, object], inherited: tuple[object, ...] | None, tag_routing_prefix: str
+    metadata: Mapping[str, object],
+    inherited: tuple[object, ...] | None,
+    tag_routing_prefix: str,
+    deployment_tags: frozenset[str],
 ) -> dict[str, object]:  # mutable-ok: router mutates it
-    """Spend tags only label the call. The caller's `&tag` and `!tag` policy and any tag a pre-call hook added route."""
-    if inherited is None:
-        return dict(metadata)
-    constraints: Final = tuple(tag for tag in inherited if _is_constraint(tag, tag_routing_prefix))
+    """Spend tags only label the call. The caller's `&tag` and `!tag` policy routes, and so does a tag a pre-call
+    hook added when it is a constraint or a deployment of the model carries it."""
     tags: Final = metadata.get("tags")
-    kept: Final = frozenset(inherited)
+    if inherited is None and not isinstance(tags, list):
+        return dict(metadata)
+    caller_tags: Final = inherited or ()
+    constraints: Final = tuple(tag for tag in caller_tags if _is_constraint(tag, tag_routing_prefix))
+    kept: Final = frozenset(tag for tag in caller_tags if isinstance(tag, str))
     added: Final = (
-        tuple(tag for tag in _TAGS.validate_python(tags) if tag not in kept) if isinstance(tags, list) else ()
+        tuple(
+            tag
+            for tag in _TAGS.validate_python(tags)
+            if isinstance(tag, str)
+            and tag not in kept
+            and (
+                _is_constraint(tag, tag_routing_prefix)
+                or (bool(tag_routing_prefix) and tag.startswith(tag_routing_prefix))
+                or tag in deployment_tags
+            )
+        )
+        if isinstance(tags, list)
+        else ()
     )
     return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: (*constraints, *added), "inherited_tags": constraints}
 
@@ -148,7 +175,12 @@ def router_embedder(
             model=processed.model,
             input=list(processed.input),
             metadata=_routing_tags_after_hooks(
-                processed.metadata, key_tags, router.settings().tag_routing_prefix or ""
+                processed.metadata,
+                key_tags,
+                router.settings().tag_routing_prefix or "",
+                _deployment_tags(
+                    router.registry().deployments(processed.model, team_id=user_api_key_dict.team_id) or ()
+                ),
             ),
             **routing,
         )

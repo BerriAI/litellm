@@ -3466,10 +3466,10 @@ class RustCore(
         failure: BaseException,
         *,
         caller_key_origin: str | None = None,
-    ) -> "tuple[object, int, int] | BaseException":
+    ) -> "tuple[object, int, int] | tuple[BaseException, tuple[str, ...]]":
         """A same-group retry of a stream that failed before content: the retried response (without the
         router's headers) with the retry count and budget, or the newest failure (``failure`` itself
-        when no retry ran)."""
+        when no retry ran) with the deployments its fallback's weighted failover leaves out."""
         call: Final = self._recovery_call("retry", op, request, origin, failure)
         driver, step = await self._run(
             plan_for(op), call, request, origin.get("deployment_id"), caller_key_origin=caller_key_origin
@@ -3477,9 +3477,10 @@ class RustCore(
         try:
             await await_all(driver.outcomes.take_pending())
             if step["kind"] == "failed":
-                return (
+                newest: Final = (
                     driver.last_error if driver.last_error is not None and not driver.raises_stream_origin else failure
                 )
+                return newest, _strings(step.get("failover_excluded"))
             attempted: Final = step.get("attempted_retries")
             budget: Final = step.get("max_retries")
             return (
@@ -5659,6 +5660,7 @@ class _Driver:
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
+            failover_excluded=_strings(step.get("failover_excluded")),
             attempted_targets=tuple(as_object_list(step.get("attempted_targets")) or ()),
             params=as_str_mapping(step.get("params")),
             slot=slot,

@@ -1,3 +1,4 @@
+import errno
 import functools
 import inspect
 import json
@@ -634,9 +635,20 @@ class TestOpencodeModelSync:
     def _listing(*models):
         return {"object": "list", "data": list(models)}
 
-    def _sync(self, listing, base_env=None, base_url="http://localhost:4000/", groups=()):
+    def _sync(self, listing, base_env=None, base_url="http://localhost:4000/", groups=(), resolved_config="{}"):
         captured = {}
-        env = opencode_model_sync_env(base_env or {}, base_url, "sk-key", get=_routed_get(captured, listing, groups))
+
+        def run(command, **kwargs):
+            captured["command"] = tuple(command)
+            return subprocess.CompletedProcess(command, 0, stdout=resolved_config, stderr="")
+
+        env = opencode_model_sync_env(
+            base_env if base_env is not None else {},
+            base_url,
+            "sk-key",
+            get=_routed_get(captured, listing, groups),
+            run=run,
+        )
         return captured, env
 
     def test_the_unrestricted_access_label_is_not_offered_as_a_model(self):
@@ -772,12 +784,55 @@ class TestOpencodeModelSync:
         _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": inherited})
         assert reference in env["OPENCODE_CONFIG_CONTENT"]
 
-    @pytest.mark.parametrize("blank", ["", "  "])
-    def test_blank_config_content_counts_as_unset(self, blank):
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "",
+            "  ",
+            '{"enabled_providers": ["openai"]}',
+            '{"disabled_providers": ["litellm"]}',
+            '{"username": "\\u007benv:HOME}"}',
+            '{"username": "{env\\u003aHOME}"}',
+            '{"username": "{env:HOME\\u007d"}',
+            '{"compaction": {"reserved": 1e400}}',
+        ],
+    )
+    def test_inline_config_a_rewrite_would_change_or_that_turns_litellm_off_is_left_alone(self, content):
         listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
-        _, unset = self._sync(listing)
-        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": blank})
-        assert env == unset
+        captured, result = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": content})
+        assert isinstance(result, ModelSyncSkipped)
+        assert captured == {}
+
+    @pytest.mark.parametrize(
+        "resolved_config",
+        [
+            '{"provider": {"litellm": {"options": {"baseURL": "http://mine/v1"}}}}',
+            '[{"type": "document", "info": {}}, {"type": "document", "info": {"providers": {"litellm": {}}}}]',
+        ],
+    )
+    @pytest.mark.parametrize("content", ["{}", '{"skills": {}}'])
+    def test_inline_config_beside_the_users_own_litellm_provider_is_left_alone(self, resolved_config, content):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        captured, result = self._sync(
+            listing, base_env={"OPENCODE_CONFIG_CONTENT": content}, resolved_config=resolved_config
+        )
+        assert isinstance(result, ModelSyncSkipped)
+        assert captured == {"command": ("opencode", "debug", "config")}
+
+    def test_inline_config_still_gains_the_provider_when_opencode_cannot_print_its_config(self):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"skills": {}}'}, resolved_config="oops")
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
+
+    def test_config_stays_ascii_when_the_launch_environment_cannot_carry_other_text(self, monkeypatch):
+        def ascii_only(text):
+            return text.encode("ascii")
+
+        monkeypatch.setattr(os, "fsencode", ascii_only)
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"username": "caf\\u00e9"}'})
+        assert env["OPENCODE_CONFIG_CONTENT"].isascii()
+        assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["username"] == "caf\u00e9"
 
     @pytest.mark.parametrize(
         "content",
@@ -849,6 +904,16 @@ class TestOpencodeModelSync:
         assert _default_of(opencode_model_sync_env, "get") is requests.get
 
 
+def _copilot_at(version):
+    def run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, stdout=f"GitHub Copilot CLI {version}.\n", stderr="")
+
+    return run
+
+
+_COPILOT_CURRENT = _copilot_at("1.0.129")
+
+
 class TestCopilotModelSync:
     _CHAT_LISTING = {
         "object": "list",
@@ -872,6 +937,7 @@ class TestCopilotModelSync:
             args,
             get=lambda *a, **k: _FakeResponse(200, listing),
             os_name=os_name,
+            run=_COPILOT_CURRENT,
         )
 
     @staticmethod
@@ -887,6 +953,7 @@ class TestCopilotModelSync:
             "<API_KEY>",
             get=_routed_get(captured, self._CHAT_LISTING, ()),
             os_name="posix",
+            run=_COPILOT_CURRENT,
         )
 
         (path,) = tmp_path.glob("litellm-providers-*.json")
@@ -903,12 +970,155 @@ class TestCopilotModelSync:
                 }
             ],
             "models": [
-                {"id": "first-chat", "provider": "litellm", "maxPromptTokens": 1000, "maxOutputTokens": 100},
+                {"id": "first-chat", "provider": "litellm", "maxPromptTokens": 1000},
                 {"id": "second-chat", "provider": "litellm"},
             ],
         }
         assert captured["urls"] == ["http://localhost:4000/v1/models"]
         assert captured["headers"] == {"Authorization": "Bearer <API_KEY>"}
+
+    @pytest.mark.parametrize(
+        ("version_output", "exit_code"),
+        (
+            pytest.param("GitHub Copilot CLI 1.0.100.\n", 0, id="1.0.100"),
+            pytest.param("GitHub Copilot CLI 1.0.112.\n", 0, id="1.0.112"),
+            pytest.param("no version here\n", 0, id="unreadable"),
+            pytest.param("GitHub Copilot CLI 1.0.129.\n", 1, id="version_command_failed"),
+        ),
+    )
+    def test_a_copilot_cli_that_sends_no_key_for_a_picker_file_stays_on_the_environment_provider(
+        self, tmp_path, version_output, exit_code
+    ):
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000",
+            "<API_KEY>",
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            os_name="posix",
+            run=lambda command, **kwargs: subprocess.CompletedProcess(command, exit_code, stdout=version_output),
+        )
+
+        assert result == {"COPILOT_MODEL": "first-chat"}
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_copilot_binary_that_cannot_run_stays_on_the_environment_provider(self, tmp_path):
+        def missing(command, **kwargs):
+            raise OSError("no such file")
+
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000",
+            "<API_KEY>",
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            os_name="posix",
+            run=missing,
+        )
+
+        assert result == {"COPILOT_MODEL": "first-chat"}
+
+    def test_the_first_copilot_cli_that_runs_the_key_command_gets_the_picker_file(self, tmp_path):
+        commands = []
+
+        def run(command, **kwargs):
+            commands.append(tuple(command))
+            return subprocess.CompletedProcess(command, 0, stdout="GitHub Copilot CLI 1.0.113.\n")
+
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000",
+            "<API_KEY>",
+            ("--no-auto-update", "-p", "hi"),
+            binary="/usr/local/bin/copilot",
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            os_name="posix",
+            run=run,
+        )
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert commands == [("/usr/local/bin/copilot", "--no-auto-update", "--version")]
+
+    def test_the_picker_file_carries_no_output_cap_for_copilot_to_send_as_max_tokens(self, tmp_path):
+        listing = self._listing(
+            {"id": "mistral-large-4", "mode": "chat", "max_input_tokens": 1048576, "max_output_tokens": 1048576}
+        )
+        self._sync(tmp_path, listing)
+
+        assert self._providers_file(tmp_path)["models"] == [
+            {"id": "mistral-large-4", "provider": "litellm", "maxPromptTokens": 1048576}
+        ]
+
+    def test_the_picker_file_lists_fifty_models_plus_the_one_the_launch_names(self, tmp_path):
+        listing = self._listing(
+            *({"id": f"model-{n}", "mode": "chat", "max_input_tokens": 1000 + n} for n in range(230))
+        )
+        result = self._sync(tmp_path, listing, args=("--model", "model-200"))
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert self._providers_file(tmp_path)["models"] == [
+            {"id": f"model-{n}", "provider": "litellm", "maxPromptTokens": 1000 + n} for n in (*range(50), 200)
+        ]
+        assert result.args == ("--model", "litellm/model-200")
+        assert result.note == (
+            "/model lists the first 50 of the proxy's 230 chat models; start on any other with --model <name>"
+        )
+
+    @pytest.mark.parametrize(
+        ("env", "args", "launched_args"),
+        (
+            pytest.param({}, ("--model", "auto", "-p", "hi"), ("-p", "hi"), id="flag_then_value"),
+            pytest.param({}, ("--model=auto", "-p", "hi"), ("-p", "hi"), id="flag_equals_value"),
+            pytest.param({"COPILOT_MODEL": "auto"}, ("-p", "hi"), ("-p", "hi"), id="exported"),
+        ),
+    )
+    def test_auto_starts_on_the_first_listed_model_when_the_proxy_has_no_model_of_that_name(
+        self, tmp_path, env, args, launched_args
+    ):
+        result = self._sync(tmp_path, self._CHAT_LISTING, env=env, args=args)
+
+        (path,) = tmp_path.glob("litellm-providers-*.json")
+        assert result == ModelSyncLaunch(
+            {"COPILOT_PROVIDERS_CONFIG": str(path), "COPILOT_MODEL": "litellm/first-chat"}, launched_args
+        )
+        assert [m["id"] for m in self._providers_file(tmp_path)["models"]] == ["first-chat", "second-chat"]
+
+    def test_a_proxy_model_named_auto_is_still_launched_by_name(self, tmp_path):
+        result = self._sync(tmp_path, self._listing({"id": "auto", "mode": "chat"}), args=("--model", "auto"))
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.args == ("--model", "litellm/auto")
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+    def test_a_copilot_home_this_creates_is_private_to_the_user(self, tmp_path):
+        home = tmp_path / "new" / ".copilot"
+        self._sync(home, self._CHAT_LISTING)
+
+        assert [stat.S_IMODE(p.stat().st_mode) for p in (home.parent, home)] == [0o700, 0o700]
+
+    def test_picker_files_older_than_a_week_are_removed_and_newer_ones_kept(self, tmp_path):
+        now = 1_800_000_000.0
+        old, recent, unrelated = (
+            tmp_path / "litellm-providers-old.json",
+            tmp_path / "litellm-providers-recent.json",
+            tmp_path / "config.json",
+        )
+        for path, age_days in ((old, 8), (recent, 6), (unrelated, 30)):
+            path.write_text("{}")
+            os.utime(path, (now - age_days * 86400, now - age_days * 86400))
+
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000",
+            "<API_KEY>",
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            os_name="posix",
+            run=_COPILOT_CURRENT,
+            now=lambda: now,
+        )
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+            (Path(result.env["COPILOT_PROVIDERS_CONFIG"]).name, recent.name, unrelated.name)
+        )
 
     def test_the_key_stays_out_of_the_picker_file(self, tmp_path):
         key = "-".join(("only", "this", "launch", "knows", "me"))
@@ -918,6 +1128,7 @@ class TestCopilotModelSync:
             key,
             get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
             os_name="posix",
+            run=_COPILOT_CURRENT,
         )
 
         assert isinstance(result, ModelSyncLaunch)
@@ -931,6 +1142,7 @@ class TestCopilotModelSync:
                 "<API_KEY>",
                 get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
                 os_name="posix",
+                run=_COPILOT_CURRENT,
             )
             for base_url in ("http://proxy-one:4000", "http://proxy-two:4000")
         )
@@ -950,6 +1162,7 @@ class TestCopilotModelSync:
             get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
             home=lambda: tmp_path,
             os_name="posix",
+            run=_COPILOT_CURRENT,
         )
 
         assert isinstance(result, ModelSyncLaunch)
@@ -1053,7 +1266,12 @@ class TestCopilotModelSync:
             raise AssertionError("an exported COPILOT_MODEL needs no listing on the environment provider")
 
         env = {"COPILOT_MODEL": "mine", "COPILOT_PROVIDER_WIRE_API": "responses"}
-        assert copilot_model_sync_env(env, "http://localhost:4000", "<API_KEY>", get=boom, os_name="posix") == {}
+        assert (
+            copilot_model_sync_env(
+                env, "http://localhost:4000", "<API_KEY>", get=boom, os_name="posix", run=_COPILOT_CURRENT
+            )
+            == {}
+        )
 
     @pytest.mark.parametrize(
         ("env", "starting_model"),
@@ -1081,7 +1299,9 @@ class TestCopilotModelSync:
         def boom(*a, **k):
             raise requests.ConnectionError("refused")
 
-        result = copilot_model_sync_env({}, "http://localhost:4000", "<API_KEY>", get=boom, os_name="posix")
+        result = copilot_model_sync_env(
+            {}, "http://localhost:4000", "<API_KEY>", get=boom, os_name="posix", run=_COPILOT_CURRENT
+        )
         assert isinstance(result, ModelSyncSkipped)
         assert "refused" in result.reason
 
@@ -1465,6 +1685,114 @@ class TestCodexModelSync:
         entry = self._entries(tmp_path)["gpt-5.5"]
         assert (entry["display_name"], entry["service_tiers"]) == expected
 
+    @staticmethod
+    def _served_in_order(*slugs: str) -> _FakeResponse:
+        return _FakeResponse(
+            200,
+            {
+                "models": [
+                    {"slug": slug, "display_name": slug, "priority": priority, "visibility": "list"}
+                    for priority, slug in enumerate(slugs)
+                ]
+            },
+        )
+
+    def _written_order(self, codex_home: Path) -> tuple[tuple[str, int], ...]:
+        written: Final = json.loads((codex_home / "litellm-models.json").read_text())["models"]
+        return tuple((model["slug"], model["priority"]) for model in written)
+
+    def test_a_configured_codex_priority_takes_the_order_the_proxy_serves_this_key(self, tmp_path: Path) -> None:
+        names: Final = ("first", "second", "prioritized-last")
+        self._sync(
+            self._listing(*(self._row(name) for name in names)),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("first"),
+                self._deployment("second"),
+                self._deployment("prioritized-last", codex_priority=0),
+            ),
+            served=self._served_in_order("prioritized-last", "first", "second"),
+        )
+
+        assert self._written_order(tmp_path) == (("prioritized-last", 0), ("first", 1), ("second", 2))
+
+    def test_a_key_alias_keeps_the_place_the_proxy_gives_it_once_a_priority_is_set(self, tmp_path: Path) -> None:
+        self._sync(
+            self._listing(*(self._row(name) for name in ("gpt-6.1-sol", "review-bot", "in-house-coder", "my-fast"))),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("gpt-6.1-sol"),
+                self._deployment("review-bot", codex_priority=1),
+                self._deployment("in-house-coder", codex_priority=0),
+            ),
+            served=self._served_in_order("in-house-coder", "my-fast", "review-bot", "gpt-6.1-sol"),
+        )
+
+        assert self._written_order(tmp_path) == (
+            ("in-house-coder", 0),
+            ("my-fast", 1),
+            ("review-bot", 2),
+            ("gpt-6.1-sol", 3),
+        )
+
+    def test_an_alias_whose_prioritized_target_the_key_cannot_see_keeps_the_place_the_proxy_gives_it(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("team-fast")),
+            tmp_path,
+            model_info=self._deployments(self._deployment("plain")),
+            served=self._served_in_order("team-fast", "plain"),
+        )
+
+        assert self._written_order(tmp_path) == (("team-fast", 0), ("plain", 1))
+
+    def test_a_priority_only_a_paused_deployment_sets_keeps_listing_order_for_models_the_proxy_left_out(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("cut"), self._row("paused-pri")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"),
+                self._deployment("cut"),
+                self._deployment("paused-pri", codex_priority=0, blocked=True),
+            ),
+            served=self._served_in_order("plain", "paused-pri"),
+        )
+
+        assert self._written_order(tmp_path) == (("plain", 0), ("cut", 1), ("paused-pri", 2))
+
+    def test_a_served_name_the_listing_lacks_does_not_reorder_the_catalog_when_no_priority_is_set(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("cut"), self._row("named")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"), self._deployment("cut"), self._deployment("named", display_name="Named")
+            ),
+            served=self._served_in_order("all-proxy-models", "plain", "named"),
+        )
+
+        assert self._written_order(tmp_path) == (("plain", 0), ("cut", 1), ("named", 2))
+
+    def test_a_teams_copy_with_a_priority_orders_the_catalog_the_proxy_serves_that_team(self, tmp_path: Path) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("coder")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"),
+                self._deployment("coder"),
+                self._deployment(
+                    "model_name_team-1_d1", team_id="team-1", team_public_model_name="coder", codex_priority=-10
+                ),
+            ),
+            served=self._served_in_order("coder", "plain"),
+        )
+
+        assert self._written_order(tmp_path) == (("coder", 0), ("plain", 1))
+
     @pytest.mark.parametrize(
         "configured",
         [{"display_name": "Configured"}, {}],
@@ -1597,7 +1925,7 @@ class TestCodexModelSync:
                 _FakeResponse(500),
                 None,
                 [
-                    "litellm: Codex keeps its own display names and service tiers: "
+                    "litellm: Codex keeps its own display names, service tiers and model order: "
                     "http://localhost:4000/v1/models?client_version=0.165.0 served no Codex catalog"
                 ],
             ),
@@ -1605,7 +1933,10 @@ class TestCodexModelSync:
                 {"display_name": "Configured"},
                 None,
                 _FakeRun(version=None),
-                ["litellm: Codex keeps its own display names and service tiers: `codex --version` printed no version"],
+                [
+                    "litellm: Codex keeps its own display names, service tiers and model order: "
+                    "`codex --version` printed no version"
+                ],
             ),
         ],
         ids=["nothing_configured", "served_catalog_fails", "codex_version_unreadable"],
@@ -2005,6 +2336,26 @@ class TestRunAgent:
         assert calls["env"]["OPENAI_API_KEY"] == "sk-key"
         assert "model_catalog_json" not in json.dumps(calls["env"])
 
+    def test_a_model_list_too_large_to_pass_on_launches_with_the_config_it_started_with(self):
+        launches = []
+
+        def launcher(path, args, env):
+            launches.append(env.get("OPENCODE_CONFIG_CONTENT"))
+            if len(launches) == 1:
+                raise OSError(errno.E2BIG, "Argument list too long")
+
+        run_agent(
+            "http://localhost:4000",
+            "sk-key",
+            ["opencode"],
+            base_env={"OPENCODE_CONFIG_CONTENT": '{"skills":{}}'},
+            sync_models=lambda *a: {"OPENCODE_CONFIG_CONTENT": '{"skills":{},"provider":{}}'},
+            which=lambda name: "/usr/local/bin/opencode",
+            verify=lambda *a: None,
+            launcher=launcher,
+        )
+        assert launches == ['{"skills":{},"provider":{}}', '{"skills":{}}']
+
     def test_synced_model_config_reaches_the_agent_alongside_profile_env(self):
         calls = {}
         run_agent(
@@ -2031,7 +2382,14 @@ class TestRunAgent:
             ["copilot", "--model", "proxy-model", "-p", "hi"],
             base_env={"COPILOT_HOME": str(tmp_path), "COPILOT_PROVIDERS_CONFIG": "/home/me/providers.json"},
             sync_models=lambda binary, env, base_url, api_key, skip_verify, args: agent_model_sync_env(
-                binary, env, base_url, api_key, skip_verify, args, get=lambda *a, **k: _FakeResponse(200, listing)
+                binary,
+                env,
+                base_url,
+                api_key,
+                skip_verify,
+                args,
+                get=lambda *a, **k: _FakeResponse(200, listing),
+                run=_COPILOT_CURRENT,
             ),
             which=lambda name: "/usr/local/bin/copilot",
             verify=lambda *a: None,

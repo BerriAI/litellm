@@ -5,8 +5,10 @@ wrote thinking after text goes back with the thinking moved ahead of the text.
 """
 
 import asyncio
+import json
 from typing import Final
 
+import httpx
 import pytest
 
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -15,6 +17,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
+from litellm.types.utils import ModelResponse
 
 MODEL: Final = "us.anthropic.claude-opus-5-6"
 TOOL_CALLS: Final[list[dict[str, object]]] = [
@@ -103,11 +106,52 @@ def test_request_keeps_thinking_after_the_text_of_an_earlier_assistant_message(u
 
 
 @pytest.mark.parametrize("use_async", [False, True])
+def test_request_keeps_thinking_after_earlier_text_when_a_front_proxy_forwarded_its_position(use_async: bool):
+    """A front LiteLLM proxy moves ``text_offset`` off the block into ``thinking_text_offsets``."""
+    content: Final = _assistant_content(
+        {
+            "content": "Answer",
+            "thinking_blocks": [_thinking("t1", "s1")],
+            "provider_specific_fields": {"thinking_text_offsets": [0]},
+        },
+        use_async,
+        earlier_text="Plan",
+    )
+    assert content == [{"text": "Plan"}, _reasoning("t1", "s1"), {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
 def test_request_sends_thinking_first_when_an_unrelated_assistant_message_comes_before_it(use_async: bool):
     content: Final = _assistant_content(
         {"content": "Answer", "thinking_blocks": [_thinking("t0", "s0")]}, use_async, earlier_text="Sure, on it."
     )
     assert content == [_reasoning("t0", "s0"), {"text": "Sure, on it."}, {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_sends_list_content_thinking_first_when_an_unrelated_assistant_message_comes_before_it(
+    use_async: bool,
+):
+    content: Final = _assistant_content(
+        {"content": [_thinking("t0", "s0"), {"type": "text", "text": "Answer"}]}, use_async, earlier_text="Sure, on it."
+    )
+    assert content == [_reasoning("t0", "s0"), {"text": "Sure, on it."}, {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_keeps_a_cache_point_on_the_text_written_before_thinking(use_async: bool):
+    """Bedrock answers 400 "Cache point cannot be inserted after reasoning block" otherwise."""
+    content: Final = _assistant_content(
+        {
+            "content": [
+                {"type": "text", "text": "Plan", "cache_control": {"type": "ephemeral"}},
+                _thinking("t1", "s1"),
+            ]
+        },
+        use_async,
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    )
+    assert content == [{"text": "Plan"}, {"cachePoint": {"type": "default"}}, _reasoning("t1", "s1")]
 
 
 @pytest.mark.parametrize("use_async", [False, True])
@@ -168,3 +212,53 @@ def test_stream_marks_first_fragment_of_thinking_written_after_text():
         for block in decoder.converse_chunk_parser(event).choices[0].delta.get("thinking_blocks") or ()
     ]
     assert offsets == [None, None, 4, None, 10]
+
+
+def test_json_answer_drops_offsets_measured_on_the_text_it_replaced():
+    answer: Final = {"answer": "Linz", "confidence": "low"}
+    response_json: Final = {
+        "metrics": {"latencyMs": 100},
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    _reasoning("t0", "s0"),
+                    {"text": "My plan"},
+                    _reasoning("t1", "s1"),
+                    {"toolUse": {"toolUseId": "tooluse_001", "name": "json_tool_call", "input": answer}},
+                ],
+            }
+        },
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 50, "outputTokens": 20, "totalTokens": 70},
+    }
+    message: Final = (
+        AmazonConverseConfig()
+        ._transform_response(
+            model=MODEL,
+            response=httpx.Response(200, json=response_json),
+            model_response=ModelResponse(),
+            stream=False,
+            logging_obj=None,
+            optional_params={
+                "json_mode": True,
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "json_tool_call",
+                            "parameters": {"type": "object", "additionalProperties": True, "properties": {}},
+                        },
+                    }
+                ],
+            },
+            api_key=None,
+            data={},
+            messages=[],
+            encoding=None,
+        )
+        .choices[0]
+        .message
+    )
+    assert json.loads(message.content) == answer
+    assert message.thinking_blocks == [_thinking("t0", "s0"), _thinking("t1", "s1")]
