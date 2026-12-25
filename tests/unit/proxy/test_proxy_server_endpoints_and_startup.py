@@ -15311,6 +15311,34 @@ async def test_config_field_update_rejects_mock_testing_flag():
     assert exc_info.value.status_code == 400
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "allowed_routes",
+    [["/v1/chat/completions", None], ["/v1/chat/completions", 5]],
+    ids=["null_entry", "number_entry"],
+)
+async def test_config_field_update_rejects_allowed_routes_with_a_non_string_entry(allowed_routes: list[object]) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import ConfigFieldUpdate
+    from litellm.proxy.proxy_server import update_config_general_settings
+
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-test")
+
+    with patch.object(proxy_server_module, "prisma_client", MagicMock()):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_config_general_settings(
+                data=ConfigFieldUpdate(
+                    field_name="allowed_routes", field_value=allowed_routes, config_type="general_settings"
+                ),
+                user_api_key_dict=admin,
+            )
+
+    assert exc_info.value.status_code == 400
+    assert "Invalid type of field value" in str(exc_info.value.detail)
+
+
 def test_config_update_body_drops_mock_testing_flag():
     """``/config/update`` parses its body as ``ConfigYAML``, whose
     ``general_settings`` is a ``ConfigGeneralSettings``. Undeclared keys are

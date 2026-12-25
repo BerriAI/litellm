@@ -3076,7 +3076,9 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         ge=1,
         description="How long a blocked source address, or source address and username, stays blocked. Every attempt from a blocked key, right or wrong, is refused with 429 before the password is checked; the block is not extended by refused attempts. Set under `general_settings` in config.yaml. Defaults to 300",
     )
-    allowed_routes: list | None = Field(None, description="Proxy API Endpoints you want users to be able to access")
+    allowed_routes: list[str] | None = Field(
+        None, description="Proxy API Endpoints you want users to be able to access"
+    )
     allowed_client_side_s3_buckets: tuple[str, ...] | None = Field(
         None,
         description="S3 bucket names a client may send as `s3_bucket_name` or `s3_output_bucket_name` in a request body, e.g. on /v1/batches, and the buckets of the s3:// image and file URLs a non-admin key sends. Any other bucket is rejected unless client-side credentials are allowed",

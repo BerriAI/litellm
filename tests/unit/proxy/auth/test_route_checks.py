@@ -3317,7 +3317,7 @@ def test_route_in_additional_public_routes_warns_once_about_a_malformed_value(
 
     warnings: Final = [record for record in caplog.records if repr(malformed) in record.getMessage()]
     assert len(warnings) == 1
-    assert "must be a list of route strings" in warnings[0].getMessage()
+    assert "general_settings.public_routes must be a list of strings" in warnings[0].getMessage()
 
 
 @pytest.mark.parametrize("general_settings", [{}, {"public_routes": None}, {"public_routes": ["/models*"]}])
