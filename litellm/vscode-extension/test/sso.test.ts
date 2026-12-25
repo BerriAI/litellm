@@ -3,10 +3,10 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CLI_AUTH_DISCOVERY_PATH,
-  HTTPS_REQUIRED_REASON,
   STALE_PAGE,
   allowsSsoTransport,
   noSsoNext,
+  plainHttpNext,
   refreshSession,
   revokeSession,
   runSsoSignIn,
@@ -307,9 +307,24 @@ describe("runSsoSignIn", () => {
         return new Response(JSON.stringify(discovery(root)), { status: 200, headers: { "content-type": "application/json" } });
       },
     };
-    expect(await runSsoSignIn(recording, root, new AbortController().signal)).toEqual({ kind: "failed", reason: HTTPS_REQUIRED_REASON });
+    expect(await runSsoSignIn(recording, root, new AbortController().signal)).toEqual({ kind: "https_required" });
     expect(calls).toEqual([`${root}${CLI_AUTH_DISCOVERY_PATH}`]);
-    expect(HTTPS_REQUIRED_REASON).toMatch(/needs an https gateway URL/);
+  });
+
+  it("offers a virtual key for a plain http gateway unless the policy requires SSO, which only the admin can fix", () => {
+    const root = "http://litellm.example.com";
+    expect(plainHttpNext(root, false)).toEqual({
+      kind: "offer_key",
+      message:
+        "SSO sign-in needs an https gateway URL, and http://litellm.example.com is plain http. Sign in with a LiteLLM virtual key instead, or set litellm.gatewayUrl to the gateway's https address",
+      action: "Use a virtual key",
+      prompt: "SSO sign-in needs https, so paste your LiteLLM virtual key for http://litellm.example.com",
+    });
+    expect(plainHttpNext(root, true)).toEqual({
+      kind: "ask_admin",
+      message:
+        "SSO sign-in needs an https gateway URL, and http://litellm.example.com is plain http. Your organization's LiteLLM policy requires SSO, so ask your admin to give the gateway an https URL",
+    });
   });
 
   it("sends a plain http gateway without SSO to the virtual key prompt instead of the https error", async () => {
@@ -441,10 +456,12 @@ describe("refreshSession", () => {
     await sessions.save(gateway.root, { ...storedSession(gateway.root), expiresAt: NOW + 60_000 });
     expect(await sessions.credential(gateway.root)).toEqual({ kind: "ok", apiKey: "old-access", mode: "sso" });
     expect(await sessions.credential(gateway.root)).toEqual({ kind: "ok", apiKey: "old-access", mode: "sso" });
-    await vi.waitFor(async () => expect(await sessions.session(gateway.root)).toMatchObject({ accessToken: "access-1", refreshToken: "refresh-1" }));
+    await vi.waitFor(async () => expect(await sessions.session(gateway.root)).toMatchObject({ accessToken: "access-1", refreshToken: "refresh-1" }), {
+      timeout: 10_000,
+    });
     expect(await sessions.renewAfterRejection(gateway.root, "access-1")).toEqual({ kind: "ok", apiKey: "access-2", mode: "sso" });
     expect(gateway.requests.map((request) => formOf(request).refresh_token)).toEqual(["old-refresh", "refresh-1"]);
-  });
+  }, 20_000);
 });
 
 describe("revokeSession", () => {

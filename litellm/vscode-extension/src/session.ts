@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isRecord, optionalNumber, optionalString, parseJson } from "./http";
 import type { Logger } from "./ids";
 import type { RefreshResult, SettledRefresh, SsoSession } from "./sso";
@@ -56,7 +57,14 @@ export const ROTATION_GRACE_MS = 3000;
 export const ROTATION_POLL_MS = 250;
 export const SESSION_KEY_PREFIX = "litellm.session:";
 
+export const NO_COPILOT_SEAT_KEY_PREFIX = "litellm.noCopilotSeat:";
+
 export const sessionKey = (root: string): string => `${SESSION_KEY_PREFIX}${root}`;
+
+const noCopilotSeatKey = (root: string): string => `${NO_COPILOT_SEAT_KEY_PREFIX}${root}`;
+
+const seatOwner = (session: StoredSession): string =>
+  session.kind === "key" ? `key ${createHash("sha256").update(session.apiKey).digest("hex")}` : `sso ${session.userId ?? session.clientId}`;
 
 const SIGNED_OUT: CredentialLookup = { kind: "signed_out" };
 
@@ -173,6 +181,22 @@ export class SessionManager implements SessionAccess {
       void this.deps.tokens.revoke(previous);
     }
     this.deps.onDidChange("signed_in");
+  }
+
+  async noCopilotSeat(root: string): Promise<boolean> {
+    const session = await this.session(root);
+    return session !== undefined && (await this.deps.secrets.get(noCopilotSeatKey(root))) === seatOwner(session);
+  }
+
+  async rememberNoCopilotSeat(root: string): Promise<void> {
+    const session = await this.session(root);
+    if (session !== undefined) {
+      await this.deps.secrets.store(noCopilotSeatKey(root), seatOwner(session));
+    }
+  }
+
+  async forgetNoCopilotSeat(root: string): Promise<void> {
+    await this.deps.secrets.delete(noCopilotSeatKey(root));
   }
 
   async signOut(root: string): Promise<void> {

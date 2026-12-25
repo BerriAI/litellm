@@ -19,7 +19,7 @@ import type { LiteLLMChatProvider } from "./provider";
 import { pickModel, retryGateway, type RecoveryDeps } from "./recovery";
 import type { SessionManager } from "./session";
 import type { SettingsState } from "./settings";
-import { SIGN_IN_TIMEOUT_MS, noSsoNext, runSsoSignIn, type SignInResult } from "./sso";
+import { SIGN_IN_TIMEOUT_MS, noSsoNext, plainHttpNext, runSsoSignIn, type SignInResult } from "./sso";
 import type { StatusController } from "./status";
 
 export interface CommandDeps {
@@ -81,7 +81,7 @@ const runSso = (deps: CommandDeps, root: string): Thenable<SignInResult> =>
   });
 
 const offerCopilotSeat = async (deps: CommandDeps): Promise<void> => {
-  if (!deps.settings.current().connectCopilotSeat) {
+  if (!deps.settings.current().connectCopilotSeat || deps.status.accountContext().noCopilotSeat) {
     return;
   }
   const connections = (await deps.status.seatConnections()) ?? [];
@@ -110,6 +110,20 @@ const signInWithoutSso = async (deps: CommandDeps, root: string): Promise<boolea
   }
 };
 
+const signInOverPlainHttp = async (deps: CommandDeps, root: string): Promise<boolean> => {
+  const next = plainHttpNext(root, deps.settings.current().requiredSignIn === "sso");
+  deps.log.warn(next.message);
+  switch (next.kind) {
+    case "ask_admin":
+      void vscode.window.showErrorMessage(next.message);
+      return false;
+    case "offer_key": {
+      const picked = await vscode.window.showErrorMessage(next.message, next.action);
+      return picked === next.action ? signInWithKey(deps, root, next.prompt) : false;
+    }
+  }
+};
+
 const signInWithSso = async (deps: CommandDeps, root: string): Promise<boolean> => {
   const result = await runSso(deps, root);
   switch (result.kind) {
@@ -117,6 +131,8 @@ const signInWithSso = async (deps: CommandDeps, root: string): Promise<boolean> 
       return false;
     case "no_sso":
       return signInWithoutSso(deps, root);
+    case "https_required":
+      return signInOverPlainHttp(deps, root);
     case "failed": {
       deps.log.error(`SSO sign-in to ${root} failed: ${result.reason}`);
       const picked = await vscode.window.showErrorMessage(`LiteLLM sign-in failed: ${result.reason}`, "Try again");
@@ -257,6 +273,7 @@ const runSeatFlow = async (deps: CommandDeps, title: string, flow: SeatFlow): Pr
     void vscode.window.showInformationMessage("Your GitHub Copilot seat is already being connected. Finish the step on GitHub's device page");
     return;
   }
+  await deps.status.recordSeatResult(root, guarded.value);
   await deps.status.refresh({ budget: "reuse", seat: "now" });
   await reportSeat(deps, guarded.value, root);
 };

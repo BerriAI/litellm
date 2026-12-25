@@ -20,6 +20,7 @@ import {
 } from "../src/provider";
 import { effectiveSettings, loadPolicy, parsePowerShellPolicy, signInModeRefusal } from "../src/policy";
 import { SessionManager, type CredentialLookup, type SecretStore, type SessionAccess, type StoredSession } from "../src/session";
+import { StatusController } from "../src/status";
 import { CancellationTokenSource, LanguageModelTextPart, LanguageModelToolCallPart } from "./vscode-mock";
 
 interface StreamRequest {
@@ -204,7 +205,7 @@ const harness = (overrides: Partial<ProviderDeps> & { readonly connection?: () =
     sessions: new FakeSessions(undefined),
     connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
     notifier: { error: (notice) => errors.push(notice), warning: (notice) => warnings.push(notice) },
-    account: () => ({ teamName: "Payments Platform", budgetResets: { user: "2027-01-01T00:00:00Z", team: "2027-02-01T00:00:00Z" } }),
+    account: () => ({ teamName: "Payments Platform", budgetResets: { user: "2027-01-01T00:00:00Z", team: "2027-02-01T00:00:00Z" }, noCopilotSeat: false }),
     onRequestFinished: (summary) => finished.push(summary),
     copilotApi: fakeCopilot([]).api,
     onDidChangeInputs: inputs.subscribe,
@@ -479,7 +480,7 @@ describe("provideLanguageModelChatResponse", () => {
     const { provider, finished } = harness({
       gateway: client,
       sessions: new FakeSessions("sso"),
-      account: () => ({ teamName: "Payments Platform", budgetResets: { team: "2027-01-01T00:00:00Z" } }),
+      account: () => ({ teamName: "Payments Platform", budgetResets: { team: "2027-01-01T00:00:00Z" }, noCopilotSeat: false }),
     });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(/^You have used \$0\.09 of \$0\.0010 on your personal budget$/);
     expect(finished.map((summary) => summary.blockedBy)).toEqual(["user"]);
@@ -960,7 +961,7 @@ describe("a mid-chat rejection with the real session store", () => {
       sessions,
       connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
       notifier: { error: (notice) => errors.push(notice), warning: () => undefined },
-      account: () => ({ teamName: undefined, budgetResets: {} }),
+      account: () => ({ teamName: undefined, budgetResets: {}, noCopilotSeat: false }),
       onRequestFinished: () => undefined,
       copilotApi: fakeCopilot([]).api,
       onDidChangeInputs: inputs.subscribe,
@@ -1465,5 +1466,57 @@ describe("responses-mode model groups", () => {
     const handAdded = await provider.provideLanguageModelChatInformation(prepare({ baseUrl: gateway.baseUrl, apiKey: gateway.apiKey }), token());
     expect(session.map((listed) => listed.id)).toEqual(["gpt-5.6", "copilot-gpt-6.3-astra"]);
     expect(handAdded.map((listed) => listed.id)).toEqual(["gpt-5.6"]);
+  });
+});
+
+describe("a GitHub account with no Copilot seat", () => {
+  const notConnected = (): APIError =>
+    gatewayError(401, "authentication_error", "User 'u' (the owner of this key) has not connected GitHub Copilot for 'copilot-seat'.");
+
+  const sessionsOver = (secrets: MemorySecrets): SessionManager =>
+    new SessionManager({
+      secrets,
+      tokens: { refresh: async () => ({ kind: "invalid_grant" }), revoke: async () => undefined },
+      now: () => 0,
+      sleep: async () => undefined,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onDidChange: () => undefined,
+      signInRefusal: () => undefined,
+    });
+
+  const statusOver = (sessions: SessionManager): StatusController =>
+    new StatusController({
+      fetch: async () => new Response('{"detail":"Not Found"}', { status: 404 }),
+      settings: { current: () => effectiveSettings({ kind: "absent" }, { gatewayUrl: SESSION_ROOT, signIn: "key", connectCopilotSeat: true }, "/p") },
+      sessions,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onSignedIn: () => undefined,
+      now: () => 0,
+      schedule: () => ({ cancel: () => undefined }),
+    });
+
+  it("stops offering Connect after a no-seat answer, still knows after a reload, and offers Connect again once a seat connects", async () => {
+    const secrets = new MemorySecrets();
+    const sessions = sessionsOver(secrets);
+    await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "seatless-virtual-key" });
+    const status = statusOver(sessions);
+    await status.refresh();
+    const { provider, errors } = harness({ gateway: fakeGateway(modelGroups, notConnected), sessions, account: () => status.accountContext() });
+    await expect(collect(provider, copilotModel()).run).rejects.toThrow("copilot-gpt-5 runs on a GitHub Copilot seat that is not connected");
+    await status.recordSeatResult(SESSION_ROOT, { kind: "finished", credentialName: "copilot-seat", outcome: { kind: "no_copilot_seat" } });
+    await expect(collect(provider, copilotModel()).run).rejects.toThrow("your GitHub account has no Copilot seat");
+    expect(errors.map((notice) => notice.action)).toEqual([
+      { label: "Connect Copilot seat", command: Commands.connectCopilotSeat },
+      { label: "Pick another model", command: Commands.pickModel },
+    ]);
+    const reloaded = statusOver(sessionsOver(secrets));
+    await reloaded.refresh();
+    expect(reloaded.accountContext().noCopilotSeat).toBe(true);
+    await status.recordSeatResult(SESSION_ROOT, { kind: "finished", credentialName: "copilot-seat", outcome: { kind: "connected", githubLogin: "priya" } });
+    await expect(collect(provider, copilotModel()).run).rejects.toThrow("copilot-gpt-5 runs on a GitHub Copilot seat that is not connected");
+    await reloaded.refresh();
+    expect(reloaded.accountContext().noCopilotSeat).toBe(false);
+    status.dispose();
+    reloaded.dispose();
   });
 });

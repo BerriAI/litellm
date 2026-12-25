@@ -59,6 +59,7 @@ export interface FailureContext {
   readonly gateway: string;
   readonly teamName: string | undefined;
   readonly budgetResets: BudgetResets;
+  readonly noCopilotSeat: boolean;
 }
 
 const NOT_CONNECTED = /has not connected GitHub Copilot for '([^']*)'/;
@@ -278,6 +279,10 @@ export const wrongSignInNotice = (message: string): FailureNotice => ({ message,
 
 const CONNECT_ACTION: FixAction = { label: "Connect Copilot seat", command: Commands.connectCopilotSeat };
 
+const PICK_ANOTHER_MODEL: FixAction = { label: "Pick another model", command: Commands.pickModel };
+
+const NO_SEAT_NEXT = "Pick another model, or run LiteLLM: Connect GitHub Copilot Seat to try a different GitHub account";
+
 const reconnectAction = (credential: string): FixAction => ({
   label: "Reconnect Copilot seat",
   command: Commands.reconnectCopilotSeat,
@@ -294,10 +299,15 @@ export const describeFailure = (failure: GatewayFailure, context: FailureContext
             message: `${context.model} runs on a GitHub Copilot seat that GitHub no longer accepts`,
             action: reconnectAction(failure.credential),
           }
-        : {
-            message: `${context.model} runs on a GitHub Copilot seat that is not connected`,
-            action: CONNECT_ACTION,
-          };
+        : context.noCopilotSeat
+          ? {
+              message: `${context.model} runs on a GitHub Copilot seat, and your GitHub account has no Copilot seat. ${NO_SEAT_NEXT}`,
+              action: PICK_ANOTHER_MODEL,
+            }
+          : {
+              message: `${context.model} runs on a GitHub Copilot seat that is not connected`,
+              action: CONNECT_ACTION,
+            };
     case "budget_exceeded":
       return {
         message: budgetMessage(failure, context),
@@ -332,13 +342,20 @@ export const copilotProblemAmong = (messages: readonly string[]): CopilotProblem
 export const copilotFallbackIn = (header: string | undefined): CopilotProblem | undefined =>
   header === undefined ? undefined : copilotProblemAmong(fallbackMessages(header));
 
-export const fallbackWarning = (model: string, problem: CopilotProblem | undefined): FailureNotice =>
-  problem?.rejected === true
+export const fallbackWarning = (model: string, problem: CopilotProblem | undefined, noCopilotSeat: boolean): FailureNotice => {
+  if (problem?.rejected === true) {
+    return {
+      message: `This answer came from a fallback model, not ${model}, because GitHub no longer accepts your GitHub Copilot seat`,
+      action: reconnectAction(problem.credential),
+    };
+  }
+  return noCopilotSeat
     ? {
-        message: `This answer came from a fallback model, not ${model}, because GitHub no longer accepts your GitHub Copilot seat`,
-        action: reconnectAction(problem.credential),
+        message: `This answer came from a fallback model, not ${model}, because your GitHub account has no Copilot seat. ${NO_SEAT_NEXT}`,
+        action: PICK_ANOTHER_MODEL,
       }
     : {
         message: `This answer came from a fallback model, not ${model}, because your GitHub Copilot seat is not connected`,
         action: CONNECT_ACTION,
       };
+};

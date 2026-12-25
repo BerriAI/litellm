@@ -26,6 +26,7 @@ const context: FailureContext = {
   gateway: "https://litellm.example.com",
   teamName: "Payments Platform",
   budgetResets: { user: "2027-01-01T00:00:00Z" },
+  noCopilotSeat: false,
 };
 
 describe("classifyHttpFailure", () => {
@@ -229,12 +230,27 @@ describe("a Copilot seat GitHub stopped accepting", () => {
     const header = JSON.stringify([{ message: REJECTED, type: "authentication_error", code: "401" }]);
     const problem = copilotFallbackIn(header);
     expect(problem).toEqual({ credential: "copilot-seat", rejected: true });
-    expect(fallbackWarning("copilot-gpt-5", problem).action).toEqual({
+    expect(fallbackWarning("copilot-gpt-5", problem, true).action).toEqual({
       label: "Reconnect Copilot seat",
       command: Commands.reconnectCopilotSeat,
       args: ["copilot-seat"],
     });
-    expect(fallbackWarning("copilot-gpt-5", undefined).action).toEqual({ label: "Connect Copilot seat", command: Commands.connectCopilotSeat });
+    expect(fallbackWarning("copilot-gpt-5", undefined, false).action).toEqual({ label: "Connect Copilot seat", command: Commands.connectCopilotSeat });
+  });
+
+  it("offers another model instead of Connect once the GitHub account is known to have no Copilot seat", () => {
+    const noSeat: FailureContext = { ...context, model: "copilot-gpt-5", noCopilotSeat: true };
+    const pickAnother = { label: "Pick another model", command: Commands.pickModel };
+    expect(describeFailure(classifyHttpFailure(401, envelope(NOT_CONNECTED, "authentication_error", 401)), noSeat)).toEqual({
+      message:
+        "copilot-gpt-5 runs on a GitHub Copilot seat, and your GitHub account has no Copilot seat. Pick another model, or run LiteLLM: Connect GitHub Copilot Seat to try a different GitHub account",
+      action: pickAnother,
+    });
+    expect(fallbackWarning("copilot-gpt-5", undefined, true)).toEqual({
+      message:
+        "This answer came from a fallback model, not copilot-gpt-5, because your GitHub account has no Copilot seat. Pick another model, or run LiteLLM: Connect GitHub Copilot Seat to try a different GitHub account",
+      action: pickAnother,
+    });
   });
 });
 

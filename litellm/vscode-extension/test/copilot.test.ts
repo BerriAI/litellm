@@ -300,7 +300,7 @@ describe("createCopilotApi", () => {
     expect(calls).toEqual([]);
     const failure = { kind: "wrong_sign_in", message: refusal };
     expect(results).toEqual(results.map(() => ({ kind: "failed", failure, status: undefined })));
-    const notice = describeFailure({ kind: "wrong_sign_in", message: refusal }, { model: "This model", gateway: root, teamName: undefined, budgetResets: {} });
+    const notice = describeFailure({ kind: "wrong_sign_in", message: refusal }, { model: "This model", gateway: root, teamName: undefined, budgetResets: {}, noCopilotSeat: false });
     expect(notice).toEqual({ message: refusal, action: { label: "Sign in", command: Commands.signIn } });
   });
 });

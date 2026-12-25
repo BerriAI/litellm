@@ -58,6 +58,19 @@ export type SeatResult =
 
 export type SeatPrompt = (flow: StartedFlow) => Promise<void>;
 
+export type SeatAnswer = "no_seat" | "has_seat" | undefined;
+
+export const seatAnswer = (result: SeatResult): SeatAnswer => {
+  switch (result.kind) {
+    case "none_needed":
+      return result.connectedAs.length > 0 ? "has_seat" : undefined;
+    case "failed":
+      return undefined;
+    case "finished":
+      return result.outcome.kind === "no_copilot_seat" ? "no_seat" : result.outcome.kind === "connected" ? "has_seat" : undefined;
+  }
+};
+
 export const SYSTEM_CLOCK: PollClock = {
   now: () => Date.now(),
   sleep: (milliseconds, signal) =>

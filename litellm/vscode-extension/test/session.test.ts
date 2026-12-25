@@ -5,6 +5,7 @@ import {
   SessionManager,
   callWithSession,
   parseStoredSession,
+  NO_COPILOT_SEAT_KEY_PREFIX,
   sessionKey,
   type CredentialLookup,
   type SecretStore,
@@ -436,6 +437,34 @@ describe("a saved sign-in the policy does not allow", () => {
     expect(await manager.credential(ROOT)).toEqual({ kind: "wrong_sign_in", message: SSO_REQUIRED, apiKey: "sk-old" });
     await manager.save(ROOT, ssoSession());
     expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-1", mode: "sso" });
+  });
+});
+
+describe("a remembered answer that the GitHub account has no Copilot seat", () => {
+  it("belongs to the user signed in to that gateway, carries over to a new window, and is forgotten on request", async () => {
+    const secrets = new MemorySecrets();
+    const { manager } = harness(async (session) => rotated(session), secrets);
+    await manager.save(ROOT, ssoSession({ userId: "u-1" }));
+    expect(await manager.noCopilotSeat(ROOT)).toBe(false);
+    await manager.rememberNoCopilotSeat(ROOT);
+    expect(await harness(async (session) => rotated(session), secrets).manager.noCopilotSeat(ROOT)).toBe(true);
+    await manager.save(ROOT, ssoSession({ userId: "u-2", refreshToken: "refresh-u2" }));
+    expect(await manager.noCopilotSeat(ROOT)).toBe(false);
+    await manager.save(ROOT, ssoSession({ userId: "u-1", refreshToken: "refresh-again" }));
+    expect(await manager.noCopilotSeat(ROOT)).toBe(true);
+    await manager.forgetNoCopilotSeat(ROOT);
+    expect(await manager.noCopilotSeat(ROOT)).toBe(false);
+  });
+
+  it("tells virtual keys apart without storing the key itself", async () => {
+    const secrets = new MemorySecrets();
+    const { manager } = harness(async (session) => rotated(session), secrets);
+    await manager.save(ROOT, { kind: "key", apiKey: "first-virtual-key" });
+    await manager.rememberNoCopilotSeat(ROOT);
+    expect(await manager.noCopilotSeat(ROOT)).toBe(true);
+    expect(secrets.values.get(`${NO_COPILOT_SEAT_KEY_PREFIX}${ROOT}`)).not.toContain("first-virtual-key");
+    await manager.save(ROOT, { kind: "key", apiKey: "second-virtual-key" });
+    expect(await manager.noCopilotSeat(ROOT)).toBe(false);
   });
 });
 

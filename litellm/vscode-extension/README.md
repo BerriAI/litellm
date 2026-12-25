@@ -50,7 +50,7 @@ Without a policy file the same three user settings exist in VS Code's settings: 
 
 ## Sign-in
 
-With `sso`, `LiteLLM: Sign In` opens your gateway's sign-in page in the browser and gets the answer back on a local address on your own machine (`http://127.0.0.1`). The sign-in is kept in VS Code's secret storage and renewed in the background before it runs out, so a developer only signs in again after about two weeks without using VS Code, or when an admin revokes the session. `LiteLLM: Sign Out` revokes it on the gateway and forgets it. SSO sign-in needs an https gateway URL, and plain http is only accepted for a gateway on your own machine (`localhost`, `127.0.0.1`, or `::1`), so tokens never cross the network unencrypted. A plain http gateway that has no SSO goes straight to the virtual key prompt
+With `sso`, `LiteLLM: Sign In` opens your gateway's sign-in page in the browser and gets the answer back on a local address on your own machine (`http://127.0.0.1`). The sign-in is kept in VS Code's secret storage and renewed in the background before it runs out, so a developer only signs in again after about two weeks without using VS Code, or when an admin revokes the session. `LiteLLM: Sign Out` revokes it on the gateway and forgets it. SSO sign-in needs an https gateway URL, and plain http is only accepted for a gateway on your own machine (`localhost`, `127.0.0.1`, or `::1`), so tokens never cross the network unencrypted. A plain http gateway that has no SSO goes straight to the virtual key prompt. A plain http gateway that does have SSO says SSO needs https and offers Use a virtual key, unless the policy requires SSO, in which case it asks you to get your admin to give the gateway an https URL
 
 With `key`, `LiteLLM: Sign In` asks for a LiteLLM virtual key and keeps it in VS Code's secret storage
 
@@ -60,7 +60,7 @@ In Remote-SSH, WSL, and dev container windows the extension runs on the remote m
 
 ## GitHub Copilot seat
 
-Some gateway models run on each developer's own GitHub Copilot seat. `LiteLLM: Connect GitHub Copilot Seat` starts GitHub's device sign-in through the gateway, copies the code to your clipboard, opens GitHub's device page, and waits until you authorize. The step is done already when the gateway has no Copilot seat models. If the code expires or you decline, it says Not connected with a Try again button. If your GitHub account has no Copilot seat, the other gateway models still work
+Some gateway models run on each developer's own GitHub Copilot seat. `LiteLLM: Connect GitHub Copilot Seat` starts GitHub's device sign-in through the gateway, copies the code to your clipboard, opens GitHub's device page, and waits until you authorize. The step is done already when the gateway has no Copilot seat models. If the code expires or you decline, it says Not connected with a Try again button. If your GitHub account has no Copilot seat, the other gateway models still work, and the extension remembers that for your sign-in on that gateway. A chat on a seat model then says your GitHub account has no Copilot seat and offers Pick another model instead of Connect. Run `LiteLLM: Connect GitHub Copilot Seat` again to try a different GitHub account, and once a seat connects the extension forgets the earlier answer
 
 ## When a request fails
 
@@ -71,6 +71,7 @@ The chat keeps your conversation and shows what happened in plain words, and a n
 | SSO sign-in ended or was revoked | You were signed out of LiteLLM. Your chat is kept | Sign in again |
 | Virtual key blocked or revoked | Your LiteLLM key was rejected, with the gateway's reason | Sign in again |
 | Copilot seat not connected | The model runs on a GitHub Copilot seat that is not connected | Connect Copilot seat |
+| GitHub account has no Copilot seat | The model runs on a GitHub Copilot seat, and your GitHub account has none | Pick another model |
 | GitHub stopped accepting the seat | The model runs on a GitHub Copilot seat that GitHub no longer accepts | Reconnect Copilot seat |
 | Budget reached | You have used $X of $Y. Resets on the reset date | View my usage |
 | Model not allowed | Your team or key cannot use the model on this gateway | Pick a model |

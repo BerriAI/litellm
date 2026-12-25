@@ -34,7 +34,7 @@ export interface SsoSession extends TokenEndpoints {
 
 export type SsoResult<T> = { readonly kind: "ok"; readonly value: T } | { readonly kind: "failed"; readonly reason: string };
 
-export type SignInResult = SsoResult<SsoSession> | { readonly kind: "cancelled" } | { readonly kind: "no_sso" };
+export type SignInResult = SsoResult<SsoSession> | { readonly kind: "cancelled" } | { readonly kind: "no_sso" } | { readonly kind: "https_required" };
 
 export type Discovery = SsoResult<CliAuthContract> | { readonly kind: "no_sso" };
 
@@ -465,7 +465,24 @@ const awaitCallback = async (
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "[::1]", "localhost"]);
 
-export const HTTPS_REQUIRED_REASON = "SSO sign-in needs an https gateway URL. Set litellm.gatewayUrl to the gateway's https address";
+export type PlainHttpNext =
+  | { readonly kind: "offer_key"; readonly message: string; readonly action: string; readonly prompt: string }
+  | { readonly kind: "ask_admin"; readonly message: string };
+
+export const USE_VIRTUAL_KEY = "Use a virtual key";
+
+export const plainHttpNext = (root: string, ssoRequiredByPolicy: boolean): PlainHttpNext =>
+  ssoRequiredByPolicy
+    ? {
+        kind: "ask_admin",
+        message: `SSO sign-in needs an https gateway URL, and ${root} is plain http. Your organization's LiteLLM policy requires SSO, so ask your admin to give the gateway an https URL`,
+      }
+    : {
+        kind: "offer_key",
+        message: `SSO sign-in needs an https gateway URL, and ${root} is plain http. Sign in with a LiteLLM virtual key instead, or set litellm.gatewayUrl to the gateway's https address`,
+        action: USE_VIRTUAL_KEY,
+        prompt: `SSO sign-in needs https, so paste your LiteLLM virtual key for ${root}`,
+      };
 
 export const allowsSsoTransport = (root: string): boolean => {
   const url = new URL(root);
@@ -478,7 +495,7 @@ export const runSsoSignIn = async (deps: SsoDeps, root: string, cancel: AbortSig
     return contract;
   }
   if (!allowsSsoTransport(root)) {
-    return failed(HTTPS_REQUIRED_REASON);
+    return { kind: "https_required" };
   }
   const state = randomBytes(32).toString("base64url");
   const loopback = await startLoopback(state);

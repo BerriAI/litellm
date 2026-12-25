@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { budgetResetsOf, fetchAccount, statusBarText, tooltipLines, type AccountSnapshot, type LastRequest } from "./account";
 import type { NamedBudget } from "./failures";
 import type { ApiResult } from "./api";
-import { createCopilotApi, seatReady, type CopilotConnection } from "./copilot";
+import { createCopilotApi, seatAnswer, seatReady, type CopilotConnection, type SeatResult } from "./copilot";
 import { Commands, ContextKeys, type Logger } from "./ids";
 import { signInModeRefusal, type EffectiveSettings } from "./policy";
 import type { AccountContext, RequestSummary } from "./provider";
@@ -36,6 +36,9 @@ interface SeatRead {
 
 export interface StatusSessions extends SessionAccess {
   session(root: string): Promise<StoredSession | undefined>;
+  noCopilotSeat(root: string): Promise<boolean>;
+  rememberNoCopilotSeat(root: string): Promise<void>;
+  forgetNoCopilotSeat(root: string): Promise<void>;
 }
 
 export interface StatusDeps {
@@ -75,6 +78,7 @@ export class StatusController implements vscode.Disposable {
   private pendingBudget: Cancel | undefined;
   private renderedRoot: string | undefined;
   private blockedBy: NamedBudget | undefined;
+  private noCopilotSeat = false;
   private generation = 0;
 
   constructor(private readonly deps: StatusDeps) {
@@ -92,7 +96,22 @@ export class StatusController implements vscode.Disposable {
   }
 
   accountContext(): AccountContext {
-    return { teamName: this.account?.teamName, budgetResets: budgetResetsOf(this.account) };
+    return { teamName: this.account?.teamName, budgetResets: budgetResetsOf(this.account), noCopilotSeat: this.noCopilotSeat };
+  }
+
+  async recordSeatResult(root: string, result: SeatResult): Promise<void> {
+    switch (seatAnswer(result)) {
+      case "no_seat":
+        await this.deps.sessions.rememberNoCopilotSeat(root);
+        this.noCopilotSeat = true;
+        return;
+      case "has_seat":
+        await this.deps.sessions.forgetNoCopilotSeat(root);
+        this.noCopilotSeat = false;
+        return;
+      case undefined:
+        return;
+    }
   }
 
   async seatConnections(): Promise<readonly CopilotConnection[] | undefined> {
@@ -141,17 +160,20 @@ export class StatusController implements vscode.Disposable {
       this.account = undefined;
       this.budgetRead = undefined;
       this.seatRead = undefined;
+      this.noCopilotSeat = false;
       this.renderSignedOut();
       await setContext(ContextKeys.copilotSeatReady, false);
       return;
     }
-    const [account, connections] = await Promise.all([
+    const [account, connections, noCopilotSeat] = await Promise.all([
       this.budgetFor(identity, root, session, options.budget).result,
       this.seatFor(identity, root, options.seat).result,
+      this.deps.sessions.noCopilotSeat(root),
     ]);
     if (!current()) {
       return;
     }
+    this.noCopilotSeat = noCopilotSeat;
     if (account.kind === "ok") {
       this.account = account.value;
     } else {

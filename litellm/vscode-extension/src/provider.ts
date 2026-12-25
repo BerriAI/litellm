@@ -61,6 +61,7 @@ export interface LiteLLMModel extends vscode.LanguageModelChatInformation {
 export interface AccountContext {
   readonly teamName: string | undefined;
   readonly budgetResets: BudgetResets;
+  readonly noCopilotSeat: boolean;
 }
 
 export interface RequestSummary {
@@ -427,7 +428,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     const { stream } = opened;
     const headerProblem = copilotFallbackIn(stream.fallbackErrors);
     if (headerProblem !== undefined) {
-      this.deps.notifier.warning(fallbackWarning(model.id, headerProblem));
+      this.deps.notifier.warning(fallbackWarning(model.id, headerProblem, this.deps.account().noCopilotSeat));
     }
     const seatMissing =
       headerProblem === undefined && stream.attemptedFallbacks > 0 && model.providers.includes(GITHUB_COPILOT_PROVIDER)
@@ -450,7 +451,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     });
     const streamProblem = copilotProblemAmong(relayed.facts.fallbackErrors);
     if (headerProblem === undefined && !signal.aborted && (streamProblem !== undefined || (await seatMissing))) {
-      this.deps.notifier.warning(fallbackWarning(model.id, streamProblem));
+      this.deps.notifier.warning(fallbackWarning(model.id, streamProblem, this.deps.account().noCopilotSeat));
     }
     if (relayed.kind === "failed") {
       throw await this.thrownError(model, route, relayed.error, opened.credential);
