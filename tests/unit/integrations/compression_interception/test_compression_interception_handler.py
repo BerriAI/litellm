@@ -914,7 +914,17 @@ _KNOWN_WINDOW: Final = {"max_input_tokens": 1_000_000}
         ),
         ({"model": "openai/gpt-5.5", "model_info": _KNOWN_WINDOW}, False, False),
         ({"model": "gemini/gemini-3-pro", "model_info": _KNOWN_WINDOW}, False, False),
-        ({"model": "openai/my-company-finetune"}, True, True),
+        ({"model": "openai/my-company-finetune"}, False, False),
+        ({"model": "anthropic/claude-haiku-5-5", "model_info": {"supports_thinking_block_binding": True}}, False, False),
+        (
+            {
+                "model": "anthropic/claude-haiku-5-5",
+                "thinking": {"type": "disabled"},
+                "model_info": {"supports_thinking_block_binding": True},
+            },
+            True,
+            True,
+        ),
         ({"model": "anthropic/claude-haiku-5-5", "stream": True}, False, False),
         (
             {"model": "anthropic/claude-haiku-5-5", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 2048}},
@@ -946,6 +956,52 @@ async def test_a_streamed_request_reads_stubs_back_unless_its_model_thinks_by_de
 
     assert offers_retrieval is not thinks_by_default
     assert (sent_result != _WEATHER_REPORT) is not thinks_by_default
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("custom_deployment", "catalog_deployment"),
+    [
+        ({"model": "azure/my-gpt-prod", "model_info": {"base_model": "azure/gpt-5.5"}}, {"model": "azure/gpt-5.5"}),
+        (
+            {"model": "anthropic/house-model", "stream": True, "model_info": {"base_model": "claude-haiku-4-5"}},
+            {"model": "anthropic/claude-haiku-4-5", "stream": True},
+        ),
+    ],
+)
+async def test_a_custom_named_deployment_is_compressed_like_the_base_model_it_names(
+    monkeypatch: pytest.MonkeyPatch, custom_deployment: dict[str, object], catalog_deployment: dict[str, object]
+) -> None:
+    write_cost_map_field(monkeypatch, "azure/gpt-5.5", "max_input_tokens", 1_000_000)
+    write_cost_map_field(monkeypatch, "claude-haiku-4-5", "thinking_on_by_default", True)
+
+    catalog_outcome: Final = await _left_out_weather_result(catalog_deployment)
+
+    assert catalog_outcome == (_WEATHER_REPORT, False)
+    assert await _left_out_weather_result(custom_deployment) == catalog_outcome
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_request_on_an_unmapped_model_falls_back_to_stubs_once_it_could_overflow_a_typical_window() -> (
+    None
+):
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+    huge_report: Final = "Wind gusts reach 47 km/h from the north-northwest.\n" * 7000
+    session: Final = [
+        *_LONG_SESSION[:2],
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": huge_report}]},
+        *_LONG_SESSION[3:],
+    ]
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": "openai/my-company-finetune", "messages": session},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    sent_result: Final = _MESSAGES.validate_python(_MESSAGES.validate_python(sent["messages"])[2]["content"])[0]
+    assert sent_result["content"] != huge_report
+    assert any(tool.get("name") == "litellm_content_retrieve" for tool in _MESSAGES.validate_python(sent["tools"]))
 
 
 @pytest.mark.asyncio

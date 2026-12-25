@@ -100,6 +100,30 @@ def stub_tool_result_text(content: str, key: str) -> str:
     )
 
 
+NON_TEXT_REMOVED_NOTE: Final = "[An image, file, or other part of this message that was not text was removed.]"
+
+
+def _shortened_text(content: str, max_tokens: int) -> str:
+    # Rough conversion: 1 token ≈ 3 characters
+    target_chars: Final = max(100, max_tokens * 3)
+
+    if len(content) <= target_chars:
+        return content
+
+    lines: Final = content.split("\n")
+
+    # Estimate target line count from character budget
+    avg_line_len: Final = max(1, len(content) // max(1, len(lines)))
+    target_lines: Final = max(2, target_chars // avg_line_len)
+
+    if len(lines) <= target_lines:
+        return content
+
+    first_count: Final = (target_lines * 7) // 10
+    last_count: Final = target_lines - first_count
+    return "\n".join(lines[:first_count]) + f"\n{TRUNCATION_MARKER}\n" + "\n".join(lines[-last_count:])
+
+
 def truncate_message(message: dict, max_tokens: int) -> dict:
     """
     Truncate a message's content to approximately max_tokens by keeping
@@ -112,26 +136,11 @@ def truncate_message(message: dict, max_tokens: int) -> dict:
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
     """
-    content = message.get("content", "")
-    if isinstance(content, list):
-        content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    content: Final = message.get("content", "")
+    if not isinstance(content, list):
+        return {**message, "content": _shortened_text(content, max_tokens)}
 
-    # Rough conversion: 1 token ≈ 3 characters
-    target_chars: Final = max(100, max_tokens * 3)
-
-    if len(content) <= target_chars:
-        return {**message, "content": content}
-
-    lines: Final = content.split("\n")
-
-    # Estimate target line count from character budget
-    avg_line_len: Final = max(1, len(content) // max(1, len(lines)))
-    target_lines: Final = max(2, target_chars // avg_line_len)
-
-    if len(lines) <= target_lines:
-        return {**message, "content": content}
-
-    first_count: Final = (target_lines * 7) // 10
-    last_count: Final = target_lines - first_count
-    truncated: Final = "\n".join(lines[:first_count]) + f"\n{TRUNCATION_MARKER}\n" + "\n".join(lines[-last_count:])
-    return {**message, "content": truncated}
+    text: Final = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    shortened: Final = _shortened_text(text, max_tokens)
+    drops_non_text: Final = any(isinstance(p, dict) and p.get("type") != "text" for p in content)
+    return {**message, "content": f"{shortened}\n{NON_TEXT_REMOVED_NOTE}" if drops_non_text else shortened}

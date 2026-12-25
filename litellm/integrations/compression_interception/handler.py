@@ -16,6 +16,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.compression import compress
+from litellm.compression.compress import binds_thinking_to_history
 from litellm.exceptions import BadRequestError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.allowed_tools_tool_choice import allowed_tools_tool_choice_with_function
@@ -71,12 +72,14 @@ def _text_blocks_streamed_before_first_tool_use(response: object) -> tuple[Mappi
 # The local token count reads up to 40% below Claude 5.x's own tokenizer, so a request whose local count passes
 # half the window can already be over it.
 _COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
+_ASSUMED_CONTEXT_WINDOW: Final = 128_000
 
 
-def _streams_thinking(model: str, kwargs: Mapping[str, object]) -> bool:
-    # TODO(#57426): offer the retrieval tool on these requests too once a streamed read-back hands the client one
-    # response's thinking, since today the client's replay of the merged message answers 400 on the next turn.
-    if kwargs.get("stream") is not True:
+def _read_back_breaks_thinking(model: str, kwargs: Mapping[str, object], binds_thinking: bool) -> bool:
+    # TODO(#57426): offer the retrieval tool on these requests too once a read-back hands the client thinking it can
+    # replay. Today a streamed read-back merges two responses' thinking, and a model that binds thinking to the
+    # history rejects thinking signed after a read-back the client never saw, so the next turn answers 400.
+    if kwargs.get("stream") is not True and not binds_thinking:
         return False
     try:
         resolved_model, provider = resolve_model_and_provider_for_metadata(
@@ -87,10 +90,10 @@ def _streams_thinking(model: str, kwargs: Mapping[str, object]) -> bool:
     return AnthropicModelInfo.will_think(resolved_model, provider, kwargs)
 
 
-def _read_back_past_tokens(model: str, model_info: Mapping[str, object], compression_trigger: int) -> int:
+def _read_back_past_tokens(model: str, model_info: Mapping[str, object]) -> int:
     deployment_limit: Final = model_info.get("max_input_tokens")
     limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
-    return compression_trigger if limit is None else int(limit * _COUNTED_SHARE_OF_CONTEXT_WINDOW)
+    return int((_ASSUMED_CONTEXT_WINDOW if limit is None else limit) * _COUNTED_SHARE_OF_CONTEXT_WINDOW)
 
 
 def _compression_savings_from_counts(
@@ -210,8 +213,14 @@ class CompressionInterceptionLogger(CustomLogger):
 
         self._prune_expired_cache()
 
-        retrieval_available: Final = self._route_answers_retrieval(model, kwargs) and not _streams_thinking(
-            model, kwargs
+        catalog_model: Final = base_model if isinstance(base_model, str) and base_model else model
+        binds_thinking: Final = (
+            thinking_block_binding
+            if isinstance(thinking_block_binding, bool)
+            else any(binds_thinking_to_history(name, optional_str(custom_llm_provider)) for name in (model, catalog_model))
+        )
+        retrieval_available: Final = self._route_answers_retrieval(model, kwargs) and not _read_back_breaks_thinking(
+            catalog_model, kwargs, binds_thinking
         )
         compressed: Final = await asyncify(compress)(
             messages=messages,
@@ -225,7 +234,7 @@ class CompressionInterceptionLogger(CustomLogger):
             base_model=base_model if isinstance(base_model, str) else None,
             thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
             retrieval_available=retrieval_available,
-            read_back_past_tokens=_read_back_past_tokens(model, model_info, self.compression_trigger),
+            read_back_past_tokens=_read_back_past_tokens(catalog_model, model_info),
         )
 
         cache: Final = compressed.get("cache", {})

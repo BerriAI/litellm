@@ -18,6 +18,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.compression.compress import compress, get_protected_indices
+from litellm.compression.message_stubbing import NON_TEXT_REMOVED_NOTE
 from litellm.litellm_core_utils import get_llm_provider_logic
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.compression import CompressedResult
@@ -474,6 +475,36 @@ def test_without_retrieval_a_left_out_message_with_no_text_is_sent_whole() -> No
     assert result["messages"][2] != messages[2]
 
 
+def test_without_retrieval_a_left_out_message_says_its_image_was_removed() -> None:
+    floor_plan: Final = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Here is the floor plan."},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}},
+        ],
+    }
+    messages: Final = [
+        floor_plan,
+        {"role": "assistant", "content": "I see the floor plan."},
+        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=300,
+        retrieval_available=False,
+    )
+
+    sent: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][0]["content"])
+    assert sent.startswith("Here is the floor plan.")
+    assert NON_TEXT_REMOVED_NOTE in sent
+
+
 def test_a_truncated_message_can_be_read_back_in_full() -> None:
     notes: Final = "Trip notes:\n" + "".join(f"Note {note}: receipt {1000 + note}\n" for note in range(300))
     messages: Final = [
@@ -551,6 +582,41 @@ def test_a_request_past_the_read_back_threshold_stubs_image_results_too() -> Non
     assert sent_screenshot(1000) != screenshot_result["content"][0]["content"]
 
 
+def test_past_the_read_back_threshold_an_image_result_keeps_its_text() -> None:
+    quota_text: Final = {"type": "text", "text": "QUOTA EXCEEDED for team blue"}
+    screenshot_call, screenshot_result = _tool_exchange(
+        "toolu_1",
+        "take_screenshot",
+        [
+            quota_text,
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}},
+        ],
+    )
+    messages: Final = [
+        {"role": "user", "content": "Take a screenshot."},
+        screenshot_call,
+        screenshot_result,
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=300,
+        retrieval_available=False,
+        read_back_past_tokens=1000,
+    )
+
+    sent: Final = _TOOL_RESULT_BLOCKS.validate_python(
+        _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
+    )
+    assert sent[0] == quota_text
+    assert "iVBORw0KGgo" not in json.dumps(sent)
+
+
 def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
     exchanges: Final = [
         message
@@ -597,6 +663,35 @@ def test_without_retrieval_a_left_out_tool_exchange_goes_whole_and_messages_beco
     assert result["messages"][1:3] == [tool_call, tool_result]
     assert sent_notes.startswith("Here is my packing list:") and len(sent_notes) < len(notes)
     assert (result["cache"], result["tools"]) == ({}, [])
+
+
+def test_without_retrieval_tool_output_past_the_target_still_leaves_room_for_the_most_relevant_message() -> None:
+    trip_notes: Final = "Trip notes:\n" + "".join(f"Day {day}: dinner at the harbor restaurant {day}\n" for day in range(30))
+    weather_call, weather_result = _tool_exchange("toolu_1", "get_weather", "Humidity 81 percent.\n" * 300)
+    time_call, time_result = _tool_exchange("toolu_2", "get_time", "Moon waxing gibbous.\n" * 300)
+    messages: Final = [
+        {"role": "user", "content": trip_notes},
+        {"role": "assistant", "content": "Noted your trip notes."},
+        {"role": "user", "content": "Check the weather and the time."},
+        weather_call,
+        weather_result,
+        time_call,
+        time_result,
+        {"role": "assistant", "content": "Both reports are in."},
+        {"role": "user", "content": "Which harbor restaurant did my trip notes give for day 7 dinner?"},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=800,
+        retrieval_available=False,
+    )
+
+    assert result["messages"][0] == messages[0]
+    assert result["messages"][3:7] == messages[3:7]
 
 
 def test_compression_whose_retrieval_tool_costs_more_than_it_saves_sends_the_session_unchanged() -> None:

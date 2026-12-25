@@ -312,7 +312,7 @@ def _first_replayed_thinking_index(messages: Sequence[Mapping[str, object]]) -> 
     return next((index for index, msg in enumerate(messages) if _replays_thinking(msg)), None)
 
 
-def _binds_thinking_to_history(model: str, custom_llm_provider: str | None) -> bool:
+def binds_thinking_to_history(model: str, custom_llm_provider: str | None) -> bool:
     from litellm.exceptions import BadRequestError
     from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
@@ -565,12 +565,22 @@ def _is_unreadable_result(block: Mapping[str, object]) -> bool:
     return block.get("type") == "tool_result" and _readable_text(block.get("content", "")) is None
 
 
+def _with_unreadable_parts_stubbed(content: object) -> str | Sequence[Mapping[str, object]]:
+    try:
+        parts: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return UNREADABLE_TOOL_RESULT_STUB
+    return [
+        part if part.get("type") == "text" else {"type": "text", "text": UNREADABLE_TOOL_RESULT_STUB} for part in parts
+    ]
+
+
 def _stubbed_result_block(
     block: Mapping[str, object], position: int, keys: Mapping[int, str], results: Mapping[int, str], unreadable: bool
 ) -> Mapping[str, object]:
     if position in keys:
         return {**block, "content": stub_tool_result_text(results[position], keys[position])}
-    return {**block, "content": UNREADABLE_TOOL_RESULT_STUB} if unreadable else block
+    return {**block, "content": _with_unreadable_parts_stubbed(block.get("content"))} if unreadable else block
 
 
 def _stub_tool_results(
@@ -597,15 +607,38 @@ def _stub_tool_results(
     return {**message, "content": stubbed_blocks}, {keys[position]: results[position] for position in keys}
 
 
+def _block_text(block: Mapping[str, object]) -> str | None:
+    match block.get("type"):
+        case "text":
+            return str(block.get("text", ""))
+        case "tool_use":
+            return f"{block.get('name', '')} {json.dumps(block.get('input', {}), default=str)}"
+        case "tool_result":
+            return _readable_text(block.get("content", ""))
+        case _:
+            return None
+
+
+def _exchange_message_tokens(model: str, message: Mapping[str, object]) -> int:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(message.get("content"))
+    except ValidationError:
+        return token_counter(model=model, messages=[dict(message)])
+    texts: Final = tuple(text for text in map(_block_text, blocks) if text is not None)
+    if len(texts) != len(blocks):
+        return token_counter(model=model, messages=[dict(message)])
+    return token_counter(model=model, text=" ".join(texts))
+
+
 def _tool_exchange_costs(
     messages: Sequence[Mapping[str, object]], span: AbstractSet[int], model: str, left_out_result: Mapping[str, object]
 ) -> tuple[int, int]:
     """Tokens a tool exchange costs kept whole, and what it still costs left out, since the call stays and only
     results the model can read back become stubs."""
     call_index, result_index = sorted(span)
-    call_tokens: Final = token_counter(model=model, messages=[dict(messages[call_index])])
-    whole_result: Final = token_counter(model=model, messages=[dict(messages[result_index])])
-    stubbed_result: Final = token_counter(model=model, messages=[dict(left_out_result)])
+    call_tokens: Final = _exchange_message_tokens(model, messages[call_index])
+    whole_result: Final = _exchange_message_tokens(model, messages[result_index])
+    stubbed_result: Final = _exchange_message_tokens(model, left_out_result)
     return call_tokens + whole_result, call_tokens + stubbed_result
 
 
@@ -759,7 +792,7 @@ def compress(
     binds_thinking: Final = replayed_thinking_index is not None and (
         thinking_block_binding
         if thinking_block_binding is not None
-        else any(_binds_thinking_to_history(name, custom_llm_provider) for name in (model, base_model) if name)
+        else any(binds_thinking_to_history(name, custom_llm_provider) for name in (model, base_model) if name)
     )
     if replayed_thinking_index is not None and binds_thinking:
 
@@ -843,7 +876,7 @@ def compress(
     )
     tool_exchange_costs: Final = tuple(
         (0, 0)
-        if span & kept_indices
+        if span & kept_indices or not stubs_read_back
         else _tool_exchange_costs(original_messages, span, model, stubbed_tool_results[max(span)][0])
         for span in tool_exchange_spans
     )
