@@ -218,7 +218,9 @@ def get_secret_from_manager(
                 key_management_settings.primary_secret_name if key_management_settings is not None else None
             )
             secret = (
-                hashicorp_client.sync_read_secret(secret_name=secret_name, primary_secret_name=vault_primary_secret_name)
+                hashicorp_client.sync_read_secret(
+                    secret_name=secret_name, primary_secret_name=vault_primary_secret_name
+                )
                 if vault_primary_secret_name
                 else hashicorp_client.sync_read_secret(secret_name=secret_name)
             )
