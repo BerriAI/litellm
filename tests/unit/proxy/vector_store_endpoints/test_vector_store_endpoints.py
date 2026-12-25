@@ -3408,6 +3408,12 @@ def _search_through_the_proxy(store_params: dict[str, object], body: dict[str, o
             id="bedrock merges the snake_case and camelCase spellings of one field",
         ),
         pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(numberOfResults=3)},
+            _vector_search(numberOfResults=None, overrideSearchType="SEMANTIC"),
+            _vector_search(numberOfResults=3, overrideSearchType="SEMANTIC"),
+            id="a caller null on a field the store sets is the same as leaving it out",
+        ),
+        pytest.param(
             {"custom_llm_provider": "bedrock", "extra_body": None},
             _vector_search(numberOfResults=1),
             _vector_search(numberOfResults=1),

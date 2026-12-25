@@ -57,7 +57,7 @@ def _merged_value(
             pass
         case _:
             assert_never(rule)
-    return _MergedValue(registered, () if registered == requested else (".".join(path),))
+    return _MergedValue(registered, () if requested is None or registered == requested else (".".join(path),))
 
 
 def merged_extra_body(

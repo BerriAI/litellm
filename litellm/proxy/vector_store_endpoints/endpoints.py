@@ -134,8 +134,8 @@ def reject_overridden_caller_extra_body(overridden: tuple[str, ...], drop_params
     raise HTTPException(
         status_code=400,
         detail={
-            "error": f"'extra_body.{overridden[0]}' is set by the vector store's registration, so a search request "
-            "cannot change it. To drop it, set `litellm.drop_params=True` or for proxy:\n\n"
+            "error": f"'extra_body.{overridden[0]}' is set by the vector store's registration, so a search request's "
+            "extra_body cannot change it. To drop it, set `litellm.drop_params=True` or for proxy:\n\n"
             "`litellm_settings:\n drop_params: true`\n"
         },
     )
