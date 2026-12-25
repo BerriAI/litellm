@@ -6442,7 +6442,6 @@ class TestNativeWebSocketDeploymentDefaults:
         assert "input" not in call_kwargs
         assert "previous_response_id" not in call_kwargs
 
-
     @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
     @pytest.mark.parametrize(
@@ -6463,7 +6462,7 @@ class TestNativeWebSocketDeploymentDefaults:
 
         sent: Final = await _native_relay_client_metadata(
             monkeypatch,
-            frame_model="gpt-6.1-terra",
+            frame_models=("gpt-6.1-terra", "gpt-6.1-terra"),
             deployment_model="openai/gpt-5.5",
             client_metadata={**other_metadata, lite_key: "true"},
             nested=nested,
@@ -6482,7 +6481,7 @@ class TestNativeWebSocketDeploymentDefaults:
 
         sent: Final = await _native_relay_client_metadata(
             monkeypatch,
-            frame_model="gpt-6.3-astra",
+            frame_models=("gpt-6.3-astra", "gpt-6.3-astra"),
             deployment_model="openai/gpt-6.3-astra",
             client_metadata=client_metadata,
             nested=False,
@@ -6490,11 +6489,31 @@ class TestNativeWebSocketDeploymentDefaults:
 
         assert sent == [client_metadata, client_metadata]
 
+    @pytest.mark.asyncio
+    async def test_native_relay_keeps_codex_s_responses_lite_marker_on_a_turn_that_switches_models(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        codex_metadata: Final = {"x-codex-turn-metadata": "{}"}
+        client_metadata: Final = {
+            **codex_metadata,
+            "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+        }
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.1-terra", "gpt-6.3-astra"),
+            deployment_model="openai/gpt-5.5",
+            client_metadata=client_metadata,
+            nested=False,
+        )
+
+        assert sent == [codex_metadata, client_metadata]
+
 
 async def _native_relay_client_metadata(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    frame_model: str,
+    frame_models: tuple[str, str],
     deployment_model: str,
     client_metadata: Mapping[str, str],
     nested: bool,
@@ -6506,8 +6525,8 @@ async def _native_relay_client_metadata(
     monkeypatch.setenv("LITELLM_RUST", "false")
     provider: Final = _ProviderResponsesSocket()
 
-    def frame(word: str) -> str:
-        request = {"model": frame_model, "input": word, "client_metadata": dict(client_metadata)}
+    def frame(model: str, word: str) -> str:
+        request = {"model": model, "input": word, "client_metadata": dict(client_metadata)}
         return json.dumps(
             {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
         )
@@ -6521,14 +6540,18 @@ async def _native_relay_client_metadata(
             }
         ]
     )
+    first_model, second_model = frame_models
 
     with patch("websockets.connect", provider.connect):
         await router._aresponses_websocket(
-            model="codex-target", websocket=_ClientSocket(frame("two")), first_message=frame("one")
+            model="codex-target",
+            websocket=_ClientSocket(frame(second_model, "two")),
+            first_message=frame(first_model, "one"),
         )
 
     sent_requests: Final = [sent["response"] if nested else sent for sent in provider.sent]
     return [request["client_metadata"] for request in sent_requests]
+
 
 class TestNativeWebSocketGuardrails:
     @pytest.mark.asyncio

@@ -3551,6 +3551,7 @@ class ResponsesWebSocketStreaming:
         # Model name authorized at connection time; enforced on every
         # response.create frame to prevent deployment-substitution attacks.
         self.authorized_model: str | None = authorized_model
+        self._opening_model: Final = _frame_model(_json_object_or_none(first_message) or EMPTY_MAPPING)
         self.request_defaults: ResponsesWebSocketRequestDefaults | None = request_defaults
         self.turn_admission: ResponsesWsTurnAdmission | None = turn_admission
         self.turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = turn_usage_recorder
@@ -3875,6 +3876,13 @@ class ResponsesWebSocketStreaming:
             modified = True
         return modified
 
+    def _resends_opening_model_elsewhere(self, client_model: object) -> bool:
+        return (
+            bool(self.authorized_model)
+            and client_model != self.authorized_model
+            and (self._opening_model is None or client_model == self._opening_model)
+        )
+
     def _with_request_defaults(self, msg_obj: dict[str, object]) -> dict[str, object]:
         if self.request_defaults is None:
             return msg_obj
@@ -3904,7 +3912,8 @@ class ResponsesWebSocketStreaming:
         - Overwrites any ``model`` field with the connection-authorized model
           to prevent deployment-substitution attacks (always applied).
         - Drops Codex's Responses-Lite marker from ``client_metadata`` when
-          the turn goes to another model than the one the frame named.
+          the frame names the socket's opening model and the gateway sends
+          the turn to another model.
         - Walks the ``input`` and ``instructions`` fields, calls ``check_pii``
           on every text block, and stores the resulting ``pii_tokens`` map in
           ``self.request_data["metadata"]`` for later unmasking.
@@ -3929,7 +3938,7 @@ class ResponsesWebSocketStreaming:
             authorized_obj,
             self.authorized_model or "",
             self.custom_llm_provider,
-            keeps_responses_lite=not self.authorized_model or client_model == self.authorized_model,
+            keeps_responses_lite=not self._resends_opening_model_elsewhere(client_model),
         )
         msg_obj: Final = authorized_obj if upstream_obj is None else upstream_obj
         frame_modified: Final = model_modified or upstream_obj is not None or defaults_applied
