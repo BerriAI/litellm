@@ -82,6 +82,7 @@ export type PolicySource = { readonly kind: "file"; readonly path: string } | { 
 
 export type CommandResult =
   | { readonly kind: "exited"; readonly exitCode: number; readonly stdout: string; readonly stderr: string }
+  | { readonly kind: "killed"; readonly signal: string; readonly stdout: string; readonly stderr: string }
   | { readonly kind: "not_started"; readonly reason: string }
   | { readonly kind: "timed_out"; readonly afterMs: number };
 
@@ -111,26 +112,50 @@ const lastLine = (text: string): string =>
     .filter((line) => line !== "")
     .at(-1) ?? "";
 
-export const parsePowerShellPolicy = (result: CommandResult): PolicyFileRead => {
-  if (result.kind === "not_started") {
-    return { kind: "reader_unavailable", reason: `PowerShell could not start: ${result.reason}` };
-  }
-  if (result.kind === "timed_out") {
-    return { kind: "reader_unavailable", reason: `PowerShell did not answer within ${result.afterMs / 1000} seconds` };
-  }
-  const answer = parseJson(lastLine(result.stdout));
-  if (result.exitCode !== 0 || !isRecord(answer)) {
-    return { kind: "unreadable", reason: `PowerShell exited with ${result.exitCode}: ${(result.stderr.trim() || result.stdout.trim()).slice(0, 300)}` };
+const scriptAnswer = (stdout: string): PolicyFileRead | undefined => {
+  const answer = parseJson(lastLine(stdout));
+  if (!isRecord(answer)) {
+    return undefined;
   }
   switch (answer.state) {
     case "missing":
       return { kind: "missing" };
     case "value":
-      return typeof answer.value === "string" ? { kind: "read", text: answer.value } : { kind: "unreadable", reason: "the Policy value is not a string" };
+      return typeof answer.value === "string" ? { kind: "read", text: answer.value } : undefined;
     case "error":
       return { kind: "unreadable", reason: typeof answer.message === "string" ? answer.message : "the registry could not be read" };
     default:
-      return { kind: "unreadable", reason: "PowerShell answered in an unexpected shape" };
+      return undefined;
+  }
+};
+
+const MAX_SHOWN_OUTPUT = 300;
+
+const withOutput = (summary: string, stdout: string, stderr: string): string => {
+  const output = (stderr.trim() || stdout.trim()).slice(0, MAX_SHOWN_OUTPUT);
+  return output === "" ? summary : `${summary}: ${output}`;
+};
+
+export const parsePowerShellPolicy = (result: CommandResult): PolicyFileRead => {
+  switch (result.kind) {
+    case "not_started":
+      return { kind: "reader_unavailable", reason: `PowerShell could not start: ${result.reason}` };
+    case "timed_out":
+      return { kind: "reader_unavailable", reason: `PowerShell did not answer within ${result.afterMs / 1000} seconds` };
+    case "exited":
+      return (
+        scriptAnswer(result.stdout) ?? {
+          kind: "reader_unavailable",
+          reason: withOutput(`PowerShell exited with ${result.exitCode} without an answer`, result.stdout, result.stderr),
+        }
+      );
+    case "killed":
+      return (
+        scriptAnswer(result.stdout) ?? {
+          kind: "reader_unavailable",
+          reason: withOutput(`PowerShell was stopped by ${result.signal} before it answered`, result.stdout, result.stderr),
+        }
+      );
   }
 };
 

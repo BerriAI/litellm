@@ -1,6 +1,6 @@
 import { isRecord, optionalNumber, optionalString, parseJson } from "./http";
 import type { Logger } from "./ids";
-import type { RefreshResult, SsoSession } from "./sso";
+import type { RefreshResult, SettledRefresh, SsoSession } from "./sso";
 
 export interface KeySession {
   readonly kind: "key";
@@ -119,6 +119,7 @@ export const parseStoredSession = (text: string | undefined): StoredSession | un
 
 export class SessionManager implements SessionAccess {
   private readonly renewals = new Map<string, Promise<Renewal>>();
+  private readonly lateRenewals = new Map<string, string>();
 
   constructor(private readonly deps: SessionDeps) {}
 
@@ -222,6 +223,9 @@ export class SessionManager implements SessionAccess {
     if (session.kind === "key") {
       return { kind: "settled", lookup: usable(session) };
     }
+    if (this.lateRenewals.get(root) === session.refreshToken) {
+      return { kind: "failed", reason: "the gateway has not answered the last renewal yet" };
+    }
     const result = await this.deps.tokens.refresh(session);
     switch (result.kind) {
       case "ok":
@@ -231,7 +235,26 @@ export class SessionManager implements SessionAccess {
       case "failed":
         this.deps.log.warn(`Could not renew the LiteLLM sign-in for ${root}, keeping it: ${result.reason}`);
         return { kind: "failed", reason: result.reason };
+      case "still_waiting":
+        this.deps.log.warn(`The gateway at ${root} has not answered the LiteLLM sign-in renewal (${result.reason}). The sign-in is kept, and a late answer is saved`);
+        this.keepLateAnswer(root, session, result.answer);
+        return { kind: "failed", reason: result.reason };
     }
+  }
+
+  private keepLateAnswer(root: string, spent: SsoSession, answer: Promise<SettledRefresh>): void {
+    this.lateRenewals.set(root, spent.refreshToken);
+    void answer
+      .then(async (late) => {
+        if (late.kind === "ok") {
+          await this.storeRenewal(root, spent, late.session);
+        }
+      })
+      .finally(() => {
+        if (this.lateRenewals.get(root) === spent.refreshToken) {
+          this.lateRenewals.delete(root);
+        }
+      });
   }
 
   private async storeRenewal(root: string, renewed: SsoSession, refreshed: SsoSession): Promise<CredentialLookup> {

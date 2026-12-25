@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { effectiveSettings, type CommandResult, type PolicyFileRead, type PolicyLoad, type UserSettings } from "../src/policy";
+import { effectiveSettings, manualGroupRefusal, type CommandResult, type PolicyFileRead, type PolicyLoad, type UserSettings } from "../src/policy";
 import {
   FILE_POLICY_TIMING,
   PolicyMonitor,
@@ -178,7 +178,68 @@ describe("a policy read that could not run", () => {
   });
 });
 
+describe("a Windows policy read that antivirus blocked or killed", () => {
+  const registry = { kind: "registry", powershell: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" } as const;
+  const blockedByAntivirus: CommandResult = {
+    kind: "exited",
+    exitCode: 1,
+    stdout: "",
+    stderr: "Program 'powershell.exe' failed to run: Operation did not complete successfully because the file contains a virus or potentially unwanted software",
+  };
+  const killed: CommandResult = { kind: "killed", signal: "SIGKILL", stdout: "", stderr: "" };
+  const said = (answer: unknown): CommandResult => ({ kind: "exited", exitCode: 0, stdout: `${JSON.stringify(answer)}\r\n`, stderr: "" });
+  const scripted = (results: readonly CommandResult[]): (() => Promise<PolicyFileRead>) => {
+    const queue = [...results];
+    return () => readPolicy(registry, async () => queue.shift() ?? killed);
+  };
+
+  it.each([
+    ["exits 1 with no answer", blockedByAntivirus],
+    ["is killed by a signal", killed],
+  ])("applies no policy when the first read %s, so a hand-added group still works", async (_, failed) => {
+    const { monitor } = monitorOver(scripted([failed]), REGISTRY_POLICY_TIMING);
+    await monitor.ready;
+    expect(monitor.load.kind).toBe("unchecked");
+    const settings = effectiveSettings(monitor.load, user, "HKLM");
+    expect(settings.blocked).toBeUndefined();
+    expect(manualGroupRefusal(settings)).toBeUndefined();
+    expect(settings.gatewayRoot).toBe("https://mine.example.com");
+  });
+
+  it.each([
+    ["exits 1 with no answer", blockedByAntivirus],
+    ["is killed by a signal", killed],
+  ])("keeps a lock read earlier when a later read %s, and logs it", async (_, failed) => {
+    const { monitor, timer, changes, unchecked } = monitorOver(scripted([said({ state: "value", value: lockPolicy }), failed]), REGISTRY_POLICY_TIMING);
+    await monitor.ready;
+    timer.fire();
+    await vi.waitFor(() => expect(unchecked).toHaveLength(1));
+    expect(unchecked[0]).toMatch(/^PowerShell (exited with 1 without an answer|was stopped by SIGKILL before it answered)/);
+    expect(changes).toHaveLength(1);
+    const settings = effectiveSettings(monitor.load, user, "HKLM");
+    expect(settings.lockedGateway).toBe("https://litellm.corp.example.com");
+    expect(settings.blocked).toBeUndefined();
+  });
+
+  it("still blocks on the script's own answer that the registry value could not be read", async () => {
+    const { monitor } = monitorOver(scripted([said({ state: "error", message: "Requested registry access is not allowed." })]), REGISTRY_POLICY_TIMING);
+    await monitor.ready;
+    expect(effectiveSettings(monitor.load, user, "HKLM").blocked).toMatch(/Requested registry access is not allowed/);
+  });
+});
+
 describe("commandRunner", () => {
+  it("reports a process killed by a signal as killed and one that fails as exited with its code and output", async () => {
+    const patient = commandRunner(20_000);
+    expect(await patient(process.execPath, ["-e", "process.kill(process.pid, 'SIGKILL')"])).toEqual({ kind: "killed", signal: "SIGKILL", stdout: "", stderr: "" });
+    expect(await patient(process.execPath, ["-e", "process.stderr.write('blocked by endpoint protection'); process.exit(1)"])).toEqual({
+      kind: "exited",
+      exitCode: 1,
+      stdout: "",
+      stderr: "blocked by endpoint protection",
+    });
+  });
+
   it("reports a process that runs past the limit as timed out, and one that cannot start as not started", async () => {
     expect(await commandRunner(200)(process.execPath, ["-e", "setTimeout(() => undefined, 5000)"])).toEqual({ kind: "timed_out", afterMs: 200 });
     const patient = commandRunner(20_000);

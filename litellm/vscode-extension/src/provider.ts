@@ -31,6 +31,8 @@ import {
 } from "./gateway";
 import { buildChatCompletionParams, estimateMessageTokens } from "./messages";
 import {
+  HAND_ADDED_CHAT_MODES,
+  SESSION_CHAT_MODES,
   answerPricing,
   describeModels,
   estimateTokens,
@@ -167,7 +169,8 @@ const modelsFrom = (result: ModelGroupsResult, route: ModelRoute): LiteLLMModel[
     throw new Error(discoveryFailure(result, gatewayOf(route)));
   }
   const groupPrices = groupPricesOf(result.groups);
-  return describeModels(result.groups).map((descriptor) => toModel(descriptor, route, groupPrices));
+  const listedModes = route.kind === "session" ? SESSION_CHAT_MODES : HAND_ADDED_CHAT_MODES;
+  return describeModels(result.groups, listedModes).map((descriptor) => toModel(descriptor, route, groupPrices));
 };
 
 const sessionRejection = (result: ModelGroupsResult): Extract<GatewayFailure, { kind: "signed_out" }> | undefined => {

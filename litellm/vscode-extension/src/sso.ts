@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { isRecord, optionalNumber, optionalString, parseJson, sendRequest, type HttpResult } from "./http";
+import { HTTP_TIMEOUT_MS, isRecord, optionalNumber, optionalString, parseJson, sendRequest, type HttpResult } from "./http";
 
 export const CLI_AUTH_DISCOVERY_PATH = "/.well-known/litellm-cli-auth";
 export const CALLBACK_PATH = "/callback";
@@ -51,10 +51,19 @@ export const noSsoNext = (ssoRequiredByPolicy: boolean): NoSsoNext =>
       }
     : { kind: "ask_for_key", prompt: NO_SSO_KEY_PROMPT };
 
-export type RefreshResult =
+export type SettledRefresh =
   | { readonly kind: "ok"; readonly session: SsoSession }
   | { readonly kind: "invalid_grant" }
   | { readonly kind: "failed"; readonly reason: string };
+
+export type RefreshResult = SettledRefresh | { readonly kind: "still_waiting"; readonly reason: string; readonly answer: Promise<SettledRefresh> };
+
+export interface RefreshTiming {
+  readonly answerWithinMs: number;
+  readonly lateAnswerLimitMs: number;
+}
+
+export const REFRESH_TIMING: RefreshTiming = { answerWithinMs: HTTP_TIMEOUT_MS, lateAnswerLimitMs: 2 * 60 * 1000 };
 
 export type CallbackOutcome =
   | { readonly kind: "code"; readonly code: string }
@@ -304,13 +313,7 @@ const isInvalidGrant = (result: HttpResult): boolean => {
   return isRecord(parsed) && parsed.error === "invalid_grant";
 };
 
-export const refreshSession = async (fetchImpl: typeof fetch, session: SsoSession, now: () => number): Promise<RefreshResult> => {
-  const result = await tokenRequest(fetchImpl, session, {
-    grant_type: "refresh_token",
-    refresh_token: session.refreshToken,
-    client_id: session.clientId,
-    resource: session.resource,
-  });
+const refreshOutcome = (result: HttpResult, session: SsoSession, now: () => number): SettledRefresh => {
   if (isInvalidGrant(result)) {
     return { kind: "invalid_grant" };
   }
@@ -319,6 +322,29 @@ export const refreshSession = async (fetchImpl: typeof fetch, session: SsoSessio
   }
   const refreshed = sessionFrom(result.body, session, session.clientId, now());
   return refreshed === undefined ? failed("token endpoint returned an unexpected body") : { kind: "ok", session: refreshed };
+};
+
+const settledWithin = <T>(promise: Promise<T>, milliseconds: number): Promise<T | undefined> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), milliseconds);
+    void promise.then((value) => {
+      clearTimeout(timer);
+      resolve(value);
+    });
+  });
+
+export const refreshSession = async (
+  fetchImpl: typeof fetch,
+  session: SsoSession,
+  now: () => number,
+  timing: RefreshTiming = REFRESH_TIMING,
+): Promise<RefreshResult> => {
+  const form = { grant_type: "refresh_token", refresh_token: session.refreshToken, client_id: session.clientId, resource: session.resource };
+  const answer = sendRequest(fetchImpl, { method: "POST", url: session.tokenEndpoint, body: { form } }, timing.lateAnswerLimitMs).then((result) =>
+    refreshOutcome(result, session, now),
+  );
+  const settled = await settledWithin(answer, timing.answerWithinMs);
+  return settled ?? { kind: "still_waiting", reason: `no answer within ${timing.answerWithinMs / 1000} seconds`, answer };
 };
 
 export const revokeSession = async (fetchImpl: typeof fetch, session: SsoSession): Promise<SsoResult<undefined>> => {

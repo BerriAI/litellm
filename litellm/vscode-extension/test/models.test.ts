@@ -4,7 +4,9 @@ import {
   groupPricesOf,
   ASSUMED_MAX_INPUT_TOKENS,
   ASSUMED_MAX_OUTPUT_TOKENS,
+  HAND_ADDED_CHAT_MODES,
   MARKDOWN_LINE_BREAK,
+  SESSION_CHAT_MODES,
   describeModels,
   estimateTokens,
   formatUsdPerMillionTokens,
@@ -83,7 +85,7 @@ describe("parseModelGroups", () => {
 
 describe("describeModels", () => {
   it("lists chat groups with USD pricing in the detail and a full tooltip", () => {
-    const [model] = describeModels(parsed(gatewayGroup()));
+    const [model] = describeModels(parsed(gatewayGroup()), SESSION_CHAT_MODES);
     expect(model).toMatchObject({
       id: "gpt-5.6",
       name: "gpt-5.6",
@@ -106,7 +108,7 @@ describe("describeModels", () => {
   });
 
   it("offers the gateway's reasoning efforts behind a gateway default entry", () => {
-    const [model] = describeModels(parsed(gatewayGroup({ supported_reasoning_efforts: ["low", "high"] })));
+    const [model] = describeModels(parsed(gatewayGroup({ supported_reasoning_efforts: ["low", "high"] })), SESSION_CHAT_MODES);
     expect(model?.configurationSchema).toEqual({
       properties: {
         reasoningEffort: {
@@ -122,28 +124,27 @@ describe("describeModels", () => {
   });
 
   it("has no configuration schema when the group lists no reasoning efforts", () => {
-    const [model] = describeModels(parsed(gatewayGroup({ supported_reasoning_efforts: null })));
+    const [model] = describeModels(parsed(gatewayGroup({ supported_reasoning_efforts: null })), SESSION_CHAT_MODES);
     expect(model?.configurationSchema).toBeUndefined();
     expect(model?.tooltip).toContain("Reasoning effort: not configurable");
   });
 
-  it("keeps chat, responses, and unlabeled groups and skips groups the gateway cannot chat with", () => {
-    const models = describeModels(
-      parsed(
-        gatewayGroup({ model_group: "text-embedding-4", mode: "embedding" }),
-        gatewayGroup({ model_group: "whisper-3", mode: "audio_transcription" }),
-        gatewayGroup({ model_group: "gpt-image-2", mode: "image_generation" }),
-        gatewayGroup({ model_group: "gpt-realtime-2", mode: "realtime" }),
-        gatewayGroup({ model_group: "unlabeled", mode: null }),
-        gatewayGroup({ model_group: "copilot-gpt-6.3-astra", mode: "responses" }),
-        gatewayGroup(),
-      ),
+  it("keeps chat and unlabeled groups, adds responses groups only for the session, and skips groups the gateway cannot chat with", () => {
+    const groups = parsed(
+      gatewayGroup({ model_group: "text-embedding-4", mode: "embedding" }),
+      gatewayGroup({ model_group: "whisper-3", mode: "audio_transcription" }),
+      gatewayGroup({ model_group: "gpt-image-2", mode: "image_generation" }),
+      gatewayGroup({ model_group: "gpt-realtime-2", mode: "realtime" }),
+      gatewayGroup({ model_group: "unlabeled", mode: null }),
+      gatewayGroup({ model_group: "copilot-gpt-6.3-astra", mode: "responses" }),
+      gatewayGroup(),
     );
-    expect(models.map((model) => model.id)).toEqual(["unlabeled", "copilot-gpt-6.3-astra", "gpt-5.6"]);
+    expect(describeModels(groups, SESSION_CHAT_MODES).map((model) => model.id)).toEqual(["unlabeled", "copilot-gpt-6.3-astra", "gpt-5.6"]);
+    expect(describeModels(groups, HAND_ADDED_CHAT_MODES).map((model) => model.id)).toEqual(["unlabeled", "gpt-5.6"]);
   });
 
   it("falls back to assumed context limits and says so", () => {
-    const [model] = describeModels(parsed(gatewayGroup({ max_input_tokens: null, max_output_tokens: null })));
+    const [model] = describeModels(parsed(gatewayGroup({ max_input_tokens: null, max_output_tokens: null })), SESSION_CHAT_MODES);
     expect(model).toMatchObject({ maxInputTokens: ASSUMED_MAX_INPUT_TOKENS, maxOutputTokens: ASSUMED_MAX_OUTPUT_TOKENS });
     expect(model?.tooltip).toContain(`Context: unknown, assuming ${ASSUMED_MAX_INPUT_TOKENS} in / ${ASSUMED_MAX_OUTPUT_TOKENS} out tokens`);
   });
@@ -155,6 +156,7 @@ describe("describeModels", () => {
         gatewayGroup({ output_cost_per_token: null }),
         gatewayGroup({ input_cost_per_token: 0, output_cost_per_token: 0 }),
       ),
+      SESSION_CHAT_MODES,
     );
     expect(both?.detail).toBe("No pricing configured");
     expect(both?.tooltip).toContain("Input: no price configured");
@@ -173,6 +175,7 @@ describe("pricing column", () => {
         gatewayGroup({ input_cost_per_token: 0, output_cost_per_token: 0 }),
         gatewayGroup({ input_cost_per_token: null, output_cost_per_token: null }),
       ),
+      SESSION_CHAT_MODES,
     );
     expect(whole?.pricing).toBe("$4/$20");
     expect(cents?.pricing).toBe("$0.25/$1.25");

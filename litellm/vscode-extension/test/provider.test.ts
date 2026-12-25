@@ -18,7 +18,7 @@ import {
   type ProviderDeps,
   type RequestSummary,
 } from "../src/provider";
-import { signInModeRefusal } from "../src/policy";
+import { effectiveSettings, loadPolicy, parsePowerShellPolicy, signInModeRefusal } from "../src/policy";
 import { SessionManager, type CredentialLookup, type SecretStore, type SessionAccess, type StoredSession } from "../src/session";
 import { CancellationTokenSource, LanguageModelTextPart, LanguageModelToolCallPart } from "./vscode-mock";
 
@@ -1118,6 +1118,17 @@ describe("a managed policy that cannot be read", () => {
     expect(client.listCalls).toEqual([]);
     expect(client.streamRequests).toEqual([]);
   });
+
+  it("still lists and chats on a hand-added group when antivirus stopped the Windows policy read before it answered", async () => {
+    const stopped = loadPolicy(parsePowerShellPolicy({ kind: "exited", exitCode: 1, stdout: "", stderr: "Operation did not complete successfully because the file contains a virus" }));
+    const settings = effectiveSettings(stopped, { gatewayUrl: undefined, signIn: undefined, connectCopilotSeat: undefined }, "HKLM");
+    const client = fakeGateway();
+    const { provider } = harness({ gateway: client, connection: () => settings });
+    const listed = await provider.provideLanguageModelChatInformation(prepare({ baseUrl: gateway.baseUrl, apiKey: gateway.apiKey }), token());
+    expect(listed.map((entry) => entry.id)).toEqual(["gpt-5.6"]);
+    await collect(provider).run;
+    expect(client.streamRequests).toHaveLength(1);
+  });
 });
 
 describe("listing a hand-added group as 0.1.0 did", () => {
@@ -1425,5 +1436,34 @@ describe("a stored session of a sign-in mode the policy does not allow", () => {
     const { provider } = harness({ gateway: client, sessions, connection: lockedConnection });
     await collect(provider, model({ route: sessionRoute })).run;
     expect(client.streamRequests).toHaveLength(1);
+  });
+});
+
+describe("responses-mode model groups", () => {
+  const withResponsesGroup: ModelGroupsResult = {
+    kind: "ok",
+    groups: [
+      ...(modelGroups.kind === "ok" ? modelGroups.groups : []),
+      {
+        modelGroup: "copilot-gpt-6.3-astra",
+        providers: ["github_copilot"],
+        mode: "responses",
+        maxInputTokens: 400000,
+        maxOutputTokens: 128000,
+        inputCostPerToken: undefined,
+        outputCostPerToken: undefined,
+        supportsVision: true,
+        supportsFunctionCalling: true,
+        supportedReasoningEfforts: [],
+      },
+    ],
+  };
+
+  it("lists a responses-mode group for the signed-in session and not for a hand-added group, as 0.1.0 did", async () => {
+    const { provider } = harness({ gateway: fakeGateway(withResponsesGroup), sessions: new FakeSessions("sso-token") });
+    const session = await provider.provideLanguageModelChatInformation(prepare(undefined), token());
+    const handAdded = await provider.provideLanguageModelChatInformation(prepare({ baseUrl: gateway.baseUrl, apiKey: gateway.apiKey }), token());
+    expect(session.map((listed) => listed.id)).toEqual(["gpt-5.6", "copilot-gpt-6.3-astra"]);
+    expect(handAdded.map((listed) => listed.id)).toEqual(["gpt-5.6"]);
   });
 });

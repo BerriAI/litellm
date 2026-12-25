@@ -34,8 +34,8 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies from the lockfile without install scripts
+        run: npm ci --ignore-scripts
 
       - name: Typecheck
         run: npm run typecheck
@@ -64,7 +64,7 @@ jobs:
     environment: vscode-marketplace
     permissions:
       contents: read
-      id-token: write
+      id-token: write # vsce publish --oidc signs in to the Marketplace with this job's OIDC token
     timeout-minutes: 10
     defaults:
       run:

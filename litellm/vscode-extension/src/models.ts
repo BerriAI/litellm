@@ -89,10 +89,8 @@ export const parseModelGroups = (body: unknown): ModelGroupsParseResult => {
   return { kind: "ok", groups };
 };
 
-const CHAT_COMPLETION_MODES: ReadonlySet<string> = new Set(["chat", "responses"]);
-
-const servesChatCompletions = (group: ModelGroupInfo): boolean =>
-  group.mode === undefined || CHAT_COMPLETION_MODES.has(group.mode);
+export const SESSION_CHAT_MODES: ReadonlySet<string> = new Set(["chat", "responses"]);
+export const HAND_ADDED_CHAT_MODES: ReadonlySet<string> = new Set(["chat"]);
 
 export const formatUsd = (amount: number): string =>
   `$${amount === 0 || Math.abs(amount) >= 0.01 ? amount.toFixed(2) : amount.toPrecision(2)}`;
@@ -218,8 +216,8 @@ const describeGroup = (group: ModelGroupInfo): ModelDescriptor => ({
   configurationSchema: effortSchema(group.supportedReasoningEfforts),
 });
 
-export const describeModels = (groups: readonly ModelGroupInfo[]): readonly ModelDescriptor[] =>
-  groups.filter(servesChatCompletions).map(describeGroup);
+export const describeModels = (groups: readonly ModelGroupInfo[], listedModes: ReadonlySet<string>): readonly ModelDescriptor[] =>
+  groups.filter((group) => group.mode === undefined || listedModes.has(group.mode)).map(describeGroup);
 
 export const groupPricesOf = (groups: readonly ModelGroupInfo[]): GroupPrices =>
   Object.freeze(Object.fromEntries(groups.map((group) => [group.modelGroup, pricesOf(group)])));

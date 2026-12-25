@@ -44,6 +44,10 @@ export const commandRunner =
           resolve({ kind: "timed_out", afterMs: timeoutMs });
           return;
         }
+        if (error !== null && typeof error.signal === "string") {
+          resolve({ kind: "killed", signal: error.signal, stdout, stderr });
+          return;
+        }
         const exitCode = error === null ? 0 : typeof error.code === "number" ? error.code : -1;
         resolve({ kind: "exited", exitCode, stdout, stderr: stderr === "" && error !== null ? error.message : stderr });
       });

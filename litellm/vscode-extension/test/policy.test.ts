@@ -70,17 +70,37 @@ describe("readRegistryPolicy", () => {
     });
   });
 
-  it("treats a missing key or value as no policy, and a registry error, a non-string value, or odd output as a broken policy", () => {
+  it("treats a missing key or value as no policy, and only the script's own registry error or a bad value as a broken policy", () => {
     expect(parsePowerShellPolicy(powershellSaid({ state: "missing" }))).toEqual({ kind: "missing" });
     expect(loadPolicy(parsePowerShellPolicy(powershellSaid({ state: "error", message: "Requested registry access is not allowed." })))).toEqual({
       kind: "broken",
       reason: "Requested registry access is not allowed.",
     });
+    expect(loadPolicy(parsePowerShellPolicy(powershellSaid({ state: "error", message: "Requested registry access is not allowed." }, 1)))).toMatchObject({
+      kind: "broken",
+    });
     expect(loadPolicy(parsePowerShellPolicy(powershellSaid({ state: "value", value: "{ not json" })))).toEqual({ kind: "broken", reason: "it is not valid JSON" });
-    expect(parsePowerShellPolicy(powershellSaid({ state: "value", value: 1 }))).toEqual({ kind: "unreadable", reason: "the Policy value is not a string" });
-    expect(parsePowerShellPolicy({ kind: "exited", exitCode: 1, stdout: "", stderr: "AppLocker blocked this script" })).toEqual({
-      kind: "unreadable",
-      reason: "PowerShell exited with 1: AppLocker blocked this script",
+  });
+
+  it("treats PowerShell that antivirus blocked or killed before it answered as unchecked, not broken", () => {
+    const blockedByAntivirus: CommandResult = {
+      kind: "exited",
+      exitCode: 1,
+      stdout: "",
+      stderr: "Program 'powershell.exe' failed to run: Operation did not complete successfully because the file contains a virus or potentially unwanted software",
+    };
+    expect(loadPolicy(parsePowerShellPolicy(blockedByAntivirus))).toEqual({
+      kind: "unchecked",
+      reason:
+        "PowerShell exited with 1 without an answer: Program 'powershell.exe' failed to run: Operation did not complete successfully because the file contains a virus or potentially unwanted software",
+    });
+    expect(loadPolicy(parsePowerShellPolicy({ kind: "killed", signal: "SIGKILL", stdout: "", stderr: "" }))).toEqual({
+      kind: "unchecked",
+      reason: "PowerShell was stopped by SIGKILL before it answered",
+    });
+    expect(loadPolicy(parsePowerShellPolicy({ kind: "exited", exitCode: 0, stdout: "Access is denied.\r\n", stderr: "" }))).toEqual({
+      kind: "unchecked",
+      reason: "PowerShell exited with 0 without an answer: Access is denied.",
     });
   });
 

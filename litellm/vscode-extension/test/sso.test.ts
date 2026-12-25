@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CLI_AUTH_DISCOVERY_PATH,
   HTTPS_REQUIRED_REASON,
@@ -15,6 +15,7 @@ import {
   type SsoDeps,
   type SsoSession,
 } from "../src/sso";
+import { SessionManager } from "../src/session";
 
 interface Recorded {
   readonly method: string | undefined;
@@ -395,6 +396,54 @@ describe("refreshSession", () => {
       kind: "failed",
       reason: "token refresh failed with 500: server_error",
     });
+  });
+
+  it("keeps a rotation the gateway finished after the extension stopped waiting, and renews with the new refresh token next", async () => {
+    const NOW = 1_000_000;
+    const clock = { now: NOW };
+    const rotation = { valid: "old-refresh", issued: 0 };
+    const gateway = await startGateway((request) => {
+      if (formOf(request).refresh_token !== rotation.valid) {
+        return { status: 400, body: { error: "invalid_grant", error_description: "refresh token already used" } };
+      }
+      rotation.issued += 1;
+      rotation.valid = `refresh-${rotation.issued}`;
+      return { status: 200, body: { ...tokenBody, access_token: `access-${rotation.issued}`, refresh_token: rotation.valid } };
+    });
+    const slowFirstAnswer = { pending: true };
+    const slowOnce: typeof fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      if (slowFirstAnswer.pending) {
+        slowFirstAnswer.pending = false;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      return response;
+    };
+    const secrets = new Map<string, string>();
+    const sessions = new SessionManager({
+      secrets: {
+        get: async (key) => secrets.get(key),
+        store: async (key, value) => void secrets.set(key, value),
+        delete: async (key) => void secrets.delete(key),
+      },
+      tokens: {
+        refresh: (session) => refreshSession(slowOnce, session, () => clock.now, { answerWithinMs: 50, lateAnswerLimitMs: 10_000 }),
+        revoke: async () => undefined,
+      },
+      now: () => clock.now,
+      sleep: async (milliseconds) => {
+        clock.now += milliseconds;
+      },
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onDidChange: () => undefined,
+      signInRefusal: () => undefined,
+    });
+    await sessions.save(gateway.root, { ...storedSession(gateway.root), expiresAt: NOW + 60_000 });
+    expect(await sessions.credential(gateway.root)).toEqual({ kind: "ok", apiKey: "old-access", mode: "sso" });
+    expect(await sessions.credential(gateway.root)).toEqual({ kind: "ok", apiKey: "old-access", mode: "sso" });
+    await vi.waitFor(async () => expect(await sessions.session(gateway.root)).toMatchObject({ accessToken: "access-1", refreshToken: "refresh-1" }));
+    expect(await sessions.renewAfterRejection(gateway.root, "access-1")).toEqual({ kind: "ok", apiKey: "access-2", mode: "sso" });
+    expect(gateway.requests.map((request) => formOf(request).refresh_token)).toEqual(["old-refresh", "refresh-1"]);
   });
 });
 
