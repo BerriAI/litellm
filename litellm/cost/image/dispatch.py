@@ -6,6 +6,7 @@ from typing import Final, NoReturn, Protocol
 from pydantic import TypeAdapter
 
 import litellm
+from litellm import verbose_logger
 from litellm._internal_context import current_billing_time
 from litellm.constants import RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM
 from litellm.cost.shared.billed_usage import billed_usage
@@ -19,13 +20,18 @@ from litellm.cost.shared.image_token_cost import (
     resolve_image_model_info,
 )
 from litellm.cost.shared.rate_keys import deployment_pricing, get_cost_per_unit
-from litellm.cost.shared.rust_routes import rust_image_cost, rust_image_receipt, rust_returned_image_cost
+from litellm.cost.shared.rust_routes import (
+    rust_image_cost,
+    rust_image_receipt,
+    rust_returned_image_cost,
+    rust_token_kind_cost,
+)
 from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
 from litellm.cost.shared.uplifts import get_vertex_regional_endpoint_uplift
 from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
 )
-from litellm.types.utils import CallTypes, ImageObject, ImageResponse, ModelInfo
+from litellm.types.utils import CallTypes, ImageObject, ImageResponse, ModelInfo, Usage
 from litellm.utils import get_model_info, provider_matched_runtime_model_cost_registrations
 
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
@@ -54,6 +60,149 @@ def _deployment_prices_image_from_usage(pricing: ModelInfo | None, image_respons
     )
 
 
+_FULL_CACHE_SPLIT_PROVIDERS: Final = frozenset({litellm.LlmProviders.OPENAI.value, litellm.LlmProviders.AZURE.value})
+
+
+def _flat_image_cost(custom_llm_provider: str, image_response: ImageResponse, price_table: ModelInfo | None) -> float:
+    """The row's per-image price for each returned image, priced by the Rust cost core. Zero on a row without one."""
+    price: Final = None if price_table is None else get_cost_per_unit(price_table, "output_cost_per_image", None)
+    if not price:
+        return 0.0
+    return (
+        _rust_token_image_cost(
+            "",
+            custom_llm_provider,
+            image_response,
+            row={"litellm_provider": custom_llm_provider, "output_cost_per_image": price},
+            flat=True,
+            token_priced_row=True,
+        )
+        or 0.0
+    )
+
+
+def _chat_usage_image_cost(
+    model: str,
+    usage: Usage,
+    custom_llm_provider: str,
+    price_table: ModelInfo | None,
+    report_token_cost: ImageTokenCostReporter | None,
+) -> float:
+    """An image call whose response carries a chat usage object, billed by the Rust cost core at the row's token
+    rates. Raises the lookup error for a model with no price row."""
+    pricing: Final = (
+        get_model_info(model=model, custom_llm_provider=custom_llm_provider) if price_table is None else price_table
+    )
+    split: Final = rust_token_kind_cost(
+        "generic_tokens",
+        model,
+        custom_llm_provider,
+        usage,
+        row={"litellm_provider": custom_llm_provider, **pricing},
+    )
+    if split is None:
+        raise ValueError(f"The Rust cost core cannot price the usage reported for {custom_llm_provider}/{model}")
+    if report_token_cost is not None:
+        report_token_cost(
+            *split,
+            get_token_type_cost_breakdown(
+                model=model,
+                usage=usage,
+                custom_llm_provider=custom_llm_provider,
+                model_info=pricing,
+                current_time=current_billing_time(),
+            ),
+        )
+    return sum(split)
+
+
+def _usage_image_rendering_cost(
+    model: str,
+    image_response: ImageResponse,
+    custom_llm_provider: str,
+    pricing: ModelInfo | None,
+    report_token_cost: ImageTokenCostReporter | None,
+    *,
+    token_priced_row: bool,
+) -> float:
+    price_table: Final = None if pricing is None else resolve_image_model_info(model, custom_llm_provider, pricing)
+    usage: Final[object] = image_response.usage
+    if attribute_or_none(usage, "input_tokens") is not None:
+        infer_full_cache_split: Final = custom_llm_provider in _FULL_CACHE_SPLIT_PROVIDERS
+        rust_cost: Final = _rust_first_token_image_cost(
+            model,
+            custom_llm_provider,
+            image_response,
+            pricing,
+            report_token_cost,
+            infer_full_cache_split=infer_full_cache_split,
+            reports_on_model_row=False,
+            token_priced_row=token_priced_row,
+        )
+        if rust_cost is not None:
+            return rust_cost
+        if not token_priced_row and normalized_image_usage(
+            image_response, price_table, infer_full_cache_split=infer_full_cache_split
+        ):
+            _unpriced_image(model, custom_llm_provider, image_response, pricing)
+    if isinstance(usage, Usage):
+        return _chat_usage_image_cost(model, usage, custom_llm_provider, price_table, report_token_cost)
+    return _flat_image_cost(custom_llm_provider, image_response, price_table)
+
+
+def _usage_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    custom_llm_provider: str,
+    pricing: ModelInfo | None = None,
+    report_token_cost: ImageTokenCostReporter | None = None,
+    *,
+    token_priced_row: bool = False,
+) -> float:
+    """An image call billed on the tokens its usage reports, else on each returned image, by the Rust cost core.
+    A response that also reports the tokens a second model spent authoring an SVG bills those at that model's rates,
+    and leaves them out when that model has no price row."""
+    rendering_cost: Final = _usage_image_rendering_cost(
+        model, image_response, custom_llm_provider, pricing, report_token_cost, token_priced_row=token_priced_row
+    )
+    svg_usage: Final = image_response.svg_usage
+    if svg_usage is None:
+        return rendering_cost
+    authoring: Final = rust_token_kind_cost(
+        "generic_tokens",
+        svg_usage.model,
+        custom_llm_provider,
+        Usage(
+            prompt_tokens=svg_usage.input_tokens,
+            completion_tokens=svg_usage.output_tokens,
+            total_tokens=svg_usage.total_tokens,
+        ),
+    )
+    if authoring is None:
+        verbose_logger.debug("Unable to price SVG authoring usage for model=%s", svg_usage.model)
+        return rendering_cost
+    if report_token_cost is not None:
+        report_token_cost(*authoring, None)
+    return rendering_cost + authoring[0] + authoring[1]
+
+
+def _minimax_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    model_info: ModelInfo | None = None,
+    *,
+    report_token_cost: ImageTokenCostReporter | None,
+) -> float:
+    return _usage_image_cost(
+        model,
+        image_response,
+        litellm.LlmProviders.MINIMAX.value,
+        model_info,
+        report_token_cost,
+        token_priced_row=True,
+    )
+
+
 def _openai_image_cost_from_usage(
     model: str,
     image_response: ImageResponse,
@@ -61,38 +210,12 @@ def _openai_image_cost_from_usage(
     pricing: ModelInfo | None,
     report_token_cost: ImageTokenCostReporter | None,
 ) -> float | None:
-    from litellm.cost.image.providers.openai import cost_calculator as openai_gpt_image_cost_calculator
-
-    bill_usage: Final = partial(
-        openai_gpt_image_cost_calculator,
-        model=model,
-        image_response=image_response,
-        custom_llm_provider=custom_llm_provider,
-        model_info=pricing,
-    )
-    names_gpt_image: Final = "gpt-image" in model.lower()
-    rust_reads_usage: Final = (
-        image_response.svg_usage is None and attribute_or_none(image_response.usage, "input_tokens") is not None
-    )
-    bill_in_rust: Final = partial(
-        _rust_first_token_image_cost,
-        model,
-        custom_llm_provider,
-        image_response,
-        pricing,
-        infer_full_cache_split=True,
-        reports_on_model_row=False,
-        token_priced_row=not names_gpt_image,
-    )
-    if names_gpt_image:
-        rust_cost: Final = bill_in_rust(report_token_cost) if rust_reads_usage else None
-        return bill_usage(report_token_cost=report_token_cost) if rust_cost is None else rust_cost
+    if "gpt-image" in model.lower():
+        return _usage_image_cost(model, image_response, custom_llm_provider, pricing, report_token_cost)
     if not _deployment_prices_image_from_usage(pricing, image_response):
         return None
-    own_row_cost: Final = bill_in_rust(None) if rust_reads_usage else None
-    if own_row_cost is None:
-        return bill_usage(report_token_cost=report_token_cost) if bill_usage() > 0 else None
-    return bill_in_rust(report_token_cost) if own_row_cost > 0 else None
+    bill: Final = partial(_usage_image_cost, model, image_response, custom_llm_provider, pricing, token_priced_row=True)
+    return bill(report_token_cost) if bill() > 0 else None
 
 
 _IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
@@ -143,15 +266,7 @@ def _model_priced_image_cost_calculator(
                 return None
             return partial(_unpriced_returned_image_cost, custom_llm_provider=custom_llm_provider)
         case litellm.LlmProviders.MINIMAX.value:
-            from litellm.cost.image.providers.openai import (
-                cost_calculator as openai_gpt_image_cost_calculator,
-            )
-
-            return partial(
-                openai_gpt_image_cost_calculator,
-                custom_llm_provider=litellm.LlmProviders.MINIMAX.value,
-                report_token_cost=report_token_cost,
-            )
+            return partial(_minimax_image_cost, report_token_cost=report_token_cost)
         case _:
             return None
 

@@ -16,6 +16,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import convert_to_model_response_object
 from litellm.types.utils import (
@@ -41,13 +42,22 @@ def _use_local_model_cost_map(monkeypatch):
         litellm.get_model_info.cache_clear()
 
 
+def cost_calculator(
+    model: str, image_response: ImageResponse, custom_llm_provider: str, model_info: ModelInfo | None = None
+) -> float:
+    return CostCalculatorUtils.route_image_generation_cost_calculator(
+        model=model,
+        completion_response=image_response,
+        custom_llm_provider=custom_llm_provider,
+        model_info=model_info,
+    )
+
+
 class TestGPTImageCostCalculator:
     """Test the OpenAI gpt-image cost calculator"""
 
     def test_gpt_image_1_cost_no_usage(self):
         """Test that cost returns 0 when no usage data is available"""
-        from litellm.cost.image.providers.openai import cost_calculator
-
         image_response = ImageResponse(
             created=1234567890,
             data=[ImageObject(url="http://example.com/image.jpg")],
@@ -76,8 +86,6 @@ class TestGPTImageCostCalculator:
     def test_gpt_image_1_bills_deployment_output_cost_per_image_without_usage_tokens(
         self, usage: ImageUsage | None
     ) -> None:
-        from litellm.cost.image.providers.openai import cost_calculator
-
         image_response = ImageResponse(
             created=1234567890,
             data=[ImageObject(url="http://example.com/one.jpg"), ImageObject(url="http://example.com/two.jpg")],
@@ -259,8 +267,6 @@ def test_gpt_image_usage_with_output_breakdown_keeps_input_cache_modalities(
     cached_details: dict[str, int] | None,
     expected_input_cost: float,
 ) -> None:
-    from litellm.cost.image.providers.openai import cost_calculator
-
     response: Final = ImageResponse(data=[ImageObject(b64_json="x")])
     response.usage = Usage(
         prompt_tokens=10,
@@ -299,8 +305,6 @@ def test_gpt_image_usage_with_output_breakdown_keeps_input_cache_modalities(
 def test_fully_cached_image_usage_without_split_infers_modalities_only_for_openai_and_azure(
     provider: str, expected_input_cost: float
 ) -> None:
-    from litellm.cost.image.providers.openai import cost_calculator
-
     response: Final = ImageResponse(data=[ImageObject(b64_json="x")])
     response.usage = ImageUsage(
         input_tokens=10,
