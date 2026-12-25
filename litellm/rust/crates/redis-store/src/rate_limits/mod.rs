@@ -15,7 +15,7 @@ pub use self::types::{
     Increment, Local, WindowCount,
 };
 use crate::{
-    Error, Number, Pending, RequestRedis, Send,
+    Error, ErrorKind, Number, Pending, RequestRedis, Send,
     dual_cache::{DualCache, MemorySettings, PipelineIncrement},
     memory::{Clock, UpdateGuard, UpdateLock, system_clock},
     remote::{Remote, RemoteSlot},
@@ -216,7 +216,8 @@ impl RateLimits {
     }
 
     /// `TOKEN_INCREMENT_SCRIPT` on the request's post-call batch. A failed script falls back to
-    /// `increment_many` for these increments once the batch has gone out. `false` without Redis.
+    /// `increment_many` for these increments once the batch has gone out, or to memory alone when
+    /// Redis may have run it. `false` without Redis.
     pub fn token_increment_post_call(
         self: &Arc<Self>,
         request: &RequestRedis,
@@ -231,6 +232,14 @@ impl RateLimits {
             let Err(error) = declared.await_reply().await else {
                 return;
             };
+            if ErrorKind::from(&error).may_have_applied() {
+                crate::failure_log::redis_failure!(
+                    &error,
+                    "TTL preservation may have applied in Redis, so the tokens are counted in memory only"
+                );
+                store.increment_many_local(&increments);
+                return;
+            }
             crate::failure_log::redis_failure!(
                 &error,
                 "TTL preservation failed, falling back to regular pipeline"
@@ -256,15 +265,19 @@ impl RateLimits {
                 return;
             };
             crate::failure_log::redis_failure!(&error, failed);
-            if increment.amount.as_f64() > 0.0 {
-                store
-                    .increment(&Increment {
-                        counter: increment.counter,
-                        amount: increment.amount,
-                        ttl: increment.ttl,
-                    })
-                    .await;
+            if increment.amount.as_f64() <= 0.0 {
+                return;
             }
+            let plain = Increment {
+                counter: increment.counter,
+                amount: increment.amount,
+                ttl: increment.ttl,
+            };
+            if ErrorKind::from(&error).may_have_applied() {
+                store.increment_many_local(std::slice::from_ref(&plain));
+                return;
+            }
+            store.increment(&plain).await;
         });
         true
     }
@@ -302,6 +315,12 @@ impl RateLimits {
     /// `DualCache.async_increment_cache_pipeline`, whose failures only log.
     pub async fn increment_many(&self, increments: &[Increment]) {
         self.cache.increment_pipeline(&pipeline(increments)).await;
+    }
+
+    pub fn increment_many_local(&self, increments: &[Increment]) {
+        if let Err(error) = self.cache.increment_pipeline_local(&pipeline(increments)) {
+            crate::failure_log::redis_failure!(&error, "in-memory increment failed");
+        }
     }
 
     /// `DualCache.async_increment_cache_pipeline_post_call`: memory now, the Redis increments on

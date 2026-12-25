@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use tokio::{
+    io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinHandle,
@@ -12,6 +13,7 @@ use crate::{Error, ports::HOST};
 pub struct TcpProxy {
     port: u16,
     cuts: Arc<watch::Sender<u64>>,
+    mutes: Arc<watch::Sender<u64>>,
     accepting: JoinHandle<()>,
 }
 
@@ -20,11 +22,17 @@ impl TcpProxy {
         let listener = TcpListener::bind((HOST, 0)).await.map_err(Error::Port)?;
         let port = listener.local_addr().map_err(Error::Port)?.port();
         let cuts = Arc::new(watch::Sender::new(0));
-        let accepting =
-            litellm_call_scope::spawn_detached(accept(listener, upstream, cuts.clone()));
+        let mutes = Arc::new(watch::Sender::new(0));
+        let accepting = litellm_call_scope::spawn_detached(accept(
+            listener,
+            upstream,
+            cuts.clone(),
+            mutes.clone(),
+        ));
         Ok(Self {
             port,
             cuts,
+            mutes,
             accepting,
         })
     }
@@ -39,6 +47,13 @@ impl TcpProxy {
     pub fn blackhole_open_connections(&self) {
         self.cuts.send_modify(|cut| *cut += 1);
     }
+
+    /// Keeps passing every connection open now on to Redis but drops Redis's replies, so Redis runs
+    /// each command and the client times out waiting for it. Connections opened afterwards forward
+    /// normally.
+    pub fn drop_replies_on_open_connections(&self) {
+        self.mutes.send_modify(|mute| *mute += 1);
+    }
 }
 
 impl Drop for TcpProxy {
@@ -47,18 +62,49 @@ impl Drop for TcpProxy {
     }
 }
 
-async fn accept(listener: TcpListener, upstream: u16, cuts: Arc<watch::Sender<u64>>) {
+async fn accept(
+    listener: TcpListener,
+    upstream: u16,
+    cuts: Arc<watch::Sender<u64>>,
+    mutes: Arc<watch::Sender<u64>>,
+) {
     while let Ok((client, _)) = listener.accept().await {
-        litellm_call_scope::spawn_detached(forward(client, upstream, cuts.subscribe()));
+        litellm_call_scope::spawn_detached(forward(
+            client,
+            upstream,
+            cuts.subscribe(),
+            mutes.subscribe(),
+        ));
     }
 }
 
-async fn forward(mut client: TcpStream, upstream: u16, mut cut: watch::Receiver<u64>) {
-    let Ok(mut server) = TcpStream::connect((HOST, upstream)).await else {
+async fn forward(
+    client: TcpStream,
+    upstream: u16,
+    mut cut: watch::Receiver<u64>,
+    mut mute: watch::Receiver<u64>,
+) {
+    let Ok(server) = TcpStream::connect((HOST, upstream)).await else {
         return;
     };
+    let (mut client_reads, mut client_writes) = client.into_split();
+    let (mut server_reads, mut server_writes) = server.into_split();
+    let requests = async {
+        let _ = tokio::io::copy(&mut client_reads, &mut server_writes).await;
+        let _ = server_writes.shutdown().await;
+    };
+    let replies = async {
+        tokio::select! {
+            _ = tokio::io::copy(&mut server_reads, &mut client_writes) => {
+                let _ = client_writes.shutdown().await;
+            }
+            Ok(()) = mute.changed() => {
+                let _ = tokio::io::copy(&mut server_reads, &mut tokio::io::sink()).await;
+            }
+        }
+    };
     tokio::select! {
-        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+        _ = async { tokio::join!(requests, replies) } => {}
         _ = cut.changed() => {
             while cut.changed().await.is_ok() {}
         }

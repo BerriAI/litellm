@@ -1681,15 +1681,24 @@ impl Engine {
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
             };
-            if let Err(error) = outcome {
-                tracing::warn!(
-                    "TTL preservation failed, falling back to regular pipeline: {error}"
-                );
-                self.run_with_call_tag(
-                    "async_increment_pipeline",
-                    self.store.increment_many(&members),
-                )
-                .await;
+            match outcome {
+                Ok(()) => {}
+                Err(error) if error.may_have_applied() => {
+                    tracing::warn!(
+                        "TTL preservation may have applied in Redis, so the tokens are counted in memory only: {error}"
+                    );
+                    self.store.increment_many_local(&members);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "TTL preservation failed, falling back to regular pipeline: {error}"
+                    );
+                    self.run_with_call_tag(
+                        "async_increment_pipeline",
+                        self.store.increment_many(&members),
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -1807,7 +1816,7 @@ impl Engine {
         }
         for operation in remote {
             let increment = &operation.increment;
-            if self.store.has_redis() {
+            let failure = if self.store.has_redis() {
                 let guarded = GuardedIncrement {
                     counter: increment.counter.clone(),
                     expected_window_start: operation.expected_window_start.clone(),
@@ -1824,17 +1833,28 @@ impl Engine {
                 };
                 match outcome {
                     Ok(()) => continue,
-                    Err(error) => tracing::warn!(
-                        "Window-guarded token adjustment failed for {}: {error}",
-                        python_counter(&increment.counter)
-                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            "Window-guarded token adjustment failed for {}: {error}",
+                            python_counter(&increment.counter)
+                        );
+                        Some(error)
+                    }
                 }
+            } else {
+                None
+            };
+            if increment.amount.as_f64() <= 0.0 {
+                continue;
             }
-            if increment.amount.as_f64() > 0.0 {
-                let _ = self
-                    .run_with_call_tag("async_increment", self.store.increment(increment))
-                    .await;
+            if failure.as_ref().is_some_and(Failure::may_have_applied) {
+                self.store
+                    .increment_many_local(std::slice::from_ref(increment));
+                continue;
             }
+            let _ = self
+                .run_with_call_tag("async_increment", self.store.increment(increment))
+                .await;
         }
     }
 }
