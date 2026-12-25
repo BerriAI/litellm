@@ -38,7 +38,7 @@ from litellm.proxy.agent_endpoints.endpoints import (
 )
 from litellm.types.agents import AgentResponse, MakeAgentsPublicRequest, PatchAgentRequest
 from litellm.types.proxy.agent_identity import AgentIdentityBinding
-from tests.unit.proxy.fake_config_table import ConfigRows, ReplicaPrisma, RowsWithIds, StoredConfigRow
+from tests.unit.proxy.fake_config_table import ConfigRows, FirstSaveHangs, ReplicaPrisma, RowsWithIds, StoredConfigRow
 
 
 def _sample_agent_card_params() -> dict:
@@ -1702,6 +1702,34 @@ async def test_delete_agent_unpublishes_it_so_a_new_agent_reusing_its_id_starts_
     assert response == {"message": "Agent agent-1 deleted successfully"}
     assert rows.stored("litellm_settings")["public_agent_groups"] == ["agent-2"]
     assert litellm.public_agent_groups == ["agent-2"]
+
+
+@pytest.mark.asyncio
+async def test_delete_agent_still_deletes_when_its_unpublish_waits_behind_a_stuck_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    rows, registry = _replica_that_missed_a_publish(monkeypatch, stored_public_agent_groups=["agent-1"])
+    _ = _deletable_agent_one(monkeypatch, rows, registry)
+    agents_table: Final = SimpleNamespace(
+        find_unique=AsyncMock(return_value={"agent_id": "agent-1", "agent_name": "Agent One"})
+    )
+    stalled: Final = FirstSaveHangs(rows, tables={"litellm_agentstable": agents_table})
+    monkeypatch.setattr(proxy_server, "prisma_client", stalled)
+    monkeypatch.setattr(proxy_server, "_SECTION_SAVE_QUEUE_SECONDS", 0.05)
+
+    publish: Final = asyncio.create_task(
+        agent_endpoints.make_agent_public(agent_id="agent-2", user_api_key_dict=_PROXY_ADMIN)
+    )
+    await stalled.first_save_entered.wait()
+    response: Final = await asyncio.wait_for(
+        agent_endpoints.delete_agent(agent_id="agent-1", user_api_key_dict=_PROXY_ADMIN), timeout=5
+    )
+    stalled.let_first_save_finish.set()
+    await publish
+
+    assert response == {"message": "Agent agent-1 deleted successfully"}
 
 
 @pytest.mark.asyncio

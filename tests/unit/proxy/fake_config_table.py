@@ -1,7 +1,8 @@
 import asyncio
+import contextlib
 import json
 from collections import ChainMap
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
@@ -146,3 +147,23 @@ class ReplicaPrisma:
             else (self.rows.stored(value) if value in self.rows.serialized_rows else None)
         )
         return None if cached is None else SimpleNamespace(param_name=value, param_value=dict(cached))
+
+
+class FirstSaveHangs:
+    def __init__(self, rows: ConfigRows, tables: Mapping[str, object] | None = None) -> None:
+        self._replica: Final = ReplicaPrisma(rows, tables=tables)
+        self.first_save_entered: Final = asyncio.Event()
+        self.let_first_save_finish: Final = asyncio.Event()
+        self._saves = 0
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._replica, name)
+
+    @contextlib.asynccontextmanager
+    async def tx(self) -> AsyncIterator[SectionLockedTransaction]:
+        self._saves += 1
+        if self._saves == 1:
+            self.first_save_entered.set()
+            await self.let_first_save_finish.wait()
+        async with self._replica.tx() as transaction:
+            yield transaction

@@ -6174,6 +6174,7 @@ _CONFIG_PERSISTED_SECTIONS: Final = ("general_settings", "router_settings", "lit
 _CONFIG_UNMANAGED_EXCLUSIONS: Final = frozenset(("environment_variables", "model_list"))
 _CONFIG_SECTION_VALUES: Final = TypeAdapter(Mapping[str, JsonValue])
 _CONFIG_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_SECTION_SAVE_QUEUE_SECONDS: Final = 5.0
 
 
 def _listed_items(section: Mapping[str, JsonValue], key: str) -> tuple[str, ...]:
@@ -7024,8 +7025,19 @@ class ProxyConfig:
         section_name: str,
         rewrite: Callable[[Mapping[str, JsonValue]], Mapping[str, JsonValue]],
     ) -> _SectionRewrite:
-        async with self._section_write_locks[section_name]:
+        section_lock: Final = self._section_write_locks[section_name]
+        try:
+            await asyncio.wait_for(section_lock.acquire(), _SECTION_SAVE_QUEUE_SECONDS)
+        except asyncio.TimeoutError as busy:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Other saves to {section_name} are still running on this proxy, so this one was not saved. Retry it",
+                headers={"Retry-After": "1"},
+            ) from busy
+        try:
             return await _rewrite_config_section(prisma_client, section_name=section_name, rewrite=rewrite)
+        finally:
+            section_lock.release()
 
     async def _upsert_changed_config_section(
         self,
@@ -7109,7 +7121,7 @@ class ProxyConfig:
                 on_written=on_written,
                 aliases=aliases,
             )
-        except (ValidationError, PrismaError, httpx.HTTPError):
+        except (ValidationError, PrismaError, httpx.HTTPError, HTTPException):
             verbose_proxy_logger.exception("Could not remove %s from %s.%s", item, section_name, key)
 
     async def merge_mapping_setting(
