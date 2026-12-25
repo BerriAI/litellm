@@ -3,6 +3,7 @@ import copy
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -1332,6 +1333,133 @@ async def test_cancel_works_under_the_real_hooks_base64_batch_id() -> None:
     assert cancelled.status == "cancelling"
     assert harness.store.batch(batch.id).status == "cancelling"
     assert [write.unified_object_id for write in harness.table.writes] == [batch.id]
+
+
+def mocked_deployment(model_name: str, answer: str, tags: Sequence[str] = ()) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": "openai/gpt-5.6",
+            "api_key": "<API_KEY>",
+            "mock_response": answer,
+            **({"tags": list(tags)} if tags else {}),
+        },
+    }
+
+
+def tagged_complexity_router(routed_model: str, tags: Sequence[str]) -> dict[str, object]:
+    tiers: Final = {tier: [routed_model] for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")}
+    return {
+        "model_name": BATCH_MODEL,
+        "litellm_params": {
+            "model": "auto_router/complexity_router",
+            "complexity_router_default_model": routed_model,
+            "complexity_router_config": {"tiers": tiers},
+            "tags": list(tags),
+        },
+    }
+
+
+async def run_rows_through(
+    router: Router, row_metadata: object, team_tags: Sequence[str], rows: int = 4
+) -> dict[str, dict[str, object]]:
+    lines: Final = tuple(chat_row(f"row-{i}", f"hi {i}", litellm_metadata=row_metadata) for i in range(rows))
+    harness: Final = make_runner(content=jsonl(*lines))
+    harness.router.acompletion.side_effect = router.acompletion
+    await harness.runner.create(
+        create_request=batch_request(CHAT_ENDPOINT),
+        unified_input_file_id=INPUT_FILE_ID,
+        model=BATCH_MODEL,
+        provider="hosted_vllm",
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", team_id="team-1", team_metadata={"tags": team_tags}),
+        request_tags=team_tags,
+    )
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+    return {
+        custom_id: line["response"]
+        for call in harness.uploads.calls
+        for custom_id, line in call.lines().items()
+    }
+
+
+async def spend_past_the_tag_budget(router: Router, tag: str) -> str:
+    direct_call: Final = partial(
+        router.acompletion, model=BATCH_MODEL, messages=[{"role": "user", "content": "hi"}], metadata={"tags": [tag]}
+    )
+    await direct_call()
+    for _ in range(100):
+        try:
+            await direct_call()
+        except Exception as refused:  # noqa: BLE001  # the refusal a direct call gets is what rows must match
+            return str(refused)
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"a direct call tagged {tag!r} was never refused for its spent budget")
+
+
+ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS: Final = pytest.mark.parametrize(
+    "row_metadata",
+    [{"tags": ["fast"]}, {"tags": []}, {"tags": "fast"}, {"tags": ["fast"], "inherited_tags": []}],
+    ids=["own-tags", "empty-tags", "tags-not-a-list", "own-inherited-tags"],
+)
+
+
+@ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS
+async def test_rows_that_set_their_own_tags_are_refused_once_a_team_tag_budget_is_spent(
+    monkeypatch: pytest.MonkeyPatch, row_metadata: object
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(litellm, "tag_budget_config", {"team-budget": {"max_budget": 1e-9, "budget_duration": "1d"}})
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "served")])
+    refusal: Final = "Exceeded budget for tag='team-budget'"
+    assert refusal in await spend_past_the_tag_budget(router, "team-budget")
+
+    responses: Final = await run_rows_through(router, row_metadata, ["team-budget"])
+
+    assert [refusal in str(response["body"]) for response in responses.values()] == [True] * 4
+
+
+async def test_rows_are_still_refused_for_a_spent_budget_on_their_own_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(litellm, "tag_budget_config", {"premium": {"max_budget": 1e-9, "budget_duration": "1d"}})
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "served")])
+    refusal: Final = "Exceeded budget for tag='premium'"
+    assert refusal in await spend_past_the_tag_budget(router, "premium")
+
+    responses: Final = await run_rows_through(router, {"tags": ["premium"]}, ["team-budget"])
+
+    assert [refusal in str(response["body"]) for response in responses.values()] == [True] * 4
+
+
+@ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS
+async def test_rows_that_set_their_own_tags_take_the_pre_routing_strategy_their_team_tag_picks(
+    row_metadata: object,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            tagged_complexity_router("team-tier", ["team-route"]),
+            tagged_complexity_router("default-tier", ["default"]),
+            mocked_deployment("team-tier", "team tier"),
+            mocked_deployment("default-tier", "default tier"),
+        ]
+    )
+
+    responses: Final = await run_rows_through(router, row_metadata, ["team-route"])
+
+    assert {response["body"]["choices"][0]["message"]["content"] for response in responses.values()} == {"team tier"}
+
+
+async def test_rows_that_set_their_own_tags_still_pick_deployments_by_those_tags() -> None:
+    router: Final = Router(
+        model_list=[
+            mocked_deployment(BATCH_MODEL, "gpu", ["gpu"]),
+            mocked_deployment(BATCH_MODEL, "cpu", ["cpu"]),
+        ],
+        enable_tag_filtering=True,
+    )
+
+    responses: Final = await run_rows_through(router, {"tags": ["cpu"]}, ["gpu"], rows=12)
+
+    assert {response["body"]["choices"][0]["message"]["content"] for response in responses.values()} == {"cpu"}
 
 
 TEAM_A: Final = UserAPIKeyAuth(api_key="team-a-token", user_id="user-a", team_id="team-a")

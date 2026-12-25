@@ -18,7 +18,11 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
-from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, LITELLM_EXECUTED_BATCH_CONCURRENCY
+from litellm.constants import (
+    EXACT_CACHE_PARTITION_METADATA_KEY,
+    LITELLM_EXECUTED_BATCH_CONCURRENCY,
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
+)
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
@@ -33,6 +37,10 @@ from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_B
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
+from litellm.router_strategy.tag_based_routing import (
+    get_tag_metadata_variable_name_from_kwargs,
+    get_tags_from_request_kwargs,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import LITELLM_EXECUTED_BATCH_PROVIDERS, ExtractedFileData, LiteLLMBatch, LlmProviders
@@ -120,6 +128,21 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     if claimed is None:
         return body
     return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+
+
+def _with_batch_request_tags(params: Mapping[str, object], batch_tags: Sequence[str]) -> Mapping[str, object]:
+    own: Final = as_str_mapping(params.get("litellm_metadata"))
+    if own is None or get_tag_metadata_variable_name_from_kwargs(params) != "litellm_metadata":
+        return params
+    row_tags: Final = get_tags_from_request_kwargs(params, metadata_variable_name="litellm_metadata")
+    return {
+        **params,
+        "litellm_metadata": {
+            **own,
+            "tags": list(dict.fromkeys((*batch_tags, *row_tags))),
+            ROUTING_REQUEST_TAGS_METADATA_KEY: row_tags,
+        },
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -657,12 +680,15 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         params: Final = MappingProxyType(
-            {
-                **_without_proxy_owned_metadata(line.body),
-                "model": run.model,
-                "metadata": self._row_metadata(run),
-                "disable_fallbacks": True,
-            }
+            _with_batch_request_tags(
+                {
+                    **_without_proxy_owned_metadata(line.body),
+                    "model": run.model,
+                    "metadata": self._row_metadata(run),
+                    "disable_fallbacks": True,
+                },
+                run.request_tags,
+            )
         )
         return _dump(await self._router_call(run.endpoint)(**params))
 
