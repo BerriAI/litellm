@@ -17,7 +17,7 @@ This pattern can be replicated for other message formats (e.g., Anthropic).
 import json
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast
@@ -31,7 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     replayed_tool_search_tool_names,
 )
 from litellm.constants import JSON_MODE_PREAMBLE_TEXT_KEY
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -44,6 +44,15 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
     StreamTransformSink,
+)
+from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
+    DeploymentLookup,
+    FallbackSettings,
+    ReasoningLookups,
+    proxy_deployments,
+    proxy_router_settings,
+    scan_replayed_reasoning,
+    sent_chat_reasoning,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
@@ -119,6 +128,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
     delivers_ended_stream_rewrites = True
     assembles_streamed_response = True
 
+    def __init__(
+        self,
+        deployment_lookup: Callable[[], DeploymentLookup | None] = proxy_deployments,
+        router_settings: Callable[[], FallbackSettings | None] = proxy_router_settings,
+    ) -> None:
+        super().__init__()
+        self._reasoning_lookups: Final = ReasoningLookups(deployment_lookup, router_settings)
+
     def get_structured_messages(
         self, data: Mapping[str, object], *, keep_tool_errors: bool = False
     ) -> list[AllMessageValues] | None:
@@ -171,6 +188,18 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 scan_only_tool_results=scan_only_tool_results,
                 include_tool_calls=include_tool_calls,
             )
+        request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: the request body arrives untyped
+        message_items: Final = cast("Sequence[object]", messages)  # cast-ok: request messages arrive untyped
+        reasoning_texts: Final = (
+            await sent_chat_reasoning(request_fields, message_items, self._reasoning_lookups)
+            if not role_out_of_guardrail_scope(
+                "assistant",
+                skip_system_message=skip_system,
+                skip_tool_message=skip_tool,
+                scan_only_tool_results=scan_only_tool_results,
+            )
+            else ()
+        )
 
         structured_messages: Final = self.get_structured_messages(data)
         server_tool_call_tasks: Final = tuple(
@@ -294,7 +323,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     )
 
         elif (
-            not images_to_check
+            not (images_to_check or reasoning_texts)
             and not guardrail_to_apply.records_own_guardrail_information
             and (not_run_reason := self._not_run_reason(messages)) is not None
         ):
@@ -304,6 +333,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 guardrail_status="not_run",
             )
 
+        await scan_replayed_reasoning(
+            guardrail_to_apply,
+            reasoning_texts,
+            as_object_list(request_fields.get("messages")) or (),
+            cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
+            litellm_logging_obj,
+            model=request_fields.get("model"),
+        )
         verbose_proxy_logger.debug(
             "OpenAI Chat Completions: Processed input messages: %s",
             data.get("messages"),

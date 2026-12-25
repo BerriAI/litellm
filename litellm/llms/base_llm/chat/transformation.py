@@ -593,6 +593,26 @@ class BaseConfig(ABC):
     def refuses_reasoning_effort(self, model: str, reasoning_effort: object, *, base_model: str | None) -> bool:
         return False
 
+    async def request_body(
+        self,
+        model: str,
+        messages: list[AllMessageValues],  # mutable-ok: the transform contract takes a list
+        optional_params: dict[str, object],  # mutable-ok: transforms pop from the params they get
+        litellm_params: dict[str, object],  # mutable-ok: the transform contract takes a dict
+    ) -> object:
+        """The body this config sends the provider for ``messages``, built by the same transform the call uses."""
+        if self.uses_async_transform_request:
+            return await self.async_transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the transform contract types its dicts loosely
+                model=model,
+                messages=messages,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                headers={},
+            )
+        return self.transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the transform contract types its dicts loosely
+            model=model, messages=messages, optional_params=optional_params, litellm_params=litellm_params, headers={}
+        )
+
     def post_stream_processing(self, stream: object) -> object:
         """Hook for providers to post-process streaming responses. Default: pass-through."""
         return stream

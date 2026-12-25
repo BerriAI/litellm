@@ -192,6 +192,7 @@ from .transformation import (
     async_transform_request_body,
     gemini_convert_messages_with_history,
     sync_transform_request_body,
+    transform_request_body,  # pyright: ignore[reportUnknownVariableType]  # its optional_params is an untyped dict
 )
 from .web_search_calls import gemini_web_search_calls
 
@@ -4106,6 +4107,27 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         headers: Mapping[str, object],
     ) -> dict[str, object]:
         raise NotImplementedError("Vertex AI has a custom implementation of transform_request. Needs sync + async.")
+
+    async def request_body(
+        self,
+        model: str,
+        messages: list[AllMessageValues],  # mutable-ok: the transform contract takes a list
+        optional_params: dict[str, object],  # mutable-ok: transforms pop from the params they get
+        litellm_params: dict[str, object],  # mutable-ok: the transform contract takes a dict
+    ) -> object:
+        provider: Final = litellm_params.get("custom_llm_provider")
+        return transform_request_body(
+            messages=messages,
+            model=model,
+            optional_params=optional_params,
+            custom_llm_provider="gemini"
+            if provider == "gemini"
+            else "vertex_ai_beta"
+            if provider == "vertex_ai_beta"
+            else "vertex_ai",
+            litellm_params=litellm_params,
+            cached_content=None,
+        )
 
     def validate_environment(
         self,

@@ -91,9 +91,7 @@ from litellm.llms.anthropic.messages.native.handler import (
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _BridgeTarget,  # pyright: ignore[reportPrivateUsage]  # the handler's own bridge target
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _native_messages_config as native_messages_config,  # pyright: ignore[reportPrivateUsage]  # the handler's own config lookup
+    native_messages_config,
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _resolve_requested_provider as _requested_provider,  # pyright: ignore[reportPrivateUsage]  # the handler's own provider resolution

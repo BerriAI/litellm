@@ -13,7 +13,6 @@ Pattern Overview:
 """
 
 import json
-import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from copy import deepcopy
@@ -69,6 +68,15 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
     StreamTransformSink,
+)
+from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
+    DeploymentLookup,
+    FallbackSettings,
+    ReasoningLookups,
+    proxy_deployments,
+    proxy_router_settings,
+    scan_replayed_reasoning,
+    sent_messages_thinking,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_inline_tool_definitions,
@@ -161,20 +169,6 @@ class ToolUseInputTarget:
 
 MessageTextTarget = MessageContentTarget | ContentBlockTextTarget | ToolResultStringTarget | ToolResultBlockTextTarget
 InputWriteBackTarget = SystemStringTarget | SystemBlockTextTarget | MessageTextTarget
-
-
-class DeploymentLookup(Protocol):
-    def deployments(
-        self, model_name: str | None = None, *, team_id: str | None = None
-    ) -> Sequence[Mapping[str, object]] | None: ...
-
-
-def _proxy_deployments() -> DeploymentLookup | None:
-    if "litellm.proxy.proxy_server" not in sys.modules:
-        return None
-    from litellm.proxy.proxy_server import llm_router
-
-    return llm_router.registry() if llm_router is not None else None
 
 
 def _deployment_consumes_cache_control(deployment: Mapping[str, object]) -> bool:
@@ -937,10 +931,15 @@ class AnthropicMessagesHandler(BaseTranslation):
     delivers_ended_stream_rewrites = True
     assembles_streamed_response = True
 
-    def __init__(self, deployment_lookup: Callable[[], DeploymentLookup | None] = _proxy_deployments):
+    def __init__(
+        self,
+        deployment_lookup: Callable[[], DeploymentLookup | None] = proxy_deployments,
+        router_settings: Callable[[], FallbackSettings | None] = proxy_router_settings,
+    ) -> None:
         super().__init__()
         self.adapter = LiteLLMAnthropicMessagesAdapter()
         self._deployment_lookup: Final = deployment_lookup
+        self._reasoning_lookups: Final = ReasoningLookups(deployment_lookup, router_settings)
 
     def post_call_hook_response(self, response: object) -> object:
         if not isinstance(response, ModelResponse):
@@ -1315,6 +1314,16 @@ class AnthropicMessagesHandler(BaseTranslation):
             *top_level_system_scanned,
             *(item for one_message in extracted for item in one_message.scanned),
         )
+        message_items: Final = cast("Sequence[object]", messages)  # cast-ok: request messages arrive untyped
+        reasoning_texts: Final = (
+            ()
+            if scan_only_tool_results
+            else await sent_messages_thinking(
+                {**(request_data if request_data is not None else request_fields), "model": model},
+                message_items,
+                self._reasoning_lookups,
+            )
+        )
         texts_to_check: Final = [item.text for item in scanned]
         images_to_check: Final = [image for one_message in extracted for image in one_message.images]
         scanned_tool_calls: Final = tuple(item for one_message in extracted for item in one_message.tool_calls)
@@ -1405,6 +1414,14 @@ class AnthropicMessagesHandler(BaseTranslation):
                     scanned_system_blocks=scanned_system_blocks,
                 )
 
+        await scan_replayed_reasoning(
+            guardrail_to_apply,
+            reasoning_texts,
+            as_object_list(request_fields.get("messages")) or (),
+            request_data or cast("dict[str, object]", data),  # cast-ok: the request dict arrives untyped
+            litellm_logging_obj,
+            model=model,
+        )
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 
         return data

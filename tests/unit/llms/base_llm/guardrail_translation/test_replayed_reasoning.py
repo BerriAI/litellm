@@ -1,0 +1,1100 @@
+import json
+from copy import deepcopy
+from collections.abc import Mapping
+from typing import Final, Literal
+
+import pytest
+
+import litellm
+from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import UNMASKED_SIGNED_THINKING_NOTE
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+from litellm.types.utils import GenericGuardrailAPIInputs
+
+CANARY: Final = "CANARY-7"
+MASKED: Final = "[MASKED]"
+SIGNATURE: Final = "c2lnbmF0dXJl"
+
+DEPLOYMENTS: Final = {
+    "deepseek": {"model": "deepseek/deepseek-v4-pro"},
+    "moonshot": {"model": "moonshot/kimi-k3"},
+    "vllm": {"model": "hosted_vllm/qwen3", "api_base": "http://vllm.internal:8000/v1"},
+    "kimi-anthropic": {"model": "anthropic/kimi-k2.5", "api_base": "https://api.moonshot.ai/anthropic"},
+    "magistral": {"model": "mistral/magistral-medium-latest"},
+    "openai": {"model": "openai/gpt-5.5"},
+    "azure": {
+        "model": "azure/gpt-5",
+        "api_base": "https://example-resource.openai.azure.com",
+        "api_version": "2025-04-01",
+    },
+    "openrouter": {"model": "openrouter/deepseek/deepseek-r1"},
+    "xai": {"model": "xai/grok-4"},
+    "together": {"model": "together_ai/deepseek-ai/DeepSeek-R1"},
+    "fireworks": {"model": "fireworks_ai/accounts/fireworks/models/deepseek-r1"},
+    "litellm-proxy": {"model": "litellm_proxy/upstream-model", "api_base": "http://upstream.internal:4000"},
+    "openai-compatible": {"model": "openai/qwen3", "api_base": "http://vllm.internal:8000/v1"},
+    "gemini": {"model": "gemini/gemini-2.5-pro"},
+    "bedrock-converse-deepseek": {"model": "bedrock/us.deepseek.r1-v1:0", "aws_region_name": "us-east-1"},
+    "bedrock-invoke-kimi": {"model": "bedrock/invoke/moonshot.kimi-k2-thinking", "aws_region_name": "us-east-1"},
+    "bedrock-invoke-gpt-oss": {"model": "bedrock/invoke/openai.gpt-oss-120b-1:0", "aws_region_name": "us-east-1"},
+    "bedrock-invoke-claude": {
+        "model": "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "aws_region_name": "us-east-1",
+    },
+    "bedrock-deepseek-r1": {"model": "bedrock/deepseek_r1/us.deepseek.r1-v1:0", "aws_region_name": "us-east-1"},
+    "minimax": {"model": "minimax/MiniMax-M3"},
+    "tencent": {"model": "tencent/hunyuan-turbos-latest"},
+    "bigmodel": {"model": "bigmodel/glm-4.6"},
+    "groq": {"model": "groq/llama-3.3-70b-versatile"},
+    "claude": {"model": "anthropic/claude-sonnet-4-5"},
+    "mistral-7b": {"model": "mistral/open-mistral-7b"},
+    "voyage-embeddings": {"model": "voyage/voyage-3.5"},
+}
+
+
+class CanaryMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="canary-mask")
+        self.seen_texts: list[str] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = inputs.get("texts", [])
+        self.seen_texts.extend(texts)
+        return {**inputs, "texts": [text.replace(CANARY, MASKED) for text in texts]}
+
+    def saw_canary(self) -> bool:
+        return any(CANARY in text for text in self.seen_texts)
+
+
+class CanaryBlockingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="canary-block")
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any(CANARY in text for text in inputs.get("texts", [])):
+            raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message="canary found")
+        return inputs
+
+
+APPLICATION_PROFILE: Final = "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+MORE_DEPLOYMENTS: Final = (
+    {
+        "model_name": "bedrock-claude-profile",
+        "litellm_params": {"model": APPLICATION_PROFILE, "aws_region_name": "us-east-1"},
+        "model_info": {"base_model": "bedrock/anthropic.claude-haiku-5-5"},
+    },
+    {"model_name": "claude-or-kimi", "litellm_params": dict(DEPLOYMENTS["claude"])},
+    {"model_name": "claude-or-kimi", "litellm_params": dict(DEPLOYMENTS["kimi-anthropic"])},
+    {
+        "model_name": "deepseek-thinking",
+        "litellm_params": {"model": "deepseek/deepseek-v4-pro", "thinking": {"type": "enabled"}},
+    },
+    {
+        "model_name": "deepseek-high-effort",
+        "litellm_params": {"model": "deepseek/deepseek-v4-pro", "reasoning_effort": "high"},
+    },
+)
+
+
+def _router(**fallback_settings: object) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            *({"model_name": name, "litellm_params": dict(params)} for name, params in DEPLOYMENTS.items()),
+            *deepcopy(MORE_DEPLOYMENTS),
+        ],
+        **fallback_settings,
+    )
+
+
+@pytest.fixture(scope="module")
+def targets() -> litellm.Router:
+    return _router()
+
+
+def _chat_handler(router: litellm.Router) -> OpenAIChatCompletionsHandler:
+    return OpenAIChatCompletionsHandler(deployment_lookup=router.registry, router_settings=router.settings)
+
+
+def _messages_handler(router: litellm.Router) -> AnthropicMessagesHandler:
+    return AnthropicMessagesHandler(deployment_lookup=router.registry, router_settings=router.settings)
+
+
+def _responses_handler(router: litellm.Router) -> OpenAIResponsesHandler:
+    return OpenAIResponsesHandler(deployment_lookup=router.registry, router_settings=router.settings)
+
+
+def _notes_unmasked_signed_thinking(data: dict[str, object]) -> bool:
+    return any(entry.get("guardrail_action") == UNMASKED_SIGNED_THINKING_NOTE for entry in guardrail_log_entries(data))
+
+
+def _with_canary_masked(value: dict[str, object]) -> dict[str, object]:
+    return json.loads(json.dumps(value).replace(CANARY, MASKED))
+
+
+def _chat_request(model_group: str, assistant_turn: dict[str, object], **params: object) -> dict[str, object]:
+    return {
+        "model": model_group,
+        "messages": [
+            {"role": "user", "content": "What did you plan?"},
+            assistant_turn,
+            {"role": "user", "content": "Go on."},
+        ],
+        **params,
+    }
+
+
+def _turn(**fields: object) -> dict[str, object]:
+    return {"role": "assistant", "content": "Done.", **fields}
+
+
+REASONING_CONTENT: Final = _turn(reasoning_content=f"Plan {CANARY}")
+UNSIGNED_BLOCK: Final = _turn(thinking_blocks=[{"type": "thinking", "thinking": f"Plan {CANARY}"}])
+STORED_REASONING: Final = _turn(provider_specific_fields={"reasoning_content": f"Plan {CANARY}"})
+THINKING_PART: Final = {
+    "role": "assistant",
+    "content": [{"type": "thinking", "thinking": f"Plan {CANARY}"}, {"type": "text", "text": "Done."}],
+}
+THINK_CHUNK: Final = {
+    "role": "assistant",
+    "content": [
+        {"type": "thinking", "thinking": [{"type": "text", "text": f"Plan {CANARY}"}, {"type": "reference", "id": 3}]},
+        {"type": "text", "text": "Done."},
+    ],
+}
+EVERY_SHAPE: Final = {
+    "role": "assistant",
+    "content": [
+        {"type": "thinking", "thinking": f"Part {CANARY}"},
+        {"type": "thinking", "thinking": f"Signed part {CANARY}", "signature": SIGNATURE},
+        {"type": "thinking", "thinking": [{"type": "text", "text": f"Chunk {CANARY}"}]},
+        {"type": "text", "text": "Done."},
+    ],
+    "reasoning_content": f"Plan {CANARY}",
+    "provider_specific_fields": {"reasoning_content": f"Stored {CANARY}"},
+    "thinking_blocks": [
+        {"type": "thinking", "thinking": f"Block {CANARY}"},
+        {"type": "thinking", "thinking": f"Signed block {CANARY}", "signature": SIGNATURE},
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_group", "assistant_turn"),
+    [
+        ("deepseek", REASONING_CONTENT),
+        ("moonshot", REASONING_CONTENT),
+        ("moonshot", THINKING_PART),
+        ("vllm", REASONING_CONTENT),
+        ("vllm", THINKING_PART),
+        ("kimi-anthropic", REASONING_CONTENT),
+        ("kimi-anthropic", UNSIGNED_BLOCK),
+        ("kimi-anthropic", THINKING_PART),
+        ("magistral", REASONING_CONTENT),
+        ("magistral", UNSIGNED_BLOCK),
+        ("magistral", THINK_CHUNK),
+        ("openai", REASONING_CONTENT),
+        ("openai", THINKING_PART),
+        ("openai", THINK_CHUNK),
+        ("azure", REASONING_CONTENT),
+        ("azure", UNSIGNED_BLOCK),
+        ("azure", STORED_REASONING),
+        ("openrouter", REASONING_CONTENT),
+        ("xai", REASONING_CONTENT),
+        ("together", REASONING_CONTENT),
+        ("fireworks", REASONING_CONTENT),
+        ("litellm-proxy", REASONING_CONTENT),
+        ("litellm-proxy", UNSIGNED_BLOCK),
+        ("openai-compatible", UNSIGNED_BLOCK),
+        ("gemini", REASONING_CONTENT),
+        ("bedrock-converse-deepseek", UNSIGNED_BLOCK),
+        ("bedrock-converse-deepseek", THINKING_PART),
+        ("bedrock-invoke-kimi", REASONING_CONTENT),
+        ("bedrock-invoke-gpt-oss", REASONING_CONTENT),
+        ("bedrock-deepseek-r1", THINKING_PART),
+        ("groq", THINKING_PART),
+    ],
+)
+async def test_chat_masks_replayed_reasoning_in_the_field_the_target_sends(
+    model_group: str, assistant_turn: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = _chat_request(model_group, deepcopy(assistant_turn))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(assistant_turn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_group", "assistant_turn"),
+    [
+        ("claude", EVERY_SHAPE),
+        ("mistral-7b", EVERY_SHAPE),
+        ("voyage-embeddings", EVERY_SHAPE),
+        ("no-such-model", EVERY_SHAPE),
+        ("", EVERY_SHAPE),
+        ("openai", UNSIGNED_BLOCK),
+        ("openai", STORED_REASONING),
+        ("deepseek", THINKING_PART),
+        ("deepseek", STORED_REASONING),
+        ("gemini", UNSIGNED_BLOCK),
+        ("gemini", THINKING_PART),
+        ("groq", REASONING_CONTENT),
+        ("bedrock-converse-deepseek", REASONING_CONTENT),
+        ("kimi-anthropic", THINK_CHUNK),
+        ("bedrock-invoke-claude", UNSIGNED_BLOCK),
+        ("bedrock-deepseek-r1", REASONING_CONTENT),
+    ],
+)
+async def test_chat_leaves_reasoning_the_target_drops_unscanned(
+    model_group: str, assistant_turn: dict[str, object], targets: litellm.Router
+) -> None:
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _chat_request(model_group, deepcopy(assistant_turn))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["messages"][1] == assistant_turn
+    assert not guardrail.saw_canary()
+
+
+@pytest.mark.asyncio
+async def test_chat_scans_reasoning_in_a_conversation_with_images_files_and_tool_calls(targets: litellm.Router) -> None:
+    tool_turn: Final = {
+        "role": "assistant",
+        "content": None,
+        "reasoning_content": f"Plan {CANARY}",
+        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": '{"q": "a"}'}}],
+    }
+    user_turn: Final = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Look at this."},
+            {"type": "image_url", "image_url": {"url": "https://images.example.com/cat.png"}},
+            {"type": "file", "file": {"file_id": "file-1"}},
+        ],
+    }
+    data: Final = {
+        "model": "kimi-anthropic",
+        "messages": [
+            deepcopy(user_turn),
+            deepcopy(tool_turn),
+            {"role": "tool", "tool_call_id": "call_1", "content": "found"},
+            {"role": "user", "content": "Go on."},
+        ],
+    }
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][:2] == [user_turn, _with_canary_masked(tool_turn)]
+
+
+@pytest.mark.asyncio
+async def test_deepseek_scans_the_stored_reasoning_it_promotes_in_thinking_mode(targets: litellm.Router) -> None:
+    data: Final = _chat_request("deepseek", deepcopy(STORED_REASONING), thinking={"type": "enabled"})
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(STORED_REASONING)
+
+
+@pytest.mark.asyncio
+async def test_deepseek_leaves_the_stored_copy_alone_when_the_turn_carries_its_own_reasoning(
+    targets: litellm.Router,
+) -> None:
+    turn: Final = _turn(reasoning_content="Plan A", provider_specific_fields={"reasoning_content": f"Old {CANARY}"})
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _chat_request("deepseek", deepcopy(turn), thinking={"type": "enabled"})
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["messages"][1] == turn
+    assert "Plan A" in guardrail.seen_texts
+    assert not guardrail.saw_canary()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("with_tool_call", "scanned"), [(True, True), (False, False)])
+async def test_moonshot_scans_stored_reasoning_only_on_the_tool_call_turns_it_promotes(
+    with_tool_call: bool, scanned: bool, targets: litellm.Router
+) -> None:
+    tool_calls: Final = (
+        {"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]}
+        if with_tool_call
+        else {}
+    )
+    turn: Final = {**STORED_REASONING, **tool_calls}
+    messages: Final = [
+        {"role": "user", "content": "Look it up."},
+        deepcopy(turn),
+        *([{"role": "tool", "tool_call_id": "call_1", "content": "found"}] if with_tool_call else []),
+        {"role": "user", "content": "Go on."},
+    ]
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = {"model": "moonshot", "messages": messages}
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert guardrail.saw_canary() is scanned
+    assert data["messages"][1] == (_with_canary_masked(turn) if scanned else turn)
+
+
+MISTRAL_BOTH: Final = _turn(
+    reasoning_content="Plan A", thinking_blocks=[{"type": "thinking", "thinking": f"Old {CANARY}"}]
+)
+MISTRAL_NO_OUTPUT: Final = {"role": "assistant", "content": None, "reasoning_content": f"Plan {CANARY}"}
+MISTRAL_CHUNK_AND_REASONING: Final = {**THINK_CHUNK, "reasoning_content": f"Old {CANARY}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("assistant_turn", "expected_turn"),
+    [
+        (MISTRAL_BOTH, MISTRAL_BOTH),
+        (MISTRAL_NO_OUTPUT, MISTRAL_NO_OUTPUT),
+        (
+            MISTRAL_CHUNK_AND_REASONING,
+            {**_with_canary_masked(THINK_CHUNK), "reasoning_content": f"Old {CANARY}"},
+        ),
+    ],
+)
+async def test_mistral_scans_only_the_reasoning_it_replays_for_that_turn(
+    assistant_turn: dict[str, object], expected_turn: dict[str, object], targets: litellm.Router
+) -> None:
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _chat_request("magistral", deepcopy(assistant_turn))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["messages"][1] == expected_turn
+    assert f"Old {CANARY}" not in guardrail.seen_texts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback_settings",
+    [
+        {"fallbacks": [{"claude": ["deepseek"]}]},
+        {"context_window_fallbacks": [{"claude": ["deepseek"]}]},
+        {"content_policy_fallbacks": [{"claude": [{"model": "deepseek"}]}]},
+        {"default_fallbacks": ["deepseek"]},
+        {"fallbacks": [{"claude": ["mistral-7b"]}, {"mistral-7b": ["deepseek"]}]},
+    ],
+)
+async def test_chat_scans_reasoning_a_configured_fallback_group_would_send(
+    fallback_settings: dict[str, object],
+) -> None:
+    data: Final = _chat_request("claude", deepcopy(REASONING_CONTENT))
+
+    await _chat_handler(_router(**fallback_settings)).process_input_messages(
+        data=data, guardrail_to_apply=CanaryMaskingGuardrail()
+    )
+
+    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
+
+
+@pytest.mark.asyncio
+async def test_chat_scans_reasoning_a_fallback_the_request_names_would_send(targets: litellm.Router) -> None:
+    data: Final = _chat_request("claude", deepcopy(REASONING_CONTENT), fallbacks=["deepseek"])
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
+
+
+@pytest.mark.asyncio
+async def test_chat_ignores_fallbacks_when_the_request_disables_them() -> None:
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _chat_request("claude", deepcopy(REASONING_CONTENT), disable_fallbacks=True)
+
+    await _chat_handler(_router(fallbacks=[{"claude": ["deepseek"]}])).process_input_messages(
+        data=data, guardrail_to_apply=guardrail
+    )
+
+    assert data["messages"][1] == REASONING_CONTENT
+    assert not guardrail.saw_canary()
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_guardrail_stops_signed_thinking_bound_for_a_host_that_ignores_signatures(
+    targets: litellm.Router,
+) -> None:
+    signed_turn: Final = _turn(thinking_blocks=[{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}])
+
+    with pytest.raises(GuardrailRaisedException):
+        await _chat_handler(targets).process_input_messages(
+            data=_chat_request("kimi-anthropic", signed_turn), guardrail_to_apply=CanaryBlockingGuardrail()
+        )
+
+
+@pytest.mark.asyncio
+async def test_signed_thinking_a_guardrail_leaves_alone_goes_through_unchanged(targets: litellm.Router) -> None:
+    signed_turn: Final = _turn(
+        thinking_blocks=[{"type": "thinking", "thinking": "Check the logs", "signature": SIGNATURE}]
+    )
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _chat_request("kimi-anthropic", deepcopy(signed_turn))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["messages"][1] == signed_turn
+    assert "Check the logs" in guardrail.seen_texts
+
+
+@pytest.mark.asyncio
+async def test_a_masking_guardrail_rewrites_signed_thinking_no_target_verifies(targets: litellm.Router) -> None:
+    signed_turn: Final = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}, {"type": "text", "text": "ok"}],
+    }
+    data: Final = _chat_request("kimi-anthropic", deepcopy(signed_turn))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(signed_turn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_group", "router_settings", "request_params"),
+    [
+        ("claude-or-kimi", {}, {}),
+        ("claude", {}, {"fallbacks": ["kimi-anthropic"]}),
+        ("claude", {"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {}),
+    ],
+)
+async def test_chat_leaves_signed_thinking_a_target_verifies_as_sent_and_notes_the_skipped_mask(
+    model_group: str, router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
+    signed_turn: Final = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}, {"type": "text", "text": "ok"}],
+    }
+    data: Final = _chat_request(model_group, deepcopy(signed_turn), **request_params)
+    guardrail: Final = CanaryMaskingGuardrail()
+
+    await _chat_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
+        data=data, guardrail_to_apply=guardrail
+    )
+
+    assert data["messages"][1] == signed_turn
+    assert guardrail.saw_canary()
+    assert _notes_unmasked_signed_thinking(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_params"),
+    [({}, {"fallbacks": ["kimi-anthropic"]}), ({"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {})],
+)
+async def test_a_blocking_guardrail_still_blocks_claude_signed_thinking_a_fallback_would_forward(
+    router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
+    signed_turn: Final = _turn(thinking_blocks=[{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}])
+
+    with pytest.raises(GuardrailRaisedException):
+        await _chat_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
+            data=_chat_request("claude", signed_turn, **request_params), guardrail_to_apply=CanaryBlockingGuardrail()
+        )
+
+
+REPLAYED_REASONING_FIELDS: Final = _turn(
+    reasoning=f"Reasoning {CANARY}",
+    thinking=f"Thinking {CANARY}",
+    reasoning_details=[
+        {"type": "reasoning.text", "text": f"Detail {CANARY}"},
+        {"type": "reasoning.summary", "summary": f"Summary {CANARY}"},
+        {"type": "reasoning.encrypted", "data": "b3BhcXVl"},
+    ],
+)
+
+
+@pytest.mark.asyncio
+async def test_chat_masks_reasoning_details_and_reasoning_fields_a_passthrough_target_sends(
+    targets: litellm.Router,
+) -> None:
+    data: Final = _chat_request("openai", deepcopy(REPLAYED_REASONING_FIELDS))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(REPLAYED_REASONING_FIELDS)
+
+
+@pytest.mark.asyncio
+async def test_chat_leaves_reasoning_details_alone_for_a_target_that_drops_them(targets: litellm.Router) -> None:
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _chat_request("claude", deepcopy(REPLAYED_REASONING_FIELDS))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["messages"][1] == REPLAYED_REASONING_FIELDS
+    assert not guardrail.saw_canary()
+
+
+def _messages_request(model_group: str, thinking_block: dict[str, object]) -> dict[str, object]:
+    return {
+        "model": model_group,
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "What did you plan?"}]},
+            {"role": "assistant", "content": [thinking_block, {"type": "text", "text": "Done."}]},
+            {"role": "user", "content": [{"type": "text", "text": "Go on."}]},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_group",
+    ["deepseek", "minimax", "tencent", "bigmodel", "kimi-anthropic", "moonshot", "vllm", "magistral", "openai"],
+)
+async def test_messages_masks_a_replayed_thinking_block_the_target_sends(
+    model_group: str, targets: litellm.Router
+) -> None:
+    data: Final = _messages_request(model_group, {"type": "thinking", "thinking": f"Plan {CANARY}"})
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1]["content"] == [
+        {"type": "thinking", "thinking": f"Plan {MASKED}"},
+        {"type": "text", "text": "Done."},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ["claude", "mistral-7b", "no-such-model"])
+@pytest.mark.parametrize("signature", [None, SIGNATURE])
+async def test_messages_leaves_a_thinking_block_the_target_drops_or_verifies_unscanned(
+    model_group: str, signature: str | None, targets: litellm.Router
+) -> None:
+    block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", **({"signature": signature} if signature else {})}
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _messages_request(model_group, dict(block))
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["messages"][1]["content"] == [block, {"type": "text", "text": "Done."}]
+    assert not guardrail.saw_canary()
+
+
+@pytest.mark.asyncio
+async def test_messages_scans_thinking_in_a_conversation_with_images_and_tool_use(targets: litellm.Router) -> None:
+    assistant_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": f"Plan {CANARY}"},
+            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "a"}},
+        ],
+    }
+    user_turn: Final = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Look at this."},
+            {"type": "image", "source": {"type": "url", "url": "https://images.example.com/cat.png"}},
+            {"type": "document", "source": {"type": "url", "url": "https://docs.example.com/a.pdf"}},
+        ],
+    }
+    data: Final = {
+        "model": "deepseek",
+        "max_tokens": 64,
+        "messages": [
+            deepcopy(user_turn),
+            deepcopy(assistant_turn),
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "found"}]},
+        ],
+    }
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][:2] == [user_turn, _with_canary_masked(assistant_turn)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ["kimi-anthropic", "deepseek", "openai"])
+async def test_messages_masks_signed_thinking_for_a_target_that_never_checks_the_signature(
+    model_group: str, targets: litellm.Router
+) -> None:
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    data: Final = _messages_request(model_group, dict(signed_block))
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1]["content"][0] == {**signed_block, "thinking": f"Plan {MASKED}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_group", "router_settings", "request_params"),
+    [
+        ("claude-or-kimi", {}, {}),
+        ("claude", {}, {"fallbacks": ["kimi-anthropic"]}),
+        ("claude", {"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {}),
+    ],
+)
+async def test_messages_leaves_signed_thinking_a_target_verifies_as_sent_and_notes_the_skipped_mask(
+    model_group: str, router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    data: Final = {**_messages_request(model_group, dict(signed_block)), **request_params}
+    router: Final = _router(**router_settings) if router_settings else targets
+
+    await AnthropicMessagesHandler(
+        deployment_lookup=router.registry, router_settings=router.settings
+    ).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1]["content"][0] == signed_block
+    assert _notes_unmasked_signed_thinking(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_params"),
+    [({}, {"fallbacks": ["kimi-anthropic"]}), ({"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {})],
+)
+async def test_messages_still_blocks_claude_signed_thinking_a_fallback_would_forward(
+    router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    router: Final = _router(**router_settings) if router_settings else targets
+
+    with pytest.raises(GuardrailRaisedException):
+        await AnthropicMessagesHandler(
+            deployment_lookup=router.registry, router_settings=router.settings
+        ).process_input_messages(
+            data={**_messages_request("claude", dict(signed_block)), **request_params},
+            guardrail_to_apply=CanaryBlockingGuardrail(),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_factory", [CanaryBlockingGuardrail, CanaryMaskingGuardrail])
+async def test_messages_leaves_claudes_signed_thinking_alone_on_a_bedrock_application_profile(
+    guardrail_factory: type[CustomGuardrail], targets: litellm.Router
+) -> None:
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    data: Final = _messages_request("bedrock-claude-profile", dict(signed_block))
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail_factory())
+
+    assert data["messages"][1]["content"][0] == signed_block
+
+
+def _responses_request(model_group: str, reasoning_item: dict[str, object]) -> dict[str, object]:
+    return {
+        "model": model_group,
+        "input": [
+            {"role": "user", "content": "What did you plan?"},
+            reasoning_item,
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "Go on."},
+        ],
+    }
+
+
+def _summary_item(*texts: str) -> dict[str, object]:
+    return {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": text} for text in texts]}
+
+
+def _minted_item(thinking: str) -> dict[str, object]:
+    return {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [],
+        "encrypted_content": json.dumps(
+            [{"type": "thinking", "thinking": thinking, "signature": SIGNATURE}], separators=(",", ":")
+        ),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ["deepseek", "moonshot", "vllm", "kimi-anthropic", "magistral", "openai"])
+async def test_responses_masks_a_replayed_reasoning_summary_the_target_sends(
+    model_group: str, targets: litellm.Router
+) -> None:
+    data: Final = _responses_request(model_group, _summary_item(CANARY, ""))
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["input"][1] == _summary_item(MASKED, "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ["claude", "mistral-7b"])
+async def test_responses_leaves_a_summary_the_target_drops_unscanned(model_group: str, targets: litellm.Router) -> None:
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _responses_request(model_group, _summary_item(CANARY))
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["input"][1] == _summary_item(CANARY)
+    assert not guardrail.saw_canary()
+
+
+@pytest.mark.asyncio
+async def test_responses_leaves_the_summary_alone_when_the_reasoning_text_is_what_gets_sent(
+    targets: litellm.Router,
+) -> None:
+    reasoning_item: Final = {
+        **_summary_item(f"Summary {CANARY}"),
+        "content": [{"type": "reasoning_text", "text": f"Reasoning {CANARY}"}],
+    }
+    data: Final = _responses_request("deepseek", deepcopy(reasoning_item))
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["input"][1] == {
+        **reasoning_item,
+        "content": [{"type": "reasoning_text", "text": f"Reasoning {MASKED}"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_responses_blocks_minted_thinking_replayed_to_a_host_that_ignores_signatures(
+    targets: litellm.Router,
+) -> None:
+    with pytest.raises(GuardrailRaisedException):
+        await _responses_handler(targets).process_input_messages(
+            data=_responses_request("kimi-anthropic", _minted_item(f"Plan {CANARY}")),
+            guardrail_to_apply=CanaryBlockingGuardrail(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_responses_masks_minted_thinking_for_a_target_that_never_checks_the_signature(
+    targets: litellm.Router,
+) -> None:
+    data: Final = _responses_request("kimi-anthropic", _minted_item(f"Plan {CANARY}"))
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["input"][1] == _minted_item(f"Plan {MASKED}")
+
+
+@pytest.mark.asyncio
+async def test_responses_leaves_minted_thinking_a_target_verifies_as_sent_and_notes_the_skipped_mask(
+    targets: litellm.Router,
+) -> None:
+    data: Final = _responses_request("claude-or-kimi", _minted_item(f"Plan {CANARY}"))
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["input"][1] == _minted_item(f"Plan {CANARY}")
+    assert _notes_unmasked_signed_thinking(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ["claude", "deepseek"])
+async def test_responses_leaves_minted_thinking_the_target_verifies_or_drops_unscanned(
+    model_group: str, targets: litellm.Router
+) -> None:
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _responses_request(model_group, _minted_item(f"Plan {CANARY}"))
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["input"][1] == _minted_item(f"Plan {CANARY}")
+    assert not guardrail.saw_canary()
+
+
+class CountingMaskingGuardrail(CanaryMaskingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+        hits: Final = sum(CANARY in text for text in inputs.get("texts", []))
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={"masked": hits},
+            request_data=request_data,
+            guardrail_status="guardrail_intervened" if hits else "success",
+            masked_entity_count={"CANARY": hits} if hits else {},
+        )
+        return masked
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_mask_logs_a_readable_note_and_no_masked_entity_count(targets: litellm.Router) -> None:
+    signed_turn: Final = _turn(thinking_blocks=[{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}])
+    data: Final = _chat_request("claude", deepcopy(signed_turn), fallbacks=["kimi-anthropic"])
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CountingMaskingGuardrail())
+
+    entries: Final = guardrail_log_entries(data)
+    assert data["messages"][1] == signed_turn
+    assert [entry.get("masked_entity_count") for entry in entries if entry.get("masked_entity_count")] == []
+    assert [entry.get("guardrail_action") for entry in entries if entry.get("guardrail_action")] == [
+        UNMASKED_SIGNED_THINKING_NOTE
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ["deepseek-thinking", "deepseek-high-effort"])
+async def test_deepseek_scans_stored_reasoning_its_deployment_turns_thinking_on_for(
+    model_group: str, targets: litellm.Router
+) -> None:
+    data: Final = _chat_request(model_group, deepcopy(STORED_REASONING))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(STORED_REASONING)
+
+
+@pytest.mark.asyncio
+async def test_chat_masks_signed_thinking_for_a_non_claude_primary_even_with_a_claude_fallback(
+    targets: litellm.Router,
+) -> None:
+    signed_turn: Final = _turn(thinking_blocks=[{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}])
+    data: Final = _chat_request("kimi-anthropic", deepcopy(signed_turn), fallbacks=["claude"])
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(signed_turn)
+
+
+@pytest.mark.asyncio
+async def test_messages_masks_signed_thinking_for_a_non_claude_primary_even_with_a_claude_fallback(
+    targets: litellm.Router,
+) -> None:
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    data: Final = {**_messages_request("kimi-anthropic", dict(signed_block)), "fallbacks": ["claude"]}
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1]["content"][0] == {**signed_block, "thinking": f"Plan {MASKED}"}
+
+
+LATEST_EMAIL: Final = "ottoline.vex@example.com"
+
+
+def _latest_user_request() -> dict[str, object]:
+    return {
+        "model": "deepseek",
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "Sure.", "reasoning_content": "I should think about the weather."},
+            {"role": "user", "content": f"my email is {LATEST_EMAIL}"},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_bedrock_latest_message_masking_still_masks_the_latest_turn_with_replayed_reasoning(
+    targets: litellm.Router,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-mask",
+        guardrailIdentifier="gid",
+        guardrailVersion="DRAFT",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        experimental_use_latest_role_message_only=True,
+    )
+
+    async def bedrock_masks_the_email(
+        source: str, messages: list[dict[str, object]] | None = None, **_: object
+    ) -> dict[str, object]:
+        return {
+            "action": "GUARDRAIL_INTERVENED",
+            "output": [{"text": str(m.get("content")).replace(LATEST_EMAIL, "{EMAIL}")} for m in messages or []],
+            "assessments": [],
+        }
+
+    guardrail.make_bedrock_api_request = bedrock_masks_the_email  # pyright: ignore[reportAttributeAccessIssue]  # stubs only the vendor HTTP call
+    data: Final = _latest_user_request()
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["messages"][-1]["content"] == "my email is {EMAIL}"
+
+
+@pytest.mark.asyncio
+async def test_ovalix_still_blocks_a_blocked_latest_turn_with_replayed_reasoning(targets: litellm.Router) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.ovalix.ovalix import (
+        OvalixGuardrail,
+        OvalixGuardrailBlockedException,
+    )
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    guardrail: Final = OvalixGuardrail(
+        guardrail_name="ovalix",
+        tracker_api_base="http://tracker.example.com",
+        tracker_api_key="unused",
+        application_id="app",
+        pre_checkpoint_id="pre",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+
+    async def ovalix_blocks_the_email(
+        data_type: str, data: Mapping[str, object], *_: object, **__: object
+    ) -> dict[str, object]:
+        if LATEST_EMAIL in str(data.get("content", "")):
+            return {"action_type": "block", "modified_data": {"content": "Blocked by policy"}}
+        return {"action_type": "allow"}
+
+    guardrail._call_checkpoint = ovalix_blocks_the_email  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage]  # stubs only the vendor HTTP call
+
+    with pytest.raises(OvalixGuardrailBlockedException):
+        await _chat_handler(targets).process_input_messages(data=_latest_user_request(), guardrail_to_apply=guardrail)
+
+
+class TextDroppingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="text-dropper")
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = inputs.get("texts", [])
+        return {**inputs, "texts": texts[:1] if any(CANARY in text for text in texts) else texts}
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_returns_fewer_reasoning_texts_is_rejected(targets: litellm.Router) -> None:
+    turn: Final = _turn(reasoning_content=f"Plan {CANARY}", thinking=f"Also {CANARY}")
+
+    with pytest.raises(UnappliableRequestRewrite):
+        await _chat_handler(targets).process_input_messages(
+            data=_chat_request("deepseek", turn), guardrail_to_apply=TextDroppingGuardrail()
+        )
+
+
+@pytest.mark.asyncio
+async def test_signed_thinking_a_target_verifies_and_the_guardrail_leaves_alone_logs_no_note(
+    targets: litellm.Router,
+) -> None:
+    signed_turn: Final = _turn(
+        thinking_blocks=[{"type": "thinking", "thinking": "Check the logs", "signature": SIGNATURE}]
+    )
+    data: Final = _chat_request("claude", deepcopy(signed_turn), fallbacks=["kimi-anthropic"])
+    guardrail: Final = CanaryMaskingGuardrail()
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["messages"][1] == signed_turn
+    assert "Check the logs" in guardrail.seen_texts
+    assert not _notes_unmasked_signed_thinking(data)
+
+
+@pytest.mark.asyncio
+async def test_responses_scans_a_reasoning_item_that_is_the_only_input(targets: litellm.Router) -> None:
+    data: Final = {"model": "deepseek", "input": [_summary_item(CANARY)]}
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["input"] == [_summary_item(MASKED)]
+
+
+PHONE: Final = "202-555-0123"
+MASKED_PHONE: Final = "<PHONE>"
+
+
+class RowsRewritingGuardrail(CanaryMaskingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+        rows: Final = inputs.get("structured_messages")
+        if rows is None or PHONE not in json.dumps(rows):
+            return masked
+        return {
+            **masked,
+            "texts": [text.replace(PHONE, MASKED_PHONE) for text in masked.get("texts", [])],
+            "structured_messages": json.loads(json.dumps(rows).replace(PHONE, MASKED_PHONE)),
+        }
+
+
+@pytest.mark.asyncio
+async def test_chat_keeps_masked_reasoning_after_the_main_call_rewrites_structured_messages(
+    targets: litellm.Router,
+) -> None:
+    data: Final = {
+        "model": "kimi-anthropic",
+        "messages": [
+            {"role": "user", "content": "What did you plan?"},
+            {"role": "assistant", "content": "Done.", "reasoning_content": f"Mail {CANARY}"},
+            {"role": "user", "content": f"Call me at {PHONE}"},
+        ],
+    }
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=RowsRewritingGuardrail())
+
+    assert data["messages"][1]["reasoning_content"] == f"Mail {MASKED}"
+    assert data["messages"][2]["content"] == f"Call me at {MASKED_PHONE}"
+
+
+@pytest.mark.asyncio
+async def test_messages_keeps_masked_thinking_after_the_main_call_rewrites_structured_messages(
+    targets: litellm.Router,
+) -> None:
+    data: Final = {
+        "model": "kimi-anthropic",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "What did you plan?"}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": f"Mail {CANARY}", "signature": SIGNATURE},
+                    {"type": "text", "text": "Done."},
+                ],
+            },
+            {"role": "user", "content": [{"type": "text", "text": f"Call me at {PHONE}"}]},
+        ],
+    }
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=RowsRewritingGuardrail())
+
+    assert CANARY not in json.dumps(data["messages"])
+    assert MASKED in json.dumps(data["messages"])
+
+
+@pytest.mark.asyncio
+async def test_responses_keeps_masked_reasoning_after_the_main_call_rewrites_structured_messages(
+    targets: litellm.Router,
+) -> None:
+    data: Final = {
+        "model": "deepseek",
+        "input": [
+            {"role": "user", "content": "What did you plan?"},
+            _summary_item(f"Mail {CANARY}"),
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": f"Call me at {PHONE}"},
+        ],
+    }
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=RowsRewritingGuardrail())
+
+    assert CANARY not in json.dumps(data["input"])
