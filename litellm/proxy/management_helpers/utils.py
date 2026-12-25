@@ -57,6 +57,13 @@ from litellm.proxy.common_utils.timezone_utils import (
     get_budget_window_reset_fields,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
+from litellm.proxy.management_endpoints.common_utils import (
+    InvalidBlockedAiTools,
+    configured_default_internal_user_params,
+    default_blocked_ai_tools,
+    raise_blocked_ai_tools_failure,
+    with_blocked_ai_tools,
+)
 from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
@@ -320,6 +327,9 @@ def get_new_internal_user_defaults(user_id: str, user_email: str | None = None) 
     for k, v in returned_dict.items():
         if v is not None:
             non_null_dict[k] = v
+    default_block: Final = default_blocked_ai_tools(configured_default_internal_user_params())
+    if isinstance(default_block, InvalidBlockedAiTools):
+        raise_blocked_ai_tools_failure(default_block)
     return {
         **non_null_dict,
         **(
@@ -327,6 +337,7 @@ def get_new_internal_user_defaults(user_id: str, user_email: str | None = None) 
             if "budget_limits" in user_info
             else {}
         ),
+        **({"metadata": json.dumps(dict(with_blocked_ai_tools(None, default_block)))} if default_block else {}),
     }
 
 

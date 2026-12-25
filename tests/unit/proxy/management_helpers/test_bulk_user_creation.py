@@ -600,6 +600,89 @@ async def test_only_proxy_admin_sets_semantic_cache_policy_on_bulk_user_creation
 
 
 @pytest.mark.asyncio
+async def test_only_proxy_admin_sets_blocked_ai_tools_on_bulk_user_creation() -> None:
+    rows: Final = (
+        {"user_id": "blocked-by-field", "blocked_ai_tools": ["copilot"]},
+        {"user_id": "blocked-in-metadata", "metadata": {"blocked_ai_tools": ["copilot"]}},
+        {"user_id": "unblocked", "metadata": {"region": "us"}},
+    )
+
+    prisma: Final = _FakePrisma()
+    org_admin: Final = UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN)
+    denied: Final = await _run(prisma, rows, caller=org_admin)
+    assert [row.success for row in denied.data] == [False, False, True]
+    assert [row.error for row in denied.data[:2]] == [
+        "Only proxy admins can set blocked_ai_tools on a user.",
+        "Only proxy admins can set blocked_ai_tools on a user.",
+    ]
+    assert set(prisma.db.litellm_usertable.rows) == {"unblocked"}
+
+    admin_prisma: Final = _FakePrisma()
+    created: Final = await _run(admin_prisma, rows)
+    assert [row.success for row in created.data] == [True, True, True]
+
+
+@pytest.mark.asyncio
+async def test_bulk_create_puts_blocked_ai_tools_on_the_user_and_rejects_unknown_ids_per_row() -> None:
+    keys: Final[list[dict[str, object]]] = []  # mutable-ok: records each key the batch asks for
+
+    async def generate_key(**kwargs: object) -> dict[str, object]:
+        keys.append(kwargs)
+        return {"token": f"sk-{kwargs['user_id']}"}
+
+    rows: Final = (
+        {"user_id": "blocked", "metadata": {"region": "us"}, "blocked_ai_tools": ["copilot"], "auto_create_key": True},
+        {"user_id": "misspelled", "blocked_ai_tools": ["Copilot"]},
+    )
+    prisma: Final = _FakePrisma()
+
+    response: Final = await _run(prisma, rows, generate_key=generate_key)
+
+    assert [row.success for row in response.data] == [True, False]
+    assert "'Copilot'" in (response.data[1].error or "")
+    assert set(prisma.db.litellm_usertable.rows) == {"blocked"}
+    assert json.loads(prisma.db.litellm_usertable.rows["blocked"].metadata) == {
+        "region": "us",
+        "blocked_ai_tools": ["copilot"],
+    }
+    assert [key.get("metadata") for key in keys] == [{"region": "us"}]
+
+
+@pytest.mark.asyncio
+async def test_bulk_create_gives_new_users_the_default_blocked_ai_tools_unless_a_row_sends_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"blocked_ai_tools": ["copilot"]})
+    rows: Final = (
+        {"user_id": "defaulted", "metadata": {"region": "us"}},
+        {"user_id": "own-in-metadata", "metadata": {"blocked_ai_tools": ["cursor"]}},
+    )
+    prisma: Final = _FakePrisma()
+
+    response: Final = await _run(prisma, rows)
+
+    assert [row.success for row in response.data] == [True, True]
+    assert {user_id: json.loads(row.metadata) for user_id, row in prisma.db.litellm_usertable.rows.items()} == {
+        "defaulted": {"region": "us", "blocked_ai_tools": ["copilot"]},
+        "own-in-metadata": {"blocked_ai_tools": ["cursor"]},
+    }
+
+
+@pytest.mark.asyncio
+async def test_bulk_create_fails_each_row_on_an_unknown_default_blocked_ai_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"blocked_ai_tools": ["Copilot"]})
+    prisma: Final = _FakePrisma()
+
+    response: Final = await _run(prisma, ({"user_id": "u-1"},))
+
+    assert [row.success for row in response.data] == [False]
+    assert "default_internal_user_params.blocked_ai_tools has unknown AI tool ids 'Copilot'" in (
+        response.data[0].error or ""
+    )
+    assert prisma.db.litellm_usertable.rows == {}
+
+
+@pytest.mark.asyncio
 async def test_only_proxy_admin_creates_a_key_whose_logging_references_a_credential(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -176,6 +176,7 @@ from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.store import IdentityStore
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
+from litellm.proxy.common_utils.ai_tool_identity import BLOCKED_AI_TOOLS_METADATA_KEY, blocked_ai_tools
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -3298,14 +3299,15 @@ async def run_centralized_common_checks(
     # if a DB row was fetched. Every admin token except the built-in admin
     # identity (litellm_proxy_admin_name: the master key and the UI
     # username/password login) keeps the row's personal budget (max_budget,
-    # and user_email for budget alerts) so common_checks enforces it; every
-    # other field keeps its default.
+    # and user_email for budget alerts) and its blocked_ai_tools so
+    # common_checks enforces them; every other field keeps its default.
     if user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN:
         budget_row: Final = (
             user_object
             if isinstance(user_object, LiteLLM_UserTable) and user_api_key_auth_obj.user_id != litellm_proxy_admin_name
             else None
         )
+        admin_blocked_ai_tools: Final = blocked_ai_tools(attribute_or_none(budget_row, "metadata"))
         user_object = LiteLLM_UserTable(
             user_id=user_api_key_auth_obj.user_id or litellm_proxy_admin_name,
             user_role=LitellmUserRoles.PROXY_ADMIN,
@@ -3313,6 +3315,9 @@ async def run_centralized_common_checks(
             max_budget=budget_row.max_budget if budget_row is not None else None,
             budget_limits=budget_row.budget_limits if budget_row is not None else None,
             user_email=budget_row.user_email if budget_row is not None else None,
+            metadata=(
+                {BLOCKED_AI_TOOLS_METADATA_KEY: list(admin_blocked_ai_tools)} if admin_blocked_ai_tools else None
+            ),
             object_permission_id=(
                 user_object.object_permission_id if isinstance(user_object, LiteLLM_UserTable) else None
             ),

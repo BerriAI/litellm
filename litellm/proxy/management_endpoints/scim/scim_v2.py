@@ -31,6 +31,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import SCIM_GROUP_MEMBER_LOOKUP_BATCH_SIZE
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.user import SCIMPlaceholder
 from litellm.proxy._types import (
@@ -53,6 +54,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     delete_cache_team_object,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.ai_tool_identity import BLOCKED_AI_TOOLS_METADATA_KEY, blocked_ai_tools
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
     evict_and_broadcast,
@@ -64,6 +66,11 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_headers,
 )
 from litellm.proxy.litellm_pre_call_utils import sanitize_for_log
+from litellm.proxy.management_endpoints.common_utils import (
+    invalid_blocked_ai_tools,
+    refuse_blocked_ai_tools_failure,
+    with_blocked_ai_tools,
+)
 from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
 from litellm.proxy.management_endpoints.scim.scim_errors import ScimError, ScimRoute, scim_detail_of
 from litellm.proxy.management_endpoints.scim.scim_transformations import (
@@ -258,12 +265,17 @@ class UserProvisionerHelpers:
             new_teams=new_teams,
         )
 
+        stored_block: Final = blocked_ai_tools(attribute_or_none(existing_user, "metadata"))
         updated_user: Final = await _table(UserRepository(prisma_client)).update(
             where={"user_id": existing_user.user_id},
             data={
                 "user_email": new_user_request.user_email,
                 "user_alias": new_user_request.user_alias,
-                "metadata": safe_dumps(new_user_request.metadata),
+                "metadata": safe_dumps(
+                    with_blocked_ai_tools(new_user_request.metadata, stored_block)
+                    if stored_block
+                    else new_user_request.metadata
+                ),
                 **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
             },
         )
@@ -2023,7 +2035,9 @@ async def update_user(
             "user_email": user_data["user_email"],
             "user_alias": user_data["user_alias"],
             "sso_user_id": user_data["sso_user_id"],
-            "metadata": safe_dumps(metadata),
+            "metadata": safe_dumps(
+                with_blocked_ai_tools(metadata, blocked_ai_tools(attribute_or_none(existing_user, "metadata")))
+            ),
         }
 
         admin_group: Final = await _get_scim_admin_group()
@@ -2699,6 +2713,7 @@ def _apply_patch_ops(
         if enterprise_updates
         else {**metadata, "scim_metadata": scim_metadata}
     )
+    refuse_blocked_ai_tools_failure(invalid_blocked_ai_tools(None, final_metadata, stored_metadata))
     update_data["metadata"] = final_metadata
     return update_data, final_teams
 
@@ -3245,6 +3260,17 @@ def _group_patch_attribute_values(op: SCIMPatchOperation) -> tuple[tuple[str, ob
     )
 
 
+def _validate_sent_blocked_ai_tools(operations: Sequence[SCIMPatchOperation]) -> None:
+    written_ops: Final = (op for op in operations if op.op != "remove")
+    sent_blocks: Final = (
+        value
+        for attribute, value in chain.from_iterable(map(_group_patch_attribute_values, written_ops))
+        if attribute == BLOCKED_AI_TOOLS_METADATA_KEY
+    )
+    failures: Final = (invalid_blocked_ai_tools(None, {BLOCKED_AI_TOOLS_METADATA_KEY: value}) for value in sent_blocks)
+    refuse_blocked_ai_tools_failure(next((failure for failure in failures if failure is not None), None))
+
+
 def _sets_member_roster(op: SCIMPatchOperation) -> bool:
     if _removes_every_value(op, "members"):
         return True
@@ -3304,6 +3330,7 @@ async def _process_group_patch_operations(
     key left behind by an earlier path-less op (stored whole under ``""``) is
     dropped.
     """
+    _validate_sent_blocked_ai_tools(patch_ops.Operations)
     update_data: Final[dict[str, object]] = {}
     stored_metadata: Final[dict[str, object] | None] = existing_team.metadata
     existing_metadata: Final = _json_object_fields(stored_metadata) or _NO_FIELDS

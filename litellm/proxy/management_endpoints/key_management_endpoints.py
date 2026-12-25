@@ -161,6 +161,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     validate_budget_duration,
     validate_finite_spend,
     validate_semantic_cache_metadata,
+    with_blocked_ai_tools,
 )
 from litellm.proxy.management_endpoints.key_budget_change import (
     KeyBudgetAdminOnly,
@@ -550,6 +551,7 @@ _KEY_METADATA_REQUEST_FIELDS: Final = frozenset(
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _ROLLOVER_CAP_VALUE: Final[TypeAdapter[BudgetRolloverCap]] = TypeAdapter(BudgetRolloverCap)
+_BLOCKED_AI_TOOLS_VALUE: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 _METADATA_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _HASHED_TOKEN: Final = re.compile(r"[0-9a-f]{64}")
 
@@ -6399,6 +6401,7 @@ async def generate_key_helper_fn(
     actor: UserAPIKeyAuth | None = None,
     rollover_max_budget: object = None,
     key_writer: KeyWriter | None = None,
+    blocked_ai_tools: object = (),
 ):
     customer_metadata: Final = validated_customer_key_metadata(_DECODED_JSON.validate_python(metadata), None, actor)
     from litellm.proxy.proxy_server import premium_user, prisma_client
@@ -6449,8 +6452,8 @@ async def generate_key_helper_fn(
     permissions_json: Final = json.dumps(permissions)
     router_settings_json: Final = safe_dumps(router_settings) if router_settings is not None else safe_dumps({})
 
-    metadata_json: Final = metadata_json_with_limits(
-        customer_metadata,
+    metadata_json_for: Final = partial(
+        metadata_json_with_limits,
         model_rpm_limit=model_rpm_limit,
         model_tpm_limit=model_tpm_limit,
         mcp_rpm_limit=mcp_rpm_limit,
@@ -6459,6 +6462,11 @@ async def generate_key_helper_fn(
         policies=policies,
         prompts=prompts,
         logging_references_approved=actor is not None and actor.user_role == LitellmUserRoles.PROXY_ADMIN,
+    )
+    metadata_json: Final = metadata_json_for(customer_metadata)
+    user_block: Final = _BLOCKED_AI_TOOLS_VALUE.validate_python(blocked_ai_tools)
+    user_metadata_json: Final = (
+        metadata_json_for(with_blocked_ai_tools(customer_metadata, user_block)) if user_block else metadata_json
     )
     validate_model_max_budget(model_max_budget)
     model_max_budget_json: Final = json.dumps(model_max_budget)
@@ -6481,7 +6489,7 @@ async def generate_key_helper_fn(
             "user_role": user_role,
             "spend": spend,
             "models": models,
-            "metadata": metadata_json,
+            "metadata": user_metadata_json,
             "max_parallel_requests": max_parallel_requests,
             "tpm_limit": tpm_limit,
             "rpm_limit": rpm_limit,

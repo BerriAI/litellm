@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Final, Literal
 
 from pydantic import AfterValidator, Field, field_validator, model_validator
@@ -48,6 +48,7 @@ class NewUserRequest(GenerateRequestBase):
     sso_user_id: str | None = None
     organizations: list[str] | None = None
     password: str | None = None
+    blocked_ai_tools: Sequence[str] | None = None
 
     @field_validator("password")
     @classmethod
@@ -79,6 +80,7 @@ class UpdateUserRequestNoUserIDorEmail(GenerateRequestBase):  # shared with Bulk
     ) = None
     max_budget: float | None = None
     rollover_max_budget: BudgetRolloverCap | None = None
+    blocked_ai_tools: Sequence[str] | None = None
 
 
 class UpdateUserRequest(UpdateUserRequestNoUserIDorEmail):

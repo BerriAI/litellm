@@ -1762,6 +1762,65 @@ async def test_get_user_object_upsert_stores_every_default_column_prisma_stored(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "stored_metadata"),
+    [
+        pytest.param({}, {"blocked_ai_tools": ["copilot"]}, id="no_default_metadata"),
+        pytest.param(
+            {"metadata": {"source": "jwt"}}, {"source": "jwt", "blocked_ai_tools": ["copilot"]}, id="default_metadata"
+        ),
+    ],
+)
+async def test_get_user_object_upsert_stores_the_default_blocked_ai_tools(
+    configured: Mapping[str, object],
+    stored_metadata: Mapping[str, object],
+    caplog,
+    rust_auth_stores: RustAuthStores,
+    monkeypatch,
+):
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"blocked_ai_tools": ["copilot"], **configured})
+    prisma_client, cache = _no_user_yet()
+    _rust_stores_over_prisma(rust_auth_stores, prisma_client)
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        user_obj: Final = await get_user_object(
+            user_id="jwt_upsert_blocked_ai_tools",
+            prisma_client=prisma_client,
+            user_api_key_cache=cache,
+            user_id_upsert=True,
+            proxy_logging_obj=None,
+        )
+
+    (inserted,) = rust_auth_stores.user.inserts
+    assert json.loads(inserted["metadata"]) == stored_metadata
+    assert user_obj is not None
+    assert user_obj.metadata == stored_metadata
+    assert [r.getMessage() for r in caplog.records if "default_internal_user_params" in r.getMessage()] == []
+
+
+@pytest.mark.asyncio
+async def test_get_user_object_upsert_refuses_an_unknown_default_blocked_ai_tool(
+    rust_auth_stores: RustAuthStores, monkeypatch
+):
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"blocked_ai_tools": ["Copilot"]})
+    prisma_client, cache = _no_user_yet()
+    _rust_stores_over_prisma(rust_auth_stores, prisma_client)
+
+    with pytest.raises(
+        ValueError, match=re.escape("default_internal_user_params.blocked_ai_tools has unknown AI tool ids 'Copilot'")
+    ):
+        await get_user_object(
+            user_id="jwt_upsert_misspelled_block",
+            prisma_client=prisma_client,
+            user_api_key_cache=cache,
+            user_id_upsert=True,
+            proxy_logging_obj=None,
+        )
+
+    assert list(rust_auth_stores.user.inserts) == []
+
+
+@pytest.mark.asyncio
 async def test_get_user_object_upsert_warns_about_the_default_params_it_does_not_store(
     caplog, rust_auth_stores: RustAuthStores, monkeypatch
 ):

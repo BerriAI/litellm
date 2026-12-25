@@ -2,8 +2,11 @@ import re
 from typing import Final
 
 from litellm.constants import SYSTEM_TAG_PREFIXES
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 AI_TOOL_TAG_PREFIX: Final = "LITELLM_AI_TOOL:"
+USER_AGENT_TOOL_PREFIX: Final = "user-agent:"
+BLOCKED_AI_TOOLS_METADATA_KEY: Final = "blocked_ai_tools"
 
 _KNOWN_TOOLS: Final = tuple(
     (tool, re.compile(pattern, re.IGNORECASE))
@@ -18,16 +21,35 @@ _KNOWN_TOOLS: Final = tuple(
         ("gemini-cli", r"^gemini[-_ ]?cli\b"),
     )
 )
-_PRODUCT: Final = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,127})(?:[/\s]|$)", re.ASCII)
+KNOWN_AI_TOOL_IDS: Final = tuple(tool for tool, _ in _KNOWN_TOOLS)
+_PRODUCT_TOKEN: Final = r"[a-z0-9][a-z0-9_.-]{0,127}"
+_PRODUCT: Final = re.compile(rf"^({_PRODUCT_TOKEN})(?:[/\s]|$)", re.ASCII | re.IGNORECASE)
+_LOWERCASE_PRODUCT: Final = re.compile(_PRODUCT_TOKEN, re.ASCII)
+
+
+def ai_tool_ids(user_agent: str | None) -> tuple[str, ...]:
+    agent: Final = (user_agent or "").strip()
+    known: Final = next((tool for tool, pattern in _KNOWN_TOOLS if pattern.search(agent)), None)
+    product: Final = _PRODUCT.match(agent)
+    named: Final = (known, f"{USER_AGENT_TOOL_PREFIX}{product.group(1).lower()}" if product else None)
+    return tuple(tool for tool in named if tool is not None)
 
 
 def ai_tool_id(user_agent: str | None) -> str | None:
-    agent: Final = (user_agent or "").strip()
-    known: Final = next((tool for tool, pattern in _KNOWN_TOOLS if pattern.search(agent)), None)
-    if known is not None:
-        return known
-    product: Final = _PRODUCT.match(agent)
-    return f"user-agent:{product.group(1).lower()}" if product else None
+    return next(iter(ai_tool_ids(user_agent)), None)
+
+
+def is_ai_tool_id(value: str) -> bool:
+    return value in KNOWN_AI_TOOL_IDS or (
+        value.startswith(USER_AGENT_TOOL_PREFIX)
+        and _LOWERCASE_PRODUCT.fullmatch(value.removeprefix(USER_AGENT_TOOL_PREFIX)) is not None
+    )
+
+
+def blocked_ai_tools(metadata: object) -> tuple[str, ...]:
+    fields: Final = as_str_mapping(metadata)
+    stored: Final = as_object_list(fields.get(BLOCKED_AI_TOOLS_METADATA_KEY)) if fields is not None else None
+    return tuple(entry for entry in stored or () if isinstance(entry, str))
 
 
 def _tag_component(value: str) -> str:

@@ -1508,6 +1508,53 @@ async def test_update_user_success(mocker):
 
 
 @pytest.mark.asyncio
+async def test_scim_resync_keeps_the_users_blocked_ai_tools(mocker: MockerFixture) -> None:
+    existing_user: Final = LiteLLM_UserTable(
+        user_id="test-user",
+        user_email="test@example.com",
+        teams=[],
+        metadata={"old": "data", "blocked_ai_tools": ["copilot"]},
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
+    prisma_client.db.litellm_usertable.update = AsyncMock(return_value=existing_user)
+    mocker.patch(
+        "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
+        AsyncMock(return_value=prisma_client),
+    )
+    mocker.patch(
+        "litellm.proxy.management_endpoints.scim.scim_v2._check_user_exists", AsyncMock(return_value=existing_user)
+    )
+    mocker.patch("litellm.proxy.management_endpoints.scim.scim_v2._handle_team_membership_changes", AsyncMock())
+    mocker.patch(
+        "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
+        AsyncMock(return_value=None),
+    )
+
+    await update_user(
+        user_id="test-user",
+        user=SCIMUser(
+            schemas=["urn:ietf:params:scim:schemas:core:2.0:User"],
+            userName="test-user",
+            name=SCIMUserName(familyName="User", givenName="Updated"),
+            emails=[SCIMUserEmail(value="test@example.com")],
+        ),
+    )
+    await UserProvisionerHelpers.handle_existing_user_by_email(
+        prisma_client=prisma_client,
+        new_user_request=NewUserRequest(user_email="test@example.com", metadata={"new": "data"}, auto_create_key=False),
+    )
+
+    put_metadata, upsert_metadata = (
+        json.loads(update.kwargs["data"]["metadata"])
+        for update in prisma_client.db.litellm_usertable.update.call_args_list
+    )
+    assert put_metadata["blocked_ai_tools"] == ["copilot"]
+    assert "old" not in put_metadata
+    assert upsert_metadata == {"new": "data", "blocked_ai_tools": ["copilot"]}
+
+
+@pytest.mark.asyncio
 async def test_update_user_put_with_valueless_entitlements_deactivates_user(scim_test_client, mocker):
     existing_user = mocker.MagicMock()
     existing_user.teams = []
@@ -7299,6 +7346,72 @@ async def test_process_group_patch_operations_rejects_pathless_op_it_cannot_appl
         )
 
     assert exc.value.status_code == 400
+
+
+def _blocked_ai_tools_operation(value: object, pathless: bool) -> SCIMPatchOperation:
+    if pathless:
+        return SCIMPatchOperation(op="replace", value={"blocked_ai_tools": value})
+    return SCIMPatchOperation(op="replace", path="blocked_ai_tools", value=value)
+
+
+async def _patch_group_blocked_ai_tools(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, value: object, pathless: bool
+) -> tuple[_PatchedTeamRow, SCIMGroup | ProxyException]:
+    from litellm.proxy import proxy_server
+
+    team_rows: Final = _PatchedTeamRow(
+        LiteLLM_TeamTable(
+            team_id="team-1",
+            team_alias="Team One",
+            members_with_roles=[Member(user_id="user1", role="user")],
+            metadata={"blocked_ai_tools": ["cursor"]},
+        )
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_teamtable = team_rows
+    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=mocker.MagicMock())
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=())
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    mocker.patch(  # test-quality-ok: stubs the collaborator so the test pins the endpoint's own write contract
+        "litellm.proxy.management_endpoints.scim.scim_v2._recompute_scim_member_roles",
+        AsyncMock(),
+    )
+    _stub_roster_sync(mocker)
+    patch_ops: Final = SCIMPatchOp(
+        schemas=["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        Operations=[_blocked_ai_tools_operation(value, pathless)],
+    )
+    try:
+        return team_rows, await patch_group(group_id="team-1", patch_ops=patch_ops)
+    except ProxyException as error:
+        return team_rows, error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pathless", [False, True], ids=["path", "pathless"])
+@pytest.mark.parametrize("value", [["Copilot"], "copilot"])
+async def test_patch_group_rejects_blocked_ai_tools_no_user_agent_can_name(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, value: object, pathless: bool
+) -> None:
+    team_rows, outcome = await _patch_group_blocked_ai_tools(mocker, monkeypatch, value, pathless)
+
+    assert isinstance(outcome, ProxyException)
+    assert outcome.code == "400"
+    assert "blocked_ai_tools" in outcome.message
+    assert team_rows.written == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pathless", [False, True], ids=["path", "pathless"])
+async def test_patch_group_stores_a_valid_blocked_ai_tools(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, pathless: bool
+) -> None:
+    team_rows, outcome = await _patch_group_blocked_ai_tools(
+        mocker, monkeypatch, ["copilot", "user-agent:curl"], pathless
+    )
+
+    assert isinstance(outcome, SCIMGroup)
+    assert json.loads(str(team_rows.written["metadata"]))["blocked_ai_tools"] == ["copilot", "user-agent:curl"]
 
 
 _LARGE_PUSH: Final = tuple(f"user-{index:03d}" for index in range(500))

@@ -33,6 +33,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     Member,
     NewTeamRequest,
+    PatchTeamRequest,
     ProxyErrorTypes,
     ProxyException,
     ResetSpendRequest,
@@ -69,6 +70,7 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     delete_validated_teams,
     list_available_teams,
     new_team,
+    patch_team,
     raise_on_invalid_team_logging_shape,
     reset_team_member_budget_fn,
     reset_team_member_spend_fn,
@@ -14538,7 +14540,7 @@ _METADATA_MAPPING = [
         {"a": 1},
         {"metadata": None},
         None,  # POST clears the column
-        None,  # PATCH: an RFC 7386 null patch clears the column too (parity)
+        {},  # PATCH: an RFC 7386 null patch clears every key, as an empty object since the column is not nullable
     ),
 ]
 
@@ -14583,7 +14585,7 @@ _STORED_METADATA_WITH_BUDGET: Final = {
 }
 
 
-async def _written_metadata_with_budget(kind, body):
+async def _written_metadata_with_budget(kind, body, stored=_STORED_METADATA_WITH_BUDGET):
     """Like ``_written_metadata`` but the team already owns a member budget row."""
     from litellm.proxy._types import LiteLLM_BudgetTable
 
@@ -14594,7 +14596,7 @@ async def _written_metadata_with_budget(kind, body):
             AsyncMock(return_value=LiteLLM_BudgetTable(budget_id="budget-existing-123")),
         ),
     ):
-        return await _written_metadata(kind, dict(_STORED_METADATA_WITH_BUDGET), body)
+        return await _written_metadata(kind, dict(stored), body)
 
 
 @pytest.mark.asyncio
@@ -14630,6 +14632,16 @@ async def test_team_member_key_duration_only_update_preserves_stored_metadata(ki
 async def test_explicit_null_metadata_with_budget_field_still_clears_metadata(kind):
     """``metadata: null`` is an explicit clear, so only the server-owned budget link survives."""
     written = await _written_metadata_with_budget(kind, {"metadata": None, "team_member_budget": 7.0})
+
+    assert written == {"team_member_budget_id": "budget-existing-123"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_block", [{}, {"blocked_ai_tools": ["copilot"]}], ids=["unblocked", "blocked"])
+async def test_patch_metadata_null_keeps_only_the_member_budget_link(stored_block: dict[str, object]) -> None:
+    written = await _written_metadata_with_budget(
+        "patch", {"metadata": None}, {**_STORED_METADATA_WITH_BUDGET, **stored_block}
+    )
 
     assert written == {"team_member_budget_id": "budget-existing-123"}
 
@@ -17146,6 +17158,100 @@ async def test_new_team_persists_require_trace_id_in_metadata(
 
     team_data: Final = mock_team_create.call_args.kwargs["data"]
     assert team_data["metadata"] == expected
+
+
+_NEW_TEAM_BLOCKS: Final = pytest.mark.parametrize(
+    "fields",
+    [
+        {"metadata": {"region": "us"}, "blocked_ai_tools": ["copilot", "user-agent:curl"]},
+        {"metadata": {"region": "us", "blocked_ai_tools": ["copilot", "user-agent:curl"]}},
+    ],
+    ids=["field", "metadata"],
+)
+
+
+@_NEW_TEAM_BLOCKS
+@pytest.mark.asyncio
+async def test_new_team_stores_blocked_ai_tools_in_metadata(
+    mock_db_client: MagicMock,
+    mock_admin_auth: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    fields: dict[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "default_team_settings", None)
+    monkeypatch.setattr(litellm, "default_team_params", {})
+    mock_team_create: Final = _wire_new_team_prisma(mock_db_client)
+
+    await new_team(
+        data=NewTeamRequest.model_validate({"team_alias": "no-copilot", **fields}),
+        http_request=MagicMock(spec=Request),
+        user_api_key_dict=mock_admin_auth,
+    )
+
+    assert mock_team_create.call_args.kwargs["data"]["metadata"] == {
+        "region": "us",
+        "blocked_ai_tools": ["copilot", "user-agent:curl"],
+    }
+
+
+@_NEW_TEAM_BLOCKS
+@pytest.mark.asyncio
+async def test_org_admin_cannot_create_a_team_with_blocked_ai_tools(
+    mock_db_client: MagicMock, fields: dict[str, object]
+) -> None:
+    mock_team_create: Final = _wire_new_team_prisma(mock_db_client)
+
+    with (
+        _org_admins(("u-team-admin", "org-1")),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints._should_auto_add_team_creator",
+            return_value=False,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints.get_org_object",
+            new=AsyncMock(return_value=MagicMock()),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints._check_org_team_limits",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        exc: Final[pytest.ExceptionInfo[ProxyException]]
+        with pytest.raises(ProxyException) as exc:
+            await new_team(
+                data=NewTeamRequest.model_validate({"team_alias": "no-copilot", "organization_id": "org-1", **fields}),
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=_non_admin_auth(),
+            )
+
+    assert str(exc.value.code) == "403"
+    assert "Only proxy admins can set blocked_ai_tools on a team." in str(exc.value.message)
+    mock_team_create.assert_not_awaited()
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+@pytest.mark.parametrize(
+    "fields",
+    [{"blocked_ai_tools": ["Copilot"]}, {"metadata": {"blocked_ai_tools": ["user-agent:curl/8.7.1"]}}],
+    ids=["wrong-case", "unnormalized-in-metadata"],
+)
+@pytest.mark.asyncio
+async def test_team_write_rejects_a_blocked_ai_tool_no_user_agent_can_name(
+    mock_db_client: MagicMock, mock_admin_auth: UserAPIKeyAuth, fields: dict[str, object], operation: str
+) -> None:
+    mock_db_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=LiteLLM_TeamTable(team_id="team"))
+    mock_db_client.db.litellm_teamtable.update = AsyncMock()
+    with pytest.raises(ProxyException) as error:
+        await (new_team if operation == "create" else update_team)(
+            data=(NewTeamRequest if operation == "create" else UpdateTeamRequest).model_validate(
+                {"team_id": "team", **fields}
+            ),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=mock_admin_auth,
+        )
+    assert error.value.code == "400"
+    assert "blocked_ai_tools has unknown AI tool ids" in error.value.message
+    assert not mock_db_client.db.litellm_teamtable.update.called
 
 
 @pytest.mark.asyncio
@@ -19669,6 +19775,221 @@ async def test_team_admin_cannot_update_a_team_with_invalid_semantic_cache_metad
                 user_api_key_dict=_TEAM_ADMIN_CALLER,
             )
     assert str(exc.value.code) == "400"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "written"),
+    [
+        (["copilot"], {"region": "us", "blocked_ai_tools": ["copilot"]}),
+        ([], {"region": "us"}),
+    ],
+    ids=["replace", "clear"],
+)
+async def test_update_team_sets_and_clears_blocked_ai_tools_keeping_other_metadata(
+    requested: list[str], written: dict[str, object], disable_audit_logging_for_mocked_team
+) -> None:
+    with ExitStack() as stack:
+        prisma = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["cursor"]})
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", blocked_ai_tools=requested),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_PROXY_ADMIN_CALLER,
+        )
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "written"),
+    [
+        (
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu"}),
+            {"region": "eu", "blocked_ai_tools": ["copilot"]},
+        ),
+        (UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu"}, blocked_ai_tools=[]), {"region": "eu"}),
+        (
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu", "blocked_ai_tools": []}),
+            {"region": "eu", "blocked_ai_tools": []},
+        ),
+        (UpdateTeamRequest(team_id="test_team_id", team_alias="renamed"), None),
+    ],
+    ids=["metadata-without-the-key-keeps-it", "field-clears-it", "metadata-key-clears-it", "no-metadata-no-write"],
+)
+async def test_admin_update_team_keeps_blocked_ai_tools_unless_the_request_names_them(
+    data: UpdateTeamRequest, written: dict[str, object] | None, disable_audit_logging_for_mocked_team
+) -> None:
+    with ExitStack() as stack:
+        prisma = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_PROXY_ADMIN_CALLER)
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"].get("metadata") == written
+
+
+@pytest.mark.asyncio
+async def test_update_team_keeps_a_malformed_blocked_ai_tools_stored_before_the_upgrade(
+    disable_audit_logging_for_mocked_team,
+) -> None:
+    with ExitStack() as stack:
+        prisma = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": "copilot"})
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu", "blocked_ai_tools": "copilot"}),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_PROXY_ADMIN_CALLER,
+        )
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == {
+        "region": "eu",
+        "blocked_ai_tools": "copilot",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [
+        UpdateTeamRequest(team_id="test_team_id", blocked_ai_tools=[]),
+        UpdateTeamRequest(team_id="test_team_id", metadata={"region": "us"}),
+        UpdateTeamRequest(team_id="test_team_id", metadata={"region": "us", "blocked_ai_tools": []}),
+    ],
+    ids=["field", "metadata-replace-drops-it", "metadata-clears-it"],
+)
+async def test_team_admin_cannot_change_the_team_blocked_ai_tools(data: UpdateTeamRequest) -> None:
+    with ExitStack() as stack:
+        prisma = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        with pytest.raises(ProxyException) as exc:
+            await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_TEAM_ADMIN_CALLER)
+
+    assert str(exc.value.code) == "403"
+    assert "blocked_ai_tools" in str(exc.value.message)
+    assert not prisma.db.litellm_teamtable.update.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "data"),
+    [
+        (
+            {"region": "us", "blocked_ai_tools": ["copilot"]},
+            UpdateTeamRequest(team_id="test_team_id", blocked_ai_tools=[]),
+        ),
+        (
+            {"region": "us", "blocked_ai_tools": ["copilot"]},
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "us", "blocked_ai_tools": []}),
+        ),
+        (
+            {"region": "us", "blocked_ai_tools": ["copilot"]},
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "us", "blocked_ai_tools": ["cursor"]}),
+        ),
+        ({"region": "us"}, UpdateTeamRequest(team_id="test_team_id", blocked_ai_tools=["copilot"])),
+    ],
+    ids=["lift-with-field", "lift-in-metadata", "replace-in-metadata", "add-with-field"],
+)
+async def test_org_admin_cannot_change_the_team_blocked_ai_tools(
+    stored: dict[str, object], data: UpdateTeamRequest
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, stored)
+        exc: Final[pytest.ExceptionInfo[ProxyException]]
+        with pytest.raises(ProxyException) as exc:
+            await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_TEAM_ADMIN_CALLER)
+
+    assert str(exc.value.code) == "403"
+    assert "Only proxy admins can change blocked_ai_tools on a team." in str(exc.value.message)
+    prisma.db.litellm_teamtable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "written"),
+    [
+        (UpdateTeamRequest(team_id="test_team_id", team_alias="renamed"), None),
+        (
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu"}),
+            {"region": "eu", "blocked_ai_tools": ["copilot"]},
+        ),
+        (
+            UpdateTeamRequest(team_id="test_team_id", blocked_ai_tools=["copilot"]),
+            {"region": "us", "blocked_ai_tools": ["copilot"]},
+        ),
+        (
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu", "blocked_ai_tools": ["copilot"]}),
+            {"region": "eu", "blocked_ai_tools": ["copilot"]},
+        ),
+    ],
+    ids=["other-field", "metadata-without-the-key", "field-resent-unchanged", "metadata-resent-unchanged"],
+)
+async def test_org_admin_update_team_keeps_the_team_blocked_ai_tools(
+    data: UpdateTeamRequest, written: dict[str, object] | None, disable_audit_logging_for_mocked_team: None
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_TEAM_ADMIN_CALLER)
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"].get("metadata") == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "written"),
+    [
+        ({"metadata": {"blocked_ai_tools": None}}, {"region": "us"}),
+        ({"metadata": {"region": "eu"}}, {"region": "eu", "blocked_ai_tools": ["copilot"]}),
+        (
+            {"blocked_ai_tools": ["claude-code"], "metadata": {"blocked_ai_tools": None}},
+            {"region": "us", "blocked_ai_tools": ["claude-code"]},
+        ),
+        ({"metadata": None}, {}),
+    ],
+    ids=["null-clears", "omitted-keeps", "top-level-block-beats-null", "whole-metadata-null-clears"],
+)
+async def test_patch_team_null_clears_the_team_blocked_ai_tools(
+    body: dict[str, object], written: dict[str, object]
+) -> None:
+    assert await _written_metadata("patch", {"region": "us", "blocked_ai_tools": ["copilot"]}, body) == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"metadata": {"blocked_ai_tools": None}}, {"metadata": None}])
+async def test_org_admin_cannot_clear_the_team_blocked_ai_tools_with_a_patch_null(body: dict[str, object]) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        exc: Final[pytest.ExceptionInfo[ProxyException]]
+        with pytest.raises(ProxyException) as exc:
+            await patch_team(
+                team_id="test_team_id",
+                data=PatchTeamRequest.model_validate(body),
+                http_request=_update_request_stub(),
+                user_api_key_dict=_TEAM_ADMIN_CALLER,
+            )
+
+    assert str(exc.value.code) == "403"
+    assert "Only proxy admins can change blocked_ai_tools on a team." in str(exc.value.message)
+    prisma.db.litellm_teamtable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "written"),
+    [({"metadata": None}, {}), ({"metadata": {"region": "eu", "blocked_ai_tools": None}}, {"region": "eu"})],
+    ids=["whole-metadata-null", "key-null"],
+)
+async def test_team_admin_patch_null_on_an_unblocked_team_is_allowed(
+    body: dict[str, object], written: dict[str, object]
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_update_team(stack, {"region": "us"})
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        await patch_team(
+            team_id="test_team_id",
+            data=PatchTeamRequest.model_validate(body),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_TEAM_ADMIN_CALLER,
+        )
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
 
 
 @pytest.mark.asyncio

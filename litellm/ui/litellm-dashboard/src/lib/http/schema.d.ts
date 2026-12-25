@@ -19784,6 +19784,7 @@ export interface paths {
          *     - members: Optional[List] - Control team members via `/team/member/add` and `/team/member/delete`.
          *     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - prompts: Optional[List[str]] - List of prompts that the team is allowed to use.
+         *     - blocked_ai_tools: Optional[List[str]] - AI tool ids the team's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403.
          *     - organization_id: Optional[str] - The organization id of the team. Default is None. Create via `/organization/new`.
          *     - model_aliases: Optional[dict] - Model aliases for the team. [Docs](https://docs.litellm.ai/docs/proxy/team_based_routing#create-team-with-model-alias)
          *     - model_max_budget: Optional[dict] - Per-model max budget every key on the team inherits unless the key sets its own for that model, keyed by model name, `*` pattern, or model access group. Example: {"gpt-4o": {"max_budget": 10, "budget_duration": "1d"}}
@@ -20013,6 +20014,7 @@ export interface paths {
          *     - budget_duration: Optional[str] - The duration of the budget for the team. Doc [here](https://docs.litellm.ai/docs/proxy/team_budgets)
          *     - models: Optional[list] - A list of models associated with the team - all keys for this team_id will have at most, these models. If empty, assumes all models are allowed.
          *     - prompts: Optional[List[str]] - List of prompts that the team is allowed to use.
+         *     - blocked_ai_tools: Optional[List[str]] - AI tool ids the team's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403. [] clears the block.
          *     - blocked: bool - Flag indicating if the team is blocked or not - will stop all calls from keys with this team_id.
          *     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - organization_id: Optional[str] - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -21402,6 +21404,7 @@ export interface paths {
          *     - sso_user_id: Optional[str] - The id of the user in the SSO provider.
          *     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds. IF null or {} then no object permission.
          *     - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
+         *     - blocked_ai_tools: Optional[List[str]] - AI tool ids this user's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403.
          *     - organizations: List[str] - List of organization id's the user is a member of
          *     - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
          *     - password: Optional[str] - Not supported; any value is rejected with a 422. Users set their own password through an invitation link (POST /invitation/new).
@@ -21541,6 +21544,7 @@ export interface paths {
          *         - key_alias: Optional[str] - [NOT IMPLEMENTED].
          *         - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds. IF null or {} then no object permission.
          *         - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
+         *         - blocked_ai_tools: Optional[List[str]] - AI tool ids this user's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403. [] clears the block. Only proxy admins can change it.
          *         - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
          */
         post: operations["user_update_user_update_post"];
@@ -32508,6 +32512,8 @@ export interface components {
             auto_create_key: boolean;
             /** Blocked */
             blocked?: boolean | null;
+            /** Blocked Ai Tools */
+            blocked_ai_tools?: string[] | null;
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Fallbacks */
@@ -45945,6 +45951,8 @@ export interface components {
              * @default false
              */
             blocked: boolean;
+            /** Blocked Ai Tools */
+            blocked_ai_tools?: string[] | null;
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
@@ -46094,6 +46102,8 @@ export interface components {
             auto_create_key: boolean;
             /** Blocked */
             blocked?: boolean | null;
+            /** Blocked Ai Tools */
+            blocked_ai_tools?: string[] | null;
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Fallbacks */
@@ -47633,6 +47643,8 @@ export interface components {
             allowed_vector_store_indexes?: components["schemas"]["AllowedVectorStoreIndexItem"][] | null;
             /** Blocked */
             blocked?: boolean | null;
+            /** Blocked Ai Tools */
+            blocked_ai_tools?: string[] | null;
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
@@ -57637,6 +57649,8 @@ export interface components {
             allowed_vector_store_indexes?: components["schemas"]["AllowedVectorStoreIndexItem"][] | null;
             /** Blocked */
             blocked?: boolean | null;
+            /** Blocked Ai Tools */
+            blocked_ai_tools?: string[] | null;
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
@@ -57777,6 +57791,8 @@ export interface components {
             allowed_cache_controls: unknown[] | null;
             /** Blocked */
             blocked?: boolean | null;
+            /** Blocked Ai Tools */
+            blocked_ai_tools?: string[] | null;
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Fallbacks */
@@ -57885,6 +57901,8 @@ export interface components {
             allowed_cache_controls: unknown[] | null;
             /** Blocked */
             blocked?: boolean | null;
+            /** Blocked Ai Tools */
+            blocked_ai_tools?: string[] | null;
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Fallbacks */

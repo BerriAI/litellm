@@ -98,7 +98,7 @@ async def test_sso_auto_creation_enforces_free_user_cap_through_new_user(
         lambda **kwargs: SimpleNamespace(litellm_usertable=table, tx=MagicMock(return_value=transaction)),
     )
     database: Final = PrismaClient(
-        database_url="postgresql://unused:unused@localhost/unused",
+        database_url="postgresql://localhost/unused",
         proxy_logging_obj=proxy_server.proxy_logging_obj,
     )
     monkeypatch.setattr(proxy_server, "prisma_client", database)
@@ -123,6 +123,50 @@ async def test_sso_auto_creation_enforces_free_user_cap_through_new_user(
         assert "SSO for more than 5 users" in error.value.message
         table.create.assert_not_awaited()
         table.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sso_sign_in_creates_the_user_with_the_default_blocked_ai_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import PrismaClient
+
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"blocked_ai_tools": ["copilot"]})
+    row: Final = LiteLLM_UserTable(user_id="new-sso-user", user_email="new-sso-user@example.test")
+    table: Final = SimpleNamespace(
+        find_first=AsyncMock(return_value=None),
+        find_unique=AsyncMock(return_value=None),
+        count=AsyncMock(return_value=0),
+        create=AsyncMock(return_value=row),
+        upsert=AsyncMock(return_value=row),
+    )
+    monkeypatch.setattr("prisma.Prisma", lambda **kwargs: SimpleNamespace(litellm_usertable=table))
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        PrismaClient(
+            database_url="postgresql://localhost/unused",
+            proxy_logging_obj=proxy_server.proxy_logging_obj,
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    values: Final[SSOUserDefinedValues] = {
+        "models": [],
+        "user_id": row.user_id,
+        "user_email": row.user_email,
+        "user_role": "internal_user_viewer",
+        "max_budget": None,
+        "budget_duration": None,
+    }
+
+    await insert_sso_user(CustomOpenID(id=row.user_id, team_ids=[], provider="okta"), values)
+
+    written: Final = (
+        *(call.kwargs["data"] for call in table.create.await_args_list),
+        *(call.kwargs["data"]["create"] for call in table.upsert.await_args_list),
+    )
+    assert [json.loads(str(data["metadata"])) for data in written] == [
+        {"auth_provider": "okta", "blocked_ai_tools": ["copilot"]}
+    ]
 
 
 def _sso_http_handler(route: Callable[[httpx.Request], httpx.Response] | None = None) -> AsyncHTTPHandler:

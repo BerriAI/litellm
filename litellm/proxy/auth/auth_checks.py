@@ -46,7 +46,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
@@ -109,6 +109,7 @@ from litellm.proxy.auth.model_access_denied import (
     model_access_denied_client_message,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.common_utils.ai_tool_identity import ai_tool_ids, blocked_ai_tools
 from litellm.proxy.common_utils.budget_alerts import MAX_BUDGET_ALERT_EMAILS, parse_threshold_emails
 from litellm.proxy.common_utils.budget_alerts import parse_budget_alert_recipients as _parse_email_list
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
@@ -1336,6 +1337,37 @@ async def _check_opaque_team_member_budget(
     check_opaque_inference_controls(default_budget.model_copy(update={"max_budget": effective_budget}).model_dump())
 
 
+def _first_blocked_ai_tool(tools: tuple[str, ...], owner: object) -> str | None:
+    blocked: Final = blocked_ai_tools(attribute_or_none(owner, "metadata"))
+    return next((tool for tool in tools if tool in blocked), None)
+
+
+def _blocked_ai_tool_refusal(
+    request: Request, user_object: LiteLLM_UserTable | None, team_object: LiteLLM_TeamTable | None
+) -> ProxyException | None:
+    tools: Final = ai_tool_ids(safe_get_request_headers(request).get("user-agent"))
+    if not tools:
+        return None
+    user_tool: Final = _first_blocked_ai_tool(tools, user_object)
+    team_tool: Final = _first_blocked_ai_tool(tools, team_object)
+    blocked: Final = (
+        (user_tool, f"user {user_object.user_id}")
+        if user_tool is not None and user_object is not None
+        else (team_tool, f"team {team_object.team_id}")
+        if team_tool is not None and team_object is not None
+        else None
+    )
+    if blocked is None:
+        return None
+    tool, blocked_by = blocked
+    return ProxyException(
+        message=f"AI tool '{tool}' is blocked for {blocked_by}",
+        type=ProxyErrorTypes.auth_error,
+        param="user-agent",
+        code=status.HTTP_403_FORBIDDEN,
+    )
+
+
 async def common_checks(
     request_body: dict[str, object],
     team_object: LiteLLM_TeamTable | None,
@@ -1355,6 +1387,7 @@ async def common_checks(
     Common checks across jwt + key-based auth.
 
     1. If team is blocked
+    1.0.1. If the user or team blocks the AI tool named by the User-Agent
     1.1. If project is blocked
     2. If team can call model
     2.2 If project can call model
@@ -1494,6 +1527,10 @@ async def common_checks(
     # 1. If team is blocked
     if team_object is not None and team_object.blocked is True:
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
+
+    blocked_ai_tool: Final = _blocked_ai_tool_refusal(request, user_object, team_object)
+    if blocked_ai_tool is not None:
+        raise blocked_ai_tool
 
     # 2. If team can call model (or key's access_group_ids grant it)
     if _model and team_object:
@@ -3257,6 +3294,12 @@ async def get_user_object(
             _response = None
 
         if _response is None and user_id_upsert:
+            from litellm.proxy.management_endpoints.common_utils import (
+                InvalidBlockedAiTools,
+                default_blocked_ai_tools,
+                raise_blocked_ai_tools_failure,
+                with_blocked_ai_tools,
+            )
             from litellm.proxy.management_endpoints.internal_user_endpoints import (
                 add_new_user_to_default_team,
                 check_if_default_team_set,
@@ -3264,7 +3307,17 @@ async def get_user_object(
             from litellm.proxy.management_helpers.utils import initial_budget_windows_json
 
             default_params: Final = _default_internal_user_params()
-            defaults: Final = NewUserDefaults.model_validate(default_params)
+            default_block: Final = default_blocked_ai_tools(default_params)
+            if isinstance(default_block, InvalidBlockedAiTools):
+                raise_blocked_ai_tools_failure(default_block)
+            configured_defaults: Final = NewUserDefaults.model_validate(default_params)
+            defaults: Final = (
+                configured_defaults.model_copy(
+                    update={"metadata": with_blocked_ai_tools(configured_defaults.metadata, default_block)}
+                )
+                if default_block
+                else configured_defaults
+            )
             unstored: Final = unstored_default_keys(default_params)
             if unstored:
                 verbose_proxy_logger.warning(

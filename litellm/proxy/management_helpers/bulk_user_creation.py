@@ -43,8 +43,12 @@ from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.common_utils import (
+    invalid_blocked_ai_tools,
+    new_blocked_ai_tools_admin_only,
     opted_out_global_guardrails_denial,
+    refuse_blocked_ai_tools_failure,
     validate_budget_duration,
+    with_blocked_ai_tools,
 )
 from litellm.proxy.management_endpoints.internal_user_endpoints import (
     _update_internal_new_user_params,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # /user/new defaults; result validated below
@@ -150,6 +154,7 @@ class _UserRow(LiteLLMBaseModel):
     budget_fallbacks: Mapping[str, tuple[str, ...]] | None = None
     budget_limits: tuple[Mapping[str, object], ...] | None = None
     organizations: tuple[str, ...] | None = None
+    blocked_ai_tools: tuple[str, ...] | None = None
 
 
 _USER_ROW: Final = TypeAdapter(_UserRow)
@@ -232,6 +237,10 @@ def _row_error(item: BulkNewUserItem, user_api_key_dict: UserAPIKeyAuth) -> str 
         return config_denial
     try:
         enforce_user_semantic_cache_admin(user_api_key_dict, item.metadata, None)
+        refuse_blocked_ai_tools_failure(
+            new_blocked_ai_tools_admin_only(user_api_key_dict, "user", item.blocked_ai_tools, item.metadata)
+            or invalid_blocked_ai_tools(item.blocked_ai_tools, item.metadata)
+        )
         validate_budget_duration(item.budget_duration)
         check_permissions_caller_permission(data=item, user_api_key_dict=user_api_key_dict)
         if item.auto_create_key:
@@ -424,7 +433,7 @@ class _UserCreateData(TypedDict):
 def _user_create_payload(prepared: _PreparedUser) -> _UserCreateData:
     row: Final = prepared.row
     metadata_json: Final = metadata_json_with_limits(
-        row.metadata,
+        with_blocked_ai_tools(row.metadata, row.blocked_ai_tools) if row.blocked_ai_tools else row.metadata,
         model_rpm_limit=row.model_rpm_limit,
         model_tpm_limit=row.model_tpm_limit,
         mcp_rpm_limit=row.mcp_rpm_limit,

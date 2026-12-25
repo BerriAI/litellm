@@ -2128,6 +2128,7 @@ class NewTeamRequest(TeamBase):
     allowed_vector_store_indexes: list[AllowedVectorStoreIndexItem] | None = None
     enforced_batch_output_expires_after: dict | None = None
     enforced_file_expires_after: dict | None = None
+    blocked_ai_tools: Sequence[str] | None = None
 
     model_config = ConfigDict(protected_namespaces=())
 
@@ -2206,6 +2207,7 @@ class UpdateTeamRequest(LiteLLMPydanticObjectBase):
     access_group_ids: list[str] | None = None
     budget_limits: BudgetLimitList | None = None
     default_team_member_models: list[str] | None = None  # default allowed_models seeded onto new team members
+    blocked_ai_tools: Sequence[str] | None = None
     model_max_budget: GenericBudgetConfigType | None = Field(
         default=None,
         description=(
