@@ -184,6 +184,7 @@ from litellm.router_rust.routing_stores import (
     service_target_of,
 )
 from litellm.router_rust.steps.access import (
+    STORED_RESOURCE_CALLS,
     caller_fields,
     is_model_access_refusal,
     pinned_deployment_wildcard_grant,
@@ -1235,6 +1236,12 @@ def _request_start_fields(request: Mapping[str, object]) -> RequestStartFields:
             model=model if isinstance(model, str) else None,
             llm_provider="",
         ) from None
+
+
+def _model_call_fields(plan: Plan | None, fields: Mapping[str, object]) -> Mapping[str, object]:
+    """A call on a stored resource that invokes no model is not held to the caller's scope lists."""
+    stored: Final = plan is not None and plan.handler in STORED_RESOURCE_CALLS
+    return {name: value for name, value in fields.items() if not stored or name != "scope_models"}
 
 
 def _start_fields(request: Mapping[str, object], model: object, registry: RouterRegistry) -> Mapping[str, object]:
@@ -3014,7 +3021,7 @@ class RustCore(
     ) -> Mapping[str, object]:
         """The document router-core starts a call from: what it routes on, then what this call changes."""
         fields: dict[str, object] = {"model": model}  # mutable-ok: built up below, later keys win  # rebind-ok: same
-        fields.update(self._routing_fields(prepared, plan.pick_input(prepared)[0]))
+        fields.update(_model_call_fields(plan, self._routing_fields(prepared, plan.pick_input(prepared)[0])))
         fields.update(pinned_video_deployment(plan, request))
         fields.update(pinned_request_deployment(plan, request))
         fields.update(unrouted_fields(plan))
@@ -3396,7 +3403,7 @@ class RustCore(
         routing: Final = _document(
             {
                 "model": _routed_model(request),
-                **self._routing_fields(request),
+                **_model_call_fields(plan, self._routing_fields(request)),
                 **(self._selection_fields(plan, request) if plan is not None else {}),
                 **self._retry_policy_raises(request),
                 **continuation_routing(self, request),

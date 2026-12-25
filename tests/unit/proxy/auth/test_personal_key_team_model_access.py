@@ -62,6 +62,7 @@ _TEAMS: Final[Mapping[str, LiteLLM_TeamTableCachedObj]] = {
     "team-billing-b": LiteLLM_TeamTableCachedObj(team_id="team-billing-b", models=["shared"], max_budget=10, spend=3),
     "team-g": LiteLLM_TeamTableCachedObj(team_id="team-g", models=["G"]),
     "team-gpub": LiteLLM_TeamTableCachedObj(team_id="team-gpub", models=["gpub"]),
+    "team-inter": LiteLLM_TeamTableCachedObj(team_id="team-inter", models=["inter"]),
     "team-h": LiteLLM_TeamTableCachedObj(team_id="team-h", models=["H"]),
 }
 
@@ -909,6 +910,17 @@ def _grouped_router() -> litellm.Router:
         ),
         pytest.param(["G"], ["team-g"], {}, "gpub", {"gpub-g"}, id="owner-list-naming-a-group"),
         pytest.param(["gpub"], ["team-g"], {}, "gpub", {"gpub-g", "gpub-open"}, id="owner-list-naming-the-model"),
+        pytest.param(
+            ["G"], ["team-open"], {}, "gpub", {"gpub-g", "gpub-open"}, id="owner-group-and-a-team-of-every-model"
+        ),
+        pytest.param(
+            _NO_OWN_MODELS,
+            ["team-g", "team-h"],
+            {"team-g": ["H"]},
+            "inter",
+            {"inter-h"},
+            id="team-and-member-sharing-no-group-beside-another-team",
+        ),
     ],
 )
 async def test_a_dashboard_session_routes_within_every_team_of_its_owner_not_its_billing_team(
@@ -920,6 +932,19 @@ async def test_a_dashboard_session_routes_within_every_team_of_its_owner_not_its
     model: str,
     expected: set[str],
 ) -> None:
+    routed: Final = await _dashboard_routed(monkeypatch, owner_models, owner_teams, member_models, {"model": model})
+
+    assert routed == expected
+
+
+async def _dashboard_routed(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_models: list[str],
+    owner_teams: list[str],
+    member_models: Mapping[str, list[str]],
+    request_data: dict[str, object],
+) -> set[str]:
+    """The deployments the request's model routes to for a dashboard session of owner u1 once auth billed it."""
     from litellm.proxy._types import LiteLLM_BudgetTable, LiteLLM_TeamMembership
 
     async def _membership(user_id: str, team_id: str, **_: object) -> LiteLLM_TeamMembership | None:
@@ -937,17 +962,38 @@ async def test_a_dashboard_session_routes_within_every_team_of_its_owner_not_its
         api_key="dashboard-key", user_id="u1", team_id=UI_TEAM_ID, user_role=LitellmUserRoles.INTERNAL_USER
     )
     request: Final = Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
+    model: Final = str(request_data["model"])
 
     billed: Final = await _authorize_authenticated_request(
-        token, request, {"model": model}, "/chat/completions", "dashboard-key", force_virtual_key_checks=True
+        token, request, request_data, "/chat/completions", "dashboard-key", force_virtual_key_checks=True
     )
     assert billed is not None
-    healthy: Final = await router.select(
-        model, {"model": model, "metadata": {"user_api_key_auth": billed}}, kind="healthy"
+    try:
+        healthy: Final = await router.select(
+            model, {"model": model, "metadata": {"user_api_key_auth": billed}}, kind="healthy"
+        )
+    finally:
+        await release_budget_reservation(billed.budget_reservation)
+    return {deployment["model_info"]["id"] for deployment in healthy}
+
+
+@pytest.mark.asyncio
+async def test_a_dashboard_sessions_fallback_named_by_a_team_leaves_the_primary_model_narrowed(
+    monkeypatch: pytest.MonkeyPatch, teams: None
+) -> None:
+    routed: Final = await _dashboard_routed(
+        monkeypatch, _NO_OWN_MODELS, ["team-g", "team-inter"], {}, {"model": "gpub", "fallbacks": ["inter"]}
     )
 
-    assert {deployment["model_info"]["id"] for deployment in healthy} == expected
-    await release_budget_reservation(billed.budget_reservation)
+    assert routed == {"gpub-g"}
+
+
+@pytest.mark.asyncio
+async def test_a_dashboard_session_whose_one_team_and_member_limit_share_no_group_is_refused(
+    monkeypatch: pytest.MonkeyPatch, teams: None
+) -> None:
+    with pytest.raises(litellm.PermissionDeniedError):
+        await _dashboard_routed(monkeypatch, _NO_OWN_MODELS, ["team-g"], {"team-g": ["H"]}, {"model": "inter"})
 
 
 @pytest.mark.asyncio

@@ -1705,7 +1705,7 @@ async def common_checks(
                     valid_token=valid_token,
                 )
 
-    personal_key_scope: Final = (
+    personal_key_scopes: Final = (
         await personal_key_teams_model_scope(
             model=(
                 *((_model,) if isinstance(_model, str) else _model),
@@ -1739,7 +1739,7 @@ async def common_checks(
         valid_token.apply_object_model_scopes(
             _non_empty_scopes(
                 *(() if personal_key_team_model_access_applies(valid_token) else (team_scope, member_scope)),
-                personal_key_scope,
+                *personal_key_scopes,
                 *agent_scopes,
                 tuple(end_user_object.models) if end_user_object is not None else (),
                 tuple(project_object.models) if project_object is not None else (),
@@ -6812,16 +6812,40 @@ def _reaches_wholly(models: Sequence[str], model: str) -> bool:
     )
 
 
-def _team_effective_models(model: str, team_models: tuple[str, ...], member_models: tuple[str, ...]) -> tuple[str, ...]:
-    """The list a team that grants ``model`` holds the caller to once its member limit applies too."""
-    if not member_models:
-        return team_models
+GrantPath: TypeAlias = tuple[tuple[str, ...], ...]
+
+
+def _team_path(team_models: tuple[str, ...], member_models: tuple[str, ...]) -> GrantPath:
+    """The lists a team that grants a model holds the caller to: its own, then its member limit when it has one."""
+    return (team_models, member_models) if member_models else (team_models,)
+
+
+def _path_reaches_wholly(path: GrantPath, model: str) -> bool:
+    return all(_reaches_wholly(models, model) for models in path)
+
+
+def _path_merged(path: GrantPath, model: str) -> tuple[str, ...]:
+    """One list standing for the path beside other paths: the list that narrows, else the entries both share,
+    else the member limit."""
+    if len(path) == 1:
+        return path[0]
+    team_models, member_models = path[0], path[-1]
     if _reaches_wholly(team_models, model):
         return member_models
     if _reaches_wholly(member_models, model):
         return team_models
     shared: Final = tuple(name for name in team_models if name in member_models)
-    return shared or team_models
+    return shared or member_models
+
+
+def _primary_scopes(primary: str, paths: tuple[GrantPath, ...]) -> tuple[tuple[str, ...], ...]:
+    """The scopes the paths granting ``primary`` hold it to: none when one reaches it wholly, a lone path's lists as
+    they are, else one list joining every path's."""
+    if any(_path_reaches_wholly(path, primary) for path in paths):
+        return ()
+    if len(paths) == 1:
+        return tuple(models for models in paths[0] if not _reaches_wholly(models, primary))
+    return (tuple(sorted(frozenset(chain.from_iterable(_path_merged(path, primary) for path in paths)))),)
 
 
 async def _personal_key_listing_teams(
@@ -7192,10 +7216,10 @@ async def personal_key_teams_model_scope(
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
-) -> tuple[str, ...]:
-    """``can_personal_key_call_model_via_teams``, returning as one routing scope the combined lists the owner's
-    teams that grant the model hold it to, each team's list narrowed by its member limit, and the owner's own list
-    when that admitted the model: none when any of those reaches the model wholly."""
+) -> tuple[tuple[str, ...], ...]:
+    """``can_personal_key_call_model_via_teams``, returning the routing scopes for the first requested model from
+    every path that grants it: the owner's own list when that admits it, and each granting team's list with its
+    member limit. A later requested name some path reaches wholly is added to every scope, so it stays whole."""
     from litellm.proxy.auth.resolvers.grants import user_models
 
     requested_models: Final = (model,) if isinstance(model, str) else tuple(model)
@@ -7210,29 +7234,36 @@ async def personal_key_teams_model_scope(
         if user_object is not None
         else ()
     )
-    owner_admitted: Final = tuple(
-        requested_model
-        for requested_model in requested_models
-        if _dashboard_user_grants_model(requested_model, valid_token, user_object, llm_router)
-    )
-    team_grants: Final = [
+    owner_path: Final[GrantPath] = (user_models(user_object) if user_object is not None else (),)
+    model_paths: Final = [
         (
             requested_model,
-            await _loaded_team_grants(
-                requested_model,
-                teams,
-                valid_token,
-                llm_router,
-                prisma_client,
-                user_api_key_cache,
-                proxy_logging_obj,
+            (
+                *(
+                    (owner_path,)
+                    if _dashboard_user_grants_model(requested_model, valid_token, user_object, llm_router)
+                    else ()
+                ),
+                *[
+                    _team_path(
+                        await team_list_scope(team, prisma_client, user_api_key_cache, proxy_logging_obj), member
+                    )
+                    for team, member in await _loaded_team_grants(
+                        requested_model,
+                        teams,
+                        valid_token,
+                        llm_router,
+                        prisma_client,
+                        user_api_key_cache,
+                        proxy_logging_obj,
+                    )
+                ],
             ),
         )
         for requested_model in requested_models
-        if requested_model not in owner_admitted
     ]
-    for requested_model, grants in team_grants:
-        if user_object is None or not grants:
+    for requested_model, paths in model_paths:
+        if not paths:
             raise ModelAccessDeniedProxyException(
                 message=model_access_denied_client_message(model=requested_model),
                 internal_message=(
@@ -7244,27 +7275,13 @@ async def personal_key_teams_model_scope(
                 param="model",
                 code=status.HTTP_403_FORBIDDEN,
             )
-    owner_models: Final = user_models(user_object) if user_object is not None else ()
-    granting: Final = tuple(
-        chain.from_iterable(
-            ((requested_model, team, member) for team, member in grants) for requested_model, grants in team_grants
-        )
-    )
-    effective: Final = [
-        (
-            requested_model,
-            _team_effective_models(
-                requested_model,
-                await team_list_scope(team, prisma_client, user_api_key_cache, proxy_logging_obj),
-                member,
-            ),
-        )
-        for requested_model, team, member in granting
-    ]
-    paths: Final = (*((requested_model, owner_models) for requested_model in owner_admitted), *effective)
-    if not paths or any(_reaches_wholly(models, requested_model) for requested_model, models in paths):
+    if not model_paths:
         return ()
-    return tuple(sorted(frozenset(chain.from_iterable(models for _, models in paths))))
+    primary, primary_paths = model_paths[0]
+    reached_wholly: Final = tuple(
+        name for name, paths in model_paths[1:] if any(_path_reaches_wholly(path, name) for path in paths)
+    )
+    return tuple(tuple(dict.fromkeys((*scope, *reached_wholly))) for scope in _primary_scopes(primary, primary_paths))
 
 
 def _search_tool_names_from_object_permission(

@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_ali
 from litellm.redis.stores.connection import RedisStores
 from litellm.redis.stores.router_usage import RouterUsage, RouterUsageStore, UsageCounter
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.router_core import RouterCore
 from litellm.router_utils import cooldown_handlers
 from litellm.types.videos.utils import encode_video_id_with_provider
@@ -870,6 +871,46 @@ async def test_a_litellm_response_id_pins_the_deployment_it_encodes(
     for _ in range(5):
         await _call(core, endpoint, {"response_id": ENCODED_RESPONSE_ID})
     assert host.deployments_called() == ["d2"] * 5
+
+
+def _end_user_or_project_held_to_group_g() -> UserAPIKeyAuth:
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key")
+    caller.apply_object_model_scopes((("G",),))
+    return caller
+
+
+_CALLERS_HELD_TO_GROUP_G: Final = [
+    pytest.param(_end_user_or_project_held_to_group_g(), id="end-user-or-project"),
+    pytest.param(UserAPIKeyAuth(api_key="hashed-key").with_customer_model_scopes((("G",),)), id="customer"),
+]
+_GROUPED_AND_UNGROUPED: Final = [
+    deployment("g", "d1", model_info={"access_groups": ["G"]}),
+    deployment("g", "d2"),
+]
+
+
+@pytest.mark.parametrize("caller", _CALLERS_HELD_TO_GROUP_G)
+@pytest.mark.parametrize("endpoint", ["aget_responses", "alist_input_items", "adelete_responses"])
+async def test_a_caller_held_to_a_group_still_reads_a_response_stored_outside_it(
+    make_core: MakeCore, host: EndpointHost, endpoint: str, caller: UserAPIKeyAuth
+):
+    core: Final = make_core(model_list=_GROUPED_AND_UNGROUPED)
+
+    await _call(core, endpoint, {"response_id": ENCODED_RESPONSE_ID, "metadata": {"user_api_key_auth": caller}})
+
+    assert host.deployments_called() == ["d2"]
+
+
+@pytest.mark.parametrize("caller", _CALLERS_HELD_TO_GROUP_G)
+async def test_a_caller_held_to_a_group_creates_a_response_on_its_group(
+    make_core: MakeCore, host: EndpointHost, caller: UserAPIKeyAuth
+):
+    core: Final = make_core(model_list=_GROUPED_AND_UNGROUPED)
+
+    for _ in range(5):
+        await core.aresponses(model="g", input="hi", metadata={"user_api_key_auth": caller})
+
+    assert host.deployments_called() == ["d1"] * 5
 
 
 async def test_a_litellm_response_id_overrides_the_request_model(make_core: MakeCore, host: EndpointHost):

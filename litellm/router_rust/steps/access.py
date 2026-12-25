@@ -25,8 +25,28 @@ _NAMES: Final = TypeAdapter(tuple[object, ...])
 MODEL_ACCESS_DENIED_TYPE: Final = "key_model_access_denied"
 
 
-class ModelLimitsRefusal(PermissionDeniedError):
-    """The router's refusal of a pick the caller's model limits leave no deployment of the model for."""
+_MODEL_LIMITS_REFUSAL_MARK: Final = "litellm_model_limits_refusal"
+STORED_RESOURCE_CALLS: Final = frozenset(
+    {
+        *("aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"),
+        *("aget_interaction", "acancel_interaction", "adelete_interaction"),
+        *("get_interaction", "cancel_interaction", "delete_interaction"),
+        *("aretrieve_container", "adelete_container", "alist_containers"),
+        *("retrieve_container", "delete_container", "list_containers"),
+        *("alist_container_files", "aretrieve_container_file", "aretrieve_container_file_content"),
+        *("adelete_container_file", "list_container_files", "retrieve_container_file"),
+        *("retrieve_container_file_content", "delete_container_file"),
+        *("avideo_status", "avideo_content", "avideo_list", "avideo_get_character"),
+        *("video_status", "video_content", "video_list", "video_get_character"),
+        *("acancel_batch", "afile_content", "afile_delete", "afile_list"),
+        *("avector_store_retrieve", "avector_store_delete", "avector_store_list"),
+        *("vector_store_retrieve", "vector_store_delete", "vector_store_list"),
+        *("avector_store_file_list", "avector_store_file_retrieve", "avector_store_file_content"),
+        "avector_store_file_delete",
+        *("aretrieve_fine_tuning_job", "alist_fine_tuning_jobs", "acancel_fine_tuning_job"),
+        *("aget_skill", "alist_skills", "adelete_skill"),
+    }
+)
 
 
 _SCOPES: Final = TypeAdapter(tuple[tuple[str, ...], ...])
@@ -177,12 +197,12 @@ def selection_refusal(step: Mapping[str, object], model: str, request: Mapping[s
     if kind == "no_permitted_deployments":
         import httpx
 
-        return ModelLimitsRefusal(
+        return litellm_exceptions.PermissionDeniedError(
             message=f"The model limits on this request allow none of the deployments of model '{named}'.",
             model=named,
             llm_provider="",
             response=httpx.Response(status_code=403, request=httpx.Request("POST", "https://litellm.invalid")),
-            body={"type": MODEL_ACCESS_DENIED_TYPE, "param": "model"},
+            body={"type": MODEL_ACCESS_DENIED_TYPE, "param": "model", _MODEL_LIMITS_REFUSAL_MARK: True},
         )
     if kind == "reserved":
         return litellm_exceptions.BadRequestError(
@@ -198,4 +218,6 @@ def selection_refusal(step: Mapping[str, object], model: str, request: Mapping[s
 
 
 def is_model_access_refusal(error: BaseException) -> bool:
-    return isinstance(error, ModelLimitsRefusal)
+    """The router's refusal of a pick the caller's model limits leave no deployment of the model for."""
+    body: Final = as_str_mapping(error.body) if isinstance(error, PermissionDeniedError) else None
+    return body is not None and body.get(_MODEL_LIMITS_REFUSAL_MARK) is True

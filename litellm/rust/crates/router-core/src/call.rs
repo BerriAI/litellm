@@ -1374,16 +1374,17 @@ impl<H: RouterHost> Call<'_, H> {
         level.failures.first = failed.deployment_id.clone();
         level.chain.provider_refused_window |= refused_by_provider(&failed.error);
         self.pick_failed(level, &failed.error);
-        // A guardrail's block, a failure no retry can clear and a create the provider may already
-        // hold are re-raised as they are, before anything else looks at them
-        // (`async_function_with_retries`).
+        // A guardrail's block, a failure no retry can clear (the caller's model limits leaving the
+        // group no deployment included) and a create the provider may already hold are re-raised
+        // as they are, before anything else looks at them (`async_function_with_retries`).
         if matches!(
             &*failed.error,
             Error::Attempt { failure, .. }
                 if failure.kind == FailureKind::GuardrailIntervention
                     || failure.ends_retries()
                     || failure.create_may_exist
-        ) {
+        ) || matches!(&*failed.error, Error::NoPermittedDeployments { .. })
+        {
             return Err(failed);
         }
         // The first failure looks the group's retry policy up; a lookup that raises replaces the

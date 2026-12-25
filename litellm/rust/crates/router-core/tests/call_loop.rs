@@ -1876,6 +1876,37 @@ async fn a_retry_policy_retries_a_pick_that_found_no_deployment(config: RouterCo
 
 #[rstest]
 #[tokio::test]
+async fn a_retry_policy_never_retries_a_pick_the_callers_model_limits_refused() {
+    let host = Arc::new(ScriptedHost::default());
+    let mut config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "inter", "litellm_params": {"model": "openai/g"}, "model_info": {"id": "g-only", "access_groups": ["G"]}},
+            {"model_name": "inter", "litellm_params": {"model": "openai/h"}, "model_info": {"id": "h-only", "access_groups": ["H"]}},
+        ]
+    }))
+    .unwrap();
+    config.retry_policy = serde_json::from_value(json!({"DefaultRetries": 2})).unwrap();
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+    let request = RouterRequest {
+        model: "inter".to_owned(),
+        key_models: vec!["H".to_owned()],
+        allowed_models: vec!["H".to_owned()],
+        scope_models: vec![vec!["G".to_owned()]],
+        ..RouterRequest::default()
+    };
+    let refused = router.call(Op::from("acompletion"), request).await;
+    assert!(matches!(refused, Err(Error::NoPermittedDeployments { .. })));
+    let retries = host
+        .events
+        .lock()
+        .iter()
+        .filter(|event| matches!(event, RouterEvent::Retry { .. }))
+        .count();
+    assert_eq!(retries, 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_default_deployment_python_cannot_copy_raises_for_a_name_nothing_serves(
     config: RouterConfig,
 ) {
