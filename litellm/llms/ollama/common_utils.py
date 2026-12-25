@@ -40,16 +40,16 @@ _MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
 )
 
 
-def cached_prompt_tokens_details(cached_tokens: object) -> PromptTokensDetailsWrapper | None:
-    if not isinstance(cached_tokens, int) or cached_tokens <= 0:
+def cached_prompt_tokens_details(cached_tokens: object, prompt_tokens: object) -> PromptTokensDetailsWrapper | None:
+    if type(cached_tokens) is not int or not isinstance(prompt_tokens, int) or cached_tokens <= 0:
         return None
-    return PromptTokensDetailsWrapper(cached_tokens=cached_tokens)
+    return PromptTokensDetailsWrapper(cached_tokens=min(cached_tokens, prompt_tokens))
 
 
 def done_chunk_usage(
     chunk: Mapping[str, object], prompt_tokens: int, completion_tokens: int
 ) -> ChatCompletionUsageBlock:
-    details: Final = cached_prompt_tokens_details(chunk.get("prompt_eval_cached_count"))
+    details: Final = cached_prompt_tokens_details(chunk.get("prompt_eval_cached_count"), prompt_tokens)
     total_tokens: Final = prompt_tokens + completion_tokens
     if details is None:
         return ChatCompletionUsageBlock(

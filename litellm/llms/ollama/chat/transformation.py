@@ -540,7 +540,9 @@ class OllamaChatConfig(BaseConfig):
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     total_tokens=sum_of(prompt_tokens, completion_tokens),
-                    prompt_tokens_details=cached_prompt_tokens_details(response_fields.get("prompt_eval_cached_count")),
+                    prompt_tokens_details=cached_prompt_tokens_details(
+                        response_fields.get("prompt_eval_cached_count"), prompt_tokens
+                    ),
                 )
             ),
         )
