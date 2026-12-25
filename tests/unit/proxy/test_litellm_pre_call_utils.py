@@ -397,6 +397,53 @@ async def test_stamped_auth_object_reflects_header_derived_identity():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_user", "expected_end_user_id"),
+    [("unknown-end-user", None), ("known-end-user", "known-end-user")],
+)
+async def test_user_header_end_user_is_validated_when_validation_is_on(
+    monkeypatch, header_user, expected_end_user_id
+):
+    """With validate_end_user_id_in_db on, an end user that auth found unknown in the DB must not come back
+    through user_header_name and get billed, while a known one still does."""
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.utils import get_end_user_id_for_cost_tracking
+
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.end_user_validation("unknown-end-user"), value="invalid")
+    await cache.async_set_cache(key=AuthObject.end_user_validation("known-end-user"), value="valid")
+    monkeypatch.setattr(litellm, "validate_end_user_id_in_db", True)
+    monkeypatch.setattr(litellm, "max_end_user_budget_id", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/responses"
+    request_mock.url.__str__.return_value = "http://localhost/v1/responses"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "x-end-user": header_user}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={})
+
+    updated_data = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-mini"},
+        request=request_mock,
+        user_api_key_dict=user_api_key_dict,
+        proxy_config=MagicMock(),
+        general_settings={"user_header_name": "x-end-user"},
+        version="test-version",
+    )
+
+    assert user_api_key_dict.end_user_id == expected_end_user_id
+    assert get_end_user_id_for_cost_tracking(updated_data) == expected_end_user_id
+
+
+@pytest.mark.asyncio
 async def test_arrival_time_prefers_litellm_received_at_over_time_time():
     """LIT-6012: by the time this function runs, auth has already completed, so
     time.time() here would silently exclude the whole auth phase from the

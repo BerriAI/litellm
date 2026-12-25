@@ -3791,6 +3791,25 @@ def guardrail_request_context(
     }
 
 
+async def _validated_header_end_user_id(
+    header_user: str, user_api_key_dict: UserAPIKeyAuth, request: Request
+) -> str | None:
+    from litellm.proxy.auth.auth_checks import get_key_end_user_budget_id, resolve_and_validate_end_user_id
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    return await resolve_and_validate_end_user_id(
+        raw_end_user_id=header_user,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=user_api_key_dict.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        route=get_request_route(request),
+        key_end_user_budget_id=get_key_end_user_budget_id(
+            user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped base field
+        ),
+    )
+
+
 async def add_litellm_data_to_request(
     data: dict,
     request: Request,
@@ -3983,7 +4002,7 @@ async def add_litellm_data_to_request(
     user: Final = LiteLLMProxyRequestSetup.get_user_from_headers(_headers, general_settings)
     if user is not None:
         if user_api_key_dict.end_user_id is None:
-            user_api_key_dict.end_user_id = user
+            user_api_key_dict.end_user_id = await _validated_header_end_user_id(user, user_api_key_dict, request)
         if "user" not in data:
             data["user"] = user
 
