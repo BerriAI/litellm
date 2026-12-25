@@ -3855,10 +3855,13 @@ def _coerce_token_details(usage: object, field: str, details_type: type[_TokenDe
     return details_type(**(raw if isinstance(raw, dict) else raw.model_dump()))
 
 
+def _reports_usage(chunk: ModelResponse | ModelResponseStream) -> bool:
+    return "usage" in chunk and chunk["usage"] is not None and not isinstance(chunk["usage"], UnreportedUsage)
+
+
 def _reported_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage | None:
-    if not any("usage" in chunk and chunk["usage"] is not None for chunk in chunks):
-        return None
-    return calculate_total_usage(chunks=chunks)
+    reporting_chunks: Final = tuple(filter(_reports_usage, chunks))
+    return calculate_total_usage(chunks=reporting_chunks) if reporting_chunks else None
 
 
 def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage:
