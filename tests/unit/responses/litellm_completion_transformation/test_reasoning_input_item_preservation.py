@@ -422,6 +422,45 @@ class TestEncryptedReasoningRoundTrip:
         assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
         assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
 
+    @pytest.mark.parametrize(
+        ("model", "text_items", "second_block_marks", "kept_blocks"),
+        [
+            pytest.param("claude-opus-4-6", ["I will work it out. It is 396."], {}, 1, id="unmarked_blocks_and_text"),
+            pytest.param("claude-sonnet-5-6", ["I will work it out. It is 396."], {}, 2, id="model_that_binds_blocks"),
+            pytest.param("claude-opus-4-6", [], {}, 2, id="no_text_before_the_call"),
+            pytest.param(
+                "claude-opus-4-6", ["I will work it out. It is 396."], {"text_offset": 0}, 2, id="block_with_a_place"
+            ),
+        ],
+    )
+    def test_a_history_saved_with_thinking_blocks_side_by_side_before_text_and_a_client_tool_call_keeps_the_newest(
+        self, model: str, text_items: Sequence[str], second_block_marks: Mapping[str, object], kept_blocks: int
+    ) -> None:
+        blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": "sig-first"},
+            {"type": "thinking", "thinking": "", "signature": "sig-second", **second_block_marks},
+        ]
+        request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input=[
+                {"role": "user", "content": "Say what you will do, work it out, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                *(
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+                    for text in text_items
+                ),
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            responses_api_request={
+                "tools": [{"type": "function", "name": "record_result", "parameters": {"type": "object"}}]
+            },
+            custom_llm_provider="anthropic",
+        )
+        assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+        assert [len(message["tool_calls"]) for message in assistants] == [1]
+
     @pytest.mark.parametrize("reasoning_after_answer", [False, True], ids=["reasoning_first", "reasoning_after"])
     def test_merge_keeps_the_newest_block_on_an_answer_carrying_claude_server_tool_state(
         self, reasoning_after_answer: bool
@@ -448,9 +487,7 @@ class TestEncryptedReasoningRoundTrip:
             ],
         }
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
-            [answer, reasoning, {"role": "user", "content": "and?"}]
-            if reasoning_after_answer
-            else [reasoning, answer]
+            [answer, reasoning, {"role": "user", "content": "and?"}] if reasoning_after_answer else [reasoning, answer]
         )
         kept: Final = [
             block["thinking"]

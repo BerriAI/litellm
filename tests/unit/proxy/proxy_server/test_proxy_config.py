@@ -8218,6 +8218,104 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_wh
 
 
 @pytest.mark.asyncio
+async def test_get_config_list_returns_pass_through_endpoints_that_save_again_while_a_failed_private_route_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.requests import Request
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles, PassThroughGenericEndpoint, UserAPIKeyAuth
+    from litellm.proxy.auth.auth_utils import pass_through_request_is_open
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(pass_through_endpoints, "_registered_pass_through_routes", dict())
+    pc: Final = ProxyConfig()
+    monkeypatch.setattr(proxy_server, "proxy_config", pc)
+    monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(db=SimpleNamespace(litellm_config=SimpleNamespace(find_first=AsyncMock(return_value=None)))),
+    )
+    private: Final[dict[str, JsonValue]] = {
+        "id": "kept-id",
+        "path": "/private",
+        "target": "http://upstream.test",
+        "auth": True,
+    }
+    await pc.serve_pass_through_endpoints([private])
+    await pc.serve_pass_through_endpoints([{**private, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}])
+
+    listed: Final = await proxy_server.get_config_list(
+        config_type="general_settings", user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    shown: Final = next(field.field_value for field in listed if field.field_name == "pass_through_endpoints")
+    still_private: Final = not pass_through_request_is_open(
+        pc.settings["pass_through_endpoints"],
+        "/private",
+        Request(scope={"type": "http", "method": "GET", "path": "/private", "headers": []}),
+        default_auth=False,
+    )
+
+    assert isinstance(shown, list)
+    assert ([PassThroughGenericEndpoint.model_validate(entry).path for entry in shown], still_private) == (
+        ["/private"],
+        True,
+    )
+
+
+def test_with_auth_kept_where_served_with_auth_reads_the_route_registry_once_for_every_stored_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    reads: Final[list[str]] = []
+
+    class CountsReads(dict[str, object]):
+        def __iter__(self) -> Iterator[str]:
+            reads.append("keys")
+            return super().__iter__()
+
+        def items(self):  # noqa: ANN202  # dict's own view type
+            reads.append("items")
+            return super().items()
+
+    paths: Final = tuple(f"/stored-{number}" for number in range(40))
+    monkeypatch.setattr(
+        pass_through_endpoints,
+        "_registered_pass_through_routes",
+        CountsReads(
+            {
+                f"id-{path}:exact:{path}:GET,POST": {
+                    "endpoint_id": f"id-{path}",
+                    "path": path,
+                    "type": "exact",
+                    "methods": ["GET", "POST"],
+                    "auth": path != "/stored-7",
+                }
+                for path in paths
+            }
+        ),
+    )
+
+    published: Final = proxy_server._with_auth_kept_where_served_with_auth(
+        [{"path": path, "target": "http://upstream.test"} for path in paths]
+    )
+
+    kept: Final = [entry for entry in published if isinstance(entry, dict) and "target" not in entry]
+    assert (len(reads), len(kept), {"path": "/stored-3", "methods": ["GET", "HEAD", "POST"], "auth": True} in kept) == (
+        1,
+        39,
+        True,
+    )
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig_serve_pass_through_endpoints_keeps_a_public_method_open_beside_a_failed_private_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -309,9 +309,7 @@ def _deployment_passes_through_anthropic_messages(model_info: object) -> bool:
     declared per deployment in config.yaml and plumbed here as ``kwargs["model_info"]``
     by the router.
     """
-    if not isinstance(model_info, dict):
-        return False
-    supported_endpoints: Final = model_info.get("supported_endpoints")
+    supported_endpoints: Final = (as_str_mapping(model_info) or {}).get("supported_endpoints")
     return isinstance(supported_endpoints, (list, tuple)) and "/v1/messages" in supported_endpoints
 
 
@@ -320,7 +318,7 @@ def _with_output_config(params: Mapping[str, object], output_config: RequestedRe
     return rest if output_config is None else {**rest, "output_config": output_config}
 
 
-def _with_deployment_output_effort(
+def with_deployment_output_effort(
     params: Mapping[str, object],
     *,
     model: str,
@@ -360,7 +358,7 @@ def _with_deployment_output_effort(
 
 
 def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
-    return isinstance(model_info, dict) and model_info.get("cache_control_ttl") is True
+    return (as_str_mapping(model_info) or {}).get("cache_control_ttl") is True
 
 
 _DEPLOYMENT_THINKING_CAPABILITIES: Final = (
@@ -376,7 +374,7 @@ def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
     return declared if "thinking_always_on" in declared else declared - {"supports_between_tools_thinking"}
 
 
-def _native_messages_config(
+def native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None, base_model: object = None
 ) -> BaseAnthropicMessagesConfig | None:
     native_config: Final = provider_messages_config(
@@ -410,7 +408,7 @@ async def proxy_classifies_tool_uses(model: str, custom_llm_provider: str | None
     return await _proxy_classifies(
         model,
         kwargs.get("safeguards"),
-        _native_messages_config(
+        native_messages_config(
             model,
             custom_llm_provider,
             kwargs.get("model_info"),
@@ -924,7 +922,7 @@ def anthropic_messages_handler(
     anthropic_messages_provider_config: Final = (
         ClaudeSubscriptionMessagesConfig()
         if custom_llm_provider == "anthropic" and litellm_params.anthropic_auth_type == "claude_subscription"
-        else _native_messages_config(
+        else native_messages_config(
             model, custom_llm_provider, deployment_model_info, api_base, call_kwargs.get("base_model")
         )
     )
@@ -1112,7 +1110,7 @@ def anthropic_messages_handler(
         ),
         anthropic_messages_provider_config=anthropic_messages_provider_config,
         anthropic_messages_optional_request_params=dict(
-            _with_deployment_output_effort(
+            with_deployment_output_effort(
                 anthropic_messages_optional_request_params,
                 model=model,
                 custom_llm_provider=custom_llm_provider,
