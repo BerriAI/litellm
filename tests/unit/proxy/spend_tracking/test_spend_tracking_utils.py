@@ -1851,7 +1851,8 @@ def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_prev
                 "title": title,
                 "encrypted_content": ciphertext,
                 "page_age": "2 days ago",
-            }
+            },
+            {"type": "document", "encrypted_content": ciphertext},
         ],
     }
     request_body: Final = {"messages": [{"role": "assistant", "content": [search_result_block]}]}
@@ -1873,7 +1874,7 @@ def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_prev
     stored: Final = json.loads(stored_response)
     message: Final = stored["choices"][0]["message"]
     stored_lookalike: Final = stored["artifacts"][0]["parts"][0]["data"]
-    stored_result: Final = message["provider_specific_fields"]["web_search_results"][0]["content"][0]
+    stored_result, stored_non_result = message["provider_specific_fields"]["web_search_results"][0]["content"]
     stored_request_result: Final = json.loads(stored_request)["messages"][0]["content"][0]["content"][0]
 
     assert stored_result["encrypted_content"] == ciphertext
@@ -1882,6 +1883,8 @@ def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_prev
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in message["content"]
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in stored_request_result["encrypted_content"], "the request keeps its cap"
     assert token_shaped not in stored_lookalike["encrypted_content"]
+    assert token_shaped not in stored_non_result["encrypted_content"]
+    assert LITELLM_TRUNCATED_PAYLOAD_FIELD in stored_non_result["encrypted_content"]
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in stored_lookalike["encrypted_content"]
 
 
