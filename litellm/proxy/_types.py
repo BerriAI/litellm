@@ -3938,7 +3938,9 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     allowed_openai_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
+    reasoning: JsonValue = None
     reasoning_effort: JsonValue = None
+    chat_template_kwargs: JsonValue = None
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None
