@@ -19,7 +19,7 @@ from fakeredis import TcpFakeServer
 from fastapi import HTTPException
 
 import litellm
-from litellm.caching.caching import DualCache
+from litellm.caching.caching import Cache, DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -3993,6 +3993,45 @@ async def _user_config_answer(
     )
     await _settle_router_accounting()
     return _answer_text(answer)
+
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_response_cache_never_stores_another_callers_answer(
+    monkeypatch: pytest.MonkeyPatch, fake_redis_port: int
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    first_answer: Final = await _user_config_answer(
+        "weighted",
+        [_answering_deployment("first caller")],
+        {},
+        cache_responses=True,
+        redis_host="127.0.0.1",
+        redis_port=fake_redis_port,
+    )
+    other_answer: Final = f"other caller {uuid4().hex}"
+
+    _ = await litellm.acompletion(
+        model="openai/gpt-5.5", messages=[{"role": "user", "content": "hi"}], mock_response=other_answer, caching=True
+    )
+    await _settle_router_accounting()
+
+    store: Final = redis.Redis(host="127.0.0.1", port=fake_redis_port)
+    stored_strings: Final = [store.get(key) or b"" for key in store.keys() if store.type(key) == b"string"]
+    assert first_answer == "first caller"
+    assert not [stored for stored in stored_strings if other_answer.encode() in stored]
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_that_caches_responses_answers_a_repeat_from_the_proxy_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+
+    first: Final = await _user_config_answer("weighted", [_answering_deployment("first")], {}, cache_responses=True)
+    repeat: Final = await _user_config_answer("weighted", [_answering_deployment("second")], {}, cache_responses=True)
+
+    assert (first, repeat) == ("first", "first")
 
 
 def _unbalanceable_deployment(**fields: object) -> dict[str, object]:

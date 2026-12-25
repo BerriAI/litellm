@@ -39,7 +39,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     team_deployment_the_caller_may_use,
 )
 from litellm.router import router_arguments
-from litellm.router_api import router_init_args
+from litellm.router_api import ChangeSet, router_init_args
 from litellm.router_attempt import metadata_field
 from litellm.router_config import build_router_config
 from litellm.utils import get_deployment_order
@@ -142,11 +142,20 @@ async def _route_user_config_request(
         _router_init_config(sent_config if checked_config is None else checked_config)
     )
     logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
-    cached_router: Final = user_config_routers.get(
-        filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
-    )
+    cached_router: Final = user_config_routers.get(filtered_config, lambda: _request_router(filtered_config))
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+def _request_router(router_config: Mapping[str, object]) -> LitellmRouter:
+    """Built with ``cache_responses`` a router installs a process-wide response cache when the proxy has none,
+    so a request's router gets the flag after it is built, where it only opts into the proxy's own cache."""
+    router: Final = litellm.Router.from_config(
+        build_router_config(router_arguments(**_without_keys(router_config, ("cache_responses",))))
+    )
+    if router_config.get("cache_responses"):
+        _ = router.apply(ChangeSet(assign={"cache_responses": True}))
+    return router
 
 
 def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:
