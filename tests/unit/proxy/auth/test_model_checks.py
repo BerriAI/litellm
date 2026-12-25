@@ -2214,6 +2214,8 @@ def test_vertex_gemini_route_lists_only_the_catalog_ids_the_gemini_api_serves(ro
             "vertex_ai/gemini-route-model-g": "vertex_ai-language-models",
             "vertex_ai/claude-route-model-c": "vertex_ai-anthropic_models",
             "vertex_ai/route-publisher/route-model-p": "vertex_ai-llama_models",
+            "vertex_ai/google/route-model-gm-maas": "vertex_ai-openai_models",
+            "vertex_ai/openai/route-model-oss-maas": "vertex_ai-openai_models",
         }
     ):
         listed: Final = get_known_models_from_wildcard(
@@ -2221,6 +2223,8 @@ def test_vertex_gemini_route_lists_only_the_catalog_ids_the_gemini_api_serves(ro
         )
 
     assert "vertex_ai/gemini-route-model-g" in listed
+    assert "vertex_ai/google/route-model-gm-maas" in listed
+    assert "vertex_ai/openai/route-model-oss-maas" in listed
     assert "vertex_ai/claude-route-model-c" not in listed
     assert "vertex_ai/route-publisher/route-model-p" not in listed
 

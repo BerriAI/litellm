@@ -42,7 +42,7 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
 from litellm.llms.ollama.common_utils import server_reported_model_info
-from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, uses_vertex_gemini_api
+from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route, uses_vertex_gemini_api
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
@@ -1087,8 +1087,15 @@ def _bedrock_ids_an_arn_route_can_reach(routing_prefix: str, provider_model_ids:
             return ()
 
 
-def _names_a_gemini_api_model(model_id: str) -> bool:
-    return "/" not in model_id and uses_vertex_gemini_api(model_id)
+_GOOGLE_PUBLISHER: Final = "google"
+
+
+def _names_a_model_the_gemini_route_serves(model_id: str) -> bool:
+    routed_model: Final = f"{VertexAIModelRoute.GEMINI.value}/{model_id}"
+    if get_vertex_ai_model_route(routed_model) is VertexAIModelRoute.MODEL_GARDEN:
+        return True
+    publisher, _, _ = model_id.rpartition("/")
+    return publisher == _GOOGLE_PUBLISHER if publisher else uses_vertex_gemini_api(model_id)
 
 
 _PROVIDERS_WHOSE_ROUTED_CALLS_SEND_A_LATEST_ALIAS_UNRESOLVED: Final = frozenset(
@@ -1114,7 +1121,7 @@ def _model_ids_a_route_can_reach(
     if provider == LlmProviders.BEDROCK.value:
         return _bedrock_ids_an_arn_route_can_reach(routing_prefix, provider_model_ids)
     if provider == LlmProviders.VERTEX_AI.value and VertexGeminiConfig.is_model_gemini_spec_model(routing_prefix):
-        return tuple(filter(_names_a_gemini_api_model, provider_model_ids))
+        return tuple(filter(_names_a_model_the_gemini_route_serves, provider_model_ids))
     if not f"{provider}/{routing_prefix}".startswith(_FIREWORKS_ROUTER_ROUTES):
         return provider_model_ids
     return tuple(
