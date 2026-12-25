@@ -224,7 +224,7 @@ def test_a_tiered_row_in_an_off_peak_window_borrows_the_tiers_standard_rates() -
     assert (rates.input_cost_per_token, rates.output_cost_per_token) == (1e-7, 2e-7)
     assert rates.cache_read_input_token_cost == 4e-7
     assert rates.cache_creation_input_token_cost == 4e-7
-    assert rates.cache_creation_input_token_cost_by_ttl["1hr"] == 4e-7
+    assert rates.cache_creation_input_token_cost_by_ttl["1hr"] == pytest.approx(1.6 * 4e-7)
     assert rates.output_cost_per_reasoning_token == 1.6e-6
 
 
@@ -1715,10 +1715,10 @@ def test_generic_cost_per_token_tier_without_cache_rates_bills_cache_at_the_tier
 @pytest.mark.parametrize(
     ("cache_rates", "expected_write_rate"),
     [
-        pytest.param({"cache_creation_input_token_cost": 3.0}, 3.0, id="missing-hourly"),
+        pytest.param({"cache_creation_input_token_cost": 3.0}, 1.6 * 3.0, id="missing-hourly"),
         pytest.param(
             {"cache_creation_input_token_cost": 3.0, "cache_creation_input_token_cost_above_1hr": None},
-            3.0,
+            1.6 * 3.0,
             id="null-hourly",
         ),
         pytest.param(
@@ -1732,7 +1732,7 @@ def test_generic_cost_per_token_tier_without_cache_rates_bills_cache_at_the_tier
             id="priced-hourly",
         ),
         pytest.param({"cache_creation_input_token_cost": 0.0}, 0.0, id="free-ordinary"),
-        pytest.param({}, 1.0, id="missing-both"),
+        pytest.param({}, 2.0, id="missing-both"),
     ],
 )
 @pytest.mark.parametrize("one_hour_tokens", [10, 20])
@@ -3257,7 +3257,7 @@ def test_billed_token_rates_follow_the_token_tier_the_breakdown_bills_at(monkeyp
         cache_read_input_token_cost=6e-7,
         cache_read_input_audio_token_cost=6e-7,
         cache_creation_input_token_cost=7.5e-6,
-        cache_creation_input_token_cost_by_ttl={"1hr": 7.5e-6, "12hr": 7.5e-6},
+        cache_creation_input_token_cost_by_ttl={"1hr": 1.2e-5, "12hr": 7.5e-6},
         output_cost_per_reasoning_token=3e-5,
     )
     assert breakdown.cache_read_cost == pytest.approx(200_000 * rates.cache_read_input_token_cost)
@@ -4222,16 +4222,16 @@ def test_generic_cost_per_token_bills_cache_creation_at_the_input_rate_without_a
 @pytest.mark.parametrize(
     ("cache_rates", "current_time", "expected_creation", "expected_creation_1h"),
     (
-        pytest.param({}, None, 2e-7, 2e-7, id="no-write-price-uses-the-input-rate"),
+        pytest.param({}, None, 2e-7, 4e-7, id="no-write-price-uses-the-input-rate"),
         pytest.param(
-            {"cache_creation_input_token_cost": 2.5e-7}, None, 2.5e-7, 2.5e-7, id="no-1h-price-uses-the-write-price"
+            {"cache_creation_input_token_cost": 2.5e-7}, None, 2.5e-7, 4e-7, id="no-1h-price-is-twice-the-input-rate"
         ),
         pytest.param({"cache_creation_input_token_cost": 0.0}, None, 0.0, 0.0, id="explicit-zero-stays-zero"),
         pytest.param(
             {"off_peak_pricing": {"hours_utc": "00:00-23:59", "input_cost_per_token": 1e-7}},
             datetime(2026, 9, 14, 12, tzinfo=timezone.utc),
             1e-7,
-            1e-7,
+            2e-7,
             id="no-write-price-uses-the-off-peak-input-rate",
         ),
         pytest.param(
@@ -4244,8 +4244,8 @@ def test_generic_cost_per_token_bills_cache_creation_at_the_input_rate_without_a
             },
             datetime(2026, 9, 14, 12, tzinfo=timezone.utc),
             3e-7,
-            3e-7,
-            id="no-1h-price-uses-the-off-peak-write-price",
+            1.6 * 3e-7,
+            id="no-1h-price-scales-an-off-peak-write-rate-above-the-input-premium",
         ),
         pytest.param(
             {
@@ -4257,12 +4257,12 @@ def test_generic_cost_per_token_bills_cache_creation_at_the_input_rate_without_a
                         "cache_creation_input_token_cost": 2.5e-7,
                     }
                 ],
-                "off_peak_pricing": {"hours_utc": "00:00-23:59", "cache_creation_input_token_cost": 3e-7},
+                "off_peak_pricing": {"hours_utc": "00:00-23:59", "cache_creation_input_token_cost": 2e-7},
             },
             datetime(2026, 9, 14, 12, tzinfo=timezone.utc),
-            3e-7,
-            3e-7,
-            id="tiered-no-1h-price-uses-the-off-peak-write-price",
+            2e-7,
+            4e-7,
+            id="tiered-no-1h-price-is-twice-the-tier-input-rate",
         ),
     ),
 )
@@ -4285,7 +4285,7 @@ def test_get_token_base_cost_resolves_missing_cache_write_rates_like_the_tiered_
         ),
         cache_creation_cost=rates.cache_creation_input_token_cost,
         cache_creation_cost_by_ttl=rates.cache_creation_input_token_cost_by_ttl,
-    ) == pytest.approx(3 * expected_creation_1h)
+    ) == pytest.approx(expected_creation_1h + 2 * expected_creation)
 
 
 def _image_response(num_images: int = 1, usage: ImageUsage | None = None) -> ImageResponse:
