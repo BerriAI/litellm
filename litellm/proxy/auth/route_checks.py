@@ -1174,7 +1174,7 @@ class RouteChecks:
                global_spend_tracking_routes (legacy explicit-allow set).
              - Else 403.
         """
-        if RouteChecks.is_llm_api_route(route=route):
+        if RouteChecks.serves_llm_api_route(route=route, request=request):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"user not allowed to access this OpenAI routes, role= {_user_role}",

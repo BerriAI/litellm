@@ -1960,23 +1960,27 @@ def _configured_handler() -> None:
 setattr(_configured_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
 
 
-def _route_check_outcome(method: str, handler: object, valid_token: UserAPIKeyAuth) -> str:
-    from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles
+def _route_check_outcome(
+    method: str,
+    handler: object,
+    valid_token: UserAPIKeyAuth,
+    role: str = "internal_user",
+    path: str = "/builtin-metrics",
+) -> str:
+    from litellm.proxy._types import LiteLLM_UserTable
     from litellm.proxy.auth.route_checks import RouteChecks
 
-    request: Final = Request(
-        scope={"type": "http", "method": method, "path": "/builtin-metrics", "headers": [], "endpoint": handler}
-    )
+    request: Final = Request(scope={"type": "http", "method": method, "path": path, "headers": [], "endpoint": handler})
     try:
         RouteChecks.non_proxy_admin_allowed_routes_check(
-            user_obj=LiteLLM_UserTable(user_id="metrics-user", user_role=LitellmUserRoles.INTERNAL_USER.value),
-            _user_role=LitellmUserRoles.INTERNAL_USER,
-            route="/builtin-metrics",
+            user_obj=LiteLLM_UserTable(user_id="metrics-user", user_role=role),
+            _user_role=role,
+            route=path,
             request=request,
             valid_token=valid_token,
             request_data={},
         )
-        RouteChecks.assert_key_allowed_routes_grant(route="/builtin-metrics", valid_token=valid_token, request=request)
+        RouteChecks.assert_key_allowed_routes_grant(route=path, valid_token=valid_token, request=request)
     except (HTTPException, ProxyException) as exc:
         return f"denied {getattr(exc, 'status_code', None) or getattr(exc, 'code', None)}"
     return "allowed"
@@ -2021,6 +2025,24 @@ async def test_a_protected_entry_for_another_method_leaves_ordinary_keys_where_t
         _route_check_outcome("POST", _configured_handler, granted_key),
         RouteChecks.runs_inference_checks(route="/builtin-metrics"),
     ) == (without_entries, True, "allowed", True)
+
+
+@pytest.mark.asyncio
+async def test_a_protected_entry_for_another_method_leaves_admin_viewers_reading_the_built_in_route(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    pass_through_sync_app.add_api_route("/model/metrics", _built_in_handler, methods=["GET"])
+    viewer: Final = UserAPIKeyAuth(user_id="metrics-user")
+    without_entries: Final = _route_check_outcome("GET", _built_in_handler, viewer, "proxy_admin_viewer", "/model/metrics")
+
+    await initialize_pass_through_endpoints(
+        [{"id": "metrics-post", "path": "/model/metrics", "target": "http://example.com", "auth": True, "methods": ["POST"]}]
+    )
+
+    assert (
+        without_entries,
+        _route_check_outcome("GET", _built_in_handler, viewer, "proxy_admin_viewer", "/model/metrics"),
+    ) == ("allowed", "allowed")
 
 
 @pytest.mark.asyncio
