@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, chain
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeAlias
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.responses.litellm_completion_transformation.code_execution_steps import is_code_execution_result
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.anthropic import ANTHROPIC_CODE_EXECUTION_TOOL_NAMES
+from litellm.types.llms.openai import ChatCompletionTextObject, ChatCompletionToolMessage
 
 REASONING_ITEM_ID_PREFIX: Final = "rs_"
 WRAPPED_ENCRYPTED_CONTENT_PREFIX: Final = "litellm_enc:"
@@ -176,6 +177,28 @@ def code_step_texts(encrypted_content: object) -> tuple[CodeStepText, ...]:
             for index, block in enumerate(blocks)
             if block is not None and is_code_execution_block(block)
         )
+    )
+
+
+CodeStepGroups: TypeAlias = tuple[tuple[str, tuple[CodeStepText, ...]], ...]
+
+
+def code_step_groups(encrypted_content: object) -> CodeStepGroups:
+    """The texts of each code execution step ``encrypted_content`` carries, by step, in the order Claude ran them."""
+    texts: Final = code_step_texts(encrypted_content)
+    step_ids: Final = tuple(dict.fromkeys(text.step_id for text in texts))
+    return tuple((step_id, tuple(text for text in texts if text.step_id == step_id)) for step_id in step_ids)
+
+
+def code_step_rows(encrypted_content: object) -> tuple[ChatCompletionToolMessage, ...]:
+    """A ``tool`` row per code execution step, holding the texts the step carries to Claude."""
+    return tuple(
+        ChatCompletionToolMessage(
+            role="tool",
+            tool_call_id=step_id,
+            content=[ChatCompletionTextObject(type="text", text=text.text) for text in texts],
+        )
+        for step_id, texts in code_step_groups(encrypted_content)
     )
 
 

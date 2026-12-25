@@ -1888,25 +1888,8 @@ _WAITING_CODE_RUN: Final = (
                 {"role": "user", "content": "Thanks. And tomorrow?"},
             ),
             {},
-            "container_01",
-            id="code_run_finished",
-        ),
-        pytest.param(
-            (
-                *_WAITING_CODE_RUN,
-                {
-                    "role": "assistant",
-                    "content": "Paris is sunny.",
-                    "provider_specific_fields": {
-                        "tool_results": [_PARIS_CODE_RESULT],
-                        "container": _CODE_RUN_CONTAINER,
-                    },
-                },
-                {"role": "user", "content": "Thanks. And tomorrow?"},
-            ),
-            {"tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]},
             None,
-            id="code_run_finished_and_the_code_tool_dropped",
+            id="code_run_finished",
         ),
         pytest.param(
             (
@@ -1920,7 +1903,7 @@ _WAITING_CODE_RUN: Final = (
         ),
     ],
 )
-def test_transform_request_sends_the_container_of_the_code_runs_it_replays(
+def test_transform_request_sends_the_replayed_container_only_while_a_code_run_waits_on_a_tool(
     messages: tuple[dict, ...], optional_params: dict, expected_container: str | None
 ) -> None:
     result: Final = AnthropicConfig().transform_request(
@@ -14627,16 +14610,28 @@ _CHAT_CODE_TURNS: Final = (
 )
 
 
+def _with_content_as_text_parts(message: dict[str, object]) -> dict[str, object]:
+    content: Final = message.get("content")
+    return {**message, "content": [{"type": "text", "text": content}] if isinstance(content, str) else content}
+
+
+@pytest.mark.parametrize(
+    "resent",
+    [
+        pytest.param(lambda message: message, id="content-as-a-string"),
+        pytest.param(_with_content_as_text_parts, id="content-as-text-parts"),
+    ],
+)
 @pytest.mark.parametrize("written", _CHAT_CODE_TURNS)
 def test_a_chat_completions_reply_that_ran_code_goes_back_to_claude_as_claude_wrote_it(
-    written: tuple[dict[str, object], ...],
+    written: tuple[dict[str, object], ...], resent: Callable[[dict[str, object]], dict[str, object]]
 ) -> None:
     reply: Final = _parsed_assistant_message(copy.deepcopy(list(written)), "tool_use")
     history: Final = json.loads(
         json.dumps(
             [
                 {"role": "user", "content": "Check the Linz warehouse."},
-                reply.model_dump(),
+                resent(reply.model_dump()),
                 {"role": "tool", "tool_call_id": "toolu_linz", "content": "42"},
             ]
         )
@@ -14651,6 +14646,50 @@ def test_a_chat_completions_reply_that_ran_code_goes_back_to_claude_as_claude_wr
     )
 
     assert sent["messages"][1] == {"role": "assistant", "content": list(written)}, json.dumps(sent["messages"][1])
+
+
+def test_a_cache_mark_on_resent_text_parts_stays_on_the_text_that_ends_the_part() -> None:
+    written: Final = (
+        _THINKING_BEFORE_TEXT,
+        {"type": "text", "text": "Creating it. "},
+        *_SCRIPT_WRITTEN,
+        _THINKING_AFTER_TEXT,
+        {"type": "text", "text": "Now the lookup."},
+        _INVENTORY_CALL,
+    )
+    reply: Final = json.loads(json.dumps(_parsed_assistant_message(copy.deepcopy(list(written)), "tool_use").model_dump()))
+    resent: Final = {
+        **reply,
+        "content": [
+            {"type": "text", "text": "Creating"},
+            {"type": "text", "text": " it. Now the lookup.", "cache_control": {"type": "ephemeral"}},
+        ],
+    }
+
+    sent: Final = AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=[
+            {"role": "user", "content": "Check the Linz warehouse."},
+            resent,
+            {"role": "tool", "tool_call_id": "toolu_linz", "content": "42"},
+        ],
+        optional_params={"tools": [{"type": "code_execution_20250825", "name": "code_execution"}]},
+        litellm_params={},
+        headers={},
+    )
+
+    assert sent["messages"][1] == {
+        "role": "assistant",
+        "content": [
+            _THINKING_BEFORE_TEXT,
+            {"type": "text", "text": "Creating"},
+            {"type": "text", "text": " it. "},
+            *_SCRIPT_WRITTEN,
+            _THINKING_AFTER_TEXT,
+            {"type": "text", "text": "Now the lookup.", "cache_control": {"type": "ephemeral"}},
+            _INVENTORY_CALL,
+        ],
+    }, json.dumps(sent["messages"][1])
 
 
 def test_json_tool_answer_after_prose_and_thinking_stays_one_parseable_message() -> None:

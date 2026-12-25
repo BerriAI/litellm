@@ -42,6 +42,11 @@ from litellm.responses.litellm_completion_transformation.client_tool_search impo
     client_tool_search_loaded_tools,
     tools_loaded_by_client_tool_search,
 )
+from litellm.responses.litellm_completion_transformation.code_execution_containers import (
+    IssuedContainer,
+    containers_of_stored_turn,
+    deployment,
+)
 from litellm.responses.litellm_completion_transformation.code_execution_steps import code_execution_blocks
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     holds_compaction_summary,
@@ -154,6 +159,18 @@ def _replayed_stored_message(message: Message, replay_code_execution: bool, requ
     keeps_every_block: Final = replay_code_execution and bool(code_execution_blocks(message.provider_specific_fields))
     return (
         _with_only_the_newest_thinking_block(message) if request_has_remote_mcp and not keeps_every_block else message
+    )
+
+
+def _containers_of_turn(
+    spend_log: Mapping[str, object], proxy_server_request: Mapping[str, object] | None
+) -> tuple[IssuedContainer, ...]:
+    stored_response: Final = _stored_response(spend_log)
+    return containers_of_stored_turn(
+        () if proxy_server_request is None else input_items(_stored_input(proxy_server_request)),
+        _stored_responses_api_output(stored_response),
+        stored_response,
+        deployment(spend_log.get("custom_llm_provider"), spend_log.get("model_id")),
     )
 
 
@@ -867,6 +884,11 @@ class ResponsesSessionHandler:
                 )
                 if all_spend_logs
                 else _referenced_request_ids(previous_response_id, client_response_ids)
+            ),
+            issued_containers=tuple(
+                chain.from_iterable(
+                    map(_containers_of_turn, all_spend_logs[:replayed_turns], proxy_server_requests[:replayed_turns])
+                )
             ),
         )
 

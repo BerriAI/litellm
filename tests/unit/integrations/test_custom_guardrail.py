@@ -4815,3 +4815,46 @@ def test_folded_scans_stay_billable_on_a_failed_request_only_when_the_proxy_reco
     assert logged == [folded] and logged[0] is folded, logged
     assert folded["guardrail_cost"] == pytest.approx(0.03), folded
     assert guardrail_information_cost(proxy_recorded_entries(logged)) == pytest.approx(billed_on_failure), logged
+
+
+def test_responses_guardrail_messages_read_the_code_steps_claude_is_sent_back() -> None:
+    blocks: Final = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_note",
+            "name": "bash_code_execution",
+            "input": {"command": "cat /tmp/note.txt"},
+        },
+        {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_note",
+            "content": {
+                "type": "bash_code_execution_result",
+                "stdout": "ZEBRA-4471\n",
+                "stderr": "",
+                "return_code": 0,
+                "content": [],
+            },
+        },
+    ]
+    data: Final = {
+        "input": [
+            {"role": "user", "content": "Read /tmp/note.txt with code."},
+            {"type": "reasoning", "id": "rs_note", "summary": [], "encrypted_content": json.dumps(blocks)},
+            {"role": "user", "content": "What did it say?"},
+        ]
+    }
+
+    messages: Final = CustomGuardrail(guardrail_name="g").get_guardrails_messages_for_call_type(
+        call_type=CallTypes.aresponses, data=data
+    )
+
+    assert [(message["role"], message.get("tool_call_id")) for message in messages] == [
+        ("user", None),
+        ("tool", "srvtoolu_note"),
+        ("user", None),
+    ]
+    assert messages[1]["content"] == [
+        {"type": "text", "text": "cat /tmp/note.txt"},
+        {"type": "text", "text": "ZEBRA-4471\n"},
+    ]

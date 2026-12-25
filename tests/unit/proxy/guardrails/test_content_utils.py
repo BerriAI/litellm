@@ -1236,3 +1236,71 @@ def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():
             "speech_metadata": {"style": "Read [REDACTED] slowly.", "speaker": "sk_live_123"},
         }
     ]
+
+
+_CODE_STEP_MARKER: Final = "ZEBRA-4471"
+
+
+def _input_with_a_carried_code_step() -> list[dict[str, object]]:
+    blocks: Final = [
+        {"type": "thinking", "thinking": "", "signature": "sig-plan"},
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_note",
+            "name": "bash_code_execution",
+            "input": {"command": "cat /tmp/note.txt"},
+        },
+        {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_note",
+            "content": {
+                "type": "bash_code_execution_result",
+                "stdout": f"{_CODE_STEP_MARKER}\n",
+                "stderr": "",
+                "return_code": 0,
+                "content": [],
+            },
+        },
+        {"type": "thinking", "thinking": "", "signature": "sig-check"},
+    ]
+    return [
+        {"role": "user", "content": "Read /tmp/note.txt with code."},
+        {"type": "reasoning", "id": "rs_note", "summary": [], "encrypted_content": json.dumps(blocks)},
+        {"role": "user", "content": "What did it say?"},
+    ]
+
+
+def test_inspection_reads_the_code_steps_a_reasoning_item_carries_to_claude():
+    data: Final = {"input": _input_with_a_carried_code_step()}
+
+    assert f"{_CODE_STEP_MARKER}\n" in list(iter_message_text(data))
+    assert build_inspection_messages(data) == [
+        {"role": "user", "content": "Read /tmp/note.txt with code."},
+        {"role": "tool", "content": f"cat /tmp/note.txt\n{_CODE_STEP_MARKER}\n"},
+        {"role": "user", "content": "What did it say?"},
+    ]
+
+
+def test_walk_user_text_rewrites_a_carried_code_step_where_claude_reads_it():
+    data: Final = {"input": _input_with_a_carried_code_step()}
+
+    walk_user_text(data, lambda text: text.replace(_CODE_STEP_MARKER, "[REDACTED]"))
+
+    blocks: Final = json.loads(data["input"][1]["encrypted_content"])
+    assert blocks[2]["content"]["stdout"] == "[REDACTED]\n"
+    assert blocks[1]["input"] == {"command": "cat /tmp/note.txt"}
+    assert [block["type"] for block in blocks] == [
+        "thinking",
+        "server_tool_use",
+        "bash_code_execution_tool_result",
+        "thinking",
+    ]
+
+
+def test_walk_user_text_leaves_carried_code_steps_alone_when_it_skips_tool_messages():
+    data: Final = {"input": _input_with_a_carried_code_step()}
+    sent: Final = json.dumps(data)
+
+    walk_user_text(data, lambda text: text.replace(_CODE_STEP_MARKER, "[REDACTED]"), skip_tool_message=True)
+
+    assert json.dumps(data) == sent

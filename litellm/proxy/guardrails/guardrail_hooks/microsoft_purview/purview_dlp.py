@@ -335,6 +335,7 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
                 input=input_data if input_data is not None else "",
                 responses_api_request=data,
                 replay_tool_search=True,
+                code_step_rows=True,
             )
             return self.get_prompt_text_for_dlp(cast(list["AllMessageValues"], messages))
         except Exception:

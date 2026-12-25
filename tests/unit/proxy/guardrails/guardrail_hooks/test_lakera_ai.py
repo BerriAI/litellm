@@ -294,3 +294,49 @@ async def test_prompt_check_adds_extra_body_to_a_chat_check_without_replacing_th
         "input": [{"role": "user", "content": "hello"}],
         "project_id": "support",
     }
+
+
+@pytest.mark.asyncio
+async def test_prompt_check_reads_a_responses_item_list_and_the_code_steps_claude_is_sent_back(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.lakera.ai/v1/prompt_injection").mock(
+        return_value=httpx.Response(200, json={"results": [{"flagged": False}]})
+    )
+    moderation: Final = lakeraAI_Moderation(api_key="test-key", moderation_check="pre_call")
+    blocks: Final = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_note",
+            "name": "bash_code_execution",
+            "input": {"command": "cat /tmp/note.txt"},
+        },
+        {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_note",
+            "content": {
+                "type": "bash_code_execution_result",
+                "stdout": "ZEBRA-4471\n",
+                "stderr": "",
+                "return_code": 0,
+                "content": [],
+            },
+        },
+    ]
+
+    await moderation._check(
+        data={
+            "input": [
+                {"role": "user", "content": "Read /tmp/note.txt with code."},
+                {"type": "reasoning", "id": "rs_note", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"role": "user", "content": "What did it say?"},
+            ]
+        },
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="aresponses",
+    )
+
+    assert json.loads(route.calls.last.request.content)["input"] == (
+        "Read /tmp/note.txt with code.\ncat /tmp/note.txt\nZEBRA-4471\n\nWhat did it say?"
+    )

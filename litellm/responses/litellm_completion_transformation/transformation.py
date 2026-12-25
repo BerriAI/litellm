@@ -189,6 +189,7 @@ from litellm.types.utils import (
 )
 
 from .client_tool_search import client_tool_search_chat_tool
+from .code_execution_containers import IssuedContainer, container_for_deployment, containers_of_code_runs
 from .code_execution_steps import WrittenPiece, code_execution_blocks, turn_in_written_order
 from .compaction_items import (
     carries_only_compaction,
@@ -214,6 +215,7 @@ from .custom_tools import (
     validated_tool_search_execution,
     without_malformed_tool_flags,
 )
+from .reasoning_items import code_step_rows as code_step_rows_of
 from .reasoning_items import (
     decode_code_execution_segment,
     decode_late_hosted_tool_results,
@@ -974,19 +976,20 @@ def _unwrapped_encrypted_content(input_item: Mapping[str, object]) -> object:
     return ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(encrypted_content)[1]
 
 
-def _code_step_container(input_item: object) -> tuple[str, str] | None:
-    fields: Final = as_str_mapping(input_item) or {}
-    step_id: Final = fields.get("id")
-    container_id: Final = fields.get("container_id")
-    if fields.get("type") != "code_interpreter_call" or not isinstance(step_id, str):
-        return None
-    if not isinstance(container_id, str) or not container_id:
-        return None
-    return step_id, ResponsesAPIRequestUtils.decode_container_id_to_original(container_id)
+_PlacedRows: TypeAlias = tuple[int, tuple[ChatCompletionToolMessage, ...]]
 
 
-def _code_step_containers(input_items: Sequence[object]) -> Mapping[str, str]:
-    return MappingProxyType(dict(filter(None, map(_code_step_container, input_items))))
+def _with_rows_ahead(
+    messages: Sequence[_MessageT], rows_ahead: Sequence[_PlacedRows]
+) -> tuple[_MessageT | ChatCompletionToolMessage, ...]:
+    """``messages`` with each group of rows placed at the index noted for it, before the message there."""
+    cuts: Final = (0, *(at for at, _ in rows_ahead), len(messages))
+    return tuple(
+        chain.from_iterable(
+            (*messages[start:end], *(rows_ahead[index][1] if index < len(rows_ahead) else ()))
+            for index, (start, end) in enumerate(zip(cuts, cuts[1:]))
+        )
+    )
 
 
 def _code_step_ids_replayed_by_reasoning(input_items: Sequence[Mapping[str, object]]) -> frozenset[object]:
@@ -1598,6 +1601,8 @@ class ChatCompletionSession(TypedDict, total=False):
     """Spend log request ids of the replayed turns, root first, stored on the new turn so a follow-up or a fork
     rebuilds exactly this path instead of the whole session. A lookup that found no turns names the turn it
     continues, whose own path a follow-up reads once that turn is logged."""
+    issued_containers: ReadOnly[tuple[IssuedContainer, ...]]
+    """The containers the replayed turns ran code in, oldest first, each with the deployment that issued it."""
 
 
 ########### End of Initialize Classes used for Responses API  ###########
@@ -2052,6 +2057,16 @@ class LiteLLMCompletionResponsesConfig:
             "reasoning_effort": reasoning.effort,
             "reasoning_summary": reasoning.summary,
             "context_management": context_management,
+            "container": (
+                container_for_deployment(
+                    containers_of_code_runs(as_object_list(request_input) or ()),
+                    tools,
+                    custom_llm_provider,
+                    request_kwargs,
+                )
+                if builds_anthropic_request
+                else None
+            ),
             # litellm specific params
             "custom_llm_provider": custom_llm_provider,
             "extra_headers": extra_headers,
@@ -2093,6 +2108,7 @@ class LiteLLMCompletionResponsesConfig:
         use_tool_call_cache: bool = True,
         replay_code_execution: bool = False,
         request_has_remote_mcp: bool | None = None,
+        code_step_rows: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2145,6 +2161,11 @@ class LiteLLMCompletionResponsesConfig:
         Anthropic request: a reasoning item holding Claude's code execution steps
         then goes back as the thinking blocks and steps in the order Claude wrote
         them. Everyone else gets its thinking blocks alone.
+
+        ``code_step_rows`` belongs to callers that inspect every text the model
+        reads: each code execution step a reasoning item carries to Claude then
+        comes out as a ``tool`` row, ahead of the messages of the item that
+        carries it, built in this one pass.
         """
         messages: list[
             AllMessageValues
@@ -2191,6 +2212,7 @@ class LiteLLMCompletionResponsesConfig:
                 if request_has_remote_mcp is None
                 else request_has_remote_mcp
             ),
+            code_step_rows=code_step_rows,
         )
         try:
             converted: Final = (
@@ -2407,6 +2429,19 @@ class LiteLLMCompletionResponsesConfig:
                 )
 
         litellm_completion_request["messages"] = combined_messages
+        code_run_container: Final = (
+            container_for_deployment(
+                (
+                    *chat_completion_session.get("issued_containers", ()),
+                    *containers_of_code_runs(as_object_list(request_input) or ()),
+                ),
+                request_fields.get("tools"),
+                provider,
+                request_kwargs,
+            )
+            if builds_anthropic_request
+            else None
+        )
         chain_session: Final = chat_completion_session.get("litellm_session_id")
         litellm_completion_request["litellm_trace_id"] = chain_session
         chain_session_metadata: Final[Mapping[str, object]] = (
@@ -2420,7 +2455,12 @@ class LiteLLMCompletionResponsesConfig:
             if replayed_path is not None
             else MappingProxyType({})
         )
-        return {**litellm_completion_request, **chain_session_metadata, **path_metadata}
+        return {
+            **litellm_completion_request,
+            **({} if code_run_container is None else {"container": code_run_container}),
+            **chain_session_metadata,
+            **path_metadata,
+        }
 
     @staticmethod
     def _transform_response_input_param_to_chat_completion_message(
@@ -2434,6 +2474,7 @@ class LiteLLMCompletionResponsesConfig:
         use_tool_call_cache: bool = True,
         replay_code_execution: bool = False,
         request_has_remote_mcp: bool = False,
+        code_step_rows: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2454,6 +2495,7 @@ class LiteLLMCompletionResponsesConfig:
             | ChatCompletionMessageToolCall
             | ChatCompletionResponseMessage
         ] = []
+        rows_ahead: Final[list[_PlacedRows]] = []  # mutable-ok: the fold below builds messages in place
 
         if isinstance(input, str):
             messages.append(ChatCompletionUserMessage(role="user", content=input))
@@ -2464,9 +2506,6 @@ class LiteLLMCompletionResponsesConfig:
                 _without_paused_turn_thinking(input), late_hosted_tool_results
             )
             turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
-            code_step_containers: Final[Mapping[str, str]] = (
-                _code_step_containers(input_items) if replay_code_execution else MappingProxyType({})
-            )
             turns_with_an_unreplayed_tool_step: Final = (
                 frozenset[int]()
                 if not replay_reasoning
@@ -2479,6 +2518,8 @@ class LiteLLMCompletionResponsesConfig:
                 )
             )
             for turn, _input in zip(turns, input_items, strict=True):
+                if code_step_rows and not replay_reasoning and _input.get("type") == "reasoning":
+                    rows_ahead.append((len(messages), code_step_rows_of(_input.get("encrypted_content"))))
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,
@@ -2491,7 +2532,6 @@ class LiteLLMCompletionResponsesConfig:
                         keep_tool_references=keep_tool_references,
                         use_tool_call_cache=use_tool_call_cache,
                         replay_code_execution=replay_code_execution,
-                        code_step_containers=code_step_containers,
                     )
                 )
 
@@ -2597,7 +2637,7 @@ class LiteLLMCompletionResponsesConfig:
 
                 messages.extend(chat_completion_messages)
         if not replay_reasoning:
-            return messages
+            return list(_with_rows_ahead(messages, rows_ahead))
         return LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(messages)
 
     @staticmethod
@@ -3234,7 +3274,6 @@ class LiteLLMCompletionResponsesConfig:
         use_tool_call_cache: bool = True,
         late_hosted_tool_results: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
         replay_code_execution: bool = False,
-        code_step_containers: Mapping[str, str] = MappingProxyType({}),
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         Transform a Responses API input item into a Chat Completion message
@@ -3341,11 +3380,7 @@ class LiteLLMCompletionResponsesConfig:
                         ),
                     )
                 ]
-            return list(
-                LiteLLMCompletionResponsesConfig._replayed_reasoning_item(
-                    input_item, replay_code_execution, code_step_containers
-                )
-            )
+            return list(LiteLLMCompletionResponsesConfig._replayed_reasoning_item(input_item, replay_code_execution))
         else:
             content: Final[object] = input_item.get("content")
             # Handle None content: Responses API allows None content, but GenericChatCompletionMessage requires content
@@ -3356,19 +3391,13 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _replayed_reasoning_item(
-        input_item: Mapping[str, object],
-        replay_code_execution: bool,
-        code_step_containers: Mapping[str, str] = MappingProxyType({}),
+        input_item: Mapping[str, object], replay_code_execution: bool
     ) -> tuple[GenericChatCompletionMessage | ChatCompletionResponseMessage, ...]:
         code_execution_segment: Final = (
             decode_code_execution_segment(_unwrapped_encrypted_content(input_item)) if replay_code_execution else None
         )
         if code_execution_segment is not None:
-            return (
-                LiteLLMCompletionResponsesConfig._code_execution_segment_message(
-                    code_execution_segment, code_step_containers
-                ),
-            )
+            return (GenericChatCompletionMessage(role="assistant", content=list(code_execution_segment)),)
         reasoning_text: Final = LiteLLMCompletionResponsesConfig._extract_reasoning_text_from_input_item(input_item)
         thinking_blocks: Final = LiteLLMCompletionResponsesConfig._decode_thinking_blocks_from_input_item(input_item)
         if not reasoning_text and not thinking_blocks:
@@ -3378,28 +3407,6 @@ class LiteLLMCompletionResponsesConfig:
                 reasoning_text=reasoning_text,
                 thinking_blocks=thinking_blocks,
             ),
-        )
-
-    @staticmethod
-    def _code_execution_segment_message(
-        segment: Sequence[Mapping[str, object]], code_step_containers: Mapping[str, str]
-    ) -> GenericChatCompletionMessage:
-        """
-        Claude runs a turn's code in a container, and a later turn that reads
-        those steps expects that container's files, so the message names the
-        container the client's ``code_interpreter_call`` items say the turn ran in.
-        """
-        containers: Final = tuple(
-            code_step_containers[step_id]
-            for block in segment
-            if block.get("type") == "server_tool_use"
-            and isinstance(step_id := block.get("id"), str)
-            and step_id in code_step_containers
-        )
-        if not containers:
-            return GenericChatCompletionMessage(role="assistant", content=list(segment))
-        return GenericChatCompletionMessage(
-            role="assistant", content=list(segment), provider_specific_fields={"container": {"id": containers[-1]}}
         )
 
     @staticmethod

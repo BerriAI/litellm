@@ -1,38 +1,29 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from itertools import chain
-from typing import Final, TypeAlias
+from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts, stream_item_field
 from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    CodeStepGroups,
     CodeStepText,
-    code_step_texts,
     with_code_step_texts,
 )
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionTextObject, ChatCompletionToolMessage
-
-CodeStepGroups: TypeAlias = tuple[tuple[str, tuple[CodeStepText, ...]], ...]
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    code_step_groups as encrypted_code_step_groups,
+)
+from litellm.types.llms.openai import AllMessageValues
 
 
 def code_step_groups(item: object) -> CodeStepGroups:
     if stream_item_field(item, "type") != "reasoning":
         return ()
-    texts: Final = code_step_texts(stream_item_field(item, "encrypted_content"))
-    step_ids: Final = tuple(dict.fromkeys(text.step_id for text in texts))
-    return tuple((step_id, tuple(text for text in texts if text.step_id == step_id)) for step_id in step_ids)
+    return encrypted_code_step_groups(stream_item_field(item, "encrypted_content"))
 
 
 def scanned_code_step_texts(item: object) -> tuple[CodeStepText, ...]:
     return tuple(chain.from_iterable(texts for _, texts in code_step_groups(item)))
-
-
-def _code_step_row(step_id: str, texts: Sequence[CodeStepText]) -> AllMessageValues:
-    return ChatCompletionToolMessage(
-        role="tool",
-        tool_call_id=step_id,
-        content=[ChatCompletionTextObject(type="text", text=text.text) for text in texts],
-    )
 
 
 def _group_step_ids(groups: CodeStepGroups) -> tuple[str, ...]:
@@ -41,32 +32,6 @@ def _group_step_ids(groups: CodeStepGroups) -> tuple[str, ...]:
 
 def code_step_ids(input_items: Sequence[object]) -> frozenset[str]:
     return frozenset(chain.from_iterable(_group_step_ids(code_step_groups(item)) for item in input_items))
-
-
-def with_code_step_rows(
-    messages: Sequence[AllMessageValues],
-    input_items: Sequence[object],
-    messages_of: Callable[[Sequence[object]], Sequence[object]],
-) -> tuple[AllMessageValues, ...]:
-    """
-    ``messages`` with a ``tool`` row per code step ahead of the messages of the
-    reasoning item that carries it. ``messages_of`` converts input items the
-    way ``messages`` was built, which places each item's rows.
-    """
-    rows_at: Final = tuple(
-        (len(messages_of(input_items[:index])), tuple(_code_step_row(step_id, texts) for step_id, texts in groups))
-        for index, item in enumerate(input_items)
-        if (groups := code_step_groups(item))
-    )
-    if not rows_at:
-        return tuple(messages)
-    cuts: Final = (0, *(at for at, _ in rows_at), len(messages))
-    return tuple(
-        chain.from_iterable(
-            (*messages[start:end], *(rows_at[index][1] if index < len(rows_at) else ()))
-            for index, (start, end) in enumerate(zip(cuts, cuts[1:]))
-        )
-    )
 
 
 def _is_code_step_row(message: object, step_ids: frozenset[str]) -> bool:

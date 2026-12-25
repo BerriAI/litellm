@@ -23,6 +23,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -58,6 +59,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import (
     add_guardrail_to_applied_guardrails_header,
 )
+from litellm.responses.litellm_completion_transformation.reasoning_items import code_step_groups
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
     Choices,
@@ -1087,7 +1089,13 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         redacted: Final = action == _ACTION_REDACT and self._apply_redaction(
             request_data, response_obj, context, verdict
         )
-        applied_action: Final = self._applied_action(action, redacted, context, request_data.get("input"))
+        applied_action: Final = self._applied_action(
+            action,
+            redacted,
+            context,
+            request_data.get("input"),
+            rewrites_messages=verdict.sanitized_messages is not None,
+        )
 
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_provider=self._PROVIDER_NAME,
@@ -1136,13 +1144,16 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return inspect_response
 
     def _applied_action(
-        self, action: str, redacted: bool, context: _ScanContext, request_input: object
+        self, action: str, redacted: bool, context: _ScanContext, request_input: object, *, rewrites_messages: bool
     ) -> Literal["passed", "masked", "blocked", "flagged"]:
         if action == _ACTION_ALLOW:
             return "passed"
         if redacted:
             return "masked"
-        if self.on_flagged_action == "block" or self._redacts_json_input(action, context, request_input):
+        unkeepable_redaction: Final = self._redacts_json_input(action, context, request_input) or (
+            rewrites_messages and self._redacts_code_steps(action, context, request_input)
+        )
+        if self.on_flagged_action == "block" or unkeepable_redaction:
             return "blocked"
         return "flagged"
 
@@ -1502,6 +1513,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             if not sanitized_messages:
                 return instructions_redacted
         if sanitized_messages:
+            if uses_input and self._carries_code_steps(request_input):
+                return False
             if uses_input:
                 rewritten: Final = self._sanitized_messages_to_responses_input(sanitized_messages)
                 if rewritten is not None:
@@ -1827,6 +1840,28 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     def _redacts_json_input(cls, action: str, context: _ScanContext, request_input: object) -> bool:
         return action == _ACTION_REDACT and context.direction == "input" and cls._carries_json_part(request_input)
 
+    @classmethod
+    def _redacts_code_steps(cls, action: str, context: _ScanContext, request_input: object) -> bool:
+        """
+        Rewritten messages for a list ``input`` go back as chat-shaped items, which
+        leave out the reasoning items that carry Claude's code execution steps, so a
+        redaction of those steps cannot reach them and the request is blocked.
+        """
+        return action == _ACTION_REDACT and context.direction == "input" and cls._carries_code_steps(request_input)
+
+    @staticmethod
+    def _carries_code_steps(request_input: object) -> bool:
+        return any(map(CiscoAIDefenseGuardrail._code_step_messages, parts_of(request_input)))
+
+    @staticmethod
+    def _code_step_messages(item: object) -> tuple[Mapping[str, str], ...]:
+        if message_field(item, "type") != "reasoning":
+            return ()
+        return tuple(
+            MappingProxyType({"role": "tool", "content": "\n".join(text.text for text in texts)})
+            for _, texts in code_step_groups(message_field(item, "encrypted_content"))
+        )
+
     @staticmethod
     def _carries_json_part(request_input: object) -> bool:
         items: Final = parts_of(request_input)
@@ -2034,6 +2069,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             for item in input_value:
                 if not isinstance(item, dict):
                     continue
+                result.extend(map(dict, CiscoAIDefenseGuardrail._code_step_messages(item)))
                 role = item.get("role") or "user"
                 text = CiscoAIDefenseGuardrail._normalize_message_content([item])
                 if text:
@@ -2041,7 +2077,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return result
 
         text = CiscoAIDefenseGuardrail._normalize_message_content(input_value)
-        return [{"role": "user", "content": text}] if text else []
+        return [
+            *map(dict, chain.from_iterable(map(CiscoAIDefenseGuardrail._code_step_messages, input_value))),
+            *([{"role": "user", "content": text}] if text else []),
+        ]
 
     @staticmethod
     def _normalize_message_content(content: object) -> str:

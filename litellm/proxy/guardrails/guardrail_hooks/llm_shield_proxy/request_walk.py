@@ -1,6 +1,14 @@
+import functools
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import (
     Final,
+)
+
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    CodeStepText,
+    code_step_texts,
+    with_code_step_texts,
 )
 
 from .payload import (
@@ -184,6 +192,24 @@ def collect_responses_fields(data: MutableRequest, slots: SlotSink, privileged: 
         collect(item, "input", slots)
         collect(item, "code", slots)
         collect_text_parts(item, "summary", slots)
+        collect_code_steps(item, slots)
+
+
+def _write_code_step_text(item: MutableRequest, text: CodeStepText, replacement: str) -> None:
+    encrypted_content: Final = item.get("encrypted_content")
+    if not isinstance(encrypted_content, str):
+        return
+    rewritten: Final = with_code_step_texts(encrypted_content, (replace(text, text=replacement),))
+    item["encrypted_content"] = rewritten  # rebind-ok: a slot write puts the text back where it was read
+
+
+def collect_code_steps(item: MutableRequest, slots: SlotSink) -> None:
+    """Claude's code execution steps ride in a reasoning item's `encrypted_content` and go back to it as tool results."""
+    if item.get("type") != "reasoning":
+        return
+    for text in code_step_texts(item.get("encrypted_content")):
+        if text.text:
+            slots.append((text.text, functools.partial(_write_code_step_text, item, text)))
 
 
 def collect_tool_definitions(data: MutableRequest, slots: SlotSink, privileged: SlotSink) -> None:

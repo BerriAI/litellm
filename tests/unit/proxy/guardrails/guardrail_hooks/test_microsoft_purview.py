@@ -3002,3 +3002,36 @@ def test_get_prompt_text_for_dlp_includes_reasoning_content_and_thinking_blocks(
     assert PurviewGuardrailBase._extract_reasoning_text_from_message(
         {"role": "assistant", "thinking_blocks": ({"type": "thinking", "thinking": "secret-tuple-444"},)}
     ) == ("secret-tuple-444",)
+
+
+def test_responses_input_dlp_text_holds_the_code_steps_claude_is_sent_back() -> None:
+    blocks: Final = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_note",
+            "name": "bash_code_execution",
+            "input": {"command": "cat /tmp/note.txt"},
+        },
+        {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_note",
+            "content": {
+                "type": "bash_code_execution_result",
+                "stdout": "SSN 123-45-6789\n",
+                "stderr": "",
+                "return_code": 0,
+                "content": [],
+            },
+        },
+    ]
+    data: Final = {
+        "input": [
+            {"role": "user", "content": "Read /tmp/note.txt with code."},
+            {"type": "reasoning", "id": "rs_note", "summary": [], "encrypted_content": json.dumps(blocks)},
+        ]
+    }
+
+    scanned: Final = _make_guardrail()._responses_api_input_to_str(data)
+
+    assert scanned is not None
+    assert "123-45-6789" in scanned

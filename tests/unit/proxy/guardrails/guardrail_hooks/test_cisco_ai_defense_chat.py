@@ -3410,3 +3410,76 @@ def test_config_model_exposed():
         CiscoAIDefenseGuardrail.get_config_model() is CiscoAIDefenseGuardrailConfigModel
     )
     assert CiscoAIDefenseGuardrailConfigModel.ui_friendly_name() == "Cisco AI Defense"
+
+
+_CODE_STEP_MARKER: Final = "ZEBRA-4471"
+
+
+def _input_with_a_carried_code_step() -> list[dict[str, object]]:
+    import json
+
+    blocks: Final = [
+        {"type": "thinking", "thinking": "", "signature": "sig-plan"},
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_note",
+            "name": "bash_code_execution",
+            "input": {"command": "cat /tmp/note.txt"},
+        },
+        {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_note",
+            "content": {
+                "type": "bash_code_execution_result",
+                "stdout": f"{_CODE_STEP_MARKER}\n",
+                "stderr": "",
+                "return_code": 0,
+                "content": [],
+            },
+        },
+        {"type": "thinking", "thinking": "", "signature": "sig-check"},
+    ]
+    return [
+        {"role": "user", "content": "Read /tmp/note.txt with code."},
+        {"type": "reasoning", "id": "rs_note", "summary": [], "encrypted_content": json.dumps(blocks)},
+        {"role": "user", "content": "What did it say?"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_responses_input_scan_reads_the_code_steps_claude_is_sent_back() -> None:
+    guardrail: Final = _make_guardrail()
+    post_mock: Final = AsyncMock(return_value=_safe_response())
+
+    with _patch_inspection_post(guardrail, post_mock):
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data={"input": _input_with_a_carried_code_step()},
+            call_type="aresponses",
+        )
+
+    sent: Final = post_mock.call_args.kwargs["json"]["messages"]
+    assert {"role": "tool", "content": f"cat /tmp/note.txt\n{_CODE_STEP_MARKER}\n"} in sent
+
+
+@pytest.mark.asyncio
+async def test_a_redaction_that_rebuilds_a_responses_input_carrying_code_steps_blocks_it() -> None:
+    guardrail: Final = _make_guardrail(on_flagged_action="monitor")
+    request_input: Final = _input_with_a_carried_code_step()
+    data: Final = {"input": request_input}
+    redact: Final = _redact_response(
+        sanitized_messages=[
+            {"role": "user", "content": "Read /tmp/note.txt with code."},
+            {"role": "tool", "content": "cat /tmp/note.txt\n[REDACTED]\n"},
+            {"role": "user", "content": "What did it say?"},
+        ]
+    )
+
+    with _patch_inspection_post(guardrail, AsyncMock(return_value=redact)), pytest.raises(HTTPException) as blocked:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="aresponses"
+        )
+
+    assert blocked.value.status_code == 400
+    assert data["input"] is request_input

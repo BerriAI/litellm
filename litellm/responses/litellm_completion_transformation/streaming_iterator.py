@@ -685,7 +685,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if not call_id_raw:
                 continue
             call_id = str(call_id_raw)
-            output_index = self._get_or_assign_tool_output_index(call_id)
 
             fn = tc.get("function") if isinstance(tc, dict) else getattr(tc, "function", None)
             fn_name = ""
@@ -703,10 +702,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     self._queued_web_search_call_ids.add(call_id)
                 continue
             if (search_execution := self._tool_search_execution(call_id, fn_name)) is not None:
-                self._queue_tool_search_call_done(call_id, output_index, fn_args, search_execution)
+                self._queue_tool_search_call_done(
+                    call_id, self._get_or_assign_tool_output_index(call_id), fn_args, search_execution
+                )
                 continue
             if call_id in server_tool_call_ids:
                 continue
+            output_index = self._get_or_assign_tool_output_index(call_id)
 
             # Track if this is a new tool call that wasn't streamed
             is_new_tool_call = call_id not in self._tool_item_id_by_call_id

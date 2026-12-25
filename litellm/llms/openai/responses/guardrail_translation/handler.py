@@ -107,7 +107,6 @@ from litellm.llms.openai.responses.guardrail_translation.code_steps import (
     code_step_row_rewrites,
     scanned_code_step_texts,
     with_code_step_rewrites,
-    with_code_step_rows,
     without_code_step_rows,
 )
 from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
@@ -1703,13 +1702,14 @@ class OpenAIResponsesHandler(BaseTranslation):
     assembles_streamed_response = True
 
     def get_structured_messages(
-        self, data: dict[str, object], *, keep_tool_errors: bool = False
+        self, data: dict[str, object], *, keep_tool_errors: bool = False, code_step_rows: bool = False
     ) -> list[AllMessageValues] | None:
         """
         Convert Responses API request data to OpenAI-spec structured messages.
 
         Transforms `input` (string or ResponseInputParam) and optional
-        `instructions` into chat completion messages.
+        `instructions` into chat completion messages. ``code_step_rows`` adds a
+        ``tool`` row per code execution step Claude's reasoning items carry.
         """
         input_data: Final[object] = data.get("input")
         if not _is_responses_input(input_data):
@@ -1719,6 +1719,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             responses_api_request=data,
             replay_tool_search=True,
             member_name=qualified_member_name,
+            code_step_rows=code_step_rows,
         )
         return cast(list[AllMessageValues], messages) if messages else None
 
@@ -1746,18 +1747,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             if isinstance(input_data, str)
             else _with_mcp_exchanges_as_function_calls(input_data, mcp_call_ids)
         )
-        structured_messages: Final = self.get_structured_messages({**data, "input": chat_input})
-        all_messages: Final = (
-            structured_messages or []
-            if isinstance(chat_input, str)
-            else list(
-                with_code_step_rows(
-                    structured_messages or [],
-                    chat_input,
-                    lambda items: self.get_structured_messages({**data, "input": list(items)}) or [],
-                )
-            )
-        )
+        all_messages: Final = self.get_structured_messages({**data, "input": chat_input}, code_step_rows=True) or []
         texts_by_tool_row: Final = _texts_by_tool_row(all_messages, chat_input)
         scoped_indices: Final = tuple(
             index

@@ -1250,6 +1250,64 @@ async def test_a_follow_up_to_a_claude_code_turn_runs_in_the_container_that_wrot
     assert server.request_bodies[1].get("container") == sent_container
 
 
+_DEPLOYMENT_A: Final = MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-a"}}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("follow_up_deployment", "sent_container"),
+    [
+        pytest.param(_DEPLOYMENT_A, "container_calc", id="the-deployment-that-ran-the-code"),
+        pytest.param(
+            MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-b"}}}),
+            None,
+            id="another-deployment-of-the-provider",
+        ),
+        pytest.param(
+            MappingProxyType(
+                {
+                    "model": "azure_ai/claude-opus-5-6",
+                    "api_base": "https://claude-test.services.ai.azure.com/anthropic",
+                    "litellm_metadata": {"model_info": {"id": "claude-deployment-a"}},
+                }
+            ),
+            None,
+            id="another-provider",
+        ),
+        pytest.param(
+            MappingProxyType({**_DEPLOYMENT_A, "tools": _CODE_EXECUTION_TOOLS[1:]}),
+            None,
+            id="the-deployment-that-ran-the-code-without-the-code-tool",
+        ),
+    ],
+)
+async def test_a_follow_up_names_a_container_only_to_the_deployment_that_issued_it(
+    follow_up_deployment: Mapping[str, object], sent_container: str | None
+) -> None:
+    server: Final = _ScriptedClaudeTurn(_SCRIPT_WRITTEN_THEN_RUN)
+    request: Final = {
+        "model": "anthropic/claude-opus-5-6",
+        "api_key": "anthropic-test-key",
+        "tools": _CODE_EXECUTION_TOOLS,
+        "reasoning": _HIGH_EFFORT,
+        "include": ["reasoning.encrypted_content"],
+        "store": False,
+        "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    }
+    first: Final = await litellm.aresponses(input=[_CALCULATION], **request, **_DEPLOYMENT_A)
+
+    await litellm.aresponses(
+        input=[
+            _CALCULATION,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
+        ],
+        **{**request, **follow_up_deployment},
+    )
+
+    assert server.request_bodies[1].get("container") == sent_container
+
+
 @pytest.mark.asyncio
 async def test_a_follow_up_whose_code_calls_name_no_container_sends_none() -> None:
     server: Final = _ScriptedClaudeTurn(_SCRIPT_WRITTEN_THEN_RUN)

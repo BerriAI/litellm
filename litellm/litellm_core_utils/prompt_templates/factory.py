@@ -2752,19 +2752,51 @@ def awaits_code_execution_result(messages: Iterable[AllAnthropicPassThroughMessa
     return bool(caller_ids - _server_tool_result_ids(blocks))
 
 
-def _is_code_execution_block(block: object) -> bool:
-    block_type: Final = message_field(block, "type")
-    if block_type == "server_tool_use":
-        return message_field(block, "name") in ANTHROPIC_CODE_EXECUTION_TOOL_NAMES
-    return block_type in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES
+def _is_text_part(part: Mapping[str, object] | None) -> bool:
+    return part is not None and part.get("type") == "text" and isinstance(part.get("text"), str)
 
 
-def replays_code_execution_step(messages: Iterable[AllAnthropicPassThroughMessageValues]) -> bool:
-    return any(map(_is_code_execution_block, _assistant_blocks(messages)))
+def _text_parts(content: object) -> tuple[Mapping[str, object], ...] | None:
+    """The message's text as text parts, or None when its content holds anything but text."""
+    if content is None or isinstance(content, str):
+        return ({"type": "text", "text": content},) if content else ()
+    if not isinstance(content, list):
+        return None
+    parts: Final = tuple(map(as_str_mapping, content))
+    return tuple(filter(None, parts)) if all(map(_is_text_part, parts)) else None
 
 
-def _written_parts(piece: WrittenPiece) -> tuple[Mapping[str, object], ...]:
-    return (*(({"type": "text", "text": piece.text},) if piece.text else ()), *piece.blocks)
+def _part_text(part: Mapping[str, object]) -> str:
+    text: Final = part.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def _slice_of_part(part: Mapping[str, object], part_start: int, start: int, end: int) -> Mapping[str, object] | None:
+    text: Final = _part_text(part)
+    part_end: Final = part_start + len(text)
+    low: Final = max(start, part_start)
+    high: Final = min(end, part_end)
+    if low >= high:
+        return None
+    return {**(part if high == part_end else {"type": "text"}), "text": text[low - part_start : high - part_start]}
+
+
+def _parts_between(parts: Sequence[Mapping[str, object]], start: int, end: int) -> tuple[Mapping[str, object], ...]:
+    """
+    The text parts written from ``start`` to ``end`` of the message's text. A
+    part cut at a code step keeps its own fields, a cache mark included, on the
+    slice that ends where the part ends.
+    """
+    part_starts: Final = tuple(itertools.accumulate((len(_part_text(part)) for part in parts), initial=0))
+    return tuple(
+        filter(None, (_slice_of_part(part, part_start, start, end) for part, part_start in zip(parts, part_starts)))
+    )
+
+
+def _written_parts(
+    piece: WrittenPiece, start: int, parts: Sequence[Mapping[str, object]]
+) -> tuple[Mapping[str, object], ...]:
+    return (*_parts_between(parts, start, start + len(piece.text)), *piece.blocks)
 
 
 def _without_placed_code_steps(provider_fields: Mapping[str, object], step_ids: frozenset[str]) -> Mapping[str, object]:
@@ -2773,6 +2805,12 @@ def _without_placed_code_steps(provider_fields: Mapping[str, object], step_ids: 
         **{key: value for key, value in provider_fields.items() if key != CODE_EXECUTION_POSITIONS_FIELD},
         "server_tool_calls": [call for call in server_tool_calls if message_field(call, "id") not in step_ids],
     }
+
+
+def _rest_of_the_content(content: object, parts: Sequence[Mapping[str, object]], start: int, text: str) -> object:
+    if not isinstance(content, list):
+        return text or None
+    return list(_parts_between(parts, start, start + len(text))) or None
 
 
 def _code_steps_in_written_order(message: AllMessageValues) -> tuple[AllMessageValues, ...]:
@@ -2785,25 +2823,34 @@ def _code_steps_in_written_order(message: AllMessageValues) -> tuple[AllMessageV
     fields: Final = as_str_mapping(message) or {}
     provider_fields: Final = as_str_mapping(fields.get("provider_specific_fields"))
     content: Final = fields.get("content")
-    if fields.get("role") != "assistant" or provider_fields is None or not isinstance(content, (str, type(None))):
+    parts: Final = _text_parts(content)
+    if fields.get("role") != "assistant" or provider_fields is None or parts is None:
         return (message,)
     code_blocks: Final = code_execution_blocks(provider_fields)
     thinking_blocks: Final = tuple(
         filter(None, map(as_str_mapping, as_object_list(fields.get("thinking_blocks")) or ()))
     )
-    written: Final = turn_in_written_order(content or "", thinking_blocks, code_blocks)
+    written: Final = turn_in_written_order("".join(map(_part_text, parts)), thinking_blocks, code_blocks)
     if written is None:
         return (message,)
+    piece_starts: Final = tuple(itertools.accumulate((len(piece.text) for piece in written), initial=0))
     return (
         cast(  # cast-ok: an assistant row of Anthropic blocks, which the assistant branch replays as given
             "AllMessageValues",
-            {"role": "assistant", "content": list(itertools.chain.from_iterable(map(_written_parts, written[:-1])))},
+            {
+                "role": "assistant",
+                "content": list(
+                    itertools.chain.from_iterable(
+                        _written_parts(piece, start, parts) for piece, start in zip(written[:-1], piece_starts)
+                    )
+                ),
+            },
         ),
         cast(  # cast-ok: the same assistant message without the blocks placed above
             "AllMessageValues",
             {
                 **fields,
-                "content": written[-1].text or None,
+                "content": _rest_of_the_content(content, parts, piece_starts[-2], written[-1].text),
                 "thinking_blocks": None,
                 "provider_specific_fields": _without_placed_code_steps(
                     provider_fields, frozenset(code.step_id for code in code_blocks)
@@ -2817,17 +2864,13 @@ def with_code_steps_in_written_order(messages: Iterable[AllMessageValues]) -> tu
     return tuple(itertools.chain.from_iterable(map(_code_steps_in_written_order, messages)))
 
 
-def _carried_container_id(message: object) -> str | None:
-    container: Final = message_field(message_field(message, "provider_specific_fields"), "container")
+def replayed_container_id(messages: Sequence[object]) -> str | None:
+    last_assistant_message: Final = next(
+        (message for message in reversed(messages) if message_field(message, "role") == "assistant"), None
+    )
+    container: Final = message_field(message_field(last_assistant_message, "provider_specific_fields"), "container")
     container_id: Final = message_field(container, "id")
     return container_id if isinstance(container_id, str) else None
-
-
-def replayed_container_id(messages: Sequence[object]) -> str | None:
-    assistant_messages: Final = (
-        message for message in reversed(messages) if message_field(message, "role") == "assistant"
-    )
-    return next(filter(None, map(_carried_container_id, assistant_messages)), None)
 
 
 def _has_unknown_caller(block: object, server_tool_use_ids: frozenset[object]) -> bool:

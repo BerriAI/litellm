@@ -3630,13 +3630,23 @@ def _item_shape(item: object) -> tuple[object, ...]:
 def _streamed_and_completed(
     events: Sequence[BaseLiteLLMOpenAIResponseObject],
 ) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]], list[object]]:
-    """The items the stream finished, by output index, against the completed response."""
+    """
+    The items the stream finished, with the output index each was added and
+    finished at, against the completed response's items at their places in it.
+    """
     done_items: Final = sorted(
         ((event.output_index, event.item) for event in events if event.type == "response.output_item.done"),
         key=lambda done: done[0],
     )
+    added_indexes: Final = {
+        event.item.id: event.output_index for event in events if event.type == "response.output_item.added"
+    }
     completed: Final = next(event.response.output for event in events if event.type == "response.completed")
-    return ([_item_shape(item) for _, item in done_items], [_item_shape(item) for item in completed], list(completed))
+    return (
+        [(added_indexes.get(item.id), index, _item_shape(item)) for index, item in done_items],
+        [(place, place, _item_shape(item)) for place, item in enumerate(completed)],
+        list(completed),
+    )
 
 
 @pytest.mark.asyncio

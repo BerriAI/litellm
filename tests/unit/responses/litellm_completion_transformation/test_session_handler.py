@@ -3779,6 +3779,8 @@ def _turn_stored_like_the_proxy(
         "request_id": payload["id"],
         "call_type": "aresponses",
         "session_id": "code-execution-session",
+        "custom_llm_provider": payload.get("custom_llm_provider"),
+        "model_id": payload.get("model_id"),
         "proxy_server_request": proxy_server_request,
         "response": response,
     }
@@ -3964,6 +3966,123 @@ async def test_a_previous_response_id_turn_runs_in_the_container_that_wrote_its_
         )
 
     assert server.request_bodies[1].get("container") == "container_calc"
+
+
+_DEPLOYMENT_A: Final = MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-a"}}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_responses_output", [False, True], ids=["stored_as_chat", "stored_as_responses"])
+@pytest.mark.parametrize(
+    ("follow_up_deployment", "sent_container"),
+    [
+        pytest.param(_DEPLOYMENT_A, "container_calc", id="the-deployment-that-ran-the-code"),
+        pytest.param(
+            MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-b"}}}),
+            None,
+            id="another-deployment-of-the-provider",
+        ),
+        pytest.param(
+            MappingProxyType(
+                {
+                    "model": "azure_ai/claude-opus-5-6",
+                    "api_base": "https://claude-test.services.ai.azure.com/anthropic",
+                    "litellm_metadata": {"model_info": {"id": "claude-deployment-a"}},
+                }
+            ),
+            None,
+            id="another-provider",
+        ),
+    ],
+)
+async def test_a_previous_response_id_turn_names_a_container_only_to_the_deployment_that_issued_it(
+    follow_up_deployment: Mapping[str, object],
+    sent_container: str | None,
+    stored_as_responses_output: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_SCRIPT_WRITTEN_THEN_RUN)
+    transport: Final = _scripted_transport(server, False)
+    first: Final = await _completed(
+        await litellm.aresponses(
+            input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport, **_DEPLOYMENT_A
+        )
+    )
+    stored_turn: Final = _turn_stored_like_the_proxy(
+        await logged_turns.turn(0),
+        {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)},
+        first if stored_as_responses_output else None,
+    )
+    stored: Final = _StoredSpendLogs(({**stored_turn, "model_id": "claude-deployment-a"},))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT],
+                previous_response_id=first.id,
+                **{**_CODE_EXECUTION_REQUEST, **transport, **follow_up_deployment},
+            )
+        )
+
+    assert server.request_bodies[1].get("container") == sent_container
+
+
+_CODE_RUN_CALLING_THE_LOOKUP: Final = (
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_calc",
+        "name": "code_execution",
+        "input": {"code": "print(get_inventory(sku='SKU-3379'))"},
+    },
+    {**_CLAUDE_INVENTORY_LOOKUP, "caller": {"type": "code_execution_20260120", "tool_id": "srvtoolu_calc"}},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("follow_up_deployment", "sent_container"),
+    [
+        pytest.param(_DEPLOYMENT_A, "container_calc", id="the-deployment-running-the-code"),
+        pytest.param(
+            MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-b"}}}),
+            None,
+            id="another-deployment-of-the-provider",
+        ),
+    ],
+)
+async def test_a_previous_response_id_turn_answering_a_running_code_call_names_its_container(
+    follow_up_deployment: Mapping[str, object], sent_container: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude's code run waits on the client's tool result, and only the container running it can take that result."""
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_CODE_RUN_CALLING_THE_LOOKUP)
+    transport: Final = _scripted_transport(server, False)
+    request: Final = {
+        **_CODE_EXECUTION_REQUEST,
+        "tools": [{"type": "code_execution_20260120", "name": "code_execution"}, _CODE_EXECUTION_REQUEST["tools"][1]],
+    }
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **request, **transport, **_DEPLOYMENT_A)
+    )
+    stored_turn: Final = _turn_stored_like_the_proxy(
+        await logged_turns.turn(0), {**request, "input": list(_COMPUTE_THEN_LOOK_UP)}
+    )
+    stored: Final = _StoredSpendLogs(({**stored_turn, "model_id": "claude-deployment-a"},))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT],
+                previous_response_id=first.id,
+                **{**request, **transport, **follow_up_deployment},
+            )
+        )
+
+    assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(_CODE_RUN_CALLING_THE_LOOKUP)}
+    assert server.request_bodies[1].get("container") == sent_container
 
 
 _CODE_CALL_BESIDE_A_CLIENT_CALL: Final = (
