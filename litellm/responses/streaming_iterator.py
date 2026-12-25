@@ -67,7 +67,7 @@ from litellm.litellm_core_utils.core_helpers import (
     stamp_litellm_bill_on_usage,
 )
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
-from litellm.litellm_core_utils.hidden_params import served_from_cache
+from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd, served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
     requests_background,
@@ -1941,7 +1941,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return evt
 
 
-class AssembledResponsesAPIStreamingIterator(MockResponsesAPIStreamingIterator):
+class AssembledResponsesAPIStreamingIterator(PricedAtStreamEnd, MockResponsesAPIStreamingIterator):
     """Fake a stream from a response litellm assembled from several upstream rounds, such as the emulated
     file_search answer, so a caller that asked to stream gets events instead of one finished object. The replay
     bills what the rounds already billed, since repricing their summed usage misses what the usage does not show,
@@ -2669,6 +2669,26 @@ def build_synthetic_response_events(
                         "output_index": output_index,
                         "input": tool_input,
                     }
+                )
+            )
+        elif item_type == "file_search_call":
+            events.extend(
+                (
+                    openai_types.FileSearchCallInProgressEvent(
+                        type=openai_types.ResponsesAPIStreamEvents.FILE_SEARCH_CALL_IN_PROGRESS,
+                        item_id=item_id,
+                        output_index=output_index,
+                    ),
+                    openai_types.FileSearchCallSearchingEvent(
+                        type=openai_types.ResponsesAPIStreamEvents.FILE_SEARCH_CALL_SEARCHING,
+                        item_id=item_id,
+                        output_index=output_index,
+                    ),
+                    openai_types.FileSearchCallCompletedEvent(
+                        type=openai_types.ResponsesAPIStreamEvents.FILE_SEARCH_CALL_COMPLETED,
+                        item_id=item_id,
+                        output_index=output_index,
+                    ),
                 )
             )
         elif item_type == "reasoning":

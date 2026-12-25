@@ -1298,8 +1298,21 @@ async def test_emulated_file_search_logs_one_row_billing_both_rounds(anthropic_r
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
     row: Final = await _emulated_file_search_row(stream, f"fs-rounds-{stream}")
 
+    both_rounds: Final = _round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND)
     assert (row["prompt_tokens"], row["completion_tokens"]) == (412 + 530, 38 + 17)
-    assert row["response_cost"] == pytest.approx(_round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND))
+    assert row["response_cost"] == pytest.approx(both_rounds)
+    assert row["cost_breakdown"]["total_cost"] == pytest.approx(both_rounds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_charges_a_fixed_margin_once_per_request(anthropic_rounds, monkeypatch, stream):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": 0.01}})
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    row: Final = await _emulated_file_search_row(stream, f"fs-margin-{stream}")
+
+    assert row["response_cost"] == pytest.approx(_round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND) + 0.01)
 
 
 @pytest.mark.asyncio
@@ -1403,3 +1416,54 @@ async def test_emulated_file_search_with_a_non_boolean_stream_answers_in_one_res
 
     assert isinstance(response, litellm.ResponsesAPIResponse)
     assert response.model_dump()["output"][1]["content"][0]["text"] == _FS_ANSWER
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_answer_cut_off_by_max_output_tokens_reports_incomplete(anthropic_rounds, stream):
+    anthropic_rounds((_FS_SEARCH_ROUND, {**_FS_ANSWER_ROUND, "stop_reason": "max_tokens"}))
+
+    response = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=stream,
+        api_key="fs-stream-test-key",
+        max_output_tokens=17,
+    )
+    events: Final = [event async for event in response] if stream else []
+    final: Final = events[-1].response if stream else response
+
+    if stream:
+        assert events[-1].type == "response.incomplete"
+    dumped: Final = final.model_dump()
+    assert (dumped["status"], dumped["incomplete_details"]["reason"]) == ("incomplete", "max_output_tokens")
+    assert dumped["output"][1]["status"] == "incomplete"
+
+
+@pytest.mark.asyncio
+async def test_streamed_emulated_file_search_reports_the_search_progress_like_native_file_search(anthropic_rounds):
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    events: Final = [event async for event in stream]
+
+    search_call_id: Final = events[-1].response.model_dump()["output"][0]["id"]
+    search_events: Final = [
+        (event.type, event.item.id if hasattr(event, "item") else event.item_id)
+        for event in events
+        if getattr(event, "output_index", None) == 0
+    ]
+    assert search_events == [
+        ("response.output_item.added", search_call_id),
+        ("response.file_search_call.in_progress", search_call_id),
+        ("response.file_search_call.searching", search_call_id),
+        ("response.file_search_call.completed", search_call_id),
+        ("response.output_item.done", search_call_id),
+    ]
