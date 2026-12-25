@@ -2,6 +2,7 @@ import json
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
 from functools import reduce
 from itertools import chain
 from types import MappingProxyType
@@ -25,7 +26,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.llms.anthropic.common_utils import verifies_claude_thinking_signatures
-from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
+from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts, unappliable_request_rewrite
 from litellm.responses.litellm_completion_transformation.reasoning_items import thinking_block_texts, with_thinking_text
 from litellm.router_api import fallback_chain, fallback_target_name, fallbacks_disabled
 from litellm.types.llms.openai import ChatCompletionAssistantMessage
@@ -655,13 +656,35 @@ def _write_back(
             raise unappliable_request_rewrite(guardrail_name)
 
 
+def _row_text(row: object) -> str:
+    return "".join(message_slot_texts(as_str_mapping(row) or _NO_FIELDS))
+
+
+def _block_rewrites(opcode: tuple[str, int, int, int, int], row_texts: Sequence[str]) -> tuple[str | None, ...]:
+    tag, start, end, row_start, row_end = opcode
+    if tag == "equal":
+        return (None,) * (end - start)
+    if tag == "replace" and end - start == row_end - row_start:
+        return tuple(row_texts[row_start:row_end])
+    return ("",) * (end - start)
+
+
+def _row_rewrites(originals: tuple[str, ...], rows: Sequence[object]) -> tuple[str, ...]:
+    row_texts: Final = tuple(map(_row_text, rows))
+    opcodes: Final = SequenceMatcher(a=originals, b=row_texts, autojunk=False).get_opcodes()
+    rewrites: Final = tuple(chain.from_iterable(_block_rewrites(opcode, row_texts) for opcode in opcodes))
+    return tuple(
+        original if rewrite is None else rewrite for original, rewrite in zip(originals, rewrites, strict=True)
+    )
+
+
 async def _guardrailed(
     guardrail: "CustomGuardrail",
     texts: Sequence[ReplayedReasoningText],
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     logging_obj: "LiteLLMLoggingObj | None",
     model: object,
-) -> Sequence[str]:
+) -> tuple[str, ...] | None:
     assistant_turns: Final[list[AllMessageValues]] = [  # mutable-ok: guardrail inputs take a list
         ChatCompletionAssistantMessage(role="assistant", content=item.text) for item in texts
     ]
@@ -672,8 +695,20 @@ async def _guardrailed(
         input_type="request",
         logging_obj=logging_obj,
     )
-    returned: Final = guardrailed.get("texts")
-    return returned if returned else [item.text for item in texts]
+    originals: Final = tuple(item.text for item in texts)
+    returned_texts: Final = tuple(guardrailed.get("texts") or originals)
+    if len(returned_texts) != len(originals):
+        return None
+    returned_rows: Final = guardrailed.get("structured_messages")
+    by_rows: Final = (
+        originals
+        if returned_rows is None or returned_rows is assistant_turns
+        else _row_rewrites(originals, returned_rows)
+    )
+    return tuple(
+        text if text != original else row_text
+        for text, row_text, original in zip(returned_texts, by_rows, originals, strict=True)
+    )
 
 
 async def scan_replayed_reasoning(
@@ -688,7 +723,7 @@ async def scan_replayed_reasoning(
     rewritable: Final = tuple(item for item in texts if not item.signature_checked)
     if rewritable:
         rewrites: Final = await _guardrailed(guardrail, rewritable, request_data, logging_obj, model)
-        if len(rewrites) != len(rewritable):
+        if rewrites is None:
             raise unappliable_request_rewrite(guardrail.guardrail_name)
         _write_back(messages, rewritable, rewrites, guardrail.guardrail_name)
     pinned: Final = tuple(item for item in texts if item.signature_checked)
@@ -696,7 +731,7 @@ async def scan_replayed_reasoning(
         return
     logged_before: Final = guardrail_log_entries(request_data)
     returned: Final = await _guardrailed(guardrail, pinned, request_data, logging_obj, model)
-    if tuple(returned) == tuple(item.text for item in pinned):
+    if returned == tuple(item.text for item in pinned):
         return
     clear_masked_entity_counts(guardrail_log_entries_since(request_data, logged_before, guardrail.guardrail_name))
     guardrail.add_standard_logging_guardrail_information_to_request_data(  # pyright: ignore[reportUnknownMemberType]  # it takes the untyped request dict

@@ -1,6 +1,6 @@
 import json
 from copy import deepcopy
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final, Literal
 
 import pytest
@@ -1098,3 +1098,108 @@ async def test_responses_keeps_masked_reasoning_after_the_main_call_rewrites_str
     await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=RowsRewritingGuardrail())
 
     assert CANARY not in json.dumps(data["input"])
+
+
+def _rows_only_guardrail(rewrite_rows: Callable[[list[dict[str, object]]], list[dict[str, object]]]) -> CustomGuardrail:
+    import httpx
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import (
+        GenericGuardrailAPI,
+    )
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        rows: Final = json.loads(request.content).get("structured_messages") or []
+        rewritten: Final = rewrite_rows(rows)
+        if rewritten == rows:
+            return httpx.Response(200, json={"action": "NONE"})
+        return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "structured_messages": rewritten})
+
+    return GenericGuardrailAPI(
+        api_base="https://guardrail.example.com",
+        guardrail_name="rows-only",
+        event_hook="pre_call",
+        default_on=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+    )
+
+
+def _rows_masked(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [{**row, "content": json.loads(json.dumps(row.get("content")).replace(CANARY, MASKED))} for row in rows]
+
+
+def _rows_without_canary_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [row for row in rows if CANARY not in json.dumps(row.get("content"))]
+
+
+@pytest.mark.asyncio
+async def test_chat_takes_a_reasoning_rewrite_from_rows_only_guardrail_answers(targets: litellm.Router) -> None:
+    data: Final = _chat_request("kimi-anthropic", deepcopy(REASONING_CONTENT))
+
+    await _chat_handler(targets).process_input_messages(
+        data=data, guardrail_to_apply=_rows_only_guardrail(_rows_masked)
+    )
+
+    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
+
+
+@pytest.mark.asyncio
+async def test_messages_takes_a_reasoning_rewrite_from_rows_only_guardrail_answers(targets: litellm.Router) -> None:
+    data: Final = _messages_request("deepseek", {"type": "thinking", "thinking": f"Plan {CANARY}"})
+
+    await _messages_handler(targets).process_input_messages(
+        data=data, guardrail_to_apply=_rows_only_guardrail(_rows_masked)
+    )
+
+    assert data["messages"][1]["content"][0] == {"type": "thinking", "thinking": f"Plan {MASKED}"}
+
+
+@pytest.mark.asyncio
+async def test_responses_takes_a_reasoning_rewrite_from_rows_only_guardrail_answers(targets: litellm.Router) -> None:
+    reasoning_item: Final = {
+        **_summary_item(f"Plan {CANARY}"),
+        "content": [{"type": "reasoning_text", "text": "Working it out"}],
+    }
+    data: Final = _responses_request("openai", deepcopy(reasoning_item))
+
+    await _responses_handler(targets).process_input_messages(
+        data=data, guardrail_to_apply=_rows_only_guardrail(_rows_masked)
+    )
+
+    assert data["input"][1] == {**reasoning_item, "summary": [{"type": "summary_text", "text": f"Plan {MASKED}"}]}
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_drops_a_reasoning_row_removes_that_reasoning(targets: litellm.Router) -> None:
+    turn: Final = _turn(reasoning_content=f"Plan {CANARY}", thinking="Keep this")
+    data: Final = _chat_request("openai", deepcopy(turn))
+
+    await _chat_handler(targets).process_input_messages(
+        data=data, guardrail_to_apply=_rows_only_guardrail(_rows_without_canary_rows)
+    )
+
+    assert data["messages"][1] == {**turn, "reasoning_content": ""}
+
+
+class TextsAndRowsMaskingGuardrail(CanaryMaskingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+        rows: Final = inputs.get("structured_messages")
+        if rows is None:
+            return masked
+        return {**masked, "structured_messages": _rows_masked(json.loads(json.dumps(rows)))}
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_returns_both_texts_and_rows_masks_reasoning_once(targets: litellm.Router) -> None:
+    data: Final = _chat_request("deepseek", deepcopy(REASONING_CONTENT))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=TextsAndRowsMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
