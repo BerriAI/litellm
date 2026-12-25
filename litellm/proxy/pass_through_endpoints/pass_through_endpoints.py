@@ -225,7 +225,6 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
-    LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY,
     DeploymentPricingResolver,
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -575,7 +574,6 @@ _PASS_THROUGH_REQUEST_STATE_KEYS: Final = (
     PASSTHROUGH_FALLBACK_STATE,
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
-    LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
@@ -857,7 +855,15 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         # downstream guardrail scans and snapshots never observe the server streaming marker.
         _parsed_body.clear()
         _parsed_body.update(server_marker_free_body)
-        managed_model: Final = _managed_passthrough_model(request, _parsed_body, user_api_key_dict, llm_router)
+        managed_model: Final = get_model_from_request(
+            request_data=_parsed_body,
+            route=get_request_route(request),
+            request_headers=request.headers,
+            request_query_params=request.query_params,
+            llm_router=llm_router,
+            request=request,
+            team_id=user_api_key_dict.team_id,
+        )
 
         litellm_keys_in_body: Final = MappingProxyType(
             {k: _parsed_body.pop(k) for k in types_utils.all_litellm_params if k in _parsed_body}
@@ -1510,17 +1516,13 @@ def _json_object(value: object) -> Mapping[str, object]:
     return cast("Mapping[str, object]", value) if isinstance(value, Mapping) else MappingProxyType({})  # cast-ok: json
 
 
-def _managed_passthrough_model(
+def _check_customer_passthrough_model_access(
     request: Request, body: Mapping[str, object], auth: UserAPIKeyAuth, llm_router: litellm.Router | None
-) -> str | Sequence[str] | None:
-    state: Final = getattr(request, "state", None)
-    requested: Final[object] = getattr(state, LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY, None)
-    if isinstance(requested, str):
-        routed: Final = as_str_mapping(getattr(state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, None))
-        if routed is not None and body.get("model") == routed.get("model"):
-            return requested
-    return get_model_from_request(
-        request_data=body,
+) -> None:
+    if not auth.customer_model_scopes:
+        return
+    model: Final = get_model_from_request(
+        request_data=dict(body),
         route=get_request_route(request),
         request_headers=request.headers,
         request_query_params=request.query_params,
@@ -1528,14 +1530,6 @@ def _managed_passthrough_model(
         request=request,
         team_id=auth.team_id,
     )
-
-
-def _check_customer_passthrough_model_access(
-    request: Request, body: Mapping[str, object], auth: UserAPIKeyAuth, llm_router: litellm.Router | None
-) -> None:
-    if not auth.customer_model_scopes:
-        return
-    model: Final = _managed_passthrough_model(request, body, auth, llm_router)
     check_customer_request_model_access({**body, "model": model}, auth, llm_router)
 
 

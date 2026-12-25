@@ -226,7 +226,6 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
-    LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY,
     DeploymentPricingResolver,
     WebSocketSessionMeter,
 )
@@ -3507,12 +3506,14 @@ def _with_vertex_labels_header(
     return {**unlabelled_headers, VERTEX_LABELS_HEADER: labels_header}, unlabelled_body
 
 
-def _with_vertex_request_labels(
+def _vertex_upstream_request(
     placement: VertexLabelPlacement | None,
+    route: InteractionRoute | None,
     headers: Mapping[str, str],
-    body: Mapping[str, object] | None,
+    hooked_body: Mapping[str, object] | None,
     litellm_params: Mapping[str, object],
 ) -> UpstreamRequest:
+    body: Final = route.upstream_body(hooked_body) if route is not None else hooked_body
     allowed_fields: Final = vertex_request_label_fields()
     if not allowed_fields:
         return headers, body
@@ -3965,9 +3966,6 @@ async def _resolve_interactions_input_routing(
     _set_vertex_deployment_metadata(request, route.deployment)
     if route.body is not None:
         setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, dict(route.body))
-        model: Final = body.get("model") if body is not None else None
-        if isinstance(model, str) and model != route.body.get("model"):
-            setattr(request.state, LITELLM_PASS_THROUGH_REQUESTED_MODEL_STATE_KEY, model)
     return route
 
 
@@ -4150,7 +4148,7 @@ async def _relay_vertex_call(
             _without_dropped_anthropic_betas, _vertex_dropped_anthropic_betas(general_settings, request.headers)
         ),
         upstream_request_filter=partial(
-            _with_vertex_request_labels, _vertex_label_placement(request.method, updated_url.path)
+            _vertex_upstream_request, _vertex_label_placement(request.method, updated_url.path), route
         ),
         late_sse_framing=(GOOGLE_LATE_SSE_FRAMING if "streamGenerateContent" in endpoint else OPENAI_LATE_SSE_FRAMING),
     )  # dynamically construct pass-through endpoint based on incoming path
