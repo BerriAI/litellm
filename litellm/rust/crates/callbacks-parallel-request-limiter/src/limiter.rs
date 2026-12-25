@@ -1001,7 +1001,7 @@ impl ParallelRequestLimiter {
             .await?;
         if response.is_over() {
             if reservation_amount > 0 {
-                let (scopes, ptu_scopes, ptu_tokens, ptu_windows) = {
+                let (scopes, windows, ptu_scopes, ptu_tokens, ptu_windows) = {
                     let stash = state.stash();
                     let (ptu, other): (Vec<_>, Vec<_>) = stash
                         .reserved_scopes
@@ -1010,13 +1010,14 @@ impl ParallelRequestLimiter {
                         .partition(|scope| scope.0 == PTU_TEAM);
                     (
                         other,
+                        stash.reserved_windows.clone(),
                         ptu,
                         stash.ptu_reserved_tokens,
                         stash.ptu_windows.clone(),
                     )
                 };
                 self.engine
-                    .refund_reserved(&scopes, reservation_amount, &[], ctx)
+                    .refund_reserved(&scopes, reservation_amount, &windows, ctx)
                     .await;
                 self.engine
                     .refund_reserved(&ptu_scopes, ptu_tokens, &ptu_windows, ctx)
@@ -1335,7 +1336,7 @@ impl ParallelRequestLimiter {
             Vec::new()
         };
         vec![
-            Settlement::Project(combined),
+            Settlement::Reservation(combined),
             self.io_failure_settlement(
                 &stash.itpm,
                 partial_usage.map_or(0, Usage::billable_input_tokens),
@@ -1497,16 +1498,16 @@ impl ParallelRequestLimiter {
             }
         }
         self.release_stashed(state, true, ctx).await;
-        let (operations, io) = {
+        let settlements = {
             let mut stash = state.stash();
             if stash.settles_at_close {
                 return;
             }
-            let settlement = self.success_settlement(&stash, &facts);
+            let settlements = self.success_settlement(&stash, &facts);
             stash.mark_reservation_released();
-            settlement
+            settlements
         };
-        self.apply_success_settlement(&operations, io, ctx).await;
+        self.apply_success_settlement(settlements, ctx).await;
     }
 
     fn tpm_ops(
@@ -1544,39 +1545,32 @@ impl ParallelRequestLimiter {
         if !facts.keep_slot {
             self.release_stashed(state, true, ctx).await;
         }
-        let (operations, io) = {
+        let settlements = {
             let mut stash = state.stash();
-            let settlement = self.success_settlement(&stash, &facts);
+            let settlements = self.success_settlement(&stash, &facts);
             stash.clear_reserved_tokens();
-            settlement
+            settlements
         };
-        self.apply_success_settlement(&operations, io, ctx).await;
+        self.apply_success_settlement(settlements, ctx).await;
     }
 
-    fn success_settlement(
-        &self,
-        stash: &Stash,
-        facts: &SuccessFacts,
-    ) -> (Vec<Op>, Option<Settlement>) {
-        let operations = if facts.exempt {
-            Vec::new()
+    fn success_settlement(&self, stash: &Stash, facts: &SuccessFacts) -> Vec<Settlement> {
+        let (reservation, ptu) = if facts.exempt {
+            (Vec::new(), Vec::new())
         } else {
             self.success_operations(stash, facts)
         };
-        (
-            operations,
-            self.io_success_settlement(stash, &facts.io_usage),
-        )
+        [
+            Settlement::Reservation(reservation),
+            Settlement::Project(ptu),
+        ]
+        .into_iter()
+        .chain(self.io_success_settlement(stash, &facts.io_usage))
+        .collect()
     }
 
-    async fn apply_success_settlement(
-        &self,
-        operations: &[Op],
-        io: Option<Settlement>,
-        ctx: Ctx<'_>,
-    ) {
-        self.engine.apply_usage(operations, ctx).await;
-        if let Some(settlement) = io {
+    async fn apply_success_settlement(&self, settlements: Vec<Settlement>, ctx: Ctx<'_>) {
+        for settlement in settlements {
             self.engine.settle(settlement, ctx).await;
         }
     }
@@ -1756,7 +1750,7 @@ impl ParallelRequestLimiter {
         Some(Settlement::Project(operations))
     }
 
-    fn success_operations(&self, stash: &Stash, facts: &SuccessFacts) -> Vec<Op> {
+    fn success_operations(&self, stash: &Stash, facts: &SuccessFacts) -> (Vec<Op>, Vec<Op>) {
         let reserved_tokens = if stash.reservation_released {
             0
         } else {
@@ -1850,7 +1844,7 @@ impl ParallelRequestLimiter {
         } else {
             settled_tokens.saturating_add(facts.cached_tokens_left_out.max(0))
         };
-        let mut operations: Vec<Op> = self
+        let reservation: Vec<Op> = self
             .tpm_ops(stash, &charged, settled_tokens, reserved_tokens)
             .into_iter()
             .chain(self.tpm_ops(
@@ -1868,7 +1862,7 @@ impl ParallelRequestLimiter {
             .cloned()
             .collect();
         if !reserved_ptu.is_empty() {
-            operations.extend(self.engine.project_ops(
+            let ptu = self.engine.project_ops(
                 &reserved_ptu,
                 &stash.reserved_scopes,
                 if facts.embedding_reported_no_tokens && keeps_reservation {
@@ -1886,8 +1880,8 @@ impl ParallelRequestLimiter {
                     stash.ptu_reserved_tokens
                 },
                 &stash.ptu_windows,
-            ));
-            return operations;
+            );
+            return (reservation, ptu);
         }
         let team = non_empty_str(&facts.targets.user_api_key_team_id);
         let ptu = match (&stash.ptu_ceiling, team, reconcile) {
@@ -1900,8 +1894,8 @@ impl ParallelRequestLimiter {
                 .map(|ptu| (ptu.value.clone(), ptu.actual_tokens)),
             _ => None,
         };
-        if let Some((value, actual)) = ptu {
-            operations.extend(
+        let ptu_operations = ptu
+            .map(|(value, actual)| {
                 self.engine
                     .reservation_ops(
                         &[(PTU_TEAM.to_owned(), value)],
@@ -1910,10 +1904,11 @@ impl ParallelRequestLimiter {
                         0,
                     )
                     .into_iter()
-                    .map(Op::Plain),
-            );
-        }
-        operations
+                    .map(Op::Plain)
+                    .collect()
+            })
+            .unwrap_or_default();
+        (reservation, ptu_operations)
     }
 
     pub async fn handle_with(

@@ -1221,6 +1221,14 @@ async fn a_success_settled_on_its_post_call_batch_gives_back_only_into_its_own_w
     limiter
         .settle_success(&state, key_usage(120), Some(&request))
         .await;
+    let before_flush = if rolled_over { "100" } else { "300" };
+    assert_eq!(
+        client
+            .send(commands::get::<String>("{api_key:k}:tokens"))
+            .await
+            .unwrap(),
+        Some(before_flush.to_owned())
+    );
     request.flush_post().await;
 
     assert_eq!(

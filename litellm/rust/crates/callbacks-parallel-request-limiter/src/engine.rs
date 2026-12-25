@@ -71,6 +71,7 @@ pub enum Op {
 pub enum Settlement {
     Plain(Vec<Increment>),
     Project(Vec<Op>),
+    Reservation(Vec<Op>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1670,6 +1671,9 @@ impl Engine {
                 self.increment_with_ttl_preservation(&operations, ctx).await;
             }
             Settlement::Project(operations) => self.apply_usage(&operations, ctx).await,
+            Settlement::Reservation(operations) => {
+                self.settle_reservation(&operations, ctx).await;
+            }
         }
     }
 
@@ -1763,6 +1767,19 @@ impl Engine {
     }
 
     pub async fn apply_usage(&self, operations: &[Op], ctx: Ctx<'_>) {
+        self.apply_ops(operations, ctx, None).await;
+    }
+
+    pub async fn settle_reservation(&self, operations: &[Op], ctx: Ctx<'_>) {
+        self.apply_ops(operations, ctx, self.batch(ctx)).await;
+    }
+
+    async fn apply_ops(
+        &self,
+        operations: &[Op],
+        ctx: Ctx<'_>,
+        guarded_batch: Option<&RequestRedis>,
+    ) {
         let plain: Vec<Increment> = operations
             .iter()
             .filter_map(|operation| match operation {
@@ -1779,7 +1796,7 @@ impl Engine {
             .collect();
         self.increment_with_ttl_preservation(&plain, ctx).await;
         if !guarded.is_empty() {
-            self.settle_guarded(&guarded).await;
+            self.settle_guarded(&guarded, guarded_batch).await;
         }
     }
 
@@ -1798,10 +1815,10 @@ impl Engine {
                 Op::Plain(_) => None,
             })
             .collect();
-        self.settle_guarded(&guarded).await;
+        self.settle_guarded(&guarded, None).await;
     }
 
-    async fn settle_guarded(&self, guarded: &[&GuardedOp]) {
+    async fn settle_guarded(&self, guarded: &[&GuardedOp], request: Option<&RequestRedis>) {
         let local: Vec<&GuardedOp> = guarded
             .iter()
             .copied()
@@ -1840,12 +1857,12 @@ impl Engine {
         join_all(
             remote
                 .into_iter()
-                .map(|operation| self.settle_remote_guarded(operation)),
+                .map(|operation| self.settle_remote_guarded(operation, request)),
         )
         .await;
     }
 
-    async fn settle_remote_guarded(&self, operation: &GuardedOp) {
+    async fn settle_remote_guarded(&self, operation: &GuardedOp, request: Option<&RequestRedis>) {
         let increment = &operation.increment;
         if self.store.has_redis() {
             let guarded = GuardedIncrement {
@@ -1854,6 +1871,18 @@ impl Engine {
                 amount: increment.amount,
                 ttl: increment.ttl,
             };
+            if let Some(request) = request
+                && self.store.guarded_increment_post_call(
+                    request,
+                    guarded.clone(),
+                    format!(
+                        "Window-guarded token adjustment failed for {}",
+                        python_counter(&increment.counter)
+                    ),
+                )
+            {
+                return;
+            }
             let outcome = match self.store.guarded_increment(RedisSend::Now, &guarded) {
                 Some(pending) => self
                     .run_with_call_tag("window_guarded_token_increment_script", pending)
