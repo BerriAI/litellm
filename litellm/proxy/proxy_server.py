@@ -214,6 +214,7 @@ from litellm.proxy.common_utils.token_count_settings import (
     cost_map_entry,
     resolve_token_count_settings,
 )
+from litellm.proxy.common_utils.token_count_strict_tools import azure_responses_billed_tool
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.model_runtime_pricing import (
@@ -17509,12 +17510,6 @@ def _serves_native_responses(
 _AZURE_PROVIDERS: Final = frozenset((litellm.LlmProviders.AZURE.value, litellm.LlmProviders.AZURE_AI.value))
 
 
-def _with_strict_by_default(tools: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    return tuple(
-        {**tool, "strict": True} if tool.get("type") == "function" and "strict" not in tool else tool for tool in tools
-    )
-
-
 def _system_message(system: object) -> ChatCompletionSystemMessage | None:
     if not isinstance(system, (str, list)) or not system:
         return None
@@ -18143,7 +18138,7 @@ async def _count_request_tokens(
     openai_model: Final = deployment_openai_model(deployment_view)
     template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
     tool_section: Final = chat_template_tool_section(template_model)
-    strict_by_default: Final = (
+    bills_tools_like_azure_responses: Final = (
         native_responses
         and _deployment_provider(deployment_view, request.model, responses_request) in _AZURE_PROVIDERS
         and tool_section is not None
@@ -18152,7 +18147,9 @@ async def _count_request_tokens(
     request_tools: Final = (
         None
         if count_tools is None
-        else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
+        else list(map(azure_responses_billed_tool, count_tools))
+        if bills_tools_like_azure_responses
+        else list(count_tools)
     )
     host_tool_choice: Final = None if "tool_choice" in dropped_tools else request.tool_choice
     sent_tool_choice: Final = (

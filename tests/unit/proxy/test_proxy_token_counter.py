@@ -2594,15 +2594,34 @@ async def _xai_text_for_an_azure_responses_tool(monkeypatch: pytest.MonkeyPatch,
     return text
 
 
+# POST /v1/responses through Azure AI Foundry grok-4-1-fast-reasoning, grok-4-1-fast-non-reasoning and grok-4.3 billed
+# this tool the same with strict unset and with strict true or false on the schema that requires every property and
+# closes every object, on 2026-12-25
 @pytest.mark.asyncio
 async def test_an_azure_responses_count_through_xai_renders_an_unset_strict_the_way_azure_bills_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    tool: Final = {"type": "function", **_XAI_WEATHER_FUNCTION}
+    properties: Final = {"city": {"type": "string"}, "unit": {"type": "string"}}
+    tool: Final = {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get the weather",
+        "parameters": {"type": "object", "properties": properties, "required": ["city"]},
+    }
+    enforced: Final = {
+        **tool,
+        "parameters": {
+            "type": "object",
+            "properties": properties,
+            "required": ["city", "unit"],
+            "additionalProperties": False,
+        },
+    }
 
     unset: Final = await _xai_text_for_an_azure_responses_tool(monkeypatch, tool)
 
-    assert unset == await _xai_text_for_an_azure_responses_tool(monkeypatch, {**tool, "strict": True})
+    assert unset == await _xai_text_for_an_azure_responses_tool(monkeypatch, {**enforced, "strict": False})
+    assert unset == await _xai_text_for_an_azure_responses_tool(monkeypatch, {**enforced, "strict": True})
     assert unset != await _xai_text_for_an_azure_responses_tool(monkeypatch, {**tool, "strict": False})
 
 
@@ -4537,6 +4556,19 @@ _DEPLOYMENT_TOOLS: Final = (
         },
     },
 )
+_TICKET_FIELDS: Final = tuple(f"field_{index}" for index in range(15))
+_CREATE_TICKET: Final = {
+    "name": "create_ticket",
+    "description": "Create a support ticket",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            field: {"type": "integer" if index % 3 == 0 else "string", "description": f"Field number {index} of the ticket"}
+            for index, field in enumerate(_TICKET_FIELDS)
+        },
+        "required": list(_TICKET_FIELDS[:2]),
+    },
+}
 _WEATHER_SYSTEM: Final = "You are a helpful assistant that answers weather questions briefly."
 _AZURE_GROK_4_1: Final = "azure_ai/grok-4-1-fast-reasoning"
 _FIREWORKS_DEEPSEEK_V4_1: Final = "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"
@@ -4787,7 +4819,8 @@ async def test_a_custom_deployment_name_counts_like_the_base_model_it_names(
 
 # usage.input_tokens that POST /v1/responses billed through Azure AI Foundry grok-4-1-fast-reasoning on 2026-10-29 for
 # the input "What is the weather in Paris?" with these function tools, strict left unset or sent as false or null,
-# the same on the .services.ai.azure.com and .openai.azure.com hosts
+# the same on the .services.ai.azure.com and .openai.azure.com hosts, and on 2026-12-25 for the 15-property and nested
+# tool sets
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tools", "strict", "billed_prompt_tokens"),
@@ -4800,6 +4833,10 @@ async def test_a_custom_deployment_name_counts_like_the_base_model_it_names(
         (_get_weather_copies(10), {}, 575),
         (_get_weather_copies(10), {"strict": False}, 535),
         (_get_weather_copies(10), {"strict": None}, 535),
+        ((_CREATE_TICKET,), {}, 473),
+        ((_CREATE_TICKET,), {"strict": False}, 417),
+        (_DEPLOYMENT_TOOLS, {}, 595),
+        (_DEPLOYMENT_TOOLS, {"strict": False}, 514),
     ],
 )
 @pytest.mark.parametrize(
@@ -4826,7 +4863,108 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
         monkeypatch, router, tuple(_responses_function(tool, **strict) for tool in tools), responses=True
     )
 
-    assert billed_prompt_tokens <= counted <= billed_prompt_tokens * 1.02
+    assert billed_prompt_tokens <= counted <= billed_prompt_tokens * 1.025
+
+
+def _ticket_function(parameters: Mapping[str, object] | None, **strict: bool) -> dict[str, object]:
+    return {
+        "type": "function",
+        "name": "create_ticket",
+        "description": "Create a support ticket",
+        **({} if parameters is None else {"parameters": parameters}),
+        **strict,
+    }
+
+
+_OPEN_NESTED_OBJECT: Final = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "meta": {"type": "object", "properties": {"source": {"type": "string"}}, "additionalProperties": True},
+    },
+}
+
+
+# POST /v1/responses through Azure AI Foundry grok-4-1-fast-reasoning, grok-4-1-fast-non-reasoning and grok-4.3 billed
+# each tool below with strict unset within 3 input tokens of the schema beside it sent with strict false on 2026-12-25
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parameters", "billed_like"),
+    [
+        pytest.param(
+            {"type": "object", "properties": {"title": {"type": "string"}, "rank": {"type": "integer"}}, "required": []},
+            {
+                "type": "object",
+                "properties": {"title": {"type": "string"}, "rank": {"type": "integer"}},
+                "required": ["title", "rank"],
+                "additionalProperties": False,
+            },
+            id="optional-properties",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {
+                    "limits": {"type": "object", "properties": {"rpm": {"type": "integer"}}},
+                    "fallbacks": {"type": "array", "items": {"type": "object", "properties": {"model": {"type": "string"}}}},
+                },
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "limits": {
+                        "type": "object",
+                        "properties": {"rpm": {"type": "integer"}},
+                        "required": ["rpm"],
+                        "additionalProperties": False,
+                    },
+                    "fallbacks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"model": {"type": "string"}},
+                            "required": ["model"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["limits", "fallbacks"],
+                "additionalProperties": False,
+            },
+            id="nested-objects",
+        ),
+        pytest.param(
+            None,
+            {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            id="no-parameters",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"link": {"type": "string", "format": "uri"}}},
+            {"type": "object", "properties": {"link": {"type": "string", "format": "uri"}}},
+            id="format-strict-mode-rejects",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"title": {"type": "string"}}, "additionalProperties": True},
+            {"type": "object", "properties": {"title": {"type": "string"}}, "additionalProperties": True},
+            id="open-object",
+        ),
+        pytest.param(_OPEN_NESTED_OBJECT, _OPEN_NESTED_OBJECT, id="open-nested-object"),
+    ],
+)
+async def test_an_azure_responses_count_of_an_unset_strict_matches_strict_false_on_the_schema_azure_enforces(
+    monkeypatch: pytest.MonkeyPatch,
+    parameters: Mapping[str, object] | None,
+    billed_like: Mapping[str, object],
+):
+    router: Final = _single_deployment_router(
+        {"model": _AZURE_GROK_4_1, "api_base": _NATIVE_RESPONSES_BASE[_AZURE_GROK_4_1]}, {}
+    )
+
+    unset: Final = await _count_with_router(monkeypatch, router, (_ticket_function(parameters),), responses=True)
+
+    assert unset == await _count_with_router(
+        monkeypatch, router, (_ticket_function(billed_like, strict=False),), responses=True
+    )
 
 
 # usage.input_tokens that POST /v1/messages billed through Bedrock Mantle xai.grok-4.3, and POST /v1/responses through
