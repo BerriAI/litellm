@@ -7944,3 +7944,22 @@ def test_drop_params_on_the_chat_route_drops_the_tool_and_any_tool_choice_naming
     )
     assert [tool["function"]["name"] for tool in request["tools"]] == ["bash"]
     assert request.get("tool_choice") == expected
+
+
+@pytest.mark.parametrize(("dropped", "rejects"), [pytest.param(["tools"], False), pytest.param(["tool_choice"], True)])
+def test_the_chat_route_answers_400_for_web_fetch_unless_additional_drop_params_drops_the_tools(
+    dropped: list[str], rejects: bool
+):
+    from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
+
+    def prepare() -> object:
+        return LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+            max_tokens=64,
+            messages=[{"role": "user", "content": "Fetch example.com."}],
+            model="azure/gpt-6.1-sol",
+            tools=[_CHAT_WEB_FETCH],
+            extra_kwargs={"custom_llm_provider": "azure", "additional_drop_params": dropped},
+        )
+
+    with pytest.raises(litellm.UnsupportedParamsError) if rejects else nullcontext():
+        prepare()

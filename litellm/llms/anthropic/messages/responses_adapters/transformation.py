@@ -1189,6 +1189,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         anthropic_request: AnthropicMessagesRequest,
         tools: list[AllAnthropicToolsValues],
         deferred_tools: DeferredToolsMode,
+        drops_tools: bool = False,
     ) -> _Translation:
         requested_servers: Final = _requested_mcp_servers(anthropic_request)
         mcp_servers: Final = tuple(_mcp_server_translation(server, tools) for server in requested_servers)
@@ -1201,7 +1202,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return _Translation(
             fields={**({"tools": list(responses_tools)} if responses_tools else {}), **max_tool_calls.fields},
             unsupported=(
-                *unsupported_typed_tools(tools),
+                *(() if drops_tools else unsupported_typed_tools(tools)),
                 *chain.from_iterable(_allowed_callers_unsupported(tool) for tool in tools),
                 *chain.from_iterable(server.unsupported for server in mcp_servers),
                 *_toolsets_naming_no_server(tools, requested_servers),
@@ -1426,6 +1427,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         deferred_tools: DeferredToolsMode = "drop",
         default_effort: str | None = None,
         unset_effort: str = ANTHROPIC_DEFAULT_EFFORT,
+        drops_tools: bool = False,
     ) -> dict[str, object]:
         """
         Translate a full Anthropic /v1/messages request dict to
@@ -1515,7 +1517,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         if "top_p" in anthropic_request:
             responses_kwargs["top_p"] = anthropic_request["top_p"]
 
-        tool_translation: Final = self._translate_tools(anthropic_request, request_tools, deferred_tools)
+        tool_translation: Final = self._translate_tools(anthropic_request, request_tools, deferred_tools, drops_tools)
         tool_choice: Final = anthropic_request.get("tool_choice")
         if tool_choice:
             requested_choice: Final = cast(AnthropicMessagesToolChoice, tool_choice)

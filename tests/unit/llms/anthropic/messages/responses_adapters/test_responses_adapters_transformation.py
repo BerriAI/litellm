@@ -3385,7 +3385,6 @@ TOOLS_WITHOUT_A_RESPONSES_EQUIVALENT: Final = [
     pytest.param({"type": "computer_toolset_20260801"}, id="computer-toolset"),
     pytest.param({"type": "browser_toolset_20260801"}, id="browser-toolset"),
     pytest.param({"type": "wait_20261101", "name": "wait"}, id="dated-type-without-a-schema"),
-    pytest.param({"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}, id="tool-search"),
 ]
 
 
@@ -3404,6 +3403,7 @@ def test_drop_params_drops_a_tool_the_responses_api_cannot_run_and_keeps_the_res
 @pytest.mark.parametrize(
     "tool",
     [
+        pytest.param({"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}, id="tool-search"),
         pytest.param({"type": "advisor_20260301", "name": "advisor"}, id="advisor"),
         pytest.param({"type": "web_search_20250305", "name": "web_search"}, id="web-search"),
     ],

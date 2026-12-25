@@ -5,7 +5,9 @@ from itertools import chain
 from typing import Final, TypeAlias
 
 _TYPED_TOOL: Final = re.compile(r"(?P<family>[a-z0-9_]+?)_(?P<version>\d{8})")
-_HANDLED_ON_THEIR_OWN_PATH: Final = frozenset({"web_search", "advisor"})
+_HANDLED_ON_THEIR_OWN_PATH: Final = frozenset(
+    {"web_search", "advisor", "tool_search_tool_regex", "tool_search_tool_bm25"}
+)
 _TEXT_EDITOR_INSERT_TEXT_SINCE: Final = "20250429"
 _COMPUTER_MODIFIERS_SINCE: Final = "20250124"
 _COMPUTER_ZOOM_SINCE: Final = "20251124"

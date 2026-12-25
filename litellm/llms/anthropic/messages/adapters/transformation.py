@@ -581,6 +581,7 @@ class AnthropicAdapter:
         drop_params: bool = True,
         translate_bare_output_effort: bool = False,
         default_effort: str | None = None,
+        drops_tools: bool = False,
     ) -> tuple[ChatCompletionRequest | None, dict[str, str]]:
         """
         Translate Anthropic request params to OpenAI format, returning tool name mapping.
@@ -626,6 +627,7 @@ class AnthropicAdapter:
             report_reasoning_drops=True,
             translate_bare_output_effort=translate_bare_output_effort,
             default_effort=default_effort,
+            drops_tools=drops_tools,
         )
 
         return translated_body, tool_name_mapping
@@ -1869,6 +1871,7 @@ class LiteLLMAnthropicMessagesAdapter:
         report_reasoning_drops: bool = False,
         translate_bare_output_effort: bool = False,
         default_effort: str | None = None,
+        drops_tools: bool = False,
     ) -> tuple[ChatCompletionRequest, dict[str, str]]:
         """
         This is used by the beta Anthropic Adapter, for translating anthropic `/v1/messages` requests to the openai format.
@@ -1907,7 +1910,7 @@ class LiteLLMAnthropicMessagesAdapter:
         )
         request_tools: Final = _request_tools(anthropic_message_request)
         unsupported_tools: Final = unsupported_typed_tools(request_tools) if typed_tools_as_functions else ()
-        if unsupported_tools and not drop_params:
+        if unsupported_tools and not drop_params and not drops_tools:
             raise _unsupported_typed_tools_error(anthropic_message_request["model"], unsupported_tools)
         tool_name_mapping = self._translate_tools_to_openai(
             anthropic_message_request=anthropic_message_request,

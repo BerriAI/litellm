@@ -805,6 +805,7 @@ def _build_responses_kwargs(
         deferred_tools=usable_deferred_tools_mode(
             forwarded_kwargs.get("model_info"), optional_str(forwarded_kwargs.get("custom_llm_provider"))
         ),
+        drops_tools="tools" in explicitly_dropped,
         default_effort=deployment_effort,
         unset_effort=unset_reasoning_effort(
             model,
