@@ -217,19 +217,22 @@ def test_cancel_request_names_the_cancel_and_the_read_around_it(config, api_key)
     }
 
 
-def test_cancel_request_sends_the_batch_id_exactly_as_given(config, api_key):
-    """The proxy checks who owns a batch by the id as the caller sent it, so the cancel must
-    address that same id at Gemini, never a rewritten one."""
-    req = config.transform_cancel_batch_request(batch_id="batches/la6", litellm_params={}, headers={})
-    assert req["cancel"]["url"] == "https://generativelanguage.googleapis.com/v1beta/batches/batches%2Fla6:cancel"
-    assert req["read"]["url"] == "https://generativelanguage.googleapis.com/v1beta/batches/batches%2Fla6"
+def test_cancel_request_refuses_a_gemini_resource_name_instead_of_rewriting_it(config, api_key):
+    """The proxy checks who owns a batch by the id as the caller sent it, so the cancel never
+    rewrites that id into another one; a `batches/` name gets a 400 naming the bare id."""
+    with pytest.raises(GeminiError) as excinfo:
+        config.transform_cancel_batch_request(batch_id="batches/la6", litellm_params={}, headers={})
+    assert excinfo.value.status_code == 400
+    assert "'la6'" in excinfo.value.message
 
 
-def test_cancel_request_auth_header_wins_over_a_caller_header_of_the_same_name(config, api_key):
+@pytest.mark.parametrize("caller_header", ["x-goog-api-key", "X-Goog-Api-Key", "X-GOOG-API-KEY"])
+def test_cancel_request_auth_header_wins_over_a_caller_header_of_the_same_name(config, api_key, caller_header):
     req = config.transform_cancel_batch_request(
-        batch_id="la6", litellm_params={}, headers={"x-goog-api-key": "AIza-caller"}
+        batch_id="la6", litellm_params={}, headers={caller_header: "AIza-caller", "X-Gateway-Token": "t"}
     )
-    assert req["cancel"]["headers"]["x-goog-api-key"] == api_key
+    assert req["cancel"]["headers"] == {"X-Gateway-Token": "t", "x-goog-api-key": api_key}
+    assert req["read"]["headers"] == {"X-Gateway-Token": "t", "x-goog-api-key": api_key}
 
 
 def test_cancel_request_prefers_litellm_params_api_key(config, api_key):

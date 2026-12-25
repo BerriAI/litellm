@@ -134,7 +134,10 @@ def _batch_http_request(
     return BatchHttpRequest(
         method=method,
         url=join_api_base(get_mistral_api_base(api_base if isinstance(api_base, str) else None), path),
-        headers=get_mistral_auth_headers(headers, api_key if isinstance(api_key, str) else None),
+        headers=get_mistral_auth_headers(
+            {name: value for name, value in headers.items() if name.lower() != "authorization"},
+            api_key if isinstance(api_key, str) else None,
+        ),
     )
 
 

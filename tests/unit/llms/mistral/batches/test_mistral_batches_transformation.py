@@ -280,9 +280,10 @@ def test_cancel_request_prefers_litellm_params_credentials(config, api_key):
     assert req["cancel"]["headers"]["Authorization"] == "Bearer sk-from-deployment"
 
 
-def test_cancel_request_sends_caller_headers_beside_its_own_auth(config, api_key):
+@pytest.mark.parametrize("caller_header", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_cancel_request_sends_caller_headers_beside_its_own_auth(config, api_key, caller_header):
     req = config.transform_cancel_batch_request(
-        batch_id="job-1", litellm_params={}, headers={"X-Gateway-Token": "t", "Authorization": "Bearer caller"}
+        batch_id="job-1", litellm_params={}, headers={"X-Gateway-Token": "t", caller_header: "Bearer caller"}
     )
     assert req["cancel"]["headers"] == {"X-Gateway-Token": "t", "Authorization": f"Bearer {api_key}"}
 

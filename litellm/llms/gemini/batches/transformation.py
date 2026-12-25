@@ -50,6 +50,7 @@ OpenAIBatchStatus: TypeAlias = Literal[
 GEMINI_BATCH_RESOURCE_PREFIX: Final = "batches/"
 _GEMINI_FILE_RESOURCE_PREFIX: Final = "files/"
 _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
+_API_KEY_HEADER: Final = "x-goog-api-key"
 _STATUS_MAP: Final[MappingProxyType[GeminiBatchState, OpenAIBatchStatus]] = MappingProxyType(
     {
         "BATCH_STATE_UNSPECIFIED": "validating",
@@ -198,7 +199,7 @@ def _auth_headers(headers: Mapping[str, str], api_key: str | None) -> dict[str, 
     resolved_api_key: Final = GeminiModelInfo.get_api_key(api_key)
     if not resolved_api_key:
         raise ValueError("GEMINI_API_KEY is required for Gemini batch operations")
-    return {**headers, "x-goog-api-key": resolved_api_key}
+    return {**headers, _API_KEY_HEADER: resolved_api_key}
 
 
 def _batch_request(
@@ -217,7 +218,10 @@ def _batch_request(
             GeminiModelInfo.get_api_base(api_base if isinstance(api_base, str) else None),
             f"v1beta/{GEMINI_BATCH_RESOURCE_PREFIX}{encoded_batch_id}{suffix}",
         ),
-        headers=_auth_headers(headers, api_key if isinstance(api_key, str) else None),
+        headers=_auth_headers(
+            {name: value for name, value in headers.items() if name.lower() != _API_KEY_HEADER},
+            api_key if isinstance(api_key, str) else None,
+        ),
     )
 
 
@@ -309,6 +313,13 @@ class GeminiBatchesConfig(BaseBatchesCancelConfig):
         litellm_params: Mapping[str, object],
         headers: Mapping[str, str],
     ) -> BatchCancelRequest:
+        if batch_id.startswith(GEMINI_BATCH_RESOURCE_PREFIX):
+            raise GeminiError(
+                status_code=400,
+                message=f"Pass the Gemini batch id without its '{GEMINI_BATCH_RESOURCE_PREFIX}' prefix, as LiteLLM "
+                f"returns it: '{batch_id.removeprefix(GEMINI_BATCH_RESOURCE_PREFIX)}'",
+                headers={},
+            )
         return BatchCancelRequest(
             cancel=_batch_request("POST", batch_id, ":cancel", litellm_params, headers),
             read=_batch_request("GET", batch_id, "", litellm_params, headers),
