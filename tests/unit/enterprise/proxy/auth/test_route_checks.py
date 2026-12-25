@@ -429,3 +429,18 @@ class TestEnterpriseRouteChecksAgentManagement:
             assert "LLM API routes are disabled for this instance." in str(
                 exc_info.value.detail
             )
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_inbound_live_call_controls_are_refused_when_llm_api_routes_are_disabled(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setenv("DISABLE_LLM_API_ENDPOINTS", "true")
+
+    with pytest.raises(HTTPException) as refused:
+        EnterpriseRouteChecks.should_call_route(f"/v1/live/sessions/live_abc/{action}")
+
+    assert refused.value.status_code == 403

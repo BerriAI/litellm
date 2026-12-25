@@ -142,18 +142,7 @@ _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
 _LIVE_SESSION_ROUTE_PREFIXES: Final = ("/live/sessions/", "/v1/live/sessions/")
 _UNBILLED_LIVE_SESSION_ACTIONS: Final = frozenset({"hangup", "reject", "refer", "content"})
 _INBOUND_LIVE_SESSION_ACTIONS: Final = frozenset({"accept", "reject"})
-_NATIVE_LIVE_SESSION_CONTROL_ROUTES: Final = frozenset(
-    {
-        "/live/sessions/{session_id}/hangup",
-        "/v1/live/sessions/{session_id}/hangup",
-        "/live/sessions/{session_id}/refer",
-        "/v1/live/sessions/{session_id}/refer",
-        "/live/sessions/{session_id}/fork",
-        "/v1/live/sessions/{session_id}/fork",
-        "/live/sessions/{session_id}/content",
-        "/v1/live/sessions/{session_id}/content",
-    }
-)
+_OWNER_BOUND_LIVE_SESSION_ACTIONS: Final = frozenset({"hangup", "refer", "fork", "content"})
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
@@ -202,9 +191,15 @@ def _served_by_configured_pass_through(route: str) -> bool:
 
 
 def _live_session_action(route: str) -> str | None:
-    """The Live control a route reaches, unless a configured pass-through outranks the built-in route for it."""
+    return _live_session_route_action(route)
+
+
+def _live_control_outranked_by_pass_through(route: str) -> bool:
+    """A configured pass-through serves this Live control path over HTTP, so an ordinary key gets the access it had
+    there before the built-in route existed. Budget and inference checks keep the built-in route's classification,
+    since the pass-through never serves the same path over a WebSocket."""
     action: Final = _live_session_route_action(route)
-    return None if action is None or _served_by_configured_pass_through(route) else action
+    return action is not None and _served_by_configured_pass_through(route)
 
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
@@ -443,7 +438,9 @@ class RouteChecks:
             user_role = user_obj.user_role or "unknown"
             user_id = user_obj.user_id or "unknown"
 
-        if _live_session_action(route) in _INBOUND_LIVE_SESSION_ACTIONS:
+        if _live_session_action(route) in _INBOUND_LIVE_SESSION_ACTIONS and not _live_control_outranked_by_pass_through(
+            route
+        ):
             raise ProxyException(
                 message=(
                     "Authentication Error, only a proxy admin or a key whose allowed_routes include "
@@ -493,7 +490,10 @@ class RouteChecks:
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
             )
-        elif RouteChecks.is_llm_api_route(route=route):
+        elif RouteChecks.is_llm_api_route(route=route) and not (
+            _live_session_route_action(route) in _OWNER_BOUND_LIVE_SESSION_ACTIONS
+            and _live_control_outranked_by_pass_through(route)
+        ):
             pass
         elif RouteChecks.is_info_route(route=route):
             # check if user allowed to call an info route
@@ -616,6 +616,10 @@ class RouteChecks:
         return _live_session_action(route) == "accept"
 
     @staticmethod
+    def is_live_session_inbound_route(route: str) -> bool:
+        return _live_session_action(route) in _INBOUND_LIVE_SESSION_ACTIONS
+
+    @staticmethod
     def is_unbilled_live_session_control(route: str) -> bool:
         return _live_session_action(route) in _UNBILLED_LIVE_SESSION_ACTIONS
 
@@ -672,16 +676,9 @@ class RouteChecks:
         if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
             return True
 
-        outranked_live_controls: Final[frozenset[str]] = (
-            _NATIVE_LIVE_SESSION_CONTROL_ROUTES
-            if _live_session_route_action(route) is not None and _served_by_configured_pass_through(route)
-            else frozenset()
-        )
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
         # Check for routes with placeholders or wildcard patterns
         for openai_route in LiteLLMRoutes.openai_routes.value:
-            if openai_route in outranked_live_controls:
-                continue
             # Replace placeholders with regex pattern
             # placeholders are written as "/threads/{thread_id}"
             if "{" in openai_route:

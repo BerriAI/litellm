@@ -5895,15 +5895,22 @@ def live_sessions_pass_through() -> Iterator[None]:
 def test_a_pass_through_configured_on_the_live_path_keeps_the_route_checks_its_subpaths_had(
     live_sessions_pass_through: None, action: str
 ) -> None:
-    from litellm.proxy.auth.auth_checks import route_skips_budget_checks
-
     ordinary: Final = UserAPIKeyAuth(token="ordinary", user_role=LitellmUserRoles.INTERNAL_USER)
-    covered: Final = f"/v1/live/sessions/live_abc/{action}"
 
     with pytest.raises(ProxyException, match="Only proxy admin can be used"):
-        _check_non_admin_route(covered, ordinary)
-    assert RouteChecks.is_llm_api_route(route=covered) is False
-    assert route_skips_budget_checks(covered) is False
+        _check_non_admin_route(f"/v1/live/sessions/live_abc/{action}", ordinary)
+
+
+@pytest.mark.parametrize("action", ["accept", "fork"])
+def test_a_pass_through_configured_on_the_live_path_leaves_billed_live_controls_their_budget_checks(
+    live_sessions_pass_through: None, action: str
+) -> None:
+    from litellm.proxy.auth.auth_checks import route_skips_budget_checks
+
+    billed: Final = f"/v1/live/sessions/live_abc/{action}"
+
+    assert RouteChecks.runs_inference_checks(route=billed) is True
+    assert route_skips_budget_checks(billed) is False
 
 
 def test_with_built_in_routes_first_the_live_controls_keep_their_own_route_checks(

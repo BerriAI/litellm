@@ -22,9 +22,12 @@ from litellm.proxy._types import LitellmUserRoles, ProxyErrorTypes, ProxyExcepti
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_live_websocket
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.realtime_endpoints.live_delegation import (
+    RecordedDelegation,
     authorize_live_delegation,
+    authorize_recorded_delegation,
     deployment_delegation,
     live_client_frame,
+    recorded_delegation,
     refuse_model_over_budget,
 )
 from litellm.proxy.realtime_endpoints.live_endpoints import (
@@ -64,6 +67,9 @@ attach_router: Final = APIRouter()
 _RAW_SESSION_ID: Final = re.compile(r"live_[A-Za-z0-9_-]+")
 _UNKNOWN_SESSION_DETAIL: Final = "Session not found"
 _UNKNOWN_SESSION_REASON: Final = "Unknown session"
+_FORK_MODEL_QUERY_MISMATCH: Final = (
+    "A fork runs on its source session's model, so the model query parameter must name that model or be left out"
+)
 _RAW_ID_NEEDS_MODEL: Final = "A raw session id needs the model query parameter"
 _INBOUND_CONTROL_GRANTS: Final = frozenset({"/live/sessions/*", "/v1/live/sessions/*"})
 _INBOUND_GRANT_NEEDED: Final = (
@@ -326,14 +332,31 @@ class StoredSessionRelay:
 
 
 def _stored_session_socket(
-    websocket: WebSocket, model: str, deployment_id: str, caller: UserAPIKeyAuth
+    websocket: WebSocket,
+    model: str,
+    deployment_id: str,
+    caller: UserAPIKeyAuth,
+    delegation: RecordedDelegation | None,
 ) -> _StoredSessionSocket:
     return _StoredSessionSocket(
         websocket,
         lambda session_id: _session_token(
-            _LiveSession(session_id=session_id, model=model, deployment_id=deployment_id), caller, stored=True
+            _LiveSession(session_id=session_id, model=model, deployment_id=deployment_id, delegation=delegation),
+            caller,
+            stored=True,
         ),
     )
+
+
+def _forked_delegation(overrides: Mapping[str, object], source: _LiveSession) -> RecordedDelegation | None:
+    return recorded_delegation(overrides) if "delegation" in overrides else source.delegation
+
+
+async def _authorize_inherited_delegation(
+    overrides: Mapping[str, object], source: _LiveSession, caller: UserAPIKeyAuth
+) -> None:
+    if "delegation" not in overrides and source.delegation is not None:
+        await authorize_recorded_delegation(source.delegation, caller)
 
 
 async def stored_session_relay(
@@ -359,7 +382,8 @@ async def stored_session_relay(
     if deployment_id is None:
         return None
     return StoredSessionRelay(
-        client=_stored_session_socket(websocket, group, deployment_id, caller), deployment_id=deployment_id
+        client=_stored_session_socket(websocket, group, deployment_id, caller, recorded_delegation(session)),
+        deployment_id=deployment_id,
     )
 
 
@@ -434,7 +458,12 @@ async def accept_live_session(
     )
     if not answer.is_success:
         return _provider_answer(answer, body)
-    accepted: Final = _LiveSession(session_id=session_id, model=model, deployment_id=deployment.deployment_id)
+    accepted: Final = _LiveSession(
+        session_id=session_id,
+        model=model,
+        deployment_id=deployment.deployment_id,
+        delegation=recorded_delegation(session),
+    )
     stored: Final = session.get("store") is True
     refusal: Final = await _refusal_unless_metered(
         accepted, deployment.upstream, user_api_key_dict, call_is_live=True, stored=stored
@@ -515,6 +544,9 @@ async def fork_live_session(
 ) -> Response:
     """Start a new session from a stored one over WebRTC. The answer carries a new session token and is metered."""
     target: Final = await _stored_target(session_id, user_api_key_dict)
+    named_model: Final = request.query_params.get("model")
+    if named_model is not None and named_model != target.session.model:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=_FORK_MODEL_QUERY_MISMATCH)
     await refuse_model_over_budget(target.session.model, user_api_key_dict, refusal="this session cannot be forked")
     body: Final = await _optional_json_body(request) or {}
     transport: Final = as_str_mapping(body.get("transport"))
@@ -522,6 +554,7 @@ async def fork_live_session(
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="transport must be an object")
     overrides: Final = _fork_overrides(body, target.session.model)
     await authorize_live_delegation(overrides, user_api_key_dict)
+    await _authorize_inherited_delegation(overrides, target.session, user_api_key_dict)
     await _unguarded_routing_data(request, user_api_key_dict, target.session.model)
     provider_overrides: Final = deployment_delegation(overrides, target.deployment.litellm_params, user_api_key_dict)
     forwarded: Final = {**body, "session": provider_overrides} if "session" in body else body
@@ -533,7 +566,10 @@ async def fork_live_session(
         return _provider_answer(answer, body)
     created, created_session, forked_id = created_parts
     forked: Final = _LiveSession(
-        session_id=forked_id, model=target.session.model, deployment_id=target.session.deployment_id
+        session_id=forked_id,
+        model=target.session.model,
+        deployment_id=target.session.deployment_id,
+        delegation=_forked_delegation(overrides, target.session),
     )
     store_override: Final = overrides.get("store")
     stored: Final = store_override if isinstance(store_override, bool) else target.stored
@@ -636,11 +672,18 @@ async def fork_live_session_socket(
         await _release_realtime_max_parallel_slot(upgrade_auth)
         raise
     overrides: Final = as_str_mapping(session_start.get("session")) or {}
+    try:
+        await _authorize_inherited_delegation(overrides, source, session_auth)
+    except (ProxyException, HTTPException):
+        await _reject_realtime_session(websocket, upgrade_auth, code=1008, reason="Session not allowed")
+        return
     store_override: Final = overrides.get("store")
     source_stored: Final = owned is not None and owned.retained_until is not None
     stored: Final = store_override if isinstance(store_override, bool) else source_stored
     await _route_realtime_websocket_session(
-        _stored_session_socket(websocket, model, source.deployment_id, session_auth)  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
+        _stored_session_socket(  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
+            websocket, model, source.deployment_id, session_auth, _forked_delegation(overrides, source)
+        )
         if stored
         else websocket,
         session_auth,
