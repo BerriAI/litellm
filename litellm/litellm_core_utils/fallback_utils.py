@@ -189,12 +189,6 @@ def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
     )
 
 
-def _all_attempts_failed(last_error: Exception) -> Exception:
-    return Exception(
-        f"{last_error}. All fallback attempts failed. Enable verbose logging with `litellm.set_verbose=True` for details."
-    )
-
-
 def _top_level_fallbacks(plan: _FallbackPlan) -> FallbackChain:
     try:
         return _FALLBACK_CHAIN.validate_python(plan.top_level_fallbacks or ())
@@ -244,7 +238,7 @@ async def async_completion_with_fallbacks(**kwargs: object) -> object:
             except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
                 verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
                 last_error = fallback_error
-        raise _all_attempts_failed(last_error) from last_error
+        raise last_error
 
 
 def _is_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str) -> bool:
@@ -296,4 +290,4 @@ def completion_with_fallbacks(**kwargs: object) -> object:
             except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
                 verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
                 last_error = fallback_error
-        raise _all_attempts_failed(last_error) from last_error
+        raise last_error

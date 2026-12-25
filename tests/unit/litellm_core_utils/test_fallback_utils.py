@@ -236,24 +236,20 @@ def test_completion_with_fallbacks_ignores_a_malformed_top_level_fallbacks_value
 
 @pytest.mark.asyncio
 async def test_async_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
-    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+    with pytest.raises(litellm.InternalServerError, match="forced failure"):
         await async_completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
-
-    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
 
 
 def test_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
-    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+    with pytest.raises(litellm.InternalServerError, match="forced failure"):
         completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
-
-    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
 
 
 def test_completion_with_fallbacks_keeps_a_malformed_top_level_fallbacks_value_out_of_the_logs(
     caplog: pytest.LogCaptureFixture,
 ):
     provider_key: Final = "-".join(("malformed", "fallbacks", "provider", "key"))
-    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(Exception, match="All fallback attempts failed"):
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(litellm.InternalServerError):
         completion_with_fallbacks(
             **_failing_primary_request(), fallbacks={"model": "openai/backup-llm", "api_key": provider_key}
         )
@@ -350,7 +346,7 @@ async def test_acompletion_fallbacks_bad_models(respx_mock: respx.MockRouter, mo
         )
     )
 
-    with pytest.raises(Exception, match=r"fallback unavailable\. All fallback attempts failed"):
+    with pytest.raises(litellm.NotFoundError, match="fallback unavailable"):
         await python_acompletion(
             model="openai/first",
             messages=[{"role": "user", "content": "hello"}],
@@ -594,10 +590,22 @@ def test_litellm_num_retries_is_spent_once_on_each_model_when_every_model_fails(
 ) -> None:
     route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=500)
 
-    with pytest.raises(Exception, match="All fallback attempts failed"):
+    with pytest.raises(litellm.InternalServerError):
         _completion_falling_back_to_second(sync=sync)
 
     assert _models_requested(route) == ("first", "first", "first", "second", "second", "second")
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_completion_with_fallbacks_raises_the_last_models_own_error_when_every_model_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    _ = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=400)
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        _completion_falling_back_to_second(sync=sync)
+
+    assert (raised.value.status_code, raised.value.llm_provider) == (400, "openai")
 
 
 @pytest.mark.parametrize("sync", [True, False])
@@ -615,7 +623,7 @@ def test_litellm_num_retries_is_spent_once_when_a_responses_call_sent_as_chat_fa
         "max_retries": 0,
     }
 
-    with pytest.raises(litellm.APIConnectionError, match="All fallback attempts failed"):
+    with pytest.raises(litellm.InternalServerError):
         _ = litellm.responses(**request) if sync else asyncio.run(litellm.aresponses(**request))
 
     assert _models_requested(route) == ("first", "second") * 3, (
@@ -681,7 +689,7 @@ def test_completion_fallbacks_name_the_last_error_when_every_model_fails(
         side_effect=(_model_unavailable(), httpx.Response(404, json=fallback_unavailable))
     )
 
-    with pytest.raises(Exception, match=r"fallback unavailable\. All fallback attempts failed"):
+    with pytest.raises(litellm.NotFoundError, match="fallback unavailable"):
         python_completion(
             model="openai/first",
             messages=[{"role": "user", "content": "hello"}],

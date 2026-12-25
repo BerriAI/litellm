@@ -1328,7 +1328,7 @@ async def test_route_a2a_agent_call_no_fallback_answered_stays_on_the_agents_fai
 
     with (
         patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry", _registry_with(agent)),
-        pytest.raises(Exception, match="All fallback attempts failed"),
+        pytest.raises(litellm.BadRequestError, match="fallback refused"),
     ):
         await (await route_a2a_agent_request(data=data, route_type="acompletion"))
 
