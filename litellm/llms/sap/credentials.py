@@ -213,15 +213,17 @@ def resolve_credentials(sources: list[Source]) -> dict[str, str]:
     raise ValueError("No credentials found in any source")
 
 
+_RESOURCE_GROUP: Final = CredentialsValue("resource_group", default="default")
+
+
 def resolve_resource_group(sources: list[Source]) -> str | None:
     """Find resource_group from the first source that defines it."""
-    rg_cred: Final = CredentialsValue("resource_group", default="default")
     for source in sources:
-        value = source.get(rg_cred)
+        value = source.get(_RESOURCE_GROUP)
         if value is not None:
             verbose_logger.debug("Resolved GEN AI Hub resource_group from source %s", source.name)
             return value
-    return rg_cred.default
+    return _RESOURCE_GROUP.default
 
 
 def _parse_service_key_once(
@@ -260,10 +262,28 @@ def _resolve_credential_from_service_key(service_key: object, cv: CredentialsVal
 _HOST_FILE_CREDENTIALS: Final = frozenset({"cert_file_path", "key_file_path"})
 
 
+def _json_string_contents(value: str) -> str:
+    if not value.lstrip().startswith('"'):
+        return value
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(value))
+    except (ValueError, RecursionError):
+        return value
+    return decoded if isinstance(decoded, str) else value
+
+
 def _call_service_key(service_key: str | Mapping[str, object] | None) -> Mapping[str, object] | None:
     if isinstance(service_key, str):
-        return loads_json_object(service_key)
+        return loads_json_object(_json_string_contents(service_key))
     return as_str_mapping(service_key)
+
+
+def _only_picks_a_resource_group(kwargs_source: Source, service_key_source: Source) -> bool:
+    return (
+        service_key_source.get(_RESOURCE_GROUP) is not None
+        and not extract_credentials(kwargs_source)
+        and not extract_credentials(service_key_source)
+    )
 
 
 def _reject_unusable_call_service_key(kwargs_source: Source, service_key_source: Source) -> None:
@@ -301,8 +321,9 @@ def fetch_credentials(
     Important:
       - Credentials are extracted from the FIRST source that provides any credential value.
       - Values are NOT merged per key across sources. Except resource_group, which is merged.
-      - A service_key argument that is a JSON object is the call's own key: credentials then come only from kwargs
-        and that key. Any other service_key argument is ignored, like no key at all.
+      - A service_key argument that is a JSON object, or a JSON string holding one, is the call's own key:
+        credentials then come only from kwargs and that key. A key that sets only resource_group picks the group
+        and leaves the credentials to the other sources. Any other service_key argument is ignored, like no key.
 
     Warning:
       - This function does NOT validate the returned credentials just parsed it from the sources.
@@ -346,9 +367,12 @@ def fetch_credentials(
         ),
     ]
 
-    if call_service_key is not None:
+    call_key_is_the_credential: Final = call_service_key is not None and not _only_picks_a_resource_group(
+        kwargs_source, service_key_source
+    )
+    if call_key_is_the_credential:
         _reject_unusable_call_service_key(kwargs_source, service_key_source)
-    credential_sources: Final = sources if call_service_key is None else [kwargs_source, service_key_source]
+    credential_sources: Final = [kwargs_source, service_key_source] if call_key_is_the_credential else sources
     credentials: Final = resolve_credentials(credential_sources)
 
     resource_group: Final = resolve_resource_group(sources)

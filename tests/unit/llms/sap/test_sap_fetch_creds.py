@@ -539,8 +539,8 @@ def _use_host_sap_credentials(source: str, monkeypatch: pytest.MonkeyPatch, tmp_
 @pytest.mark.parametrize("source", _HOST_SAP_SOURCES)
 @pytest.mark.parametrize(
     "call_service_key",
-    [json.dumps({"unrelated": "field"}), "{}", {"unrelated": "field"}],
-    ids=["no-known-fields", "empty-object", "mapping-without-credentials"],
+    [json.dumps({"unrelated": "field"}), "{}", {"unrelated": "field"}, json.dumps(json.dumps({"unrelated": "field"}))],
+    ids=["no-known-fields", "empty-object", "mapping-without-credentials", "no-known-fields-encoded-twice"],
 )
 def test_a_call_service_key_object_without_credentials_is_refused_instead_of_using_the_hosts(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str | Mapping[str, object]
@@ -565,6 +565,26 @@ def test_a_call_without_a_service_key_object_uses_the_hosts_credentials(
     creds: Final = sap_credentials.fetch_credentials(service_key=call_service_key)
 
     assert (creds["client_id"], creds["client_secret"]) == ("host-client-id", "host-client-secret")
+
+
+@pytest.mark.parametrize("source", ("aicore_env", "config_file", "vcap_services"))
+@pytest.mark.parametrize(
+    "call_service_key",
+    [
+        json.dumps({"resource_group": "team-a"}),
+        {"resource_group": "team-a"},
+        json.dumps(json.dumps({"resource_group": "team-a"})),
+    ],
+    ids=["json", "mapping", "json-encoded-twice"],
+)
+def test_a_call_service_key_with_only_a_resource_group_picks_the_group_for_the_hosts_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str | Mapping[str, object]
+) -> None:
+    _use_host_sap_credentials(source, monkeypatch, tmp_path)
+
+    creds: Final = sap_credentials.fetch_credentials(service_key=call_service_key)
+
+    assert (creds["client_id"], creds["resource_group"]) == ("host-client-id", "team-a")
 
 
 @pytest.mark.parametrize("file_fields", [("cert_file_path",), ("key_file_path",), ("cert_file_path", "key_file_path")])
@@ -648,7 +668,7 @@ _SAP_CALLS: Final = {
 
 
 @pytest.mark.parametrize(("call", "path", "body"), _SAP_CALLS.values(), ids=_SAP_CALLS.keys())
-@pytest.mark.parametrize("call_sends", ["own_key", "no_key", "blank_key", "placeholder_key"])
+@pytest.mark.parametrize("call_sends", ["own_key", "own_key_encoded_twice", "no_key", "blank_key", "placeholder_key"])
 def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
     respx_mock: respx.MockRouter,
     aicore: MockAICore,
@@ -664,6 +684,7 @@ def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
     caller_route: Final = respx_mock.post(f"{caller.deployment_url}/{path}").respond(json=dict(body))
     api_key: Final = {
         "own_key": caller_service_key,
+        "own_key_encoded_twice": json.dumps(caller_service_key),
         "no_key": None,
         "blank_key": "",
         "placeholder_key": "placeholder-api-key",
@@ -672,7 +693,7 @@ def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
     call(api_key)
 
     used_route, expected_authorization = (
-        (caller_route, "Bearer caller-token") if call_sends == "own_key" else (host_route, "Bearer host-token")
+        (caller_route, "Bearer caller-token") if call_sends.startswith("own_key") else (host_route, "Bearer host-token")
     )
     assert used_route.calls.last.request.headers["Authorization"] == expected_authorization
     assert (host_route.call_count + caller_route.call_count) == 1
