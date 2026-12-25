@@ -3415,7 +3415,6 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
                 "default_internal_user_params": {"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]}
             }
         },
-        {"litellm_settings": {"default_internal_user_params": "banana"}},
     ],
     ids=[
         "responses-ttl",
@@ -3426,7 +3425,6 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         "router-settings-not-a-mapping",
         "default-user-budget-duration",
         "default-user-budget-window",
-        "default-user-params-not-an-object",
     ],
 )
 async def test_bucket_config_reload_refuses_an_upload_with_a_bad_setting_before_changing_anything(
@@ -5726,6 +5724,25 @@ def test_a_db_stored_default_user_budget_that_user_new_refuses_applies_as_before
         proxy_config._prepared_db_settings_values("litellm_settings", stored_row)
     )
     assert litellm.default_internal_user_params == stored_value
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_applies_model_changes_beside_a_default_user_params_that_is_not_an_object(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {**_LUNA_V2, "litellm_settings": {"default_internal_user_params": "banana"}}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert _model_names(router) == {"luna-fast", "luna-new"}
+    assert not _reload_warnings(caplog, "keeping the last good config")
+    assert any(
+        record.getMessage().endswith("default_internal_user_params: Input should be an object")
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio

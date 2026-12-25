@@ -6238,11 +6238,6 @@ def _as_settings_mapping(value: object) -> Mapping[str, SettingsJsonValue]:
     return _SETTINGS_MAPPING.validate_python(value)
 
 
-def _default_user_budget_settings_error(settings: Mapping[str, object]) -> str | None:
-    default_user_params: Final = settings.get("default_internal_user_params")
-    return None if default_user_params is None else default_internal_user_params_error(default_user_params)
-
-
 _SSO_ENVIRONMENT_VARIABLES: Final = frozenset(SSO_FIELD_ENV_VARS.values())
 _ENVIRONMENT_VALUES: Final = TypeAdapter(Mapping[str, str])
 
@@ -6602,7 +6597,7 @@ class ProxyConfig:
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
-        self._db_default_user_params_refusal_logged: str | None = None
+        self._default_user_params_refusal_logged: str | None = None
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
         self._jwt_auth_turned_off: bool = False
@@ -9653,20 +9648,20 @@ class ProxyConfig:
             _apply_background_response_settings(self.litellm_settings.get("responses", {}))
         for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES:
             if key in db_values and (value := self.litellm_settings.get(key)) is not None:
-                self._log_refused_db_default_user_params(key, value)
+                self._log_refused_default_user_params(key, value)
                 setattr(litellm, key, value)
 
-    def _log_refused_db_default_user_params(self, key: str, value: object) -> None:
+    def _log_refused_default_user_params(self, key: str, value: object) -> None:
         if key != "default_internal_user_params" or value is None:
             return
         budget_error: Final = default_internal_user_params_error(value)
-        if budget_error is not None and budget_error != self._db_default_user_params_refusal_logged:
+        if budget_error is not None and budget_error != self._default_user_params_refusal_logged:
             verbose_proxy_logger.error(
-                "The litellm_settings.default_internal_user_params saved in the DB has a value /user/new refuses. It "
-                "still applies as it did before this check existed, so save a valid value with /config/update: %s",
+                "litellm_settings.default_internal_user_params has a value /user/new refuses. It still applies as it "
+                "did before this check existed, so fix it in the config file or with /config/update: %s",
                 budget_error,
             )
-        self._db_default_user_params_refusal_logged = budget_error
+        self._default_user_params_refusal_logged = budget_error
 
     def _should_load_db_object(self, object_type: str | SupportedDBObjectType) -> bool:
         return should_load_db_object(object_type=object_type)
@@ -9943,7 +9938,10 @@ class ProxyConfig:
         self, content: Mapping[str, object], settings: Mapping[Section, Mapping[str, SettingsJsonValue]]
     ) -> None:
         _ = _background_response_settings(settings["litellm_settings"].get("responses", {}))
-        if (budget_error := _default_user_budget_settings_error(settings["litellm_settings"])) is not None:
+        default_user_params: Final = settings["litellm_settings"].get("default_internal_user_params")
+        if isinstance(default_user_params, Mapping) and (
+            budget_error := default_internal_user_params_error(default_user_params)
+        ):
             raise ValueError(budget_error)
         trial_router: Final = Router()
         try:
@@ -10266,7 +10264,7 @@ class ProxyConfig:
             }
         )
         for key, value in applied.items():
-            self._log_refused_db_default_user_params(key, value)
+            self._log_refused_default_user_params(key, value)
             setattr(litellm, key, value)
 
     def _reload_router_settings(self, upload: _BucketConfigUpload, llm_router: Router) -> None:
@@ -23024,7 +23022,10 @@ async def update_config(
                 config_info.litellm_settings if config_info.litellm_settings is not None else {}
             )
         )
-        if (budget_error := _default_user_budget_settings_error(raw_litellm_settings)) is not None:
+        default_user_params: Final = raw_litellm_settings.get("default_internal_user_params")
+        if default_user_params is not None and (
+            budget_error := default_internal_user_params_error(default_user_params)
+        ):
             raise HTTPException(status_code=400, detail={"error": budget_error})
         incoming_success_callback: Final = raw_litellm_settings.get("success_callback")
         updated_litellm_settings: Final[Mapping[str, JsonValue]] = _CONFIG_SECTION_VALUES.validate_python(
