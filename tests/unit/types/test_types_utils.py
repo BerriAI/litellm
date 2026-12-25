@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Final, Protocol, cast
 
@@ -120,21 +121,31 @@ def test_text_completion_response_hidden_params_setter_preserves_identity() -> N
             [(0, "Hi", None), (1, "Hey", "stop")],
         ),
         ([CompletionChoice(index=2, text="Hello", finish_reason="length")], [(2, "Hello", "length")]),
-        ([StreamingChoices(index=2, delta=Delta(content="Hello"), finish_reason="length")], [(2, None, "length")]),
+        ((TextChoices(index=2, text="Hello", finish_reason="length"),), [(2, "Hello", "length")]),
         ([], []),
         (None, [(0, None, None)]),
     ),
-    ids=("instance", "dict", "several", "openai_choice", "chat_choice", "empty", "omitted"),
+    ids=("instance", "dict", "several", "openai_choice", "tuple", "empty", "omitted"),
 )
 def test_text_completion_response_keeps_supplied_choices(
     stream: bool,
-    supplied: list[TextChoices | CompletionChoice | StreamingChoices | dict[str, object]] | None,
+    supplied: Sequence[TextChoices | CompletionChoice | dict[str, object]] | None,
     expected: list[tuple[int, str | None, str | None]],
 ) -> None:
     response: Final = TextCompletionResponse(model="model", choices=supplied, stream=stream)
 
     assert [(choice.index, choice.text, choice.finish_reason) for choice in response.choices] == expected
     assert response.object == ("text_completion.chunk" if stream else "text_completion")
+
+
+@pytest.mark.parametrize("as_dict", (False, True))
+def test_text_completion_chunk_from_chat_choices_has_one_blank_text_choice(as_dict: bool) -> None:
+    chat_choice: Final = StreamingChoices(index=2, delta=Delta(content="Hello"), finish_reason="length")
+    supplied: Final = chat_choice.model_dump() if as_dict else chat_choice
+
+    response: Final = TextCompletionResponse(model="model", choices=[supplied], stream=True)
+
+    assert [choice.model_dump(exclude_none=True) for choice in response.choices] == [{"index": 0}]
 
 
 def test_image_response_hidden_params_setter_preserves_identity() -> None:

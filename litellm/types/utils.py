@@ -25,6 +25,7 @@ from openai.types.audio.transcription_create_params import (
 )
 from openai.types.batch_usage import BatchUsage, InputTokensDetails, OutputTokensDetails
 from openai.types.chat.chat_completion import ChatCompletion as ChatCompletion
+from openai.types.completion_choice import CompletionChoice
 from openai.types.completion_usage import (
     CompletionTokensDetails,
     CompletionUsage,
@@ -2726,17 +2727,14 @@ class TextChoices(OpenAIObject):
             return self.dict()
 
 
-def _as_text_choice(choice: object) -> TextChoices | None:
+def _as_text_choice(choice: object, stream: bool) -> TextChoices | None:
     if isinstance(choice, TextChoices):
         return choice
-    if isinstance(choice, dict):
+    if isinstance(choice, CompletionChoice):
+        return TextChoices(**choice.model_dump())
+    if isinstance(choice, dict) and not (stream and "delta" in choice):
         return TextChoices(**choice)
-    if not isinstance(choice, BaseModel):
-        return None
-    fields: Final = choice.model_dump()
-    if "text" in fields:
-        return TextChoices(**fields)
-    return TextChoices(index=fields.get("index", 0), finish_reason=fields.get("finish_reason"))
+    return TextChoices() if stream else None
 
 
 class TextCompletionResponse(OpenAIObject):
@@ -2787,13 +2785,11 @@ class TextCompletionResponse(OpenAIObject):
         object=None,
         **params,
     ) -> None:
-        object = "text_completion.chunk" if stream else "text_completion"
-        if choices is not None and isinstance(choices, list):
-            choices = [_as_text_choice(choice) for choice in choices]
-        else:
-            choices = [TextChoices()]
-        if object is not None:
-            object = object
+        text_choices: Final = (
+            [_as_text_choice(choice, stream) for choice in choices]
+            if isinstance(choices, list | tuple)
+            else [TextChoices()]
+        )
         if id is None:
             id = generate_id()
         else:
@@ -2811,10 +2807,10 @@ class TextCompletionResponse(OpenAIObject):
 
         super().__init__(
             id=id,
-            object=object,
+            object="text_completion.chunk" if stream else "text_completion",
             created=created,
             model=model,
-            choices=choices,
+            choices=text_choices,
             usage=usage,
             **params,
         )
