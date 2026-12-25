@@ -3703,6 +3703,68 @@ async def test_any_blocked_url_among_several_bodies_rejects_them_all() -> None:
     assert "base_url='http://10.0.0.1/v1'" in str(rejection.value)
 
 
+_PINNED_LOOPBACK: Final = "http://127.0.0.1:8080/v1"
+
+
+def _byok_router(*deployment_opt_ins: list[object]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "byok-group",
+                "litellm_params": {"model": "openai/gpt-4o", "configurable_clientside_auth_params": opt_ins},
+            }
+            for opt_ins in deployment_opt_ins
+        ]
+    )
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+@pytest.mark.parametrize(
+    ("body", "route"),
+    [
+        ({"model": "byok-group", "api_base": _PINNED_LOOPBACK}, None),
+        ({"model": "byok-group", "extra_body": {"api_base": _PINNED_LOOPBACK}}, None),
+        ({"model": "gpt-4", "fallbacks": [{"model": "byok-group", "api_base": _PINNED_LOOPBACK}]}, None),
+        ({"api_base": _PINNED_LOOPBACK}, "/openai/deployments/byok-group/chat/completions"),
+    ],
+)
+async def test_an_api_base_every_deployment_regex_of_its_model_admits_is_not_checked(
+    body: dict[str, object], route: str | None
+) -> None:
+    router: Final = _byok_router([{"api_base": r"^http://127\.0\.0\.1:8080/v1$"}])
+    assert await validate_client_destination_urls(body, llm_router=router, route=route) == ()
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+@pytest.mark.parametrize(
+    "deployment_opt_ins",
+    [
+        (["api_base"],),
+        ([{"api_base": r"^http://10\.0\.0\.1/v1$"}],),
+        ([{"api_base": r"^http://127\.0\.0\.1:8080/v1$"}], ["api_base"]),
+    ],
+)
+async def test_an_api_base_some_deployment_does_not_pin_by_regex_is_checked(
+    deployment_opt_ins: tuple[list[object], ...],
+) -> None:
+    with pytest.raises(ValueError, match="is rejected by the SSRF guard"):
+        await validate_client_destination_urls(
+            {"model": "byok-group", "api_base": _PINNED_LOOPBACK}, llm_router=_byok_router(*deployment_opt_ins)
+        )
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+async def test_a_user_config_deployment_never_borrows_a_proxy_deployment_regex() -> None:
+    body: Final = {
+        "model": "byok-group",
+        "user_config": {"model_list": [{"model_name": "byok-group", "litellm_params": _deployment(_PINNED_LOOPBACK)}]},
+    }
+    with pytest.raises(ValueError, match="is rejected by the SSRF guard"):
+        await validate_client_destination_urls(
+            body, llm_router=_byok_router([{"api_base": r"^http://127\.0\.0\.1:8080/v1$"}])
+        )
+
+
 class TestGetDynamicLitellmParamsClearsAdminConfigOnBaseOverride:
     """
     When the caller redirects ``api_base`` / ``base_url`` to their own

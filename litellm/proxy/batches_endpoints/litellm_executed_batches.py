@@ -466,7 +466,12 @@ class LiteLLMExecutedBatchRunner:
         if isinstance(parsed, InvalidBatchInput):
             raise batch_error(400, f"Invalid batch input file: {parsed.describe()}")
         try:
-            await validate_client_destination_urls(*(line.body for line in parsed))
+            await validate_client_destination_urls(
+                *(line.body for line in parsed),
+                llm_router=self.llm_router,
+                model=model,
+                team_id=user_api_key_dict.team_id,
+            )
         except ValueError as e:
             raise batch_error(400, f"Invalid batch input file: {e}")
         llm_batch_id: Final = f"{LITELLM_EXECUTED_BATCH_ID_PREFIX}{uuid_module.uuid4().hex}"
