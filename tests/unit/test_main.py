@@ -10332,6 +10332,57 @@ async def test_a_litellm_agent_model_name_sent_to_a_named_provider_keeps_its_pre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_a_prompt_template_for_a_named_provider_keeps_the_full_litellm_agent_model_name(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    gateway_route: Final = respx_mock.post("https://gateway.test/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/support-bot",
+        messages=[SKY_QUESTION],
+        custom_llm_provider="litellm_proxy",
+        api_base="https://gateway.test/v1",
+        api_key="gateway-key",
+        prompt_id="one-word",
+        callbacks=[_SyncOnlyPromptManager()],
+    )
+
+    assert [json.loads(call.request.content) for call in gateway_route.calls] == [
+        {"model": "litellm_agent/support-bot", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_prompt_caching_for_a_named_provider_keeps_the_full_litellm_agent_model_name(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    anthropic_route: Final = respx_mock.post("https://gateway.test/v1/messages").respond(
+        200, json=dict(_ANTHROPIC_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/support-bot",
+        messages=[{"role": "system", "content": "You answer in colors. " * 400}, SKY_QUESTION],
+        custom_llm_provider="anthropic",
+        api_base="https://gateway.test",
+        api_key="gateway-key",
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+    )
+
+    sent: Final = [json.loads(call.request.content) for call in anthropic_route.calls]
+    assert [body["model"] for body in sent] == ["litellm_agent/support-bot"]
+    assert sent[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.asyncio
 async def test_a_router_reaches_the_provider_behind_an_agent_group_of_several_deployments_and_through_a_fallback(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -451,8 +451,16 @@ async def test_a_model_list_name_with_the_agent_prefix_calls_its_own_deployment(
 
 
 @pytest.mark.parametrize("acompletion", [False, True])
+@pytest.mark.parametrize(
+    "caching_params",
+    [{}, {"cache_control_injection_points": [{"location": "message", "role": "system"}]}],
+    ids=["plain", "with prompt caching"],
+)
 async def test_a_model_list_deployment_with_its_own_provider_sends_the_agent_name_whole(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    acompletion: bool,
+    caching_params: Mapping[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     gateway_route: Final = respx_mock.post("https://gateway.test/v1/chat/completions").mock(
@@ -463,7 +471,8 @@ async def test_a_model_list_deployment_with_its_own_provider_sends_the_agent_nam
         acompletion,
         {
             "model": "support",
-            "messages": [{"role": "user", "content": "hi"}],
+            "messages": [{"role": "system", "content": "Answer briefly."}, {"role": "user", "content": "hi"}],
+            **caching_params,
             "model_list": [
                 {
                     "model_name": "support",

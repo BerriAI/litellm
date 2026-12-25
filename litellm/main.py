@@ -928,6 +928,7 @@ async def acompletion(
             prompt_id=prompt_id,
             dynamic_callback_params=litellm_logging_obj.standard_callback_dynamic_params,
             template_applied=prompt_template_applied(caller_kwargs),
+            custom_llm_provider=caller_kwargs.get("custom_llm_provider"),
         )
         if isinstance(litellm_logging_obj, LiteLLMLoggingObj)
         and not each_fallback_applies_its_own_prompt

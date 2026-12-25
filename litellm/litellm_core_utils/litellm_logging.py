@@ -359,6 +359,7 @@ from ..integrations.langfuse.langfuse_handler import LangFuseHandler
 from ..integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
 from ..integrations.langsmith import LangsmithLogger
 from ..integrations.litellm_agent import LiteLLMAgentModelResolver
+from ..integrations.litellm_agent.litellm_agent_model_resolver import routes_behind_the_agent_prefix
 from ..integrations.literal_ai import LiteralAILogger
 from ..integrations.logfire_logger import LogfireLevel, LogfireLogger
 from ..integrations.lunary import LunaryLogger
@@ -844,6 +845,12 @@ def _provider_response_id(source: object) -> str | None:
     mapping: Final = as_str_mapping(source)
     candidate: Final = mapping.get("id") if mapping is not None else getattr(source, "id", None)
     return candidate if isinstance(candidate, str) and candidate else None
+
+
+def _model_routes_through(callback_name: str, model: str, custom_llm_provider: object) -> bool:
+    if not model.startswith(callback_name):
+        return False
+    return callback_name != "litellm_agent" or routes_behind_the_agent_prefix(model, custom_llm_provider)
 
 
 def prompt_management_hooks_will_run(
@@ -2387,6 +2394,7 @@ class Logging(LiteLLMLoggingBaseClass):
             prompt_spec=prompt_spec,
             dynamic_callback_params=self.standard_callback_dynamic_params,
             template_applied=template_applied,
+            custom_llm_provider=(request_kwargs or {}).get("custom_llm_provider"),
         )
 
         if custom_logger:
@@ -2439,6 +2447,7 @@ class Logging(LiteLLMLoggingBaseClass):
             prompt_id=prompt_id,
             prompt_spec=prompt_spec,
             dynamic_callback_params=self.standard_callback_dynamic_params,
+            custom_llm_provider=(request_kwargs or {}).get("custom_llm_provider"),
         )
 
         if custom_logger:
@@ -2533,6 +2542,7 @@ class Logging(LiteLLMLoggingBaseClass):
         prompt_spec: PromptSpec | None = None,
         dynamic_callback_params: StandardCallbackDynamicParams | None = None,
         template_applied: bool = False,
+        custom_llm_provider: object = None,
     ) -> CustomLogger | None:
         """
         Get a custom logger for prompt management based on model name or available callbacks.
@@ -2557,6 +2567,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     prompt_id=prompt_id,
                     prompt_spec=prompt_spec,
                     dynamic_callback_params=dynamic_callback_params,
+                    custom_llm_provider=custom_llm_provider,
                 )
             )
             is not None
@@ -2593,11 +2604,12 @@ class Logging(LiteLLMLoggingBaseClass):
         prompt_id: str | None,
         prompt_spec: PromptSpec | None,
         dynamic_callback_params: StandardCallbackDynamicParams | None,
+        custom_llm_provider: object = None,
     ) -> CustomLogger | None:
         # First check if model starts with a known custom logger compatible callback
         # This takes precedence for backward compatibility
         for callback_name in prompt_management_callback_names(litellm._known_custom_logger_compatible_callbacks):
-            if model.startswith(callback_name):
+            if _model_routes_through(callback_name, model, custom_llm_provider):
                 custom_logger = _init_custom_logger_compatible_class(
                     logging_integration=callback_name,
                     internal_usage_cache=None,
