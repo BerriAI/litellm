@@ -1301,9 +1301,9 @@ class BaseAzureLLM(BaseOpenAILLM):
         return "v1" if cls.is_api_version_opt_out(api_version) else api_version
 
     @classmethod
-    def chat_client_api_version(cls, api_base: str | None, api_version: str | None) -> str | None:
-        if cls.is_foundry_project_v1_base(api_base):
-            return "v1"
+    def client_api_version(cls, api_base: str | None, api_version: str | None) -> str | None:
+        if cls.is_foundry_project_v1_base(api_base) or (api_version is None and is_azure_openai_v1_base(api_base)):
+            return AZURE_V1_API_VERSION
         return cls.opt_out_client_api_version(api_version)
 
     def _resolve_env_var(
