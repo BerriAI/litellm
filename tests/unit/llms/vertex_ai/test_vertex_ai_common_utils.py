@@ -4395,6 +4395,7 @@ def test_build_json_schema_merges_hoisted_names_into_declared_properties() -> No
     assert build_json_schema(schema, pin_consts=False)["properties"] == {
         "other": {"type": "integer"},
         "name": {"enum": ["People"], "type": "string"},
+        "unasked": {"enum": [1], "type": "integer"},
     }
 
 
@@ -4740,6 +4741,17 @@ def test_build_json_schema_leaves_a_node_whose_branch_points_where_the_copy_cann
             },
             id="behind-a-ref-in-the-definition",
         ),
+        pytest.param(
+            {
+                "$defs": {
+                    "Check": {"type": "object", "properties": {"result": {"$ref": "#/$defs/Result"}}},
+                    "Result": {"type": "object", "properties": {"passed": {"const": True}}},
+                },
+                "anyOf": [{"properties": {"check": {"$ref": "#/$defs/Check"}}}],
+                "required": ["check"],
+            },
+            id="two-refs-deep",
+        ),
     ],
 )
 @pytest.mark.parametrize("pin_consts", [True, False], ids=["pinned", "unpinned"])
@@ -4788,6 +4800,83 @@ def test_build_json_schema_copies_no_definition_holding_a_boolean_value_anywhere
 )
 def test_build_json_schema_copies_nothing_gemini_would_not_enforce(schema: dict[str, JsonValue]) -> None:
     assert build_json_schema(schema, pin_consts=False) == schema
+
+
+def test_build_json_schema_declares_optional_names_only_some_branches_define() -> None:
+    schema: Final = {
+        "type": "object",
+        "anyOf": [
+            {"properties": {"kind": {"const": "email"}, "address": {"type": "string"}}},
+            {"properties": {"kind": {"const": "phone"}, "number": {"type": "string"}}},
+        ],
+        "required": ["kind"],
+    }
+
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {
+        "kind": {"enum": ["email", "phone"], "type": "string"},
+        "address": {"type": "string"},
+        "number": {"type": "string"},
+    }
+
+
+def test_build_json_schema_leaves_an_optional_name_whose_value_pairs_with_a_required_one_as_sent() -> None:
+    schema: Final = {
+        "type": "object",
+        "anyOf": [
+            {"properties": {"kind": {"const": "word"}, "detail": {"type": "string"}}},
+            {"properties": {"kind": {"const": "number"}, "detail": {"type": "integer"}}},
+        ],
+        "required": ["kind"],
+    }
+
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
+def _long_name_branches(count: int) -> list[JsonValue]:
+    return [{"properties": {"name": {"const": f"name-{index:03d}-" + "x" * 20}}} for index in range(count)]
+
+
+def test_build_json_schema_keeps_the_pinned_schema_when_copies_would_pass_the_enum_budget() -> None:
+    schema: Final = {"anyOf": _long_name_branches(40), "required": ["name"]}
+
+    built: Final = build_json_schema(schema)
+
+    assert "properties" not in built
+    assert enums_fit(built)
+    assert built["anyOf"][0]["properties"]["name"]["enum"] == ["name-000-" + "x" * 20]
+
+
+_PICK_DEFINITION: Final = {"type": "object", "anyOf": list(_NAME_BRANCHES), "required": ["name"]}
+
+
+def test_build_json_schema_leaves_a_definition_every_user_declares_the_name_of_as_sent() -> None:
+    schema: Final = {
+        "$defs": {"Pick": _PICK_DEFINITION},
+        "type": "object",
+        "properties": {
+            "item": {"type": "object", "properties": {"name": {"type": "string"}}, "anyOf": [{"$ref": "#/$defs/Pick"}]}
+        },
+        "required": ["item"],
+    }
+
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
+def test_build_json_schema_declares_names_in_a_definition_one_user_needs_them_in() -> None:
+    schema: Final = {
+        "$defs": {"Pick": _PICK_DEFINITION},
+        "type": "object",
+        "properties": {
+            "declared": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "anyOf": [{"$ref": "#/$defs/Pick"}],
+            },
+            "plain": {"$ref": "#/$defs/Pick"},
+        },
+    }
+
+    assert build_json_schema(schema, pin_consts=False)["$defs"]["Pick"]["properties"] == {"name": _NAME_AS_ENUMS}
 
 
 def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:

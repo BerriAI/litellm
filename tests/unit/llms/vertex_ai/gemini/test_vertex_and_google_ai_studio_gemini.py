@@ -617,6 +617,66 @@ def test_vertex_ai_response_json_schema_declares_required_names_from_branches():
     }
 
 
+def test_vertex_ai_response_json_schema_copies_nothing_once_its_consts_go_unpinned():
+    item: Final = {
+        "type": "object",
+        "anyOf": [{"properties": {"name": {"const": f"name-{index:03d}-" + "x" * 20}}} for index in range(80)],
+        "required": ["name"],
+    }
+
+    transformed_request = VertexGeminiConfig().map_openai_params(
+        non_default_params={
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "pick", "schema": {"type": "object", "properties": {"item": item}}},
+            },
+        },
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    assert transformed_request["response_json_schema"]["properties"]["item"] == item
+
+
+def test_vertex_ai_tool_consts_stay_pinned_when_response_schema_copies_would_pass_the_enum_budget():
+    item: Final = {
+        "type": "object",
+        "anyOf": [{"properties": {"name": {"const": f"name-{index:03d}-" + "x" * 20}}} for index in range(25)],
+        "required": ["name"],
+    }
+    city_names: Final = [f"city-{index:03d}-" + "y" * 12 for index in range(36)]
+    unit_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "convert",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "unit": {"type": "string", "const": "celsius"},
+                    "city": {"type": "string", "enum": city_names},
+                },
+            },
+        },
+    }
+
+    transformed_request = VertexGeminiConfig().map_openai_params(
+        non_default_params={
+            "tools": [unit_tool],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "pick", "schema": {"type": "object", "properties": {"item": item}}},
+            },
+        },
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    assert '"const"' not in json.dumps(transformed_request["tools"], default=str)
+    assert '"celsius"' in json.dumps(transformed_request["tools"], default=str)
+
+
 def test_vertex_ai_get_json_schema_preserves_refs_for_nested_pydantic():
     """
     Test that get_json_schema_from_pydantic_object uses model_json_schema()

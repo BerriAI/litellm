@@ -1547,12 +1547,16 @@ def _with_pinned_consts(parameters: Mapping[str, JsonValue]) -> dict[str, JsonVa
 
 
 def _pinned_copy(definition: JsonValue) -> JsonValue:
+    if not has_const(definition):
+        return definition
     pinned: Final = deepcopy(definition)
     _pin_scalar_consts(pinned, pins_empty_string=True)
     return pinned
 
 
-def build_json_schema(parameters: Mapping[str, JsonValue], pin_consts: bool = True) -> JsonValue:
+def build_json_schema(
+    parameters: Mapping[str, JsonValue], pin_consts: bool = True, copy_branch_names: bool = True
+) -> JsonValue:
     """
     Build a JSON Schema for use with Gemini's responseJsonSchema parameter.
 
@@ -1567,6 +1571,8 @@ def build_json_schema(parameters: Mapping[str, JsonValue], pin_consts: bool = Tr
     Parameters:
         parameters: the JSON schema to process, left unchanged
         pin_consts: whether to send each scalar `const` as a one-value `enum` everywhere in the schema
+        copy_branch_names: whether to declare required names defined only in branches, kept only while the
+            request's enum values still fit Gemini's budget
 
     Returns:
         a new schema in standard JSON Schema format
@@ -1576,7 +1582,10 @@ def build_json_schema(parameters: Mapping[str, JsonValue], pin_consts: bool = Tr
     # JSON Schema by adding conflicting fields to $ref nodes.
     # See: https://blog.google/technology/developers/gemini-api-structured-outputs/
     schema: Final = _with_pinned_consts(parameters) if pin_consts else dict(parameters)
-    return declare_branch_required_names(schema, _pinned_copy)
+    if not copy_branch_names:
+        return schema
+    declared: Final = declare_branch_required_names(schema, _pinned_copy)
+    return declared if enums_fit(declared) else schema
 
 
 _build_json_schema = build_json_schema

@@ -9,6 +9,7 @@ from urllib.parse import unquote
 
 from pydantic import JsonValue
 
+from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 
 _JSON_SCHEMA_HOIST_BUDGET: Final = 65_536
@@ -103,6 +104,8 @@ class _JsonSchemaRewrite:
     root: Mapping[str, JsonValue]
     referenced_definitions: frozenset[int]
     pin_copy: Callable[[JsonValue], JsonValue]
+    definitions_holding_ignored_values: frozenset[int]
+    declared_by_every_user: Mapping[int, frozenset[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,12 +345,46 @@ def _holds_values_gemini_ignores(schema: Mapping[str, JsonValue]) -> bool:
     return not frozenset(schema) <= _COPYABLE_KEYWORDS or ignored_union or unenforced_enum
 
 
-def _pins_values_gemini_ignores(definition: JsonValue, root: Mapping[str, JsonValue]) -> bool:
+def _holds_values_gemini_ignores_inline(schema: Mapping[str, JsonValue]) -> bool:
+    return any(map(_holds_values_gemini_ignores, (schema, *_nested_subschemas(schema))))
+
+
+def _refs_in(schema: Mapping[str, JsonValue]) -> Iterator[str]:
+    refs: Final = (subschema.get("$ref") for subschema in (schema, *_nested_subschemas(schema)))
+    return (ref for ref in refs if isinstance(ref, str))
+
+
+def _pins_values_gemini_ignores(definition: JsonValue, rewrite: _JsonSchemaRewrite) -> bool:
     if not isinstance(definition, dict):
         return False
-    reached: Final = chain.from_iterable(step.frontier for step in _definitions_reached((definition,), root))
-    schemas: Final = chain.from_iterable((schema, *_nested_subschemas(schema)) for schema in reached)
-    return any(map(_holds_values_gemini_ignores, schemas))
+    targets: Final = tuple(_local_ref_target(ref, rewrite.root) for ref in _refs_in(definition))
+    return (
+        _holds_values_gemini_ignores_inline(definition)
+        or None in targets
+        or any(id(target) in rewrite.definitions_holding_ignored_values for target in targets)
+    )
+
+
+def _definitions_of(root: Mapping[str, JsonValue]) -> tuple[Mapping[str, JsonValue], ...]:
+    holders: Final = (root.get(keyword) for keyword in _DEFINITIONS_KEYWORDS)
+    entries: Final = chain.from_iterable(holder.values() for holder in holders if isinstance(holder, dict))
+    return tuple(entry for entry in entries if isinstance(entry, dict))
+
+
+def _definitions_holding_ignored_values(root: Mapping[str, JsonValue]) -> frozenset[int]:
+    definitions: Final = _definitions_of(root)
+    edges: Final = MappingProxyType(
+        {id(definition): tuple(map(id, _ref_targets((definition,), root))) for definition in definitions}
+    )
+    direct: Final = frozenset(
+        id(definition) for definition in definitions if _holds_values_gemini_ignores_inline(definition)
+    )
+
+    def spread(holding: frozenset[int], _: None) -> frozenset[int]:
+        return holding | frozenset(key for key, targets in edges.items() if not holding.isdisjoint(targets))
+
+    steps: Final = accumulate(repeat(None, len(definitions)), spread, initial=direct)
+    return reduce(lambda _, step: step, steps, direct)
 
 
 def _single_value_enum(definition: JsonValue) -> bool:
@@ -385,7 +422,7 @@ def _merged_definition(
         unique[0] if len(unique) == 1 else _one_enum(unique),
         sum(map(len, by_content)),
         (len(unique) > 1 and conjoined)
-        or any(_pins_values_gemini_ignores(definition, rewrite.root) for definition in unique),
+        or any(_pins_values_gemini_ignores(definition, rewrite) for definition in unique),
         len(unique) > 1,
     )
 
@@ -553,6 +590,14 @@ def _branches_keep_rules_the_copy_drops(
     )
 
 
+def _optional_branch_names(
+    schema: Mapping[str, JsonValue], branches: Sequence[_JsonSchemaBranch], declared_above: frozenset[str]
+) -> frozenset[str]:
+    objects: Final = (branch.schema for branch in branches if not _excludes_objects(branch.schema))
+    defined: Final = chain.from_iterable(_names_declared_by(branch) for branch in objects)
+    return frozenset(defined) - _names_declared_by(schema) - declared_above
+
+
 def _hoisted_properties(
     schema: Mapping[str, JsonValue], rewrite: _JsonSchemaRewrite, budget: _HoistBudget, declared_above: frozenset[str]
 ) -> tuple[Mapping[str, JsonValue], _HoistBudget]:
@@ -567,11 +612,12 @@ def _hoisted_properties(
         return _EMPTY_SCHEMA, _HoistBudget(0, budget.copies)
     if _branches_keep_rules_the_copy_drops(levels, schema, names, rewrite.root):
         return _EMPTY_SCHEMA, _HoistBudget(search_left, budget.copies)
-    branches: Final = chain.from_iterable(level.branches for level in levels[1:])
+    branches: Final = tuple(chain.from_iterable(level.branches for level in levels[1:]))
+    optional: Final = _optional_branch_names(schema, branches, declared_above) - names
     found: Final = sorted(
-        _branch_property_definitions(branches, _covered_names(levels, names)), key=lambda item: item[0]
+        _branch_property_definitions(branches, _covered_names(levels, names) | optional), key=lambda item: item[0]
     )
-    conjoined: Final = _conjoined_names(levels, names)
+    conjoined: Final = _conjoined_names(levels, names | optional)
     merged: Final = {
         name: _merged_definition(tuple(definition for _, definition in group), rewrite, conjoined=name in conjoined)
         for name, group in groupby(found, key=lambda item: item[0])
@@ -581,12 +627,13 @@ def _hoisted_properties(
         return _EMPTY_SCHEMA, _HoistBudget(search_left, 0)
     copied_varying: Final = frozenset(name for name, merge in merged.items() if merge.varies)
     together: Final = _names_varying_together(levels, copied_varying)
+    copyable: Final = frozenset(
+        name for name, merge in merged.items() if not merge.wider_than_the_schema and name not in together
+    )
+    if not frozenset(missing) <= copyable or not optional <= copyable:
+        return _EMPTY_SCHEMA, _HoistBudget(search_left, budget.copies)
     return (
-        {
-            name: merged[name].definition
-            for name in missing
-            if name in merged and not merged[name].wider_than_the_schema and name not in together
-        },
+        {name: merged[name].definition for name in (*missing, *sorted(optional))},
         _HoistBudget(search_left, copies_left),
     )
 
@@ -628,9 +675,14 @@ def _with_subschemas_declared(
     declared_above: frozenset[str],
 ) -> _DeclaredJsonSchema:
     def declared(subschema: JsonValue, budget_left: _HoistBudget) -> _DeclaredJsonSchema:
-        if keyword in _DEFINITIONS_KEYWORDS and id(subschema) not in rewrite.referenced_definitions:
+        if keyword not in _DEFINITIONS_KEYWORDS:
+            return _with_branch_required_names_declared(
+                subschema, rewrite, budget_left, hoists_left, depth, declared_above
+            )
+        if id(subschema) not in rewrite.referenced_definitions:
             return _DeclaredJsonSchema(subschema, budget_left)
-        return _with_branch_required_names_declared(subschema, rewrite, budget_left, hoists_left, depth, declared_above)
+        users_declare: Final = rewrite.declared_by_every_user.get(id(subschema), _NO_NAMES)
+        return _with_branch_required_names_declared(subschema, rewrite, budget_left, hoists_left, depth, users_declare)
 
     subschemas, rebuild = _rewritable_subschemas(keyword, value)
     return _declared_in_order(subschemas, declared, budget, rebuild)
@@ -723,19 +775,60 @@ def _referenced_definitions(root: Mapping[str, JsonValue]) -> frozenset[int]:
     return frozenset(chain.from_iterable(step.ids for step in _definitions_reached((outside_definitions,), root)))
 
 
+@dataclass(frozen=True, slots=True)
+class _ReferenceSite:
+    target: int
+    declared: frozenset[str]
+
+
+def _branch_reference_sites(schema: Mapping[str, JsonValue], root: Mapping[str, JsonValue]) -> Iterator[_ReferenceSite]:
+    entries: Final = (entry for _, entry in _json_schema_branch_entries(schema) if isinstance(entry, dict))
+    targets: Final = (_local_ref_target(ref, root) for entry in entries if isinstance(ref := entry.get("$ref"), str))
+    declared: Final = _names_declared_by(schema)
+    return (_ReferenceSite(id(target), declared) for target in targets if isinstance(target, dict))
+
+
+def _plain_reference_sites(
+    schema: Mapping[str, JsonValue], root: Mapping[str, JsonValue], branch_entries: frozenset[int]
+) -> Iterator[_ReferenceSite]:
+    ref: Final = schema.get("$ref")
+    target: Final = _local_ref_target(ref, root) if isinstance(ref, str) and id(schema) not in branch_entries else None
+    return iter((_ReferenceSite(id(target), _NO_NAMES),)) if isinstance(target, dict) else iter(())
+
+
+def _names_every_user_declares(root: Mapping[str, JsonValue]) -> Mapping[int, frozenset[str]]:
+    schemas: Final = (root, *_nested_subschemas(root))
+    entries: Final = chain.from_iterable(map(_json_schema_branch_entries, schemas))
+    branch_entries: Final = frozenset(id(entry) for _, entry in entries)
+    sites: Final = sorted(
+        chain(
+            chain.from_iterable(_branch_reference_sites(schema, root) for schema in schemas),
+            chain.from_iterable(_plain_reference_sites(schema, root, branch_entries) for schema in schemas),
+        ),
+        key=lambda site: site.target,
+    )
+    return MappingProxyType(
+        {
+            target: reduce(lambda left, right: left & right, (site.declared for site in group))
+            for target, group in groupby(sites, key=lambda site: site.target)
+        }
+    )
+
+
 def declare_branch_required_names(
     parameters: Mapping[str, JsonValue], pin_copy: Callable[[JsonValue], JsonValue]
 ) -> JsonValue:
     """
     Gemini answers 400 on a node whose `required` names are defined only in its anyOf, oneOf or allOf branches, and
     once the node declares a name it enforces only the node's own `properties` and `required`, ignoring every rule
-    inside the branches. So those definitions are copied up to the node, with `const` as a one-value `enum` because
-    Gemini ignores `const`, and only when the copy allows exactly what the branches allow: every alternative that
-    can match an object must define the name, only those alternatives' definitions are copied, several definitions
-    merge only when they are alternatives (into one `enum` when each is a single value of one type, else into their
-    `anyOf`), and no alternative defines it beside another declared name whose definition also differs between
-    branches. A node gets no copy at all when a branch carries a rule the copy cannot carry (`not`, `maxProperties`,
-    a closed `additionalProperties`, a `required` name the node does not require, or anything else outside
+    inside the branches. So those definitions are copied up to the node, along with every optional name the branches
+    define, since Gemini fills only names the node declares, with `const` as a one-value `enum` because Gemini
+    ignores `const`, and only when the copy allows exactly what the branches allow: every alternative that can match
+    an object must define the name, only those alternatives' definitions are copied, several definitions merge only
+    when they are alternatives (into one `enum` when each is a single value of one type, else into their `anyOf`),
+    and no alternative defines it beside another declared name whose definition also differs between branches. A
+    node gets no copy at all when a branch carries a rule the copy cannot carry (`not`, `maxProperties`, a closed
+    `additionalProperties`, a `required` name the node does not require, or anything else outside
     _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, takes fewer types than the node (an
     object-only branch under a nullable node), or sits in a `oneOf` whose alternatives no copied name's single value
     tells apart. Gemini enforces only the keywords https://ai.google.dev/gemini-api/docs/structured-output lists,
@@ -745,15 +838,14 @@ def declare_branch_required_names(
     `enum`, or a typed union on a node that needs no copy of its own, since Gemini enforces only string and number
     enums. Copies follow the order of `required`. Gemini accepts a name an enclosing anyOf, oneOf or allOf node
     declares, and a `$defs` or `definitions` entry no `$ref` reaches, so both stay as sent. A `$defs` entry some
-    `$ref` reaches is rewritten wherever it is used, even when every node using it already declares the name, since
-    one entry can serve several nodes. The google-genai SDK's `any_of` counts as `anyOf`, and a branch whose `$ref`
-    points anywhere but a `$defs` or `definitions` entry gets the node no copy. A node whose `additionalProperties`
-    is `false` or a non-empty schema, or whose `properties` is not a map, stays as sent, and so does a node deeper
-    than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past which Gemini answers "Message too deep". A schema with `$id` or
-    `$anchor` below its root stays as sent, since a copy would move a reference or an identifier into another
-    resource. A path stops copying after _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most
-    _JSON_SCHEMA_SEARCH_BUDGET branch entries per missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes
-    plus its own size.
+    `$ref` reaches gets copies unless every node that uses it already declares the name. The google-genai SDK's
+    `any_of` counts as `anyOf`, and a branch whose `$ref` points anywhere but a `$defs` or `definitions` entry gets
+    the node no copy. A node whose `additionalProperties` is `false` or a non-empty schema, or whose `properties` is
+    not a map, stays as sent, and so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past which Gemini
+    answers "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent, since a copy would
+    move a reference or an identifier into another resource. A path stops copying after
+    _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET branch entries per
+    missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size.
     """
     schema: Final = dict(parameters)
     if not _has_hoist_candidate(schema):
@@ -761,7 +853,18 @@ def declare_branch_required_names(
     budget: Final = _HoistBudget(
         _JSON_SCHEMA_SEARCH_BUDGET, _JSON_SCHEMA_HOIST_BUDGET + len(json.dumps(schema, default=str))
     )
-    rewrite: Final = _JsonSchemaRewrite(schema, _referenced_definitions(schema), pin_copy)
-    return _with_branch_required_names_declared(
+    rewrite: Final = _JsonSchemaRewrite(
+        schema,
+        _referenced_definitions(schema),
+        pin_copy,
+        _definitions_holding_ignored_values(schema),
+        _names_every_user_declares(schema),
+    )
+    declared: Final = _with_branch_required_names_declared(
         schema, rewrite, budget, _MAX_JSON_SCHEMA_HOISTS_PER_PATH, 0, _NO_NAMES
     ).schema
+    if declared == schema:
+        verbose_logger.debug(
+            "Gemini response schema sent as given: no required name defined only in branches could be declared exactly"
+        )
+    return declared
