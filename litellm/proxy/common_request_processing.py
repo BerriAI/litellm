@@ -2196,6 +2196,14 @@ def _anthropic_late_failure_frames(exc: Exception) -> tuple[str, ...]:
     )
 
 
+def _anthropic_late_body_frames(produced: object) -> tuple[bytes, ...]:
+    status_code: Final = require_attributes(produced, _CarriesStatusCode, "status_code").status_code
+    if status_code < HTTPStatus.BAD_REQUEST:
+        return _openai_late_body_frames(produced)
+    body: Final = bytes(require_attributes(produced, _RenderedBody, "body").body)
+    return (anthropic_error_sse_frame(status_code=status_code, raw_message=body.decode(errors="replace")).encode(),)
+
+
 def _stream_failure_frame(
     failure: Exception,
     serialize_error: StreamErrorSerializer,
@@ -2293,7 +2301,7 @@ def _google_late_body_frames(produced: object) -> tuple[bytes, ...]:
 
 OPENAI_LATE_SSE_FRAMING: Final = LateSseFraming(failure=_openai_late_failure_frames, body=_openai_late_body_frames)
 ANTHROPIC_LATE_SSE_FRAMING: Final = LateSseFraming(
-    failure=_anthropic_late_failure_frames, body=_openai_late_body_frames
+    failure=_anthropic_late_failure_frames, body=_anthropic_late_body_frames
 )
 RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_responses_late_failure_frames, body=_responses_late_body_frames

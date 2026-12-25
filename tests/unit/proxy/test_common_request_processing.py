@@ -16158,6 +16158,47 @@ def test_ttft_keepalive_ends_a_late_responses_failure_with_an_error_event_and_no
         loop.close()
 
 
+@pytest.mark.parametrize(
+    "error_response",
+    [
+        JSONResponse(
+            status_code=500,
+            content={"type": "error", "error": {"type": "api_error", "message": "upstream hung up before its first byte"}},
+        ),
+        Response(status_code=500, content="upstream hung up before its first byte", media_type="text/plain"),
+    ],
+    ids=["anthropic_error_body", "plain_text_body"],
+)
+def test_ttft_keepalive_ends_a_late_anthropic_error_body_with_an_error_event_and_no_done(
+    error_response: Response,
+) -> None:
+    async def slow_error_body() -> Response:
+        await asyncio.sleep(0.2)
+        return error_response
+
+    async def collect_and_check() -> None:
+        response: Final = await open_sse_before_first_byte(
+            slow_error_body(), ping_interval_seconds=0.05, late_framing=ANTHROPIC_LATE_SSE_FRAMING
+        )
+        collected: Final = await _drain(response)
+
+        assert collected[0] == TTFT_PING
+        assert b"data: [DONE]\n\n" not in collected
+        event_line, data_line = collected[-1].decode().strip().split("\n")
+        event: Final = json.loads(data_line.removeprefix("data: "))
+        assert event_line == "event: error"
+        assert event["type"] == "error"
+        assert event["error"]["type"] == "api_error"
+        assert event["error"]["message"] == "upstream hung up before its first byte"
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        loop.run_until_complete(collect_and_check())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
 async def _slow_passthrough_block() -> Response:
     await asyncio.sleep(0.2)
     raise ModifyResponseException(message="blocked by policy", model="gpt-4o", request_data={})
