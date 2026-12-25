@@ -2422,10 +2422,14 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
-def logged_request_url(request: HTTPConnection) -> str:
+def _sent_query(request: HTTPConnection) -> str:
     scope: Final = as_str_mapping(getattr(request, "scope", None))
     raw_query: Final = scope.get("query_string") if scope is not None else None
-    return redact_key_query_suffix(str(request.url), raw_query.decode() if isinstance(raw_query, bytes) else "")
+    return raw_query.decode() if isinstance(raw_query, bytes) else ""
+
+
+def logged_request_url(request: HTTPConnection) -> str:
+    return redact_key_query_suffix(str(request.url), _sent_query(request))
 
 
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
@@ -3770,12 +3774,17 @@ class GuardrailRequestContext(TypedDict):
     headers: ReadOnly[Mapping[str, str]]
 
 
+def _redacted_query_values(query: str) -> str:
+    return urlencode([(name, REDACTED_HEADER_VALUE) for name, _ in parse_qsl(query, keep_blank_values=True)], safe="*")
+
+
 def _url_with_redacted_query_values(request: HTTPConnection) -> str:
-    parts: Final = urlsplit(str(request.url))
-    redacted_query: Final = urlencode(
-        [(name, REDACTED_HEADER_VALUE) for name, _ in parse_qsl(parts.query, keep_blank_values=True)], safe="*"
-    )
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, redacted_query, parts.fragment))
+    url: Final = str(request.url)
+    query: Final = _sent_query(request)
+    if query and url.endswith(f"?{query}"):
+        return f"{url.removesuffix(query)}{_redacted_query_values(query)}"
+    parts: Final = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, _redacted_query_values(parts.query), parts.fragment))
 
 
 def guardrail_request_context(

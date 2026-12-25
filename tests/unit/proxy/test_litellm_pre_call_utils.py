@@ -82,6 +82,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     forwarded_anthropic_oauth_token,
     get_dynamic_logging_metadata,
     get_metadata_variable_name,
+    guardrail_request_context,
     move_guardrails_to_metadata,
     normalized_metadata_slot,
     resolve_tenant_otel_destinations,
@@ -15633,4 +15634,26 @@ async def test_native_generate_content_logs_its_url_with_the_query_key_masked(pa
     expected: Final = f"http://localhost:4000{path}?alt=sse&key={REDACTED_HEADER_VALUE}"
 
     assert (enriched["proxy_server_request"]["url"], metadata["endpoint"]) == (expected, expected)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/gemini/v1beta/models/gemini-3.8-flash:generateContent", "/gemini/v1beta/models/gemini#x:generateContent"],
+)
+def test_guardrail_request_context_hides_every_query_value_whatever_the_path_holds(path: str) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": f"alt=sse&key={_QUERY_KEY}".encode(),
+            "headers": [],
+        }
+    )
+
+    context: Final = guardrail_request_context(request, {}, UserAPIKeyAuth())
+
+    assert context["url"] == f"http://localhost:4000{path}?alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"
 
