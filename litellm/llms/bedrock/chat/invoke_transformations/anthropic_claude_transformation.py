@@ -9,6 +9,7 @@ from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.cost.shared.guardrail_cost import object_mapping
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_image_obj,
 )
@@ -18,6 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
     inline_every_remote_url,
 )
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, mapped_max_output_tokens
 from litellm.llms.anthropic.common_utils import (
     OBJECT_MAPPING_ADAPTER,
@@ -25,6 +27,7 @@ from litellm.llms.anthropic.common_utils import (
     carried_thinking_keys,
     replays_tool_search,
 )
+from litellm.llms.bedrock.chat.converse_transformation import message_with_guarded_text_as_text
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
 )
@@ -71,6 +74,21 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 def _anthropic_config_max_tokens() -> int | None:
     return litellm.AnthropicConfig.max_tokens
+
+
+def _is_non_string_guarded_part(part: object) -> bool:
+    return message_field(part, "type") == "guarded_text" and not isinstance(message_field(part, "text"), str)
+
+
+def _with_guarded_parts_as_text(message: AllMessageValues, model: str) -> AllMessageValues:
+    malformed: Final = next(filter(_is_non_string_guarded_part, parts_of(message_field(message, "content"))), None)
+    if malformed is not None:
+        raise BadRequestError(
+            message=f"Bedrock needs a string `text` in every guarded_text part, got {malformed!r}",
+            model=model,
+            llm_provider="bedrock",
+        )
+    return message_with_guarded_text_as_text(message)
 
 
 def _bedrock_tool_search_tool(tool: Mapping[str, object]) -> Mapping[str, object]:
@@ -256,7 +274,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     ) -> dict[str, object]:
         _anthropic_request: Final = self._build_bedrock_anthropic_request_base(
             model=model,
-            messages=messages,
+            messages=[_with_guarded_parts_as_text(message, model) for message in messages],
             optional_params=optional_params,
             litellm_params=litellm_params,
             headers=headers,

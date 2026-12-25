@@ -568,13 +568,19 @@ def _guarded_text_as_text(part: object) -> object:
             return part
 
 
-def _with_guarded_text_as_text(message: AllMessageValues) -> AllMessageValues:
-    if not _is_guarded_turn_outside_user_turns(message):
+def message_with_guarded_text_as_text(message: AllMessageValues) -> AllMessageValues:
+    if not _has_guarded_text(message):
         return message
     parts: Final = parts_of(message_field(message, "content"))
     return cast(  # cast-ok: only the content parts change, so the message keeps its role's shape
         AllMessageValues, {**message, "content": [_guarded_text_as_text(part) for part in parts]}
     )
+
+
+def _with_guarded_text_as_text(message: AllMessageValues) -> AllMessageValues:
+    if not _is_guarded_turn_outside_user_turns(message):
+        return message
+    return message_with_guarded_text_as_text(message)
 
 
 def _leading_system_count(messages: Sequence[AllMessageValues]) -> int:

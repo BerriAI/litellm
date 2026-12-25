@@ -2541,3 +2541,90 @@ def test_bedrock_invoke_claude_extra_body_answers_400_for_guarded_keys_without_d
 
     with pytest.raises(litellm.BadRequestError, match="extra_body can't set messages, model, system, tools"):
         _bedrock_invoke_claude_with_extra_body(_GUARDED_EXTRA_BODY, drop_params=False)
+
+
+_GUARDED_TEXT_CONVERSATIONS: Final = MappingProxyType(
+    {
+        "assistant turn": (
+            {"role": "user", "content": "Pick a fruit."},
+            {"role": "assistant", "content": [{"type": "guarded_text", "text": "I pick banana."}]},
+            {"role": "user", "content": "Which fruit did you pick?"},
+        ),
+        "user part beside text": (
+            {
+                "role": "user",
+                "content": [
+                    {"type": "guarded_text", "text": "My secret fruit is banana."},
+                    {"type": "text", "text": "What is my secret fruit?"},
+                ],
+            },
+        ),
+        "guarded-only user turn with cache_control": (
+            {
+                "role": "user",
+                "content": [{"type": "guarded_text", "text": "What is 2+2?", "cache_control": {"type": "ephemeral"}}],
+            },
+        ),
+        "leading system": (
+            {"role": "system", "content": [{"type": "guarded_text", "text": "Always answer in French."}]},
+            {"role": "user", "content": "Say hello."},
+        ),
+        "mid-conversation system": (
+            {"role": "user", "content": "Pick a fruit."},
+            {"role": "assistant", "content": "Banana."},
+            {"role": "system", "content": [{"type": "guarded_text", "text": "Answer in French from now on."}]},
+            {"role": "user", "content": "Which fruit?"},
+        ),
+        "final assistant prefill ending in whitespace": (
+            {"role": "user", "content": "Pick a fruit."},
+            {"role": "assistant", "content": [{"type": "guarded_text", "text": "I pick "}]},
+        ),
+    }
+)
+
+
+def _with_guarded_parts_as_plain_text(messages: tuple[dict, ...]) -> list[dict]:
+    return [
+        {
+            **message,
+            "content": [
+                {**part, "type": "text"} if part.get("type") == "guarded_text" else part for part in message["content"]
+            ],
+        }
+        if isinstance(message["content"], list)
+        else message
+        for message in messages
+    ]
+
+
+@pytest.mark.parametrize("messages", _GUARDED_TEXT_CONVERSATIONS.values(), ids=_GUARDED_TEXT_CONVERSATIONS.keys())
+def test_bedrock_invoke_claude_sends_a_guarded_text_part_as_the_text_part_it_carries(messages):
+    def transformed(request_messages: list[dict]) -> dict[str, object]:
+        return AmazonAnthropicClaudeConfig().transform_request(
+            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            messages=copy.deepcopy(request_messages),
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+    guarded: Final = transformed(list(messages))
+
+    assert guarded == transformed(_with_guarded_parts_as_plain_text(messages))
+    assert "guarded_text" not in json.dumps(guarded)
+
+
+@pytest.mark.parametrize("text", [5, None, ["I pick banana."]])
+def test_bedrock_invoke_claude_answers_400_for_a_guarded_text_part_whose_text_is_not_a_string(text):
+    with pytest.raises(litellm.BadRequestError, match="string `text` in every guarded_text part"):
+        AmazonAnthropicClaudeConfig().transform_request(
+            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            messages=[
+                {"role": "user", "content": "Pick a fruit."},
+                {"role": "assistant", "content": [{"type": "guarded_text", "text": text}]},
+                {"role": "user", "content": "Which fruit did you pick?"},
+            ],
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
