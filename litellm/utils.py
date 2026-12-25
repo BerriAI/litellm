@@ -1472,6 +1472,13 @@ def _guardrail_view_of_requested_stream(call_kwargs: Mapping[str, object]) -> di
     return guardrail_request_data_with_streaming(call_kwargs, is_streaming=True)
 
 
+_ASYNC_COMPLETE_RESPONSE_CALL_TYPES: Final = frozenset({CallTypes.acompletion.value, CallTypes.atext_completion.value})
+
+
+def _is_async_stream_to_assemble(result: object, call_type: str) -> bool:
+    return isinstance(result, AsyncIterable) and call_type in _ASYNC_COMPLETE_RESPONSE_CALL_TYPES
+
+
 def _replayed_when_run_unstreamed(result: object, runs_unstreamed: bool) -> object:
     from litellm.litellm_core_utils.audio_utils.transcription_streaming import GuardedTranscriptionReplay
 
@@ -2762,7 +2769,11 @@ def client(original_function):
                 raise attempt_error from deployment_error
             end_time = datetime.datetime.now()
             if _returns_requested_stream(kwargs, call_type, result) or _is_converted_stream_result(result):
-                if "complete_response" in kwargs and kwargs["complete_response"] is True:
+                if (
+                    "complete_response" in kwargs
+                    and kwargs["complete_response"] is True
+                    and not isinstance(result, (ModelResponse, TextCompletionResponse))
+                ):
                     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
                     chunks = []
@@ -3019,6 +3030,17 @@ def client(original_function):
                     if _is_converted_stream_result(_caching_handler_response.cached_result):
                         logging_obj.stream = True
                         logging_obj.model_call_details["stream"] = True
+                        from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+                        cached_stream: Final = _caching_handler_response.cached_result
+                        if (
+                            kwargs.get("complete_response") is True
+                            and call_type in _ASYNC_COMPLETE_RESPONSE_CALL_TYPES
+                            and isinstance(cached_stream, CustomStreamWrapper)
+                        ):
+                            return litellm.stream_chunk_builder(
+                                [chunk async for chunk in cached_stream], messages=kwargs.get("messages", None)
+                            )
                     return _replayed_when_run_unstreamed(
                         _caching_handler_response.cached_result, transcription_runs_unstreamed
                     )
@@ -3088,7 +3110,9 @@ def client(original_function):
                         else None
                     )
                     streamed_chunks: Final = (
-                        [chunk async for chunk in result] if isinstance(result, AsyncIterable) else list(result)
+                        [chunk async for chunk in result]
+                        if _is_async_stream_to_assemble(result, call_type)
+                        else list(result)
                     )
                     assembly_chunks: Final = (
                         bedrock_stream.chunks

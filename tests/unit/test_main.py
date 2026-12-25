@@ -6575,53 +6575,82 @@ def test_parallel_function_call_stream_over_responses_bridge_ignores_events_it_d
     assert response.choices[0].finish_reason == "tool_calls"
 
 
-@respx.mock
-async def test_acompletion_assembles_an_openai_stream_into_a_complete_response(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+def _hello_openai_chat_stream() -> httpx.Response:
     chunk_stub: Final = {"id": "chatcmpl-hello", "object": "chat.completion.chunk", "created": 1, "model": "gpt-6-luna"}
-    deltas: Final = (
-        ({"role": "assistant", "content": "Hel"}, None),
-        ({"content": "lo"}, None),
-        ({}, "stop"),
-    )
+    deltas: Final = (({"role": "assistant", "content": "Hel"}, None), ({"content": "lo"}, None), ({}, "stop"))
     sse: Final = "".join(
         f"data: {json.dumps({**chunk_stub, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]})}\n\n"
         for delta, finish in deltas
     )
-    respx.post("https://api.openai.com/v1/chat/completions").mock(
-        return_value=httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, content=f"{sse}data: [DONE]\n\n".encode()
-        )
-    )
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=f"{sse}data: [DONE]\n\n".encode())
 
-    response: Final = await litellm.acompletion(
-        model="openai/gpt-6-luna",
-        api_key="fake_api_key",
-        api_base="https://api.openai.com/v1",
-        messages=[{"role": "user", "content": "Say hello."}],
-        stream=True,
-        complete_response=True,
-    )
+
+_HELLO_STREAM_REQUEST: Final = {
+    "model": "openai/gpt-6-luna",
+    "api_key": "fake_api_key",
+    "api_base": "https://api.openai.com/v1",
+    "messages": [{"role": "user", "content": "Say hello."}],
+    "stream": True,
+    "complete_response": True,
+}
+
+
+@respx.mock
+async def test_acompletion_assembles_an_openai_stream_into_a_complete_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx.post("https://api.openai.com/v1/chat/completions").mock(return_value=_hello_openai_chat_stream())
+
+    response: Final = await litellm.acompletion(**_HELLO_STREAM_REQUEST)
 
     assert isinstance(response, litellm.ModelResponse), response
     assert (response.choices[0].finish_reason, response.choices[0].message.content) == ("stop", "Hello")
 
 
-@pytest.mark.parametrize(
-    "routing",
-    [
-        pytest.param({}, id="direct"),
-        pytest.param({"fallbacks": ["openai/gpt-6-sol"]}, id="fallbacks"),
-        pytest.param(
-            {"model_list": [{"model_name": "openai/gpt-6-luna", "litellm_params": {"model": "openai/gpt-6-luna"}}]},
-            id="model_list",
-        ),
-    ],
-)
+@respx.mock
+async def test_acompletion_assembles_a_cached_stream_into_a_complete_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    provider: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=lambda _request: _hello_openai_chat_stream()
+    )
+
+    responses: Final = [await litellm.acompletion(**_HELLO_STREAM_REQUEST, caching=True) for _ in range(2)]
+
+    assert [type(response) for response in responses] == [litellm.ModelResponse, litellm.ModelResponse], responses
+    assert [response.choices[0].message.content for response in responses] == ["Hello", "Hello"]
+    assert provider.call_count == 1
+
+
+_NESTED_CALL_ROUTING: Final = [
+    pytest.param({}, id="direct"),
+    pytest.param({"fallbacks": ["openai/gpt-6-sol"]}, id="fallbacks"),
+    pytest.param(
+        {"model_list": [{"model_name": "openai/gpt-6-luna", "litellm_params": {"model": "openai/gpt-6-luna"}}]},
+        id="model_list",
+    ),
+]
+
+
+@pytest.mark.parametrize("routing", _NESTED_CALL_ROUTING)
 async def test_acompletion_assembles_a_mock_response_stream_into_a_complete_response(
     routing: dict[str, object],
 ) -> None:
     response: Final = await litellm.acompletion(
+        model="openai/gpt-6-luna",
+        messages=[{"role": "user", "content": "Say hello."}],
+        mock_response="Hello there",
+        stream=True,
+        complete_response=True,
+        **routing,
+    )
+
+    assert isinstance(response, litellm.ModelResponse), response
+    assert (response.choices[0].finish_reason, response.choices[0].message.content) == ("stop", "Hello there")
+
+
+@pytest.mark.parametrize("routing", _NESTED_CALL_ROUTING)
+def test_completion_assembles_a_mock_response_stream_into_a_complete_response(routing: dict[str, object]) -> None:
+    response: Final = litellm.completion(
         model="openai/gpt-6-luna",
         messages=[{"role": "user", "content": "Say hello."}],
         mock_response="Hello there",
@@ -16180,7 +16209,9 @@ def test_pdf_to_ollama_is_rejected_without_drop_params() -> None:
 
 def _model_without_pdf_input() -> str:
     return next(
-        name for name, entry in litellm.model_cost.items() if "/" not in name and entry.get("supports_pdf_input") is False
+        name
+        for name, entry in litellm.model_cost.items()
+        if "/" not in name and entry.get("supports_pdf_input") is False
     )
 
 
