@@ -290,7 +290,6 @@ def fetch_credentials(
     Important:
       - Credentials are extracted from the FIRST source that provides any credential value.
       - Values are NOT merged per key across sources. Except resource_group, which is merged.
-      - A service_key argument that is not a JSON document, like a placeholder, is ignored, like no key.
 
     Warning:
       - This function does NOT validate the returned credentials just parsed it from the sources.
@@ -299,7 +298,7 @@ def fetch_credentials(
     config: Final = init_conf(profile)
 
     parsed_service_key: Final = _parse_service_key_once(
-        _service_key_document(service_key) or litellm.sap_service_key or os.environ.get(SERVICE_KEY_ENV_VAR)
+        service_key or litellm.sap_service_key or os.environ.get(SERVICE_KEY_ENV_VAR)
     )
     vcap_service: Final = _get_vcap_service(VCAP_AICORE_SERVICE_NAME)
 

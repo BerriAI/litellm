@@ -78,6 +78,7 @@ from litellm.proxy._types import (
     TeamModelDeleteRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_utils import reject_non_admin_server_file_key
 from litellm.proxy.auth.litellm_license import AUTO_ROUTER_LICENSE_REMEDY
 from litellm.proxy.auth.model_checks import (
     GLOBAL_ALIASES_ONLY,
@@ -3191,6 +3192,7 @@ class ModelManagementAuthChecks:
         ModelManagementAuthChecks._reject_team_inline_api_key_secret_reference(
             model_params=model_params, incoming_params=incoming_params, incoming_model_params=incoming_model_params
         )
+        reject_non_admin_server_file_key(incoming_params, user_api_key_dict)
         raise_auto_router_environment_reference_error(
             auto_router_environment_reference_error(
                 config=_OPTIONAL_JSON_OBJECT.validate_python(

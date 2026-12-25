@@ -961,6 +961,27 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         assert response.status_code == expected_status, response.text
         assert repository.create.await_count == (1 if expected_status == 200 else 0)
 
+    @pytest.mark.parametrize(
+        "auth, expected_status",
+        [(_as_non_admin, 403), (_as_admin, 200)],
+        ids=["non_admin", "proxy_admin"],
+    )
+    def test_only_a_proxy_admin_can_create_a_credential_whose_service_key_names_server_files(
+        self, restore_credential_list, auth, expected_status: int
+    ):
+        with _repository_holding(None) as repository:
+            response = _post_credential(
+                {
+                    "credential_name": "sap-files",
+                    "credential_values": {"api_key": _sap_key_naming_server_files()},
+                    "credential_info": {"custom_llm_provider": "sap"},
+                },
+                auth=auth,
+            )
+
+        assert response.status_code == expected_status, response.text
+        assert repository.create.await_count == (1 if expected_status == 200 else 0)
+
     def test_non_admin_can_create_a_credential_without_wif_fields(self, restore_credential_list):
         with _repository_holding(None) as repository:
             response = _post_credential(
@@ -1185,6 +1206,18 @@ def _plain_credential(name: str = "ordinary-cred") -> CredentialItem:
     )
 
 
+def _sap_key_naming_server_files() -> str:
+    return json.dumps(
+        {
+            "clientid": "sap-client",
+            "url": "https://sap.example/auth",
+            "serviceurls": {"AI_API_URL": "https://sap.example/api"},
+            "cert_file_path": "/etc/litellm/cert.pem",
+            "key_file_path": "/etc/litellm/key.pem",
+        }
+    )
+
+
 class TestNonAdminCannotTouchAStoredWifCredential:
     """The WIF gate used to read only the incoming ``credential_values``, so a non-admin could
     drop a federation field by naming it in ``credential_values_to_delete`` (breaking every
@@ -1251,6 +1284,30 @@ class TestNonAdminCannotTouchAStoredWifCredential:
 
         assert response.status_code == 403, response.text
         assert "'api_key'" in response.text
+        repository.update_by_name.assert_not_awaited()
+
+    def test_non_admin_cannot_repoint_a_stored_credential_whose_service_key_names_server_files(
+        self, restore_credential_list, monkeypatch
+    ):
+        monkeypatch.setenv("LITELLM_SALT_KEY", "credential-endpoints-test-salt")
+        stored = CredentialItem(
+            credential_name="sap-files",
+            credential_values={"api_key": encrypt_value_helper(_sap_key_naming_server_files())},
+            credential_info={"custom_llm_provider": "sap"},
+        )
+        with _repository_holding(stored) as repository:
+            response = _patch_credential(
+                "sap-files",
+                {
+                    "credential_name": "sap-files",
+                    "credential_values": {"api_base": "https://other.example"},
+                    "credential_info": {},
+                },
+                auth=_as_non_admin,
+            )
+
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["param"] == "api_key"
         repository.update_by_name.assert_not_awaited()
 
     def test_proxy_admin_can_delete_a_wif_field_off_a_credential(self, restore_credential_list):

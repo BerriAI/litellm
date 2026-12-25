@@ -81,7 +81,7 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
 
     def run_env_setup(self, service_key: str | None = None) -> tuple[OAuthTokenCache, str, str]:
         try:
-            self._credentials = get_token_creator(service_key)
+            self._credentials = get_token_creator(service_key if service_key_has_credentials(service_key) else None)
         except ValueError as err:
             raise GenAIHubOrchestrationError(status_code=400, message=str(err)) from err
         return self._credentials
@@ -179,8 +179,7 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, str]:
-        if service_key_has_credentials(api_key):
-            self.run_env_setup(api_key)
+        self.run_env_setup(api_key)
         return self.headers
 
     def sign_request(

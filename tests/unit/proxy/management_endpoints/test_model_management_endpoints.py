@@ -10486,6 +10486,72 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.create.assert_not_awaited()
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 
+    @staticmethod
+    def _sap_key_naming_server_files() -> str:
+        return json.dumps(
+            {
+                "clientid": "team-client",
+                "url": "https://team.example/auth",
+                "serviceurls": {"AI_API_URL": "https://team.example/api"},
+                "cert_file_path": "/etc/litellm/cert.pem",
+                "key_file_path": "/etc/litellm/key.pem",
+            }
+        )
+
+    def _model_write(
+        self, endpoint: str, written: Mapping[str, object], row: LiteLLM_ProxyModelTable, actor: UserAPIKeyAuth
+    ) -> Awaitable[object]:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        if endpoint == "create":
+            return add_new_model(
+                Deployment(
+                    model_name="team-model",
+                    litellm_params=LiteLLM_Params(**written),
+                    model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+                ),
+                actor,
+            )
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(written),
+            model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+        )
+        return patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    async def test_team_admin_model_writes_reject_a_service_key_naming_server_files(self, endpoint: str) -> None:
+        row: Final = self._plain_row({"api_key": "stored-key"})
+        database, actor = self._team_admin_setup(row)
+        written: Final = {"model": "sap/gpt-5", "api_key": self._sap_key_naming_server_files()}
+
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await self._model_write(endpoint, written, row, actor)
+
+        assert (denied.value.code, denied.value.param) == ("403", "api_key")
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_proxy_admin_model_writes_keep_a_service_key_naming_server_files(self) -> None:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+        row: Final = self._plain_row({"api_key": "stored-key"})
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        service_key: Final = self._sap_key_naming_server_files()
+        with (
+            self._environment(database, row),
+            patch("litellm.proxy.proxy_server.proxy_config.add_deployment", new=AsyncMock(return_value=ReconcileOutcome(  # test-quality-ok: [TQ008] model reload I/O boundary
+                still_desired=frozenset((row.model_id,)), live_after=frozenset((row.model_id,))
+            ))),
+            patch("litellm.proxy.management_endpoints.model_management_endpoints.append_team_models", new=AsyncMock()),  # test-quality-ok: [TQ008] team allowlist persistence boundary
+        ):
+            await self._model_write("create", {"model": "sap/gpt-5", "api_key": service_key}, row, actor)
+
+        saved: Final = json.loads(database.db.litellm_proxymodeltable.create.await_args.kwargs["data"]["litellm_params"])
+        assert decrypt_value_helper(value=saved["api_key"], key="api_key") == service_key
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
     async def test_team_admin_edits_resend_a_stored_environment_reference(self, endpoint: str) -> None:

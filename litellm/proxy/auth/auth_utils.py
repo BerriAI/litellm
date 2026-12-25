@@ -976,10 +976,29 @@ def _decoded_credential_document(api_key: object) -> Mapping[str, object] | None
         return None
 
 
+def credential_document_names_server_files(api_key: object) -> bool:
+    document: Final = _decoded_credential_document(api_key)
+    return document is not None and bool(document.keys() & SERVICE_KEY_FILE_FIELDS)
+
+
+def reject_non_admin_server_file_key(values: Mapping[str, object] | None, user_api_key_dict: UserAPIKeyAuth) -> None:
+    if values is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    if credential_document_names_server_files(values.get("api_key")):
+        raise ProxyException(
+            message=(
+                "Only proxy admins can save an api_key credential document that names certificate or key files on "
+                "the server. Put the PEM inline in the document's certificate and key fields instead."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param="api_key",
+        )
+
+
 def reject_credential_document_naming_server_files(api_key: object) -> None:
     """A caller's credential document must never make the proxy read certificate or key files from its own disk."""
-    document: Final = _decoded_credential_document(api_key)
-    if document is not None and document.keys() & SERVICE_KEY_FILE_FIELDS:
+    if credential_document_names_server_files(api_key):
         raise ValueError(
             "Rejected Request: an api_key credential document cannot name certificate or key files on the server. "
             "Put the PEM inline in the document's certificate and key fields instead."

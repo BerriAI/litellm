@@ -543,6 +543,10 @@ _CALL_KEYS_WITHOUT_CREDENTIALS: Final = {
     "cut-off-json": '{"clientid": "caller-client-id", "clientsecret": "caller',
     "python-dict-printout": "{'clientid': 'caller-client-id'}",
     "no-known-fields-encoded-twice": json.dumps(json.dumps({"unrelated": "field"})),
+    "whitespace": "   ",
+    "placeholder": "placeholder-api-key",
+    "json-number": "1234",
+    "json-array": json.dumps(["clientid"]),
 }
 
 
@@ -576,10 +580,10 @@ def test_a_call_service_key_without_credentials_never_runs_on_the_hosts_service_
 @pytest.mark.parametrize("source", _HOST_SAP_SOURCES)
 @pytest.mark.parametrize(
     "call_service_key",
-    [None, "", "   ", "placeholder-api-key", "1234", json.dumps(["clientid"])],
-    ids=["none", "empty", "blank", "placeholder", "json-number", "json-array"],
+    [None, ""],
+    ids=["none", "empty"],
 )
-def test_a_call_without_a_service_key_object_uses_the_hosts_credentials(
+def test_a_call_without_a_service_key_uses_the_hosts_credentials(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str | None
 ) -> None:
     _use_host_sap_credentials(source, monkeypatch, tmp_path)
@@ -689,7 +693,7 @@ _SAP_CALLS: Final = {
 
 
 @pytest.mark.parametrize(("call", "path", "body"), _SAP_CALLS.values(), ids=_SAP_CALLS.keys())
-@pytest.mark.parametrize("call_sends", ["own_key", "own_key_encoded_twice", "no_key", "blank_key", "placeholder_key"])
+@pytest.mark.parametrize("call_sends", ["own_key", "own_key_encoded_twice", "no_key", "blank_key"])
 def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
     respx_mock: respx.MockRouter,
     aicore: MockAICore,
@@ -708,7 +712,6 @@ def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
         "own_key_encoded_twice": json.dumps(caller_service_key),
         "no_key": None,
         "blank_key": "",
-        "placeholder_key": "placeholder-api-key",
     }[call_sends]
 
     call(api_key)
@@ -722,8 +725,13 @@ def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
 
 @pytest.mark.parametrize(
     "api_key",
-    [json.dumps({"resource_group": "other-team"}), json.dumps({"unrelated": "field"}), '{"clientid": "cut-off'],
-    ids=["resource-group-only", "no-known-fields", "cut-off-json"],
+    [
+        json.dumps({"resource_group": "other-team"}),
+        json.dumps({"unrelated": "field"}),
+        '{"clientid": "cut-off',
+        "placeholder-api-key",
+    ],
+    ids=["resource-group-only", "no-known-fields", "cut-off-json", "placeholder"],
 )
 def test_sap_embeddings_with_a_key_that_has_no_credentials_run_on_the_hosts_credentials_and_group(
     respx_mock: respx.MockRouter, aicore: MockAICore, monkeypatch: pytest.MonkeyPatch, api_key: str
@@ -736,3 +744,42 @@ def test_sap_embeddings_with_a_key_that_has_no_credentials_run_on_the_hosts_cred
 
     sent: Final = host_route.calls.last.request.headers
     assert (sent["Authorization"], sent["AI-Resource-Group"]) == ("Bearer host-token", "host-group")
+
+
+def test_sap_chat_with_a_key_that_is_not_a_service_key_never_runs_on_the_hosts_service_key(
+    respx_mock: respx.MockRouter, aicore: MockAICore
+) -> None:
+    aicore.token.respond(json={"access_token": "host-token", "expires_in": 43200})
+    host_route: Final = respx_mock.post(f"{aicore.deployment_url}/v2/completion").respond(
+        json=dict(_ORCHESTRATION_BODY)
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="No credentials found"):
+        _sap_chat("placeholder-api-key")
+
+    assert host_route.call_count == 0
+
+
+@pytest.mark.parametrize(("call", "path", "body"), _SAP_CALLS.values(), ids=_SAP_CALLS.keys())
+def test_sap_calls_with_a_malformed_url_in_the_calls_key_answer_400(
+    respx_mock: respx.MockRouter,
+    aicore: MockAICore,
+    call: Callable[[str | None], object],
+    path: str,
+    body: Mapping[str, object],
+) -> None:
+    aicore.token.respond(json={"access_token": "host-token", "expires_in": 43200})
+    host_route: Final = respx_mock.post(f"{aicore.deployment_url}/{path}").respond(json=dict(body))
+    malformed_key: Final = json.dumps(
+        {
+            "clientid": "caller-client-id",
+            "clientsecret": "caller-client-secret",
+            "url": "https://caller.mock-sap.com/auth",
+            "serviceurls": {"AI_API_URL": "http://[bad"},
+        }
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        call(malformed_key)
+
+    assert host_route.call_count == 0
