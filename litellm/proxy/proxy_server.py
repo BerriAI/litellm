@@ -8372,6 +8372,10 @@ class ProxyConfig:
                     verbose_proxy_logger.warning(
                         "Key '%s' is not a valid argument for Router.__init__(). Ignoring this key.", k
                     )
+
+        credential_list_dict: Final = self.load_credential_list(config=config)
+        litellm.credential_list = credential_list_dict
+
         router = litellm.Router.from_config(
             build_router_config(
                 router_arguments(
@@ -8431,9 +8435,6 @@ class ProxyConfig:
 
             init_prompts(all_prompts=prompts, config_file_path=config_file_path)
 
-        ## CREDENTIALS
-        credential_list_dict: Final = self.load_credential_list(config=config)
-        litellm.credential_list = credential_list_dict
         self._bucket_credentials_accepted = tuple(credential_list_dict)
 
         ## NON-LLM CONFIGS eg. MCP tools, vector stores, etc.
