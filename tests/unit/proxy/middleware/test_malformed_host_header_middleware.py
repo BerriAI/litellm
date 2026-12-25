@@ -5,14 +5,13 @@ import pytest
 from starlette import status
 from starlette.applications import Starlette
 from starlette.datastructures import URL
+from starlette.responses import PlainTextResponse
 from starlette.routing import WebSocketRoute
 from starlette.testclient import TestClient
+from starlette.types import ASGIApp, Scope
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from litellm.proxy.middleware.malformed_host_header_middleware import (
-    MalformedHostHeaderMiddleware,
-    proxy_invalid_host_response,
-)
+from litellm.proxy.middleware.malformed_host_header_middleware import MalformedHostHeaderMiddleware
 
 UNPARSEABLE_HOSTS: Final = ("[1:2]", "[ffff:1]", "[1:2]:4000")
 VALID_HOSTS: Final = ("[::1]", "[::1]:4000", "localhost:4000", "litellm.example.com")
@@ -39,9 +38,13 @@ async def _echo(websocket: WebSocket) -> None:
     await websocket.close()
 
 
+def _http_rejection(_scope: Scope) -> ASGIApp:
+    return PlainTextResponse("http rejection", status_code=400)
+
+
 def _client() -> TestClient:
     app: Final = Starlette(routes=[WebSocketRoute("/ws", _echo)])
-    app.add_middleware(MalformedHostHeaderMiddleware, invalid_host_response=proxy_invalid_host_response)
+    app.add_middleware(MalformedHostHeaderMiddleware, invalid_host_response=_http_rejection)
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -71,6 +74,22 @@ def test_proxy_answers_400_in_the_route_api_error_shape_for_a_host_header_starle
 
     assert (response.status_code, response.json()) == (400, error)
     assert (response.headers["x-frame-options"], response.headers["x-content-type-options"]) == ("DENY", "nosniff")
+
+
+@needs_an_unparseable_bracketed_host
+@pytest.mark.parametrize("content_type", ("application/x-protobuf", "application/json"))
+def test_otlp_upload_with_a_host_header_starlette_cannot_parse_gets_a_400_in_the_exporters_format(
+    content_type: str,
+) -> None:
+    from litellm.proxy.proxy_server import app
+
+    response: Final = TestClient(app, raise_server_exceptions=False).post(
+        "/v1/traces", content=b"", headers={"host": "[1:2]", "content-type": content_type}
+    )
+
+    assert (response.status_code, response.headers["content-type"].split(";")[0]) == (400, content_type)
+    assert "Invalid host header" not in response.text
+    assert response.headers["x-content-type-options"] == "nosniff"
 
 
 @pytest.mark.parametrize("host", VALID_HOSTS)

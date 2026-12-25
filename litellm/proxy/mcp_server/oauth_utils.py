@@ -770,6 +770,14 @@ def get_byok_www_authenticate() -> str:
     return f'Bearer resource_metadata="{base_url}{BYOK_RESOURCE_METADATA_PATH}"'
 
 
+def _is_url_netloc(netloc: str) -> bool:
+    try:
+        urlsplit(f"//{netloc}")
+    except ValueError:
+        return False
+    return True
+
+
 def get_request_base_url(request: Request) -> str:
     """
     Get the base URL for the request, considering X-Forwarded-* headers.
@@ -796,7 +804,7 @@ def get_request_base_url(request: Request) -> str:
 
     scheme: Final = x_forwarded_proto if x_forwarded_proto else parsed.scheme
 
-    if x_forwarded_host:
+    if x_forwarded_host and _is_url_netloc(x_forwarded_host):
         # X-Forwarded-Host may already include port (e.g., "example.com:8080")
         if ":" in x_forwarded_host and not x_forwarded_host.startswith("["):
             netloc = x_forwarded_host

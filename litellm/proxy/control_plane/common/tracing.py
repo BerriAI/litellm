@@ -209,7 +209,8 @@ def _url_with_unvalidated_host(url: str, path: str) -> str:
     scheme, separator, rest = url.partition("://")
     if not separator:
         return path
-    return f"{scheme}://{re.split(r'[/?#]', rest, maxsplit=1)[0]}{path}"
+    netloc: Final = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return f"{scheme}://{netloc.rpartition('@')[2]}{path}"
 
 
 def _url_with_path(attributes: Mapping[str, object], path: str) -> str | None:
