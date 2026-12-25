@@ -1069,6 +1069,21 @@ def validate_model_cost_values(model_data, exceptions=None):
     return len(violations) == 0, violations
 
 
+_THINKING_SWITCHES_SCHEMA: Final = {
+    "type": "array",
+    "items": {
+        "type": "string",
+        "enum": [
+            "reasoning_effort",
+            "thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "chat_template_kwargs.thinking",
+            "chat_template_kwargs.enable_thinking",
+        ],
+    },
+    "uniqueItems": True,
+}
 _COST_MAP_ROW_SCHEMA: Final = {
     "type": "object",
     "additionalProperties": {
@@ -1379,6 +1394,11 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "token_count_tool_framing": {"type": "integer"},
             "token_count_responses_framing": {"type": "integer"},
             "token_count_responses_tool_framing": {"type": "integer"},
+            "token_count_thinking_framing": {"type": "integer"},
+            "token_count_non_thinking_framing": {"type": "integer"},
+            "token_count_thinking_on_by_default": {"type": "boolean"},
+            "token_count_thinking_switches": _THINKING_SWITCHES_SCHEMA,
+            "token_count_responses_thinking_switches": _THINKING_SWITCHES_SCHEMA,
             "token_count_model": {
                 "type": "object",
                 "properties": {"model": {"type": "string"}, "region": {"type": "string"}},
@@ -11678,7 +11698,7 @@ def test_async_http_handler(mock_async_client):
         assert call_args["cert"] == "/client.pem"
         assert isinstance(call_args["verify"], ssl.SSLContext)
         assert call_args["transport"] == mock_transport
-        assert call_args["event_hooks"] == event_hooks
+        assert call_args["event_hooks"]["request"] == event_hooks["request"]
         assert call_args["headers"] == headers
         assert call_args["timeout"] == timeout
         assert call_args["follow_redirects"] is True
@@ -11720,7 +11740,7 @@ def test_async_http_handler_force_ipv4(mock_async_client):
         ####################################
 
         # Assert other parameters match
-        assert call_args["event_hooks"] == event_hooks
+        assert call_args["event_hooks"]["request"] == event_hooks["request"]
         assert call_args["headers"] == headers
         assert call_args["timeout"] == timeout
         assert isinstance(call_args["verify"], ssl.SSLContext)

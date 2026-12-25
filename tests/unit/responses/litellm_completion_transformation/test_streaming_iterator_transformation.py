@@ -2859,6 +2859,65 @@ def _thinking_chunk(thinking: str, signature: str | None, text_offset: int | Non
     )
 
 
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_web_search_that_finishes_before_the_answer_is_announced_before_the_answer(sync_mode: bool) -> None:
+    call_id: Final = "srvtoolu_01Search"
+    result: Final = {
+        "type": "web_search_tool_result",
+        "tool_use_id": call_id,
+        "content": [{"type": "web_search_result", "url": "https://example.com/one"}],
+    }
+    deltas: Final = (
+        Delta(
+            role="assistant",
+            content="",
+            provider_specific_fields={
+                "web_search_calls": [build_web_search_call(call_id, {}, {"content": []}, status="in_progress")]
+            },
+        ),
+        Delta(
+            content="",
+            provider_specific_fields={
+                "web_search_results": [result],
+                "web_search_calls": [build_web_search_call(call_id, {"query": "one"}, result)],
+            },
+        ),
+        Delta(content="Linz has about 210,000 people."),
+        Delta(content=None),
+    )
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-fable-5-1",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            ModelResponseStream(
+                id=CHAT_COMPLETION_ID,
+                created=1748575031,
+                model="claude-fable-5-1",
+                object="chat.completion.chunk",
+                choices=[
+                    StreamingChoices(index=0, delta=delta, finish_reason="stop" if index == len(deltas) - 1 else None)
+                ],
+            )
+            for index, delta in enumerate(deltas)
+        ),
+        request_input="search",
+        responses_api_request={"tools": [{"type": "web_search"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = (
+        [event.model_dump(exclude_none=True) for event in iterator]
+        if sync_mode
+        else [event.model_dump(exclude_none=True) async for event in iterator]
+    )
+
+    assert [
+        (event["output_index"], event["item"]["type"])
+        for event in events
+        if event["type"] == "response.output_item.added"
+    ] == [(0, "web_search_call"), (1, "message")], "an SDK stream helper indexes items in the order they are added"
+
+
 @pytest.mark.asyncio
 async def test_thinking_streamed_after_text_opens_a_new_reasoning_item_after_the_message() -> None:
     plan: Final = "I will check Linz first. "
