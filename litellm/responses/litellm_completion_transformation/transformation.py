@@ -99,7 +99,6 @@ from litellm.litellm_core_utils.tool_fields import (
     qualified_member_name,
 )
 from litellm.llms.anthropic.common_utils import (
-    AnthropicModelInfo,
     anthropic_server_tool_call_params,
     anthropic_server_tool_calls,
     carries_anthropic_server_state,
@@ -1008,10 +1007,8 @@ def _with_only_the_newest_thinking_block_per_step(turn: Sequence[_MessageT]) -> 
     )
 
 
-def _last_assistant_turn_start(messages: Sequence[object]) -> int:
-    return len(messages) - sum(
-        1 for _ in takewhile(lambda message: message_field(message, "role") == "assistant", reversed(messages))
-    )
+def _trailing_reasoning_run_start(messages: Sequence[object]) -> int:
+    return len(messages) - sum(1 for _ in takewhile(_is_reasoning_only_message, reversed(messages)))
 
 
 SessionMessage: TypeAlias = (
@@ -1388,6 +1385,24 @@ def target_fills_empty_user_turns(model: str, custom_llm_provider: str | None, b
     )
 
 
+def target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+
+    chat_config: Final = _resolved_chat_config(model, custom_llm_provider)
+    if not (isinstance(chat_config, AmazonConverseConfig) or chat_config_builds_anthropic_request(chat_config)):
+        return False
+    try:
+        _, resolved_provider = resolve_model_and_provider_for_metadata(
+            model=model, custom_llm_provider=custom_llm_provider
+        )
+    except BadRequestError:
+        return False
+    return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
+
+
 def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bool:
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
@@ -1421,18 +1436,6 @@ def _target_keeps_item_marks(
     if custom_llm_provider == "databricks":
         return "claude" in model.lower()
     return custom_llm_provider == "bedrock" and _bedrock_target_keeps_item_marks(model, drop_params, model_info)
-
-
-def _target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) -> bool:
-    """Reads the flag from the model map alone for a name that is not Claude's, since the
-    provider-aware lookup can call the provider to describe a model the map does not list."""
-    key: Final = "supports_thinking_block_binding"
-    if "claude" in model.lower():
-        return AnthropicModelInfo.supports_model_capability(model, key, custom_llm_provider or "")
-    return (
-        AnthropicModelInfo._get_model_capability(model, key)  # pyright: ignore[reportPrivateUsage]  # Shared API
-        is True
-    )
 
 
 def _refuses_marks_on_tool_blocks(model: str, custom_llm_provider: str | None) -> bool:
@@ -1923,6 +1926,7 @@ class LiteLLMCompletionResponsesConfig:
             drops_unsupported_params(request_kwargs.get("drop_params")),
             routed_model_info(request_kwargs.get("model_info")),
         )
+        binds_thinking_blocks: Final = target_binds_thinking_blocks(model, custom_llm_provider)
         request_input: Final = with_compaction_items_as_params(input)
         native_compaction: Final = _replays_compaction_block(
             request_input, context_management
@@ -1945,7 +1949,8 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=chat_config_builds_anthropic_request(
                 _resolved_chat_config(model, custom_llm_provider)
             ),
-            target_binds_thinking_blocks=_target_binds_thinking_blocks(model, custom_llm_provider),
+            request_has_remote_mcp=False if binds_thinking_blocks else None,
+            target_binds_thinking_blocks=binds_thinking_blocks,
         )
         converted_messages: Final = (
             input_messages
@@ -2401,7 +2406,10 @@ class LiteLLMCompletionResponsesConfig:
         ``request_has_remote_mcp`` is on when the request offers a remote MCP
         tool. Claude returns no item for a remote MCP step, so the thinking
         blocks it wrote on both sides of that step arrive in one reasoning item
-        and every turn is read as one that may hold such a step.
+        and every turn is read as one that may hold such a step. It stays off
+        for a model that binds thinking blocks to their history, which writes
+        several blocks in a row with no step between them and rejects a turn
+        resent without any of them.
 
         ``target_binds_thinking_blocks`` is off when the target model accepts a
         turn with earlier thinking blocks left out, see
@@ -2448,8 +2456,9 @@ class LiteLLMCompletionResponsesConfig:
                 if turn in turns_with_an_unreplayed_tool_step and (
                     _input.get("type") == "reasoning" or _is_unreplayed_tool_step(_input)
                 ):
-                    messages[_last_assistant_turn_start(messages) :] = _with_only_the_newest_thinking_block_per_step(
-                        (*messages[_last_assistant_turn_start(messages) :], *chat_completion_messages)
+                    reasoning_run_start = _trailing_reasoning_run_start(messages)
+                    messages[reasoning_run_start:] = _with_only_the_newest_thinking_block_per_step(
+                        (*messages[reasoning_run_start:], *chat_completion_messages)
                     )
                     continue
 
@@ -4359,7 +4368,7 @@ class LiteLLMCompletionResponsesConfig:
         return anthropic_stop_reason(choice.message) == "pause_turn"
 
     @staticmethod
-    def _responses_status_for_choice(choice: Choices) -> ResponsesAPIStatus:
+    def responses_status_for_choice(choice: Choices) -> ResponsesAPIStatus:
         if LiteLLMCompletionResponsesConfig._is_paused_turn(choice):
             return "completed"
         return LiteLLMCompletionResponsesConfig._map_chat_completion_finish_reason_to_responses_status(
@@ -4547,7 +4556,7 @@ class LiteLLMCompletionResponsesConfig:
             previous_response_id=echoed.get("previous_response_id"),
             reasoning=echoed_reasoning(responses_api_request),
             status=(
-                LiteLLMCompletionResponsesConfig._responses_status_for_choice(choices[0]) if choices else "incomplete"
+                LiteLLMCompletionResponsesConfig.responses_status_for_choice(choices[0]) if choices else "incomplete"
             ),
             text=echoed.get("text") or {},
             truncation=echoed.get("truncation"),
@@ -4748,7 +4757,7 @@ class LiteLLMCompletionResponsesConfig:
                         GenericResponseOutputItem(
                             type="reasoning",
                             id=mint_reasoning_item_id(),
-                            status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice),
+                            status=LiteLLMCompletionResponsesConfig.responses_status_for_choice(choice),
                             role="assistant",
                             content=[
                                 OutputText(
@@ -4832,6 +4841,7 @@ class LiteLLMCompletionResponsesConfig:
             message.model_copy(
                 update={
                     "id": message.id if index == 0 else f"msg_{uuid.uuid4()}",
+                    "status": message.status if index == len(texts) - 1 and written[-1][0] else "completed",
                     "content": [
                         OutputText(
                             type="output_text",
@@ -4970,7 +4980,7 @@ class LiteLLMCompletionResponsesConfig:
                     GenericResponseOutputItem(
                         type="message",
                         id=f"msg_{uuid.uuid4()}",
-                        status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice),
+                        status=LiteLLMCompletionResponsesConfig.responses_status_for_choice(choice),
                         role=choice.message.role,
                         content=list(content),
                     )
