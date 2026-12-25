@@ -5748,6 +5748,7 @@ class TestMCPServerManagerReload:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db = mock_prisma.db
+        mock_prisma.db.query_raw = AsyncMock(return_value=())
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(
             return_value=[healthy_row, bad_row, another_healthy_row]
         )
@@ -5822,6 +5823,7 @@ class TestMCPServerManagerReload:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db = mock_prisma.db
+        mock_prisma.db.query_raw = AsyncMock(return_value=())
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[healthy_row, bad_openapi_row])
         mock_prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
         with (
