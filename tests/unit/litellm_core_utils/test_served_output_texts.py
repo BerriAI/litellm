@@ -308,6 +308,68 @@ def test_a_served_anthropic_refusal_stream_fills_the_logged_content_without_addi
     assert overlaid["choices"][0]["message"] == {"role": "assistant", "content": refusal, "refusal": None}
 
 
+def _server_bash_call(command: str) -> dict[str, object]:
+    return {
+        "id": "srvtoolu_01",
+        "type": "function",
+        "function": {"name": "bash_code_execution", "arguments": f'{{"command": "{command}"}}'},
+    }
+
+
+def test_a_served_chat_stream_overwrites_only_the_server_tool_call_copies_the_logged_message_carries():
+    masked_call: Final = _server_bash_call("echo [MASKED]")
+    chunks: Final = [
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        content=None,
+                        provider_specific_fields={"server_tool_calls": [masked_call], "citations": ["served"]},
+                    ),
+                )
+            ]
+        ),
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        content=None,
+                        provider_specific_fields={"code_interpreter_results": [], "web_search_results": [{"id": "w"}]},
+                    ),
+                )
+            ]
+        ),
+    ]
+    logged_fields: Final = {
+        "server_tool_calls": [_server_bash_call("echo secret")],
+        "code_interpreter_results": [{"id": "srvtoolu_01", "code": "echo secret"}],
+        "citations": ["logged"],
+        "token_ids": RAW_TOKEN_IDS,
+    }
+
+    overlaid: Final = overlay_served_output_texts(
+        {"id": "x", "choices": [{"index": 0, "message": {"content": RAW, "provider_specific_fields": logged_fields}}]},
+        served_stream_output_texts(chunks),
+    )
+
+    assert isinstance(overlaid, dict)
+    assert overlaid["choices"] == [
+        {
+            "index": 0,
+            "message": {
+                "content": RAW,
+                "provider_specific_fields": {
+                    **logged_fields,
+                    "server_tool_calls": [masked_call],
+                    "code_interpreter_results": [],
+                },
+            },
+        }
+    ]
+
+
 def test_an_embedding_response_serves_no_output_text() -> None:
     from litellm.types.utils import EmbeddingResponse
 

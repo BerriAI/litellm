@@ -1,5 +1,6 @@
-"""Assistant text the caller received, per choice, so the logging payload stores the response a
-post-call guardrail rewrote rather than the provider response the proxy assembled before it ran."""
+"""Assistant text and, on a chat stream, the server tool call copies the caller received, per choice, so the
+logging payload stores the response a post-call guardrail rewrote rather than the provider response the proxy
+assembled before it ran."""
 
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ _JSON_LIST: Final = TypeAdapter(list[object])
 class ServedChoiceText(NamedTuple):
     content: str | None
     refusal: str | None = None
+    server_tool_fields: Mapping[str, object] | None = None
 
 
 ServedTexts = tuple[ServedChoiceText, ...]
@@ -66,6 +68,8 @@ class _TextCompletionChunk(LiteLLMBaseModel):
 
 
 def _as_json_object(response: object) -> dict[str, object] | None:
+    if response is None:
+        return None
     candidate: Final = response.model_dump() if isinstance(response, BaseModel) else response
     try:
         return _JSON_OBJECT.validate_python(candidate)
@@ -82,8 +86,8 @@ def _text_or_none(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _carries_text(served: ServedChoiceText) -> bool:
-    return served.content is not None or served.refusal is not None
+def _carries_output(served: ServedChoiceText) -> bool:
+    return served.content is not None or served.refusal is not None or served.server_tool_fields is not None
 
 
 def _payload_texts(payload: object) -> ServedChoiceText:
@@ -93,7 +97,7 @@ def _payload_texts(payload: object) -> ServedChoiceText:
 
 
 def _served_or_none(texts: ServedTexts) -> ServedTexts | None:
-    return texts if any(_carries_text(text) for text in texts) else None
+    return texts if any(_carries_output(text) for text in texts) else None
 
 
 def _chat_texts(response: ModelResponse) -> ServedTexts | None:
@@ -148,7 +152,11 @@ def served_output_texts(response: object) -> ServedTexts | None:
 def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
     chat_chunks: Final = tuple(chunk for chunk in chunks if isinstance(chunk, ModelResponseStream))
     if chunks and len(chat_chunks) == len(chunks):
-        return _indexed_texts_by_choice(tuple(chain.from_iterable(_chat_chunk_texts(chunk) for chunk in chat_chunks)))
+        from litellm.llms.anthropic.common_utils import SERVER_TOOL_CALL_FIELDS
+
+        return _indexed_texts_by_choice(
+            tuple(chain.from_iterable(_chat_chunk_texts(chunk, SERVER_TOOL_CALL_FIELDS) for chunk in chat_chunks))
+        )
     if chunks and all(isinstance(chunk, TextCompletionResponse) for chunk in chunks):
         return _indexed_texts_by_choice(
             tuple(chain.from_iterable(_text_completion_chunk_texts(chunk) for chunk in chunks))
@@ -164,8 +172,26 @@ def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
     return _chat_texts(assembled) if assembled is not None else None
 
 
-def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, ServedChoiceText], ...]:
-    return tuple((choice.index or 0, _payload_texts(choice.delta)) for choice in chunk.choices)
+def _chat_chunk_texts(
+    chunk: ModelResponseStream, server_tool_fields: frozenset[str]
+) -> tuple[tuple[int, ServedChoiceText], ...]:
+    return tuple(
+        (
+            choice.index or 0,
+            _payload_texts(choice.delta)._replace(
+                server_tool_fields=_carried_server_tool_fields(choice.delta, server_tool_fields)
+            ),
+        )
+        for choice in chunk.choices
+    )
+
+
+def _carried_server_tool_fields(delta: object, server_tool_fields: frozenset[str]) -> Mapping[str, object] | None:
+    fields: Final = _as_json_object(getattr(delta, "provider_specific_fields", None))
+    if fields is None:
+        return None
+    carried: Final = {key: value for key, value in fields.items() if key in server_tool_fields}
+    return _JSON_OBJECT.dump_python(carried) if carried else None
 
 
 def _text_completion_chunk_texts(chunk: object) -> tuple[tuple[int, ServedChoiceText], ...]:
@@ -178,10 +204,17 @@ def _joined_text(parts: Sequence[str | None]) -> str | None:
     return "".join(texts) if texts else None
 
 
+def _merged_fields(parts: Sequence[Mapping[str, object] | None]) -> Mapping[str, object] | None:
+    carried: Final = tuple(part for part in parts if part is not None)
+    return dict(chain.from_iterable(part.items() for part in carried)) if carried else None
+
+
 def _joined_choice_text(indexed_texts: Sequence[tuple[int, ServedChoiceText]], index: int) -> ServedChoiceText:
     pieces: Final = tuple(text for text_index, text in indexed_texts if text_index == index)
     return ServedChoiceText(
-        _joined_text(tuple(piece.content for piece in pieces)), _joined_text(tuple(piece.refusal for piece in pieces))
+        _joined_text(tuple(piece.content for piece in pieces)),
+        _joined_text(tuple(piece.refusal for piece in pieces)),
+        _merged_fields(tuple(piece.server_tool_fields for piece in pieces)),
     )
 
 
@@ -254,13 +287,26 @@ def _changed_message_texts(message: Mapping[str, object], served: ServedChoiceTe
     }
 
 
+def _served_server_tool_fields(
+    message: Mapping[str, object], served_fields: Mapping[str, object] | None
+) -> Mapping[str, object]:
+    logged_fields: Final = _as_json_object(message.get("provider_specific_fields"))
+    if served_fields is None or logged_fields is None:
+        return {}
+    replaced: Final = {
+        key: value for key, value in served_fields.items() if key in logged_fields and logged_fields[key] != value
+    }
+    return {"provider_specific_fields": {**logged_fields, **replaced}} if replaced else {}
+
+
 def _choice_with_message_texts(
     choice: object, choice_obj: Mapping[str, object], message: Mapping[str, object], served: ServedChoiceText
 ) -> object:
     changed: Final = _changed_message_texts(message, served)
-    if not changed:
+    served_fields: Final = _served_server_tool_fields(message, served.server_tool_fields)
+    if not changed and not served_fields:
         return choice
-    served_message: Final = {**message, **changed}
+    served_message: Final = {**message, **served_fields, **changed}
     if all(keeps_original_output(message.get(field), text) for field, text in changed.items()):
         return {**choice_obj, "message": served_message}
     return _without_token_data({**choice_obj, "message": _without_token_data(served_message)})

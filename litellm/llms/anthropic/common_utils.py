@@ -101,6 +101,7 @@ from litellm.types.llms.openai import (
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.proxy.model_listing import ModelInfoResponse
 from litellm.types.responses.main import (
+    OutputCodeInterpreterCall,
     ResponseFunctionWebSearch,
     web_search_call_tool_id,
     with_hosted_web_tool_arguments,
@@ -3484,15 +3485,7 @@ def message_dict_with_server_tool_calls_split_out(message: object) -> object:
         "provider_specific_fields": {
             **fields,
             "server_tool_calls": list(server_tool_calls),
-            **(
-                {
-                    "web_search_calls": _rewritten_web_search_calls(
-                        fields["web_search_calls"], changed, _with_hosted_web_call_arguments
-                    )
-                }
-                if changed and fields.get("web_search_calls") is not None
-                else {}
-            ),
+            **(_hosted_calls_with_arguments(fields, changed, _RESPONSE_HOSTED_CALL_REWRITES) if changed else {}),
         },
     }
 
@@ -3517,14 +3510,14 @@ def write_anthropic_server_tool_calls(
         **(holder.provider_specific_fields or {}),
         "server_tool_calls": list(rewritten),
     }
-    write_anthropic_hosted_web_call_arguments(holder, changed_server_tool_call_arguments(original, rewritten))
+    write_anthropic_hosted_call_arguments(holder, changed_server_tool_call_arguments(original, rewritten))
 
 
 def write_request_server_tool_calls(message: object, rewritten: tuple[ChatCompletionAssistantToolCall, ...]) -> None:
     original: Final = anthropic_server_tool_call_params(message)
     if rewritten == original:
         return
-    write_request_hosted_web_call_arguments(message, changed_server_tool_call_arguments(original, rewritten))
+    write_request_hosted_call_arguments(message, changed_server_tool_call_arguments(original, rewritten))
     fields: Final = validated_object_mapping(message_field(message, "provider_specific_fields")) or {}
     if not isinstance(message, dict):
         return
@@ -3534,17 +3527,16 @@ def write_request_server_tool_calls(message: object, rewritten: tuple[ChatComple
     }
 
 
-def write_request_hosted_web_call_arguments(message: object, arguments_by_tool_id: Mapping[str, str]) -> None:
+def write_request_hosted_call_arguments(message: object, arguments_by_tool_id: Mapping[str, str]) -> None:
     fields: Final = validated_object_mapping(message_field(message, "provider_specific_fields"))
     if not arguments_by_tool_id or not isinstance(message, dict) or fields is None:
         return
-    if fields.get("web_search_calls") is None:
+    rewritten: Final = _hosted_calls_with_arguments(fields, arguments_by_tool_id, _REQUEST_HOSTED_CALL_REWRITES)
+    if not rewritten:
         return
     message["provider_specific_fields"] = {  # rebind-ok: a rewritten call's hosted copy must not keep its old input
         **fields,
-        "web_search_calls": _rewritten_web_search_calls(
-            fields["web_search_calls"], arguments_by_tool_id, _jsonable_hosted_web_call
-        ),
+        **rewritten,
     }
 
 
@@ -3571,19 +3563,34 @@ def changed_server_tool_call_arguments(
     )
 
 
-def write_anthropic_hosted_web_call_arguments(holder: Message | Delta, arguments_by_tool_id: Mapping[str, str]) -> None:
+def write_anthropic_hosted_call_arguments(holder: Message | Delta, arguments_by_tool_id: Mapping[str, str]) -> None:
     fields: Final[Mapping[str, object]] = holder.provider_specific_fields or {}
-    if not arguments_by_tool_id or not fields or fields.get("web_search_calls") is None:
+    if not arguments_by_tool_id or not fields:
+        return
+    rewritten: Final = _hosted_calls_with_arguments(fields, arguments_by_tool_id, _RESPONSE_HOSTED_CALL_REWRITES)
+    if not rewritten:
         return
     holder.provider_specific_fields = {  # rebind-ok: the hosted copy of a rewritten call must not keep its old input
         **fields,
-        "web_search_calls": _rewritten_web_search_calls(
-            fields["web_search_calls"], arguments_by_tool_id, _with_hosted_web_call_arguments
-        ),
+        **rewritten,
     }
 
 
-def _rewritten_web_search_calls(
+def _hosted_calls_with_arguments(
+    fields: Mapping[object, object] | Mapping[str, object],
+    arguments_by_tool_id: Mapping[str, str],
+    rewrites: tuple[tuple[str, Callable[[object, Mapping[str, str]], object]], ...],
+) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            key: _rewritten_hosted_calls(fields[key], arguments_by_tool_id, rewrite)
+            for key, rewrite in rewrites
+            if fields.get(key) is not None
+        }
+    )
+
+
+def _rewritten_hosted_calls(
     calls: object,
     arguments_by_tool_id: Mapping[str, str],
     rewrite: Callable[[object, Mapping[str, str]], object],
@@ -3614,6 +3621,40 @@ def _with_hosted_web_call_arguments(item: object, arguments_by_tool_id: Mapping[
     return call.model_copy(update={"action": with_hosted_web_tool_arguments(call.action, arguments)})
 
 
+def _with_code_interpreter_call_code(item: object, arguments_by_tool_id: Mapping[str, str]) -> object:
+    arguments: Final = arguments_by_tool_id.get(_code_interpreter_call_tool_id(item) or "")
+    if arguments is None:
+        return item
+    code: Final = _bash_command(arguments)
+    if isinstance(item, OutputCodeInterpreterCall):
+        return item.model_copy(update={"code": code})
+    mapping: Final = validated_object_mapping(item)
+    return item if mapping is None else {**mapping, "code": code}
+
+
+def _bash_command(arguments: str) -> str:
+    try:
+        command: Final = _TOOL_CALL_FIELDS_ADAPTER.validate_json(arguments).get("command")
+    except ValidationError:
+        return ""
+    return command if isinstance(command, str) else ""
+
+
+def _code_interpreter_call_tool_id(item: object) -> str | None:
+    tool_id: Final = message_field(item, "id")
+    return tool_id if isinstance(tool_id, str) else None
+
+
+_RESPONSE_HOSTED_CALL_REWRITES: Final = (
+    ("web_search_calls", _with_hosted_web_call_arguments),
+    ("code_interpreter_results", _with_code_interpreter_call_code),
+)
+_REQUEST_HOSTED_CALL_REWRITES: Final = (
+    ("web_search_calls", _jsonable_hosted_web_call),
+    ("code_interpreter_results", _with_code_interpreter_call_code),
+)
+
+
 def without_anthropic_server_tool_calls(holder: Message, tool_ids: frozenset[str]) -> None:
     fields: Final[Mapping[str, object]] = holder.provider_specific_fields or {}
     holder.provider_specific_fields = {  # rebind-ok: a denied call must leave every copy of the message it was on
@@ -3621,22 +3662,24 @@ def without_anthropic_server_tool_calls(holder: Message, tool_ids: frozenset[str
         "server_tool_calls": [
             call for call in anthropic_server_tool_call_params(holder) if _server_tool_call_id(call) not in tool_ids
         ],
-        **(
-            {"web_search_calls": _web_search_calls_without(fields["web_search_calls"], tool_ids)}
-            if fields.get("web_search_calls") is not None
-            else {}
-        ),
+        **{
+            key: _hosted_calls_without(fields[key], tool_ids, hosted_call_tool_id)
+            for key, hosted_call_tool_id in _HOSTED_CALL_TOOL_IDS
+            if fields.get(key) is not None
+        },
     }
 
 
-def _web_search_calls_without(calls: object, tool_ids: frozenset[str]) -> object:
+def _hosted_calls_without(
+    calls: object, tool_ids: frozenset[str], hosted_call_tool_id: Callable[[object], str | None]
+) -> object:
     mapping: Final = validated_object_mapping(calls)
     if mapping is not None:
-        return {key: call for key, call in mapping.items() if _hosted_web_call_tool_id(call) not in tool_ids}
+        return {key: call for key, call in mapping.items() if hosted_call_tool_id(call) not in tool_ids}
     items: Final = validated_object_list(calls)
     if items is None:
         return calls
-    return [call for call in items if _hosted_web_call_tool_id(call) not in tool_ids]
+    return [call for call in items if hosted_call_tool_id(call) not in tool_ids]
 
 
 def _hosted_web_call_tool_id(item: object) -> str | None:
@@ -3644,6 +3687,25 @@ def _hosted_web_call_tool_id(item: object) -> str | None:
         return web_search_call_tool_id(_WEB_SEARCH_CALL_ADAPTER.validate_python(item).id)
     except ValidationError:
         return None
+
+
+def _tool_result_tool_use_id(item: object) -> str | None:
+    tool_use_id: Final = message_field(item, "tool_use_id")
+    return tool_use_id if isinstance(tool_use_id, str) else None
+
+
+_HOSTED_CALL_TOOL_IDS: Final = (
+    ("web_search_calls", _hosted_web_call_tool_id),
+    ("code_interpreter_results", _code_interpreter_call_tool_id),
+    ("tool_results", _tool_result_tool_use_id),
+    ("web_search_results", _tool_result_tool_use_id),
+)
+SERVER_TOOL_CALL_FIELDS: Final = frozenset(
+    (
+        "server_tool_calls",
+        *(key for key, _ in (*_HOSTED_CALL_TOOL_IDS, *_RESPONSE_HOSTED_CALL_REWRITES, *_REQUEST_HOSTED_CALL_REWRITES)),
+    )
+)
 
 
 def write_anthropic_server_tool_call_arguments(holder: Message | Delta, index: int, arguments: str) -> None:

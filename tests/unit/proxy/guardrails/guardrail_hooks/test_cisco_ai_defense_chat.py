@@ -40,6 +40,7 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     patch,
     pytest,
 )
+import json
 from typing import Final, Literal
 
 from typing_extensions import ReadOnly, TypedDict
@@ -2025,6 +2026,52 @@ class TestCiscoAIDefenseToolCallBypass:
             ]
         }
         assert message.tool_calls[0].function.arguments == "{}"
+
+    @pytest.mark.asyncio
+    async def test_pre_call_redact_clears_every_copy_of_a_sent_back_server_bash_call(self):
+        command: Final = "echo -n 123-45-6789 | wc -c"
+        data: Final = {
+            "messages": [
+                {"role": "user", "content": "count the digits of my SSN 123-45-6789"},
+                {
+                    "role": "assistant",
+                    "content": "It has 11 characters.",
+                    "provider_specific_fields": {
+                        "server_tool_calls": [
+                            {
+                                "id": "srvtoolu_01Bash",
+                                "type": "function",
+                                "function": {"name": "bash_code_execution", "arguments": json.dumps({"command": command})},
+                            }
+                        ],
+                        "code_interpreter_results": [
+                            {
+                                "type": "code_interpreter_call",
+                                "id": "srvtoolu_01Bash",
+                                "code": command,
+                                "container_id": "container_01",
+                                "status": "completed",
+                                "outputs": [{"type": "logs", "logs": "11\n"}],
+                            }
+                        ],
+                    },
+                },
+                {"role": "user", "content": "thanks"},
+            ]
+        }
+        g: Final = _make_guardrail(on_flagged_action="block")
+
+        with _patch_inspection_post(g, AsyncMock(return_value=_redact_response(sanitized_text="[REDACTED]"))):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="completion"
+            )
+
+        fields: Final = data["messages"][1]["provider_specific_fields"]
+        assert [call["function"]["arguments"] for call in fields["server_tool_calls"]] == ["{}"]
+        assert [(result["id"], result["code"], result["outputs"]) for result in fields["code_interpreter_results"]] == [
+            ("srvtoolu_01Bash", "", [{"type": "logs", "logs": "11\n"}])
+        ]
+        assert "123-45-6789" not in json.dumps(data["messages"][1])
 
 
 class TestCiscoAIDefenseToolDefinitions:

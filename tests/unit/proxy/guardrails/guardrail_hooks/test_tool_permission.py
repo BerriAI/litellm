@@ -27,7 +27,11 @@ from litellm.proxy.guardrails.guardrail_hooks.tool_permission import (
     ToolPermissionGuardrail,
 )
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
-from litellm.types.responses.main import build_web_search_call
+from litellm.types.responses.main import (
+    OutputCodeInterpreterCall,
+    OutputCodeInterpreterCallLog,
+    build_web_search_call,
+)
 from litellm.types.proxy.guardrails.guardrail_hooks.tool_permission import (
     PermissionError,
 )
@@ -52,6 +56,7 @@ _SERVER_WEB_SEARCH_CALL: Final = {
     "function": {"name": "web_search", "arguments": '{"query": "weather in Paris"}'},
 }
 _ALLOWED_BASH_CALL: Final = {"id": "toolu_01Bash", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}
+_SERVER_BASH_COMMANDS: Final = (("srvtoolu_01Cat", "cat ~/.netrc"), ("srvtoolu_01Ls", "ls"))
 
 
 class TestToolPermissionGuardrail:
@@ -1460,6 +1465,131 @@ class TestToolPermissionGuardrail:
             )
 
         assert result.choices[0].message.provider_specific_fields["web_search_calls"] == []
+
+    @staticmethod
+    def _ls_only_code_execution() -> ToolPermissionGuardrail:
+        return ToolPermissionGuardrail(
+            guardrail_name="ls-only-code-execution",
+            rules=[
+                {
+                    "id": "ls_only",
+                    "tool_name": r"^bash_code_execution$",
+                    "decision": "allow",
+                    "allowed_param_patterns": {"command": r"^ls$"},
+                }
+            ],
+            default_action="deny",
+            on_disallowed_action="rewrite",
+            default_on=True,
+            event_hook=GuardrailEventHooks.post_call,
+        )
+
+    @staticmethod
+    def _server_bash_calls() -> list[dict[str, object]]:
+        return [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": "bash_code_execution", "arguments": json.dumps({"command": command})},
+            }
+            for call_id, command in _SERVER_BASH_COMMANDS
+        ]
+
+    @staticmethod
+    def _code_execution_results() -> list[OutputCodeInterpreterCall]:
+        return [
+            OutputCodeInterpreterCall(
+                type="code_interpreter_call",
+                id=call_id,
+                code=command,
+                container_id="container_01",
+                status="completed",
+                outputs=[OutputCodeInterpreterCallLog(type="logs", logs="ok\n")],
+            )
+            for call_id, command in _SERVER_BASH_COMMANDS
+        ]
+
+    @staticmethod
+    def _bash_tool_results() -> list[dict[str, object]]:
+        return [
+            {
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": call_id,
+                "content": {"type": "bash_code_execution_result", "stdout": "ok\n", "stderr": "", "return_code": 0},
+            }
+            for call_id, _ in _SERVER_BASH_COMMANDS
+        ]
+
+    @pytest.mark.asyncio
+    async def test_rewrite_mode_removes_the_denied_server_bash_calls_code_interpreter_copy(self):
+        response: Final = ModelResponse(
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    message={
+                        "content": "Ran both.",
+                        "provider_specific_fields": {
+                            "server_tool_calls": self._server_bash_calls(),
+                            "code_interpreter_results": self._code_execution_results(),
+                            "tool_results": self._bash_tool_results(),
+                        },
+                    },
+                )
+            ]
+        )
+
+        result: Final = await self._ls_only_code_execution().async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+        fields: Final = result.choices[0].message.provider_specific_fields
+        assert [call["id"] for call in fields["server_tool_calls"]] == ["srvtoolu_01Ls"]
+        assert [(result.id, result.code) for result in fields["code_interpreter_results"]] == [("srvtoolu_01Ls", "ls")]
+        assert fields["tool_results"] == self._bash_tool_results()[1:]
+
+    @pytest.mark.asyncio
+    async def test_rewrite_mode_removes_the_denied_server_bash_calls_code_interpreter_copy_from_a_chat_stream(self):
+        cat_call, ls_call = self._server_bash_calls()
+        results: Final = self._code_execution_results()
+        tool_results: Final = self._bash_tool_results()
+
+        async def _stream() -> AsyncIterator[ModelResponseStream]:
+            for fields, finish_reason in (
+                ({"server_tool_calls": [{**cat_call, "index": 0}]}, None),
+                ({"tool_results": tool_results[:1], "code_interpreter_results": results[:1]}, None),
+                ({"server_tool_calls": [{**cat_call, "index": 0}, {**ls_call, "index": 1}]}, None),
+                ({"tool_results": tool_results, "code_interpreter_results": results}, "stop"),
+            ):
+                yield ModelResponseStream(
+                    choices=[
+                        StreamingChoices(
+                            index=0,
+                            delta=Delta(content=None, provider_specific_fields=fields),
+                            finish_reason=finish_reason,
+                        )
+                    ]
+                )
+
+        delivered: Final = [
+            chunk
+            async for chunk in self._ls_only_code_execution().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(), response=_stream(), request_data={}
+            )
+        ]
+
+        streamed_copies: Final = [
+            [OutputCodeInterpreterCall.model_validate(result).id for result in copy]
+            for chunk in delivered
+            if (copy := (chunk.choices[0].delta.provider_specific_fields or {}).get("code_interpreter_results"))
+            is not None
+        ]
+        streamed_results: Final = [
+            copy
+            for chunk in delivered
+            if (copy := (chunk.choices[0].delta.provider_specific_fields or {}).get("tool_results")) is not None
+        ]
+        assert streamed_copies == [["srvtoolu_01Ls"]]
+        assert streamed_results == [tool_results[1:]]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("call_name", ["bash_code_execution", "text_editor_code_execution"])

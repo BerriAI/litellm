@@ -1,3 +1,4 @@
+import json
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -457,3 +458,68 @@ async def test_pangea_ai_guard_response_masks_claude_server_tool_call_inputs(pan
         ResponseFunctionWebSearch.model_validate(message["provider_specific_fields"]["web_search_calls"][0])
     )
     assert hosted_copy.action.url == "<URL>"
+
+
+def _claude_bash_call(command: str) -> ChatCompletionAssistantToolCall:
+    return {
+        "id": "srvtoolu_01Bash",
+        "type": "function",
+        "function": {"name": "bash_code_execution", "arguments": json.dumps({"command": command})},
+    }
+
+
+@pytest.mark.asyncio
+async def test_pangea_ai_guard_response_masks_every_copy_of_claude_bash_command(
+    pangea_guardrail: PangeaHandler,
+) -> None:
+    secret_command: Final = "echo AKIAQ7W3EXAMPLE4XYZ9"
+    masked_command: Final = "echo <AWS_ACCESS_KEY>"
+
+    async def _mask_bash_commands(
+        _handler: object, url: str, json: _AiGuardRequest, **_kwargs: object
+    ) -> httpx.Response:
+        masked_choices: Final = [
+            {**choice, "message": {**choice["message"], "tool_calls": [_claude_bash_call(masked_command)]}}
+            for choice in json["input"]["choices"]
+        ]
+        return httpx.Response(
+            status_code=200,
+            json={"result": {"blocked": False, "transformed": True, "output": {"choices": masked_choices}}},
+            request=httpx.Request(method="POST", url=url),
+        )
+
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post", new=_mask_bash_commands):
+        response: Final = await pangea_guardrail.async_post_call_success_hook(
+            data={"messages": [{"role": "user", "content": f"Run {secret_command}"}]},
+            user_api_key_dict=None,
+            response=ModelResponse(
+                choices=[
+                    Choices(
+                        message=Message(
+                            role="assistant",
+                            content="Done",
+                            provider_specific_fields={
+                                "server_tool_calls": [_claude_bash_call(secret_command)],
+                                "code_interpreter_results": [
+                                    {
+                                        "type": "code_interpreter_call",
+                                        "id": "srvtoolu_01Bash",
+                                        "code": secret_command,
+                                        "container_id": "container_01",
+                                        "status": "completed",
+                                        "outputs": [{"type": "logs", "logs": "ok\n"}],
+                                    }
+                                ],
+                            },
+                        )
+                    )
+                ]
+            ),
+        )
+
+    fields: Final = response.choices[0]["message"]["provider_specific_fields"]
+    assert fields["server_tool_calls"] == [_claude_bash_call(masked_command)]
+    assert [(result["id"], result["code"]) for result in fields["code_interpreter_results"]] == [
+        ("srvtoolu_01Bash", masked_command)
+    ]
+    assert "AKIAQ7W3EXAMPLE4XYZ9" not in json.dumps(fields)

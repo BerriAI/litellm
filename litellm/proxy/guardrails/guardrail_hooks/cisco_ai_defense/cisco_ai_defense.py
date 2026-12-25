@@ -45,6 +45,7 @@ from litellm.llms.anthropic.common_utils import (
     tool_calls_with_server_tool_calls,
     with_server_tool_call_arguments,
     write_anthropic_server_tool_calls,
+    write_request_server_tool_calls,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     hosted_web_tool_arguments,
@@ -1754,13 +1755,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         match message:
             case Message() | Delta():
                 write_anthropic_server_tool_calls(message, cleared)
-            case dict() if cleared:
-                message["provider_specific_fields"] = {  # rebind-ok: a redaction must land on the message it scanned
-                    **(message.get("provider_specific_fields") or {}),
-                    "server_tool_calls": list(cleared),
-                }
             case _:
-                pass
+                write_request_server_tool_calls(message, cleared)
 
     def _redact_responses_api_output(
         self,

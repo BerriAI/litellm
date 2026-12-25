@@ -250,6 +250,7 @@ from litellm.litellm_core_utils.redact_messages import (
     TokenDataCheckedFields,
     drop_token_ids,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
+    sync_hidden_provider_fields_to_message,
     without_hidden_token_data,
 )
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
@@ -5840,9 +5841,11 @@ class ProxyLogging:
         3. /image/generation
         4. /files
         """
-        return await without_hidden_token_data(
+        served: Final = await without_hidden_token_data(
             response, self._post_call_success_response(data, response, user_api_key_dict)
         )
+        sync_hidden_provider_fields_to_message(served)
+        return served
 
     async def _post_call_success_response(
         self,

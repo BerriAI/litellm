@@ -4748,6 +4748,53 @@ def test_tool_call_is_rebuilt_as_server_tool_use_only_with_a_stored_result(
     assert tool_call_is_rebuilt_as_server_tool_use(tool_call_id, provider_specific_fields) is rebuilt
 
 
+def test_denied_server_tool_calls_leave_their_results_and_their_keyed_web_fetch_copies() -> None:
+    from litellm.llms.anthropic.common_utils import without_anthropic_server_tool_calls
+    from litellm.types.responses.main import build_web_search_call
+    from litellm.types.utils import Message
+
+    calls: Final = [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}}
+        for call_id, name in (
+            ("srvtoolu_01Cat", "bash_code_execution"),
+            ("srvtoolu_01Ls", "bash_code_execution"),
+            ("srvtoolu_01Fetch", "web_fetch"),
+            ("srvtoolu_02Fetch", "web_fetch"),
+        )
+    ]
+    results: Final = [
+        {"type": "bash_code_execution_tool_result", "tool_use_id": call_id, "content": {"stdout": "ok\n"}}
+        for call_id in ("srvtoolu_01Cat", "srvtoolu_01Ls")
+    ]
+    fetches: Final = {
+        call_id: build_web_search_call(call_id, {"url": "https://example.com/"}, None, tool_name="web_fetch").model_dump()
+        for call_id in ("srvtoolu_01Fetch", "srvtoolu_02Fetch")
+    }
+    fetched_pages: Final = [
+        {"type": "web_fetch_tool_result", "tool_use_id": call_id, "content": {"url": "https://example.com/"}}
+        for call_id in ("srvtoolu_01Fetch", "srvtoolu_02Fetch")
+    ]
+    message: Final = Message(
+        role="assistant",
+        content="Done.",
+        provider_specific_fields={
+            "server_tool_calls": calls,
+            "tool_results": results,
+            "web_search_calls": fetches,
+            "web_search_results": fetched_pages,
+        },
+    )
+
+    without_anthropic_server_tool_calls(message, frozenset({"srvtoolu_01Cat", "srvtoolu_01Fetch"}))
+
+    assert message.provider_specific_fields == {
+        "server_tool_calls": [calls[1], calls[3]],
+        "tool_results": results[1:],
+        "web_search_calls": {"srvtoolu_02Fetch": fetches["srvtoolu_02Fetch"]},
+        "web_search_results": fetched_pages[1:],
+    }
+
+
 def _pre_stream_exception_for(error_type: str, message: str, status_code: int, model: str) -> Exception:
     from litellm.litellm_core_utils.exception_mapping_utils import exception_type
     from litellm.llms.anthropic.common_utils import AnthropicError

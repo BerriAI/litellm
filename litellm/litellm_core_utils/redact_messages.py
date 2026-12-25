@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     has_attributes,
 )
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
 from litellm.litellm_core_utils.typed_result_redaction import redacted_typed_result
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
@@ -53,6 +54,8 @@ from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
     CallTypes,
+    Choices,
+    ModelResponse,
     StandardCallbackDynamicParams,
     StandardLoggingRecoveredProviderError,
 )
@@ -659,6 +662,26 @@ async def without_hidden_token_data(response: object, hooked: Awaitable[_Hooked]
     result: Final = await hooked
     _drop_token_data_of_rewritten_outputs(response if result is None else result, outputs_before)
     return result
+
+
+def sync_hidden_provider_fields_to_message(response: object) -> None:
+    hidden_fields: Final = _as_mapping((get_hidden_params(response) or {}).get("provider_specific_fields"))
+    served_fields: Final = _served_message_provider_fields(response)
+    if hidden_fields is None or served_fields is None:
+        return
+    set_hidden_param(
+        response,
+        "provider_specific_fields",
+        {**hidden_fields, **{key: value for key, value in served_fields.items() if key in hidden_fields}},
+    )
+
+
+def _served_message_provider_fields(response: object) -> Mapping[str, object] | None:
+    match response:
+        case ModelResponse(choices=[Choices(message=message)]):
+            return _as_mapping(attribute_or_none(message, "provider_specific_fields"))
+        case _:
+            return None
 
 
 class TokenDataCheckedFields(LiveFields):
