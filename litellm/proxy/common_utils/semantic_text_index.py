@@ -173,7 +173,9 @@ def router_embedder(
                 processed.metadata,
                 key_tags,
                 router.settings().tag_routing_prefix or "",
-                _deployment_tags(router.registry().deployments(processed.model, source="all")),
+                _deployment_tags(
+                    router.registry().deployments(processed.model, team_id=user_api_key_dict.team_id) or ()
+                ),
             ),
             **routing,
         )
