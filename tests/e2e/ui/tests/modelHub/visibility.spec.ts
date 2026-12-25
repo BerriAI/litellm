@@ -70,7 +70,7 @@ test.describe("AI Hub visibility", () => {
     await dialog.getByRole("button", { name: "Save Publication List" }).click();
     await expect(page.getByText("MCP Hub publication list updated")).toBeVisible();
     await expect(dialog).toBeHidden();
-    expect(bodies).toEqual([{ mcp_server_ids: [] }]);
+    expect(bodies).toEqual([{ mcp_server_ids: [], previous_mcp_server_ids: [id] }]);
   });
 
   test("publishes and unpublishes only the skills whose visibility changed", async ({ page, request }) => {
@@ -134,10 +134,18 @@ test.describe("AI Hub visibility", () => {
       .sort(([, a], [, b]) => a.index - b.index)
       .map(([name, { url }], index) => [name, { url, index }]);
     const writes: unknown[] = [];
+    const sentPrevious: unknown[] = [];
+    const kept: Promise<unknown>[] = [];
     page.on("request", (sent) => {
       if (sent.method() === "POST" && new URL(sent.url()).pathname === linksEndpoint) {
-        const { useful_links, ...extra } = sent.postDataJSON();
+        const { useful_links, previous_useful_links, ...extra } = sent.postDataJSON();
         writes.push({ ...extra, useful_links: Object.entries(useful_links) });
+        sentPrevious.push(previous_useful_links);
+      }
+    });
+    page.on("response", (saved) => {
+      if (saved.request().method() === "POST" && new URL(saved.url()).pathname === linksEndpoint) {
+        kept.push(saved.json().then((body: { useful_links: UsefulLinks }) => body.useful_links));
       }
     });
     await navigateToPage(page, Page.ModelHubTable);
@@ -172,5 +180,7 @@ test.describe("AI Hub visibility", () => {
         ],
       },
     ]);
+    const keptAfterEachSave = await Promise.all(kept);
+    expect(sentPrevious).toEqual([useful_links ?? {}, ...keptAfterEachSave.slice(0, 2)]);
   });
 });

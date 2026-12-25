@@ -3483,6 +3483,9 @@ async def test_update_config_success_callback_normalization(monkeypatch):
     monkeypatch.setattr(proxy_server, "prisma_client", MockPrisma())
 
     class MockProxyConfig:
+        def __init__(self):
+            self.rewrite_config_section = proxy_server.ProxyConfig().rewrite_config_section
+
         async def add_deployment(self, prisma_client=None, proxy_logging_obj=None):  # noqa: F811  # pytest fixture, not a redefinition
             return None
 

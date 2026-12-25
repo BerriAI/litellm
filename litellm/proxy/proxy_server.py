@@ -6253,7 +6253,7 @@ class _SectionRewrite:
 
     @property
     def changed(self) -> bool:
-        return self.after != self.before
+        return json.dumps(dict(self.after), sort_keys=True) != json.dumps(dict(self.before), sort_keys=True)
 
 
 class _ConfigParamWhere(TypedDict):
@@ -6761,6 +6761,9 @@ class ProxyConfig:
                 "environment_variables": self.environment_variables,
             }
         )
+        self._section_write_locks: Final[Mapping[str, asyncio.Lock]] = MappingProxyType(
+            {section: asyncio.Lock() for section in get_args(Section)}
+        )
 
     def _load_yaml_settings_stores(self, config: Mapping[str, object]) -> None:
         (
@@ -7014,6 +7017,16 @@ class ProxyConfig:
             },
         )
 
+    async def rewrite_config_section(
+        self,
+        prisma_client: PrismaClient,
+        *,
+        section_name: str,
+        rewrite: Callable[[Mapping[str, JsonValue]], Mapping[str, JsonValue]],
+    ) -> _SectionRewrite:
+        async with self._section_write_locks[section_name]:
+            return await _rewrite_config_section(prisma_client, section_name=section_name, rewrite=rewrite)
+
     async def _upsert_changed_config_section(
         self,
         *,
@@ -7022,7 +7035,7 @@ class ProxyConfig:
         removed_keys: frozenset[str],
         prisma_client: PrismaClient,
     ) -> Mapping[str, JsonValue] | None:
-        section_rewrite: Final = await _rewrite_config_section(
+        section_rewrite: Final = await self.rewrite_config_section(
             prisma_client,
             section_name=section_name,
             rewrite=lambda existing_section: MappingProxyType(
@@ -7134,7 +7147,9 @@ class ProxyConfig:
             if rewrite(config_section) != config_section:
                 self._raise_config_owned(section_name=section_name, rejected=(key,), store=store)
             return _SectionRewrite(before=config_section, after=config_section)
-        section_rewrite: Final = await _rewrite_config_section(db_client, section_name=section_name, rewrite=rewrite)
+        section_rewrite: Final = await self.rewrite_config_section(
+            db_client, section_name=section_name, rewrite=rewrite
+        )
         store.apply_db_row(section_name, section_rewrite.after)
         on_written(section_rewrite.after)
         if section_rewrite.changed:
@@ -23164,7 +23179,9 @@ async def _update_config_section(
     merge: Callable[[Mapping[str, JsonValue]], Mapping[str, JsonValue]],
     user_api_key_dict: UserAPIKeyAuth,
 ) -> None:
-    section_rewrite: Final = await _rewrite_config_section(prisma_client, section_name=section_name, rewrite=merge)
+    section_rewrite: Final = await proxy_config.rewrite_config_section(
+        prisma_client, section_name=section_name, rewrite=merge
+    )
     await invalidate_config_param(section_name)
     asyncio.create_task(
         create_config_audit_log(

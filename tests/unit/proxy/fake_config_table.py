@@ -79,16 +79,32 @@ class RowsWithIds:
         ]
 
 
+class OpenTransactions:
+    def __init__(self) -> None:
+        self.now = 0
+        self.most = 0
+
+    def opened(self) -> None:
+        self.now += 1
+        self.most = max(self.most, self.now)
+
+    def closed(self) -> None:
+        self.now -= 1
+
+
 class SectionLockedTransaction:
-    def __init__(self, litellm_config: object, section_lock: asyncio.Lock) -> None:
+    def __init__(self, litellm_config: object, section_lock: asyncio.Lock, open_transactions: OpenTransactions) -> None:
         self.litellm_config: Final = litellm_config
         self._section_lock: Final = section_lock
+        self._open_transactions: Final = open_transactions
         self._holds_section_lock = False
 
     async def __aenter__(self) -> "SectionLockedTransaction":
+        self._open_transactions.opened()
         return self
 
     async def __aexit__(self, *_: object) -> None:
+        self._open_transactions.closed()
         if self._holds_section_lock:
             self._section_lock.release()
 
@@ -98,9 +114,12 @@ class SectionLockedTransaction:
         return [{"locked": 1}]
 
 
-def section_locked_transactions(litellm_config: object) -> Callable[[], SectionLockedTransaction]:
+def section_locked_transactions(
+    litellm_config: object, open_transactions: OpenTransactions | None = None
+) -> Callable[[], SectionLockedTransaction]:
     section_lock: Final = asyncio.Lock()
-    return lambda: SectionLockedTransaction(litellm_config, section_lock)
+    counted: Final = open_transactions or OpenTransactions()
+    return lambda: SectionLockedTransaction(litellm_config, section_lock, counted)
 
 
 class ReplicaPrisma:
@@ -113,7 +132,8 @@ class ReplicaPrisma:
     ) -> None:
         self.rows: Final = rows
         self._cached_rows: Final = cached_rows
-        self.tx: Final = section_locked_transactions(rows)
+        self.open_transactions: Final = OpenTransactions()
+        self.tx: Final = section_locked_transactions(rows, self.open_transactions)
         self.db: Final = SimpleNamespace(litellm_config=rows, **(tables or {}))
         self.writer_db: Final = (
             self.db if writer_tables is None else SimpleNamespace(litellm_config=rows, **writer_tables)

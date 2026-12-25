@@ -10784,6 +10784,52 @@ async def test_update_config_and_a_concurrent_publish_both_stay_in_litellm_setti
     assert rows.stored("litellm_settings") == {"drop_params": True, "num_retries": 3, "public_agent_groups": ["agent-1"]}
 
 
+def _config_update_on_a_replica(monkeypatch, stored: dict[str, dict[str, object]]) -> tuple[ConfigRows, ReplicaPrisma]:
+    from litellm.proxy import proxy_server
+
+    rows = ConfigRows(stored)
+    replica = ReplicaPrisma(rows)
+    proxy_config = proxy_server.ProxyConfig()
+    monkeypatch.setattr(proxy_server, "prisma_client", replica)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_config)
+    monkeypatch.setattr(proxy_config, "add_deployment", AsyncMock(return_value=None))
+    return rows, replica
+
+
+async def _send_config_update(litellm_settings: dict[str, object]) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ConfigYAML, LitellmUserRoles, UserAPIKeyAuth
+
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"litellm_settings": litellm_settings})
+    await proxy_server.update_config(
+        config_info=ConfigYAML(litellm_settings=litellm_settings),
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key=MASTER_KEY),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_config_updates_on_one_proxy_waits_its_turn_outside_the_database(monkeypatch):
+    rows, replica = _config_update_on_a_replica(monkeypatch, {"litellm_settings": {"drop_params": True}})
+
+    await asyncio.gather(*(_send_config_update({f"setting_{n}": n}) for n in range(8)))
+
+    assert rows.stored("litellm_settings") == {"drop_params": True, **{f"setting_{n}": n for n in range(8)}}
+    assert replica.open_transactions.most == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stored", "sent"), [(1, True), (30, 30.0)], ids=["int-to-bool", "int-to-float"])
+async def test_update_config_saves_a_value_that_only_changes_its_type(monkeypatch, stored: object, sent: object):
+    rows, _ = _config_update_on_a_replica(monkeypatch, {"litellm_settings": {"num_retries": stored}})
+
+    await _send_config_update({"num_retries": sent})
+
+    assert json.dumps(rows.stored("litellm_settings")) == json.dumps({"num_retries": sent})
+
+
 def test_update_config_keeps_an_environment_variable_the_read_replica_has_not_caught_up_on(_update_config_setup):
     client, prisma, restore = _update_config_setup(
         initial_rows={"environment_variables": {"SAVED_A_MOMENT_AGO": "enc:new"}},
