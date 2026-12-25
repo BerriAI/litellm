@@ -1,17 +1,17 @@
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import urlsplit
 
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
 from litellm.llms.base_llm.base_utils import BaseTokenCounter, deployment_litellm_params, optional_str
 from litellm.llms.bedrock.base_aws_llm import run_aws_signing
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
+from litellm.llms.bedrock.count_tokens.handler import aws_credentials_error
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
@@ -24,7 +24,6 @@ from .common_utils import (
 
 _CLAUDE_PLATFORM: Final = BedrockClaudePlatformMixin()
 _SIGNED_HEADERS: Final = TypeAdapter(dict[str, str])
-_CLAUDE_PLATFORM_HOST: Final = re.compile(r"aws-external-anthropic\.([a-z0-9-]+)\.api\.aws")
 
 
 def is_claude_platform_model(model: str) -> bool:
@@ -33,11 +32,6 @@ def is_claude_platform_model(model: str) -> bool:
 
 def _api_key(litellm_params: Mapping[str, object]) -> str | None:
     return optional_str(litellm_params.get("api_key")) or get_secret_str("ANTHROPIC_AWS_API_KEY")
-
-
-def _signing_params(litellm_params: Mapping[str, object], url: str) -> Mapping[str, object]:
-    host_region: Final = _CLAUDE_PLATFORM_HOST.fullmatch(urlsplit(url).hostname or "")
-    return litellm_params if host_region is None else {**litellm_params, "aws_region_name": host_region.group(1)}
 
 
 def _sends_context_management(litellm_params: Mapping[str, object]) -> bool:
@@ -70,14 +64,20 @@ class ClaudePlatformCountUpstream:
             body, unsupported_override=resolve_unsupported_override(litellm_params)
         )
         sent_body: Final = {name: value for name, value in body.items() if name in kept}
-        signed_headers, signed_body = await run_aws_signing(
-            _CLAUDE_PLATFORM.sign_request,
-            headers=dict(headers),
-            optional_params=dict(_signing_params(litellm_params, url)),
-            request_data=dict(sent_body),
-            api_base=url,
-            api_key=_api_key(litellm_params),
-        )
+        try:
+            signed_headers, signed_body = await run_aws_signing(
+                _CLAUDE_PLATFORM.sign_request,
+                headers=dict(headers),
+                optional_params=dict(litellm_params),
+                request_data=dict(sent_body),
+                api_base=url,
+                api_key=_api_key(litellm_params),
+            )
+        except Exception as e:
+            credentials_error: Final = aws_credentials_error(e)
+            if credentials_error is None:
+                raise
+            raise AnthropicError(status_code=credentials_error.status_code, message=credentials_error.message) from e
         return _SIGNED_HEADERS.validate_python(signed_headers), sent_body if signed_body is None else signed_body
 
 
@@ -119,7 +119,7 @@ class ClaudePlatformTokenCounter(BaseTokenCounter):
                 count_options,
             )
         return await self._counter.count_tokens(
-            model_to_use.partition("claude_platform/")[2],
+            BedrockModelInfo.get_claude_platform_model(model_to_use),
             messages,
             contents,
             deployment,

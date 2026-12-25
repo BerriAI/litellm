@@ -1,5 +1,7 @@
+import re
 from collections.abc import Collection, Mapping
 from typing import Final
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -12,6 +14,7 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
 
 CLAUDE_PLATFORM_SERVICE_NAME: Final = "aws-external-anthropic"
+_CLAUDE_PLATFORM_HOST: Final = re.compile(r"aws-external-anthropic\.([a-z0-9-]+)\.api\.aws")
 
 CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY: Final = "claude_platform_unsupported_params"
 CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS: Final = frozenset(
@@ -180,10 +183,13 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
         if api_key or get_secret_str("ANTHROPIC_AWS_API_KEY"):
             return headers, None
 
+        host_region: Final = _CLAUDE_PLATFORM_HOST.fullmatch(urlsplit(api_base).hostname or "")
         return self._sign_request(
             service_name=CLAUDE_PLATFORM_SERVICE_NAME,
             headers=headers,
-            optional_params=optional_params,
+            optional_params=(
+                optional_params if host_region is None else {**optional_params, "aws_region_name": host_region.group(1)}
+            ),
             request_data=request_data,
             api_base=api_base,
             model=model,

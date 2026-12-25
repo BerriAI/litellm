@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Callable, Mapping
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -1260,6 +1261,42 @@ async def test_claude_platform_count_sends_the_bare_model_id_however_the_count_m
 
     assert (result.error, result.total_tokens) == (False, 12)
     assert requests[0]["body"]["model"] == "claude-opus-5-6"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_without_aws_credentials_is_a_401_before_any_request(monkeypatch, tmp_path):
+    credentials_file: Final = tmp_path / "aws-credentials"
+    credentials_file.write_text("")
+    for name in tuple(name for name in os.environ if name.startswith("AWS_")):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "aws-config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials_file))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+    result, requests = await _count_on_claude_platform({"workspace_id": "wrkspc_test", "aws_region_name": "us-west-2"})
+
+    assert (result.error, result.status_code, requests) == (True, 401, [])
+    assert result.error_message is not None and "No usable AWS credentials" in result.error_message
+
+
+def test_chat_completion_claude_platform_signs_in_the_region_its_host_names():
+    import litellm
+
+    requests: list[dict] = []
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        client=_sync_gateway_client(requests),
+        api_base="https://aws-external-anthropic.eu-central-1.api.aws",
+        workspace_id="wrkspc_test",
+        **SIGV4_KWARGS,
+    )
+
+    assert len(requests) == 1, requests
+    assert "/eu-central-1/aws-external-anthropic/aws4_request" in requests[0]["headers"]["Authorization"]
 
 
 @pytest.mark.asyncio
