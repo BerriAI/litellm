@@ -6,10 +6,13 @@ The Python host of the native model cost map: installing a document as ``litellm
 import asyncio
 import json
 import logging
+import os
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -27,9 +30,12 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloaded,
     ModelCostMapReloadUnavailable,
     fetch_registration_document,
+    get_model_cost_map,
     get_model_cost_map_provenance,
+    get_model_cost_map_source_info,
     git_blob_id,
     install_model_cost_map,
+    load_model_cost_map_for_import,
     refetch_model_cost_map,
     registration_rows,
 )
@@ -730,6 +736,133 @@ def test_register_model_from_a_url_fetches_nothing_in_offline_mode(
 
     assert document is None
     assert "did not fetch http://127.0.0.1:9/cost.json because LITELLM_OFFLINE_MODE is set" in caplog.text
+
+
+def test_register_model_from_a_file_url_reads_the_file_in_offline_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", "true")
+    row: Final = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 4e-06}
+    path: Final = tmp_path / "models.json"
+    path.write_text(json.dumps({"lit-file-model": row}))
+
+    document: Final = fetch_registration_document(path.as_uri())
+
+    assert document == {"lit-file-model": row}
+
+
+@pytest.fixture
+def cost_map_url_honored(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+    monkeypatch.delenv("LITELLM_OFFLINE_MODE", raising=False)
+    yield
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    _ = get_model_cost_map(url="")
+
+
+@pytest.mark.usefixtures("cost_map_url_honored")
+@pytest.mark.parametrize("offline_mode", ["", "true"], ids=["online", "offline-mode"])
+def test_a_file_url_loads_the_file_and_reports_its_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_mode: str
+):
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", offline_mode)
+    body: Final = _document_with(
+        **{"lit-pinned": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 9e-08}}
+    )
+    path: Final = tmp_path / "pinned map.json"
+    path.write_bytes(body)
+
+    rows: Final = get_model_cost_map(path.as_uri())
+
+    assert rows["lit-pinned"]["input_cost_per_token"] == 9e-08
+    source: Final = get_model_cost_map_source_info()
+    assert (source["source"], source["url"], source["fallback_reason"], source["source_revision"]) == (
+        "remote",
+        path.as_uri(),
+        None,
+        git_blob_id(body),
+    )
+
+
+@pytest.mark.usefixtures("cost_map_url_honored")
+def test_the_import_returns_a_file_url_map_without_waiting_for_a_background_refresh(tmp_path: Path):
+    body: Final = _document_with(**{"lit-at-import": {"litellm_provider": "openai", "mode": "chat"}})
+    path: Final = tmp_path / "map.json"
+    path.write_bytes(body)
+
+    rows: Final = load_model_cost_map_for_import(path.as_uri())
+
+    assert "lit-at-import" in rows
+    assert get_model_cost_map_source_info()["source"] == "remote"
+
+
+@pytest.mark.usefixtures("cost_map_url_honored")
+def test_the_import_gives_up_on_a_local_file_that_never_returns_within_a_second(tmp_path: Path):
+    fifo: Final = tmp_path / "map.json"
+    os.mkfifo(fifo)
+
+    started: Final = time.monotonic()
+    rows: Final = load_model_cost_map_for_import(fifo.as_uri())
+    elapsed: Final = time.monotonic() - started
+    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+
+    source: Final = get_model_cost_map_source_info()
+    assert elapsed < 3, f"the import waited {elapsed:.1f}s on the file"
+    assert (source["source"], source["url"], source["source_revision"]) == (
+        "local",
+        fifo.as_uri(),
+        git_blob_id(_BUNDLED),
+    )
+    assert str(source["fallback_reason"]).endswith("could not read the cost map file: timed out"), source[
+        "fallback_reason"
+    ]
+    assert rows.keys() == json.loads(_BUNDLED).keys() - {FALLBACK_GENERALIZATIONS_KEY}
+
+
+@pytest.mark.usefixtures("cost_map_url_honored")
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        (None, "Remote fetch failed: error fetching {url}: could not read the cost map file: "),
+        (b"not json", "Remote fetch failed: invalid JSON from {url}: "),
+        (
+            b'{"lit-only": {"litellm_provider": "openai"}}',
+            "Cost map file failed integrity validation (catalog: has 1 models, ",
+        ),
+    ],
+    ids=["missing", "invalid-json", "too-few-models"],
+)
+def test_a_file_url_that_does_not_load_falls_back_to_the_bundled_map(tmp_path: Path, body: bytes | None, reason: str):
+    path: Final = tmp_path / "map.json"
+    if body is not None:
+        path.write_bytes(body)
+
+    rows: Final = get_model_cost_map(path.as_uri())
+
+    source: Final = get_model_cost_map_source_info()
+    assert (source["source"], source["url"], source["source_revision"]) == (
+        "local",
+        path.as_uri(),
+        git_blob_id(_BUNDLED),
+    )
+    assert str(source["fallback_reason"]).startswith(reason.format(url=path.as_uri())), source["fallback_reason"]
+    assert "lit-only" not in rows
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds", "cost_map_url_honored")
+def test_a_reload_from_a_file_url_serves_the_file_and_keeps_the_map_once_it_is_gone(tmp_path: Path):
+    body: Final = _document_with(**{"lit-reloaded": {"litellm_provider": "openai", "mode": "chat"}})
+    path: Final = tmp_path / "map.json"
+    path.write_bytes(body)
+
+    reloaded: Final = asyncio.run(refetch_model_cost_map(path.as_uri()))
+    path.unlink()
+    kept: Final = asyncio.run(refetch_model_cost_map(path.as_uri()))
+
+    assert isinstance(reloaded, ModelCostMapReloaded)
+    assert reloaded.revision == git_blob_id(body)
+    assert isinstance(kept, ModelCostMapReloadUnavailable)
+    assert kept.reason.startswith(f"error fetching {path.as_uri()}: could not read the cost map file: "), kept.reason
+    assert "lit-reloaded" in litellm.model_cost
+    assert get_model_cost_map_provenance()["source_revision"] == git_blob_id(body)
 
 
 @pytest.mark.usefixtures("own_model_cost")

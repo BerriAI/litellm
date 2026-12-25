@@ -36,7 +36,7 @@ inference profile, so the model is named ``us.openai.gpt-5.6-sol`` or
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -218,30 +218,72 @@ def _without_top_p_kimi_k3_rejects(
     return {key: value for key, value in params.items() if key != "top_p"}
 
 
-def _without_unsupported_tools(
-    params: Mapping[str, object], supported_types: frozenset[str]
+def _with_tools_dropped(
+    params: Mapping[str, object], kept: Sequence[object], dropped_types: Sequence[str], supported_types: Collection[str]
 ) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
-    tools: Final = params.get("tools")
-    if not isinstance(tools, list):
-        return dict(params)
-    kept, dropped_types = drop_unsupported_tools(tools, supported_types)
-    if not dropped_types:
-        return dict(params)
     verbose_logger.warning(
         "Bedrock Runtime Responses API: dropping unsupported tool type(s) %s (supported: %s).",
         list(dropped_types),
         sorted(supported_types),
     )
     without_tools: Final = {key: value for key, value in params.items() if key != "tools"}
-    if not kept:
-        return without_tools
-    return {**without_tools, "tools": list(kept)}
+    return {**without_tools, "tools": list(kept)} if kept else without_tools
 
 
-def _tool_types_to_send(region: str, drop_params: object) -> frozenset[str]:
-    if region in BEDROCK_RUNTIME_WEB_SEARCH_REGIONS or not drops_unsupported_params(drop_params):
-        return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES
-    return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES - {"web_search"}
+def _without_tool_choice_the_dropped_tools_leave_unusable(
+    params: Mapping[str, object], dropped_types: Sequence[str]
+) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
+    tool_choice: Final = _json_object(params.get("tool_choice"))
+    names_dropped_tool: Final = tool_choice is not None and tool_choice.get("type") in dropped_types
+    if "tools" in params and not names_dropped_tool:
+        return dict(params)
+    return {key: value for key, value in params.items() if key != "tool_choice"}
+
+
+def _as_object_sequence(value: object) -> Sequence[object] | None:
+    return value if isinstance(value, (list, tuple)) else None  # pyright: ignore[reportUnknownVariableType]  # narrowed from object
+
+
+def _without_unsupported_tools(
+    params: Mapping[str, object], supported_types: frozenset[str]
+) -> dict[str, object]:  # mutable-ok: becomes the map_openai_params return value
+    tools: Final = params.get("tools")
+    if not isinstance(tools, (list, tuple)):
+        return dict(params)
+    kept, dropped_types = drop_unsupported_tools(tools, supported_types)
+    if not dropped_types:
+        return dict(params)
+    return _with_tools_dropped(params, kept, dropped_types, supported_types)
+
+
+def _json_object(value: object) -> Mapping[str, object] | None:
+    return value if isinstance(value, dict) else None  # pyright: ignore[reportUnknownVariableType]  # narrowed from object
+
+
+def _web_search_type(tool: object) -> str | None:
+    tool_object: Final = _json_object(tool)
+    tool_type: Final = None if tool_object is None else tool_object.get("type")
+    return tool_type if isinstance(tool_type, str) and tool_type.startswith("web_search") else None
+
+
+def _without_web_search_the_region_rejects(
+    params: Mapping[str, object], region: str, drop_params: object
+) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
+    tools: Final = _as_object_sequence(params.get("tools"))
+    if region in BEDROCK_RUNTIME_WEB_SEARCH_REGIONS or not drops_unsupported_params(drop_params) or tools is None:
+        return dict(params)
+    dropped_types: Final = sorted({dropped for tool in tools if (dropped := _web_search_type(tool)) is not None})
+    if not dropped_types:
+        return dict(params)
+    return _without_tool_choice_the_dropped_tools_leave_unusable(
+        _with_tools_dropped(
+            params,
+            [tool for tool in tools if _web_search_type(tool) is None],
+            dropped_types,
+            BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES - {"web_search"},
+        ),
+        dropped_types,
+    )
 
 
 class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
@@ -456,9 +498,8 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         return super().transform_responses_api_request(
             model=_without_chat_completions_route(model),
             input=normalized_input,
-            response_api_optional_request_params=_without_unsupported_tools(
-                response_api_optional_request_params,
-                _tool_types_to_send(source_region, litellm_params.drop_params),
+            response_api_optional_request_params=_without_web_search_the_region_rejects(
+                response_api_optional_request_params, source_region, litellm_params.drop_params
             ),
             litellm_params=litellm_params,
             headers=headers,
