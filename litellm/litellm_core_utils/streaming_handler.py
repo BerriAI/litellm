@@ -2964,27 +2964,37 @@ class CustomStreamWrapper:
         except Exception:
             return None
 
+    def _bill_replayed_cache_hit(self, built: _CompleteStreamingResponse) -> _CompleteStreamingResponse:
+        usage: Final[object] = getattr(built, "usage", None)
+        if self.custom_llm_provider == "cached_response" and usage is not None:
+            stamp_litellm_bill_on_usage(built, usage, 0.0)
+        return built
+
     def _build_complete_streaming_response(self) -> _CompleteStreamingResponse:
         try:
-            return litellm.stream_chunk_builder(
-                chunks=self.chunks,
-                messages=self.messages,
-                logging_obj=self.logging_obj,
-                count_prompt_tokens=self.count_prompt_tokens,
+            return self._bill_replayed_cache_hit(
+                litellm.stream_chunk_builder(
+                    chunks=self.chunks,
+                    messages=self.messages,
+                    logging_obj=self.logging_obj,
+                    count_prompt_tokens=self.count_prompt_tokens,
+                )
             )
         except Exception as e:
-            return self._builder_failure_response(e)
+            return self._bill_replayed_cache_hit(self._builder_failure_response(e))
 
     async def _async_build_complete_streaming_response(self) -> _CompleteStreamingResponse:
         try:
-            return await asyncify(litellm.stream_chunk_builder)(
-                chunks=self.chunks,
-                messages=self.messages,
-                logging_obj=self.logging_obj,
-                count_prompt_tokens=self.count_prompt_tokens,
+            return self._bill_replayed_cache_hit(
+                await asyncify(litellm.stream_chunk_builder)(
+                    chunks=self.chunks,
+                    messages=self.messages,
+                    logging_obj=self.logging_obj,
+                    count_prompt_tokens=self.count_prompt_tokens,
+                )
             )
         except Exception as e:
-            return self._builder_failure_response(e)
+            return self._bill_replayed_cache_hit(self._builder_failure_response(e))
 
     def _set_final_chunk_usage(self, chunk: ModelResponseStream) -> None:
         reported_usage: Final = _reported_total_usage(chunks=self.chunks)
