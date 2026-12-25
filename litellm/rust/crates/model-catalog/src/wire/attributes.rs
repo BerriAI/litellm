@@ -164,6 +164,7 @@ attributes! {
     /// Whether the model thinks when the request carries no thinking param.
     thinking_on_by_default: bool,
     token_count_framing: u64 as NumericCount,
+    token_count_host_rendered_tool_framing: u64 as NumericCount,
     token_count_model: TokenCountModel,
     token_count_non_thinking_framing: u64 as NumericCount,
     token_count_responses_framing: u64 as NumericCount,
@@ -901,6 +902,8 @@ mod tests {
     #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
     #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::host_rendered_tool_framing("token_count_host_rendered_tool_framing", json!(236), true)]
+    #[case::host_rendered_tool_framing_written_as_text("token_count_host_rendered_tool_framing", json!("236"), false)]
     #[case::thinking_framing("token_count_thinking_framing", json!(24), true)]
     #[case::thinking_framing_as_a_flag("token_count_thinking_framing", json!(true), false)]
     #[case::non_thinking_framing("token_count_non_thinking_framing", json!(23), true)]
