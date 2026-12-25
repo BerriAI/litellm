@@ -1041,15 +1041,40 @@ def _bounded_compaction_summary(
     return None if summary is None else with_compaction_summary(value, _compaction_summary_for_db(summary))
 
 
-def _is_web_search_result_ciphertext(
-    parent: Mapping[str, object], key: str, value: object, keep_compaction_blocks: bool
-) -> bool:
-    return (
-        keep_compaction_blocks
-        and key == "encrypted_content"
-        and isinstance(value, str)
-        and parent.get("type") == "web_search_result"
-    )
+_WEB_SEARCH_RESULTS_PATH: Final = ("choices", "message", "provider_specific_fields", "web_search_results", "content")
+
+
+def _with_whole_web_search_ciphertext(
+    stored: Mapping[str, object], sanitized: Mapping[str, object]
+) -> Mapping[str, object]:
+    ciphertext: Final = stored.get("encrypted_content")
+    if stored.get("type") != "web_search_result" or not isinstance(ciphertext, str):
+        return sanitized
+    return {key: ciphertext if key == "encrypted_content" else value for key, value in sanitized.items()}
+
+
+def _with_web_search_ciphertexts_kept(
+    stored: object, sanitized: object, path: tuple[str, ...] = _WEB_SEARCH_RESULTS_PATH
+) -> object:
+    stored_items: Final = as_object_list(stored)
+    sanitized_items: Final = as_object_list(sanitized)
+    if stored_items is not None and sanitized_items is not None and len(stored_items) == len(sanitized_items):
+        return [
+            _with_web_search_ciphertexts_kept(stored_item, item, path)
+            for stored_item, item in zip(stored_items, sanitized_items, strict=True)
+        ]
+    stored_fields: Final = as_str_mapping(stored)
+    sanitized_fields: Final = as_str_mapping(sanitized)
+    if stored_fields is None or sanitized_fields is None:
+        return sanitized
+    if not path:
+        return _with_whole_web_search_ciphertext(stored_fields, sanitized_fields)
+    if path[0] not in stored_fields:
+        return sanitized
+    return {
+        key: _with_web_search_ciphertexts_kept(stored_fields[path[0]], value, path[1:]) if key == path[0] else value
+        for key, value in sanitized_fields.items()
+    }
 
 
 def _sanitize_request_body_for_spend_logs_payload(
@@ -1093,8 +1118,6 @@ def _sanitize_request_body_for_spend_logs_payload(
     def _stored_value(key: str, value: object) -> object:
         if mask_credentials and _is_request_body_credential(key, value):
             return REDACTED_BY_LITELM_STRING
-        if _is_web_search_result_ciphertext(request_body, key, value, keep_compaction_blocks):
-            return value
         bounded_summary: Final = _bounded_compaction_summary(request_body, key, value, keep_compaction_blocks)
         if bounded_summary is not None:
             return bounded_summary

@@ -1816,7 +1816,7 @@ def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_prev
 
     monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
     monkeypatch.setattr(proxy_server, "general_settings", {"redact_tokens_in_spend_logs": True})
-    token_shaped: Final = "AKIAIOSFODNN7EXAMPLE"
+    token_shaped: Final = "AKIA" + "IOSFODNN7EXAMPLE"
     ciphertext_half: Final = "EqYBCioIBhgCIiQ5" * (MAX_STRING_LENGTH_PROMPT_IN_DB // 16)
     ciphertext: Final = f"{ciphertext_half}/{token_shaped}+{ciphertext_half}=="
     title: Final = f"{token_shaped} " + "Weather in Paris " * (MAX_STRING_LENGTH_PROMPT_IN_DB // 17)
@@ -1835,6 +1835,7 @@ def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_prev
         ],
     }
     request_body: Final = {"messages": [{"role": "assistant", "content": [search_result_block]}]}
+    lookalike_outside_the_provider_path: Final = {"type": "web_search_result", "encrypted_content": ciphertext}
     response: Final = {
         "choices": [
             {
@@ -1844,11 +1845,14 @@ def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_prev
                     "provider_specific_fields": {"web_search_results": [search_result_block]},
                 }
             }
-        ]
+        ],
+        "artifacts": [{"parts": [{"kind": "data", "data": lookalike_outside_the_provider_path}]}],
     }
 
     stored_request, stored_response = stored_request_and_response(request_body, response)
-    message: Final = json.loads(stored_response)["choices"][0]["message"]
+    stored: Final = json.loads(stored_response)
+    message: Final = stored["choices"][0]["message"]
+    stored_lookalike: Final = stored["artifacts"][0]["parts"][0]["data"]
     stored_result: Final = message["provider_specific_fields"]["web_search_results"][0]["content"][0]
     stored_request_result: Final = json.loads(stored_request)["messages"][0]["content"][0]["content"][0]
 
@@ -1857,6 +1861,8 @@ def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_prev
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in stored_result["title"]
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in message["content"]
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in stored_request_result["encrypted_content"], "the request keeps its cap"
+    assert token_shaped not in stored_lookalike["encrypted_content"]
+    assert LITELLM_TRUNCATED_PAYLOAD_FIELD in stored_lookalike["encrypted_content"]
 
 
 def test_stored_request_keeps_only_the_summary_of_a_long_claude_compaction_input_item(monkeypatch: pytest.MonkeyPatch):

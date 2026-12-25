@@ -88,6 +88,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     _sanitize_request_body_for_spend_logs_payload,
     _snapshotless_cost_breakdown,
     _string_or_empty,
+    _with_web_search_ciphertexts_kept,
     _without_tokens,
     get_spend_logs_id,
     redact_logged_api_key,
@@ -710,7 +711,9 @@ def _get_response_for_spend_logs_payload(
             {"response": response_obj}, keep_compaction_blocks=True
         )
 
-        sanitized_response: Final = sanitized_wrapper.get("response", response_obj)
+        sanitized_response: Final = _with_web_search_ciphertexts_kept(
+            response_obj, sanitized_wrapper.get("response", response_obj)
+        )
 
         if sanitized_response is None:
             return "{}"
