@@ -165,6 +165,7 @@ class SpendCallbackKwargs(TypedDict):
 
 
 _NO_LITELLM_PARAMS: Final[_LitellmParams] = {}
+_COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 _SUCCESS_KWARGS: Final = TypeAdapter(_SuccessKwargs)
 _OBJECT_MAPPING: Final = TypeAdapter(ObjectMapping)
 _COMPACT_RESPONSE: Final = TypeAdapter(CompactResponse)
@@ -404,7 +405,7 @@ def build_spend_event(
         standard_logging_object=_standard_logging_for_event(sl_object, store_bodies),
         standard_callback_dynamic_params=kwargs.get("standard_callback_dynamic_params"),
         response=_with_billed_usage(compact_response, combined_usage)
-        if "failed_attempts_billed_on_success" in raw_kwargs
+        if not _COMBINED_USAGE_BILLING_KWARGS.isdisjoint(raw_kwargs)
         else compact_response,
         combined_usage=combined_usage.model_dump() if combined_usage is not None else None,
         realtime_tools=kwargs.get("realtime_tools"),
