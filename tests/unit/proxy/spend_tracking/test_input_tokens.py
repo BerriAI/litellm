@@ -15,6 +15,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.audio_utils.utils import audio_token_rate
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
     _count_text_tokens,
@@ -806,12 +807,14 @@ def test_an_inline_gemini_pdf_counts_each_page_image_and_its_text(
 
 
 def test_an_inline_gemini_pdf_holds_a_token_for_every_digit_of_its_text_because_gemini_bills_each_digit() -> None:
-    # gemini-4-neon on AI Studio billed 4,726 TEXT tokens for the native text of a 2-page ledger PDF on 2026-12-25,
-    # text LiteLLM's tokenizer counts at 2,867 because Gemini's tokenizer splits every digit
+    # On 2026-12-25 gemini-4-neon on AI Studio billed 4,726 TEXT tokens for the native text of a 2-page ledger PDF
+    # that LiteLLM's tokenizer counts at 2,867, since Gemini's tokenizer splits every digit, and gemini-4-hydrogen
+    # billed a 20-page number table 540 IMAGE tokens a page and 103,307 TEXT tokens for 102,530 bytes of page text,
+    # about 37 tokens a page past one per byte
     ledger: Final = tuple(f"{page} " + " ".join(f"{page}{row:06d}{row * 7919 % 10**9:09d}" for row in range(60)) for page in (1, 2))
 
     assert _gemini_media_tokens(_pdf_part(ledger)) >= (
-        len(ledger) * 520 + sum(map(len, ledger)) + _GEMINI_MEDIA_PREAMBLE_TOKENS
+        len(ledger) * (540 + 37) + sum(map(len, ledger)) + _GEMINI_MEDIA_PREAMBLE_TOKENS
     )
 
 
@@ -914,6 +917,24 @@ def test_an_inline_gemini_video_counts_at_least_what_gemini_bills_for_its_frames
     served: str, seconds: int, fields: dict[str, object], billed: int
 ) -> None:
     assert _gemini_media_tokens(_video(seconds, **fields), served=served) >= billed
+
+
+def test_a_gemini_video_soundtrack_counts_as_the_text_tokens_its_audio_price_buys(monkeypatch: pytest.MonkeyPatch) -> None:
+    def priced(audio_price: float) -> dict[str, object]:
+        return {
+            "litellm_provider": "gemini",
+            "mode": "chat",
+            "input_cost_per_token": 5e-07,
+            "input_cost_per_audio_token": audio_price,
+            "max_input_tokens": 1_000_000,
+        }
+
+    monkeypatch.setitem(litellm.model_cost, "gemini/gemini-flat-audio", priced(5e-07))
+    monkeypatch.setitem(litellm.model_cost, "gemini/gemini-dear-audio", priced(1e-06))
+    flat: Final = _gemini_media_tokens(_video(20), served="gemini/gemini-flat-audio")
+    dear: Final = _gemini_media_tokens(_video(20), served="gemini/gemini-dear-audio")
+
+    assert dear - flat == 20 * audio_token_rate(("gemini/gemini-dear-audio",), None)
 
 
 def test_a_longer_gemini_video_counts_more() -> None:

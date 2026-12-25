@@ -1108,24 +1108,28 @@ def test_a_gemini_media_body_counted_past_the_context_window_reserves_the_window
     )
 
 
-def test_an_inline_gemini_video_is_held_at_the_audio_rate_when_its_soundtrack_bills_more_than_text() -> None:
-    video_body: Final = _gemini_media_body(_gemini_media_part("inline-video"))
-    image_body: Final = _gemini_media_body(_gemini_media_part("inline-image"))
-    webm_body: Final = _gemini_media_body({"inlineData": {"mimeType": "video/webm", "data": "GkXfow=="}})
-    model_info: Final = {"input_cost_per_token": 5e-07, "input_cost_per_audio_token": 1e-06, "output_cost_per_token": 3e-06}
+@pytest.mark.parametrize("kind", ["inline-video", "inline-image"])
+def test_a_gemini_video_or_image_body_is_held_at_the_text_rate_even_where_audio_bills_more(kind: str) -> None:
+    unsized_video: Final = _gemini_media_body({"inlineData": {"mimeType": "video/webm", "data": "GkXfow=="}})
+    model_info: Final = {
+        "input_cost_per_token": 5e-07,
+        "input_cost_per_audio_token": 1e-06,
+        "output_cost_per_token": 3e-06,
+        "max_input_tokens": 1_000_000,
+    }
 
-    def reserved(body: dict[str, object]) -> float | None:
+    def reserved(body: dict[str, object], input_tokens: int | None) -> float | None:
         return max_cost_for_cost_info(
             request_body=body,
             route=GEMINI_ROUTES[0],
             model_info=model_info,
             requested_output_tokens=64,
             output_multiplier=1,
-            input_tokens=2_000,
+            input_tokens=input_tokens,
         )
 
-    assert reserved(video_body) == pytest.approx(2_000 * 1e-06 + 64 * 3e-06)
-    assert reserved(image_body) == reserved(webm_body) == pytest.approx(2_000 * 5e-07 + 64 * 3e-06)
+    assert reserved(_gemini_media_body(_gemini_media_part(kind)), 2_000) == pytest.approx(2_000 * 5e-07 + 64 * 3e-06)
+    assert reserved(unsized_video, None) == pytest.approx(1_000_000 * 5e-07 + 64 * 3e-06)
 
 
 @pytest.mark.asyncio
