@@ -5983,10 +5983,14 @@ def _auto_routers_replaced_by(
 
 def _db_credential_names() -> frozenset[str]:
     """
-    The live credentials the database stores, whether a sync loaded them or the API just created them.
+    The live credentials a restart would load from the database, whether a sync loaded them or the API just
+    created them.
 
-    A bucket upload naming one of them leaves it alone, as a restart does once the database is read.
+    A bucket upload naming one of them leaves it alone, as a restart does once the database is read. A restart
+    only reads them with `store_model_in_db` on, so without it the upload's credential wins.
     """
+    if store_model_in_db is not True:
+        return frozenset()
     return frozenset(credential.credential_name for credential in litellm.credential_list if credential.source == "db")
 
 
@@ -10047,7 +10051,10 @@ class ProxyConfig:
         replaced_ids: Final = _auto_routers_replaced_by(previous, upload, upsert_ids, delete_ids)
         refused_last_poll: Final = self._bucket_models_refused_from(upload.content)
         retried_ids: Final = tuple(model_id for model_id in upsert_ids if model_id in refused_last_poll)
-        still_refused: Final = _router_refusal(llm_router, upload, retried_ids, replaced_ids) if retried_ids else None
+        replaced_by_retried: Final = _auto_routers_replaced_by(previous, upload, retried_ids, delete_ids)
+        still_refused: Final = (
+            _router_refusal(llm_router, upload, retried_ids, replaced_by_retried) if retried_ids else None
+        )
         refusal: Final = still_refused or _router_refusal(llm_router, upload, upsert_ids, replaced_ids)
         if refusal is not None:
             self._bucket_models_refused = (upload.content, frozenset(refusal[0]))
@@ -10058,7 +10065,7 @@ class ProxyConfig:
                 upload,
                 upsert_ids if still_refused is None else retried_ids,
                 served_before,
-                replaced_ids,
+                replaced_ids if still_refused is None else replaced_by_retried,
             )
             refused_names: Final = sorted(_config_model_names(upload.models, refusal[0]))
             if rollback_failure is None:
