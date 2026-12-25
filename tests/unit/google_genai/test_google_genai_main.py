@@ -615,6 +615,75 @@ async def test_native_call_keeps_its_tool_mode_and_drops_the_streamed_arguments_
     assert json.loads(route.calls.last.request.content)["toolConfig"]["functionCallingConfig"] == sent_calling_config
 
 
+_SNAKE_CASE_TOP_LEVEL_FIELDS: Final = (
+    ("safety_settings", "safetySettings", [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"}]),
+    ("tool_config", "toolConfig", {"function_calling_config": {"mode": "ANY"}}),
+    ("cached_content", "cachedContent", "cachedContents/abc123"),
+    ("continuation_token", "continuationToken", "dG9rLTE="),
+)
+
+
+async def _native_gemini_request_body(request: Mapping[str, object], stream: bool) -> Mapping[str, object]:
+    from litellm.google_genai.main import agenerate_content
+
+    reply: Final = (
+        httpx.Response(
+            200, text=f"data: {json.dumps(_GEMINI_REPLY)}\n\n", headers={"content-type": "text/event-stream"}
+        )
+        if stream
+        else httpx.Response(200, json=_GEMINI_REPLY)
+    )
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=reply
+        )
+        if stream:
+            async for _ in await agenerate_content_stream(**request):
+                pass
+        else:
+            await agenerate_content(**request)
+    return json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("snake_case_name", "camel_case_name", "value"), _SNAKE_CASE_TOP_LEVEL_FIELDS)
+async def test_native_gemini_request_carries_a_top_level_field_sent_in_snake_case_under_its_camel_case_name(
+    _httpx_transport: None, stream: bool, snake_case_name: str, camel_case_name: str, value: object
+) -> None:
+    body: Final = await _native_gemini_request_body(
+        {
+            "model": "gemini/gemini-2.0-flash",
+            "contents": [{"role": "user", "parts": [{"text": "Say hi"}]}],
+            "api_key": "test-key",
+            snake_case_name: value,
+        },
+        stream,
+    )
+
+    assert body[camel_case_name] == value
+    assert snake_case_name not in body
+
+
+@pytest.mark.asyncio
+async def test_native_gemini_request_keeps_the_camel_case_spelling_when_both_spellings_arrive(
+    _httpx_transport: None,
+) -> None:
+    body: Final = await _native_gemini_request_body(
+        {
+            "model": "gemini/gemini-2.0-flash",
+            "contents": [{"role": "user", "parts": [{"text": "Say hi"}]}],
+            "api_key": "test-key",
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+            "tool_config": {"function_calling_config": {"mode": "NONE"}},
+        },
+        stream=False,
+    )
+
+    assert body["toolConfig"] == {"functionCallingConfig": {"mode": "ANY"}}
+    assert "tool_config" not in body
+
+
 class _DroppedStream(httpx.AsyncByteStream):
     def __init__(self, sent_before_the_drop: bytes = b"", error: httpx.TransportError | None = None) -> None:
         self._sent_before_the_drop: Final = sent_before_the_drop
@@ -863,6 +932,25 @@ async def test_custom_native_content_receives_the_request_body_config_in_either_
     request: Final = {"model": "native_image_test/image-model", "contents": [], config_field: config}
     _ = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
     assert native_content_handler.requests[0]["config"] == config
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_content_receives_snake_case_top_level_fields_under_their_camel_case_names(
+    native_content_handler: NativeContentLLM, is_async: bool
+) -> None:
+    request: Final = {
+        "model": "native_image_test/image-model",
+        "contents": [],
+        **{snake_case_name: value for snake_case_name, _, value in _SNAKE_CASE_TOP_LEVEL_FIELDS},
+    }
+    _ = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
+    optional_params: Final = native_content_handler.requests[0]["optional_params"]
+    assert isinstance(optional_params, dict)
+    assert {name: optional_params.get(name) for _, name, _ in _SNAKE_CASE_TOP_LEVEL_FIELDS} == {
+        camel_case_name: value for _, camel_case_name, value in _SNAKE_CASE_TOP_LEVEL_FIELDS
+    }
+    assert not {snake_case_name for snake_case_name, _, _ in _SNAKE_CASE_TOP_LEVEL_FIELDS} & optional_params.keys()
 
 
 @pytest.mark.parametrize("is_async", [False, True])
