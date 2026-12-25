@@ -1318,6 +1318,60 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
             if any(f"line {line} for application inference profile bedrock/{self.PROFILE_ARN} " in m for m in caplog.messages)
         ] == [2, 3]
 
+    @staticmethod
+    def _json_schema_body(field_count: int) -> Mapping[str, object]:
+        fields: Final = tuple(f"field_{n}" for n in range(field_count))
+        return {
+            "model": "opus-batch-profile",
+            "messages": [{"role": "user", "content": "Reply with the number 1 in every field."}],
+            "max_tokens": 16,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "numbers",
+                    "schema": {
+                        "type": "object",
+                        "properties": {field: {"type": "integer"} for field in fields},
+                        "required": list(fields),
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        }
+
+    @pytest.mark.parametrize("field_count", [2, 65], ids=["narrow-schema", "wide-schema"])
+    def test_profile_json_schema_line_takes_the_structured_output_of_the_system_profile_it_was_copied_from(
+        self, field_count: int
+    ):
+        with respx.mock(assert_all_called=False) as aws:
+            aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
+            profile_record: Final = self._uploaded_record(
+                {"model": f"bedrock/{self.PROFILE_ARN}"}, body=self._json_schema_body(field_count)
+            )
+        system_profile_record: Final = self._uploaded_record(
+            {"model": "bedrock/us.anthropic.claude-opus-5"}, body=self._json_schema_body(field_count)
+        )
+
+        assert profile_record == system_profile_record
+
+    @pytest.mark.parametrize(
+        "deployment",
+        [
+            {"model": f"bedrock/{PROFILE_ARN}", "model_info": {"supports_native_structured_output": False}},
+            {"model": "bedrock/anthropic.claude-opus-5"},
+        ],
+        ids=["profile-opted-out", "bare-model-id"],
+    )
+    def test_json_schema_line_keeps_the_json_tool_where_the_deployment_did_before(
+        self, deployment: Mapping[str, object]
+    ):
+        with respx.mock(assert_all_called=False) as aws:
+            aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
+            record: Final = self._uploaded_record(deployment, body=self._json_schema_body(2))
+
+        assert "output_config" not in record["modelInput"]
+        assert [tool["name"] for tool in record["modelInput"]["tools"]] == ["json_tool_call"]
+
     def test_bedrock_format_line_naming_a_model_is_translated_for_that_model_as_before(self):
         with respx.mock(assert_all_called=False) as aws:
             aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))

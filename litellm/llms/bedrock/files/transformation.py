@@ -1209,6 +1209,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         provider: str | None = None,
         model_info: Mapping[str, object] | None = None,
         deployment_drop_params: object = None,
+        follows_current_default: bool = False,
     ) -> dict[str, object]:
         """
         Transform OpenAI request body to Bedrock-compatible modelInput
@@ -1239,7 +1240,10 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
             litellm_params: Final = {
                 "model_info": {
                     "supports_native_structured_output": bedrock_batch_record_takes_native_output(
-                        _invoke_route_model(model), optional_params.get("response_format"), model_info
+                        _invoke_route_model(model),
+                        optional_params.get("response_format"),
+                        model_info,
+                        follows_current_default=follows_current_default,
                     )
                 }
             }
@@ -1491,6 +1495,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 provider=provider,
                 model_info=model_info,
                 deployment_drop_params=deployment_drop_params,
+                follows_current_default=profile_arn is not None and record_provider is None,
             )
         )
         return _BedrockBatchRecord(

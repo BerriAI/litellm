@@ -630,26 +630,39 @@ def _response_format_json_schema(response_format: object) -> Mapping[str, object
 BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES: Final = 64
 
 
-def _bedrock_batch_native_output_enabled(model: str, model_info: Mapping[str, object] | None) -> bool:
+def _bedrock_batch_native_output_default(model: str, follows_current_default: bool) -> bool | None:
+    legacy: Final = _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default")
+    if legacy is not None or not follows_current_default:
+        return legacy
+    return _bedrock_map_flag(model, "bedrock_supports_native_structured_output_by_default_v2")
+
+
+def _bedrock_batch_native_output_enabled(
+    model: str, model_info: Mapping[str, object] | None, follows_current_default: bool
+) -> bool:
     deployment_info: Final = model_info or {}
     deployment_flag: Final = deployment_info.get("supports_native_structured_output")
     if isinstance(deployment_flag, bool):
         return deployment_flag
     if deployment_info.get("supports_bedrock_native_structured_output") is False:
         return False
-    if _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is True:
+    if _bedrock_batch_native_output_default(model, follows_current_default) is True:
         return _bedrock_map_flag(model, "supports_bedrock_native_structured_output") is not False
     return _bedrock_map_flag(model, "supports_native_structured_output") is True
 
 
 def bedrock_batch_record_takes_native_output(
-    model: str, response_format: object, model_info: Mapping[str, object] | None = None
+    model: str,
+    response_format: object,
+    model_info: Mapping[str, object] | None = None,
+    *,
+    follows_current_default: bool = False,
 ) -> bool:
     schema: Final = _response_format_json_schema(response_format)
-    return _bedrock_batch_native_output_enabled(model, model_info) and (
+    return _bedrock_batch_native_output_enabled(model, model_info, follows_current_default) and (
         schema is None
         or schema_property_count(schema) <= BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES
-        or _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is not True
+        or _bedrock_batch_native_output_default(model, follows_current_default) is not True
     )
 
 
