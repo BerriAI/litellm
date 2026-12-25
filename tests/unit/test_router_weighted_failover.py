@@ -569,16 +569,21 @@ async def test_weighted_failover_moves_every_endpoint_to_another_deployment(
 
 
 _SYNC_ENDPOINTS: Final = [
-    ("text_completion", "openai/gpt-3.5-turbo-instruct", {"prompt": "hi"}),
-    ("embedding", "openai/text-embedding-3-small", {"input": ["hi"]}),
-    ("image_generation", "openai/dall-e-3", {"prompt": "a cat"}),
-    ("responses", "openai/gpt-4o", {"input": "hi"}),
+    ("completion", litellm, "openai/gpt-4o", {"messages": [{"role": "user", "content": "hi"}], "stream": True}),
+    ("text_completion", litellm, "openai/gpt-3.5-turbo-instruct", {"prompt": "hi"}),
+    ("embedding", litellm, "openai/text-embedding-3-small", {"input": ["hi"]}),
+    ("image_generation", litellm, "openai/dall-e-3", {"prompt": "a cat"}),
+    ("responses", litellm, "openai/gpt-4o", {"input": "hi"}),
+    ("generate_content", litellm.google_genai, "gemini/gemini-2.5-flash", {"contents": []}),
+    ("generate_content_stream", litellm.google_genai, "gemini/gemini-2.5-flash", {"contents": []}),
 ]
 
 
-@pytest.mark.parametrize(("endpoint", "model", "arguments"), _SYNC_ENDPOINTS, ids=[e[0] for e in _SYNC_ENDPOINTS])
+@pytest.mark.parametrize(
+    ("endpoint", "module", "model", "arguments"), _SYNC_ENDPOINTS, ids=[e[0] for e in _SYNC_ENDPOINTS]
+)
 def test_weighted_failover_moves_a_sync_call_to_another_deployment(
-    monkeypatch: pytest.MonkeyPatch, endpoint: str, model: str, arguments: dict[str, object]
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, module: object, model: str, arguments: dict[str, object]
 ) -> None:
     keys_called: list[object] = []
     answer: Final = object()
@@ -589,7 +594,7 @@ def test_weighted_failover_moves_a_sync_call_to_another_deployment(
             raise litellm.InternalServerError(message="A is down", llm_provider="openai", model=model)
         return answer
 
-    monkeypatch.setattr(litellm, endpoint, provider)
+    monkeypatch.setattr(module, endpoint, provider)
     router: Final = _two_deployment_router(model)
 
     response: Final = getattr(router, endpoint)(model="test-model", **arguments)
