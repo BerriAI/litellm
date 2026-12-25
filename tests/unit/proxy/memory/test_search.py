@@ -215,7 +215,7 @@ async def test_a_hook_tag_picks_the_deployment_when_the_embedding_model_is_an_al
 
 
 class _AddPrefixedTag(CustomLogger):
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         return {**data, "metadata": {**data["metadata"], "tags": [*data["metadata"]["tags"], "route:tenant-private"]}}
 
 
