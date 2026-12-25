@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import os
@@ -46,6 +47,7 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, r
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
+    OutboundDNSResolutionError,
     SSRFError,
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
@@ -308,54 +310,6 @@ def _check_valid_ip(
     return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
 
 
-def check_complete_credentials(request_body: dict) -> bool:
-    """
-    if 'api_base' in request body. Check if complete credentials given. Prevent malicious attacks.
-
-    Supplying an ``api_key`` is necessary but not sufficient: even with
-    credentials supplied, an ``api_base`` / ``base_url`` that resolves to a
-    private/internal/cloud-metadata address would still allow the proxy to
-    be used as an SSRF pivot. Validate any URL fields here so the gate
-    can't be bypassed with ``api_key=anything`` plus a malicious target.
-    """
-    given_model: str | None = None
-
-    given_model = request_body.get("model")
-    if given_model is None:
-        return False
-
-    if (
-        "sagemaker" in given_model
-        or "bedrock" in given_model
-        or "vertex_ai" in given_model
-        or "vertex_ai_beta" in given_model
-    ):
-        # complex credentials - easier to make a malicious request
-        return False
-
-    api_key_value: Final = request_body.get("api_key")
-    if not (api_key_value and isinstance(api_key_value, str) and api_key_value.strip()):
-        return False
-
-    # ``validate_url`` itself doesn't consult the toggle; ``safe_get`` /
-    # ``async_safe_get`` do. Mirror that here so admins who explicitly
-    # disabled URL validation (e.g. for an internal Ollama endpoint they
-    # accept the SSRF risk for) aren't blocked at the proxy boundary.
-    if getattr(litellm, "user_url_validation", False):
-        for url_field in ("api_base", "base_url"):
-            url_value = request_body.get(url_field)
-            if not url_value or not isinstance(url_value, str):
-                continue
-            try:
-                validate_url(url_value)
-            except SSRFError as e:
-                raise ValueError(
-                    f"Rejected request: client-side {url_field}={url_value!r} is rejected by the SSRF guard ({e})."
-                )
-
-    return True
-
-
 def check_regex_or_str_match(request_body_value: Any, regex_str: str) -> bool:
     """
     Check if request_body_value matches the regex_str or is equal to param
@@ -587,6 +541,7 @@ def _entra_params_owned_by_route(route: str | None) -> frozenset[str]:
 
 
 _NESTED_CONFIG_KEYS: Final[tuple[str, ...]] = ("litellm_embedding_config", "extra_body")
+_DESTINATION_URL_PARAMS: Final[tuple[str, ...]] = ("api_base", "base_url")
 
 # Metadata containers that carry per-request configuration consumed by the
 # observability callbacks. The same banned-param list applies — a value
@@ -1380,6 +1335,54 @@ def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
     return tuple(mapping for entry in entries if (mapping := _coerce_metadata_to_dict(entry)) is not None)
 
 
+async def validate_client_destination_urls(*request_bodies: object) -> tuple[str, ...]:
+    if not litellm.user_url_validation:
+        return ()
+    bodies: Final = tuple(body for body in map(_coerce_metadata_to_dict, request_bodies) if body is not None)
+    urls: Final = tuple(dict.fromkeys(chain.from_iterable(map(_client_destination_urls, bodies))))
+    await asyncio.gather(*(asyncio.to_thread(_reject_blocked_destination_url, field, url) for field, url in urls))
+    return tuple(url for _, url in urls)
+
+
+def _client_destination_urls(request_body: Mapping[str, object]) -> Iterator[tuple[str, str]]:
+    return chain.from_iterable(map(_destination_urls, _client_destination_params(request_body)))
+
+
+def _client_destination_params(request_body: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    call_bodies: Final = (request_body, *_dict_fallback_targets(request_body))
+    deployments: Final = tuple(chain.from_iterable(map(_user_config_litellm_params, call_bodies)))
+    router_configs: Final = tuple(
+        config for body in call_bodies if (config := _coerce_metadata_to_dict(body.get("user_config"))) is not None
+    )
+    router_fallback_targets: Final = tuple(
+        chain.from_iterable(map(_dict_fallback_targets, (*router_configs, *deployments)))
+    )
+    return tuple(
+        chain.from_iterable(
+            (params, *_nested_configs(params)) for params in (*call_bodies, *deployments, *router_fallback_targets)
+        )
+    )
+
+
+def _dict_fallback_targets(params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    return tuple(target for target in iter_request_fallback_targets(params) if isinstance(target, Mapping))
+
+
+def _destination_urls(params: Mapping[str, object]) -> Iterator[tuple[str, str]]:
+    for field in _DESTINATION_URL_PARAMS:
+        if isinstance(url := params.get(field), str) and url:
+            yield field, url
+
+
+def _reject_blocked_destination_url(field: str, url: str) -> None:
+    try:
+        validate_url(url)
+    except OutboundDNSResolutionError:
+        return
+    except SSRFError as error:
+        raise ValueError(f"Rejected Request: {field}={url!r} is rejected by the SSRF guard ({error}).") from error
+
+
 def carries_client_side_overrides(request_body: object) -> bool:
     if not isinstance(request_body, dict):
         return False
@@ -1496,8 +1499,9 @@ async def pre_db_read_auth_checks(
         defer_team_checks and llm_router is not None and bool(llm_router.registry().index("team_model"))
     )
     request.state.deferred_model_body_check = defer_model_checks  # rebind-ok: hand state to auth
+    body_fields: Final = request_fields_for_body_check(request, request_data)
     is_request_body_safe(
-        request_body=request_fields_for_body_check(request, request_data),
+        request_body=body_fields,
         general_settings=general_settings,
         llm_router=llm_router,
         model=request_data.get("model") or _model_from_route_path(route) or "",
@@ -1505,6 +1509,7 @@ async def pre_db_read_auth_checks(
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
     )
+    await validate_client_destination_urls(body_fields)
 
     # Check 3. Check if IP address is allowed
     is_valid_ip, passed_in_ip = _check_valid_ip(

@@ -8,7 +8,9 @@ from typing import Final
 import pytest
 from fastapi.testclient import TestClient
 
+import litellm
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
+from litellm.proxy import proxy_server
 
 
 class TestPromptTestEndpoint:
@@ -169,3 +171,17 @@ def test_a_service_key_document_in_prompt_frontmatter_is_rejected(prompt_client:
 
     assert response.status_code == 400, response.text
     assert "api_key is not allowed in request body" in response.json()["detail"]
+
+
+def test_an_opted_in_prompt_frontmatter_api_base_on_a_blocked_address_is_rejected(
+    prompt_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setitem(proxy_server.general_settings, "allow_client_side_credentials", True)
+    dotprompt: Final = "---\nmodel: gpt-4o\napi_base: http://169.254.169.254/v1\n---\n\nUser: Hello"
+
+    response: Final = prompt_client.post("/prompts/test", json={"dotprompt_content": dotprompt})
+
+    assert response.status_code == 400, response.text
+    assert "is rejected by the SSRF guard" in response.json()["detail"]

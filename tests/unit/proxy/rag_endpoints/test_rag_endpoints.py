@@ -202,6 +202,30 @@ def test_rag_ingest_blocks_clientside_credentials(client_internal_user, blocked_
     assert blocked_field in str(body), f"Response should mention '{blocked_field}': {body}"
 
 
+@pytest.mark.parametrize(
+    "vector_store",
+    [
+        {"custom_llm_provider": "openai", "base_url": "http://169.254.169.254/v1"},
+        {"custom_llm_provider": "milvus", "litellm_embedding_config": {"api_base": "http://169.254.169.254/v1"}},
+    ],
+)
+def test_rag_ingest_rejects_an_opted_in_vector_store_destination_on_a_blocked_address(
+    client_internal_user, monkeypatch: pytest.MonkeyPatch, vector_store: dict[str, object]
+):
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    with patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}):
+        response = client_internal_user.post(
+            "/v1/rag/ingest",
+            json={
+                "file_url": "https://example.com/doc.pdf",
+                "ingest_options": {"vector_store": vector_store},
+            },
+        )
+    assert response.status_code == 400, response.json()
+    assert "is rejected by the SSRF guard" in response.json()["detail"]["error"]
+
+
 class TestRagIngestSSRFBlocked:
     """
     aws_sts_endpoint and related credential-redirect fields must be rejected

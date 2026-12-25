@@ -30,7 +30,6 @@ from litellm.proxy.auth.auth_utils import (
     _check_valid_ip,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
-    check_complete_credentials,
     check_if_request_size_is_safe,
     custom_auth_common_checks_warning,
     enforce_key_ip_allowlist,
@@ -48,6 +47,7 @@ from litellm.proxy.auth.auth_utils import (
     normalize_request_route,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
+    validate_client_destination_urls,
     warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -3548,114 +3548,181 @@ class TestDeploymentDefaultTpmLimit:
 
 
 
-class TestCheckCompleteCredentials:
-    """Tests for the api_key validation in check_complete_credentials."""
-
-    def test_returns_false_when_api_key_missing(self):
-        result = check_complete_credentials({"model": "gpt-4"})
-        assert result is False
-
-    def test_returns_false_when_api_key_is_none(self):
-        result = check_complete_credentials({"model": "gpt-4", "api_key": None})
-        assert result is False
-
-    def test_returns_false_when_api_key_is_empty_string(self):
-        result = check_complete_credentials({"model": "gpt-4", "api_key": ""})
-        assert result is False
-
-    def test_returns_false_when_api_key_is_whitespace(self):
-        result = check_complete_credentials({"model": "gpt-4", "api_key": "   "})
-        assert result is False
-
-    def test_returns_true_when_api_key_is_valid(self):
-        result = check_complete_credentials({"model": "gpt-4", "api_key": "sk-valid"})
-        assert result is True
+_BLOCKED_DESTINATIONS: Final = (
+    "http://127.0.0.1:8080/v1",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/v1",
+    "http://[::1]:8080/v1",
+)
+_PUBLIC_DESTINATION: Final = "https://8.8.8.8/v1"
 
 
-class TestCheckCompleteCredentialsBlocksSSRF:
-    """
-    Even with credentials supplied, ``api_base`` / ``base_url`` must not
-    point at private / internal / cloud-metadata addresses. Without this
-    the gate accepts ``api_key=anything`` plus a malicious target and the
-    proxy is used as an SSRF pivot.
+def _deployment(api_base: str) -> dict[str, object]:
+    return {"model": "openai/probe", "api_key": "caller-key", "api_base": api_base}
 
-    The check only runs when ``litellm.user_url_validation`` is True, so
-    every test in this class flips the toggle. Tests stay mock-only — no
-    real DNS is performed.
-    """
 
-    @pytest.fixture(autouse=True)
-    def _enable_url_validation(self, monkeypatch):
-        import litellm
-
-        monkeypatch.setattr(litellm, "user_url_validation", True, raising=False)
-
-    @pytest.mark.parametrize(
-        "url_field",
-        ["api_base", "base_url"],
-    )
-    @pytest.mark.parametrize(
-        "blocked_url",
-        [
-            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
-            "http://metadata.google.internal/computeMetadata/v1/",
-            "http://127.0.0.1:8080/admin",
-            "http://10.0.0.1/",
-            "http://192.168.1.1/",
-        ],
-    )
-    def test_rejects_private_or_metadata_targets(self, url_field, blocked_url):
-        from litellm.litellm_core_utils.url_utils import SSRFError
-
-        with patch(
-            "litellm.proxy.auth.auth_utils.validate_url",
-            side_effect=SSRFError(f"blocked: {blocked_url}"),
-        ):
-            with pytest.raises(ValueError, match="is rejected by the SSRF guard") as exc_info:
-                check_complete_credentials(
+def _client_destination_shapes(url: str) -> dict[str, dict[str, object]]:
+    return {
+        "top-level api_base": {"api_base": url, "api_key": "caller-key"},
+        "top-level base_url": {"base_url": url, "api_key": "caller-key"},
+        "extra_body api_base": {"extra_body": {"api_base": url}},
+        "litellm_embedding_config api_base": {"litellm_embedding_config": {"api_base": url}},
+        "fallback target api_base": {"fallbacks": [{"model": "gpt-4", "api_base": url}]},
+        "keyed fallback target api_base": {"fallbacks": [{"gpt-4": [{"model": "gpt-4", "api_base": url}]}]},
+        "user_config deployment": {
+            "user_config": {"model_list": [{"model_name": "probe", "litellm_params": _deployment(url)}]}
+        },
+        "user_config deployment as JSON": {
+            "user_config": json.dumps({"model_list": [{"model_name": "probe", "litellm_params": _deployment(url)}]})
+        },
+        "user_config default_litellm_params": {
+            "user_config": {
+                "model_list": [{"model_name": "probe", "litellm_params": {"model": "openai/probe"}}],
+                "default_litellm_params": {"api_base": url},
+            }
+        },
+        "user_config search tool": {
+            "user_config": {
+                "search_tools": [
+                    {"search_tool_name": "probe", "litellm_params": {"search_provider": "searxng", "api_base": url}}
+                ]
+            }
+        },
+        "user_config nested embedding config": {
+            "user_config": {
+                "model_list": [
                     {
-                        "model": "gpt-4",
-                        "api_key": "sk-some-clientside-key",
-                        url_field: blocked_url,
+                        "model_name": "probe",
+                        "litellm_params": {"model": "openai/probe", "litellm_embedding_config": {"api_base": url}},
                     }
-                )
-        assert url_field in str(exc_info.value)
-        assert "SSRF" in str(exc_info.value)
-
-    def test_allows_public_target_when_validate_url_passes(self):
-        # ``validate_url`` is mocked so no real DNS is performed.
-        with patch(
-            "litellm.proxy.auth.auth_utils.validate_url",
-            return_value=("https://api.openai.com/v1", "api.openai.com"),
-        ):
-            result = check_complete_credentials(
+                ]
+            }
+        },
+        "user_config router fallback target": {
+            "user_config": {
+                "model_list": [{"model_name": "probe", "litellm_params": {"model": "openai/probe"}}],
+                "fallbacks": [{"probe": [{"model": "probe", "api_base": url}]}],
+            }
+        },
+        "user_config context window fallback target": {
+            "user_config": {
+                "model_list": [{"model_name": "probe", "litellm_params": {"model": "openai/probe"}}],
+                "context_window_fallbacks": [{"probe": [{"model": "probe", "api_base": url}]}],
+            }
+        },
+        "user_config deployment fallback target": {
+            "user_config": {
+                "model_list": [
+                    {
+                        "model_name": "probe",
+                        "litellm_params": {"model": "openai/probe", "fallbacks": [{"model": "probe", "api_base": url}]},
+                    }
+                ]
+            }
+        },
+        "user_config inside a fallback target": {
+            "fallbacks": [
                 {
-                    "model": "gpt-4",
-                    "api_key": "sk-some-clientside-key",
-                    "api_base": "https://api.openai.com/v1",
+                    "model": "probe",
+                    "user_config": {"model_list": [{"model_name": "probe", "litellm_params": _deployment(url)}]},
                 }
-            )
-        assert result is True
+            ]
+        },
+    }
 
-    def test_skips_url_validation_when_toggle_is_off(self, monkeypatch):
-        # Admins who disable ``user_url_validation`` (default) should not
-        # have requests rejected at the proxy boundary even if the URL
-        # would fail the SSRF guard.
-        import litellm
 
-        monkeypatch.setattr(litellm, "user_url_validation", False, raising=False)
-        with patch(
-            "litellm.proxy.auth.auth_utils.validate_url",
-        ) as mocked:
-            result = check_complete_credentials(
-                {
-                    "model": "gpt-4",
-                    "api_key": "sk-some-clientside-key",
-                    "api_base": "http://127.0.0.1:8080/admin",
-                }
-            )
-        assert result is True
-        mocked.assert_not_called()
+_SHAPES: Final = tuple(_client_destination_shapes(""))
+
+
+@pytest.fixture
+def _url_validation_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+@pytest.mark.parametrize("blocked_url", _BLOCKED_DESTINATIONS)
+@pytest.mark.parametrize("shape", _SHAPES)
+async def test_client_destination_url_to_a_blocked_address_is_rejected(shape: str, blocked_url: str) -> None:
+    with pytest.raises(ValueError, match="is rejected by the SSRF guard") as rejection:
+        await validate_client_destination_urls(
+            {"model": "gpt-4", **_client_destination_shapes(blocked_url)[shape]}
+        )
+    assert repr(blocked_url) in str(rejection.value)
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+@pytest.mark.parametrize("shape", _SHAPES)
+async def test_client_destination_url_to_a_public_address_is_allowed(shape: str) -> None:
+    checked: Final = await validate_client_destination_urls(
+        {"model": "gpt-4", **_client_destination_shapes(_PUBLIC_DESTINATION)[shape]}
+    )
+    assert checked == (_PUBLIC_DESTINATION,)
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+@pytest.mark.parametrize("shape", _SHAPES)
+async def test_client_destination_url_on_an_allowed_host_is_allowed(shape: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["127.0.0.1:8080"])
+    checked: Final = await validate_client_destination_urls(
+        {"model": "gpt-4", **_client_destination_shapes("http://127.0.0.1:8080/v1")[shape]}
+    )
+    assert checked == ("http://127.0.0.1:8080/v1",)
+
+
+@pytest.mark.parametrize("shape", _SHAPES)
+async def test_client_destination_url_is_not_checked_when_url_validation_is_off(
+    shape: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    checked: Final = await validate_client_destination_urls(
+        {"model": "gpt-4", **_client_destination_shapes("http://127.0.0.1:8080/v1")[shape]}
+    )
+    assert checked == ()
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+async def test_client_destination_url_whose_host_does_not_resolve_is_left_to_the_call() -> None:
+    checked: Final = await validate_client_destination_urls({"api_base": "https://unresolvable.invalid/v1"})
+    assert checked == ("https://unresolvable.invalid/v1",)
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+@pytest.mark.parametrize("malformed_url", ("file:///etc/passwd", "10.0.0.1:8080/v1", "http:///v1"))
+async def test_client_destination_url_without_an_http_host_is_rejected(malformed_url: str) -> None:
+    with pytest.raises(ValueError, match="is rejected by the SSRF guard"):
+        await validate_client_destination_urls({"api_base": malformed_url})
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+async def test_any_blocked_url_among_several_bodies_rejects_them_all() -> None:
+    with pytest.raises(ValueError, match="is rejected by the SSRF guard") as rejection:
+        await validate_client_destination_urls(
+            {"api_base": _PUBLIC_DESTINATION}, {"api_base": _PUBLIC_DESTINATION}, {"base_url": "http://10.0.0.1/v1"}
+        )
+    assert "base_url='http://10.0.0.1/v1'" in str(rejection.value)
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+@pytest.mark.parametrize("shape", ("top-level api_base", "user_config deployment"))
+async def test_auth_refuses_a_client_destination_on_a_blocked_address_only(
+    shape: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route: Final = "/v1/chat/completions"
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    request: Final = Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""})
+    await pre_db_read_auth_checks(
+        request=request,
+        request_data={"model": "gpt-4", **_client_destination_shapes(_PUBLIC_DESTINATION)[shape]},
+        route=route,
+    )
+    with pytest.raises(ValueError, match="is rejected by the SSRF guard"):
+        await pre_db_read_auth_checks(
+            request=request,
+            request_data={"model": "gpt-4", **_client_destination_shapes("http://127.0.0.1:8080/v1")[shape]},
+            route=route,
+        )
 
 
 class TestGetDynamicLitellmParamsClearsAdminConfigOnBaseOverride:

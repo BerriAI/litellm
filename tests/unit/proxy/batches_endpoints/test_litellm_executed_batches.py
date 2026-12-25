@@ -960,6 +960,22 @@ async def test_create_forwards_row_credentials_when_the_admin_opted_in() -> None
     assert "api_base" not in by_content["hi 1"]
 
 
+async def test_create_rejects_a_row_whose_api_base_is_a_blocked_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2", api_base="http://169.254.169.254/v1")),
+        general_settings=MappingProxyType({"allow_client_side_credentials": True}),
+    )
+    with pytest.raises(ProxyException) as raised:
+        await harness.create()
+    assert raised.value.code == "400"
+    assert "http://169.254.169.254/v1" in raised.value.message
+    assert "is rejected by the SSRF guard" in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
 async def test_running_batch_touches_its_row_until_it_finishes() -> None:
     harness = make_runner(heartbeat_seconds=0.01)
 
