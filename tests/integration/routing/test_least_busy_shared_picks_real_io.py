@@ -17,7 +17,7 @@ from integration._support.redis_process import OwnedRedis, owned_redis
 from integration._support.wire import Reply, Request, wire_server
 from redis import Redis
 from redis.crc import key_slot
-from redis.exceptions import ResponseError
+from redis.exceptions import OutOfMemoryError, ResponseError
 
 import litellm
 from litellm import Router
@@ -168,6 +168,19 @@ def test_a_reservation_lapses_after_its_ttl(redis_server: OwnedRedis) -> None:
     assert eventually(lambda: picks.pick(_IDLE, (), ""), lambda index: index == 0) == 0
 
 
+def test_a_pick_while_redis_is_out_of_memory_reserves_nothing(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    with Redis(host=redis_server.host, port=redis_server.port) as redis:
+        redis.set("filler", "x" * 1_000_000)
+        redis.config_set("maxmemory", int(redis.info("memory")["used_memory"]) - 100_000)
+
+        with pytest.raises(OutOfMemoryError):
+            picks.pick(_IDLE, (), _token())
+
+        redis.config_set("maxmemory", 0)
+        assert redis.zcard(picks_key("a")) + redis.zcard(picks_key("b")) == 0
+
+
 def test_releasing_a_reservation_frees_its_candidate(redis_server: OwnedRedis) -> None:
     picks: Final = _picks(redis_server)
     token: Final = _token()
@@ -270,10 +283,11 @@ class ProxyRefusingScriptsAcrossShards(OneEndpointShardedRedis):
 
 
 class RefusesOneScript(RedisCache):
-    """Answers the first script with an error reply, as Redis does while it is out of memory, then serves as usual."""
+    """Answers the first script with an error reply, then serves as usual."""
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
+    def __init__(self, refusal: ResponseError, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
+        self.refusal = refusal
         self.refused = False
         self.keys_per_script: list[int] = []
 
@@ -281,7 +295,7 @@ class RefusesOneScript(RedisCache):
         self.keys_per_script.append(len(keys))
         if not self.refused:
             self.refused = True
-            raise ResponseError("OOM command not allowed when used memory > 'maxmemory'.")
+            raise self.refusal
         return super().run_sync_script(script, keys, args)
 
 
@@ -293,10 +307,12 @@ class _Clock:
         return self.now
 
 
-def test_a_passing_error_reply_splits_picks_only_until_the_store_tries_one_call_again(
+def test_a_refused_script_splits_picks_only_until_the_store_tries_one_call_again(
     redis_server: OwnedRedis,
 ) -> None:
-    redis: Final = RefusesOneScript(host=redis_server.host, port=redis_server.port)
+    redis: Final = RefusesOneScript(
+        ResponseError(ProxyRefusingScriptsAcrossShards.refusal), host=redis_server.host, port=redis_server.port
+    )
     clock: Final = _Clock()
     picks: Final = RedisPicks(redis, rejoin_after=60.0, clock=clock)
     counters: Final = _counters("ab")
@@ -307,6 +323,27 @@ def test_a_passing_error_reply_splits_picks_only_until_the_store_tries_one_call_
     picks.pick(_IDLE, counters, "")
 
     assert redis.keys_per_script == [4, 2, 2, 4]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        OutOfMemoryError("command not allowed when used memory > 'maxmemory'."),
+        ResponseError("BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSCRIPT."),
+    ],
+)
+def test_a_refusal_redis_gives_every_worker_fails_the_start_without_splitting_later_picks(
+    redis_server: OwnedRedis, refusal: ResponseError
+) -> None:
+    redis: Final = RefusesOneScript(refusal, host=redis_server.host, port=redis_server.port)
+    picks: Final = RedisPicks(redis)
+    counters: Final = _counters("ab")
+
+    with pytest.raises(type(refusal)):
+        picks.start("a", "token", counters[0], 60)
+    picks.pick(_IDLE, counters, "")
+
+    assert redis.keys_per_script == [2, 4]
 
 
 def _worker(redis: RedisCache) -> LeastBusyLoggingHandler:

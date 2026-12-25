@@ -14,6 +14,15 @@ from litellm.litellm_core_utils.attempt_settlement import release_in_background
 SELECTION_RESERVATION_TTL_SECONDS: Final = 30.0
 _T = TypeVar("_T")
 _SCRIPT_INDEX: Final = TypeAdapter(int)
+_REFUSALS_FOR_NOW: Final = (
+    "BUSY ",
+    "MASTERDOWN ",
+    "MISCONF ",
+    "NOREPLICAS ",
+    "OOM ",
+    "TRYAGAIN ",
+    "command not allowed when used memory > 'maxmemory'",
+)
 
 # KEYS: each candidate's picks, a sorted set of pick tokens scored by expiry in ms, then each candidate's in-flight
 # counters, the same number per candidate, or none when the caller already folded them into the floors (Redis
@@ -45,8 +54,9 @@ for i = 1, candidates do
   end
 end
 if ARGV[2] ~= '' then
-  redis.call('ZREMRANGEBYSCORE', KEYS[best], '-inf', now)
+  -- Redis refuses a script for memory only at its first write, so the ZADD goes before the trim.
   redis.call('ZADD', KEYS[best], now + tonumber(ARGV[1]), ARGV[2])
+  redis.call('ZREMRANGEBYSCORE', KEYS[best], '-inf', now)
   redis.call('PEXPIRE', KEYS[best], ARGV[1])
 end
 return best - 1
@@ -99,10 +109,17 @@ def in_event_loop() -> bool:
     return True
 
 
+def _refused_by_redis_for_now(error: Exception) -> bool:
+    """Redis itself refusing writes for a while (out of memory, busy with a script, cut off from its disk, primary,
+    or replicas), which it answers the same way to every worker and lifts once it recovers. redis-py drops the OOM
+    code from that reply's message and keeps the others."""
+    return str(error).startswith(_REFUSALS_FOR_NOW)
+
+
 def _refused_across_slots(answer: object) -> bool:
     """Redis answered the joined script with an error: CROSSSLOT from a sharded endpoint, or a Redis proxy that
     takes no script across shards, both of which still serve the counters' plain MGET."""
-    return isinstance(answer, Exception) and is_redis_reply(answer)
+    return isinstance(answer, Exception) and is_redis_reply(answer) and not _refused_by_redis_for_now(answer)
 
 
 def _answer(answer: _T | Exception) -> _T:
@@ -173,7 +190,9 @@ class RedisPicks:
     """``SharedPicks`` in one Lua call over the deployments' picks and their in-flight counters. A server whose
     keys sit in several slots refuses that call: Redis Cluster always, and a sharded database behind one endpoint
     or a Redis proxy answers it with an error, after which this store splits for ``rejoin_after`` seconds before
-    it tries the one call again, since a passing error such as OOM refuses it too. Split, it reads the counters
+    it tries the one call again, since a proxy's error may pass. A refusal Redis gives every worker for a while,
+    such as OOM, only fails that call, since one worker splitting while others start calls in one script can miss
+    a call started between its two steps. Split, it reads the counters
     first so only the reservation step stays atomic, and a started pick lingers ``started_grace_ms`` past its
     count, since a pick may have read the counters before that count and the picks after it."""
 
