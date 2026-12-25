@@ -17113,6 +17113,35 @@ async def test_regenerate_premium_gate_allows_actual_master_key_holder():
 
 
 @pytest.mark.asyncio
+async def test_regenerate_virtual_key_returns_403_when_not_premium():
+    from litellm.proxy._types import RegenerateKeyRequest
+    from litellm.proxy.management_endpoints.key_management_endpoints import (
+        regenerate_key_fn,
+    )
+
+    data = RegenerateKeyRequest(key="sk-virtual-key")
+
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", False),
+        patch("litellm.proxy.proxy_server.master_key", "sk-the-real-master-key"),
+        patch("litellm.proxy.proxy_server.prisma_client", AsyncMock()),
+        pytest.raises(ProxyException) as exc_info,
+    ):
+        await regenerate_key_fn(
+            key="sk-virtual-key",
+            data=data,
+            user_api_key_dict=UserAPIKeyAuth(
+                user_role=LitellmUserRoles.PROXY_ADMIN,
+                api_key="sk-the-real-master-key",
+                user_id="admin",
+            ),
+        )
+
+    assert int(exc_info.value.code) == 403
+    assert "Regenerating Virtual Keys is an Enterprise feature" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
 async def test_regenerate_applies_normalized_mcp_object_permission():
     from litellm.proxy._types import (
         LiteLLM_ObjectPermissionBase,
