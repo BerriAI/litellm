@@ -841,6 +841,92 @@ def test_stored_custom_tool_call_without_input_is_replayed_with_its_content_wrap
     assert replayed == {"apply_patch": {"content": ""}, "list_files": {}}
 
 
+@pytest.mark.parametrize(
+    ("tool_calls", "provider_specific_fields", "replays_thinking"),
+    [
+        pytest.param(None, None, False, id="text_answer"),
+        pytest.param(
+            [{"id": "toolu_1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}],
+            None,
+            True,
+            id="client_tool_call",
+        ),
+        pytest.param(
+            None,
+            {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_1",
+                        "type": "function",
+                        "function": {"name": "bash_code_execution", "arguments": '{"command": "ls"}'},
+                    }
+                ]
+            },
+            True,
+            id="server_tool_call",
+        ),
+    ],
+)
+def test_stored_multi_block_answer_replays_thinking_only_where_it_can_be_placed(
+    tool_calls: list[dict[str, object]] | None,
+    provider_specific_fields: dict[str, object] | None,
+    replays_thinking: bool,
+) -> None:
+    _assert_stored_answer_replays(
+        [{"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(2)],
+        tool_calls,
+        provider_specific_fields,
+        replays_thinking,
+    )
+
+
+def test_stored_text_answer_keeps_thinking_whose_place_in_the_text_was_recorded() -> None:
+    _assert_stored_answer_replays(
+        [
+            {"type": "thinking", "thinking": "", "signature": "sig-part-0"},
+            {"type": "thinking", "thinking": "", "signature": "sig-part-1", "text_offset": len("Part 1: no. ")},
+        ],
+        None,
+        None,
+        True,
+    )
+
+
+def _assert_stored_answer_replays(
+    blocks: list[dict[str, object]],
+    tool_calls: list[dict[str, object]] | None,
+    provider_specific_fields: dict[str, object] | None,
+    replays_thinking: bool,
+) -> None:
+    history: Final = []
+
+    ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={
+            "response": {
+                "id": "chatcmpl-stored",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls" if tool_calls else "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Part 1: no. Part 2: 97 x 103.",
+                            "thinking_blocks": blocks,
+                            "tool_calls": tool_calls,
+                            "provider_specific_fields": provider_specific_fields,
+                        },
+                    }
+                ],
+            }
+        },
+        proxy_server_request_dict={"input": "Answer in two parts"},
+        chat_completion_message_history=history,
+    )
+
+    assert history[-1].content == "Part 1: no. Part 2: 97 x 103."
+    assert (history[-1].thinking_blocks or []) == (blocks if replays_thinking else [])
+
+
 @pytest.mark.asyncio
 async def test_message_history_normalizes_redacted_tool_call_arguments():
     """Sessions stored with turn_off_message_logging hold the bare sentinel
@@ -3608,3 +3694,70 @@ def test_a_stored_chat_reply_that_offered_remote_mcp_replays_only_its_newest_thi
     assistants: Final = [message for message in history if message["role"] == "assistant"]
     assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
     assert [message["provider_specific_fields"]["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+
+
+def _stored_function_call_after_two_thinking_blocks(stored_as: str, blocks: list[dict[str, str]]) -> dict[str, object]:
+    return {
+        "responses_output": {
+            "object": "response",
+            "id": "resp_stored",
+            "output": [
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+            ],
+        },
+        "chat_reply": {
+            "id": "chatcmpl-stored",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "record_result", "arguments": "{}"},
+                            }
+                        ],
+                        "thinking_blocks": blocks,
+                        "provider_specific_fields": {"thinking_blocks": blocks},
+                    },
+                }
+            ],
+        },
+    }[stored_as]
+
+
+@pytest.mark.parametrize("stored_as", ["responses_output", "chat_reply"])
+@pytest.mark.parametrize(
+    ("model", "kept_blocks"),
+    [
+        pytest.param("claude-sonnet-5-6", 2, id="model_that_binds_thinking_blocks"),
+        pytest.param("claude-sonnet-4-6", 1, id="model_that_does_not"),
+    ],
+)
+def test_a_stored_turn_that_offered_remote_mcp_replays_every_block_of_a_model_that_binds_thinking_blocks(
+    stored_as: str, model: str, kept_blocks: int
+) -> None:
+    blocks: Final = [
+        {"type": "thinking", "thinking": "Count them first.", "signature": "sig-first"},
+        {"type": "thinking", "thinking": "Now check the count.", "signature": "sig-second"},
+    ]
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={
+            "model": model,
+            "custom_llm_provider": "anthropic",
+            "response": _stored_function_call_after_two_thinking_blocks(stored_as, blocks),
+        },
+        proxy_server_request_dict={
+            "input": [{"role": "user", "content": "Count the solutions, then record the result."}],
+            "tools": [_REMOTE_MCP_TOOL, {"type": "function", "name": "record_result", "parameters": {"type": "object"}}],
+        },
+        chat_completion_message_history=[],
+    )
+
+    assistants: Final = [message for message in history if message["role"] == "assistant"]
+    assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]

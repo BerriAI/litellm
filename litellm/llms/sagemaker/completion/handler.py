@@ -23,6 +23,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
 )
+from litellm.llms.custom_httpx.stream_close import SyncStreamThatClosesItsResponse
 from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import (
     CustomStreamWrapper,
@@ -246,7 +247,7 @@ class SagemakerLLM(BaseAWSLLM):
             logging_obj.post_call(
                 input=messages,
                 api_key="",
-                original_response=streaming_response,
+                original_response="first stream response received",
                 additional_args={"complete_input_dict": data},
             )
             return streaming_response
@@ -370,7 +371,8 @@ class SagemakerLLM(BaseAWSLLM):
             raise SagemakerError(status_code=sync_response.status_code, message=str(sync_response.read()))
 
         decoder: Final = AWSEventStreamDecoder(model="")
-        return decoder.iter_bytes(sync_response.iter_bytes(), response_headers=sync_response.headers)
+        chunks: Final = decoder.iter_bytes(sync_response.iter_bytes(), response_headers=sync_response.headers)
+        return SyncStreamThatClosesItsResponse(chunks, sync_response)
 
     async def make_async_call(
         self,

@@ -39,6 +39,7 @@ litellm/proxy/mcp_server/
   toolset_db.py              # MCP toolset DB access
   auth_profiles.py           # parse a server's additional_auth list and check its profiles hold credentials
   stored_auth_profiles.py    # encrypt, merge and decrypt a server's stored additional_auth profiles
+  auth_profile_store.py      # save a server's accounts for the server endpoints
   rest_endpoints.py          # proxy REST facade for listing/calling MCP tools   [PR7: 7-arm only — pass identity + inbound token down instead of mcp_auth_header]
   openapi_to_mcp_generator.py# OpenAPI spec to MCP tool generation
   sampling_handler.py        # MCP sampling to LiteLLM completion flow

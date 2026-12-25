@@ -122,14 +122,14 @@ GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO: Final[dict[tuple[int, int], str]] = {
 }
 
 
-def map_openai_size_to_gemini_image_config(size: str, model: str) -> dict[str, str] | None:
+def map_openai_size_to_gemini_image_config(size: str, model: str, drop_params: bool) -> dict[str, str] | None:
     dimensions: Final = _parse_openai_image_size(size)
     if dimensions is None:
         return None
 
     width, height = dimensions
     image_config: Final = {"aspectRatio": _map_dimensions_to_gemini_aspect_ratio(width, height, model)}
-    image_size: Final = _map_dimensions_to_gemini_image_size(width, height, model)
+    image_size: Final = _map_dimensions_to_gemini_image_size(width, height, model, drop_params)
     if supports_gemini_image_size(model):
         image_config["imageSize"] = image_size
     return image_config
@@ -163,6 +163,7 @@ def map_openai_image_params_to_gemini(
     params: Mapping[str, object],
     model: str,
     supported_params: Sequence[str],
+    drop_params: bool,
     optional_params: Mapping[str, object] | None = None,
     parse_image_config_string: bool = False,
 ) -> dict[str, object]:
@@ -179,6 +180,7 @@ def map_openai_image_params_to_gemini(
         image_config: Final = map_openai_size_to_gemini_image_config(
             size_param,
             model,
+            drop_params,
         )
         if image_config is not None:
             mapped_params["imageConfig"] = image_config
@@ -356,7 +358,7 @@ def _map_dimensions_to_gemini_aspect_ratio(width: int, height: int, model: str) 
     )
 
 
-def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str) -> str:
+def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str, drop_params: bool) -> str:
     if _GEMINI_1K_ONLY_IMAGE_SIZE_MODEL in model:
         return "1K"
 
@@ -370,7 +372,9 @@ def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str) ->
         return "1K"
     if effective_square_side < _GEMINI_IMAGE_SIZE_4K_THRESHOLD:
         return "2K"
-    if effective_square_side < _GEMINI_IMAGE_SIZE_8K_THRESHOLD or _gemini_max_image_size(model) != "8K":
+    if effective_square_side < _GEMINI_IMAGE_SIZE_8K_THRESHOLD or (
+        drop_params and _gemini_max_image_size(model) != "8K"
+    ):
         return "4K"
     return "8K"
 

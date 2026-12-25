@@ -1,333 +1,611 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
+import type { ReactElement } from "react";
 import { renderWithProviders } from "@/../tests/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
+import { toAgent } from "@/components/agents/types";
 import i18n from "@/i18n/i18n";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { toast } from "@/lib/toast";
 import { DiscoveredAgents } from "./DiscoveredAgents";
 
 // The adapter's reset also runs on later renders, where it can drop a filter change.
-const render: typeof renderWithProviders = (ui, options) =>
-  renderWithProviders(ui, { resetUrlUpdateQueueOnMount: false, ...options });
+const render = (ui: ReactElement, searchParams = "") =>
+  renderWithProviders(ui, { resetUrlUpdateQueueOnMount: false, searchParams });
 
-const eligibleAt = (time: string) => `Eligible at ${i18n.t("format.timestamp", { val: time })}`;
-
-const eastId = "00000000-0000-4000-8000-000000000001";
-const westId = "00000000-0000-4000-8000-000000000002";
-const source = {
-  source_id: eastId,
-  name: "Finance",
-  scope: "production",
+const aws = {
+  source_id: "aws",
+  provider: "aws_agentcore",
+  account: "111122223333",
+  region: "us-east-1",
+  project: null,
+  name: "AWS Production",
+  scope: "111122223333/us-east-1",
   state: "active",
-  sync_requested: null,
+  revision: 1,
   inventory_revision: 1,
+  due: "2026-01-01T00:00:00Z",
+  attempted: "2026-01-01T00:00:00Z",
+  successful_finish: "2026-01-01T00:00:00Z",
+  result: "succeeded",
+  error: null,
+  eligible: null,
+  retry_after: null,
+  scanning: false,
+  stale: null,
 };
-const registeredAs = (name: string, version: string | null = null) => ({
-  status: "registered",
-  agents: [{ name, version }],
-  reason: null,
+const azure = {
+  ...aws,
+  source_id: "azure",
+  provider: "azure_foundry",
+  account: "contoso",
+  region: null,
+  project: "finance",
+  name: "Azure Finance",
+  scope: "contoso/finance",
+};
+const vertex = {
+  ...aws,
+  source_id: "vertex",
+  provider: "vertex_ai",
+  account: null,
+  region: "us-central1",
+  project: "contoso-ml",
+  name: "Vertex Support",
+  scope: "contoso-ml/us-central1",
+};
+const never = { ...aws, result: null, successful_finish: null, attempted: null };
+
+const registration = (status: string, reason: string | null, ...names: string[]) => ({
+  status,
+  reason,
+  agents: names.map((name) => ({ name, version: null })),
 });
-const notRegistered = { status: "not_registered", agents: [], reason: null };
-const agent = { source_id: eastId, external_id: "cloud-id", name: "Billing", registration: registeredAs("Support") };
-const first = {
-  sources: [source],
-  stopped: false,
-  rows: [agent],
-  covered: 1,
-  configured: 1,
-  count: 26,
-  next: "cursor",
-};
+const matched = (...names: string[]) => registration("registered", null, ...names);
+const none = registration("not_registered", null);
+const possible = registration("unknown", "unresolved_registration", "forecaster-blue");
+const agent = (name: string, over: object = {}) => ({
+  source_id: "aws",
+  external_id: `id-${name}`,
+  name,
+  version: null,
+  first_seen: "2026-01-01T00:00:00Z",
+  last_seen: "2026-01-01T00:00:00Z",
+  missing_since: null,
+  registration: none,
+  ...over,
+});
 
-const empty = { ...first, rows: [], count: 0, next: null };
-const west = { ...source, source_id: westId, name: "West" };
-const both = {
-  ...first,
-  sources: [source, west],
-  rows: [
-    { ...agent, version: "East version" },
-    { ...agent, source_id: westId, version: "West version" },
-  ],
-};
+const failure = (code: string, status: number) => Response.json({ detail: { code } }, { status });
 
-const failure = (code: string, status: number) =>
-  Response.json({ detail: { code, message: `Server sentence for ${code}` } }, { status });
-const conflict = () => failure("inventory_changed", 409);
-const gone = () => Response.json({ detail: "Not Found" }, { status: 404 });
-const accessLoss = [
-  ["401", () => Response.json({ error: { message: "Expired" } }, { status: 401 })],
-  ["403", () => failure("forbidden", 403)],
-  ["404 without a code", gone],
-] as const;
+const field = (key: string, label: string, required = true) => ({ key, label, field_type: "text", required });
+const agentType = (agent_type: string, ...credential_fields: object[]) => ({
+  agent_type,
+  agent_type_display_name: agent_type,
+  description: agent_type,
+  logo_url: "",
+  credential_fields,
+  use_a2a_form_fields: false,
+});
+const agentTypes = [
+  agentType("bedrock_agentcore", field("agent_runtime_arn", "Agent Runtime ARN")),
+  agentType("azure_ai_foundry", field("agent_id", "Foundry Agent ID"), field("api_base", "Project endpoint")),
+  // As /public/agents/fields answers: the Vertex provider's fields follow the engine's own.
+  {
+    ...agentType(
+      "vertex_agent_engine",
+      { ...field("reasoning_engine_id", "Reasoning Engine Resource ID"), include_in_litellm_params: false },
+      field("vertex_project", "Vertex Project"),
+      field("vertex_location", "Vertex Location"),
+      field("api_base", "API Base", false),
+      field("vertex_credentials", "Vertex Credentials", false),
+    ),
+    litellm_params_template: { custom_llm_provider: "vertex_ai" },
+    model_template: "vertex_ai/agent_engine/{reasoning_engine_id}",
+  },
+];
 
-function openInventory(canWrite = false, searchParams = "", onUrlUpdate?: OnUrlUpdateFunction) {
-  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(first));
-  vi.stubGlobal("fetch", request);
-  render(<DiscoveredAgents token="test-token" canWrite={canWrite} />, { searchParams, onUrlUpdate });
-  return request;
+interface Server {
+  sources: object[];
+  stopped: boolean;
+  listed: ReturnType<typeof agent>[];
+  missing: ReturnType<typeof agent>[];
+  pageSize: number;
+  requests: string[];
+  created: unknown[];
+  answer?: (method: string, path: string, query: URLSearchParams) => Response | Promise<Response> | undefined;
 }
 
-/** A poll reads source health, then reads the inventory because that health changed. */
-function pollFinds(request: ReturnType<typeof openInventory>, changed: object) {
-  request.mockResolvedValueOnce(Response.json(changed)).mockResolvedValueOnce(Response.json(changed));
-  fireEvent(document, new Event("visibilitychange"));
+function serve(initial: Partial<Server> = {}): Server {
+  const server: Server = {
+    sources: [aws],
+    stopped: false,
+    listed: [],
+    missing: [],
+    pageSize: 100,
+    requests: [],
+    created: [],
+    ...initial,
+  };
+  vi.stubGlobal("fetch", (async (input, init) => {
+    const url = new URL(String(input), "http://proxy.test");
+    const method = init?.method ?? "GET";
+    const path = url.pathname.replace(/^.*\/v1\/agents\/discovery/, "");
+    server.requests.push(`${method} ${path}`);
+    const own = await server.answer?.(method, path, url.searchParams);
+    if (own) return own;
+    if (url.pathname.endsWith("/public/agents/fields")) return Response.json(agentTypes);
+    if (method === "POST" && url.pathname.endsWith("/v1/agents")) {
+      server.created.push(JSON.parse(String(init?.body)));
+      return Response.json({ agent_id: "agent-2", agent_name: "renewals" });
+    }
+    const health = { sources: server.sources, stopped: server.stopped };
+    if (path === "/sources") return Response.json(health);
+    if (path === "/inventory") {
+      const rows = url.searchParams.get("state") === "missing" ? server.missing : server.listed;
+      const start = Number(url.searchParams.get("cursor") ?? 0);
+      const next = start + server.pageSize < rows.length ? String(start + server.pageSize) : null;
+      return Response.json({ ...health, rows: rows.slice(start, start + server.pageSize), next });
+    }
+    if (path.endsWith("/sync")) return Response.json({ eligible: new Date().toISOString() }, { status: 202 });
+    if (path === "/stop" || path === "/resume") {
+      server.stopped = path === "/stop";
+      return Response.json({ stopped: server.stopped });
+    }
+    return Response.json({}, { status: 404 });
+  }) satisfies typeof fetch);
+  return server;
 }
+
+const billingAssistant = {
+  agent_id: "agent-1",
+  agent_name: "billing-assistant",
+  litellm_params: {},
+  agent_card_params: {},
+  enabled: true,
+  execution_mode: "autonomous",
+  identity_managed: false,
+  jwt_auth_configured: false,
+} as const;
+const registered = toAgent(billingAssistant);
+
+function open({ canWrite = true, searchParams = "" } = {}) {
+  const onOpenAgent = vi.fn();
+  const onAgentAdded = vi.fn();
+  render(
+    <DiscoveredAgents
+      token="test-token"
+      canWrite={canWrite}
+      agents={[registered]}
+      onOpenAgent={onOpenAgent}
+      onAgentAdded={onAgentAdded}
+    />,
+    searchParams,
+  );
+  return { onOpenAgent, onAgentAdded };
+}
+
+const agentName = { selector: "span[title]" };
+const rowOf = async (name: string) => {
+  await screen.findByText(name, agentName);
+  return screen.getAllByRole("row").find((row) => within(row).queryByText(name, agentName))!;
+};
+const names = () =>
+  screen
+    .getAllByRole("row")
+    .slice(1)
+    .map((row) => within(row).getAllByRole("cell")[0].textContent);
+const button = (name: string | RegExp) => screen.findByRole("button", { name });
+const segment = (name: RegExp) => screen.getByRole("button", { name });
 
 afterEach(async () => {
   await i18n.changeLanguage("en");
   vi.unstubAllGlobals();
-  vi.restoreAllMocks();
 });
 
-describe("Discovered agents", () => {
-  it("distinguishes pending inventory from a completed empty scan", async () => {
-    const request = openInventory();
-    await screen.findByText("Billing");
-    const refresh = screen.getByRole("button", { name: "Refresh" });
-    request.mockResolvedValueOnce(
-      Response.json({ ...empty, covered: 0, sources: [{ ...source, stale: "never_scanned" }] }),
-    );
-    fireEvent.click(refresh);
-    expect(await screen.findByText("No fresh scan results yet.")).toBeVisible();
-    expect(screen.queryByText("No agents in this view")).not.toBeInTheDocument();
-    request.mockResolvedValueOnce(Response.json(empty));
-    fireEvent.click(refresh);
-    expect(await screen.findByText("No agents in this view")).toBeVisible();
+describe("Discovered agents table", () => {
+  it("says for each agent whether LiteLLM has it", async () => {
+    serve({
+      listed: [
+        agent("billing_assistant", { registration: matched("billing-assistant") }),
+        agent("forecaster", { registration: possible }),
+        agent("fraud_review"),
+        agent("returns", { registration: registration("unknown", "lookup_unavailable") }),
+        agent("old_scan", { registration: registration("unknown", "stale_source") }),
+        agent("twins", { registration: matched("first-twin", "second-twin", "third-twin") }),
+      ],
+    });
+    open();
+    expect(within(await rowOf("billing_assistant")).getByRole("button", { name: "billing-assistant" })).toBeVisible();
+    expect(await rowOf("forecaster")).toHaveTextContent("forecaster-bluePossible");
+    expect(await rowOf("fraud_review")).toHaveTextContent("None found");
+    expect(await rowOf("returns")).toHaveTextContent("Couldn't check");
+    expect(await rowOf("old_scan")).toHaveTextContent("None found");
+    expect(await rowOf("twins")).toHaveTextContent("first-twin+2");
+    expect(screen.queryByText(/not registered/i)).not.toBeInTheDocument();
   });
 
-  it("words a count of one as one agent", async () => {
-    const request = openInventory();
-    await screen.findByText("Billing");
-    request.mockResolvedValueOnce(Response.json({ ...first, count: 1 }));
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("1 agent in fresh results (1 of 1 sources)")).toBeVisible();
+  it("offers Add only where no LiteLLM agent is certain", async () => {
+    serve({
+      listed: [
+        agent("billing_assistant", { registration: matched("billing-assistant") }),
+        agent("forecaster", { registration: possible }),
+        agent("fraud_review"),
+        agent("returns", { registration: registration("unknown", "lookup_unavailable") }),
+      ],
+    });
+    open();
+    await rowOf("fraud_review");
+    expect(screen.getAllByRole("button", { name: /^Add / }).map((b) => b.getAttribute("aria-label"))).toEqual([
+      "Add fraud_review",
+      "Add forecaster",
+    ]);
   });
 
-  it("explains retained rows when no source is fresh", async () => {
-    const request = openInventory(false, "?agentState=missing");
-    await screen.findByText("Billing");
-    request.mockResolvedValueOnce(Response.json({ ...first, count: 0, covered: 0 }));
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("No fresh sources. Showing the last known inventory.")).toBeVisible();
-    expect(screen.getByText("Billing")).toBeVisible();
+  it("opens a matched agent from its name and from the row menu, and copies the cloud ID", async () => {
+    serve({ listed: [agent("billing_assistant", { registration: matched("billing-assistant") })] });
+    const { onOpenAgent } = open();
+    const user = userEvent.setup();
+    await user.click(await button("billing-assistant"));
+    await user.click(screen.getByRole("button", { name: "Actions for billing_assistant" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Open agent" }));
+    expect(onOpenAgent.mock.calls).toEqual([["agent-1"], ["agent-1"]]);
+    await user.click(screen.getByRole("button", { name: "Actions for billing_assistant" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Copy ID" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("ID copied"));
+    expect(await navigator.clipboard.readText()).toBe("id-billing_assistant");
   });
 
-  it("tells a retired source apart from the active one that reuses its name", async () => {
-    const request = openInventory();
-    await screen.findByText("Billing");
-    const retired = { ...west, name: "Finance", state: "retired" };
-    request.mockResolvedValueOnce(Response.json({ ...both, sources: [source, retired] }));
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByRole("option", { name: "Finance (retired)" })).toHaveValue(westId);
-    expect(screen.getByRole("option", { name: "Finance" })).toHaveValue(eastId);
-    expect(screen.getByRole("cell", { name: "Finance (retired)" })).toBeVisible();
+  it("puts agents with no match first, then possible ones, then matched ones, each by name", async () => {
+    serve({
+      listed: [
+        agent("a_matched", { registration: matched("billing-assistant") }),
+        agent("b_possible", { registration: possible }),
+        agent("z_none"),
+        agent("c_none"),
+      ],
+    });
+    open();
+    await rowOf("z_none");
+    expect(names()).toEqual(["c_none", "z_none", "b_possible", "a_matched"]);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Agent" }));
+    await waitFor(() => expect(names()).toEqual(["a_matched", "b_possible", "c_none", "z_none"]));
   });
 
-  it.each(accessLoss)("removes the inventory when a poll returns %s", async (_, response) => {
-    const request = openInventory(false, `?agentSource=${eastId}`);
-    await screen.findByText("Billing");
-    request.mockResolvedValueOnce(response());
-    fireEvent(document, new Event("visibilitychange"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Access unavailable");
-    expect(screen.queryByText("Billing")).not.toBeInTheDocument();
+  it("searches by agent name, cloud ID and account name", async () => {
+    serve({
+      sources: [aws, azure],
+      listed: [agent("fraud_review"), agent("travel", { source_id: "azure", external_id: "asst_42" })],
+    });
+    open();
+    await rowOf("travel");
+    const search = screen.getByRole("textbox", { name: "Search agents or accounts" });
+    for (const [term, found] of [
+      ["fraud", ["fraud_review"]],
+      ["asst_42", ["travel"]],
+      ["azure fin", ["travel"]],
+    ] as const) {
+      fireEvent.change(search, { target: { value: term } });
+      await waitFor(() => expect(names()).toEqual(found));
+    }
+    fireEvent.change(search, { target: { value: "nothing-like-it" } });
+    expect(await screen.findByText("No matching agents")).toBeVisible();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => expect(names()).toEqual(["fraud_review", "travel"]));
+  });
+
+  it("counts all and unmatched agents and reads removed ones only when asked", async () => {
+    const server = serve({
+      listed: [agent("fraud_review"), agent("billing_assistant", { registration: matched("billing-assistant") })],
+      missing: [agent("retired_bot", { missing_since: "2026-01-02T00:00:00Z" })],
+    });
+    open();
+    await rowOf("fraud_review");
+    expect(segment(/^All/)).toHaveTextContent("All2");
+    expect(segment(/^Unmatched/)).toHaveTextContent("Unmatched1");
+    expect(segment(/^Removed/)).toHaveTextContent(/^Removed$/);
+    const inventoryReads = () => server.requests.filter((r) => r === "GET /inventory").length;
+    expect(inventoryReads()).toBe(1);
+    const user = userEvent.setup();
+    await user.click(segment(/^Unmatched/));
+    await waitFor(() => expect(names()).toEqual(["fraud_review"]));
+    await user.click(segment(/^Removed/));
+    expect(await rowOf("retired_bot")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^Add / })).not.toBeInTheDocument();
   });
 
   it.each([
-    ["an unavailable proxy", () => failure("unavailable", 503), "Discovery unavailable. Refresh to retry."],
-    ["an unknown source", () => failure("unknown_source", 404), "Unknown source. Refresh to see all sources."],
-    ["an invalid request", () => failure("invalid_input", 400), "Invalid request. Refresh to start over."],
-    ["a bare server error", () => Response.json({}, { status: 500 }), "Discovery unavailable. Refresh to retry."],
-  ])("keeps rows after %s and explains it", async (_, response, message) => {
-    const request = openInventory();
-    expect(await screen.findByText("Billing")).toBeVisible();
-    expect(screen.queryByRole("button", { name: /^Sync/ })).not.toBeInTheDocument();
-    request.mockResolvedValueOnce(response());
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText(message)).toBeVisible();
-    expect(screen.getByText("Registered as Support")).toBeVisible();
-    expect(screen.queryByText(/Server sentence/)).not.toBeInTheDocument();
+    ["unmatched", [agent("done", { registration: matched("billing-assistant") })], "Every agent is matched"],
+    [
+      "unmatched",
+      [agent("unsure", { registration: registration("unknown", "lookup_unavailable") })],
+      "No agents found",
+    ],
+    ["removed", [], "No removed agents"],
+    ["all", [], "No agents found"],
+  ])("says what an empty %s view means", async (view, listed, words) => {
+    serve({ listed });
+    open({ searchParams: view === "all" ? "" : `?discovered_filter_view=${view}` });
+    expect(await screen.findByText(words)).toBeVisible();
   });
 
-  it("keeps keyboard focus on Next when the last page arrives", async () => {
-    const request = openInventory();
-    const next = await screen.findByRole("button", { name: "Next" });
-    request.mockResolvedValueOnce(Response.json({ ...first, rows: [{ ...agent, name: "Last" }], next: null }));
-    next.focus();
-    fireEvent.click(next);
-    expect(await screen.findByText("Last")).toBeVisible();
-    expect(next).toHaveFocus();
-    expect(next).toHaveAttribute("aria-disabled", "true");
+  it("shows 25 agents a page", async () => {
+    serve({ listed: Array.from({ length: 26 }, (_, i) => agent(`agent-${String(i).padStart(2, "0")}`)) });
+    open();
+    await rowOf("agent-00");
+    expect(names()).toHaveLength(25);
+    await userEvent.setup().click(screen.getByRole("button", { name: /next page/i }));
+    await waitFor(() => expect(names()).toEqual(["agent-25"]));
+  });
+});
+
+describe("Loading the list", () => {
+  const many = ["a", "b", "c"].map((name) => agent(name));
+
+  it("shows no part of the list until the last API page has arrived", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const server = serve({
+      listed: many,
+      pageSize: 2,
+      answer: (_, path, query) => (query.get("cursor") ? held.then(() => undefined as never) : undefined),
+    });
+    open();
+    await waitFor(() => expect(server.requests.filter((r) => r === "GET /inventory")).toHaveLength(2));
+    expect(screen.queryByText("a", { selector: "span[title]" })).not.toBeInTheDocument();
+    expect(segment(/^All/)).toHaveTextContent(/^All$/);
+    await act(async () => release());
+    await rowOf("c");
+    expect(names()).toEqual(["a", "b", "c"]);
+    expect(segment(/^All/)).toHaveTextContent("All3");
   });
 
-  it("keeps keyboard focus on Next after a snapshot conflict", async () => {
-    const request = openInventory();
-    const next = await screen.findByRole("button", { name: "Next" });
-    request.mockResolvedValueOnce(conflict());
-    next.focus();
-    fireEvent.click(next);
-    expect(await screen.findByText("Inventory changed. Refresh to continue.")).toBeVisible();
-    expect(next).toHaveFocus();
-    expect(next).toHaveAttribute("aria-disabled", "true");
+  it("reads every API page", async () => {
+    serve({ listed: many, pageSize: 2 });
+    open();
+    await rowOf("c");
+    expect(segment(/^All/)).toHaveTextContent("All3");
   });
 
-  it("withholds a negative match when Stop follows a snapshot conflict", async () => {
-    const request = openInventory();
-    await screen.findByText("Billing");
-    request.mockResolvedValueOnce(Response.json({ ...first, rows: [{ ...agent, registration: notRegistered }] }));
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("No matching registration")).toBeVisible();
-    request
-      .mockResolvedValueOnce(conflict())
-      .mockResolvedValueOnce(Response.json({ sources: [{ ...source, stale: "stopped" }], stopped: true }));
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    expect(await screen.findByText(/Stopped/)).toBeVisible();
-    expect(screen.getByText("Billing")).toBeVisible();
-    expect(screen.queryByText("No matching registration")).not.toBeInTheDocument();
-    expect(screen.getByText("Unknown. Refresh inventory to check registration.")).toBeVisible();
+  it("starts over without saying so when the inventory changes halfway", async () => {
+    let changed = false;
+    serve({
+      listed: many,
+      pageSize: 2,
+      answer: (_, path, query) => {
+        if (!query.get("cursor") || changed) return undefined;
+        changed = true;
+        return failure("inventory_changed", 409);
+      },
+    });
+    open();
+    await rowOf("c");
+    expect(names()).toEqual(["a", "b", "c"]);
+    expect(screen.queryByText(/changed/i)).not.toBeInTheDocument();
   });
 
-  it("follows a source's change of state while stopped", async () => {
-    const request = openInventory();
-    await screen.findByText("Billing");
-    pollFinds(request, { ...first, sources: [{ ...source, stale: "stopped" }], stopped: true });
-    expect(await screen.findByText("Stopped")).toBeVisible();
-    const retired = { ...source, state: "retired", stale: "stopped" };
-    pollFinds(request, { ...empty, sources: [retired], stopped: true });
-    await waitFor(() => expect(screen.queryByText("Billing")).not.toBeInTheDocument());
-    expect(screen.getByText("Finance (retired)", { selector: "strong" })).toBeVisible();
+  it.each([
+    ["a later page fails", () => failure("unavailable", 503)],
+    ["the inventory changes five times in a row", () => failure("inventory_changed", 409)],
+  ])("offers Retry and shows no rows when %s on a first read", async (_, response) => {
+    const server = serve({
+      listed: many,
+      pageSize: 2,
+      answer: (_, path, query) => (query.get("cursor") ? response() : undefined),
+    });
+    open();
+    expect(await screen.findByText("Can't reach the gateway")).toBeVisible();
+    expect(screen.queryByText("a", { selector: "span[title]" })).not.toBeInTheDocument();
+    server.answer = undefined;
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+    expect(await rowOf("c")).toBeVisible();
   });
 
-  it("translates states, errors and registrations into Chinese", async () => {
+  it("offers Retry when the gateway cannot be reached", async () => {
+    const server = serve({ listed: many, answer: () => failure("unavailable", 503) });
+    open();
+    expect(await screen.findByText("Can't reach the gateway")).toBeVisible();
+    server.answer = undefined;
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+    expect(await rowOf("a")).toBeVisible();
+  });
+
+  it.each([401, 403, 404])("clears the list when a read answers %s", async (status) => {
+    const server = serve({ listed: many });
+    open();
+    await rowOf("a");
+    server.answer = () => Response.json({ detail: "no" }, { status });
+    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    expect(await screen.findByText("You no longer have access")).toBeVisible();
+    expect(screen.queryByText("a", { selector: "span[title]" })).not.toBeInTheDocument();
+  });
+});
+
+describe("A refresh that fails", () => {
+  it("keeps the list, says the gateway cannot be reached and offers Retry", async () => {
+    const server = serve({ listed: [agent("fraud_review")] });
+    open();
+    await rowOf("fraud_review");
+    server.answer = () => failure("unavailable", 503);
+    const later = Date.now() + 10 * 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
+    fireEvent(document, new Event("visibilitychange"));
+    expect(await screen.findByText("Can't reach the gateway")).toBeVisible();
+    expect(await rowOf("fraud_review")).toBeVisible();
+    clock.mockRestore();
+    server.answer = undefined;
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText("Can't reach the gateway")).not.toBeInTheDocument());
+    expect(await rowOf("fraud_review")).toBeVisible();
+  });
+});
+
+describe("Before there is anything to show", () => {
+  it("points to the docs when there are no accounts", async () => {
+    serve({ sources: [{ ...aws, state: "retired" }] });
+    open();
+    expect(await screen.findByText("No cloud accounts yet")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Read the docs" })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/a2a_agent_discovery",
+    );
+  });
+
+  it("says the accounts are being scanned until each active one has had its first scan", async () => {
+    serve({ sources: [never, azure] });
+    open();
+    expect(await screen.findByText("Scanning your accounts")).toBeVisible();
+    expect(screen.queryByText("No agents found")).not.toBeInTheDocument();
+  });
+
+  it("does not wait for a paused account or while scanning is off", async () => {
+    serve({ sources: [{ ...never, state: "paused" }, azure] });
+    open();
+    expect(await screen.findByText("No agents found")).toBeVisible();
+  });
+
+  it("says when no account could be scanned and opens the accounts", async () => {
+    serve({ sources: [{ ...never, result: "failed", error: "denied" }] });
+    open();
+    expect(await screen.findByText("Couldn't scan your accounts")).toBeVisible();
+    const table = screen.getByRole("table");
+    await userEvent.setup().click(within(table).getByRole("button", { name: "Accounts" }));
+    expect(within(await screen.findByRole("dialog")).getByText("Access denied")).toBeVisible();
+  });
+
+  it("says no agents were found when one account was scanned and another failed", async () => {
+    serve({ sources: [{ ...never, result: "failed", error: "denied" }, azure] });
+    open();
+    expect(await screen.findByText("No agents found")).toBeVisible();
+  });
+});
+
+describe("Scanning from the table", () => {
+  it("syncs every active account", async () => {
+    const server = serve({ sources: [aws, { ...azure, state: "paused" }, vertex], listed: [agent("a")] });
+    open();
+    await rowOf("a");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    await waitFor(() =>
+      expect(server.requests.filter((r) => r.endsWith("/sync"))).toEqual([
+        "POST /sources/aws/sync",
+        "POST /sources/vertex/sync",
+      ]),
+    );
+  });
+
+  it.each([
+    ["scanning_stopped", "Scanning is off"],
+    ["source_inactive", "This account is paused"],
+    ["unavailable", "Can't reach the gateway"],
+  ])("says why a sync was refused with %s", async (code, words) => {
+    serve({
+      listed: [agent("a")],
+      answer: (method, path) => (path.endsWith("/sync") ? failure(code, 409) : undefined),
+    });
+    open();
+    await rowOf("a");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(words));
+  });
+
+  it("says when a sync will happen if the cloud asked to wait", async () => {
+    const later = new Date(Date.now() + 600_000).toISOString();
+    serve({
+      listed: [agent("a")],
+      answer: (_, path) => (path.endsWith("/sync") ? Response.json({ eligible: later }, { status: 202 }) : undefined),
+    });
+    open();
+    await rowOf("a");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    const words = `Will sync at ${new Date(later).toLocaleTimeString()}`;
+    await waitFor(() => expect(toast.info).toHaveBeenCalledWith(words));
+  });
+
+  it("shows that scanning is off and turns it on", async () => {
+    serve({ stopped: true, listed: [agent("a")] });
+    open();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Scanning is off");
+    expect(screen.getByRole("button", { name: "Sync" })).toHaveAttribute("aria-disabled", "true");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Turn on" }));
+    await waitFor(() => expect(screen.queryByText("Scanning is off")).not.toBeInTheDocument());
+  });
+
+  it("gives a read-only administrator no way to change anything", async () => {
+    serve({ stopped: true, listed: [agent("a")] });
+    open({ canWrite: false });
+    await rowOf("a");
+    expect(screen.queryByRole("button", { name: /^(Sync|Turn on|Add )/ })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Accounts" }));
+    const panel = await screen.findByRole("dialog");
+    expect(within(panel).queryByRole("switch")).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: /Sync|Pause|Resume/ })).not.toBeInTheDocument();
+  });
+
+  it("is worded in Chinese", async () => {
     i18n.addResourceBundle("zh-CN", "translation", zhCN);
     await i18n.changeLanguage("zh-CN");
-    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(
-      Response.json({
-        ...first,
-        sources: [{ ...source, stale: "failed", error: "denied" }],
-        rows: [{ ...agent, registration: registeredAs("Support", "3") }],
-      }),
-    );
-    vi.stubGlobal("fetch", request);
-    render(<DiscoveredAgents token="test-token" canWrite />);
-    expect(await screen.findByText("上次扫描失败")).toBeVisible();
-    expect(screen.getByText("云提供商拒绝访问")).toBeVisible();
-    expect(screen.getByRole("cell", { name: "已注册为 Support（版本 3）" })).toBeVisible();
-    request.mockResolvedValueOnce(failure("scanning_stopped", 409));
-    fireEvent.click(screen.getByRole("button", { name: "同步 Finance" }));
-    expect(await screen.findByText("扫描已停止。")).toBeVisible();
+    serve({ listed: [agent("a")] });
+    open();
+    await rowOf("a");
+    expect(screen.getByRole("button", { name: "同步" })).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "搜索智能体或账户" })).toBeVisible();
   });
+});
 
-  it("sends sync to the selected source and shows the earliest eligible time", async () => {
-    const request = openInventory(true);
-    const button = await screen.findByRole("button", { name: "Sync Finance" });
-    request.mockResolvedValueOnce(Response.json({ eligible: "2026-12-18T12:10:00Z" }, { status: 202 }));
-    button.focus();
-    fireEvent.click(button);
-    expect(button).toHaveAttribute("aria-disabled", "true");
-    expect(await screen.findByText(eligibleAt("2026-12-18T12:10:00Z"))).toBeVisible();
-    expect(button).toHaveFocus();
-    expect(request.mock.calls[1][0]).toContain(`/sources/${eastId}/sync`);
-    expect(request.mock.calls[1][1]?.method).toBe("POST");
-  });
-
-  it("keeps keyboard focus on Sync when discovery stops", async () => {
-    const request = openInventory(true);
-    const button = await screen.findByRole("button", { name: "Sync Finance" });
-    button.focus();
-    pollFinds(request, { ...first, sources: [{ ...source, stale: "stopped" }], stopped: true });
-    expect(await screen.findByText("Stopped")).toBeVisible();
-    expect(button).toHaveFocus();
-    expect(button).toHaveAttribute("aria-disabled", "true");
-  });
+describe("Adding a discovered agent", () => {
+  const found = [
+    agent("fraud_review", { external_id: "arn:aws:bedrock-agentcore:us-east-1:111122223333:runtime/fraud-1" }),
+    agent("travel-desk", { source_id: "azure", external_id: "contoso/finance/travel-desk" }),
+    agent("renewals", { source_id: "vertex", external_id: "projects/1/locations/us-central1/reasoningEngines/7" }),
+  ];
 
   it.each([
-    ["scanning_stopped", 409, "Scanning is stopped."],
-    ["source_inactive", 409, "This source is not active."],
-    ["unknown_source", 404, "Unknown source. Refresh to see all sources."],
-    ["unavailable", 503, "Discovery unavailable. Refresh to retry."],
-    ["a_code_from_a_newer_proxy", 409, "Discovery unavailable. Refresh to retry."],
-  ])("explains a sync refused with %s and keeps the inventory", async (code, status, message) => {
-    const request = openInventory(true);
-    const button = await screen.findByRole("button", { name: "Sync Finance" });
-    request.mockResolvedValueOnce(failure(code, status));
-    fireEvent.click(button);
-    expect(await screen.findByText(message)).toBeVisible();
-    expect(screen.getByText("Billing")).toBeVisible();
-    expect(screen.queryByText(/Server sentence/)).not.toBeInTheDocument();
-    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    ["fraud_review", { "Agent Runtime ARN": "arn:aws:bedrock-agentcore:us-east-1:111122223333:runtime/fraud-1" }],
+    [
+      "travel-desk",
+      {
+        "Foundry Agent ID": "travel-desk",
+        "Project endpoint": "https://contoso.services.ai.azure.com/api/projects/finance",
+      },
+    ],
+    [
+      "renewals",
+      {
+        "Reasoning Engine Resource ID": "projects/1/locations/us-central1/reasoningEngines/7",
+        "Vertex Project": "contoso-ml",
+        "Vertex Location": "us-central1",
+      },
+    ],
+  ])("fills the Add New Agent form for %s from what the cloud said", async (name, fields) => {
+    serve({ sources: [aws, azure, vertex], listed: found });
+    open();
+    await userEvent.setup().click(await button(`Add ${name}`));
+    const form = await screen.findByRole("dialog");
+    expect(await within(form).findByRole("textbox", { name: /Agent Name/ })).toHaveValue(name);
+    for (const [label, value] of Object.entries(fields)) {
+      expect(await within(form).findByRole("textbox", { name: new RegExp(label) })).toHaveValue(value);
+    }
   });
 
-  it("keeps previous results labeled and the requested source selected after a failed filter change", async () => {
-    const request = openInventory();
-    await screen.findByText("Billing");
-    request.mockResolvedValueOnce(Response.json({}, { status: 503 }));
-    const filter = screen.getByRole("combobox", { name: "Source" });
-    fireEvent.change(filter, { target: { value: eastId } });
-    expect(await screen.findByText("Discovery unavailable. Refresh to retry.")).toBeVisible();
-    expect(filter).toHaveValue(eastId);
-    expect(screen.getByText("Showing previous results for All sources (Listed).")).toBeVisible();
-    expect(screen.getByText("Billing")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Next" })).toHaveAttribute("aria-disabled", "true");
-    request.mockResolvedValueOnce(Response.json(empty));
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("No agents in this view")).toBeVisible();
-    expect(request.mock.calls.at(-1)?.[0]).toContain(`source_id=${eastId}`);
-    expect(screen.queryByText(/Showing previous results/)).not.toBeInTheDocument();
-  });
-
-  it("does not describe the new filters with the empty results of a retired source", async () => {
-    const request = openInventory(false, `?agentSource=${westId}`);
-    await screen.findByText("Billing");
-    const retired = { ...west, name: "Finance", state: "retired" };
-    request.mockResolvedValueOnce(Response.json({ ...empty, sources: [source, retired] }));
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("No agents in this view")).toBeVisible();
-    request.mockResolvedValueOnce(Response.json({}, { status: 503 }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Source" }), { target: { value: eastId } });
-    expect(await screen.findByText("Showing previous results for Finance (retired) (Listed).")).toBeVisible();
-    expect(screen.queryByText("No agents in this view")).not.toBeInTheDocument();
-  });
-
-  it("keeps a late East sync confirmation off the West view", async () => {
-    const request = openInventory(true);
-    await screen.findByText("Billing");
-    request.mockResolvedValueOnce(Response.json(both));
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await screen.findByText("West version");
-    let finish!: (response: Response) => void;
-    request.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
-    expect(screen.getByRole("button", { name: "Sync West" })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Sync Finance" }));
-    request.mockResolvedValueOnce(Response.json({ ...both, rows: [{ ...both.rows[1], name: "West only" }] }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Source" }), { target: { value: westId } });
-    expect(await screen.findByText("West only")).toBeVisible();
-    await act(async () => finish(Response.json({ eligible: "2026-12-18T12:10:00Z" }, { status: 202 })));
-    expect(screen.queryByText(/Eligible at/)).not.toBeInTheDocument();
-  });
-
-  it("opens only the selected source's version when two agents share an external ID", async () => {
-    const request = openInventory();
-    await screen.findByText("Billing");
-    request.mockResolvedValueOnce(Response.json(both));
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await screen.findByText("West version");
-    const [eastAgent, westAgent] = screen.getAllByText("Billing");
-    fireEvent.click(eastAgent);
-    await waitFor(() => expect(screen.getByText("East version")).toBeVisible());
-    expect(screen.getByText("West version")).not.toBeVisible();
-    fireEvent.click(westAgent);
-    await waitFor(() => expect(screen.getByText("East version")).not.toBeVisible());
-    expect(screen.getByText("West version")).toBeVisible();
-  });
-
-  it("selects details by both IDs and clears them on filtering", async () => {
-    const request = openInventory();
-    fireEvent.click(await screen.findByText("Billing"));
-    await waitFor(() => expect(screen.getByText("cloud-id")).toBeVisible());
-    request.mockResolvedValueOnce(Response.json(empty));
-    fireEvent.change(screen.getByRole("combobox", { name: "Status" }), { target: { value: "missing" } });
-    expect(await screen.findByText("No agents in this view")).toBeVisible();
-    expect(request.mock.calls[1][0]).toContain("state=missing");
-    expect(screen.queryByText("cloud-id")).not.toBeInTheDocument();
+  it("creates a Google engine with its project and region", async () => {
+    const engine = found[2];
+    const server = serve({ sources: [{ ...vertex, region: "europe-west4" }], listed: [engine] });
+    open();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    await user.click(await button("Add renewals"));
+    const form = await screen.findByRole("dialog");
+    await within(form).findByRole("textbox", { name: /Vertex Location/ });
+    for (const name of [/^Next/, /^Next/, /^Next/, /Create Agent/]) {
+      await user.click(await within(form).findByRole("button", { name }));
+    }
+    await waitFor(() => expect(server.created).toHaveLength(1));
+    expect(server.created[0]).toMatchObject({
+      litellm_params: {
+        model: `vertex_ai/agent_engine/${engine.external_id}`,
+        vertex_project: "contoso-ml",
+        vertex_location: "europe-west4",
+      },
+    });
   });
 });

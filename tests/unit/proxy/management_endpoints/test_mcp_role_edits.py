@@ -52,6 +52,9 @@ class _Database:
         self.litellm_mcpservertable: Final = _ServerTable()
         self.writer_db: Final = self
 
+    async def query_raw(self, query: str, *args: object) -> list[object]:
+        return []  # no server here has accounts
+
 
 @pytest.fixture
 def database() -> _Database:
