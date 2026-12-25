@@ -1479,25 +1479,15 @@ def _is_async_stream_to_assemble(result: object, call_type: str) -> bool:
     return isinstance(result, AsyncIterable) and call_type in _ASYNC_COMPLETE_RESPONSE_CALL_TYPES
 
 
-async def _complete_response_of_replayed_stream(result: object, kwargs: Mapping[str, object], call_type: str) -> object:
-    from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
+async def _complete_response_of_retried_stream(result: object, kwargs: Mapping[str, object]) -> object:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
-    if (
-        kwargs.get("complete_response") is not True
-        or call_type not in _ASYNC_COMPLETE_RESPONSE_CALL_TYPES
-        or not isinstance(result, CustomStreamWrapper)
-    ):
+    if kwargs.get("complete_response") is not True or not isinstance(result, CustomStreamWrapper):
         return result
-    assembled: Final = litellm.stream_chunk_builder(
+    return litellm.stream_chunk_builder(
         [chunk async for chunk in result],
         messages=kwargs.get("messages"),  # pyright: ignore[reportArgumentType]  # the untyped request messages
     )
-    if call_type == CallTypes.atext_completion.value and isinstance(assembled, ModelResponse):
-        return LiteLLMResponseObjectHandler.convert_chat_to_text_completion(
-            response=assembled, text_completion_response=TextCompletionResponse()
-        )
-    return assembled
 
 
 def _replayed_when_run_unstreamed(result: object, runs_unstreamed: bool) -> object:
@@ -2956,15 +2946,7 @@ def client(original_function):
             raise e
 
     @wraps(original_function)
-    async def wrapper_async(
-        *args: object,
-        **kwargs: object,  # kwargs-ok: forwards the call unchanged
-    ) -> object:
-        return await _complete_response_of_replayed_stream(
-            await _call_async(*args, **kwargs), kwargs, _get_call_type_from_public_name(original_function.__name__)
-        )
-
-    async def _call_async(*args, **kwargs) -> object:
+    async def wrapper_async(*args, **kwargs):
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
@@ -3302,7 +3284,7 @@ def client(original_function):
                         if is_resent_failure(retry_error):
                             raise
                     else:
-                        return result
+                        return await _complete_response_of_retried_stream(result, kwargs)
                 elif (
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
                     and context_window_fallback_dict
@@ -3314,7 +3296,7 @@ def client(original_function):
                     else:
                         kwargs["model"] = subscript(context_window_fallback_dict, model)
                     result = await retried_function(*args, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # args is the untyped request tuple
-                    return result
+                    return await _complete_response_of_retried_stream(result, kwargs)
             elif retry_call_type == CallTypes.aresponses.value:
                 is_aresponses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
 

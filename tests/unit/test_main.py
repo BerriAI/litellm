@@ -6606,42 +6606,6 @@ async def test_acompletion_assembles_an_openai_stream_into_a_complete_response(m
     assert (response.choices[0].finish_reason, response.choices[0].message.content) == ("stop", "Hello")
 
 
-@respx.mock
-async def test_acompletion_assembles_a_cached_stream_into_a_complete_response(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
-    provider: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
-        side_effect=lambda _request: _hello_openai_chat_stream()
-    )
-
-    responses: Final = [await litellm.acompletion(**_HELLO_STREAM_REQUEST, caching=True) for _ in range(2)]
-
-    assert [type(response) for response in responses] == [litellm.ModelResponse, litellm.ModelResponse], responses
-    assert [response.choices[0].message.content for response in responses] == ["Hello", "Hello"]
-    assert provider.call_count == 1
-
-
-@respx.mock
-async def test_atext_completion_assembles_a_cached_stream_into_a_text_completion(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
-    provider: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
-        side_effect=lambda _request: _hello_openai_chat_stream()
-    )
-    request: Final = {key: value for key, value in _HELLO_STREAM_REQUEST.items() if key != "messages"}
-
-    responses: Final = [await litellm.atext_completion(**request, prompt="Say hello.", caching=True) for _ in range(2)]
-
-    assert [type(response) for response in responses] == [
-        litellm.TextCompletionResponse,
-        litellm.TextCompletionResponse,
-    ], responses
-    assert [response.choices[0].text for response in responses] == ["Hello", "Hello"]
-    assert provider.call_count == 1
-
-
 def _hello_anthropic_message_stream() -> httpx.Response:
     events: Final = (
         {
