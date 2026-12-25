@@ -42,7 +42,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
-    inline_pdf_page_text_bytes,
+    inline_pdf_page_stream_bytes,
     messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
@@ -485,7 +485,7 @@ _GEMINI_MEDIA_PART_MARGIN_TOKENS: Final = 64
 _GEMINI_VIDEO_FRAME_MARGIN_TOKENS: Final = 32
 _GEMINI_PDF_PAGE_MARGIN_TOKENS: Final = 64
 _GEMINI_DEFAULT_VIDEO_FPS: Final = 1.0
-_GEMINI_PDF_MAX_COUNTED_PAGES: Final = 100
+_GEMINI_PDF_MAX_COUNTED_PAGES: Final = 1000
 _GEMINI_IMAGE_MIME_TYPES: Final = frozenset(
     {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/heic", "image/heif"}
 )
@@ -660,13 +660,14 @@ def _media_resolution_level(value: object) -> str | None:
 
 
 def _gemini_pdf_tokens(data: str, page_tokens: int) -> int | None:
-    """Every page's image at `page_tokens` plus a token per UTF-8 byte of its extracted text and a page margin, since
-    Gemini 4 models bill each page's text with a tokenizer that splits digits and add text of their own per page."""
-    pages: Final = inline_pdf_page_text_bytes(f"{PDF_DATA_URL_PREFIX}{data}", _GEMINI_PDF_MAX_COUNTED_PAGES)
+    """Every page's image at `page_tokens` plus a token per decoded byte of the streams it draws and a page margin,
+    since Gemini 4 models bill each page's text with a tokenizer that splits digits and add text of their own per
+    page, and reading the streams costs a fraction of extracting the text."""
+    pages: Final = inline_pdf_page_stream_bytes(f"{PDF_DATA_URL_PREFIX}{data}", _GEMINI_PDF_MAX_COUNTED_PAGES)
     if pages is None:
         return None
     page_margin: Final = page_tokens + _GEMINI_PDF_PAGE_MARGIN_TOKENS
-    return _GEMINI_MEDIA_PART_MARGIN_TOKENS + sum(page_margin + text_bytes for text_bytes in pages)
+    return _GEMINI_MEDIA_PART_MARGIN_TOKENS + sum(page_margin + stream_bytes for stream_bytes in pages)
 
 
 def _gemini_video_tokens(

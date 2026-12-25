@@ -745,23 +745,11 @@ def test_a_gemini_body_setting_media_resolution_under_two_config_names_counts_th
     assert both == _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_HIGH"))
 
 
-def _pdf_base64(pages: Sequence[str]) -> str:
-    page_ids: Final = range(4, 4 + 2 * len(pages), 2)
-    kids: Final = " ".join(f"{page_id} 0 R" for page_id in page_ids)
-    page_objects: Final = tuple(
-        (
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
-            + f"/Contents {page_id + 1} 0 R >>".encode(),
-            f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream",
-        )
-        for page_id, stream in zip(page_ids, (f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode() for text in pages))
-    )
-    bodies: Final = (
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        f"<< /Type /Pages /Count {len(pages)} /Kids [ {kids} ] >>".encode(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        *(body for page in page_objects for body in page),
-    )
+def _pdf_stream(data: bytes, fields: bytes = b"") -> bytes:
+    return b"<< " + fields + f"/Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
+
+
+def _pdf_document(bodies: Sequence[bytes]) -> str:
     objects: Final = tuple(f"{n} 0 obj\n".encode() + body + b"\nendobj\n" for n, body in enumerate(bodies, start=1))
     header: Final = b"%PDF-1.4\n"
     offsets: Final = tuple(len(header) + sum(len(obj) for obj in objects[:index]) for index in range(len(objects)))
@@ -772,6 +760,44 @@ def _pdf_base64(pages: Sequence[str]) -> str:
         f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{offsets[-1] + len(objects[-1])}\n%%EOF\n"
     ).encode()
     return base64.b64encode(header + b"".join(objects) + xref + trailer).decode()
+
+
+def _pdf_base64(pages: Sequence[str]) -> str:
+    page_ids: Final = range(4, 4 + 2 * len(pages), 2)
+    kids: Final = " ".join(f"{page_id} 0 R" for page_id in page_ids)
+    page_objects: Final = tuple(
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+            + f"/Contents {page_id + 1} 0 R >>".encode(),
+            _pdf_stream(stream),
+        )
+        for page_id, stream in zip(page_ids, (f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode() for text in pages))
+    )
+    return _pdf_document(
+        (
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            f"<< /Type /Pages /Count {len(pages)} /Kids [ {kids} ] >>".encode(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            *(body for page in page_objects for body in page),
+        )
+    )
+
+
+def _pdf_drawing_text_through_a_form_and_an_annotation(form_text: str, annotation_text: str) -> str:
+    form: Final = b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+    return _pdf_document(
+        (
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Count 1 /Kids [ 4 0 R ] >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> "
+            b"/XObject << /Fm1 6 0 R >> >> /Contents 5 0 R /Annots [ 7 0 R ] >>",
+            _pdf_stream(b"q /Fm1 Do Q"),
+            _pdf_stream(f"BT /F1 12 Tf 72 720 Td ({form_text}) Tj ET".encode(), form),
+            b"<< /Type /Annot /Subtype /FreeText /Rect [72 72 540 144] /AP << /N 8 0 R >> >>",
+            _pdf_stream(f"BT /F1 10 Tf 2 2 Td ({annotation_text}) Tj ET".encode(), form),
+        )
+    )
 
 
 def _pdf_part(pages: Sequence[str], resolution: object = None) -> dict[str, object]:
@@ -831,8 +857,20 @@ async def test_a_gemini_body_with_an_inline_pdf_is_counted_without_blocking_the_
     assert (await counting)[GEMINI_MODEL] == count_input_tokens_for_model(request_body=request_body, model=GEMINI_MODEL)
 
 
-@pytest.mark.parametrize(("pages", "sized"), [(100, True), (101, False)])
-def test_an_inline_gemini_pdf_past_a_hundred_pages_is_unsized_rather_than_read(pages: int, sized: bool) -> None:
+def test_text_an_inline_gemini_pdf_draws_through_a_form_or_an_annotation_counts_like_page_text() -> None:
+    form_text: Final = "Quarterly revenue by region and segment. " * 80
+    annotation_text: Final = "Reviewer note on the revenue table. " * 60
+    pdf: Final = _pdf_drawing_text_through_a_form_and_an_annotation(form_text, annotation_text)
+
+    assert _gemini_media_tokens({"inlineData": {"mimeType": "application/pdf", "data": pdf}}) >= (
+        520 + len(form_text) + len(annotation_text) + _GEMINI_MEDIA_PREAMBLE_TOKENS
+    )
+
+
+@pytest.mark.parametrize(("pages", "sized"), [(1000, True), (1001, False)])
+def test_an_inline_gemini_pdf_past_the_thousand_pages_gemini_reads_is_unsized_rather_than_read(
+    pages: int, sized: bool
+) -> None:
     counted: Final = _gemini_tokens(_user({"text": "Summarize it."}, _pdf_part(tuple(f"Page {page}." for page in range(pages)))))
 
     assert (counted is not None) is sized
