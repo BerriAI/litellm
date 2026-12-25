@@ -1458,6 +1458,24 @@ async def test_rows_that_set_their_own_tags_count_toward_the_budget_of_each_tag_
     assert "Exceeded budget for tag='team-budget'" in str(await budget_refusal(router, "team-budget"))
 
 
+async def test_a_rows_own_system_tag_is_never_charged_as_its_team_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    other_teams_tool_tag: Final = "LITELLM_AI_TOOL:codex:team:other-team"
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(
+        litellm,
+        "tag_budget_config",
+        {tag: {"max_budget": 1e-9, "budget_duration": "1d"} for tag in ("premium", other_teams_tool_tag)},
+    )
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "served")])
+
+    await run_rows_through(router, {"tags": [other_teams_tool_tag, "premium"]}, ["team-budget"], rows=1)
+
+    assert "Exceeded budget for tag='premium'" in str(await budget_refusal(router, "premium"))
+    assert await router.select(
+        BATCH_MODEL, {"metadata": {"tags": [other_teams_tool_tag]}}, messages=[{"role": "user", "content": "hi"}]
+    )
+
+
 @ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS
 async def test_rows_that_set_their_own_tags_take_the_pre_routing_strategy_their_team_tag_picks(
     row_metadata: object,

@@ -24,7 +24,7 @@ from litellm.constants import (
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, without
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, without
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -32,6 +32,7 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -127,7 +128,15 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     claimed: Final = as_str_mapping(body.get("litellm_metadata"))
     if claimed is None:
         return body
-    return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+    caller: Final = LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))
+    return {**body, "litellm_metadata": _without_system_tags(caller)}
+
+
+def _without_system_tags(metadata: Mapping[str, object]) -> Mapping[str, object]:
+    tags: Final = as_object_list(metadata.get("tags"))
+    if tags is None:
+        return metadata
+    return {**metadata, "tags": [tag for tag in tags if not is_system_tag(tag)]}
 
 
 def _with_batch_request_tags(params: Mapping[str, object], batch_tags: Sequence[str]) -> Mapping[str, object]:
@@ -137,12 +146,12 @@ def _with_batch_request_tags(params: Mapping[str, object], batch_tags: Sequence[
     if own is None or get_tag_metadata_variable_name_from_kwargs(params) != "litellm_metadata":
         return params
     row_tags: Final = get_tags_from_request_kwargs(params, metadata_variable_name="litellm_metadata")
-    request_tags: Final = list(dict.fromkeys((*batch_tags, *row_tags)))
+    request_tags: Final = tuple(dict.fromkeys((*batch_tags, *row_tags)))
     proxy_metadata: Final = as_str_mapping(params.get("metadata")) or _NO_FIELDS
     return {
         **params,
-        "metadata": {**proxy_metadata, "tags": request_tags},
-        "litellm_metadata": {**own, "tags": request_tags, ROUTING_REQUEST_TAGS_METADATA_KEY: row_tags},
+        "metadata": {**proxy_metadata, "tags": list(request_tags)},
+        "litellm_metadata": {**own, "tags": list(request_tags), ROUTING_REQUEST_TAGS_METADATA_KEY: row_tags},
     }
 
 
