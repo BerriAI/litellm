@@ -123,6 +123,9 @@ const PASSTHROUGH_BATCH_FILE_AND_TUNING_RESOURCES: [&str; 14] = [
 /// Mistral's batch API, `/v1/batch/jobs`, matched as a pair, since `batch` alone is a plausible
 /// deployment or model alias.
 const MISTRAL_BATCH_JOBS: (&str, &str) = ("batch", "jobs");
+/// The part after one of these is a Google Cloud project or location id, which the caller picks and
+/// the Vertex pass-through can replace with its own, so it never names a resource.
+const GOOGLE_CLOUD_ID_COLLECTIONS: [&str; 2] = ["projects", "locations"];
 const NATIVE_BATCH_CANCEL_PREFIX: &str = "v1/batches/";
 const NATIVE_BATCH_CANCEL_SUFFIX: &str = "/cancel";
 
@@ -169,15 +172,25 @@ fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
         })
 }
 
-/// A dot segment is never a batch, file, or tuning call: the pass-through resolves it before
-/// forwarding, so `/anthropic/v1/files/../messages` reaches `/v1/messages` and has to count.
+/// Only the path the pass-through forwards counts: it ends at a `?` or `#` and resolves dot
+/// segments, so `/anthropic/v1/messages%3F/files` and `/anthropic/v1/files/../messages` both reach
+/// `/v1/messages` and have to count.
 fn calls_a_batch_file_or_tuning_api(below_prefix: &str) -> bool {
-    let parts = || below_prefix.split(['/', ':']);
+    let forwarded = below_prefix
+        .split_once(['?', '#'])
+        .map_or(below_prefix, |(path, _)| path);
+    let parts = || forwarded.split(['/', ':']);
     let has_a_dot_segment = parts().any(|part| part == "." || part == "..");
+    let resources = || {
+        parts()
+            .zip(std::iter::once("").chain(parts()))
+            .filter(|(_, previous)| !GOOGLE_CLOUD_ID_COLLECTIONS.contains(previous))
+            .map(|(part, _)| part)
+    };
     let names_a_resource =
-        parts().any(|part| PASSTHROUGH_BATCH_FILE_AND_TUNING_RESOURCES.contains(&part));
-    let names_mistral_batch_jobs = parts()
-        .zip(parts().skip(1))
+        resources().any(|part| PASSTHROUGH_BATCH_FILE_AND_TUNING_RESOURCES.contains(&part));
+    let names_mistral_batch_jobs = resources()
+        .zip(resources().skip(1))
         .any(|pair| pair == MISTRAL_BATCH_JOBS);
     !has_a_dot_segment && (names_a_resource || names_mistral_batch_jobs)
 }
@@ -349,6 +362,23 @@ mod tests {
         "/cohere/v1/datasets/./../../v2/chat",
         Some((Category::Llm, "/cohere"))
     )]
+    #[case::inference_with_an_encoded_query_mark_before_a_file_api(
+        "/anthropic/v1/messages?/files",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::inference_with_an_encoded_fragment_mark_before_a_batch_api(
+        "/anthropic/v1/messages#/batches",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::inference_in_a_vertex_project_named_like_a_resource(
+        "/vertex_ai/v1/projects/datasets/locations/us-central1/publishers/google/models/text-embedding-005:predict",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::inference_in_a_vertex_location_named_like_a_resource(
+        "/vertex_ai/v1/projects/p/locations/files/publishers/google/models/text-embedding-005:predict",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::vertex_dataset_create("/vertex_ai/v1/projects/p/locations/us-central1/datasets", None)]
     #[case::model_alias_named_batch(
         "/bedrock/model/team/batch/claude/converse",
         Some((Category::Llm, "/bedrock"))

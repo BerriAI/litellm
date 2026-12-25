@@ -127,6 +127,14 @@ def test_is_pure_asgi_not_base_http_middleware():
         # a dot segment is resolved before forwarding, so this reaches /v1/messages
         ("/anthropic/v1/files/../messages", (BillableCategory.LLM, "/anthropic")),
         ("/bedrock/model/team/batch/claude/converse", (BillableCategory.LLM, "/bedrock")),
+        # the pass-through ends the forwarded path at a decoded ? or #
+        ("/anthropic/v1/messages?/files", (BillableCategory.LLM, "/anthropic")),
+        ("/anthropic/v1/messages#/batches", (BillableCategory.LLM, "/anthropic")),
+        # the Vertex pass-through can replace the project the caller names
+        (
+            "/vertex_ai/v1/projects/datasets/locations/us-central1/publishers/google/models/text-embedding-005:predict",
+            (BillableCategory.LLM, "/vertex_ai"),
+        ),
         # Bare AWS-SDK-shaped route carries the operation in X-Amz-Target and writes SpendLogs
         ("/comprehendmedical", (BillableCategory.LLM, "/comprehendmedical")),
         ("/comprehendmedical/DetectEntitiesV2", (BillableCategory.LLM, "/comprehendmedical")),
