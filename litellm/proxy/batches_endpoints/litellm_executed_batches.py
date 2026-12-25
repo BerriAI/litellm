@@ -291,11 +291,6 @@ def _provider_of(model: object) -> str | None:
         return None
 
 
-def _requests_tag_filtering(create_request: Mapping[str, object]) -> bool:
-    override: Final = as_str_mapping(create_request.get("router_settings_override"))
-    return override is not None and override.get("enable_tag_filtering") is True
-
-
 def _validation_reason(error: ValidationError) -> str:
     return "; ".join(
         f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}" if item["loc"] else item["msg"]
@@ -467,6 +462,7 @@ class LiteLLMExecutedBatchRunner:
         user_api_key_dict: UserAPIKeyAuth,
         request_tags: Sequence[str] | None,
         cache_partition: str | None = None,
+        enable_tag_filtering: bool = False,
     ) -> LiteLLMBatch:
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
@@ -513,7 +509,7 @@ class LiteLLMExecutedBatchRunner:
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
             cache_partition=cache_partition,
-            enable_tag_filtering=_requests_tag_filtering(create_request),
+            enable_tag_filtering=enable_tag_filtering,
         )
         task: Final = asyncio.create_task(self._run(run))
         _RUNNING_BATCHES.add(task)

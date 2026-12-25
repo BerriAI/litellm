@@ -20,7 +20,13 @@ from litellm.batches.main import CancelBatchRequest, RetrieveBatchRequest
 from litellm.constants import (
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes, int_of, iter_items
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    has_attributes,
+    int_of,
+    iter_items,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.proxy._types import *
@@ -38,6 +44,7 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
 )
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
+    hierarchical_router_settings_updates,
     log_llm_api_exception,
     request_litellm_call_id,
 )
@@ -92,6 +99,8 @@ from litellm.types.utils import CallTypes, LiteLLMBatch, LLMResponseTypes
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_ManagedObjectTable
 
+    from litellm.proxy.proxy_server import ProxyConfig
+
 router: Final = APIRouter()
 _REQUEST_BODY_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _JSON_VALUE_ADAPTER: Final = TypeAdapter(object)
@@ -118,6 +127,25 @@ def _require_batch_response(response: LLMResponseTypes) -> LiteLLMBatch:
     if not isinstance(response, LiteLLMBatch):
         raise TypeError("Batch endpoint received a non-batch response")
     return response
+
+
+async def _caller_turns_on_tag_filtering(
+    model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: Router,
+    proxy_config: "ProxyConfig",
+    proxy_logging_obj: ProxyLogging,
+) -> bool:
+    updates: Final = await hierarchical_router_settings_updates(
+        requested_model=model,
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        proxy_config=proxy_config,
+        proxy_logging_obj=proxy_logging_obj,
+        apply_model_group_alias=False,
+    )
+    router_settings: Final = as_str_mapping(updates.get("router_settings_override"))
+    return router_settings is not None and router_settings.get("enable_tag_filtering") is True
 
 
 def _litellm_executed_batch_runner(llm_router: Router, proxy_logging_obj: ProxyLogging) -> LiteLLMExecutedBatchRunner:
@@ -507,6 +535,9 @@ async def create_batch(
                     user_api_key_dict=user_api_key_dict,
                     request_tags=request_tags_from_request_data(_create_batch_data),
                     cache_partition=cache_partition,
+                    enable_tag_filtering=await _caller_turns_on_tag_filtering(
+                        model, user_api_key_dict, llm_router, proxy_config, proxy_logging_obj
+                    ),
                 )
                 if executed_provider is not None
                 else await _create_provider_batch_for_managed_file(

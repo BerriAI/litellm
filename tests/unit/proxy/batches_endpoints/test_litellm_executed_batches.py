@@ -821,15 +821,13 @@ async def test_rows_follow_the_key_tag_filtering_setting_when_the_router_leaves_
     harness: Final = make_runner(content=jsonl(*rows))
     harness.router.acompletion.side_effect = untagged_router.acompletion
     await harness.runner.create(
-        create_request=cast(
-            "LiteLLMBatchCreateRequest",
-            {**batch_request(CHAT_ENDPOINT), "router_settings_override": {"enable_tag_filtering": True}},
-        ),
+        create_request=batch_request(CHAT_ENDPOINT),
         unified_input_file_id=INPUT_FILE_ID,
         model=BATCH_MODEL,
         provider="hosted_vllm",
         user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", metadata={"tags": ["&gpu"]}),
         request_tags=["&gpu"],
+        enable_tag_filtering=True,
     )
     await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
 

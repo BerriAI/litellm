@@ -651,7 +651,7 @@ async def get_deployments_for_tag(
             if match_any
             else list(dict.fromkeys((*request_positive_tags, *_inherited_plain_tags(policy_tags, routing_prefix))))
         )
-        reported_tags: Final = tuple(dict.fromkeys((*(request_tags or ()), *_string_tags(policy_tags))))
+        reported_tags: Final = list(dict.fromkeys((*(request_tags or ()), *_string_tags(policy_tags))))
 
         excluded_set: Final = frozenset(excluded_patterns) | (inherited_excluded_set or frozenset[str]())
         required_set: Final = frozenset(required_tags) | (inherited_required_set or frozenset[str]())
