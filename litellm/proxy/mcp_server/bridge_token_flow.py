@@ -105,10 +105,7 @@ def jwt_issuer_may_be_litellm(token: str) -> bool:
 def is_sealed_gateway_bearer(token: str) -> bool:
     """True for a bearer only the gateway issues: a bridge or refresh envelope, a v2 GCM blob, or a
     dashboard UI token. A UI token that cannot be read still counts, so a lookup fault never reads as foreign."""
-    from litellm.proxy.auth.auth_checks import (  # noqa: PLC0415  # proxy import cycle
-        LITELLM_SESSION_TOKEN_PREFIX,
-        ExperimentalUIJWTToken,
-    )
+    from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken  # noqa: PLC0415  # proxy import cycle
     from litellm.proxy.mcp_server.outbound_credentials.envelope import (  # noqa: PLC0415  # envelope imports bridge types
         is_envelope,
         is_refresh_envelope,
@@ -116,8 +113,6 @@ def is_sealed_gateway_bearer(token: str) -> bool:
 
     if is_envelope(token) or is_refresh_envelope(token) or token.startswith(V2_GCM_PREFIX):
         return True
-    if not token.startswith(LITELLM_SESSION_TOKEN_PREFIX):
-        return False
     try:
         return ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(token) is not None
     except Exception as exc:  # noqa: BLE001  # an identity lookup fault must not permit cookie fallback

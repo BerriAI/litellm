@@ -9582,6 +9582,7 @@ def _litellm_credential(kind: str, master_key: str) -> str:
         "named-virtual-key": f"key={virtual_key}",
         "quoted-virtual-key": f'"{virtual_key}"',
         "listed-virtual-key": f"trace-1, {virtual_key}",
+        "colon-prefixed-virtual-key": f"id:{virtual_key}",
         "basic-encoded-virtual-key": f"Basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
         "master-key": master_key,
         "master-signed-jwt": jwt.encode({"sub": uuid.uuid4().hex}, master_key, algorithm="HS256"),
@@ -9595,6 +9596,7 @@ _LITELLM_CREDENTIAL_KINDS: Final = (
     "named-virtual-key",
     "quoted-virtual-key",
     "listed-virtual-key",
+    "colon-prefixed-virtual-key",
     "basic-encoded-virtual-key",
     "master-key",
     "master-signed-jwt",
@@ -9616,7 +9618,7 @@ async def test_a_litellm_credential_under_any_header_name_is_masked_in_the_logge
 ) -> None:
     from litellm.proxy import proxy_server
 
-    master_key: Final = "-".join(("sk", "master", uuid.uuid4().hex))
+    master_key: Final = uuid.uuid4().hex + uuid.uuid4().hex
     monkeypatch.setattr(proxy_server, "master_key", master_key)
     sent: Final = _litellm_credential(kind, master_key)
     request_mock: Final = _make_request_mock(
@@ -9649,27 +9651,26 @@ async def test_a_litellm_credential_under_any_header_name_is_masked_in_the_logge
     assert updated["headers"]["x-provider-control"] == sent
 
 
-@pytest.mark.parametrize("jwt_auth", [True, False], ids=["jwt-auth-on", "jwt-auth-off"])
-def test_a_jwt_the_proxy_jwt_auth_may_accept_is_masked_only_while_jwt_auth_is_on(
-    jwt_auth: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from litellm.proxy import proxy_server
-    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+def test_a_jwt_or_an_oversized_value_in_a_logged_header_is_masked_while_dotted_plain_values_stay() -> None:
+    from litellm.proxy.litellm_pre_call_utils import _LOGGED_VALUE_SCAN_LIMIT, redact_credential_headers
 
-    monkeypatch.delenv("JWT_ISSUER", raising=False)
-    monkeypatch.setattr(proxy_server, "master_key", "-".join(("sk", "master", uuid.uuid4().hex)))
-    monkeypatch.setattr(proxy_server, "premium_user", True)
-    monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": jwt_auth})
     identity_token: Final = jwt.encode(
         {"iss": "https://idp.example.com", "sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256"
     )
-    headers: Final = {"x-id-token": identity_token, "User-Agent": "OpenAI/Python 2.33.0", "x-sdk-version": "2.33.0"}
+    plain: Final = {
+        "User-Agent": "OpenAI/Python 2.33.0",
+        "x-sdk-version": "2.33.0",
+        "x-note": "eyes.and.ears",
+        "x-task": "risk-score",
+    }
 
-    redacted: Final = redact_credential_headers(headers)
+    oversized: Final = "a" * (_LOGGED_VALUE_SCAN_LIMIT + 1)
 
-    assert redacted["x-id-token"] == ("***REDACTED***" if jwt_auth else identity_token)
-    assert redacted["User-Agent"] == "OpenAI/Python 2.33.0"
-    assert redacted["x-sdk-version"] == "2.33.0"
+    redacted: Final = redact_credential_headers({"x-id-token": f"Bearer {identity_token}", "x-big": oversized, **plain})
+
+    assert redacted["x-id-token"] == "***REDACTED***"
+    assert redacted["x-big"] == "***REDACTED***"
+    assert {name: redacted[name] for name in plain} == plain
 
 
 @pytest.mark.parametrize(

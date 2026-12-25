@@ -1,5 +1,8 @@
 import asyncio
+import base64
+import binascii
 import copy
+import functools
 import hashlib
 import itertools
 import json
@@ -2421,6 +2424,71 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
+_LOGGED_TOKEN_SEPARATORS: Final = r"""\s,;="':()\[\]{}<>"""
+_LOGGED_TOKEN_END: Final = "(?=$|[" + _LOGGED_TOKEN_SEPARATORS + "])"
+_LOGGED_VALUE_SCAN_LIMIT: Final = 8192
+
+
+def _token_start_pattern(literal: str, rest: str = "") -> re.Pattern[str]:
+    escaped: Final = re.escape(literal)
+    return re.compile(escaped + "(?<![^" + _LOGGED_TOKEN_SEPARATORS + "]" + escaped + ")" + rest, re.ASCII)
+
+
+@functools.cache
+def _litellm_credential_markers() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import V2_GCM_PREFIX
+    from litellm.proxy.mcp_server.mcp_server_manager import LITELLM_VIRTUAL_KEY_PREFIX
+    from litellm.proxy.mcp_server.outbound_credentials.envelope import ENVELOPE_PREFIX, REFRESH_ENVELOPE_PREFIX
+
+    prefixes: Final = (
+        LITELLM_VIRTUAL_KEY_PREFIX,
+        LITELLM_SESSION_TOKEN_PREFIX,
+        V2_GCM_PREFIX,
+        ENVELOPE_PREFIX,
+        REFRESH_ENVELOPE_PREFIX,
+    )
+    return (
+        *((prefix, _token_start_pattern(prefix)) for prefix in prefixes),
+        ("eyJ", _token_start_pattern("eyJ", r"[\w-]*\.[\w-]*\.")),
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _master_key_token(master_key: str) -> re.Pattern[str]:
+    return _token_start_pattern(master_key, _LOGGED_TOKEN_END)
+
+
+def _shows_litellm_credential(text: str, master_key: str | None) -> bool:
+    if any(marker in text and pattern.search(text) is not None for marker, pattern in _litellm_credential_markers()):
+        return True
+    if not master_key or master_key not in text:
+        return False
+    return _master_key_token(master_key).search(text) is not None
+
+
+def _basic_credential(value: str) -> str:
+    scheme, _, encoded = value.strip().partition(" ")
+    if scheme.lower() != "basic":
+        return ""
+    try:
+        return base64.b64decode(encoded.strip(), validate=True).decode()
+    except (binascii.Error, UnicodeDecodeError):
+        return ""
+
+
+def _logs_as_litellm_credential(value: str, master_key: str | None) -> bool:
+    """Whether a logged header value holds what may be a LiteLLM credential as one of its tokens, or in the Basic
+    credential it carries: a virtual key, the master key, a sealed gateway bearer, or any JWT, found without a key
+    table lookup. A value too long to scan cheaply counts as one, so no header size makes logging cost more."""
+    if len(value) > _LOGGED_VALUE_SCAN_LIMIT:
+        return True
+    basic: Final = _basic_credential(value)
+    return _shows_litellm_credential(value, master_key) or (
+        basic != "" and _shows_litellm_credential(basic, master_key)
+    )
+
+
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     """Return a copy of `headers` with credential-bearing values masked.
 
@@ -2434,17 +2502,17 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     The returned object is a plain dict; guardrail hooks stamp their own headers onto
     the stored copy and the logging callbacks JSON-serialize it.
     """
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: PLC0415  # MCP auth imports this module
-        may_be_litellm_credential,
-    )
+    from litellm.proxy import proxy_server
 
     custom: Final = configured_proxy_key_header()
+    configured_master_key: Final = attribute_or_none(proxy_server, "master_key")
+    master_key: Final = configured_master_key if isinstance(configured_master_key, str) else None
     return {
         header: (
             REDACTED_HEADER_VALUE
             if _is_credential_header(header)
             or matches_proxy_key_header(header, custom)
-            or may_be_litellm_credential(value)
+            or _logs_as_litellm_credential(value, master_key)
             else _without_subprotocol_api_keys(value)
             if header.lower() == "sec-websocket-protocol"
             else value
