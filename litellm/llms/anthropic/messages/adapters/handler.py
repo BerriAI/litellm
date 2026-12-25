@@ -86,7 +86,7 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_CONVERSE_ROUTE_PREFIX,
     bedrock_capability_model,
     get_bedrock_base_model,
-    is_bedrock_application_inference_profile_arn,
+    is_bedrock_arn,
 )
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -167,16 +167,12 @@ def _is_claude_on_bedrock_converse(
 _ToolT = TypeVar("_ToolT")
 
 
-def _is_unnamed_profile_on_bedrock_converse(
+def _is_unresolved_bedrock_arn(
     model: str, target_provider: str | None, deployment_model_info: Mapping[str, object] | None
 ) -> bool:
-    return (
-        target_provider == "bedrock"
-        and model.removeprefix("bedrock/").startswith(BEDROCK_CONVERSE_ROUTE_PREFIX)
-        and is_bedrock_application_inference_profile_arn(
-            bedrock_capability_model(
-                model, None if deployment_model_info is None else deployment_model_info.get("base_model")
-            )
+    return target_provider == "bedrock" and is_bedrock_arn(
+        bedrock_capability_model(
+            model, None if deployment_model_info is None else deployment_model_info.get("base_model")
         )
     )
 
@@ -998,7 +994,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             str(target_provider),
             drop_params=drop_params,
             carries_claude_toolsets=is_claude_on_bedrock_converse
-            or _is_unnamed_profile_on_bedrock_converse(model, target_provider, deployment_model_info),
+            or _is_unresolved_bedrock_arn(model, target_provider, deployment_model_info),
         )
 
         request_data: Final[dict[str, object]] = {

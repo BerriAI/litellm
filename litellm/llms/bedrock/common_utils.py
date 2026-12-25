@@ -1276,6 +1276,11 @@ def is_bedrock_application_inference_profile_arn(model: str) -> bool:
 CONVERSE_PLACEHOLDER_TOOL_NAME: Final = "unused_placeholder"
 
 
+def is_bedrock_arn(model: str) -> bool:
+    model_lower: Final = model.lower()
+    return "arn:" in model_lower and ":bedrock:" in model_lower
+
+
 def bedrock_capability_model(model: str, base_model: object) -> str:
     """The model id to look capabilities up by: the deployment's ``base_model`` for an
     application inference profile ARN, since the ARN names no model, else ``model``."""

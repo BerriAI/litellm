@@ -515,6 +515,7 @@ async def test_messages_route_accepts_an_allowed_inline_tool_addition(
         ("/v1/messages", "computer_toolset_20260801"),
         ("/v1/messages", "browser_toolset_20260801"),
         ("/v1/chat/completions", "browser_toolset_20260801"),
+        ("/v1/responses", "computer_toolset_20260801"),
     ],
 )
 async def test_a_claude_toolset_outside_the_allowlist_is_refused_by_its_type(
@@ -522,7 +523,11 @@ async def test_a_claude_toolset_outside_the_allowlist_is_refused_by_its_type(
 ) -> None:
     with pytest.raises(ProxyException) as exc_info:
         await check_tools_allowlist(
-            request_body={"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": toolset_type}]},
+            request_body={
+                "messages": [{"role": "user", "content": "hi"}],
+                "input": "hi",
+                "tools": [{"type": toolset_type}],
+            },
             valid_token=_token(**restriction),
             team_object=None,
             route=route,
@@ -533,7 +538,7 @@ async def test_a_claude_toolset_outside_the_allowlist_is_refused_by_its_type(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions"])
+@pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions", "/v1/responses"])
 async def test_a_claude_toolset_the_allowlist_names_by_type_is_accepted(route: str) -> None:
     assert (
         await check_tools_allowlist(

@@ -53,6 +53,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     get_bedrock_base_model,
     is_bedrock_application_inference_profile_arn,
+    is_bedrock_arn,
     strip_bedrock_routing_prefix,
 )
 from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary, resolved_openai_api_host
@@ -1085,8 +1086,7 @@ class LiteLLMAnthropicMessagesAdapter:
         Match ":bedrock:" in the ARN service field so another service's ARN that merely names
         bedrock in a resource (arn:aws:sagemaker:.../my-bedrock-endpoint) is not matched.
         """
-        model_lower: Final = model.lower()
-        return "arn:" in model_lower and ":bedrock:" in model_lower
+        return is_bedrock_arn(model)
 
     @classmethod
     def _is_bedrock_claude_target(cls, model: str) -> bool:

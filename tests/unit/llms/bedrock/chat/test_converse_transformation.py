@@ -4748,14 +4748,26 @@ _FUNCTION_WEATHER_TOOL: Final = {
 }
 
 
+@pytest.mark.parametrize(
+    ("model", "litellm_params"),
+    [
+        ("bedrock/converse/us.amazon.nova-2-lite-v1:0", {}),
+        (
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+            {"base_model": "us.amazon.nova-2-lite-v1:0"},
+        ),
+    ],
+    ids=["nova", "application-profile-of-nova"],
+)
 def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_claude_model_cannot_run(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, model: str, litellm_params: dict[str, str]
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
 
     with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `browser_toolset_20260801`"):
         litellm.completion(
-            model="bedrock/converse/us.amazon.nova-2-lite-v1:0",
+            model=model,
+            **litellm_params,
             messages=[{"role": "user", "content": "What is the weather in Paris?"}],
             tools=[_BROWSER_TOOLSET, _FUNCTION_WEATHER_TOOL],
             aws_access_key_id="test-access-key",
@@ -4766,17 +4778,29 @@ def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_c
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_chat_completion_on_converse_sends_a_claude_toolset_to_an_application_profile_that_names_no_model(
-    respx_mock: respx.Router,
+@pytest.mark.parametrize(
+    ("model", "litellm_params"),
+    [
+        ("bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", {}),
+        (
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:provisioned-model/agent",
+            {"base_model": "anthropic.claude-sonnet-5-5"},
+        ),
+    ],
+    ids=["application-profile", "provisioned-throughput"],
+)
+def test_chat_completion_on_converse_sends_a_claude_toolset_to_an_arn_that_names_no_model(
+    respx_mock: respx.Router, model: str, litellm_params: dict[str, str]
 ) -> None:
     route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
         return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
     )
 
     litellm.completion(
-        model="bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+        model=model,
         messages=[{"role": "user", "content": "Take a screenshot of the screen."}],
         tools=[_BROWSER_TOOLSET],
+        **litellm_params,
         aws_access_key_id="test-access-key",
         aws_secret_access_key="test-secret-key",
         aws_region_name="us-east-1",
@@ -4784,6 +4808,32 @@ def test_chat_completion_on_converse_sends_a_claude_toolset_to_an_application_pr
     )
 
     assert json.loads(route.calls.last.request.content)["additionalModelRequestFields"]["tools"] == [_BROWSER_TOOLSET]
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_chat_completion_on_converse_keeps_parallel_tool_calls_off_when_tool_choice_moves_beside_the_tools(
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+
+    litellm.completion(
+        model=_SONNET_4_5_ON_CONVERSE,
+        messages=list(_CHAT_FIRST_TURN),
+        tools=[_COMPUTER_TOOLSET],
+        tool_choice="auto",
+        parallel_tool_calls=False,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls.last.request.content)["additionalModelRequestFields"]["tool_choice"] == {
+        "type": "auto",
+        "disable_parallel_tool_use": True,
+    }
 
 
 @pytest.mark.respx(assert_all_called=True)

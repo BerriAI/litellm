@@ -374,13 +374,20 @@ def test_claude_toolsets_a_chat_route_cannot_send_answer_400_naming_each_toolset
     )
 
 
-def test_claude_toolsets_reach_an_application_profile_on_converse_that_names_no_model(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize(
+    "model",
+    [
+        "converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+        "converse/arn:aws:bedrock:us-east-1:123456789012:provisioned-model/agent",
+    ],
+    ids=["converse-application-profile", "plain-application-profile", "provisioned-throughput"],
+)
+def test_claude_toolsets_reach_a_bedrock_arn_that_names_no_model(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     completion_kwargs, _ = _call_prepare(
         extra_kwargs={"custom_llm_provider": "bedrock"},
-        model="converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+        model=model,
         tools=[_COMPUTER_TOOLSET],
     )
 

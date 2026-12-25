@@ -114,6 +114,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
     deployment_model_info,
+    is_bedrock_arn,
     resolve_bedrock_service_tier,
 )
 from litellm.llms.bedrock.request_metadata import (
@@ -345,7 +346,7 @@ def _anthropic_tool_choice(tool_choice: object) -> Mapping[str, str] | None:
 def _tools_without_claude_toolsets_off_claude(
     tools: Sequence[object], model: str, base_model: str, drop_params: bool
 ) -> Sequence[object]:
-    if base_model.startswith("anthropic") or is_bedrock_application_inference_profile_arn(model):
+    if base_model.startswith("anthropic") or is_bedrock_arn(model):
         return tools
     return tools_without_claude_toolsets(tools, model=model, route="bedrock", drop_params=drop_params)
 
