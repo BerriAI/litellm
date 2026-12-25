@@ -4749,6 +4749,47 @@ def test_build_json_schema_copies_no_definition_holding_a_boolean_value_anywhere
     assert "properties" not in build_json_schema(schema, pin_consts=pin_consts)
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {"anyOf": list(_NAME_BRANCHES), "not": {"required": ["other"]}, "required": ["name"]}, id="node-not"
+        ),
+        pytest.param(
+            {
+                "anyOf": list(_NAME_BRANCHES),
+                "if": {"required": ["name"]},
+                "then": {"required": ["why"]},
+                "required": ["name"],
+            },
+            id="node-if",
+        ),
+        pytest.param(
+            {
+                "anyOf": [{"properties": {"name": {"type": "boolean", "not": {"const": False}}}}],
+                "required": ["name"],
+            },
+            id="not-in-the-copy",
+        ),
+        pytest.param(
+            {"anyOf": [{"properties": {"name": {"type": "string", "pattern": "^P"}}}], "required": ["name"]},
+            id="pattern-in-the-copy",
+        ),
+        pytest.param(
+            {
+                "anyOf": [
+                    {"properties": {"name": {"type": "string", "anyOf": [{"enum": ["People"]}, {"enum": ["Email"]}]}}}
+                ],
+                "required": ["name"],
+            },
+            id="typed-union-in-the-copy",
+        ),
+    ],
+)
+def test_build_json_schema_copies_nothing_gemini_would_not_enforce(schema: dict[str, JsonValue]) -> None:
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
 def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
     schema: Final = {
         "anyOf": [{**branch, "required": ["name"]} for branch in _NAME_BRANCHES],

@@ -18,11 +18,42 @@ _GEMINI_MAX_JSON_SCHEMA_DEPTH: Final = 48
 _MAX_JSON_SCHEMA_REWRITE_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, _GEMINI_MAX_JSON_SCHEMA_DEPTH)
 _DEFINITIONS_KEYWORDS: Final = frozenset({"$defs", "definitions"})
 _ALTERNATIVES_KEYWORDS: Final = ("anyOf", "any_of", "oneOf")
+_ALTERNATIVES_KEYWORDS_SET: Final = frozenset(_ALTERNATIVES_KEYWORDS)
 _BRANCH_KEYWORDS: Final = frozenset({*_ALTERNATIVES_KEYWORDS, "allOf"})
 _SUBSCHEMA_MAP_KEYWORDS: Final = frozenset({"properties"}) | _DEFINITIONS_KEYWORDS
 _SUBSCHEMA_LIST_KEYWORDS: Final = _BRANCH_KEYWORDS | {"prefixItems", "items"}
 _SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "additionalProperties"})
 _JSON_SCHEMA_IDENTIFIER_KEYWORDS: Final = frozenset({"$id", "$anchor"})
+_ANNOTATION_KEYWORDS: Final = frozenset(
+    {"$comment", "$schema", "default", "deprecated", "description", "examples", "readOnly", "title", "writeOnly"}
+)
+_KEYWORDS_GEMINI_ENFORCES: Final = frozenset(
+    {
+        "$defs",
+        "$ref",
+        "additionalProperties",
+        "anyOf",
+        "any_of",
+        "definitions",
+        "enum",
+        "format",
+        "items",
+        "maxItems",
+        "maximum",
+        "minItems",
+        "minimum",
+        "nullable",
+        "oneOf",
+        "prefixItems",
+        "properties",
+        "propertyOrdering",
+        "property_ordering",
+        "required",
+        "type",
+    }
+)
+_COPYABLE_KEYWORDS: Final = _KEYWORDS_GEMINI_ENFORCES | _ANNOTATION_KEYWORDS
+_NODE_KEYWORDS: Final = _COPYABLE_KEYWORDS | {"allOf"}
 _BRANCH_KEYWORDS_THE_COPY_KEEPS: Final = frozenset(
     {
         "$comment",
@@ -302,7 +333,13 @@ def _gemini_enforces_enum_value(value: JsonValue) -> bool:
 
 def _holds_values_gemini_ignores(schema: Mapping[str, JsonValue]) -> bool:
     enum: Final = schema.get("enum")
-    return "const" in schema or (isinstance(enum, list) and not all(map(_gemini_enforces_enum_value, enum)))
+    ignored_union: Final = (
+        "type" in schema
+        and not _ALTERNATIVES_KEYWORDS_SET.isdisjoint(schema)
+        and not _missing_required_names(schema, _NO_NAMES)
+    )
+    unenforced_enum: Final = isinstance(enum, list) and not all(map(_gemini_enforces_enum_value, enum))
+    return not frozenset(schema) <= _COPYABLE_KEYWORDS or ignored_union or unenforced_enum
 
 
 def _pins_values_gemini_ignores(definition: JsonValue, root: Mapping[str, JsonValue]) -> bool:
@@ -507,7 +544,8 @@ def _branches_keep_rules_the_copy_drops(
     one_of_groups: Final = chain.from_iterable(map(_one_of_groups_in, levels[1:]))
     node_types: Final = _admitted_types(schema)
     return (
-        not all(_keeps_only_what_the_copy_carries(branch, required) for branch in objects)
+        not frozenset(schema) <= _NODE_KEYWORDS
+        or not all(_keeps_only_what_the_copy_carries(branch, required) for branch in objects)
         or any(_narrows_the_node_type(branch, node_types) for branch in objects)
         or any(_points_where_the_copy_cannot_follow(branch, root) for branch in objects)
         or bool(_narrowed_declared_names(schema, branches))
@@ -700,17 +738,20 @@ def declare_branch_required_names(
     a closed `additionalProperties`, a `required` name the node does not require, or anything else outside
     _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, takes fewer types than the node (an
     object-only branch under a nullable node), or sits in a `oneOf` whose alternatives no copied name's single value
-    tells apart. A copy that still holds a `const` after pinning, or an `enum` holding a boolean, null, object or
-    array, anywhere in it or in a `$defs` entry it reaches, is not copied, since Gemini enforces only string and
-    number enums. Copies follow the order of `required`. Gemini accepts a name an enclosing anyOf, oneOf or allOf
-    node declares, and a `$defs` or `definitions` entry no `$ref` reaches, so both stay as sent. A `$defs` entry
-    some `$ref` reaches is rewritten wherever it is used, even when every node using it already declares the name,
-    since one entry can serve several nodes. The google-genai SDK's `any_of` counts as `anyOf`, and a branch whose
-    `$ref` points anywhere but a `$defs` or `definitions` entry gets the node no copy. A node whose
-    `additionalProperties` is `false` or a non-empty schema, or whose `properties` is not a map, stays as sent, and
-    so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past which Gemini answers "Message too deep". A schema
-    with `$id` or `$anchor` below its root stays as sent, since a copy would move a reference or an identifier into
-    another resource. A path stops copying after _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most
+    tells apart. Gemini enforces only the keywords https://ai.google.dev/gemini-api/docs/structured-output lists,
+    here _KEYWORDS_GEMINI_ENFORCES, and ignores a typed node's `anyOf` or `oneOf`, so the node may carry nothing
+    else but annotations and `allOf`, and a copy is skipped when anything in it or in a `$defs` entry it reaches
+    carries any other keyword (a `const` left after pinning, `pattern`, `not`), a boolean, null, object or array
+    `enum`, or a typed union on a node that needs no copy of its own, since Gemini enforces only string and number
+    enums. Copies follow the order of `required`. Gemini accepts a name an enclosing anyOf, oneOf or allOf node
+    declares, and a `$defs` or `definitions` entry no `$ref` reaches, so both stay as sent. A `$defs` entry some
+    `$ref` reaches is rewritten wherever it is used, even when every node using it already declares the name, since
+    one entry can serve several nodes. The google-genai SDK's `any_of` counts as `anyOf`, and a branch whose `$ref`
+    points anywhere but a `$defs` or `definitions` entry gets the node no copy. A node whose `additionalProperties`
+    is `false` or a non-empty schema, or whose `properties` is not a map, stays as sent, and so does a node deeper
+    than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past which Gemini answers "Message too deep". A schema with `$id` or
+    `$anchor` below its root stays as sent, since a copy would move a reference or an identifier into another
+    resource. A path stops copying after _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most
     _JSON_SCHEMA_SEARCH_BUDGET branch entries per missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes
     plus its own size.
     """
