@@ -6,6 +6,7 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.cost.shared.inherited_cache_reads import cache_reads_capped_at_fresh_rates
 from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
@@ -119,15 +120,14 @@ def per_call_model_info(
         if registered
         else row
     )
-    return _MODEL_INFO.validate_python(
-        {
-            **catalog,
-            **_token_rates_cleared_for_per_second_overrides(custom),
-            **custom,
-            **_tiers_with_flat_overrides(catalog, custom),
-            "mode": catalog.get("mode") or mode,
-        }
-    )
+    priced: Final = {
+        **catalog,
+        **_token_rates_cleared_for_per_second_overrides(custom),
+        **custom,
+        **_tiers_with_flat_overrides(catalog, custom),
+        "mode": catalog.get("mode") or mode,
+    }
+    return _MODEL_INFO.validate_python(cache_reads_capped_at_fresh_rates(priced, {**(registered or {}), **custom}))
 
 
 _FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")

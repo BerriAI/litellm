@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -692,3 +693,148 @@ def test_a_cost_map_row_whose_mode_is_not_a_string_reports_the_group_one_without
         router.retire()
         for key in rows:
             litellm.model_cost.pop(key, None)
+
+
+_CACHE_RATES_BACKEND: Final = "openai/a-model-with-cache-rates"
+_OWN_INPUT_RATE: Final = 1e-07
+_CACHE_RATES_ROW: Final = MappingProxyType(
+    {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": 1e-06,
+        "output_cost_per_token": 4e-06,
+        "input_cost_per_token_above_200k_tokens": 2e-06,
+        "cache_read_input_token_cost": 5e-07,
+        "cache_read_input_token_cost_above_200k_tokens": 1e-06,
+        "input_cost_per_token_batches": 5e-07,
+        "cache_read_input_token_cost_batches": 2.5e-07,
+        "input_cost_per_token_priority": 2e-06,
+        "cache_read_input_token_cost_priority": 1e-06,
+        "input_cost_per_token_flex": 6e-07,
+    }
+)
+_UNCACHED_TOKENS: Final = 1000
+
+
+@pytest.fixture
+def cache_rates_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, _CACHE_RATES_BACKEND: dict(_CACHE_RATES_ROW)})
+
+
+def _priced_deployment(deployment_id: str, prices: Mapping[str, float]) -> dict[str, object]:
+    return {
+        "model_name": deployment_id,
+        "litellm_params": {"model": _CACHE_RATES_BACKEND, "api_key": "<API_KEY>", **prices},
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _cached_usage(prompt_tokens: int) -> litellm.Usage:
+    return litellm.Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=0,
+        total_tokens=prompt_tokens,
+        prompt_tokens_details={"cached_tokens": prompt_tokens - _UNCACHED_TOKENS},
+    )
+
+
+def _prompt_cost(deployment_id: str, prompt_tokens: int, service_tier: str | None = None) -> float:
+    return litellm.completion_cost(
+        completion_response=litellm.ModelResponse(model="a-model-with-cache-rates", usage=_cached_usage(prompt_tokens)),
+        model=_CACHE_RATES_BACKEND,
+        custom_llm_provider="openai",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+        service_tier=service_tier,
+    )
+
+
+@pytest.mark.usefixtures("cache_rates_backend")
+@pytest.mark.parametrize("own_input_rate", [_OWN_INPUT_RATE, 0.0], ids=["below-the-cache-rate", "free"])
+@pytest.mark.parametrize("prompt_tokens", [3000, 300000], ids=["short-prompt", "above-the-long-context-threshold"])
+def test_a_deployment_priced_below_the_cost_map_cache_rate_bills_cached_tokens_at_its_input_price(
+    own_input_rate: float, prompt_tokens: int
+) -> None:
+    router: Final = Router(model_list=[_priced_deployment("below-cache-rate", {"input_cost_per_token": own_input_rate})])
+    try:
+        assert _prompt_cost("below-cache-rate", prompt_tokens) == pytest.approx(prompt_tokens * own_input_rate)
+    finally:
+        router.retire()
+
+
+@pytest.mark.usefixtures("cache_rates_backend")
+@pytest.mark.parametrize("prompt_tokens", [3000, 300000], ids=["short-prompt", "above-the-long-context-threshold"])
+def test_a_batch_on_a_deployment_priced_below_the_cost_map_cache_rate_bills_cached_tokens_at_its_batch_input_price(
+    prompt_tokens: int,
+) -> None:
+    from litellm.cost.batch.calculator import batch_cost_calculator
+
+    router: Final = Router(model_list=[_priced_deployment("below-cache-rate", {"input_cost_per_token": _OWN_INPUT_RATE})])
+    try:
+        prompt_cost, _ = batch_cost_calculator(
+            _cached_usage(prompt_tokens),
+            model=_CACHE_RATES_BACKEND,
+            custom_llm_provider="openai",
+            model_info=litellm.model_cost["below-cache-rate"],
+        )
+        assert prompt_cost == pytest.approx(prompt_tokens * _OWN_INPUT_RATE / 2)
+    finally:
+        router.retire()
+
+
+@pytest.mark.usefixtures("cache_rates_backend")
+@pytest.mark.parametrize(
+    ("prices", "service_tier", "fresh_rate", "cached_rate"),
+    [
+        ({"input_cost_per_token": 8e-07}, None, 8e-07, _CACHE_RATES_ROW["cache_read_input_token_cost"]),
+        ({"input_cost_per_token": _OWN_INPUT_RATE, "cache_read_input_token_cost": 3e-07}, None, _OWN_INPUT_RATE, 3e-07),
+        (
+            {"input_cost_per_token": _OWN_INPUT_RATE},
+            "priority",
+            _CACHE_RATES_ROW["input_cost_per_token_priority"],
+            _CACHE_RATES_ROW["cache_read_input_token_cost_priority"],
+        ),
+        (
+            {"input_cost_per_token": _OWN_INPUT_RATE},
+            "flex",
+            _CACHE_RATES_ROW["input_cost_per_token_flex"],
+            _CACHE_RATES_ROW["cache_read_input_token_cost"],
+        ),
+    ],
+    ids=[
+        "input-price-above-the-cache-rate",
+        "own-cache-read-price",
+        "tier-billed-at-cost-map-rates",
+        "tier-without-a-cache-rate-of-its-own",
+    ],
+)
+def test_a_cache_read_rate_at_or_below_the_fresh_rate_or_set_by_the_deployment_is_billed_as_it_is(
+    prices: Mapping[str, float], service_tier: str | None, fresh_rate: float, cached_rate: float
+) -> None:
+    router: Final = Router(model_list=[_priced_deployment("priced", prices)])
+    try:
+        assert _prompt_cost("priced", 3000, service_tier) == pytest.approx(
+            _UNCACHED_TOKENS * fresh_rate + 2000 * cached_rate
+        )
+    finally:
+        router.retire()
+
+
+@pytest.mark.usefixtures("cache_rates_backend")
+def test_a_cost_map_cache_rate_cut_below_the_deployment_input_price_bills_after_a_price_data_reload() -> None:
+    from litellm.litellm_core_utils.model_cost_table import publish
+    from litellm.utils import reapply_runtime_model_cost_registrations
+
+    cut_rate: Final = 5e-08
+    router: Final = Router(model_list=[_priced_deployment("below-cache-rate", {"input_cost_per_token": _OWN_INPUT_RATE})])
+    try:
+        publish(
+            {**litellm.model_cost, _CACHE_RATES_BACKEND: {**_CACHE_RATES_ROW, "cache_read_input_token_cost": cut_rate}}
+        )
+        reapply_runtime_model_cost_registrations()
+
+        assert _prompt_cost("below-cache-rate", 3000) == pytest.approx(
+            _UNCACHED_TOKENS * _OWN_INPUT_RATE + 2000 * cut_rate
+        )
+    finally:
+        router.retire()

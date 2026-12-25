@@ -2151,7 +2151,14 @@ def test_bedrock_deployment_inherits_invoked_profile_around_custom_prices(
     output_field: Final = "output_cost_per_token" + (f"_{service_tier}" if service_tier != "default" else "")
     input_rate: Final = rate if field == input_field else catalog[input_field]
     output_rate: Final = rate if field == output_field else catalog[output_field]
-    cache_rate: Final = rate if field == "cache_read_input_token_cost" else 0.001
+    standard_cache_rate: Final = min(0.001, rate) if field == "input_cost_per_token" else 0.001
+    cache_rate: Final = (
+        rate
+        if field == "cache_read_input_token_cost"
+        else standard_cache_rate
+        if service_tier == "default"
+        else 0.001
+    )
     assert completion_cost(
         model=model,
         completion_response=response,
