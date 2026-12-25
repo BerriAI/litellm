@@ -1220,6 +1220,30 @@ async def test_audit_writes_that_waited_behind_an_insert_are_stored_together_in_
 
 
 @pytest.mark.asyncio
+async def test_a_failed_insert_of_grouped_audit_writes_uses_up_an_attempt_of_the_oldest_write_only(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    async def fail_the_grouped_insert() -> None:
+        await asyncio.sleep(0)
+        if audit_log_store.attempts == 2:
+            raise _database_failure(unavailable=True)
+
+    audit_log_store.during_attempt = fail_the_grouped_insert
+    writes: Final = tuple(
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(5)
+    )
+
+    with patch("litellm.proxy.management_helpers.audit_logs._AUDIT_WRITE_RETRY_DELAYS_SECONDS", ()):
+        await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+        await _wait_for_audit_retries()
+
+    assert [row["id"] for row in audit_log_store.rows] == ["audit-0", "audit-2", "audit-3", "audit-4"]
+    assert audit_failure_metric.callback_names == ["audit_log_database"]
+
+
+@pytest.mark.asyncio
 async def test_a_row_the_database_rejects_does_not_lose_the_writes_stored_in_the_same_insert(
     audit_log_store: FakeAuditLogStore,
     audit_failure_metric: _RecordedFailureMetric,

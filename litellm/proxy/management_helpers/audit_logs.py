@@ -432,9 +432,12 @@ async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_Qu
         if len(queued) > 1:
             rows: Final = tuple(chain.from_iterable(entry.write.rows for entry in queued))
             failure: Final = await _insert_failure(lambda: _insert_audit_log_batch(queued[0].write.prisma_client, rows))
-            if failure is None or _is_retryable_audit_failure(failure):
+            if failure is None:
                 for entry in queued:
-                    entry.outcome.set_result(failure)
+                    entry.outcome.set_result(None)
+                return
+            if _is_retryable_audit_failure(failure):
+                queued[0].outcome.set_result(failure)
                 return
         for entry in queued:
             entry.outcome.set_result(await _insert_failure(entry.write.insert))
