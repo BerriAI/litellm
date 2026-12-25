@@ -1945,7 +1945,8 @@ class AssembledResponsesAPIStreamingIterator(MockResponsesAPIStreamingIterator):
     """Fake a stream from a response litellm assembled from several upstream rounds, such as the emulated
     file_search answer, so a caller that asked to stream gets events instead of one finished object. The replay
     bills what the rounds already billed, since repricing their summed usage misses what the usage does not show,
-    such as a round the cache served for free or a built-in tool no provider ran."""
+    such as a round the cache served for free or a built-in tool no provider ran, and a client that leaves before
+    reading to the end still owes it, since every round ran before the first event."""
 
     def __init__(
         self,
@@ -1978,6 +1979,15 @@ class AssembledResponsesAPIStreamingIterator(MockResponsesAPIStreamingIterator):
         stamp_litellm_bill_on_usage(assembled, usage, float(bill), custom_llm_provider)
         self._completed_response_cache_hit = True if bill == 0 and served_from_cache(assembled) else None
         self._set_events_from_response(transformed=assembled, logging_obj=None)
+
+    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
+        assembled: Final = getattr(self.completed_response, "response", None)
+        if self._completed_response_logged or not isinstance(assembled, ResponsesAPIResponse):
+            return None
+        return ResponseIncompleteEvent(
+            type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
+            response=assembled.model_copy(update={"status": "incomplete"}),
+        )
 
 
 class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):

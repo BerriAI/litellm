@@ -363,7 +363,7 @@ def _synthesize_responses_api_response(
 def _as_requested(
     response: ResponsesAPIResponse, kwargs: Mapping[str, object]
 ) -> ResponsesAPIResponse | AssembledResponsesAPIStreamingIterator:
-    if not kwargs.get("stream"):
+    if kwargs.get("stream") is not True:
         return response
     return AssembledResponsesAPIStreamingIterator(
         response=response,

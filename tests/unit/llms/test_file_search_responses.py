@@ -36,6 +36,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
 from litellm.types.utils import StandardLoggingPayload
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 
@@ -1348,3 +1349,57 @@ async def test_emulated_file_search_answer_stays_out_of_callbacks_with_message_l
     assert recorder.logged[0]["response_cost"] == pytest.approx(
         _round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND)
     )
+
+
+@pytest.mark.asyncio
+async def test_streamed_emulated_file_search_bills_every_round_when_the_client_leaves_before_reading(
+    anthropic_rounds,
+):
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    cut_off: Final = partial_responses_incomplete_event_on_disconnect(stream)
+
+    assert cut_off is not None
+    usage: Final = cut_off.response.usage
+    assert (usage.input_tokens, usage.output_tokens) == (412 + 530, 38 + 17)
+    assert usage.cost == pytest.approx(_round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND))
+
+
+@pytest.mark.asyncio
+async def test_streamed_emulated_file_search_read_to_the_end_leaves_nothing_to_bill_on_disconnect(anthropic_rounds):
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    _ = [event async for event in stream]
+
+    assert partial_responses_incomplete_event_on_disconnect(stream) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["true", 1], ids=["string_true", "int_one"])
+async def test_emulated_file_search_with_a_non_boolean_stream_answers_in_one_response(anthropic_rounds, stream):
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    response = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=stream,
+        api_key="fs-stream-test-key",
+    )
+
+    assert isinstance(response, litellm.ResponsesAPIResponse)
+    assert response.model_dump()["output"][1]["content"][0]["text"] == _FS_ANSWER
