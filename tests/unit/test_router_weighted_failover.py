@@ -119,43 +119,6 @@ async def test_failover_lands_on_other_deployment_when_flag_on():
     assert response._hidden_params["model_id"] == "B"
 
 
-def test_sync_completion_fails_over_to_another_deployment():
-    router: Final = Router(
-        model_list=[
-            {
-                "model_name": "test-model",
-                "litellm_params": {
-                    "model": "gpt-4o",
-                    "api_key": "bad",
-                    "mock_response": Exception("region-A down"),
-                    "weight": 1,
-                },
-                "model_info": {"id": "A"},
-            },
-            {
-                "model_name": "test-model",
-                "litellm_params": {
-                    "model": "gpt-4o",
-                    "api_key": "good",
-                    "mock_response": "ok from B",
-                    "weight": 0,
-                },
-                "model_info": {"id": "B"},
-            },
-        ],
-        routing_strategy="simple-shuffle",
-        num_retries=0,
-        enable_weighted_failover=True,
-    )
-
-    response: Final = router.completion(
-        model="test-model",
-        messages=[{"role": "user", "content": "hi"}],
-    )
-
-    assert response._hidden_params["model_id"] == "B"
-
-
 @pytest.mark.asyncio
 async def test_failover_chain_three_deployments():
     """A and B fail, request succeeds on C."""
@@ -600,6 +563,36 @@ async def test_weighted_failover_moves_every_endpoint_to_another_deployment(
     router: Final = _two_deployment_router(model)
 
     response: Final = await getattr(router, endpoint)(model="test-model", **arguments)
+
+    assert response is answer
+    assert keys_called == ["bad", "good"]
+
+
+_SYNC_ENDPOINTS: Final = [
+    ("text_completion", "openai/gpt-3.5-turbo-instruct", {"prompt": "hi"}),
+    ("embedding", "openai/text-embedding-3-small", {"input": ["hi"]}),
+    ("image_generation", "openai/dall-e-3", {"prompt": "a cat"}),
+    ("responses", "openai/gpt-4o", {"input": "hi"}),
+]
+
+
+@pytest.mark.parametrize(("endpoint", "model", "arguments"), _SYNC_ENDPOINTS, ids=[e[0] for e in _SYNC_ENDPOINTS])
+def test_weighted_failover_moves_a_sync_call_to_another_deployment(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, model: str, arguments: dict[str, object]
+) -> None:
+    keys_called: list[object] = []
+    answer: Final = object()
+
+    def provider(**kwargs: object) -> object:
+        keys_called.append(kwargs.get("api_key"))
+        if kwargs.get("api_key") == "bad":
+            raise litellm.InternalServerError(message="A is down", llm_provider="openai", model=model)
+        return answer
+
+    monkeypatch.setattr(litellm, endpoint, provider)
+    router: Final = _two_deployment_router(model)
+
+    response: Final = getattr(router, endpoint)(model="test-model", **arguments)
 
     assert response is answer
     assert keys_called == ["bad", "good"]
