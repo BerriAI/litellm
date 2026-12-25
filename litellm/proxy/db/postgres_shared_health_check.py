@@ -49,22 +49,19 @@ def endpoints_from_latest_checks(
         for row in sorted(rows, key=lambda row: row.checked_at)
         if row.model_id and row.updated_at >= not_before
     }
-    healthy: Final[Endpoints] = []
-    unhealthy: Final[Endpoints] = []
-    for deployment in model_list:
-        model_id = _deployment_id(deployment)
-        row = newest.get(model_id) if model_id else None
-        params = as_str_mapping(deployment.get("litellm_params"))
-        if model_id is None or row is None or params is None:
-            continue
-        endpoint = {
-            **clean_endpoint_data(params, details),
-            "model_id": model_id,
-        }
-        if row.status == "healthy":
-            healthy.append(endpoint)
-        else:
-            unhealthy.append({**endpoint, "error": row.error_message, "exception_status": _exception_status(row)})
+    saved: Final = [
+        (row, {**clean_endpoint_data(params, details), "model_id": model_id})
+        for deployment in model_list
+        if (model_id := _deployment_id(deployment)) is not None
+        and (row := newest.get(model_id)) is not None
+        and (params := as_str_mapping(deployment.get("litellm_params"))) is not None
+    ]
+    healthy: Final[Endpoints] = [endpoint for row, endpoint in saved if row.status == "healthy"]
+    unhealthy: Final[Endpoints] = [
+        {**endpoint, "error": row.error_message, "exception_status": _exception_status(row)}
+        for row, endpoint in saved
+        if row.status != "healthy"
+    ]
     return healthy, unhealthy
 
 

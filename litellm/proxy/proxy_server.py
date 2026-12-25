@@ -4605,7 +4605,10 @@ _SAVED_STATUS_EXCEPTIONS: Final[Mapping[int, type[Exception]]] = {
     400: litellm.BadRequestError,
     401: litellm.AuthenticationError,
     408: litellm.Timeout,
+    404: litellm.NotFoundError,
     429: litellm.RateLimitError,
+    502: litellm.BadGatewayError,
+    503: litellm.ServiceUnavailableError,
 }
 
 

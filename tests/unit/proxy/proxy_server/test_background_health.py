@@ -1459,3 +1459,22 @@ async def test_background_health_check_leaves_another_pods_failed_probe_to_that_
 
     assert proxy_server.health_check_results["unhealthy_count"] == 1
     assert router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None) == []
+
+
+def test_a_saved_service_unavailable_verdict_counts_against_the_service_unavailable_allowed_fails_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=_ONE_BAD_DEPLOYMENT,
+        enable_health_check_routing=True,
+        allowed_fails_policy=AllowedFailsPolicy(
+            InternalServerErrorAllowedFails=0, ServiceUnavailableErrorAllowedFails=5
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    _write_health_state_to_router_cache(
+        [], [{"model": "openai/bad", "model_id": "bad", "error": "overloaded", "exception_status": 503}], {}
+    )
+
+    assert router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None) == []
