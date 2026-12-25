@@ -34,6 +34,7 @@ _OBJECT_MAP: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str,
 FAL_AI_QUEUE_DEFAULT_BASE: Final[str] = "https://queue.fal.run"
 FAL_BILLABLE_UNITS_HEADER: Final[str] = "x-fal-billable-units"
 _UNIT_RATE_FIELD: Final[str] = "output_cost_per_billable_unit"
+_EVERY_REQUEST_PRICE_FIELDS: Final[frozenset[str]] = frozenset({"output_cost_per_image", "output_cost_per_video"})
 
 
 def fal_ai_queue_base() -> str:
@@ -147,10 +148,13 @@ def _registers_another_output_price(raw_entry: object) -> bool:
     """
     An operator's ``register_model`` price replaces the catalog unit rate it did not name, unless the catalog
     row has an output price of its own besides that rate: there the operator changed one estimate of a
-    row that still bills by the unit.
+    row that still bills by the unit. A price that covers only some requests, such as one resolution's or a
+    per-pixel one, leaves the unit rate in place, since the other requests would have no price without it.
     """
     registered: Final = _registered_fields(raw_entry)
     if _UNIT_RATE_FIELD in registered or not isinstance(raw_entry, Mapping):
+        return False
+    if not registered & _EVERY_REQUEST_PRICE_FIELDS:
         return False
     row: Final = _OBJECT_MAP.validate_python(raw_entry)
     other_prices: Final = frozenset(
@@ -241,7 +245,8 @@ def _passthrough_app_unit_rate(path: str) -> float | None:
     """
     Fal serves a queue result at `{owner}/{app}/requests/{id}`, without the endpoint's subpath, so a
     result can only be priced when every cost map entry at or under that path has the same unit rate.
-    When the unit rates differ, the one an operator registered is the app's rate.
+    When the unit rates differ, the one an operator registered is the app's rate. An entry whose unit rate
+    an operator replaced with their own price is billed at submit and never from a result, so it is not counted.
     """
     key: Final = f"{litellm.LlmProviders.FAL_AI.value}/{path}"
     prefix: Final = f"{key}/"
@@ -251,7 +256,8 @@ def _passthrough_app_unit_rate(path: str) -> float | None:
             _UNIT_RATE_FIELD in _registered_fields(_raw_entry(candidate)),
         )
         for candidate in _cost_map_keys()
-        if candidate == key or candidate.startswith(prefix)
+        if (candidate == key or candidate.startswith(prefix))
+        and not _registers_another_output_price(_raw_entry(candidate))
     )
     rates: Final = frozenset(rate for rate, _ in rows)
     if len(rates) == 1:

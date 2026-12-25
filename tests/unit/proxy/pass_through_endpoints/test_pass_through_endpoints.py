@@ -1299,6 +1299,48 @@ async def test_sync_keeps_serving_a_broken_route_beside_a_working_route_on_the_s
         _registered_pass_through_routes.update(saved_registry)
 
 
+@pytest.mark.asyncio
+async def test_sync_stops_serving_a_deleted_route_that_shared_its_path_with_a_broken_route_keeping_its_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Match
+
+    from litellm.proxy import proxy_server
+
+    reads: Final[dict[str, object]] = {
+        "id": "reads-id",
+        "path": "/sync-deleted-sibling",
+        "target": "http://example.com",
+        "methods": ["GET"],
+    }
+    writes: Final[dict[str, object]] = {**reads, "id": "writes-id", "methods": ["POST"]}
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        app: Final = FastAPI()
+        monkeypatch.setattr(proxy_server, "app", app)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints([dict(reads), dict(writes)])
+
+        await initialize_pass_through_endpoints([{**reads, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}])
+
+        served_methods: Final = [
+            method
+            for method in ("GET", "POST")
+            if any(
+                route.matches({"type": "http", "path": "/sync-deleted-sibling", "method": method})[0] is Match.FULL
+                for route in app.router.routes
+            )
+        ]
+        assert (served_methods, len(_registered_pass_through_routes)) == (["GET"], 1)
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
 @pytest.mark.parametrize("kept_methods", [["GET", "POST"], ["get", "post"]])
 @pytest.mark.asyncio
 async def test_sync_serves_a_working_replacement_ahead_of_the_kept_version_of_a_broken_route_on_its_methods(
@@ -1480,7 +1522,11 @@ async def test_sync_keeps_a_child_route_ahead_of_a_working_parent_route_added_be
         "include_subpath": True,
         "methods": ["GET"],
     }
-    narrow: Final[dict[str, object]] = {"path": "/sync-scope/narrow", "target": "http://narrow.test", "methods": ["POST"]}
+    narrow: Final[dict[str, object]] = {
+        "path": "/sync-scope/narrow",
+        "target": "http://narrow.test",
+        "methods": ["POST"],
+    }
     saved_registry: Final = dict(_registered_pass_through_routes)
     try:
         _registered_pass_through_routes.clear()
@@ -7157,7 +7203,9 @@ async def _send_through_pass_through(
     try:
         with ExitStack() as stack:
             stack.enter_context(
-                patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+                patch(
+                    "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
+                )
             )
             stack.enter_context(
                 patch(
@@ -7260,14 +7308,20 @@ async def test_pass_through_pre_call_hook_url_hides_every_query_value(
     )
 
     hook_context: Final = (
-        await _send_through_pass_through(request, strip_litellm_params=True, auth=UserAPIKeyAuth(), monkeypatch=monkeypatch)
+        await _send_through_pass_through(
+            request, strip_litellm_params=True, auth=UserAPIKeyAuth(), monkeypatch=monkeypatch
+        )
     ).pre_call_context
 
     assert isinstance(hook_context, dict)
     hook_url: Final = httpx.URL(hook_context["url"])
     assert virtual_key not in hook_context["url"]
     assert hook_url.path == "/gemini/v1beta/models/gemini-3.8-flash:generateContent"
-    assert dict(hook_url.params) == {"alt": REDACTED_HEADER_VALUE, "key": REDACTED_HEADER_VALUE, "api_key": REDACTED_HEADER_VALUE}
+    assert dict(hook_url.params) == {
+        "alt": REDACTED_HEADER_VALUE,
+        "key": REDACTED_HEADER_VALUE,
+        "api_key": REDACTED_HEADER_VALUE,
+    }
 
 
 async def _relay_with_trace_headers(
@@ -13873,7 +13927,9 @@ _BUSY_PROXY_REJECTION: Final = ProxyException(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"])
+@pytest.mark.parametrize(
+    "rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"]
+)
 async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
     rejection: Exception,
     monkeypatch: pytest.MonkeyPatch,
@@ -14050,6 +14106,8 @@ async def test_chat_completion_pass_through_endpoint_without_a_model_answers_mod
     logged_exception: Final = proxy_logging.post_call_failure_hook.call_args.kwargs["original_exception"]
     assert isinstance(logged_exception, ProxyModelNotFoundError)
     assert raised.value.code == "400"
+
+
 @pytest.mark.parametrize(
     "content_type, general_settings, expected_body_read, expected_seen",
     [
@@ -14071,7 +14129,9 @@ async def test_chat_completion_pass_through_endpoint_reads_the_body_sign_in_read
     expected_seen: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    add_litellm_data: Final = AsyncMock(side_effect=HTTPException(status_code=400, detail="stop after the body is read"))
+    add_litellm_data: Final = AsyncMock(
+        side_effect=HTTPException(status_code=400, detail="stop after the body is read")
+    )
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
     proxy_logging.post_call_failure_hook = AsyncMock()
@@ -16196,7 +16256,11 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_is_not_
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert (raised.value.code, raised.value.type, raised.value.param) == (
+        "400",
+        "invalid_request_error",
+        "request_body",
+    )
     assert raised.value.message == "Invalid JSON payload: expected an object"
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -16218,7 +16282,11 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_does_no
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert (raised.value.code, raised.value.type, raised.value.param) == (
+        "400",
+        "invalid_request_error",
+        "request_body",
+    )
     assert raised.value.message.startswith("Invalid JSON payload: ")
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -16589,4 +16657,3 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
     )
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
-
