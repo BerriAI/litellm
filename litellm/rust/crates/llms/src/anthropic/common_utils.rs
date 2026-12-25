@@ -3,8 +3,8 @@ use std::sync::LazyLock;
 
 use crate::base_llm::messages::context::MessagesModelCapabilities;
 use crate::base_llm::messages::final_turn::{
-    is_raw_thinking_block, is_raw_unsigned_thinking_block, is_unsigned_thinking_block,
-    raw_final_turn_opens_with,
+    final_turn_opens_with, is_raw_thinking_block, is_raw_unsigned_thinking_block,
+    is_unsigned_thinking_block, raw_final_turn_opens_with,
 };
 use fancy_regex::Regex;
 use litellm_auth::CredentialPlacement;
@@ -37,6 +37,7 @@ use crate::{
 pub const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 pub const ANTHROPIC_AUTH_TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
 pub const ENCRYPTED_REASONING_SIGNATURE_PREFIX: &str = "litellm_encrypted_reasoning:";
+pub const MISTRAL_THINKING_SIGNATURE: &str = "mistral";
 const THOUGHT_SIGNATURE_SEPARATOR: &str = "__thought__";
 pub const ANTHROPIC_API_BASE_ENV: &str = "ANTHROPIC_API_BASE";
 pub const ANTHROPIC_BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
@@ -790,10 +791,53 @@ pub fn strip_encrypted_reasoning_blocks(messages: Vec<Message>) -> Vec<Message> 
     retain_blocks(messages, |_, block| !is_encrypted_reasoning_block(block))
 }
 
+/// MiniMax signs its thinking with a hex digest, DeepSeek with a UUID, and LiteLLM's Python Mistral
+/// route with a placeholder. Claude's base64 signatures are never hex digits and dashes alone.
+fn is_other_provider_signature(signature: &str) -> bool {
+    signature == MISTRAL_THINKING_SIGNATURE
+        || (!signature.is_empty()
+            && signature
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
+}
+
+fn has_other_provider_signature(block: &ContentBlock) -> bool {
+    block.is_type(ContentBlockType::Thinking)
+        && block
+            .signature
+            .as_deref()
+            .is_some_and(is_other_provider_signature)
+}
+
+fn has_raw_other_provider_signature(block: &Value) -> bool {
+    raw_block_type(block) == Some("thinking")
+        && block
+            .get("signature")
+            .and_then(Value::as_str)
+            .is_some_and(is_other_provider_signature)
+}
+
+/// A thinking block Claude cannot verify: no signature, or a signature another provider minted.
+fn is_unverifiable_thinking_block(block: &ContentBlock) -> bool {
+    is_unsigned_thinking_block(block) || has_other_provider_signature(block)
+}
+
+fn is_raw_unverifiable_thinking_block(block: &Value) -> bool {
+    is_raw_unsigned_thinking_block(block) || has_raw_other_provider_signature(block)
+}
+
+pub fn final_turn_opens_with_unverifiable_thinking(messages: &[Recognized<Message>]) -> bool {
+    final_turn_opens_with(
+        messages,
+        is_unverifiable_thinking_block,
+        is_raw_unverifiable_thinking_block,
+    )
+}
+
 /// Python's `strip_unsignable_thinking_blocks_for_claude` once the encrypted strip has run: Claude
-/// answers 400 to a thinking block with no signature, so an open model's reasoning goes.
-pub fn strip_unsigned_thinking_blocks(messages: Vec<Message>) -> Vec<Message> {
-    retain_blocks(messages, |_, block| !is_unsigned_thinking_block(block))
+/// answers 400 to a thinking block it cannot verify, so an open model's reasoning goes.
+pub fn strip_unverifiable_thinking_blocks(messages: Vec<Message>) -> Vec<Message> {
+    retain_blocks(messages, |_, block| !is_unverifiable_thinking_block(block))
 }
 
 /// Python's `strip_encrypted_reasoning_blocks_from_anthropic_messages`: the same strip, and a
@@ -1510,11 +1554,11 @@ pub fn strip_raw_encrypted_reasoning_blocks(message: Value) -> Option<Value> {
     })
 }
 
-pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
+pub fn strip_raw_unverifiable_thinking_blocks(message: Value) -> Option<Value> {
     with_raw_blocks(message, |blocks| {
         let kept: Vec<Value> = blocks
             .iter()
-            .filter(|block| !is_raw_unsigned_thinking_block(block))
+            .filter(|block| !is_raw_unverifiable_thinking_block(block))
             .cloned()
             .collect();
         (kept == blocks || !kept.is_empty()).then_some(kept)
@@ -2310,6 +2354,12 @@ mod tests {
         json!({"type": "text", "text": "Note.", "id": 5})
     }
 
+    fn claude_signature() -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .encode((0..=u8::MAX).cycle().take(768).collect::<Vec<u8>>())
+    }
+
     fn turn(blocks: Value) -> Value {
         json!({"role": "assistant", "content": blocks})
     }
@@ -2525,12 +2575,31 @@ mod tests {
         Some(json!([{"type": "redacted_thinking", "data": "EmwK"}, unparsed_block()]))
     )]
     #[case::only_unsigned(json!([{"type": "thinking", "thinking": "plan"}]), None)]
-    fn strip_raw_unsigned_thinking_blocks_drops_what_claude_rejects(
+    #[case::minimax_hex_digest(
+        json!([{"type": "thinking", "thinking": "plan", "signature": "c5".repeat(32)}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::deepseek_uuid(
+        json!([
+            {"type": "thinking", "thinking": "plan", "signature": (["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"))},
+            unparsed_block()
+        ]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::mistral_placeholder(
+        json!([{"type": "thinking", "thinking": "plan", "signature": MISTRAL_THINKING_SIGNATURE}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::claude_base64(
+        json!([{"type": "thinking", "thinking": "plan", "signature": claude_signature()}, unparsed_block()]),
+        Some(json!([{"type": "thinking", "thinking": "plan", "signature": claude_signature()}, unparsed_block()]))
+    )]
+    fn strip_raw_unverifiable_thinking_blocks_drops_what_claude_rejects(
         #[case] blocks: Value,
         #[case] expected: Option<Value>,
     ) {
         assert_eq!(
-            strip_raw_unsigned_thinking_blocks(turn(blocks)),
+            strip_raw_unverifiable_thinking_blocks(turn(blocks)),
             expected.map(turn)
         );
     }

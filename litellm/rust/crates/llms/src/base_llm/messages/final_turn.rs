@@ -111,14 +111,6 @@ pub fn final_turn_opens_with_thinking(messages: &[Recognized<Message>]) -> bool 
     final_turn_opens_with(messages, is_thinking_block, is_raw_thinking_block)
 }
 
-pub fn final_turn_opens_with_unsigned_thinking(messages: &[Recognized<Message>]) -> bool {
-    final_turn_opens_with(
-        messages,
-        is_unsigned_thinking_block,
-        is_raw_unsigned_thinking_block,
-    )
-}
-
 pub fn raw_final_turn_opens_with(
     messages: Option<&Value>,
     is_raw_opener: fn(&Value) -> bool,

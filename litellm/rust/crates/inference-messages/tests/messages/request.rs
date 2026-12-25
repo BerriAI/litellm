@@ -1,4 +1,5 @@
 use litellm_auth::VertexParams;
+use litellm_llms::anthropic::common_utils::MISTRAL_THINKING_SIGNATURE;
 use litellm_llms::base_llm::messages::context::{MessagesModelCapabilities, SupportedEffortTiers};
 use litellm_llms_types::{
     headers::{ProviderSpecificHeader, ProviderSpecificHeaders},
@@ -1551,13 +1552,20 @@ async fn an_env_anthropic_base_gets_the_callers_tool_use_ids_for_a_model_that_is
 #[case::minimax("minimax")]
 #[case::tencent("tencent")]
 #[tokio::test]
-async fn unsigned_thinking_is_replayed_to_an_anthropic_compatible_provider(
+async fn an_anthropic_compatible_provider_gets_its_own_thinking_back_as_it_came(
     call: MessagesCall,
     #[case] provider: &str,
+    #[values(
+        String::new(),
+        "c5".repeat(32),
+        ["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"),
+        MISTRAL_THINKING_SIGNATURE.to_owned()
+    )]
+    signature: String,
 ) {
     let upstream = upstream([message_response()]).await;
     let history = json!([{"role": "assistant", "content": [
-        {"type": "thinking", "thinking": "Read it first.", "signature": ""},
+        {"type": "thinking", "thinking": "Read it first.", "signature": signature},
         {"type": "text", "text": "kept"}
     ]}]);
 

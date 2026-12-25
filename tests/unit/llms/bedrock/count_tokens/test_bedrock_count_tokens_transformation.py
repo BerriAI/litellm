@@ -1,10 +1,13 @@
 import base64
 import json
+import uuid
 from typing import Final
 
 import pytest
+from pydantic import JsonValue
 
 from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import MISTRAL_THINKING_SIGNATURE
 from litellm.llms.bedrock.count_tokens.transformation import (
     DEFAULT_ANTHROPIC_INVOKE_MODEL_MAX_TOKENS,
     BedrockCountTokensConfig,
@@ -358,25 +361,37 @@ def test_count_tokens_request_problem_names_tool_calls_instead_of_asking_for_con
     assert "must have a 'content' field" not in problem
 
 
-_GEMINI_THOUGHT_HISTORY: Final = [
-    {"role": "user", "content": "Pick a number."},
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "thinking", "thinking": "plan", "signature": "EqQBCkYIAxgCIkA_anthropic_signed"},
-            {"type": "text", "text": "Seven."},
-        ],
-    },
-    {"role": "user", "content": "Double it."},
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "thinking", "thinking": "Gemini reasoning", "signature": ""},
-            {"type": "text", "text": "Fourteen."},
-        ],
-    },
-    {"role": "user", "content": "Halve it."},
-]
+def _thought_history(signature: str) -> list[dict[str, JsonValue]]:
+    return [
+        {"role": "user", "content": "Pick a number."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "EqQBCkYIAxgCIkA_anthropic_signed"},
+                {"type": "text", "text": "Seven."},
+            ],
+        },
+        {"role": "user", "content": "Double it."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Gemini reasoning", "signature": signature},
+                {"type": "text", "text": "Fourteen."},
+            ],
+        },
+        {"role": "user", "content": "Halve it."},
+    ]
+
+
+_THOUGHT_SIGNATURES: Final = (
+    pytest.param("", id="unsigned"),
+    pytest.param("c5" * 32, id="minimax-hex-digest"),
+    pytest.param(str(uuid.uuid5(uuid.NAMESPACE_DNS, "deepseek.com")), id="deepseek-uuid"),
+    pytest.param(MISTRAL_THINKING_SIGNATURE, id="mistral-placeholder"),
+)
+
+
+_GEMINI_THOUGHT_HISTORY: Final = _thought_history("")
 
 
 def _counted_invoke_body(request_model: str, messages: list[object], model: str) -> dict[str, object]:
@@ -386,9 +401,10 @@ def _counted_invoke_body(request_model: str, messages: list[object], model: str)
     return json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
 
 
-def test_count_tokens_counts_the_thinking_history_bedrock_invoke_sends():
+@pytest.mark.parametrize("signature", _THOUGHT_SIGNATURES)
+def test_count_tokens_counts_the_thinking_history_bedrock_invoke_sends(signature: str):
     model: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-    messages: Final = _GEMINI_THOUGHT_HISTORY
+    messages: Final = _thought_history(signature)
     sent: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
         model=model,
         messages=messages,
@@ -403,6 +419,7 @@ def test_count_tokens_counts_the_thinking_history_bedrock_invoke_sends():
     counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
 
     assert counted["messages"] == sent["messages"]
+    assert counted["messages"][3]["content"] == [{"type": "text", "text": "Fourteen."}]
     assert counted["messages"] != messages
 
 
@@ -713,10 +730,12 @@ def test_count_tokens_judges_the_deployment_model_and_not_the_alias_the_caller_n
     assert counted["messages"] != _GEMINI_THOUGHT_HISTORY
 
 
-def test_count_tokens_keeps_unsigned_thinking_for_a_model_that_is_not_claude():
+@pytest.mark.parametrize("signature", _THOUGHT_SIGNATURES)
+def test_count_tokens_keeps_every_thought_as_it_came_for_a_model_that_is_not_claude(signature: str):
     model: Final = "us.amazon.nova-2-lite-v1:0"
+    history: Final = _thought_history(signature)
 
-    assert _counted_invoke_body(model, _GEMINI_THOUGHT_HISTORY, model)["messages"] == _GEMINI_THOUGHT_HISTORY
+    assert _counted_invoke_body(model, history, model)["messages"] == history
 
 
 def test_count_tokens_leaves_a_message_that_is_not_an_object_for_bedrock_to_judge():

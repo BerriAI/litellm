@@ -243,14 +243,22 @@ async fn a_recoverable_rejection_is_retried_through_the_host_transport(call: Mes
 #[case::anthropic("https://api.anthropic.com", false)]
 #[case::foundry("https://team.services.ai.azure.com/anthropic", false)]
 #[case::anthropic_compatible_host("https://api.deepseek.com/anthropic", true)]
+#[case::minimax_host("https://api.minimax.io/anthropic", true)]
 #[tokio::test]
-async fn unsigned_thinking_is_sent_only_to_a_host_that_does_not_check_claude_signatures(
+async fn thinking_claude_cannot_verify_is_sent_only_to_a_host_that_does_not_check_claude_signatures(
     call: MessagesCall,
     #[case] api_base: &str,
     #[case] kept: bool,
+    #[values(
+        String::new(),
+        "c5".repeat(32),
+        ["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"),
+        litellm_llms::anthropic::common_utils::MISTRAL_THINKING_SIGNATURE.to_owned()
+    )]
+    signature: String,
 ) {
     let transport = ScriptedTransport::new([Scripted::Complete(message_body())]);
-    let unsigned = json!({"type": "thinking", "thinking": "Gemini's plan", "signature": ""});
+    let unsigned = json!({"type": "thinking", "thinking": "Gemini's plan", "signature": signature});
     let replayed = json!({
         "max_tokens": 4096,
         "thinking": {"type": "enabled", "budget_tokens": 2048},

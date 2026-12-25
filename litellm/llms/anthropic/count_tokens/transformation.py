@@ -40,6 +40,7 @@ from litellm.llms.anthropic.common_utils import (
     json_message_without_provider_specific_fields,
     merge_anthropic_beta_headers,
     strip_unsigned_thinking_from_anthropic_messages,
+    strip_unverifiable_thinking_from_anthropic_messages,
     tools_without_custom_field,
     verifies_claude_thinking_signatures,
 )
@@ -613,7 +614,7 @@ class AnthropicCountTokensConfig:
         """
         options: Final[Mapping[str, JsonValue]] = optional_params or MappingProxyType({})
         replayed_messages: Final[Sequence[Mapping[str, JsonValue]]] = (
-            strip_unsigned_thinking_from_anthropic_messages(messages)
+            strip_unverifiable_thinking_from_anthropic_messages(messages)
             if verifies_claude_thinking_signatures(custom_llm_provider, model, api_base)
             else messages
         )

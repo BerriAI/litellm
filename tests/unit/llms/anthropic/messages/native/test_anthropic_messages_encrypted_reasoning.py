@@ -1,9 +1,12 @@
+import base64
+import uuid
 from collections.abc import Mapping
 from typing import Final
 
 import pytest
 
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    MISTRAL_THINKING_SIGNATURE,
     encrypted_reasoning_signature,
 )
 from litellm.llms.anthropic.messages.native.transformation import (
@@ -18,11 +21,19 @@ from litellm.llms.bedrock_mantle.messages.transformation import BedrockMantleAnt
 from litellm.llms.databricks.messages.transformation import DatabricksAnthropicMessagesConfig
 from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessagesConfig
 from litellm.llms.github_copilot.messages.transformation import GithubCopilotAnthropicMessagesConfig
+from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
 from litellm.llms.openai_like.messages.transformation import OpenAILikeAnthropicMessagesConfig
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation import (
     VertexAIPartnerModelsAnthropicMessagesConfig,
 )
 from litellm.types.router import GenericLiteLLMParams
+
+_CLAUDE_SIGNATURE: Final = base64.b64encode(bytes(range(256)) * 3).decode()
+_OTHER_PROVIDER_SIGNATURES: Final = (
+    pytest.param("c5" * 32, id="minimax-hex-digest"),
+    pytest.param(str(uuid.uuid5(uuid.NAMESPACE_DNS, "deepseek.com")), id="deepseek-uuid"),
+    pytest.param(MISTRAL_THINKING_SIGNATURE, id="mistral-placeholder"),
+)
 
 
 def _transform(messages):
@@ -141,19 +152,26 @@ def test_a_thought_another_provider_served_without_a_signature_never_reaches_cla
     [
         (DeepSeekAnthropicMessagesConfig(), "deepseek-v4-pro", None),
         (DeepSeekAnthropicMessagesConfig(), "claude-sonnet-4-5", None),
+        (MinimaxMessagesConfig(), "MiniMax-M3", None),
         (AnthropicMessagesConfig(), "kimi-k3", None),
         (AnthropicMessagesConfig(), "claude-sonnet-4-5", "https://api.deepseek.com/anthropic"),
+        (AnthropicMessagesConfig(), "claude-sonnet-4-5", "https://api.minimax.io/anthropic"),
         (OpenAILikeAnthropicMessagesConfig(), "kimi-k3", "https://api.moonshot.ai/anthropic"),
         (OpenAILikeAnthropicMessagesConfig(), "claude-sonnet-4-5", "https://api.deepseek.com/anthropic"),
         (BedrockMantleAnthropicMessagesConfig(), "openai.gpt-oss-120b", None),
     ],
 )
-def test_a_backend_that_does_not_verify_claude_signatures_gets_its_unsigned_thoughts_back(
-    config: BaseAnthropicMessagesConfig, model: str, api_base: str | None, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("signature", [pytest.param("", id="unsigned"), *_OTHER_PROVIDER_SIGNATURES])
+def test_a_backend_that_does_not_verify_claude_signatures_gets_its_own_thoughts_back_as_they_came(
+    config: BaseAnthropicMessagesConfig,
+    model: str,
+    api_base: str | None,
+    signature: str,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-    messages: Final = _history_with_a_gemini_thought({"signature": ""})
+    messages: Final = _history_with_a_gemini_thought({"signature": signature})
     request: Final = config.transform_anthropic_messages_request(
         model=model,
         messages=messages,
@@ -183,7 +201,7 @@ def test_a_claude_name_behind_an_env_base_url_on_deepseek_gets_its_unsigned_thou
 _CLAUDE_SIGNED_TURN: Final = {
     "role": "assistant",
     "content": [
-        {"type": "thinking", "thinking": "claude plan", "signature": "EqQBCkYIAxgCIkA_anthropic_signed"},
+        {"type": "thinking", "thinking": "claude plan", "signature": _CLAUDE_SIGNATURE},
         {"type": "text", "text": "Refined."},
     ],
 }
@@ -196,13 +214,18 @@ def _open_model_turn(thinking_block: dict[str, object]) -> dict[str, object]:
 @pytest.mark.parametrize(
     "thinking_block",
     [
-        {"type": "thinking", "thinking": "open model plan", "signature": ""},
-        {"type": "thinking", "thinking": "open model plan", "signature": None},
-        {"type": "thinking", "thinking": "open model plan"},
+        pytest.param({"type": "thinking", "thinking": "open model plan", "signature": ""}, id="empty"),
+        pytest.param({"type": "thinking", "thinking": "open model plan", "signature": None}, id="null"),
+        pytest.param({"type": "thinking", "thinking": "open model plan"}, id="missing"),
+        *(
+            pytest.param({"type": "thinking", "thinking": "open model plan", "signature": param.values[0]}, id=param.id)
+            for param in _OTHER_PROVIDER_SIGNATURES
+        ),
     ],
-    ids=["empty", "null", "missing"],
 )
-def test_unsigned_thinking_from_an_open_model_never_reaches_claude(thinking_block: dict[str, object]) -> None:
+def test_thinking_claude_cannot_verify_never_reaches_claude_while_claude_s_own_stays(
+    thinking_block: dict[str, object],
+) -> None:
     messages: Final = [
         {"role": "user", "content": "Solve it."},
         _open_model_turn(thinking_block),
@@ -247,11 +270,12 @@ def _pending_tool_turn(opening: list[dict[str, object]]) -> list[dict[str, objec
     ]
 
 
-def test_unsigned_thinking_that_opens_the_pending_tool_turn_is_dropped_too() -> None:
+@pytest.mark.parametrize("signature", [pytest.param("", id="unsigned"), *_OTHER_PROVIDER_SIGNATURES])
+def test_thinking_claude_cannot_verify_that_opens_the_pending_tool_turn_is_dropped_too(signature: str) -> None:
     messages: Final = [
         {"role": "user", "content": "Solve it."},
-        _open_model_turn({"type": "thinking", "thinking": "open model plan", "signature": ""}),
-        *_pending_tool_turn([{"type": "thinking", "thinking": "call ls", "signature": ""}]),
+        _open_model_turn({"type": "thinking", "thinking": "open model plan", "signature": signature}),
+        *_pending_tool_turn([{"type": "thinking", "thinking": "call ls", "signature": signature}]),
     ]
 
     sent: Final = _transform(messages)["messages"]

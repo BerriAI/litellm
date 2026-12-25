@@ -45,8 +45,8 @@ use crate::{
         raw_final_turn_opens_with_claude_thinking, requires_native_compaction_beta,
         strip_advisor_blocks, strip_encrypted_reasoning_blocks_restoring_redacted_data,
         strip_invalid_thinking_blocks_from_anthropic_messages_request, strip_raw_advisor_blocks,
-        strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
-        strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
+        strip_raw_encrypted_reasoning_blocks, strip_raw_unverifiable_thinking_blocks,
+        strip_thinking_blocks_from_anthropic_messages_request, strip_unverifiable_thinking_blocks,
         tools_without_strict, without_clear_thinking_edits,
     },
     base_llm::{
@@ -307,7 +307,7 @@ pub fn should_retry_anthropic_messages_on_http_error(
     let lost_leading_thinking_to_the_strip =
         is_anthropic_missing_leading_thinking_error(error_text)
             && request_body.get("thinking").is_some()
-            && (context.caller_final_turn_opens_with_unsigned_thinking
+            && (context.caller_final_turn_opens_with_unverifiable_thinking
                 || (context.thinking_stripped_by_an_earlier_retry
                     && context.caller_final_turn_opens_with_thinking))
             && !raw_final_turn_opens_with_claude_thinking(request_body.get("messages"));
@@ -370,7 +370,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         });
         fields.insert("tools".to_owned(), Value::Array(without_strict.tools));
     }
-    let litellm_removed_the_opener = context.caller_final_turn_opens_with_unsigned_thinking
+    let litellm_removed_the_opener = context.caller_final_turn_opens_with_unverifiable_thinking
         || ((thinking_stripped_by_an_earlier_retry || rejected_thinking)
             && context.caller_final_turn_opens_with_thinking);
     let last_budgeted_retry = context.final_http_error_retry
@@ -489,12 +489,12 @@ pub(crate) fn transform_messages_request(
         strip_raw_encrypted_reasoning_blocks,
     );
     let messages = if (context.claude_base_model || is_claude_model(&request.model))
-        && !context.keeps_unsigned_thinking
+        && !context.keeps_unverifiable_thinking
     {
         map_messages(
             messages,
-            strip_unsigned_thinking_blocks,
-            strip_raw_unsigned_thinking_blocks,
+            strip_unverifiable_thinking_blocks,
+            strip_raw_unverifiable_thinking_blocks,
         )
     } else {
         messages
@@ -957,11 +957,12 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::*;
-    use crate::anthropic::common_utils::ENCRYPTED_REASONING_SIGNATURE_PREFIX;
-    use crate::base_llm::messages::context::SupportedEffortTiers;
-    use crate::base_llm::messages::final_turn::{
-        final_turn_opens_with_thinking, final_turn_opens_with_unsigned_thinking,
+    use crate::anthropic::common_utils::{
+        ENCRYPTED_REASONING_SIGNATURE_PREFIX, MISTRAL_THINKING_SIGNATURE,
+        final_turn_opens_with_unverifiable_thinking,
     };
+    use crate::base_llm::messages::context::SupportedEffortTiers;
+    use crate::base_llm::messages::final_turn::final_turn_opens_with_thinking;
     use litellm_http::request::header_values;
 
     type Env = &'static [(&'static str, &'static str)];
@@ -1866,7 +1867,18 @@ mod tests {
     #[case::empty(json!({"type": "thinking", "thinking": "open model plan", "signature": ""}))]
     #[case::null(json!({"type": "thinking", "thinking": "open model plan", "signature": null}))]
     #[case::missing(json!({"type": "thinking", "thinking": "open model plan"}))]
-    fn unsigned_thinking_never_reaches_claude_even_on_the_pending_tool_turn(
+    #[case::minimax_hex_digest(
+        json!({"type": "thinking", "thinking": "open model plan", "signature": "c5".repeat(32)})
+    )]
+    #[case::deepseek_uuid(json!({
+        "type": "thinking",
+        "thinking": "open model plan",
+        "signature": (["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"))
+    }))]
+    #[case::mistral_placeholder(
+        json!({"type": "thinking", "thinking": "open model plan", "signature": MISTRAL_THINKING_SIGNATURE})
+    )]
+    fn thinking_claude_cannot_verify_never_reaches_claude_even_on_the_pending_tool_turn(
         #[case] unsigned: Value,
         unmapped: MessagesModelCapabilities,
     ) {
@@ -1897,9 +1909,16 @@ mod tests {
     }
 
     #[rstest]
-    fn unsigned_thinking_is_still_replayed_to_an_open_model(unmapped: MessagesModelCapabilities) {
+    #[case::unsigned("")]
+    #[case::minimax_hex_digest(&"c5".repeat(32))]
+    #[case::deepseek_uuid(&["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"))]
+    #[case::mistral_placeholder(MISTRAL_THINKING_SIGNATURE)]
+    fn an_open_model_gets_its_own_thinking_back_as_it_came(
+        #[case] signature: &str,
+        unmapped: MessagesModelCapabilities,
+    ) {
         let messages = tool_turn(Some(
-            json!({"type": "thinking", "thinking": "open model plan", "signature": ""}),
+            json!({"type": "thinking", "thinking": "open model plan", "signature": signature}),
         ));
         assert_eq!(
             transform(
@@ -1959,9 +1978,9 @@ mod tests {
                     drops_unsupported_params: false,
                     global_drop_params: false,
                     claude_base_model: false,
-                    keeps_unsigned_thinking: false,
+                    keeps_unverifiable_thinking: false,
                     caller_final_turn_opens_with_thinking: false,
-                    caller_final_turn_opens_with_unsigned_thinking: false,
+                    caller_final_turn_opens_with_unverifiable_thinking: false,
                     final_http_error_retry: false,
                     thinking_stripped_by_an_earlier_retry: false,
                 }
@@ -2771,8 +2790,8 @@ mod tests {
                     caller_final_turn_opens_with_thinking: final_turn_opens_with_thinking(
                         &caller_messages,
                     ),
-                    caller_final_turn_opens_with_unsigned_thinking:
-                        final_turn_opens_with_unsigned_thinking(&caller_messages),
+                    caller_final_turn_opens_with_unverifiable_thinking:
+                        final_turn_opens_with_unverifiable_thinking(&caller_messages),
                     ..MessagesTransformContext::default()
                 };
                 retry_anthropic_messages_after_http_error(

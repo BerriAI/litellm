@@ -68,6 +68,7 @@ def reasoning_content_from_thinking_blocks(
 
 
 ENCRYPTED_REASONING_SIGNATURE_PREFIX: Final = "litellm_encrypted_reasoning:"
+MISTRAL_THINKING_SIGNATURE: Final = "mistral"
 TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"
 TURN_SETTINGS_END: Final = ";"
 

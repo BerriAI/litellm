@@ -55,6 +55,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     string_field,
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    MISTRAL_THINKING_SIGNATURE,
     is_encrypted_reasoning_block,
     is_unsignable_thinking_block,
     native_redacted_thinking_data,
@@ -268,6 +269,26 @@ def verifies_claude_thinking_signatures(custom_llm_provider: str | None, model: 
         AnthropicModelInfo.resolve_anthropic_api_base(api_base) if custom_llm_provider == "anthropic" else api_base
     )
     return upstream is None or not replays_unsigned_thinking(upstream)
+
+
+_OTHER_PROVIDER_SIGNATURE: Final = re.compile(r"[0-9a-fA-F-]+")
+
+
+def has_other_provider_signature(block: object) -> bool:
+    """
+    A thinking block whose signature another provider minted: MiniMax signs with a hex digest, DeepSeek with a
+    UUID, and LiteLLM's Mistral route with a placeholder. Claude's base64 signatures are never hex digits and
+    dashes alone, so Claude's own blocks never match.
+    """
+    match block:
+        case {"type": "thinking", "signature": str() as signature}:
+            return signature == MISTRAL_THINKING_SIGNATURE or _OTHER_PROVIDER_SIGNATURE.fullmatch(signature) is not None
+        case _:
+            return False
+
+
+def _is_unverifiable_thinking_block(block: object) -> bool:
+    return is_unsignable_thinking_block(block) or has_other_provider_signature(block)
 
 
 _ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode_go"})
@@ -2612,10 +2633,10 @@ def _is_assistant(message: object) -> bool:
     return fields is not None and fields.get("role") == "assistant"
 
 
-def _is_unsigned_thinking_block(block: object) -> bool:
+def _is_unverifiable_thinking_opener(block: object) -> bool:
     match block:
         case {"type": "thinking", "signature": str() as signature} if signature:
-            return False
+            return has_other_provider_signature(block)
         case {"type": "thinking"}:
             return True
         case _:
@@ -2644,7 +2665,7 @@ def final_turn_opens_with_thinking(messages: object) -> bool:
 def lost_the_thinking_that_opened_the_final_turn(
     caller_messages: Sequence[object], sent_messages: object, *, after_a_thinking_strip: bool
 ) -> bool:
-    removed_by_litellm: Final = _final_turn_opens_with(caller_messages, _is_unsigned_thinking_block) or (
+    removed_by_litellm: Final = _final_turn_opens_with(caller_messages, _is_unverifiable_thinking_opener) or (
         after_a_thinking_strip and _final_turn_opens_with(caller_messages, _is_thinking_block)
     )
     return removed_by_litellm and not final_turn_opens_with_thinking(sent_messages)
@@ -2670,7 +2691,7 @@ def messages_with_renamed_tool_use_ids(messages: object) -> Sequence[object] | N
 
 def _object_without_unsignable_thinking(message: object) -> object | None:
     fields: Final = as_str_mapping(message)
-    return message if fields is None else _without_unsignable_thinking(dict(fields))
+    return message if fields is None else _without_thinking_blocks(dict(fields), is_unsignable_thinking_block)
 
 
 def messages_without_unsignable_thinking(messages: object) -> Sequence[object] | None:
@@ -3001,14 +3022,15 @@ def has_clear_thinking_edit(params: Mapping[str, object] | Mapping[object, objec
     return any(_is_clear_thinking_edit(edit) for edit in OBJECT_LIST_ADAPTER.validate_python(raw_edits))
 
 
-def _without_unsignable_thinking(
+def _without_thinking_blocks(
     message: dict[str, object],  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
+    drops: Callable[[object], bool],
 ) -> dict[str, object] | None:  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
     fields: Final = as_str_mapping(message)
     content: Final = as_object_list(fields.get("content")) if fields is not None else None
     if content is None:
         return message
-    kept: Final = [block for block in content if not is_unsignable_thinking_block(block)]
+    kept: Final = [block for block in content if not drops(block)]
     if len(kept) == len(content):
         return message
     return {**message, "content": kept} if kept else None
@@ -3023,34 +3045,50 @@ def strip_unsignable_thinking_blocks_for_claude(
     api_base: str | None = None,
 ) -> list[dict[str, object]]:  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
     """
-    Drop thinking blocks Claude cannot verify (no signature, or another provider's
-    encrypted reasoning) before /v1/messages sends the request to a Claude model on
-    the native or chat adapter route, since Claude answers 400 to them, a pending
-    tool turn included. Other targets (DeepSeek, MiniMax, GLM), and a Claude name
-    served by one of their Anthropic-compatible hosts, need their unsigned reasoning replayed.
+    Drop thinking blocks Claude cannot verify (no signature, another provider's
+    encrypted reasoning, or a signature another provider minted) before /v1/messages
+    sends the request to a Claude model on the native or chat adapter route, since
+    Claude answers 400 to them, a pending tool turn included. Other targets (DeepSeek,
+    MiniMax, GLM), and a Claude name served by one of their Anthropic-compatible hosts,
+    need their own reasoning replayed as it came.
     """
     if not any(
         verifies_claude_thinking_signatures(custom_llm_provider, name, api_base) for name in (model, base_model or "")
     ):
         return messages
-    return [m for m in map(_without_unsignable_thinking, messages) if m is not None]
+    stripped: Final = (_without_thinking_blocks(message, _is_unverifiable_thinking_block) for message in messages)
+    return [message for message in stripped if message is not None]
 
 
-def _json_message_without_unsignable_thinking(message: Mapping[str, JsonValue]) -> Mapping[str, JsonValue] | None:
+def _json_message_without_thinking_blocks(
+    message: Mapping[str, JsonValue], drops: Callable[[object], bool]
+) -> Mapping[str, JsonValue] | None:
     content: Final = message.get("content")
     if not isinstance(content, list):
         return message
-    kept: Final = [block for block in content if not is_unsignable_thinking_block(block)]
+    kept: Final = [block for block in content if not drops(block)]
     if len(kept) == len(content):
         return message
     return {**message, "content": kept} if kept else None
 
 
+def _json_messages_without_thinking_blocks(
+    messages: Sequence[Mapping[str, JsonValue]], drops: Callable[[object], bool]
+) -> list[Mapping[str, JsonValue]]:  # mutable-ok: the count_tokens body sends messages as a JSON list
+    stripped: Final = (_json_message_without_thinking_blocks(message, drops) for message in messages)
+    return [message for message in stripped if message is not None]
+
+
 def strip_unsigned_thinking_from_anthropic_messages(
     messages: Sequence[Mapping[str, JsonValue]],
 ) -> list[Mapping[str, JsonValue]]:  # mutable-ok: the count_tokens body sends messages as a JSON list
-    stripped: Final = (_json_message_without_unsignable_thinking(message) for message in messages)
-    return [message for message in stripped if message is not None]
+    return _json_messages_without_thinking_blocks(messages, is_unsignable_thinking_block)
+
+
+def strip_unverifiable_thinking_from_anthropic_messages(
+    messages: Sequence[Mapping[str, JsonValue]],
+) -> list[Mapping[str, JsonValue]]:  # mutable-ok: the count_tokens body sends messages as a JSON list
+    return _json_messages_without_thinking_blocks(messages, _is_unverifiable_thinking_block)
 
 
 def _json_block_without_provider_specific_fields(block: JsonValue) -> JsonValue:

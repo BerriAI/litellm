@@ -206,9 +206,9 @@ pub struct MessagesTransformContext {
     pub drops_unsupported_params: bool,
     pub global_drop_params: bool,
     pub claude_base_model: bool,
-    pub keeps_unsigned_thinking: bool,
+    pub keeps_unverifiable_thinking: bool,
     pub caller_final_turn_opens_with_thinking: bool,
-    pub caller_final_turn_opens_with_unsigned_thinking: bool,
+    pub caller_final_turn_opens_with_unverifiable_thinking: bool,
     pub final_http_error_retry: bool,
     pub thinking_stripped_by_an_earlier_retry: bool,
 }
@@ -235,9 +235,9 @@ impl MessagesTransformContext {
             drops_unsupported_params: false,
             global_drop_params: false,
             claude_base_model: false,
-            keeps_unsigned_thinking: false,
+            keeps_unverifiable_thinking: false,
             caller_final_turn_opens_with_thinking: false,
-            caller_final_turn_opens_with_unsigned_thinking: false,
+            caller_final_turn_opens_with_unverifiable_thinking: false,
             final_http_error_retry: false,
             thinking_stripped_by_an_earlier_retry: false,
         }

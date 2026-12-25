@@ -31,6 +31,7 @@ use litellm_host::interceptors::{
 };
 use litellm_http::request::without_headers;
 use litellm_inference::context::CallContext;
+use litellm_llms::anthropic::common_utils::final_turn_opens_with_unverifiable_thinking;
 use litellm_llms::anthropic::messages::transformation::is_claude_model;
 use litellm_llms::base_llm::{
     auth::{
@@ -39,7 +40,7 @@ use litellm_llms::base_llm::{
     },
     messages::{
         context::MessagesTransformContext,
-        final_turn::{final_turn_opens_with_thinking, final_turn_opens_with_unsigned_thinking},
+        final_turn::final_turn_opens_with_thinking,
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
     },
@@ -243,7 +244,8 @@ pub(super) async fn provider_call(
     .await?;
     let env_lookup = secret_lookup(secrets, deferred.as_ref());
     let transform_context = MessagesTransformContext {
-        keeps_unsigned_thinking: !config.checks_claude_signatures(api_base.as_deref(), &env_lookup),
+        keeps_unverifiable_thinking: !config
+            .checks_claude_signatures(api_base.as_deref(), &env_lookup),
         ..transform_context
     };
 
@@ -266,9 +268,8 @@ pub(super) async fn provider_call(
         .map(|fallback_context| (trimmed.clone(), fallback_context));
     let transform_context = MessagesTransformContext {
         caller_final_turn_opens_with_thinking: final_turn_opens_with_thinking(&trimmed.messages),
-        caller_final_turn_opens_with_unsigned_thinking: final_turn_opens_with_unsigned_thinking(
-            &trimmed.messages,
-        ),
+        caller_final_turn_opens_with_unverifiable_thinking:
+            final_turn_opens_with_unverifiable_thinking(&trimmed.messages),
         ..transform_context
     };
     let transformed = transform.transform_request(

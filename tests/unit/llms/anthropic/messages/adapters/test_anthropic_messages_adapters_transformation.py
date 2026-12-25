@@ -3,6 +3,7 @@ import functools
 import json
 import logging
 import re
+import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from types import MappingProxyType
@@ -27,6 +28,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    MISTRAL_THINKING_SIGNATURE,
     encrypted_reasoning_signature,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
@@ -7242,31 +7244,40 @@ async def test_streamed_reasoning_summaries_stay_with_their_own_encrypted_item(
     ]
 
 
-_TOOL_LOOP_FROM_AN_OPEN_MODEL: Final = [
-    {"role": "user", "content": "Solve it."},
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "thinking", "thinking": "open model plan", "signature": ""},
-            {"type": "text", "text": "Draft."},
-        ],
-    },
-    {"role": "user", "content": "List the files."},
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "thinking", "thinking": "call ls", "signature": ""},
-            {"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}},
-        ],
-    },
-    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt"}]},
-]
+_OPEN_MODEL_SIGNATURES: Final = (
+    pytest.param("", id="unsigned"),
+    pytest.param("c5" * 32, id="minimax-hex-digest"),
+    pytest.param(str(uuid.uuid5(uuid.NAMESPACE_DNS, "deepseek.com")), id="deepseek-uuid"),
+    pytest.param(MISTRAL_THINKING_SIGNATURE, id="mistral-placeholder"),
+)
 
 
-def _sent_assistant_turns(model: str, deployment: Mapping[str, object]) -> list[dict[str, object]]:
+def _tool_loop_from_an_open_model(signature: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Solve it."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "open model plan", "signature": signature},
+                {"type": "text", "text": "Draft."},
+            ],
+        },
+        {"role": "user", "content": "List the files."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "call ls", "signature": signature},
+                {"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt"}]},
+    ]
+
+
+def _sent_assistant_turns(model: str, deployment: Mapping[str, object], signature: str) -> list[dict[str, object]]:
     completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
         max_tokens=1024,
-        messages=_TOOL_LOOP_FROM_AN_OPEN_MODEL,
+        messages=_tool_loop_from_an_open_model(signature),
         model=model,
         thinking={"type": "enabled", "budget_tokens": 1024},
         extra_kwargs=deployment,
@@ -7294,18 +7305,20 @@ def _sent_assistant_turns(model: str, deployment: Mapping[str, object]) -> list[
         ),
     ],
 )
-def test_unsigned_thinking_never_reaches_claude_through_the_chat_adapter(
-    model: str, deployment: Mapping[str, object]
+@pytest.mark.parametrize("signature", _OPEN_MODEL_SIGNATURES)
+def test_thinking_claude_cannot_verify_never_reaches_claude_through_the_chat_adapter(
+    model: str, deployment: Mapping[str, object], signature: str
 ) -> None:
-    turns: Final = _sent_assistant_turns(model, deployment)
+    turns: Final = _sent_assistant_turns(model, deployment, signature)
 
     assert [turn.get("thinking_blocks") for turn in turns] == [None, None]
     assert [turn.get("reasoning_content") for turn in turns] == [None, None]
     assert turns[1]["tool_calls"][0]["id"] == "toolu_1"
 
 
-def test_unsigned_thinking_is_still_replayed_to_an_open_model_through_the_chat_adapter() -> None:
-    turns: Final = _sent_assistant_turns("deepseek/deepseek-v4-pro", {"custom_llm_provider": "deepseek"})
+@pytest.mark.parametrize("signature", _OPEN_MODEL_SIGNATURES)
+def test_an_open_model_s_own_thinking_is_still_replayed_to_it_through_the_chat_adapter(signature: str) -> None:
+    turns: Final = _sent_assistant_turns("deepseek/deepseek-v4-pro", {"custom_llm_provider": "deepseek"}, signature)
 
     assert [turn.get("reasoning_content") for turn in turns] == ["open model plan", "call ls"]
 

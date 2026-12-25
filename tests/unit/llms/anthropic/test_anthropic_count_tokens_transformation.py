@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import uuid
 from base64 import b64encode
 from collections.abc import Mapping
 from copy import deepcopy
@@ -16,6 +17,7 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm.constants import ANTHROPIC_TOKEN_COUNTING_BETA_VERSION
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import MISTRAL_THINKING_SIGNATURE
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo, count_tokens_feature_betas
 from litellm.llms.anthropic.count_tokens.handler import AnthropicCountTokensHandler
@@ -525,25 +527,37 @@ def test_count_drops_a_leading_system_message_without_text() -> None:
     assert result == {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "hi"}]}
 
 
-_GEMINI_THOUGHT_HISTORY: Final[list[dict[str, JsonValue]]] = [
-    {"role": "user", "content": "Pick a number."},
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "thinking", "thinking": "plan", "signature": "EqQBCkYIAxgCIkA_anthropic_signed"},
-            {"type": "text", "text": "Seven."},
-        ],
-    },
-    {"role": "user", "content": "Double it."},
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "thinking", "thinking": "Gemini reasoning", "signature": ""},
-            {"type": "text", "text": "Fourteen."},
-        ],
-    },
-    {"role": "user", "content": "Halve it."},
-]
+def _thought_history(signature: str) -> list[dict[str, JsonValue]]:
+    return [
+        {"role": "user", "content": "Pick a number."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "EqQBCkYIAxgCIkA_anthropic_signed"},
+                {"type": "text", "text": "Seven."},
+            ],
+        },
+        {"role": "user", "content": "Double it."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Gemini reasoning", "signature": signature},
+                {"type": "text", "text": "Fourteen."},
+            ],
+        },
+        {"role": "user", "content": "Halve it."},
+    ]
+
+
+_THOUGHT_SIGNATURES: Final = (
+    pytest.param("", id="unsigned"),
+    pytest.param("c5" * 32, id="minimax-hex-digest"),
+    pytest.param(str(uuid.uuid5(uuid.NAMESPACE_DNS, "deepseek.com")), id="deepseek-uuid"),
+    pytest.param(MISTRAL_THINKING_SIGNATURE, id="mistral-placeholder"),
+)
+
+
+_GEMINI_THOUGHT_HISTORY: Final = _thought_history("")
 
 
 @pytest.mark.parametrize(
@@ -554,10 +568,11 @@ _GEMINI_THOUGHT_HISTORY: Final[list[dict[str, JsonValue]]] = [
     ),
 )
 @pytest.mark.parametrize("model", ("claude-opus-5-5", "kimi-k3"))
+@pytest.mark.parametrize("signature", _THOUGHT_SIGNATURES)
 def test_count_sends_the_thinking_history_messages_sends(
-    count_config: AnthropicCountTokensConfig, messages_config: AnthropicMessagesConfig, model: str
+    count_config: AnthropicCountTokensConfig, messages_config: AnthropicMessagesConfig, model: str, signature: str
 ) -> None:
-    messages: Final = _GEMINI_THOUGHT_HISTORY
+    messages: Final = _thought_history(signature)
 
     counted: Final = count_config.transform_request_to_count_tokens(model=model, messages=messages)
     sent: Final = messages_config.transform_anthropic_messages_request(
@@ -579,25 +594,28 @@ def test_count_sends_the_thinking_history_messages_sends(
         ("https://api.anthropic.com", False),
         ("https://llm-gateway.example.com/anthropic", False),
         ("https://api.deepseek.com/anthropic", True),
+        ("https://api.minimax.io/anthropic", True),
         ("https://api.z.ai/api/anthropic", True),
     ),
 )
-async def test_handler_sends_an_unsigned_thought_only_to_a_host_that_needs_it_back(
-    api_base: str, kept: bool, httpx_transport_clients
+@pytest.mark.parametrize("signature", _THOUGHT_SIGNATURES)
+async def test_handler_sends_another_provider_s_thought_only_to_a_host_that_needs_it_back(
+    api_base: str, kept: bool, signature: str, httpx_transport_clients
 ):
+    history: Final = _thought_history(signature)
     with respx.mock:
         route = respx.post(f"{api_base}/v1/messages/count_tokens").mock(
             return_value=httpx.Response(200, json={"input_tokens": 21})
         )
         await AnthropicCountTokensHandler().handle_count_tokens_request(
             model="claude-sonnet-4-5",
-            messages=_GEMINI_THOUGHT_HISTORY,
+            messages=history,
             auth_header={"x-api-key": "sk-ant-api03-test-key"},
             api_base=api_base,
         )
 
     sent: Final = TypeAdapter(dict[str, JsonValue]).validate_json(route.calls.last.request.content)
-    assert (sent["messages"] == _GEMINI_THOUGHT_HISTORY) is kept
+    assert (sent["messages"] == history) is kept
 
 
 _GEMINI_TOOL_TURN: Final[list[dict[str, JsonValue]]] = [
