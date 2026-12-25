@@ -1384,6 +1384,7 @@ def test_img_url_token_counter(img_url, monkeypatch):
 
         class _FakeResponse:
             headers = {"Content-Length": str(len(_tiny_png))}
+            is_success = True
 
             def read(self):
                 return _tiny_png

@@ -169,7 +169,7 @@ def itpm_counts_input_media(counts: bool) -> Generator[None]:
         _itpm_counts_input_media.reset(token)
 
 
-ITPM_INPUT_FIELDS: Final = ("messages", "prompt", "input")
+ITPM_INPUT_FIELDS: Final = ("prompt", "input", "messages")
 _itpm_input_fields: Final[contextvars.ContextVar[tuple[str, ...]]] = contextvars.ContextVar(
     "itpm_input_fields", default=ITPM_INPUT_FIELDS
 )
@@ -292,20 +292,15 @@ def _estimate_input_tokens(
 ) -> int:
     if not request_kwargs:
         return 0
-    fields: Final = _itpm_input_fields.get()
-    messages: Final = request_kwargs.get("messages") if "messages" in fields else None
-    messages_tokens: Final = (
-        0
-        if messages is None
-        else _best_effort_tokens(
-            partial(token_counter, model=model, messages=messages),
-            partial(token_counter, model=model, messages=messages, use_default_image_token_count=True),
-        )
-    )
-    return messages_tokens + sum(
-        _request_input_tokens(request_kwargs.get(key), request_kwargs, deployment, model)
-        for key in ("prompt", "input")
-        if key in fields
+    counted: Final = next((field for field in _itpm_input_fields.get() if request_kwargs.get(field)), None)
+    if counted is None:
+        return 0
+    if counted != "messages":
+        return _request_input_tokens(request_kwargs.get(counted), request_kwargs, deployment, model)
+    messages: Final = request_kwargs.get("messages")
+    return _best_effort_tokens(
+        partial(token_counter, model=model, messages=messages),
+        partial(token_counter, model=model, messages=messages, use_default_image_token_count=True),
     )
 
 

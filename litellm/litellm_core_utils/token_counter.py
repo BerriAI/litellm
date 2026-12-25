@@ -288,8 +288,15 @@ def get_image_dimensions(
     return _image_dimensions_from_bytes(base64.b64decode(payload if separator else data))
 
 
+@dataclass(frozen=True, slots=True)
+class _ImageSize:
+    dimensions: tuple[int, int]
+    read_from_image: bool
+
+
+_SIZED_IMAGE_TYPES: Final = frozenset({"png", "gif", "jpeg", "webp"})
 _image_sizes_this_call: Final[  # mutable-ok: call-scoped
-    contextvars.ContextVar[dict[str, Future[tuple[int, int]]] | None]
+    contextvars.ContextVar[dict[str, Future[_ImageSize]] | None]
 ] = contextvars.ContextVar("image_sizes_this_call", default=None)
 
 
@@ -307,32 +314,37 @@ def forget_failed_image_sizes() -> None:
     sizes: Final = _image_sizes_this_call.get()
     if sizes is None:
         return
-    for url in tuple(url for url, sizing in sizes.items() if _failed(sizing)):
+    for url in tuple(url for url, sizing in sizes.items() if _not_read_from_an_image(sizing)):
         del sizes[url]
 
 
-def _failed(sizing: Future[tuple[int, int]]) -> bool:
-    return sizing.done() and sizing.exception() is not None
+def _not_read_from_an_image(sizing: Future[_ImageSize]) -> bool:
+    return sizing.done() and (sizing.exception() is not None or not sizing.result().read_from_image)
 
 
 def _url_image_dimensions(url: str) -> tuple[int, int]:
     sizes: Final = _image_sizes_this_call.get()
     if sizes is None:
-        return _image_dimensions_from_bytes(_downloaded_image(url))
-    claim: Final[Future[tuple[int, int]]] = Future()
+        return _downloaded_image_size(url).dimensions
+    claim: Final[Future[_ImageSize]] = Future()
     sizing: Final = sizes.setdefault(url, claim)
     if sizing is not claim:
-        return sizing.result()
+        return sizing.result().dimensions
     try:
-        dimensions: Final = _image_dimensions_from_bytes(_downloaded_image(url))
+        size: Final = _downloaded_image_size(url)
     except BaseException as error:
         claim.set_exception(error)
         raise
-    claim.set_result(dimensions)
-    return dimensions
+    claim.set_result(size)
+    return size.dimensions
 
 
-def _downloaded_image(url: str) -> bytes:
+def _downloaded_image_size(url: str) -> _ImageSize:
+    body, answered_ok = _downloaded_image(url)
+    return _ImageSize(_image_dimensions_from_bytes(body), answered_ok and get_image_type(body) in _SIZED_IMAGE_TYPES)
+
+
+def _downloaded_image(url: str) -> tuple[bytes, bool]:
     max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
     try:
         response: Final[httpx.Response] = safe_get(get_httpx_client(), url)
@@ -342,7 +354,7 @@ def _downloaded_image(url: str) -> bytes:
         raise ValueError(f"Could not fetch the image URL to read its dimensions: {error}") from error
     if body is None or len(body) > max_bytes:
         raise ValueError(f"Image URL is larger than the {MAX_IMAGE_URL_DOWNLOAD_SIZE_MB} MB download limit")
-    return body
+    return body, response.is_success
 
 
 def _image_dimensions_from_bytes(img_data: bytes) -> tuple[int, int]:

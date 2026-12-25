@@ -299,7 +299,7 @@ class Plan:
 
     @property
     def itpm_input_fields(self) -> tuple[str, ...]:
-        """The request fields the endpoint sends its provider, which the deployment itpm estimate counts."""
+        """The request fields the endpoint sends its provider, in the order the deployment itpm estimate tries them."""
         if self.kind == "chat" or self.handler == "anthropic_messages":
             return ("messages",)
         if self.kind == "text":

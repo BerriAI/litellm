@@ -5,6 +5,7 @@ Tests for separate ITPM/OTPM deployment rate limits (enforce_model_rate_limits).
 import asyncio
 import base64
 import contextvars
+import io
 import random
 import threading
 import time
@@ -47,6 +48,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     io_token_reconcile_success,
     io_token_refund_failure,
     itpm_counts_input_media,
+    itpm_counts_only,
     refund_stale_reservation_before_retry,
     set_io_token_rate_limit_request_kwargs,
 )
@@ -2060,19 +2062,22 @@ async def test_each_chunk_of_a_contextualized_embedding_counts_toward_itpm() -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "request_fields",
+    ("sent_field", "request_fields"),
     [
-        {"messages": [{"role": "user", "content": "word " * 400}], "input": ["hi"]},
-        {"messages": [{"role": "user", "content": "word " * 400}], "input": "hi"},
-        {"messages": [{"role": "user", "content": "word " * 400}], "prompt": ["hi"]},
-        {"input": "word " * 400, "messages": []},
-        {"input": "word " * 400, "prompt": "hi"},
-        {"prompt": "word " * 400, "input": "hi"},
+        ("messages", {"messages": [{"role": "user", "content": "word " * 400}], "input": ["hi"]}),
+        ("messages", {"messages": [{"role": "user", "content": "word " * 400}], "input": "hi"}),
+        ("messages", {"messages": [{"role": "user", "content": "word " * 400}], "prompt": ["hi"]}),
+        ("input", {"input": "word " * 400, "messages": []}),
+        ("input", {"input": "word " * 400, "prompt": "hi"}),
+        ("prompt", {"prompt": "word " * 400, "input": "hi"}),
     ],
     ids=["messages_and_inputs", "messages_and_input", "messages_and_prompts", "input_and_messages", "input_and_prompt", "prompt_and_input"],
 )
-async def test_a_request_counts_every_input_field_it_carries_toward_itpm(request_fields: Mapping[str, object]) -> None:
-    await _itpm_350_refusal(_memory_usage(), request_fields, opens_responses_socket=False)
+async def test_a_request_counts_the_field_its_endpoint_sends_toward_itpm_beside_a_stray_one(
+    sent_field: str, request_fields: Mapping[str, object]
+) -> None:
+    with itpm_counts_only((sent_field,)):
+        await _itpm_350_refusal(_memory_usage(), request_fields, opens_responses_socket=False)
 
 
 @pytest.mark.asyncio
@@ -3080,8 +3085,13 @@ async def test_an_image_that_cannot_be_downloaded_is_fetched_once_however_many_m
     assert image.call_count == 1
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_answer",
+    [httpx.ConnectError("first fetch dropped"), httpx.Response(503, text="busy")],
+    ids=["dropped", "503"],
+)
 async def test_a_fallback_sizes_an_image_again_after_the_primary_could_not_download_it(
-    monkeypatch: pytest.MonkeyPatch,
+    first_answer: Exception | httpx.Response, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
     url: Final = f"https://images.example.com/{uuid4().hex}.png"
@@ -3112,7 +3122,7 @@ async def test_a_fallback_sizes_an_image_again_after_the_primary_could_not_downl
 
     with respx.mock(assert_all_called=True) as mock:
         image: Final = mock.get(url).mock(
-            side_effect=[httpx.ConnectError("first fetch dropped"), httpx.Response(200, content=image_bytes)]
+            side_effect=[first_answer, httpx.Response(200, content=image_bytes)]
         )
         with pytest.raises(litellm.InternalServerError, match=r"Fallback to tight also failed: .*ITPM limit=600"):
             await router.acompletion(model="primary", messages=messages)
@@ -3154,6 +3164,41 @@ async def test_a_request_is_not_charged_for_a_field_the_provider_never_receives(
     text: Final = await call(router, {field: _INPUT_PAST_40_TOKENS * 20})
 
     assert text == "hi"
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_is_charged_for_its_prompt_and_not_a_stray_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://transcriber.local/v1"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "transcriber",
+                "litellm_params": {
+                    "model": "openai/whisper-1",
+                    "api_key": "<API_KEY>",
+                    "api_base": api_base,
+                    "itpm": 100,
+                },
+                "model_info": {"id": uuid4().hex},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(f"{api_base}/audio/transcriptions").respond(200, json={"text": "hello"})
+        answer: Final = await router.atranscription(
+            model="transcriber",
+            file=("speech.wav", io.BytesIO(b"offline audio"), "audio/wav"),
+            prompt="hi",
+            input=_INPUT_PAST_40_TOKENS * 20,
+        )
+
+    assert answer.text == "hello"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call", [_aembedding, _embedding], ids=lambda call: call.__name__)
