@@ -15,7 +15,7 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel
 
@@ -319,7 +319,7 @@ class McpClient:
         Each read opens a new session against the upstream, so one read can report
         a live server unhealthy when that single handshake fails.
         """
-        deadline = time.monotonic() + self.proxy.poll_timeout
+        deadline: Final = time.monotonic() + self.proxy.poll_timeout
         while True:
             result = self.server_health(key, server_ids)
             if isinstance(result, Success):
