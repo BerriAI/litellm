@@ -1,4 +1,5 @@
 import json
+import time
 import traceback
 from collections.abc import Mapping
 from datetime import datetime
@@ -1203,7 +1204,7 @@ def _ranked_hits(kinds: str, teams: str) -> list[dict[str, object]]:
             "content": {"type": "IMAGE", "byteContent": "data:image/jpeg;base64,/9j/"}
             if kind in "Iu"
             else {"type": "TEXT", "text": f"text at rank {rank}"},
-            "metadata": {"team": team} | ({} if kind == "u" else {MODALITY_KEY: "IMAGE" if kind == "I" else "TEXT"}),
+            "metadata": {"team": team} | ({} if kind == "u" else {MODALITY_KEY: "TEXT" if kind == "T" else "IMAGE"}),
             "score": 1 - rank / 1000,
         }
         for rank, (kind, team) in enumerate(zip(kinds, teams or "a" * len(kinds), strict=True))
@@ -1219,16 +1220,26 @@ def _matches(hit: dict[str, object], aws_filter: dict[str, object]) -> bool:
 
 class _MultimodalKnowledgeBase:
     def __init__(
-        self, kinds: str, teams: str = "", failing_filters: bool = False, follow_up_kinds: str = ""
+        self,
+        kinds: str,
+        teams: str = "",
+        failing_filters: bool = False,
+        follow_up_kinds: str = "",
+        first_answer_seconds: float = 0,
     ) -> None:
         self.hits: Final = _ranked_hits(kinds, teams)
         self.follow_up_hits: Final = _ranked_hits(follow_up_kinds, "") if follow_up_kinds else None
         self.failing_filters: Final = failing_filters
+        self.first_answer_seconds: Final = first_answer_seconds
         self.searches: Final[list[dict[str, object]]] = []
+        self.read_timeouts: Final[list[object]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         search: Final = json.loads(request.read()).get("retrievalConfiguration", {}).get("vectorSearchConfiguration", {})
         self.searches.append(search)
+        self.read_timeouts.append(request.extensions.get("timeout", {}).get("read"))
+        if len(self.searches) == 1:
+            time.sleep(self.first_answer_seconds)
         aws_filter: Final = search.get("filter")
         if aws_filter is not None and self.failing_filters:
             return httpx.Response(400, json={"message": "filter rejected"})
@@ -1321,6 +1332,7 @@ async def test_text_search_follow_up_keeps_the_callers_own_filter(asynchronous: 
         ("IIITT", {"max_num_results": 2, "query": "", "query_image": QUERY_IMAGE}, ["image", "image"]),
         ("TTI", {"max_num_results": 5}, ["text at rank 0", "text at rank 1"]),
         ("uuuTT", {"max_num_results": 2}, []),
+        ("cIITT", {"max_num_results": 2}, ["text at rank 0"]),
         ("IIITT", {"max_num_results": 2.5}, []),
         (
             "ITTT",
@@ -1385,3 +1397,26 @@ async def test_text_search_follow_up_logs_the_request_the_caller_sent(asynchrono
     logged: Final = logging_obj.model_call_details["additional_args"]["complete_input_dict"]
     logged_search: Final = (json.loads(logged) if isinstance(logged, str) else logged)["retrievalConfiguration"]
     assert logged_search == {"vectorSearchConfiguration": {"numberOfResults": 2}}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_text_search_follow_up_only_gets_the_time_left_of_the_callers_timeout(asynchronous: bool) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IIITT", first_answer_seconds=0.3)
+
+    hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2, timeout=5)
+
+    assert hits == ["text at rank 3", "text at rank 4"]
+    assert knowledge_base.read_timeouts[0] == 5
+    assert knowledge_base.read_timeouts[1] <= 4.7
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_text_search_sends_no_follow_up_once_the_callers_timeout_is_spent(asynchronous: bool) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IIITT", first_answer_seconds=0.3)
+
+    hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2, timeout=0.2)
+
+    assert hits == []
+    assert len(knowledge_base.searches) == 1

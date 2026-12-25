@@ -198,6 +198,20 @@ def _modality(hit: BedrockKBRetrievalResult) -> object:
     return (hit.get("metadata") or {}).get(_MODALITY_KEY)
 
 
+def _is_text_hit(hit: BedrockKBRetrievalResult) -> bool:
+    return _result_content(hit.get("content"), hit.get("metadata") or {}, False) is not None
+
+
+def _text_filter_finds_every_text_hit(hits: tuple[BedrockKBRetrievalResult, ...]) -> bool:
+    kept: Final = tuple(_modality(hit) for hit in hits if _is_text_hit(hit))
+    dropped: Final = tuple(_modality(hit) for hit in hits if not _is_text_hit(hit))
+    return (
+        bool(dropped)
+        and all(modality == "TEXT" for modality in kept)
+        and all(isinstance(modality, str) and modality != "TEXT" for modality in dropped)
+    )
+
+
 def _text_hits_filter(sent_filter: object) -> Mapping[str, object]:
     text_only: Final[Mapping[str, object]] = {"equals": {"key": _MODALITY_KEY, "value": "TEXT"}}
     return text_only if sent_filter is None else {"andAll": [sent_filter, text_only]}
@@ -626,12 +640,7 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         wanted: Final = len(hits) if requested is None else requested
         if len(page.get("data") or []) >= wanted or len(hits) < wanted:
             return None
-        dropped: Final = frozenset(
-            _modality(hit)
-            for hit in hits
-            if _result_content(hit.get("content"), hit.get("metadata") or {}, False) is None
-        )
-        if not dropped or not all(isinstance(modality, str) and modality != "TEXT" for modality in dropped):
+        if not _text_filter_finds_every_text_hit(hits):
             return None
         return SearchAgain(
             params={**sent, "max_num_results": wanted, "filters": dict(_text_hits_filter(sent_search.get("filter")))},
