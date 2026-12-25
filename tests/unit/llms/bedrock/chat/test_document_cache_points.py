@@ -57,6 +57,10 @@ def _block_kinds(body: RequestObject) -> list[list[str]]:
     return [[next(iter(block)) for block in message["content"]] for message in body["messages"]]
 
 
+def _cache_point_ttls(body: RequestObject) -> list[str | None]:
+    return [block["cachePoint"].get("ttl") for block in body["messages"][0]["content"] if "cachePoint" in block]
+
+
 def _completion_body(
     respx_mock: respx.MockRouter, messages: Sequence[Mapping[str, object]], model: str = _CLAUDE
 ) -> RequestObject:
@@ -142,7 +146,10 @@ _CLAUDE_CASES: Final = [
 
 @pytest.mark.parametrize(("messages", "expected_kinds"), _CLAUDE_CASES)
 def test_completion_sends_claude_only_cache_points_bedrock_accepts(
-    messages: Sequence[Mapping[str, object]], expected_kinds: list[list[str]], respx_mock: respx.MockRouter, local_model_cost_map: None
+    messages: Sequence[Mapping[str, object]],
+    expected_kinds: list[list[str]],
+    respx_mock: respx.MockRouter,
+    local_model_cost_map: None,
 ) -> None:
     body: Final = _completion_body(respx_mock, messages)
 
@@ -152,7 +159,10 @@ def test_completion_sends_claude_only_cache_points_bedrock_accepts(
 @pytest.mark.parametrize(("messages", "expected_kinds"), _CLAUDE_CASES)
 @pytest.mark.asyncio
 async def test_acompletion_sends_claude_only_cache_points_bedrock_accepts(
-    messages: Sequence[Mapping[str, object]], expected_kinds: list[list[str]], respx_mock: respx.MockRouter, local_model_cost_map: None
+    messages: Sequence[Mapping[str, object]],
+    expected_kinds: list[list[str]],
+    respx_mock: respx.MockRouter,
+    local_model_cost_map: None,
 ) -> None:
     body: Final = await _acompletion_body(respx_mock, messages)
 
@@ -167,7 +177,10 @@ async def test_acompletion_sends_claude_only_cache_points_bedrock_accepts(
     ],
 )
 def test_completion_sends_nova_cache_points_where_the_client_put_them(
-    content: Sequence[Mapping[str, object]], expected_kinds: list[list[str]], respx_mock: respx.MockRouter, local_model_cost_map: None
+    content: Sequence[Mapping[str, object]],
+    expected_kinds: list[list[str]],
+    respx_mock: respx.MockRouter,
+    local_model_cost_map: None,
 ) -> None:
     body: Final = _completion_body(respx_mock, [{"role": "user", "content": content}], model=_NOVA)
 
@@ -179,9 +192,8 @@ _FLAG: Final = "bedrock_supports_converse_cache_point_after_non_pdf_document"
 
 
 def _routed_body(respx_mock: respx.MockRouter, model: str, model_info: Mapping[str, object]) -> RequestObject:
-    route: Final = respx_mock.post(_converse_url(model.removeprefix("nova/").replace(":", "%3A").replace("/", "%2F"))).mock(
-        return_value=httpx.Response(200, json=_REPLY)
-    )
+    url: Final = _converse_url(model.removeprefix("nova/").replace(":", "%3A").replace("/", "%2F"))
+    route: Final = respx_mock.post(url).mock(return_value=httpx.Response(200, json=_REPLY))
     router: Final = litellm.Router(
         model_list=[
             {
@@ -227,7 +239,22 @@ def test_a_refused_hour_long_cache_point_never_lands_after_a_kept_five_minute_on
     body: Final = _completion_body(respx_mock, [{"role": "user", "content": content}])
 
     assert _block_kinds(body) == [["document", "text", "cachePoint", "text"]]
-    assert [block["cachePoint"].get("ttl") for block in body["messages"][0]["content"] if "cachePoint" in block] == ["5m"]
+    assert _cache_point_ttls(body) == ["5m"]
+
+
+def test_the_first_refused_cache_point_keeps_its_ttl_when_several_move_to_the_message_end(
+    respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    content: Final = [
+        _marked(_file("text/plain", marked=False), ttl="1h"),
+        _marked(_file("text/csv", marked=False), ttl="5m"),
+        _QUESTION,
+    ]
+
+    body: Final = _completion_body(respx_mock, [{"role": "user", "content": content}])
+
+    assert _block_kinds(body) == [["document", "document", "text", "cachePoint"]]
+    assert _cache_point_ttls(body) == ["1h"]
 
 
 _UNMAPPED_CLAUDE: Final = "anthropic.claude-unmapped-test-v1:0"
@@ -282,9 +309,8 @@ def test_a_model_outside_claude_keeps_its_cache_point_where_the_client_put_it(
 def test_a_claude_deployment_named_with_a_region_path_moves_a_refused_cache_point(
     model: str, respx_mock: respx.MockRouter, local_model_cost_map: None
 ) -> None:
-    route: Final = respx_mock.post(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/converse").mock(
-        return_value=httpx.Response(200, json=_REPLY)
-    )
+    converse: Final = r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/converse"
+    route: Final = respx_mock.post(url__regex=converse).mock(return_value=httpx.Response(200, json=_REPLY))
 
     litellm.completion(
         model=model,
@@ -347,7 +373,9 @@ def test_a_refused_cache_point_moves_to_an_answer_that_ends_in_a_tool_call(
             {"role": "tool", "tool_call_id": "call_lookup", "content": "found"},
             {"role": "user", "content": [_QUESTION, _file("text/plain")]},
         ],
-        tools=[{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}],
+        tools=[
+            {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}
+        ],
         client=HTTPHandler(),
         **_CREDENTIALS,
     )
@@ -383,7 +411,10 @@ def test_a_nested_cost_map_flag_on_a_nova_row_decides(
     respx_mock: respx.MockRouter, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     row: Final = litellm.model_cost[_NOVA]
-    nested: Final = {**(row.get("bedrock_provider_config") or {}), "supports_converse_cache_point_after_non_pdf_document": False}
+    nested: Final = {
+        **(row.get("bedrock_provider_config") or {}),
+        "supports_converse_cache_point_after_non_pdf_document": False,
+    }
     monkeypatch.setitem(row, "bedrock_provider_config", nested)
 
     body: Final = _completion_body(respx_mock, [{"role": "user", "content": [_QUESTION, _file("text/plain")]}], _NOVA)
