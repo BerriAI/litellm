@@ -2509,7 +2509,8 @@ def _responses_ws_frame_guard(
     its body. during_call runs before the frame is forwarded, since a forwarded frame cannot be recalled, and like HTTP,
     which sends the model call beside during_call, the frame carries the pre_call output and not during_call rewrites.
     A frame that names its own end user on a socket opened without one is admitted and billed as that end user, the
-    way HTTP reads ``user`` from each body, and one that names the socket's own end user gets that end user's checks."""
+    way HTTP reads ``user`` from each body, and every turn on a socket opened with an end user gets that end user's
+    checks, as each HTTP request does."""
     metadata_key: Final = get_metadata_variable_name_from_kwargs(admitted)
     admitted_bucket: Final = admitted.get(metadata_key)
     bucket: Final = {
@@ -2584,18 +2585,16 @@ def _responses_ws_frame_guard(
                 is_streaming=True,
             )
 
-        frame_end_user: Final = None if turn_end_user_auth is None else _frame_end_user_id(selection_sources)
-        admits_frame_end_user: Final = frame_end_user is not None and (
-            frames_name_end_user or frame_end_user == user_api_key_dict.end_user_id
-        )
+        frame_end_user: Final = _frame_end_user_id(selection_sources) if frames_name_end_user else None
+        turn_end_user: Final = frame_end_user or user_api_key_dict.end_user_id
         try:
             turn_auth: Final = (
-                await turn_end_user_auth(rejected_frame_auth, frame_end_user, model)
-                if turn_end_user_auth is not None and frame_end_user is not None and admits_frame_end_user
-                else rejected_frame_auth
+                rejected_frame_auth
+                if turn_end_user_auth is None or turn_end_user is None
+                else await turn_end_user_auth(rejected_frame_auth, turn_end_user, model)
             )
         except Exception as e:
-            refused_as: Final = rejected_frame_auth.model_copy(update={"end_user_id": frame_end_user})
+            refused_as: Final = rejected_frame_auth.model_copy(update={"end_user_id": turn_end_user})
             raise await rejection(
                 e, failure_row(turn_request({**bucket, **_turn_end_user_fields(refused_as)}), started_at), refused_as
             ) from e
@@ -2675,19 +2674,6 @@ def _turn_end_user_fields(turn_auth: UserAPIKeyAuth) -> Mapping[str, object]:
     )
 
 
-_END_USER_TOKEN_FIELDS: Final = MappingProxyType(
-    {
-        "end_user_max_budget": None,
-        "end_user_model_max_budget": None,
-        "end_user_tpm_limit": None,
-        "end_user_rpm_limit": None,
-        "end_user_tpd_limit": None,
-        "end_user_model_tpm_limit": None,
-        "end_user_model_rpm_limit": None,
-    }
-)
-
-
 def _frames_may_name_end_user(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
     """Frames name the turn's end user only on a socket opened without one. A socket that opened with an end user,
     from a header, the JWT, custom auth or ``?user=``, holds that end user's budget from its admission, so a frame
@@ -2702,10 +2688,11 @@ def _frames_may_name_end_user(request: Request, user_api_key_dict: UserAPIKeyAut
 async def _turn_auth_for_end_user(
     request: Request, user_api_key_dict: UserAPIKeyAuth, raw_end_user_id: str, model: object
 ) -> UserAPIKeyAuth:
-    """Admits a turn as HTTP ``/v1/responses`` admits a body's ``user``. An id ``validate_end_user_id_in_db`` drops
-    keeps the socket's auth. Otherwise the end user's model allowlist, budget and per-model caps are checked wherever
-    HTTP checks a body's end user, which custom auth does only with ``custom_auth_run_common_checks``, and only those,
-    since the socket was admitted for the key once"""
+    """Admits a turn as HTTP ``/v1/responses`` admits a request's end user. An id ``validate_end_user_id_in_db``
+    drops keeps the socket's auth. Otherwise the end user's model allowlist, budget and per-model caps are checked
+    wherever HTTP checks them: custom auth checks a body's end user only with ``custom_auth_run_common_checks``, and the
+    end user its own auth bound also with ``enable_post_custom_auth_checks``. Only those, since the socket was admitted
+    for the key once"""
     from litellm.proxy.auth.user_api_key_auth import (
         is_no_auth_dev_mode,
         lookup_end_user_and_apply_budget,
@@ -2734,7 +2721,7 @@ async def _turn_auth_for_end_user(
     if end_user_id is None:
         return user_api_key_dict
     looked_up, end_user_object = await lookup_end_user_and_apply_budget(
-        valid_token=user_api_key_dict.model_copy(update={**_END_USER_TOKEN_FIELDS, "end_user_id": end_user_id}),
+        valid_token=user_api_key_dict.model_copy(update={"end_user_id": end_user_id}),
         route=route,
         parent_otel_span=user_api_key_dict.parent_otel_span,
         prisma_client=prisma_client,
@@ -2748,12 +2735,17 @@ async def _turn_auth_for_end_user(
         else looked_up.model_copy(update={"end_user_max_budget": own_budget.max_budget})
     )
     settings: Final = general_settings_view()
-    checks_body_end_user: Final = not is_no_auth_dev_mode(master_key, settings) and (
+    runs_common_checks: Final = not is_no_auth_dev_mode(master_key, settings) and (
         user_custom_auth is None or settings.get("custom_auth_run_common_checks", False) is True
     )
-    if not isinstance(model, str) or not checks_body_end_user:
+    runs_post_custom_auth_checks: Final = (
+        user_custom_auth is not None
+        and end_user_id == user_api_key_dict.end_user_id
+        and getattr(litellm, "enable_post_custom_auth_checks", False) is True
+    )
+    if not isinstance(model, str) or not (runs_common_checks or runs_post_custom_auth_checks):
         return turn_auth
-    if end_user_object is not None and end_user_object.models:
+    if runs_common_checks and end_user_object is not None and end_user_object.models:
         can_customer_access_model(
             model=model, end_user_object=end_user_object, llm_router=llm_router, valid_token=turn_auth
         )
