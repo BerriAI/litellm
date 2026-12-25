@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -19,8 +19,10 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     decoded_json_object,
+    drops_unsupported_params,
     require_attributes,
 )
+from litellm.llms.base_llm.vector_store.extra_body_merge import ExtraBodyMerge, merged_extra_body
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -42,6 +44,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
 from litellm.repositories.table_repositories import ManagedVectorStoreIndexRepository
 from litellm.types.utils import LlmProviders
 from litellm.types.vector_stores import IndexCreateRequest, IndexListResponse
+from litellm.utils import ProviderConfigManager
 from litellm.vector_stores.fallbacks import vector_store_fallback_context
 from litellm.vector_stores.search_query import store_search_params, with_caller_extra_body
 from litellm.vector_stores.utils import VectorStoreWriteBody, callers_metadata_snapshot
@@ -108,6 +111,34 @@ def reject_caller_opensearch_store_params(
                 "It comes from the vector store's server-side registration."
             },
         )
+
+
+_LLM_PROVIDER_NAMES: Final = frozenset(provider.value for provider in LlmProviders)
+
+
+def search_extra_body_merge(
+    provider: object,
+) -> Callable[[Mapping[str, object], Mapping[str, object]], ExtraBodyMerge]:
+    name, separator, api_type = provider.partition("/") if isinstance(provider, str) else ("", "", "")
+    if name not in _LLM_PROVIDER_NAMES:
+        return merged_extra_body
+    config: Final = ProviderConfigManager.get_provider_vector_stores_config(
+        provider=LlmProviders(name), api_type=api_type if separator else None
+    )
+    return merged_extra_body if config is None else config.merge_search_extra_body
+
+
+def reject_overridden_caller_extra_body(overridden: tuple[str, ...], drop_params: object) -> None:
+    if not overridden or drops_unsupported_params(drop_params):
+        return
+    raise HTTPException(
+        status_code=400,
+        detail={
+            "error": f"'extra_body.{overridden[0]}' is set by the vector store's registration, so a search request "
+            "cannot change it. To drop it, set `litellm.drop_params=True` or for proxy:\n\n"
+            "`litellm_settings:\n drop_params: true`\n"
+        },
+    )
 
 
 def reject_caller_fallback_selection(payload: Mapping[str, object], *, enabled: bool) -> None:
@@ -229,17 +260,19 @@ async def vector_store_search(
     reject_caller_fallback_selection(caller_body, enabled=fallback_plan is not None)
 
     # Check for legacy vector store registry (non-managed vector stores)
-    data = dict(  # rebind-ok: pre-existing rebinding of the request body
-        with_caller_extra_body(
-            await _update_request_data_with_litellm_managed_vector_store_registry(
-                data=data,
-                vector_store_id=vector_store_id,
-                user_api_key_dict=user_api_key_dict,
-                include_search_defaults=fallback_plan is None,
-            ),
-            caller_body.get("extra_body"),
-        )
+    store_request: Final = await _update_request_data_with_litellm_managed_vector_store_registry(
+        data=data,
+        vector_store_id=vector_store_id,
+        user_api_key_dict=user_api_key_dict,
+        include_search_defaults=fallback_plan is None,
     )
+    searched: Final = with_caller_extra_body(
+        store_request,
+        caller_body.get("extra_body"),
+        search_extra_body_merge(store_request.get("custom_llm_provider")),
+    )
+    reject_overridden_caller_extra_body(searched.overridden, drop_params=store_request.get("drop_params"))
+    data = dict(searched.request)  # rebind-ok: pre-existing rebinding of the request body
     reject_caller_opensearch_store_params(
         caller_body=caller_body,
         request_fields=JSON_OBJECT_ADAPTER.validate_python(data),

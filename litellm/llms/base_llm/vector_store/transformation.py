@@ -10,6 +10,7 @@ import httpx
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.llms.base_llm.vector_store.extra_body_merge import ExtraBodyMerge, merged_extra_body
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import EmbeddingResponse
 from litellm.types.vector_stores import (
@@ -157,6 +158,11 @@ class BaseVectorStoreConfig:
         if requested is None or registered == requested:
             return registered
         return {"type": "and", "filters": [registered, requested]}
+
+    def merge_search_extra_body(
+        self, registered: Mapping[str, object], requested: Mapping[str, object]
+    ) -> ExtraBodyMerge:
+        return merged_extra_body(registered, requested)
 
     def validate_create_vector_store(self) -> None:
         return None

@@ -16,6 +16,7 @@ from litellm.llms.base_llm.vector_store.transformation import (
     RouterVectorStoreEmbeddingExecutor,
 )
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
+from litellm.llms.base_llm.vector_store.extra_body_merge import merged_extra_body
 from litellm.vector_stores.search_query import with_caller_extra_body
 from litellm.proxy.vector_store_endpoints.endpoints import (
     _update_request_data_with_litellm_managed_vector_store_registry,
@@ -3322,68 +3323,42 @@ def test_a_raw_retrieval_query_in_a_stores_extra_body_never_reaches_the_search_r
 @pytest.mark.parametrize("caller_param", ["query_image", "retrievalQuery", "retrieval_query"])
 def test_a_callers_query_survives_a_stores_own_extra_body(caller_param: str):
     caller_value: Final = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
-    request_data: Final = with_caller_extra_body(
+    searched: Final = with_caller_extra_body(
         {"custom_llm_provider": "bedrock", "extra_body": {"retrievalConfiguration": "from the store"}},
         {caller_param: caller_value, "retrievalConfiguration": "from the caller", "other": "from the caller"},
+        merged_extra_body,
     )
 
-    assert request_data["extra_body"] == {
+    assert searched.request["extra_body"] == {
         "retrievalConfiguration": "from the store",
         "other": "from the caller",
         caller_param: caller_value,
     }
+    assert searched.overridden == ("retrievalConfiguration",)
 
 
-_CALLER_FILTER: Final = {"equals": {"key": "x-amz-bedrock-kb-source-file-modality", "value": "TEXT"}}
-_CALLER_EXTRA_BODY: Final = {
-    "retrievalConfiguration": {"vectorSearchConfiguration": {"numberOfResults": 1, "filter": _CALLER_FILTER}},
-    "userContext": {"user": "from the caller"},
-}
+_MODALITY: Final = "x-amz-bedrock-kb-source-file-modality"
+_TEXT_ONLY: Final = {"equals": {"key": _MODALITY, "value": "TEXT"}}
+_NOT_TEXT: Final = {"orAll": [{"notEquals": {"key": _MODALITY, "value": "TEXT"}}, {"equals": {"key": _MODALITY, "value": "IMAGE"}}]}
 
 
-@pytest.mark.parametrize(
-    ("store_params", "searched_extra_body"),
-    [
-        pytest.param(
-            {
-                "extra_body": {
-                    "retrievalConfiguration": {
-                        "vectorSearchConfiguration": {"overrideSearchType": "SEMANTIC", "numberOfResults": 3}
-                    }
-                }
-            },
-            {
-                "retrievalConfiguration": {
-                    "vectorSearchConfiguration": {
-                        "overrideSearchType": "SEMANTIC",
-                        "numberOfResults": 3,
-                        "filter": _CALLER_FILTER,
-                    }
-                },
-                "userContext": {"user": "from the caller"},
-            },
-            id="the store wins the keys it sets and the caller keeps the rest",
-        ),
-        pytest.param({"extra_body": None}, _CALLER_EXTRA_BODY, id="a store registered with a null extra_body"),
-        pytest.param({}, _CALLER_EXTRA_BODY, id="a store without extra_body"),
-    ],
-)
-def test_vector_store_search_merges_the_callers_extra_body_under_the_stores(
-    store_params: dict[str, object], searched_extra_body: dict[str, object]
-):
+def _vector_search(**configuration: object) -> dict[str, object]:
+    return {"retrievalConfiguration": {"vectorSearchConfiguration": configuration}}
+
+
+def _search_through_the_proxy(store_params: dict[str, object], body: dict[str, object]):
     from fastapi.testclient import TestClient
 
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
     from litellm.proxy.proxy_server import app
     from litellm.types.vector_stores import VectorStoreSearchResponse
 
-    store: Final = {
-        "vector_store_id": "kb",
-        "custom_llm_provider": "bedrock",
-        "litellm_params": {"vector_store_id": "kb", "custom_llm_provider": "bedrock", **store_params},
-    }
     registry: Final = MagicMock()
-    registry.get_litellm_managed_vector_store_from_registry.return_value = store
+    registry.get_litellm_managed_vector_store_from_registry.return_value = {
+        "vector_store_id": "kb",
+        "custom_llm_provider": store_params["custom_llm_provider"],
+        "litellm_params": {"vector_store_id": "kb", **store_params},
+    }
     fake_search: Final = AsyncMock(
         return_value=VectorStoreSearchResponse(object="vector_store.search_results.page", search_query="q", data=[])
     )
@@ -3394,6 +3369,7 @@ def test_vector_store_search_merges_the_callers_extra_body_under_the_stores(
         with (
             patch("litellm.vector_stores.main.asearch", new=fake_search),  # test-quality-ok: the search boundary under test
             patch.object(litellm, "vector_store_registry", registry),  # test-quality-ok: seeds the store under test
+            patch.object(litellm, "drop_params", None),  # test-quality-ok: the request's own drop_params decides
             patch(  # test-quality-ok: store access is not under test, so the request reaches the search boundary
                 "litellm.proxy.vector_store_endpoints.utils.can_user_access_vector_store",
                 new=AsyncMock(return_value=True),
@@ -3401,14 +3377,101 @@ def test_vector_store_search_merges_the_callers_extra_body_under_the_stores(
         ):
             router: Final = litellm.Router(model_list=[])
             with patch("litellm.proxy.proxy_server.llm_router", router):  # test-quality-ok: router built over the fake search
-                response: Final = TestClient(app).post(
-                    "/v1/vector_stores/kb/search", json={"query": "q", "extra_body": _CALLER_EXTRA_BODY}
-                )
+                response: Final = TestClient(app).post("/v1/vector_stores/kb/search", json={"query": "q", **body})
     finally:
         app.dependency_overrides = original_overrides
+    return response, fake_search
+
+
+@pytest.mark.parametrize(
+    ("store_params", "caller_extra_body", "searched_extra_body"),
+    [
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(overrideSearchType="SEMANTIC")},
+            {**_vector_search(numberOfResults=1), "userContext": {"user": "caller"}},
+            {**_vector_search(overrideSearchType="SEMANTIC", numberOfResults=1), "userContext": {"user": "caller"}},
+            id="bedrock keeps the caller's fields beside the store's",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(filter=_TEXT_ONLY)},
+            _vector_search(filter=_NOT_TEXT),
+            _vector_search(filter={"andAll": [_TEXT_ONLY, _NOT_TEXT]}),
+            id="bedrock applies the store's filter and the caller's together",
+        ),
+        pytest.param(
+            {
+                "custom_llm_provider": "bedrock",
+                "extra_body": {"retrieval_configuration": {"vectorSearchConfiguration": {"filter": _TEXT_ONLY}}},
+            },
+            _vector_search(numberOfResults=5),
+            _vector_search(filter=_TEXT_ONLY, numberOfResults=5),
+            id="bedrock merges the snake_case and camelCase spellings of one field",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": None},
+            _vector_search(numberOfResults=1),
+            _vector_search(numberOfResults=1),
+            id="a store registered with a null extra_body",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock"},
+            _vector_search(numberOfResults=1),
+            _vector_search(numberOfResults=1),
+            id="a store without extra_body",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "openai", "extra_body": {"ranking_options": {"ranker": "auto"}}},
+            {"ranking_options": {"ranker": "auto"}, "rewrite_query": True},
+            {"ranking_options": {"ranker": "auto"}, "rewrite_query": True},
+            id="other providers keep the caller's top-level fields beside the store's",
+        ),
+    ],
+)
+def test_vector_store_search_merges_the_callers_extra_body_with_the_stores(
+    store_params: dict[str, object], caller_extra_body: dict[str, object], searched_extra_body: dict[str, object]
+):
+    response, fake_search = _search_through_the_proxy(store_params, {"extra_body": caller_extra_body})
 
     assert response.status_code == 200, response.json()
     assert fake_search.await_args.kwargs["extra_body"] == searched_extra_body
+
+
+@pytest.mark.parametrize(
+    ("store_params", "caller_extra_body", "overridden"),
+    [
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(numberOfResults=3)},
+            _vector_search(numberOfResults=1),
+            "retrievalConfiguration.vectorSearchConfiguration.numberOfResults",
+            id="bedrock field the store sets",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(rerankingConfiguration={"type": "A"})},
+            _vector_search(rerankingConfiguration={"type": "B"}),
+            "retrievalConfiguration.vectorSearchConfiguration.rerankingConfiguration",
+            id="bedrock object the store sets is not merged into",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "openai", "extra_body": {"ranking_options": {"ranker": "auto"}}},
+            {"rankingOptions": {"ranker": "default-2024-11-15"}},
+            "ranking_options",
+            id="other providers compare both spellings of a field",
+        ),
+    ],
+)
+def test_vector_store_search_refuses_a_caller_extra_body_value_the_store_sets(
+    store_params: dict[str, object], caller_extra_body: dict[str, object], overridden: str
+):
+    refused, refused_search = _search_through_the_proxy(store_params, {"extra_body": caller_extra_body})
+    dropped, dropped_search = _search_through_the_proxy(
+        store_params, {"extra_body": caller_extra_body, "drop_params": True}
+    )
+
+    assert refused.status_code == 400, refused.json()
+    assert f"'extra_body.{overridden}'" in str(refused.json())
+    assert refused_search.await_count == 0
+    assert dropped.status_code == 200, dropped.json()
+    assert dropped_search.await_args.kwargs["extra_body"] == store_params["extra_body"]
 
 
 class TestConfigOwnedVectorStores:

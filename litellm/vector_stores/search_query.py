@@ -1,5 +1,5 @@
 import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Generic, Literal, TypeAlias, TypeVar
@@ -10,6 +10,7 @@ from typing_extensions import assert_never
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.llms.base_llm.vector_store.extra_body_merge import ExtraBodyMerge
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS, VectorStoreSearchQueryImage
 
 _QUERY_IMAGE: Final = TypeAdapter(VectorStoreSearchQueryImage)
@@ -120,30 +121,29 @@ def store_search_params(litellm_params: Mapping[str, object]) -> Mapping[str, ob
     )
 
 
-def _store_wins(caller: Mapping[str, object], store: Mapping[str, object]) -> Mapping[str, object]:
-    return {**caller, **{key: _store_value_wins(caller.get(key), value) for key, value in store.items()}}
+@dataclass(frozen=True, slots=True)
+class SearchRequestWithCallerExtraBody:
+    request: Mapping[str, object]
+    overridden: tuple[str, ...]
 
 
-def _store_value_wins(caller: object, store: object) -> object:
-    caller_mapping: Final = as_str_mapping(caller)
-    store_mapping: Final = as_str_mapping(store)
-    if caller_mapping is None or store_mapping is None:
-        return store
-    return _store_wins(caller_mapping, store_mapping)
-
-
-def with_caller_extra_body(request: Mapping[str, object], caller_extra_body: object) -> Mapping[str, object]:
+def with_caller_extra_body(
+    request: Mapping[str, object],
+    caller_extra_body: object,
+    merge: Callable[[Mapping[str, object], Mapping[str, object]], ExtraBodyMerge],
+) -> SearchRequestWithCallerExtraBody:
     caller: Final = as_str_mapping(caller_extra_body)
-    if caller is None:
-        return request
     store_extra_body: Final = request.get("extra_body")
     store: Final[Mapping[str, object] | None] = (
         MappingProxyType({}) if store_extra_body is None else as_str_mapping(store_extra_body)
     )
-    if store is None:
-        return request
+    if caller is None or store is None:
+        return SearchRequestWithCallerExtraBody(request=request, overridden=())
     query_params: Final = {key: caller[key] for key in _CALLER_QUERY_PARAMS if key in caller}
-    return {**request, "extra_body": {**_store_wins(caller, store), **query_params}}
+    merged: Final = merge(store, {key: value for key, value in caller.items() if key not in _CALLER_QUERY_PARAMS})
+    return SearchRequestWithCallerExtraBody(
+        request={**request, "extra_body": {**merged.extra_body, **query_params}}, overridden=merged.overridden
+    )
 
 
 def resolve_search_query(

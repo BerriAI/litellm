@@ -14,6 +14,12 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.llms.base_llm.vector_store.extra_body_merge import (
+    CombinedValues,
+    ExtraBodyMerge,
+    NestedKeys,
+    merged_extra_body,
+)
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
@@ -262,6 +268,40 @@ def _document_from_location(location: BedrockKBLocation) -> tuple[str, str] | No
     return (document_uri, filename) if filename else None
 
 
+_EXTRA_BODY_SPELLINGS: Final = (("retrievalConfiguration", "retrieval_configuration"), ("userContext", "user_context"))
+_SPELLED_EXTRA_BODY_KEYS: Final = frozenset(chain.from_iterable(_EXTRA_BODY_SPELLINGS))
+
+
+def _canonical_extra_body(extra_body: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **{key: value for key, value in extra_body.items() if key not in _SPELLED_EXTRA_BODY_KEYS},
+        **{
+            camel: extra_body.get(camel) or extra_body.get(snake)
+            for camel, snake in _EXTRA_BODY_SPELLINGS
+            if camel in extra_body or snake in extra_body
+        },
+    }
+
+
+def _both_filters(registered: object, requested: object) -> object:
+    if requested is None or registered == requested:
+        return registered
+    if registered is None:
+        return requested
+    return {"andAll": [registered, requested]}
+
+
+_SEARCH_EXTRA_BODY_RULES: Final = MappingProxyType(
+    {
+        "retrievalConfiguration": NestedKeys(
+            MappingProxyType(
+                {"vectorSearchConfiguration": NestedKeys(MappingProxyType({"filter": CombinedValues(_both_filters)}))}
+            )
+        )
+    }
+)
+
+
 class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
     """Vector store configuration for AWS Bedrock Knowledge Bases."""
 
@@ -352,6 +392,13 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
             ]
 
         return aws_filters
+
+    def merge_search_extra_body(
+        self, registered: Mapping[str, object], requested: Mapping[str, object]
+    ) -> ExtraBodyMerge:
+        return merged_extra_body(
+            _canonical_extra_body(registered), _canonical_extra_body(requested), _SEARCH_EXTRA_BODY_RULES
+        )
 
     def combine_search_filters(self, registered: object, requested: object) -> object:
         if registered is None or requested is None or registered == requested:
