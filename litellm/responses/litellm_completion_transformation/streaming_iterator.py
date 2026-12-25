@@ -55,6 +55,7 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
+    annotations_within_text,
     echoed_reasoning,
     hosted_tool_results_of,
 )
@@ -1324,10 +1325,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         text: Final = self._open_message_text(litellm_complete_object)
         annotations: Final = getattr(litellm_complete_object.choices[0].message, "annotations", None)
 
-        response_annotations: Final = (
+        response_annotations: Final = annotations_within_text(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
                 annotations=annotations
-            )
+            ),
+            self._closed_message_text_length,
+            None,
         )
         part: Final[PART_UNION_TYPES] = ContentPartDonePartOutputText(
             type="output_text",
@@ -1352,10 +1355,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         text: Final = self._open_message_text(litellm_complete_object)
         annotations = getattr(message, "annotations", None)
 
-        response_annotations: Final = (
+        response_annotations: Final = annotations_within_text(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
                 annotations=annotations
-            )
+            ),
+            self._closed_message_text_length,
+            None,
         )
         text_parts: Final = (
             ({"type": "output_text", "text": text, "annotations": response_annotations},)
@@ -1839,10 +1844,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if not self.sent_message_item_added_event:
             self._queue_message_item_added_events()
         item_id: Final = self._message_item_id()
-        response_annotations: Final = (
+        response_annotations: Final = annotations_within_text(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
                 annotations=annotations
-            )
+            ),
+            self._closed_message_text_length,
+            None,
         )
         self._pending_response_events.extend(
             self._annotation_added_event(item_id, annotation) for annotation in response_annotations

@@ -3109,6 +3109,43 @@ def test_unsigned_reasoning_after_whitespace_only_text_is_written_to_an_item_tha
     assert later_reasoning.output_index not in done_before_the_later_reasoning
 
 
+@pytest.mark.parametrize("signed", [False, True])
+def test_a_citation_sent_after_reasoning_split_the_text_sits_on_the_message_it_cites(signed: bool) -> None:
+    first: Final = "Linz is in Austria. "
+    reasoning: Final = (
+        _thinking_chunk("Which river?", "sig-over-the-first-text", len(first))
+        if signed
+        else _unsigned_reasoning_chunk("Which river?")
+    )
+    cited: Final = "Linz is on the Danube."
+    citation: Final = {
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": len(first) + cited.index("Danube"),
+            "end_index": len(first) + len(cited) - 1,
+            "url": "https://example.com/linz",
+            "title": "Linz",
+        },
+    }
+    closing: Final = _chunk("", finish_reason="stop")
+    closing.choices[0].delta.annotations = [citation]
+
+    events: Final = list(_build_iterator([_chunk(first), reasoning, _chunk(cited), closing]))
+
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    cited_spans_by_item: Final = [
+        [item.content[0].text[cite.start_index : cite.end_index] for cite in item.content[0].annotations]
+        for item in completed
+        if item.type == "message"
+    ]
+    assert cited_spans_by_item == [[], ["Danube"]]
+    assert [
+        cited[event.annotation["start_index"] : event.annotation["end_index"]]
+        for event in events
+        if event.type == "response.output_text.annotation.added"
+    ] == ["Danube"]
+
+
 def test_a_disconnect_during_unsigned_reasoning_after_text_keeps_that_reasoning_in_the_partial_response() -> None:
     plan: Final = "I will check Linz first. "
     iterator: Final = _build_iterator(

@@ -261,6 +261,29 @@ _INCOMPLETE_REASON_BY_FINISH_REASON: Final[Mapping[str, Literal["max_output_toke
 )
 
 
+def annotations_within_text(
+    annotations: Sequence[GenericResponseOutputItemContentAnnotation], start: int, end: int | None
+) -> Sequence[GenericResponseOutputItemContentAnnotation]:
+    """
+    The annotations of a turn's whole text that start inside ``[start, end)``,
+    counted from ``start``. ``end`` is ``None`` for the last text, which also
+    keeps the annotations that have no position.
+    """
+    return [
+        annotation.model_copy(
+            update={
+                "start_index": annotation.start_index - start,
+                "end_index": None if annotation.end_index is None else annotation.end_index - start,
+            }
+        )
+        if annotation.start_index is not None
+        else annotation
+        for annotation in annotations
+        if (end is None if annotation.start_index is None else start <= annotation.start_index)
+        and (end is None or annotation.start_index is None or annotation.start_index < end)
+    ]
+
+
 class _EchoedResponsesRequestParams(TypedDict, total=False):
     """Responses API request fields that the response object echoes back."""
 
@@ -4799,6 +4822,7 @@ class LiteLLMCompletionResponsesConfig:
             )
             for index, run in enumerate(runs)
         )
+        text_ends: Final = tuple(accumulate(map(len, texts)))
         messages: Final = tuple(
             message.model_copy(
                 update={
@@ -4808,7 +4832,13 @@ class LiteLLMCompletionResponsesConfig:
                         OutputText(
                             type="output_text",
                             text=text,
-                            annotations=output_text.annotations if index == len(texts) - 1 else [],
+                            annotations=[
+                                *annotations_within_text(
+                                    output_text.annotations or (),
+                                    text_ends[index - 1] if index else 0,
+                                    text_ends[index] if index < len(texts) - 1 else None,
+                                )
+                            ],
                         ),
                         *(other_parts if index == len(texts) - 1 and not parts_after_last_thinking else ()),
                     ],
