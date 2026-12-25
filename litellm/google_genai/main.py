@@ -89,6 +89,39 @@ def _custom_generate_content_handler(provider: str) -> CustomLLM | None:
     return ProviderConfigManager.get_custom_llm_handler(provider)
 
 
+def _overrides_native_content_hook(handler: CustomLLM, is_async: bool) -> bool:
+    if is_async:
+        return type(handler).agenerate_content is not CustomLLM.agenerate_content
+    return type(handler).generate_content is not CustomLLM.generate_content
+
+
+def _native_generate_content_config(
+    model: str, custom_llm_provider: str, litellm_params: GenericLiteLLMParams
+) -> BaseGoogleGenAIGenerateContentConfig | None:
+    if _custom_generate_content_handler(custom_llm_provider) is not None:
+        return None
+    return ProviderConfigManager.get_provider_google_genai_generate_content_config(
+        model=model,
+        provider=litellm.LlmProviders(custom_llm_provider),
+        litellm_params=litellm_params.model_dump(include={"base_model", "api_base"}),
+    )
+
+
+def generate_content_returns_every_candidate(model: str, litellm_params: GenericLiteLLMParams) -> bool:
+    resolved_model, provider, _, _ = litellm.get_llm_provider(
+        model=model,
+        custom_llm_provider=litellm_params.custom_llm_provider,
+        api_base=litellm_params.api_base,
+        api_key=litellm_params.api_key,
+    )
+    custom_handler: Final = _custom_generate_content_handler(provider)
+    if custom_handler is not None:
+        return _overrides_native_content_hook(custom_handler, is_async=True) or _overrides_native_content_hook(
+            custom_handler, is_async=False
+        )
+    return _native_generate_content_config(resolved_model, provider, litellm_params) is not None
+
+
 def _mark_async_entrypoint(raw_logging_obj: object, marker: str, is_async: object) -> None:
     if raw_logging_obj is not None:
         logging_obj_of(raw_logging_obj).model_call_details.setdefault("litellm_params", {})[marker] = is_async
@@ -202,15 +235,8 @@ class GenerateContentHelper:
             )
 
         custom_handler: Final = _custom_generate_content_handler(custom_llm_provider)
-        # get provider config
-        generate_content_provider_config: Final[BaseGoogleGenAIGenerateContentConfig | None] = (
-            ProviderConfigManager.get_provider_google_genai_generate_content_config(
-                model=model,
-                provider=litellm.LlmProviders(custom_llm_provider),
-                litellm_params=litellm_params.model_dump(include={"base_model", "api_base"}),
-            )
-            if custom_handler is None
-            else None
+        generate_content_provider_config: Final = _native_generate_content_config(
+            model, custom_llm_provider, litellm_params
         )
 
         if generate_content_provider_config is None:
@@ -768,10 +794,8 @@ def generate_content(
         )
 
         custom_handler: Final = _custom_generate_content_handler(setup_result.custom_llm_provider)
-        native_hook_overridden: Final = custom_handler is not None and (
-            type(custom_handler).agenerate_content is not CustomLLM.agenerate_content
-            if _is_async
-            else type(custom_handler).generate_content is not CustomLLM.generate_content
+        native_hook_overridden: Final = custom_handler is not None and _overrides_native_content_hook(
+            custom_handler, is_async=bool(_is_async)
         )
         if custom_handler is not None and native_hook_overridden:
             native_call: Final = _custom_native_call(

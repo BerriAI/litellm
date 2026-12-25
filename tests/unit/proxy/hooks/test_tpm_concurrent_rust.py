@@ -21,21 +21,25 @@ import io
 import json
 import math
 import tracemalloc
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import Any, Final
 
+import httpx
 import pytest
 import soundfile as sf
 from fastapi import HTTPException
 from PIL import Image
 
-from litellm import get_model_info, token_counter
+import litellm
+from litellm import Router, get_model_info, token_counter
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
+from litellm.llms.custom_llm import CustomLLM
 from litellm.litellm_core_utils.token_counter import UnsupportedContentTypeError, estimate_image_tokens
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
@@ -43,9 +47,11 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PROJECT_ITPM_DESCRIPTOR_KEY,
     _request_stash,
     atomic_check_and_increment_by_n,
+    resolve_genai_candidates,
 )
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import CounterIncrement, RateLimitScope
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse, Usage
 from tests._support.rust_parallel_request_limiter import (
     PROXY_MaxParallelRequestsHandler_v3 as RateLimitHandler,
@@ -885,6 +891,114 @@ async def test_project_otpm_rejects_google_genai_native_candidate_count(
         )
 
     assert getattr(exc_info.value, "status_code", None) == 429
+
+
+class _NativeGenerateContentLLM(CustomLLM):
+    async def agenerate_content(
+        self,
+        model: str,
+        contents: object,
+        config: Mapping[str, object] | None,
+        tools: object | None,
+        litellm_params: GenericLiteLLMParams,
+        logging_obj: object,
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Mapping[str, object]:
+        return {}
+
+
+@pytest.fixture
+def genai_custom_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [
+            {"provider": "genai_native_test", "custom_handler": _NativeGenerateContentLLM()},
+            {"provider": "genai_adapter_test", "custom_handler": CustomLLM()},
+        ],
+    )
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list])
+    litellm.utils.custom_llm_setup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("genai_custom_providers")
+@pytest.mark.parametrize("call_type", ["agenerate_content", "agenerate_content_stream"])
+@pytest.mark.parametrize("config_field", ["config", "generationConfig", "generation_config"])
+@pytest.mark.parametrize("candidate_count_field", ["candidateCount", "candidate_count"])
+@pytest.mark.parametrize("with_image", [False, True], ids=["text", "image"])
+@pytest.mark.parametrize(
+    ("deployments", "returned_candidates"),
+    [
+        pytest.param(("anthropic/claude-haiku-5-5",), 1, id="anthropic"),
+        pytest.param(("vertex_ai/claude-haiku-5-5",), 1, id="vertex-claude"),
+        pytest.param(("openai/gpt-5.5",), 1, id="openai"),
+        pytest.param(("genai_adapter_test/model",), 1, id="custom-adapter"),
+        pytest.param(("gemini/gemini-3.8-flash",), 3, id="gemini"),
+        pytest.param(("vertex_ai/gemini-3.8-flash",), 3, id="vertex-gemini"),
+        pytest.param(("genai_native_test/model",), 3, id="custom-native"),
+        pytest.param(("anthropic/claude-haiku-5-5", "vertex_ai/gemini-3.8-flash"), 3, id="mixed"),
+    ],
+)
+async def test_generate_content_reserves_only_the_candidates_its_deployments_return(
+    call_type: str,
+    config_field: str,
+    candidate_count_field: str,
+    with_image: bool,
+    deployments: tuple[str, ...],
+    returned_candidates: int,
+) -> None:
+    router: Final = Router(
+        model_list=[{"model_name": "genai-group", "litellm_params": {"model": model}} for model in deployments]
+    )
+    cache: Final = DualCache()
+    handler: Final = RateLimitHandler(
+        internal_usage_cache=InternalUsageCache(cache),
+        genai_candidates_resolver=partial(resolve_genai_candidates, router),
+    )
+    image_parts: Final = (
+        [{"inline_data": {"mime_type": "image/png", "data": _quota_media_payload("image", compressed=True)}}]
+        if with_image
+        else []
+    )
+    contents: Final = [{"role": "user", "parts": [{"text": "Hello"}, *image_parts]}]
+    input_tokens, _ = estimate_input_and_output_tokens(handler, {"model": "genai-group", "contents": contents}, call_type)
+    data: Final = {
+        "model": "genai-group",
+        "contents": contents,
+        config_field: {"maxOutputTokens": 50, candidate_count_field: 3},
+    }
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-genai-candidates"), tpm_limit=1_000_000),
+        cache=cache,
+        data=data,
+        call_type=call_type,
+    )
+
+    stash: Final = get_request_stash()
+    assert stash is not None
+    assert stash.reserved_tokens == input_tokens + 50 * returned_candidates
+    assert data[config_field] == {"maxOutputTokens": 50, candidate_count_field: 3}
+
+
+@pytest.mark.parametrize(
+    ("model", "returns_every_candidate"),
+    [
+        ("anthropic/claude-haiku-5-5", False),
+        ("vertex_ai/gemini-3.8-flash", True),
+        ("an-alias-no-router-knows", True),
+    ],
+)
+def test_a_model_no_deployment_lists_is_judged_by_its_own_route(model: str, returns_every_candidate: bool) -> None:
+    router: Final = Router(model_list=[{"model_name": "other-group", "litellm_params": {"model": "openai/gpt-5.5"}}])
+
+    assert resolve_genai_candidates(router, model, None) is returns_every_candidate
+    assert resolve_genai_candidates(None, model, None) is True
 
 
 @pytest.mark.asyncio

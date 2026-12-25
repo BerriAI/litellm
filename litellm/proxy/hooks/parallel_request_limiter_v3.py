@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     )
     from litellm.types.agents import AgentResponse
     from litellm.types.responses.streaming_websocket import ResponsesWsFrameQuotaSettlement
+    from litellm.types.router import GenericLiteLLMParams
 
     Span = _Span
     InternalUsageCache = _InternalUsageCache
@@ -398,6 +399,39 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     return _resolve_media_models(llm_router, model, team_id)
 
 
+def _returns_every_genai_candidate(model: str, litellm_params: "GenericLiteLLMParams") -> bool:
+    from litellm.google_genai.main import generate_content_returns_every_candidate
+
+    try:
+        return generate_content_returns_every_candidate(model, litellm_params)
+    except (litellm.BadRequestError, ValueError):
+        return True
+
+
+def _deployment_returns_every_genai_candidate(entry: Mapping[str, object]) -> bool:
+    from litellm.types.router import Deployment
+
+    litellm_params: Final = Deployment.model_validate(entry).litellm_params
+    return _returns_every_genai_candidate(litellm_params.model, litellm_params)
+
+
+def resolve_genai_candidates(router: "Router | None", model: str, team_id: str | None) -> bool:
+    from litellm.types.router import GenericLiteLLMParams
+
+    if router is None:
+        return True
+    listed: Final = router.registry().deployments(model, team_id=team_id) or ()
+    if not listed:
+        return _returns_every_genai_candidate(model, GenericLiteLLMParams())
+    return any(map(_deployment_returns_every_genai_candidate, listed))
+
+
+def _resolve_genai_candidates_via_proxy_router(model: str, team_id: str | None) -> bool:
+    from litellm.proxy.proxy_server import llm_router
+
+    return resolve_genai_candidates(llm_router, model, team_id)
+
+
 def resolve_deployment_id_group(router: "Router | None", model: str) -> str | None:
     """The model group of the deployment ``model`` names by id, or None when ``model`` is a group name or unknown."""
     if router is None:
@@ -516,6 +550,7 @@ GOOGLE_GENAI_NATIVE_CALL_TYPES: Final = (
     CallTypes.generate_content_stream.value,
     CallTypes.agenerate_content_stream.value,
 )
+GOOGLE_GENAI_CANDIDATE_COUNT_KEYS: Final = ("candidateCount", "candidate_count")
 RESPONSES_API_MIN_OUTPUT_TOKENS: Final = 16
 # The reservation for an "input_audio" block without a base64 payload. A block
 # with one is reserved by its decoded byte count instead.
@@ -1259,6 +1294,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
         counted_models_resolver: Callable[[str, str | None], Sequence[str]] = _resolve_counted_models_via_proxy_router,
         media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
+        genai_candidates_resolver: Callable[[str, str | None], bool] = _resolve_genai_candidates_via_proxy_router,
         ptu_team_ceiling_resolver: Callable[
             [str, str], PTUTeamCeiling | None
         ] = _resolve_ptu_team_ceiling_via_proxy_router,
@@ -1273,6 +1309,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         self.deployment_id_group_resolver = deployment_id_group_resolver
         self.counted_models_resolver = counted_models_resolver
         self.media_model_resolver = media_model_resolver
+        self.genai_candidates_resolver = genai_candidates_resolver
         self.ptu_team_ceiling_resolver = ptu_team_ceiling_resolver
         self.fail_closed_resolver = fail_closed_resolver
         self.force_hash_tag_grouping_resolver = force_hash_tag_grouping_resolver
@@ -1828,8 +1865,7 @@ def get_output_candidate_count(data: object, call_type: str | None = None) -> in
     candidate_values: Final = (
         data.get("n"),
         data.get("best_of"),
-        config.get("candidateCount") if isinstance(config, dict) else None,
-        config.get("candidate_count") if isinstance(config, dict) else None,
+        *(config.get(key) if isinstance(config, dict) else None for key in GOOGLE_GENAI_CANDIDATE_COUNT_KEYS),
     )
     candidate_count = 1  # rebind-ok: running maximum across candidate-count aliases
     for value in candidate_values:
@@ -1838,6 +1874,23 @@ def get_output_candidate_count(data: object, call_type: str | None = None) -> in
         except (TypeError, ValueError, OverflowError):
             continue
     return candidate_count
+
+
+def with_genai_candidates_the_route_returns(
+    data: Mapping[str, object],
+    call_type: str | None,
+    team_id: str | None,
+    genai_candidates_resolver: Callable[[str, str | None], bool] | None,
+) -> Mapping[str, object]:
+    config_field: Final = google_genai_config_field(data) if call_type in GOOGLE_GENAI_NATIVE_CALL_TYPES else None
+    config: Final = as_str_mapping(data.get(config_field)) if config_field is not None else None
+    if config_field is None or config is None or genai_candidates_resolver is None:
+        return data
+    asked: Final = tuple(key for key in GOOGLE_GENAI_CANDIDATE_COUNT_KEYS if key in config)
+    model: Final = data.get("model")
+    if not asked or genai_candidates_resolver(model if isinstance(model, str) else "", team_id):
+        return data
+    return {**data, config_field: {**config, **dict.fromkeys(asked, 1)}}
 
 
 def write_implicit_output_cap(data: object, call_type: str | None, effective_cap: int) -> bool:
@@ -1878,6 +1931,7 @@ def estimate_request_tokens(
         team_id=team_id,
         rate_limit_type=rate_limit_type,
         media_model_resolver=limiter.media_model_resolver,
+        genai_candidates_resolver=limiter.genai_candidates_resolver,
     )
 
 
@@ -3032,6 +3086,7 @@ def estimate_input_and_output_tokens(
     include_media: bool = True,
     team_id: str | None = None,
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] | None = None,
+    genai_candidates_resolver: Callable[[str, str | None], bool] | None = None,
 ) -> tuple[int, int]:
     estimate: Final = estimate_tokens_and_unpriced_media(
         data=data,
@@ -3041,6 +3096,7 @@ def estimate_input_and_output_tokens(
         include_media=include_media,
         team_id=team_id,
         media_model_resolver=media_model_resolver,
+        genai_candidates_resolver=genai_candidates_resolver,
     )
     return estimate.input_tokens, estimate.output_tokens
 
@@ -3053,6 +3109,7 @@ def estimate_tokens_and_unpriced_media(
     include_media: bool = True,
     team_id: str | None = None,
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] | None = None,
+    genai_candidates_resolver: Callable[[str, str | None], bool] | None = None,
 ) -> RequestTokenEstimate:
     """
     Estimate input tokens and output (max_tokens) budget separately, so
@@ -3179,7 +3236,11 @@ def estimate_tokens_and_unpriced_media(
 
     return RequestTokenEstimate(
         estimated_input_tokens,
-        max_tokens_estimate * get_output_candidate_count(request_data, call_type),
+        max_tokens_estimate
+        * get_output_candidate_count(
+            with_genai_candidates_the_route_returns(request_data, call_type, team_id, genai_candidates_resolver),
+            call_type,
+        ),
         unpriced_media,
     )
 
@@ -3192,6 +3253,7 @@ def estimate_tokens_for_request(
     configured_output_tokens: int | None = None,
     team_id: str | None = None,
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
+    genai_candidates_resolver: Callable[[str, str | None], bool] = _resolve_genai_candidates_via_proxy_router,
 ) -> int:
     """
     Estimate total tokens this request will consume so we can reserve them
@@ -3220,6 +3282,7 @@ def estimate_tokens_for_request(
         configured_output_tokens=configured_output_tokens,
         team_id=team_id,
         media_model_resolver=media_model_resolver,
+        genai_candidates_resolver=genai_candidates_resolver,
     )
     total_estimated: Final = estimated_input_tokens + max_tokens_estimate
 
@@ -3241,10 +3304,11 @@ def request_token_estimate(
     team_id: str | None,
     rate_limit_type: str = "total",
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
+    genai_candidates_resolver: Callable[[str, str | None], bool] = _resolve_genai_candidates_via_proxy_router,
 ) -> int:
-    return dispatched_token_estimate(data, min_configured_tpm_limit, call_type, team_id, media_model_resolver).charged(
-        rate_limit_type
-    )
+    return dispatched_token_estimate(
+        data, min_configured_tpm_limit, call_type, team_id, media_model_resolver, genai_candidates_resolver
+    ).charged(rate_limit_type)
 
 
 def socket_turn_estimate(estimate: RequestTokenEstimate, turn: Mapping[str, object]) -> RequestTokenEstimate:
@@ -3257,10 +3321,16 @@ def dispatched_token_estimate(
     call_type: str | None,
     team_id: str | None,
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
+    genai_candidates_resolver: Callable[[str, str | None], bool] = _resolve_genai_candidates_via_proxy_router,
 ) -> RequestTokenEstimate:
     """The reservation this limiter would hold for the request, for another limiter settling the same call."""
     return estimate_tokens_and_unpriced_media(
-        data, min_configured_tpm_limit, call_type, team_id=team_id, media_model_resolver=media_model_resolver
+        data,
+        min_configured_tpm_limit,
+        call_type,
+        team_id=team_id,
+        media_model_resolver=media_model_resolver,
+        genai_candidates_resolver=genai_candidates_resolver,
     )
 
 

@@ -508,7 +508,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             host,
             request=pre_call_request(),
             inputs=inputs,
-            body=host.data,
+            body=host.estimated_body(),
         )
         return verdict(await drive(execution, _streamless))
 
@@ -560,6 +560,13 @@ class _PreCallHost:
         self.auth: Final = auth
         self.team_id: Final = None if auth is None else auth.team_id
 
+    def estimated_body(self) -> Mapping[str, object]:
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import with_genai_candidates_the_route_returns
+
+        return with_genai_candidates_the_route_returns(
+            self.data, self.call_type, self.team_id, self.limiter.genai_candidates_resolver
+        )
+
     def configured_output_tokens(self, request: Mapping[str, object]) -> int | None:
         from litellm.proxy.auth.auth_utils import get_estimated_output_tokens
 
@@ -592,6 +599,7 @@ class _PreCallHost:
             include_media=include_media,
             team_id=self.team_id,
             media_model_resolver=self.limiter.media_model_resolver,
+            genai_candidates_resolver=self.limiter.genai_candidates_resolver,
         )
         stash: Final = get_request_stash()
         model: Final = self.data.get("model")
