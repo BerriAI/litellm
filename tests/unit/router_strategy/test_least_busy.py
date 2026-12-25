@@ -127,13 +127,14 @@ class SharedRedisCounters:
 
     def start(self, deployment_id: str, token: str, counter_key: str, counter_ttl: int) -> None:
         self.increment_with_floor(counter_key, 1, counter_ttl)
-        self.release(deployment_id, token)
+        self.release((deployment_id,), token)
 
-    def release(self, deployment_id: str, token: str) -> None:
-        self.picks[deployment_id] = tuple(held for held in self.picks.get(deployment_id, ()) if held[0] != token)
+    def release(self, deployment_ids: Sequence[str], token: str) -> None:
+        for deployment_id in deployment_ids:
+            self.picks[deployment_id] = tuple(held for held in self.picks.get(deployment_id, ()) if held[0] != token)
 
-    async def async_release(self, deployment_id: str, token: str) -> None:
-        self.release(deployment_id, token)
+    async def async_release(self, deployment_ids: Sequence[str], token: str) -> None:
+        self.release(deployment_ids, token)
 
 
 class SlowRedisPick(SharedRedisCounters):
@@ -354,7 +355,7 @@ class RefusingWrites(SharedRedisCounters):
     def start(self, deployment_id: str, token: str, counter_key: str, counter_ttl: int) -> None:
         raise ConnectionError("redis is down")
 
-    def release(self, deployment_id: str, token: str) -> None:
+    def release(self, deployment_ids: Sequence[str], token: str) -> None:
         raise ConnectionError("redis is down")
 
 

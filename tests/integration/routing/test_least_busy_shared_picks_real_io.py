@@ -26,7 +26,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
-from litellm.router_strategy.least_busy_picks import PICKS_KEY, Candidate, RedisPicks
+from litellm.router_strategy.least_busy_picks import Candidate, RedisPicks, picks_key
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -156,7 +156,7 @@ def test_a_lookup_reserves_nothing_and_a_reservation_keeps_its_key_no_longer_tha
 
     assert picks.pick(_IDLE, (), _token()) == 0
     with Redis(host=redis_server.host, port=redis_server.port) as redis:
-        assert 0 < int(redis.pttl(PICKS_KEY)) <= 30_000
+        assert 0 < int(redis.pttl(picks_key("a"))) <= 30_000
     assert picks.pick(_IDLE, (), "") == 1
 
 
@@ -173,9 +173,21 @@ def test_releasing_a_reservation_frees_its_candidate(redis_server: OwnedRedis) -
     token: Final = _token()
     assert picks.pick(_IDLE, (), token) == 0
 
-    picks.release("a", token)
+    picks.release(("a",), token)
 
     assert picks.pick(_IDLE, (), "") == 0
+
+
+def test_releasing_an_unanswered_pick_from_every_candidate_frees_whichever_held_it(redis_server: OwnedRedis) -> None:
+    picks: Final = _picks(redis_server)
+    token: Final = _token()
+    candidates: Final = (Candidate("a", 0, 0), Candidate("b", 0, 0), Candidate("c", 0, 0))
+    picks.pick(candidates[:2], (), _token())
+    assert picks.pick(candidates, (), token) == 1
+
+    picks.release(("a", "b", "c"), token)
+
+    assert picks.pick(candidates[1:], (), "") == 0
 
 
 def test_starting_a_pick_counts_its_request_once(redis_server: OwnedRedis) -> None:
@@ -202,7 +214,7 @@ async def test_the_async_pick_and_release_behave_the_same_way(redis_server: Owne
     assert await picks.async_pick(_IDLE, counters, token) == 1
     assert await picks.async_pick(_IDLE, counters, "") == 0
 
-    await picks.async_release("b", token)
+    await picks.async_release(("b",), token)
 
     assert await picks.async_pick(_IDLE, counters, "") == 1
 
@@ -218,7 +230,7 @@ def test_on_a_cluster_counters_in_other_slots_count_and_a_started_pick_lingers_i
     assert picks.pick(_IDLE, (), started) == 0
     assert picks.pick(_IDLE, (), unstarted) == 1
 
-    picks.release("b", unstarted)
+    picks.release(("b",), unstarted)
     picks.start("a", started, counters[0], 600)
 
     assert picks.pick(_IDLE, counters, "") == 1
@@ -325,9 +337,7 @@ def _settled(redis: Redis, group: str, deployment_ids: tuple[str, ...]) -> bool:
     in_flight: Final = sum(int(redis.get(key) or 0) for key in redis.scan_iter(f"{group}_request_count:*"))
     seconds, microseconds = redis.time()
     now_ms: Final = seconds * 1000 + microseconds // 1000
-    live_picks: Final = sum(
-        member.decode().endswith(deployment_ids) for member in redis.zrangebyscore(PICKS_KEY, f"({now_ms}", "+inf")
-    )
+    live_picks: Final = sum(int(redis.zcount(picks_key(id_), f"({now_ms}", "+inf")) for id_ in deployment_ids)
     return in_flight == 0 and live_picks == 0
 
 

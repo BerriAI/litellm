@@ -115,7 +115,7 @@ _PICKED_DEPLOYMENTS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tu
 @dataclass(frozen=True, slots=True)
 class _SharedPick:
     picks: SharedPicks
-    deployment_id: str
+    deployment_ids: tuple[str, ...]
     token: str
 
 
@@ -124,7 +124,7 @@ _PICKS: Final[TypeAdapter[tuple[_Pick, ...] | None]] = TypeAdapter(tuple[_Pick, 
 
 
 def _shared_pick(picks: SharedPicks, token: str, deployment_id: str) -> _SharedPick | None:
-    return _SharedPick(picks, deployment_id, token) if token else None
+    return _SharedPick(picks, (deployment_id,), token) if token else None
 
 
 def _request_count_key(model_group: str, deployment_id: str) -> str:
@@ -291,11 +291,11 @@ def _warn_unwritable(key: str, error: Exception) -> None:
     )
 
 
-def _warn_unreleased(deployment_id: str, error: Exception) -> None:
+def _warn_unreleased(deployment_ids: str, error: Exception) -> None:
     log_redis_failure(
         verbose_router_logger,
         logging.WARNING,
-        f"least-busy routing could not drop its pick on deployment {deployment_id}, which lapses on its own",
+        f"least-busy routing could not drop its pick on {deployment_ids}, which lapses on its own",
         error,
     )
 
@@ -405,25 +405,23 @@ async def _async_uncount_shared(cache: DualCache, ref: tuple[str, str], buckets:
         await _async_count_shared(cache, _shared_count_key(ref, bucket), -count)
 
 
-def _note_unreleased(deployment_id: str, error: Exception) -> None:
-    verbose_router_logger.debug(
-        "least-busy routing could not drop an unanswered pick on deployment %s: %s", deployment_id, error
-    )
+def _note_unreleased(deployment_ids: str, error: Exception) -> None:
+    verbose_router_logger.debug("least-busy routing could not drop an unanswered pick on %s: %s", deployment_ids, error)
 
 
 _Unreleased: TypeAlias = Callable[[str, Exception], None]
 
 
 def _release(pick: _SharedPick, unreleased: _Unreleased) -> None:
-    released: Final = outcome(functools.partial(pick.picks.release, pick.deployment_id, pick.token))
+    released: Final = outcome(functools.partial(pick.picks.release, pick.deployment_ids, pick.token))
     if isinstance(released, Exception):
-        unreleased(pick.deployment_id, released)
+        unreleased(", ".join(pick.deployment_ids), released)
 
 
 async def _async_release(pick: _SharedPick, unreleased: _Unreleased) -> None:
-    released: Final = await async_outcome(pick.picks.async_release(pick.deployment_id, pick.token))
+    released: Final = await async_outcome(pick.picks.async_release(pick.deployment_ids, pick.token))
     if isinstance(released, Exception):
-        unreleased(pick.deployment_id, released)
+        unreleased(", ".join(pick.deployment_ids), released)
 
 
 @with_service_target(ROUTER_USAGE_TARGET)
@@ -445,12 +443,9 @@ def _forget_shared(shared: tuple[_SharedPick, ...], unreleased: _Unreleased = _w
 
 
 def _forget_unanswered(picks: SharedPicks, deployment_ids: tuple[str, ...], token: str) -> None:
-    """A pick whose answer never arrived may still have landed, on any candidate, so drop it from each."""
+    """A pick whose answer never arrived may still have landed, on any candidate, so drop it from each in one call."""
     if token:
-        _forget_shared(
-            tuple(_SharedPick(picks, deployment_id, token) for deployment_id in frozenset(deployment_ids)),
-            _note_unreleased,
-        )
+        _forget_shared((_SharedPick(picks, tuple(dict.fromkeys(deployment_ids)), token),), _note_unreleased)
 
 
 def release_started_attempt(store: _ReservationStore, cache: DualCache, attempt_id: str) -> "asyncio.Task[None] | None":
@@ -648,7 +643,7 @@ class LeastBusyLoggingHandler(CustomLogger):
             self._count_shared(key, 1)
             return
         started: Final = outcome(
-            functools.partial(taken.picks.start, taken.deployment_id, taken.token, key, IN_FLIGHT_COUNT_TTL_SECONDS)
+            functools.partial(taken.picks.start, taken.deployment_ids[0], taken.token, key, IN_FLIGHT_COUNT_TTL_SECONDS)
         )
         if isinstance(started, Exception):
             _warn_unwritable(key, started)

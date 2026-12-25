@@ -14,47 +14,43 @@ SELECTION_RESERVATION_TTL_SECONDS: Final = 30.0
 _T = TypeVar("_T")
 _SCRIPT_INDEX: Final = TypeAdapter(int)
 
-# KEYS: the shared picks, a sorted set of `<32-hex token>:<deployment id>` scored by expiry in ms, then each
-# candidate's in-flight counters, the same number per candidate, or none when the caller already folded them into
-# the floors (Redis Cluster, where they live in other slots). ARGV: the pick TTL in ms, the pick's token ('' to look
-# without reserving), then each candidate's deployment id, floor, and unshared count.
+# KEYS: each candidate's picks, a sorted set of pick tokens scored by expiry in ms, then each candidate's in-flight
+# counters, the same number per candidate, or none when the caller already folded them into the floors (Redis
+# Cluster, where they live in other slots). ARGV: the pick TTL in ms, the pick's token ('' to look without
+# reserving), then each candidate's floor and unshared count.
 _PICK_SCRIPT: Final = """
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
-local candidates = (#ARGV - 2) / 3
-local per = (#KEYS - 1) / candidates
+local candidates = (#ARGV - 2) / 2
+local per = (#KEYS - candidates) / candidates
 local shared = {}
 for i = 1, candidates do
   shared[i] = 0
 end
-for first = 2, #KEYS, 1000 do
+for first = candidates + 1, #KEYS, 1000 do
   for offset, count in ipairs(redis.call('MGET', unpack(KEYS, first, math.min(first + 999, #KEYS)))) do
     if count then
-      local i = math.floor((first + offset - 3) / per) + 1
+      local i = math.floor((first + offset - candidates - 2) / per) + 1
       shared[i] = shared[i] + tonumber(count)
     end
   end
 end
-local held = {}
-for _, member in ipairs(redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. now, '+inf')) do
-  local id = string.sub(member, 34)
-  held[id] = (held[id] or 0) + 1
-end
 local best, best_load = 1, nil
 for i = 1, candidates do
-  local load = math.max(tonumber(ARGV[1 + 3 * i]), shared[i]) + tonumber(ARGV[2 + 3 * i]) + (held[ARGV[3 * i]] or 0)
+  local load = math.max(tonumber(ARGV[1 + 2 * i]), shared[i]) + tonumber(ARGV[2 + 2 * i])
+    + redis.call('ZCOUNT', KEYS[i], '(' .. now, '+inf')
   if best_load == nil or load < best_load then
     best, best_load = i, load
   end
 end
 if ARGV[2] ~= '' then
-  redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
-  redis.call('ZADD', KEYS[1], now + tonumber(ARGV[1]), ARGV[2] .. ':' .. ARGV[3 * best])
-  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  redis.call('ZREMRANGEBYSCORE', KEYS[best], '-inf', now)
+  redis.call('ZADD', KEYS[best], now + tonumber(ARGV[1]), ARGV[2])
+  redis.call('PEXPIRE', KEYS[best], ARGV[1])
 end
 return best - 1
 """
-# KEYS: the in-flight counter, then the shared picks. ARGV: the counter's TTL in seconds, the started pick's member.
+# KEYS: the in-flight counter, then the started pick's set. ARGV: the counter's TTL in seconds, the pick's token.
 _START_SCRIPT: Final = """
 local count = redis.call('INCRBY', KEYS[1], 1)
 if count < 0 then count = redis.call('INCRBY', KEYS[1], -count) end
@@ -62,8 +58,14 @@ if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) en
 redis.call('ZREM', KEYS[2], ARGV[2])
 return count
 """
-_RELEASE_SCRIPT: Final = "return redis.call('ZREM', KEYS[1], ARGV[1])"
-# ARGV: the pick's member and the grace in ms it keeps before it lapses, never extending its expiry.
+# KEYS: every set the pick may sit in. ARGV: the pick's token.
+_RELEASE_SCRIPT: Final = """
+for i = 1, #KEYS do
+  redis.call('ZREM', KEYS[i], ARGV[1])
+end
+return 0
+"""
+# ARGV: the pick's token and the grace in ms it keeps before it lapses, never extending its expiry.
 _LINGER_SCRIPT: Final = """
 local clock = redis.call('TIME')
 local lapse = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000) + tonumber(ARGV[2])
@@ -106,11 +108,14 @@ def _answer(answer: _T | Exception) -> _T:
     return answer
 
 
-PICKS_KEY: Final = "least_busy_picks"
+def picks_key(deployment_id: str) -> str:
+    """One sorted set per deployment, so every group or alias that reaches it sees its picks and a pick's cost
+    follows the group's size, never the traffic. The braces keep every set in one Redis Cluster slot."""
+    return f"{{least_busy_picks}}:{deployment_id}"
 
 
-def _member(deployment_id: str, token: str) -> str:
-    return f"{token}:{deployment_id}"
+def _picks_keys(deployment_ids: Sequence[str]) -> tuple[str, ...]:
+    return tuple(picks_key(deployment_id) for deployment_id in deployment_ids)
 
 
 class Candidate(NamedTuple):
@@ -133,13 +138,15 @@ class SharedPicks(Protocol):
         """Count the pick's request in flight under ``counter_key`` and drop its reservation."""
         ...
 
-    def release(self, deployment_id: str, token: str) -> None: ...
+    def release(self, deployment_ids: Sequence[str], token: str) -> None:
+        """Drop the pick from whichever of ``deployment_ids`` holds it."""
+        ...
 
-    async def async_release(self, deployment_id: str, token: str) -> None: ...
+    async def async_release(self, deployment_ids: Sequence[str], token: str) -> None: ...
 
 
 def _script_args(candidates: Sequence[Candidate], token: str, ttl_ms: int) -> tuple[str | int, ...]:
-    return (ttl_ms, token, *chain.from_iterable(candidates))
+    return (ttl_ms, token, *chain.from_iterable((candidate.floor, candidate.unshared) for candidate in candidates))
 
 
 def _picked_index(reply: object, candidates: Sequence[Candidate]) -> int:
@@ -160,8 +167,7 @@ def _at_least_counted(candidates: Sequence[Candidate], counts: Sequence[int | No
 
 
 class RedisPicks:
-    """``SharedPicks`` in one Lua call over the shared picks and the in-flight counters, a fixed number of
-    Redis commands whatever the group's size. A server whose keys sit in several slots refuses that call:
+    """``SharedPicks`` in one Lua call over the deployments' picks and their in-flight counters. A server whose keys sit in several slots refuses that call:
     Redis Cluster always, and a sharded database behind one endpoint answers CROSSSLOT, after which this
     store splits as well. Split, it reads the counters first so only the reservation step stays atomic, and
     a started pick lingers ``started_grace_ms`` past its count, since a pick may have read the counters
@@ -181,12 +187,13 @@ class RedisPicks:
         self._split = isinstance(redis, RedisClusterCache)
 
     def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
+        picks: Final = _picks_keys([candidate.deployment_id for candidate in candidates])
         if not self._split:
             joined: Final = outcome(
                 functools.partial(
                     self.redis.run_sync_script,
                     _PICK_SCRIPT,
-                    (PICKS_KEY, *counter_keys),
+                    (*picks, *counter_keys),
                     _script_args(candidates, token, self.ttl_ms),
                 )
             )
@@ -195,29 +202,27 @@ class RedisPicks:
             self._split = True
         counted: Final = _at_least_counted(candidates, self.redis.batch_get_counts(list(counter_keys)))
         return _picked_index(
-            self.redis.run_sync_script(_PICK_SCRIPT, (PICKS_KEY,), _script_args(counted, token, self.ttl_ms)),
-            candidates,
+            self.redis.run_sync_script(_PICK_SCRIPT, picks, _script_args(counted, token, self.ttl_ms)), candidates
         )
 
     async def async_pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
         script: Final = self.redis.async_register_script(_PICK_SCRIPT)
+        picks: Final = _picks_keys([candidate.deployment_id for candidate in candidates])
         if not self._split:
             joined: Final = await async_outcome(
-                script((PICKS_KEY, *counter_keys), _script_args(candidates, token, self.ttl_ms))
+                script((*picks, *counter_keys), _script_args(candidates, token, self.ttl_ms))
             )
             if not _refused_across_slots(joined):
                 return _picked_index(_answer(joined), candidates)
             self._split = True
         counted: Final = _at_least_counted(candidates, await self.redis.async_batch_get_counts(list(counter_keys)))
-        return _picked_index(await script((PICKS_KEY,), _script_args(counted, token, self.ttl_ms)), candidates)
+        return _picked_index(await script(picks, _script_args(counted, token, self.ttl_ms)), candidates)
 
     def start(self, deployment_id: str, token: str, counter_key: str, counter_ttl: int) -> None:
-        member: Final = _member(deployment_id, token)
+        picks: Final = picks_key(deployment_id)
         if not self._split:
             joined: Final = outcome(
-                functools.partial(
-                    self.redis.run_sync_script, _START_SCRIPT, (counter_key, PICKS_KEY), (counter_ttl, member)
-                )
+                functools.partial(self.redis.run_sync_script, _START_SCRIPT, (counter_key, picks), (counter_ttl, token))
             )
             if not _refused_across_slots(joined):
                 _answer(joined)
@@ -225,15 +230,15 @@ class RedisPicks:
             self._split = True
         self.redis.increment_with_floor(counter_key, 1, counter_ttl)
         if in_event_loop():
-            release_in_background(self._async_linger(member))
+            release_in_background(self._async_linger(picks, token))
             return
-        self.redis.run_sync_script(_LINGER_SCRIPT, (PICKS_KEY,), (member, self.started_grace_ms))
+        self.redis.run_sync_script(_LINGER_SCRIPT, (picks,), (token, self.started_grace_ms))
 
-    async def _async_linger(self, member: str) -> None:
-        await self.redis.async_register_script(_LINGER_SCRIPT)((PICKS_KEY,), (member, self.started_grace_ms))
+    async def _async_linger(self, picks: str, token: str) -> None:
+        await self.redis.async_register_script(_LINGER_SCRIPT)((picks,), (token, self.started_grace_ms))
 
-    def release(self, deployment_id: str, token: str) -> None:
-        self.redis.run_sync_script(_RELEASE_SCRIPT, (PICKS_KEY,), (_member(deployment_id, token),))
+    def release(self, deployment_ids: Sequence[str], token: str) -> None:
+        self.redis.run_sync_script(_RELEASE_SCRIPT, _picks_keys(deployment_ids), (token,))
 
-    async def async_release(self, deployment_id: str, token: str) -> None:
-        await self.redis.async_register_script(_RELEASE_SCRIPT)((PICKS_KEY,), (_member(deployment_id, token),))
+    async def async_release(self, deployment_ids: Sequence[str], token: str) -> None:
+        await self.redis.async_register_script(_RELEASE_SCRIPT)(_picks_keys(deployment_ids), (token,))
