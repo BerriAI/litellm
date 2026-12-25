@@ -20295,49 +20295,77 @@ def test_an_unknown_model_error_reports_the_model_name_as_typed(model_name: str)
     assert (reported["message"], reported["provider_specific_fields"]) == (expected, {"error": expected})
 
 
-def _cut_short_echo_then_failed_fallback() -> litellm.BadRequestError:
+_FAILED_FALLBACK_NOTE: Final = (
+    "\n\nLiteLLM: model group 'qa-primary' failed with the error above. Fallback to qa-backup also failed: "
+    "No deployments available - crossed budget"
+)
+
+
+def _cut_short_echo_then_failed_fallback() -> Exception:
     return litellm.BadRequestError(
-        message="bedrock does not support service_tier='GET\n/x\n\nhost:h\nx-amz-date:1"
-        "\n\nLiteLLM: model group 'qa-primary' failed with the error above. Fallback to qa-backup also failed: "
-        "No deployments available - crossed budget",
+        message="bedrock does not support service_tier='GET\n/x\n\nhost:h\nx-amz-date:1" + _FAILED_FALLBACK_NOTE,
         model="qa-primary",
         llm_provider="bedrock",
     )
 
 
-def test_a_route_error_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes_first() -> None:
+def _traceback_then_failed_fallback() -> Exception:
+    return litellm.APIConnectionError(
+        message="unexpected failure\nTraceback (most recent call last):\n  File \"router.py\", line 1, in route\n"
+        "ValueError: boom" + _FAILED_FALLBACK_NOTE,
+        model="qa-primary",
+        llm_provider="bedrock",
+    )
+
+
+_FAILED_FALLBACK_STATUSES: Final = (
+    pytest.param(_cut_short_echo_then_failed_fallback, "429", id="cut_short_aws_echo_first"),
+    pytest.param(_traceback_then_failed_fallback, "500", id="traceback_first"),
+)
+
+
+@pytest.mark.parametrize(("failure", "status_code"), _FAILED_FALLBACK_STATUSES)
+def test_a_route_error_reads_the_fallback_status_from_the_text_a_client_is_shown(
+    failure: Callable[[], Exception], status_code: str
+) -> None:
     from litellm.proxy.common_request_processing import proxy_exception_from_route_error
 
-    mapped: Final = proxy_exception_from_route_error(_cut_short_echo_then_failed_fallback())
+    mapped: Final = proxy_exception_from_route_error(failure())
 
-    assert mapped.code == "429"
+    assert mapped.code == status_code
     assert "x-amz-date:1" not in mapped.message
 
 
 @pytest.mark.asyncio
-async def test_a_failed_request_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes_first() -> None:
+@pytest.mark.parametrize(("failure", "status_code"), _FAILED_FALLBACK_STATUSES)
+async def test_a_failed_request_reads_the_fallback_status_from_the_text_a_client_is_shown(
+    failure: Callable[[], Exception], status_code: str
+) -> None:
     with pytest.raises(ProxyException) as raised:
         await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
-            e=_cut_short_echo_then_failed_fallback(),
+            e=failure(),
             user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
             proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
         )
 
-    assert raised.value.code == "429"
+    assert raised.value.code == status_code
     assert "x-amz-date:1" not in raised.value.message
 
 
-def test_a_stream_error_frame_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes_first() -> None:
+@pytest.mark.parametrize(("failure", "status_code"), _FAILED_FALLBACK_STATUSES)
+def test_a_stream_error_frame_reads_the_fallback_status_from_the_text_a_client_is_shown(
+    failure: Callable[[], Exception], status_code: str
+) -> None:
     from litellm.proxy.common_request_processing import _stream_failure_frame
 
     frame: Final = _stream_failure_frame(
-        _cut_short_echo_then_failed_fallback(),
+        failure(),
         serialize_error=lambda error: json.dumps(error.to_dict()),
         seal_open_frame=None,
         recent_tail=b"",
     )
 
-    assert json.loads(frame)["code"] == "429"
+    assert json.loads(frame)["code"] == status_code
     assert "x-amz-date:1" not in frame
 
 

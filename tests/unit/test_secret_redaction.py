@@ -14,6 +14,7 @@ import pytest
 
 from litellm._logging import (
     JsonFormatter,
+    client_message_status_text,
     redact_aws_sigv4_echoes,
     redact_aws_sigv4_echoes_in_body,
     redact_aws_sigv4_echoes_in_fields,
@@ -614,6 +615,15 @@ def test_a_long_unclosed_sigv4_lookalike_is_scanned_in_linear_time(
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
 
     assert redact(unclosed) == (unclosed if expected is None else expected)
+
+
+def test_a_client_message_status_is_read_from_the_text_the_client_is_shown() -> None:
+    shown: Final = "unexpected failure"
+    message: Final = f'{shown}\nTraceback (most recent call last):\n  File "router.py", line 1\nValueError: boom'
+
+    assert client_message_status_text(message) == shown
+    with patch("litellm._logging._ENABLE_SECRET_REDACTION", False):  # test-quality-ok: the opt-out flag is the SUT
+        assert client_message_status_text(message) == message
 
 
 def test_disabling_redaction_leaves_an_aws_error_as_aws_sent_it() -> None:

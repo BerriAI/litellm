@@ -52,6 +52,7 @@ from typing_extensions import Never
 
 import litellm
 from litellm._logging import (
+    client_message_status_text,
     redact_aws_sigv4_echoes,
     redact_aws_sigv4_echoes_in_fields,
     redact_internal_details_from_client_message,
@@ -1471,7 +1472,7 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
         message=redact_internal_details_from_client_message(client_message),
         type=openai_error_type(exc, error_status),
         param=openai_error_param(exc),
-        code=proxy_exception_status_code(client_message, str(error_status)),
+        code=proxy_exception_status_code(client_message_status_text(client_message), str(error_status)),
         openai_code=carried_code if isinstance(carried_code, str) else None,
         provider_specific_fields=redacted_provider_specific_fields(provider_fields),
         keep_status=True,
@@ -2216,7 +2217,9 @@ def _stream_failure_frame(
             message=redact_internal_details_from_client_message(getattr(failure, "message", str(failure))),
             type=openai_error_type(failure, stream_error_status),
             param=openai_error_param(failure),
-            code=proxy_exception_status_code(str(getattr(failure, "message", failure)), str(stream_error_status)),
+            code=proxy_exception_status_code(
+                client_message_status_text(str(getattr(failure, "message", failure))), str(stream_error_status)
+            ),
             provider_specific_fields=relayed_provider_specific_fields(failure),
             keep_status=True,
         )
@@ -6349,7 +6352,9 @@ class ProxyBaseLLMRequestProcessing:
                 + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
                 type="invalid_request_error",
                 param=None,
-                code=proxy_exception_status_code(strip_bug_report_notice(error_msg), str(status.HTTP_400_BAD_REQUEST)),
+                code=proxy_exception_status_code(
+                    client_message_status_text(strip_bug_report_notice(error_msg)), str(status.HTTP_400_BAD_REQUEST)
+                ),
                 headers=response_headers,
                 keep_status=True,
             )
@@ -6391,7 +6396,7 @@ class ProxyBaseLLMRequestProcessing:
                 type=openai_error_type(failure, _code),
                 param=openai_error_param(failure),
                 openai_code=getattr(failure, "code", None),
-                code=proxy_exception_status_code(client_message, str(_code)),
+                code=proxy_exception_status_code(client_message_status_text(client_message), str(_code)),
                 provider_specific_fields=provider_specific_fields,
                 headers=response_headers,
                 keep_status=True,
