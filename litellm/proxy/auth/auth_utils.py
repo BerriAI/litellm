@@ -284,7 +284,7 @@ def enforce_request_key_ip_allowlist(allowed_ips: Sequence[str] | None, request:
 
 
 def _check_valid_ip(
-    allowed_ips: list[str] | None,
+    allowed_ips: Sequence[str] | None,
     request: Request,
     use_x_forwarded_for: bool | None = False,
 ) -> tuple[bool, str | None]:
@@ -306,6 +306,18 @@ def _check_valid_ip(
     except ValueError:
         return False, client_ip
     return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
+
+
+_ADDRESS_LIST: Final = TypeAdapter(tuple[str, ...])
+
+
+def _configured_allowed_ips(configured: object) -> tuple[str, ...] | None:
+    if configured is None:
+        return None
+    try:
+        return _ADDRESS_LIST.validate_python(configured)
+    except ValidationError:
+        return ()
 
 
 def check_complete_credentials(request_body: dict) -> bool:
@@ -1508,7 +1520,7 @@ async def pre_db_read_auth_checks(
 
     # Check 3. Check if IP address is allowed
     is_valid_ip, passed_in_ip = _check_valid_ip(
-        allowed_ips=general_settings.get("allowed_ips", None),
+        allowed_ips=_configured_allowed_ips(general_settings.get("allowed_ips")),
         use_x_forwarded_for=general_settings.get("use_x_forwarded_for", False),
         request=request,
     )
