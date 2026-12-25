@@ -117,14 +117,6 @@ class _GenAITool(TypedDict, total=False):
     functionDeclarations: ReadOnly[Sequence[_GenAIFunctionDeclaration]]
 
 
-class _GenAIFunctionCallingConfig(TypedDict, total=False):
-    mode: ReadOnly[str]
-
-
-class _GenAIToolConfig(TypedDict, total=False):
-    functionCallingConfig: ReadOnly[_GenAIFunctionCallingConfig]
-
-
 class _GenAISystemInstruction(TypedDict, total=False):
     parts: ReadOnly[Sequence[Mapping[str, str]]]
 
@@ -158,7 +150,6 @@ _CONFIG_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _JSON_OBJECT_SCHEMA: Final = TypeAdapter(dict[str, JsonValue])
 _Validated = TypeVar("_Validated")
 _GENAI_CONTENT_PARTS: Final = TypeAdapter(Sequence[object])
-_GENAI_TOOL_CONFIG: Final = TypeAdapter(_GenAIToolConfig)
 _GENAI_INLINE_DATA: Final = TypeAdapter(_GenAIInlineData)
 _GENAI_FILE_DATA: Final = TypeAdapter(_GenAIFileData)
 _GENAI_FUNCTION_RESPONSE: Final = TypeAdapter(_GenAIFunctionResponse)
@@ -683,9 +674,7 @@ class GoogleGenAIAdapter:
         )
         tools: Final = kwargs.get("tools") or config_fields.get("tools")
         tool_config: Final = (
-            kwargs.get("toolConfig")
-            or kwargs.get("tool_config")
-            or _validated(_GENAI_TOOL_CONFIG, _first_present(config_fields, _TOOL_CONFIG_KEYS))
+            kwargs.get("toolConfig") or kwargs.get("tool_config") or _first_present(config_fields, _TOOL_CONFIG_KEYS)
         )
 
         # Normalize contents to list format
@@ -808,15 +797,16 @@ class GoogleGenAIAdapter:
 
     def _transform_google_genai_tool_config_to_openai(
         self,
-        tool_config: _GenAIToolConfig,
+        tool_config: object,
     ) -> ChatCompletionToolChoiceValues | None:
         """Transform Google GenAI tool_config to OpenAI tool_choice"""
-        function_calling_config: Final = tool_config.get("functionCallingConfig", {})
+        fields: Final = as_str_mapping(tool_config) or _EMPTY_STR_MAPPING
+        function_calling_config: Final = as_str_mapping(fields.get("functionCallingConfig")) or _EMPTY_STR_MAPPING
         mode: Final = function_calling_config.get("mode", "AUTO")
 
         mode_mapping: Final = {"AUTO": "auto", "ANY": "required", "NONE": "none"}
 
-        tool_choice: Final = mode_mapping.get(mode, "auto")
+        tool_choice: Final = mode_mapping.get(mode, "auto") if isinstance(mode, str) else "auto"
         return cast(ChatCompletionToolChoiceValues, tool_choice)
 
     def _transform_contents_to_messages(
