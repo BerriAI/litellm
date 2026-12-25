@@ -2981,7 +2981,7 @@ class CustomStreamWrapper:
                 )
             )
         except Exception as e:
-            return self._bill_replayed_cache_hit(self._builder_failure_response(e))
+            return self._builder_failure_response(e)
 
     async def _async_build_complete_streaming_response(self) -> _CompleteStreamingResponse:
         try:
@@ -2994,7 +2994,7 @@ class CustomStreamWrapper:
                 )
             )
         except Exception as e:
-            return self._bill_replayed_cache_hit(self._builder_failure_response(e))
+            return self._builder_failure_response(e)
 
     def _set_final_chunk_usage(self, chunk: ModelResponseStream) -> None:
         reported_usage: Final = _reported_total_usage(chunks=self.chunks)
