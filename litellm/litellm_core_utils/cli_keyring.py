@@ -208,11 +208,18 @@ def _newest(live: str | None, staged: _StagedWrite | None) -> SecretFound | Secr
     """The live entry, unless a renewal staged a newer secret and never got to replace it.
 
     Only a renewal stages, so a staged secret continues the login the token file describes, and once
-    the proxy has rotated the refresh token it is the only one left that the proxy still accepts.
+    the proxy has rotated the refresh token it is the only one left that the proxy still accepts. A staged
+    copy the live entry already holds, left by a cleanup the keychain refused, is nothing pending.
     """
-    if staged is not None and (live is None or _fingerprint(live) == staged.replaces):
+    if staged is not None and _still_pending(staged, live):
         return SecretFound(staged.secret, staged=True)
     return SecretMissing() if live is None else SecretFound(live)
+
+
+def _still_pending(staged: _StagedWrite, live: str | None) -> bool:
+    if live is None:
+        return True
+    return staged.secret != live and _fingerprint(live) == staged.replaces
 
 
 def _holds_a_staged_copy(api: KeyringApi) -> bool:

@@ -1705,6 +1705,21 @@ class TestARenewalStoppedMidSave:
 
         assert (left.key, left.refresh_token) == ("sk-renewed", "rt-renewed")
 
+    def test_a_recovery_whose_staged_cleanup_the_keychain_refused_still_stamps_the_token_file(
+        self, renewal_stopped_at
+    ):
+        """The live entry then holds the recovered secret, so the copy the cleanup left is nothing pending."""
+        fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
+        fake.delete_error = RuntimeError("the keychain refused the delete")
+        load_cli_token(vault=KeyringVault())
+        locked = KeyringVault()
+        locked.stopped_answering.set()
+
+        clear_cli_token(vault=locked)
+        left = load_cli_token_left_in_keychain(vault=KeyringVault())
+
+        assert (left.key, left.refresh_token) == ("sk-renewed", "rt-renewed")
+
     def test_a_logout_afterwards_leaves_no_credential_behind(self, isolated_home, renewal_stopped_at):
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
 
