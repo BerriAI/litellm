@@ -45,11 +45,12 @@ is served from the Vertex `eu` endpoint. It is covered by the unit tests in
 
 Gemini Live context window compression (`context_window_compression` on the
 session), `litellm.session.go_away`, and `litellm.function_call.cancelled` have
-no e2e here. Google sends `goAway` only near the end of a connection and
-`toolCallCancellation` only when a user interrupts a tool call, so neither can be
-triggered on demand. They are covered by the unit tests in
+no e2e here yet. Google sends `goAway` only near the end of a connection and
+`toolCallCancellation` only when a user interrupts a tool call, so neither event
+can be triggered on demand. Compression could be, and still needs a live test.
+All three are covered by the unit tests in
 `tests/unit/llms/gemini/realtime/test_gemini_realtime_transformation.py`
-(`*context_window_compression*`, `*go_away*`, `*cancellation*`).
+(`*compression*`, `*go_away*`, `*cancellation*`).
 
 ## Provisioning
 
