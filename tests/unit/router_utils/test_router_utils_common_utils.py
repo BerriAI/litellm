@@ -1372,3 +1372,45 @@ def test_router_reads_a_bedrock_one_hour_cache_write_price_under_litellm_params_
 
     assert _unpriced_ttl_warnings(caplog) == []
     assert [warning.split("'")[1] for warning in _unflagged_ttl_price_warnings(caplog)] == ["no-flag-priced-in-params"]
+
+
+@pytest.mark.parametrize("base_model", ["global", "us"])
+def test_router_serves_a_bedrock_ttl_deployment_whose_base_model_is_a_bare_region(base_model: str) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "flag-without-price",
+                "litellm_params": {"model": _bedrock_ttl_probe("bare-region")},
+                "model_info": {**_TTL_FLAG_ON, "base_model": base_model},
+            },
+            {
+                "model_name": "price-without-flag",
+                "litellm_params": {"model": _bedrock_ttl_probe("bare-region")},
+                "model_info": {**ONE_HOUR_CACHE_WRITE_PRICE, "base_model": base_model},
+            },
+        ]
+    )
+
+    assert sorted(deployment["model_name"] for deployment in router.get_model_list()) == [
+        "flag-without-price",
+        "price-without-flag",
+    ]
+
+
+def test_router_warns_about_no_prompt_cache_ttl_setup_on_a_bedrock_wildcard_deployment(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(
+            model_list=[
+                {"model_name": "flagged/*", "litellm_params": {"model": "bedrock/*"}, "model_info": dict(_TTL_FLAG_ON)},
+                {
+                    "model_name": "priced/*",
+                    "litellm_params": {"model": "bedrock/*"},
+                    "model_info": dict(ONE_HOUR_CACHE_WRITE_PRICE),
+                },
+            ]
+        )
+
+    assert _unpriced_ttl_warnings(caplog) == []
+    assert _unflagged_ttl_price_warnings(caplog) == []

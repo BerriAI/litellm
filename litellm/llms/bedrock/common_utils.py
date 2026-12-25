@@ -2312,8 +2312,11 @@ _PROMPT_CACHE_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 _ONE_HOUR_CACHE_WRITE_PRICE: Final = "cache_creation_input_token_cost_above_1hr"
 
 
-def _prompt_cache_ttl_map_keys(model: str) -> tuple[str, str, str]:
-    return (model, strip_bedrock_routing_prefix(model), get_bedrock_base_model(model))
+def _prompt_cache_ttl_map_keys(model: str) -> tuple[str, ...]:
+    routed: Final = strip_bedrock_routing_prefix(model)
+    if routed in get_bedrock_cross_region_inference_regions():
+        return (model, routed)
+    return (model, routed, get_bedrock_base_model(model))
 
 
 def _prompt_cache_ttl_map_entries(models: tuple[str, ...]) -> Iterator[Mapping[str, object] | None]:

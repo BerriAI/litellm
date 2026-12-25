@@ -710,8 +710,10 @@ def _bedrock_prompt_cache_ttl_route(deployment: Deployment) -> _BedrockPromptCac
     custom_llm_provider: Final = provider_for_generic_call(litellm_params)
     if custom_llm_provider not in BEDROCK_PROMPT_CACHE_TTL_PROVIDERS:
         return None
-    model_info: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
     model: Final = deployment.litellm_params.model
+    if "*" in model:
+        return None
+    model_info: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
     base_models: Final = tuple(
         base_model
         for base_model in (litellm_params.get("base_model"), model_info.get("base_model"))
