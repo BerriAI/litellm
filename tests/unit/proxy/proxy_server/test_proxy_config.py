@@ -69,6 +69,7 @@ from litellm.proxy.utils import evict_config_param
 from litellm.router_api import ApplyResult, ChangeSet, RouterSettings
 from litellm.rust_bridge import _rust
 from litellm.types.router import Deployment, LiteLLM_Params
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import CredentialItem
 from litellm.utils import get_model_cost_key
@@ -8029,6 +8030,13 @@ async def test_ProxyConfig_serve_pass_through_endpoints_names_each_broken_route_
     assert any(route.matches(scope)[0] is Match.FULL for route in app.router.routes)
 
 
+def _configured_pass_through_handler() -> None:
+    return None
+
+
+setattr(_configured_pass_through_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("broken_id", ["kept-id", "new-id"], ids=["same-id", "changed-its-id"])
 async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_whose_public_replacement_failed(
@@ -8059,7 +8067,15 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_wh
         return pass_through_request_is_open(
             pc.settings["pass_through_endpoints"],
             path,
-            Request(scope={"type": "http", "method": "GET", "path": path, "headers": []}),
+            Request(
+                scope={
+                    "type": "http",
+                    "method": "GET",
+                    "path": path,
+                    "headers": [],
+                    "endpoint": _configured_pass_through_handler,
+                }
+            ),
             default_auth=False,
         )
 
@@ -8113,7 +8129,15 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_a_public_method_op
         pass_through_request_is_open(
             pc.settings["pass_through_endpoints"],
             "/split",
-            Request(scope={"type": "http", "method": method, "path": "/split", "headers": []}),
+            Request(
+                scope={
+                    "type": "http",
+                    "method": method,
+                    "path": "/split",
+                    "headers": [],
+                    "endpoint": _configured_pass_through_handler,
+                }
+            ),
             default_auth=False,
         )
         for method in ("GET", "POST", "HEAD")
@@ -8162,7 +8186,15 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_method_t
     assert not pass_through_request_is_open(
         pc.settings["pass_through_endpoints"],
         "/unlisted",
-        Request(scope={"type": "http", "method": "OPTIONS", "path": "/unlisted", "headers": []}),
+        Request(
+            scope={
+                "type": "http",
+                "method": "OPTIONS",
+                "path": "/unlisted",
+                "headers": [],
+                "endpoint": _configured_pass_through_handler,
+            }
+        ),
         default_auth=False,
     )
 

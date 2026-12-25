@@ -19,17 +19,19 @@ defaults to ``True`` so a config dict (raw, not Pydantic) without an
 ``auth`` key still requires authentication.
 """
 
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
 import respx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from starlette.routing import Match
 
 from litellm.caching.dual_cache import DualCache
+from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import (
     LiteLLMRoutes,
     LitellmUserRoles,
@@ -42,6 +44,7 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (
     get_api_key,
     run_centralized_common_checks,
+    user_api_key_auth,
 )
 
 from litellm.proxy.auth.user_api_key_auth import pass_through_auth_off, pass_through_key
@@ -50,6 +53,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     _register_pass_through_endpoint,
 )
 from litellm.proxy.proxy_server import openai_exception_handler
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 
 def test_passthrough_auth_defaults_to_true():
@@ -191,6 +195,13 @@ _ROUTE: Final = "/auth-spelling"
 _UPSTREAM: Final = "http://127.0.0.1:9/auth-spelling"
 
 
+def _configured_pass_through_handler() -> None:
+    return None
+
+
+setattr(_configured_pass_through_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
 def _endpoint(auth: object) -> dict[str, object]:
     raw: Final[dict[str, object]] = {"id": _ENDPOINT_ID, "path": _ROUTE, "target": _UPSTREAM}
     return raw if auth == _MISSING else raw | {"auth": auth}
@@ -205,7 +216,8 @@ def registry_cleanup() -> Iterator[None]:
 @pytest.mark.parametrize(("auth", "key_required"), [*_AUTH_SPELLINGS, (_MISSING, True)], ids=[*_ROW_IDS, "missing"])
 def test_runtime_check_reads_every_spelling_of_auth_the_way_registration_does(auth: object, key_required: bool) -> None:
     is_open: Final = pass_through_request_is_open(
-        [_endpoint(auth)], _ROUTE, Request(scope={"type": "http", "method": "GET"}), default_auth=True
+        [_endpoint(auth)], _ROUTE, Request(scope={"type": "http", "method": "GET", "endpoint": _configured_pass_through_handler}),
+        default_auth=True,
     )
 
     assert is_open is not key_required
@@ -257,6 +269,7 @@ async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_au
     request: Final = MagicMock()
     request.method = "GET"
     request.query_params = {}
+    request.scope = {"type": "http", "method": "GET", "endpoint": _configured_pass_through_handler}
 
     async def run_checks() -> None:
         await run_centralized_common_checks(
@@ -336,7 +349,10 @@ def test_a_request_without_a_method_matches_only_an_entry_without_methods(
     entry: dict[str, object], key_required: bool
 ) -> None:
     is_open: Final = pass_through_request_is_open(
-        [entry], _SPLIT_ROUTE, Request(scope={"type": "http", "headers": []}), default_auth=True
+        [entry],
+        _SPLIT_ROUTE,
+        Request(scope={"type": "http", "headers": [], "endpoint": _configured_pass_through_handler}),
+        default_auth=True,
     )
 
     assert is_open is not key_required
@@ -395,7 +411,15 @@ async def test_overlapping_entries_with_different_auth_keep_auth_on(
     is_open: Final = pass_through_request_is_open(
         entries,
         _SPLIT_ROUTE,
-        Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []}),
+        Request(
+            scope={
+                "type": "http",
+                "method": method,
+                "path": _SPLIT_ROUTE,
+                "headers": [],
+                "endpoint": _configured_pass_through_handler,
+            }
+        ),
         default_auth=True,
     )
 
@@ -446,7 +470,15 @@ def test_a_head_request_reads_the_entry_for_get(method: str, key_required: bool)
     is_open: Final = pass_through_request_is_open(
         [open_get, closed_post],
         _SPLIT_ROUTE,
-        Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []}),
+        Request(
+            scope={
+                "type": "http",
+                "method": method,
+                "path": _SPLIT_ROUTE,
+                "headers": [],
+                "endpoint": _configured_pass_through_handler,
+            }
+        ),
         default_auth=True,
     )
 
@@ -493,7 +525,15 @@ def test_an_open_head_entry_serves_head_next_to_a_protected_get_entry(monkeypatc
     is_open: Final = pass_through_request_is_open(
         [_CLOSED_GET, open_head],
         _SPLIT_ROUTE,
-        Request(scope={"type": "http", "method": "HEAD", "path": _SPLIT_ROUTE, "headers": []}),
+        Request(
+            scope={
+                "type": "http",
+                "method": "HEAD",
+                "path": _SPLIT_ROUTE,
+                "headers": [],
+                "endpoint": _configured_pass_through_handler,
+            }
+        ),
         default_auth=True,
     )
     monkeypatch.setattr(
@@ -521,3 +561,140 @@ def test_the_route_grant_check_reads_lowercase_methods(monkeypatch: pytest.Monke
     )
 
     assert RouteChecks.is_auth_enforced_pass_through_route(route=_SPLIT_ROUTE, method="POST") is True
+
+
+def _builtin_handler(served: list[UserAPIKeyAuth]) -> Callable[..., Awaitable[dict[str, str]]]:
+    async def builtin(user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)) -> dict[str, str]:
+        served.append(user_api_key_dict)
+        return {"served_by": "builtin"}
+
+    return builtin
+
+
+def _builtin_app(builtin_path: str, served: list[UserAPIKeyAuth]) -> FastAPI:
+    app: Final = FastAPI(exception_handlers={ProxyException: openai_exception_handler})
+    app.add_api_route(builtin_path, _builtin_handler(served), methods=["GET", "POST"])
+    return app
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("builtin_path", "entry_path"),
+    [
+        ("/builtin/same-path", "/builtin/same-path"),
+        ("/builtin/{item_id}", "/builtin/abc"),
+        ("/wild/{endpoint:path}", "/wild/v1/x"),
+    ],
+    ids=["same-path", "placeholder", "path-wildcard"],
+)
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_an_open_entry_at_a_builtin_path_does_not_open_the_builtin_handler(
+    registry_cleanup: None,
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    builtin_path: str,
+    entry_path: str,
+    method: str,
+) -> None:
+    served: Final[list[UserAPIKeyAuth]] = []
+    app: Final = _builtin_app(builtin_path, served)
+    entry: Final = {"id": _ENDPOINT_ID, "path": entry_path, "target": _UPSTREAM, "auth": False}
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _MASTER_KEY_STUB)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [entry]})
+    await _register_pass_through_endpoint(endpoint=entry, app=app, premium_user=False, visited_endpoints=set())
+    upstream: Final = respx_mock.route(url=_UPSTREAM).respond(json={"from": "upstream"})
+
+    with TestClient(app) as client:
+        response: Final = client.request(method, entry_path, json={})
+
+    assert response.status_code == 401, response.text
+    assert served == []
+    assert not upstream.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("builtin_first", "served_by"), [(True, "builtin"), (False, "configured")], ids=["builtin-first", "default"]
+)
+async def test_an_open_entry_under_a_lazily_loaded_builtin_is_open_only_where_its_own_route_serves(
+    registry_cleanup: None,
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    builtin_first: bool,
+    served_by: str,
+) -> None:
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    monkeypatch.setenv("LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST", str(builtin_first).lower())
+    served: Final[list[UserAPIKeyAuth]] = []
+
+    def register(app_: FastAPI, module: object) -> None:
+        app_.add_api_route("/lazy-builtin/{endpoint:path}", _builtin_handler(served), methods=["GET", "POST"])
+
+    feature: Final = LazyFeature(
+        name="lazy-builtin", module_path="json", path_prefixes=("/lazy-builtin/",), register_fn=register
+    )
+    app: Final = FastAPI(exception_handlers={ProxyException: openai_exception_handler})
+    reserve_lazy_slot(app, feature.name, features=(feature,))
+    attach_lazy_features(app, (feature,))
+    entry: Final = {"id": _ENDPOINT_ID, "path": "/lazy-builtin/v1/x", "target": _UPSTREAM, "auth": False}
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _MASTER_KEY_STUB)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [entry]})
+    await _register_pass_through_endpoint(endpoint=entry, app=app, premium_user=False, visited_endpoints=set())
+    upstream: Final = respx_mock.get(_UPSTREAM).respond(json={"from": "upstream"})
+
+    with TestClient(app) as client:
+        response: Final = client.get("/lazy-builtin/v1/x")
+
+    assert response.status_code == (401 if served_by == "builtin" else 200), response.text
+    assert served == []
+    assert upstream.called is (served_by == "configured")
+
+
+def _routed_request(app: FastAPI, method: str, path: str) -> Request:
+    scope: Final = {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
+    child_scope: Final = next(
+        child for match, child in (route.matches(scope) for route in app.router.routes) if match is Match.FULL
+    )
+    return Request(scope={**scope, **child_scope})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("builtin_at_path", "checked"), [(True, True), (False, False)], ids=["builtin", "configured"])
+async def test_an_entry_without_auth_skips_the_common_checks_only_on_its_own_route(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, builtin_at_path: bool, checked: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    admin_route: Final = "/config/update"
+    entry: Final = {"id": _ENDPOINT_ID, "path": admin_route, "target": _UPSTREAM}
+    for name, value in {
+        "prisma_client": None,
+        "user_api_key_cache": DualCache(),
+        "general_settings": {"pass_through_endpoints": [entry]},
+        "llm_router": None,
+        "user_custom_auth": None,
+        "litellm_proxy_admin_name": "admin",
+        "master_key": _MASTER_KEY_STUB,
+    }.items():
+        monkeypatch.setattr(proxy_server, name, value)
+    app: Final = _builtin_app(admin_route, []) if builtin_at_path else FastAPI()
+    await _register_pass_through_endpoint(endpoint=entry, app=app, premium_user=False, visited_endpoints=set())
+
+    async def run_checks() -> None:
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=UserAPIKeyAuth(
+                token="test-token", user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER
+            ),
+            request=_routed_request(app, "POST", admin_route),
+            request_data={},
+            route=admin_route,
+        )
+
+    if checked:
+        with pytest.raises(ProxyException) as raised:
+            await run_checks()
+        assert raised.value.code == "401"
+    else:
+        await run_checks()
