@@ -622,20 +622,25 @@ async def test_teamless_key_holds_a_team_model_public_name_only_where_routing_se
     assert (reservation["reserved_cost"] if reservation else None) == (pytest.approx(expected) if held else None)
 
 
+@pytest.mark.parametrize(("global_price", "team_price"), [(1e-06, 1e-03), (1e-03, 1e-06)])
 @pytest.mark.parametrize(
-    ("caller", "price_ratio"),
+    ("caller", "holds_team_price"),
     [
-        (UserAPIKeyAuth(team_id="team-a"), 1000),
-        (UserAPIKeyAuth(team_id="team-b"), 1),
-        (UserAPIKeyAuth(), 1),
-        (UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN), 1),
+        (UserAPIKeyAuth(team_id="team-a"), True),
+        (UserAPIKeyAuth(team_id="team-b"), False),
+        (UserAPIKeyAuth(), False),
+        (UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN), False),
     ],
 )
 def test_team_model_that_shares_a_global_name_holds_the_callers_own_deployment_price(
-    caller: UserAPIKeyAuth, price_ratio: int
+    caller: UserAPIKeyAuth, holds_team_price: bool, global_price: float, team_price: float
 ) -> None:
+    price_ratio: Final = team_price / global_price if holds_team_price else 1
     router: Final = Router(
-        model_list=[_priced_group("team-flash", 1e-06), _priced_group("team-flash", 1e-03, team_id="team-a")]
+        model_list=[
+            _priced_group("team-flash", global_price),
+            _priced_group("team-flash", team_price, team_id="team-a"),
+        ]
     )
     global_price: Final = estimate_request_max_cost(
         request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router
