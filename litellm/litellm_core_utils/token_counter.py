@@ -809,7 +809,9 @@ def _cohere_data_uri_media_scope(model: str, custom_llm_provider: str, value: ob
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_base64_data_uri
     from litellm.llms.cohere.embed.transformation import is_cohere_embedding_image, sends_cohere_inputs
 
-    items: Final = (value,) if isinstance(value, str) else value if isinstance(value, Sequence) else ()
+    items: Final[Sequence[object]] = (
+        (value,) if isinstance(value, str) else value if isinstance(value, Sequence) else ()
+    )
     data_uris: Final = (item for item in items if isinstance(item, str) and is_base64_data_uri(item))
     every_data_uri_is_an_image: Final = all(map(is_cohere_embedding_image, data_uris))
     return (

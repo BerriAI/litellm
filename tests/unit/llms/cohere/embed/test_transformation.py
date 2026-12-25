@@ -509,6 +509,7 @@ async def test_a_logger_opted_out_of_message_logging_never_sees_the_mixed_list_l
 
 OCTET_STREAM_PNG: Final = ONE_PIXEL_PNG.replace("data:image/png", "data:application/octet-stream", 1)
 TEXT_DATA_URI: Final = "data:text/plain;base64,aGVsbG8gd29ybGQ="
+SVG_DATA_URI: Final = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnLz4="
 
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
@@ -533,13 +534,18 @@ TEXT_DATA_URI: Final = "data:text/plain;base64,aGVsbG8gd29ybGQ="
         ),
         (
             [ONE_PIXEL_PNG, TEXT_DATA_URI],
+            {"images": [ONE_PIXEL_PNG, TEXT_DATA_URI], "input_type": "image"},
+        ),
+        (
+            [ONE_PIXEL_PNG, TEXT_DATA_URI, "a red pixel"],
             {
-                "inputs": [
-                    {"content": [ONE_PIXEL_PNG_CONTENT]},
-                    {"content": [{"type": "text", "text": TEXT_DATA_URI}]},
-                ],
+                "texts": [ONE_PIXEL_PNG, TEXT_DATA_URI, "a red pixel"],
                 "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
             },
+        ),
+        (
+            [ONE_PIXEL_PNG, "a red pixel", SVG_DATA_URI],
+            {"images": [ONE_PIXEL_PNG, "a red pixel", SVG_DATA_URI], "input_type": "image"},
         ),
     ],
 )
@@ -639,7 +645,16 @@ async def test_cohere_embed_sends_an_image_data_uri_without_base64_as_text(
         ),
     ],
 )
-@pytest.mark.parametrize("model", ["embed-english-v3.0", "embed-multilingual-light-v3.0", "embed-english-v2.0"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "embed-english-v3.0",
+        "embed-multilingual-light-v3.0",
+        "embed-english-v2.0",
+        "Cohere-embed-v3-english",
+        "Cohere-embed-v3-multilingual",
+    ],
+)
 async def test_cohere_embed_v3_sends_a_mixed_image_and_text_list_by_its_last_item_like_before(
     respx_mock: respx.MockRouter, embed_input: list[str], expected_body: dict[str, object], model: str
 ) -> None:
@@ -650,6 +665,73 @@ async def test_cohere_embed_v3_sends_a_mixed_image_and_text_list_by_its_last_ite
     await litellm.aembedding(model=f"cohere/{model}", api_key="cohere-test-key", input=embed_input)
 
     assert json.loads(route.calls.last.request.content) == {"model": model, **expected_body}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("embed_url", "expected_body"),
+    [
+        (
+            "https://gateway.example.com/v1/embed",
+            {"texts": [ONE_PIXEL_PNG, "a red pixel"], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
+        (
+            "https://gateway.example.com/cohere/V1/embed/",
+            {"texts": [ONE_PIXEL_PNG, "a red pixel"], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
+        (
+            "https://gateway.example.com/v2/embed",
+            {
+                "inputs": [{"content": [ONE_PIXEL_PNG_CONTENT]}, {"content": [CAPTION_CONTENT]}],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+    ],
+)
+async def test_cohere_embed_sends_a_mixed_list_to_a_v1_embed_url_the_way_main_does(
+    respx_mock: respx.MockRouter, embed_url: str, expected_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(embed_url).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS[:2], []))
+    )
+
+    await litellm.aembedding(
+        model="cohere/embed-v4.0", api_key="cohere-test-key", api_base=embed_url, input=[ONE_PIXEL_PNG, "a red pixel"]
+    )
+
+    assert json.loads(route.calls.last.request.content) == {"model": "embed-v4.0", **expected_body}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("extra_body", "expected_body"),
+    [
+        ({"texts": ["from the caller"]}, {"texts": ["from the caller"]}),
+        (
+            {"inputs": [{"content": [{"type": "text", "text": "from the caller"}]}]},
+            {"texts": [ONE_PIXEL_PNG, "a red pixel"], "inputs": [{"content": [{"type": "text", "text": "from the caller"}]}]},
+        ),
+    ],
+    ids=["texts", "inputs"],
+)
+async def test_cohere_embed_sends_a_mixed_list_with_a_callers_extra_body_input_field_the_way_main_does(
+    respx_mock: respx.MockRouter, extra_body: dict[str, object], expected_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS[:2], []))
+    )
+
+    await litellm.aembedding(
+        model="cohere/embed-v4.0", api_key="cohere-test-key", input=[ONE_PIXEL_PNG, "a red pixel"], extra_body=extra_body
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "embed-v4.0",
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+        **expected_body,
+    }
 
 
 @pytest.mark.parametrize(

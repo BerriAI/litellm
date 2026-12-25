@@ -47,8 +47,9 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _DECODED_JSON: Final = TypeAdapter(object)
 COHERE_DEFAULT_EMBED_URL: Final = "https://api.cohere.ai/v2/embed"
 _COHERE_ROUTE_SUFFIX: Final = re.compile(r"(?:/v\d+)?(?:/(?:chat|rerank))?/*$", re.IGNORECASE)
+_COHERE_V1_EMBED_PATH: Final = re.compile(r"/v1/embed/*$", re.IGNORECASE)
 _COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT: Final = re.compile(
-    r"embed-(?:english|multilingual)(?:-light)?-v[23]\b", re.IGNORECASE
+    r"embed-(?:(?:english|multilingual)(?:-light)?-)?v[23]\b", re.IGNORECASE
 )
 _COHERE_EMBED_MODEL_WITH_MIXED_INPUT: Final = re.compile(r"embed-v(?:[4-9]|[1-9]\d)", re.IGNORECASE)
 _MIXED_INPUT_FLAG: Final = "supports_embedding_mixed_input"
@@ -198,30 +199,37 @@ def takes_mixed_input(model: str, custom_llm_provider: str) -> bool:
     return _COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT.search(model) is None
 
 
-def _mixes_images_and_text(image_flags: Sequence[bool]) -> bool:
-    return any(image_flags) and not all(image_flags)
+def _is_other_base64_data(item: object, is_image: bool) -> bool:
+    return not is_image and isinstance(item, str) and is_base64_encoded(item)
 
 
-def sends_cohere_inputs(model: str, input: Sequence[object], custom_llm_provider: str) -> bool:
-    return _mixes_images_and_text(tuple(map(is_cohere_embedding_image, input))) and takes_mixed_input(
-        model, custom_llm_provider
+def _mixes_images_and_text(input: Sequence[object], image_flags: Sequence[bool]) -> bool:
+    return any(image_flags) and not all(image_flags) and not any(map(_is_other_base64_data, input, image_flags))
+
+
+def sends_cohere_inputs(
+    model: str, input: Sequence[object], custom_llm_provider: str, caller_fields: Iterable[str] = ()
+) -> bool:
+    return (
+        _CALLER_INPUT_FIELDS.isdisjoint(caller_fields)
+        and _mixes_images_and_text(input, tuple(map(is_cohere_embedding_image, input)))
+        and takes_mixed_input(model, custom_llm_provider)
     )
 
 
 def cohere_embedding_request(
-    model: str, input: Sequence[str], custom_llm_provider: str
+    model: str, input: Sequence[str], custom_llm_provider: str, caller_fields: Iterable[str] = ()
 ) -> CohereEmbeddingRequestWithModel:
-    image_flags: Final = tuple(map(is_cohere_embedding_image, input))
-    if _mixes_images_and_text(image_flags) and takes_mixed_input(model, custom_llm_provider):
-        return CohereEmbeddingRequestWithModel(
-            model=model,
-            inputs=tuple(
-                CohereEmbeddingInput(content=(_cohere_embedding_content(item, is_image),))
-                for item, is_image in zip(input, image_flags, strict=True)
-            ),
-            input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
-        )
-    return _request_by_last_item(model, input)
+    if not sends_cohere_inputs(model, input, custom_llm_provider, caller_fields):
+        return _request_by_last_item(model, input)
+    return CohereEmbeddingRequestWithModel(
+        model=model,
+        inputs=tuple(
+            CohereEmbeddingInput(content=(_cohere_embedding_content(item, is_cohere_embedding_image(item)),))
+            for item in input
+        ),
+        input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    )
 
 
 def _request_by_last_item(model: str, input: Sequence[str]) -> CohereEmbeddingRequestWithModel:
@@ -298,12 +306,18 @@ class CohereEmbeddingConfig(BaseEmbeddingConfig):
         return _embed_url_from_cohere_api_base(cohere_api_base)
 
     def _transform_request(
-        self, model: str, input: list[str], inference_params: Mapping[str, object], custom_llm_provider: str
+        self,
+        model: str,
+        input: Sequence[str],
+        inference_params: Mapping[str, object],
+        custom_llm_provider: str,
+        extra_body_fields: Iterable[str] = (),
+        endpoint_takes_inputs: bool = True,
     ) -> CohereEmbeddingRequestWithModel:
         transformed_request: Final = (
-            _request_by_last_item(model, input)
-            if _CALLER_INPUT_FIELDS & inference_params.keys()
-            else cohere_embedding_request(model, input, custom_llm_provider)
+            cohere_embedding_request(model, input, custom_llm_provider, (*inference_params, *extra_body_fields))
+            if endpoint_takes_inputs
+            else _request_by_last_item(model, input)
         )
         for k, v in inference_params.items():
             transformed_request[k] = v
@@ -317,6 +331,17 @@ class CohereEmbeddingConfig(BaseEmbeddingConfig):
         optional_params: dict[str, object],
         headers: Mapping[str, object],
     ) -> dict[str, object]:
+        return self.transform_embedding_request_for_call(model, input, optional_params, headers, None, None)
+
+    def transform_embedding_request_for_call(
+        self,
+        model: str,
+        input: AllEmbeddingInputValues,
+        optional_params: Mapping[str, object],
+        headers: Mapping[str, object],
+        api_base: str | None,
+        extra_body: Mapping[str, object] | None,
+    ) -> dict[str, object]:  # mutable-ok: the embedding handler merges extra_body into the returned body
         if isinstance(input, list) and (isinstance(input[0], list) or isinstance(input[0], int)):
             raise ValueError("Input must be a list of strings")
         return cast(
@@ -326,6 +351,8 @@ class CohereEmbeddingConfig(BaseEmbeddingConfig):
                 input=cast(list[str], input) if isinstance(input, list) else [input],
                 inference_params=optional_params,
                 custom_llm_provider="cohere",
+                extra_body_fields=tuple(extra_body or ()),
+                endpoint_takes_inputs=api_base is None or _COHERE_V1_EMBED_PATH.search(urlsplit(api_base).path) is None,
             ),
         )
 

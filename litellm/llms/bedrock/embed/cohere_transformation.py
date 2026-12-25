@@ -4,7 +4,7 @@ Transformation logic from OpenAI /v1/embeddings format to Bedrock Cohere /invoke
 Why separate file? Make it easy to see how transformation works
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Final
 
 from litellm.llms.cohere.embed.transformation import CohereEmbeddingConfig
@@ -32,10 +32,15 @@ class BedrockCohereEmbeddingConfig:
         return "3" in model
 
     def _transform_request(
-        self, model: str, input: list[str], inference_params: dict[str, object], custom_llm_provider: str
+        self,
+        model: str,
+        input: list[str],
+        inference_params: dict[str, object],
+        custom_llm_provider: str,
+        extra_body_fields: Iterable[str] = (),
     ) -> CohereEmbeddingRequest:
         transformed_request: Final = CohereEmbeddingConfig()._transform_request(
-            model, input, inference_params, custom_llm_provider
+            model, input, inference_params, custom_llm_provider, extra_body_fields
         )
 
         new_transformed_request: Final = CohereEmbeddingRequest(
@@ -53,5 +58,6 @@ class BedrockCohereEmbeddingConfig:
         input: list[str],  # mutable-ok: mirrors override contract
         inference_params: dict[str, object],  # mutable-ok: mirrors override contract
         custom_llm_provider: str = "bedrock",
+        extra_body_fields: Iterable[str] = (),
     ) -> CohereEmbeddingRequest:
-        return self._transform_request(model, input, inference_params, custom_llm_provider)
+        return self._transform_request(model, input, inference_params, custom_llm_provider, extra_body_fields)

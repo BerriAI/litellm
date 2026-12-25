@@ -2982,3 +2982,30 @@ def test_bedrock_cohere_drops_a_callers_own_inputs_field_like_before(
         "texts": embed_input,
         "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
     }
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [{"texts": ["from the caller"]}, {"inputs": [{"content": [{"type": "text", "text": "from the caller"}]}]}],
+    ids=["texts", "inputs"],
+)
+def test_bedrock_cohere_sends_a_mixed_list_with_a_callers_extra_body_input_field_like_before(
+    respx_mock: respx.MockRouter, extra_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/model/cohere.embed-v4:0/invoke").mock(
+        return_value=httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]], "inputTextTokenCount": 10})
+    )
+
+    litellm.embedding(
+        model="bedrock/cohere.embed-v4:0",
+        input=[img_base_64, "a caption"],
+        extra_body=extra_body,
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+    )
+
+    assert json.loads(route.calls.last.request.read()) == {
+        **extra_body,
+        "texts": [img_base_64, "a caption"],
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }

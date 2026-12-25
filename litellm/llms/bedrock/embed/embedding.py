@@ -6,7 +6,7 @@ import copy
 import functools
 import json
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, TypeAlias, get_args, overload
 
@@ -170,14 +170,18 @@ def _nova_model_input(extra_body: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _caller_values_for_defaults(
-    provider: str, model: str, input: Sequence[str], extra_body: Mapping[str, object]
+    provider: str, model: str, input: Sequence[str], extra_body: Mapping[str, object], caller_fields: Iterable[str]
 ) -> Mapping[str, object]:
     """The ``extra_body`` values for fields the provider transform only fills with a default, passed as params so the
     default is skipped while an explicit argument for the same field still wins."""
     if provider == "twelvelabs" and is_marengo_3_model(model):
         marengo_3_fields: Final = {**extra_body, **_fields(extra_body.get("modelInput"))}
         return {k: marengo_3_fields[k] for k in _MARENGO_3_PLACED_FIELDS if k in marengo_3_fields}
-    if provider == "cohere" and not sends_cohere_inputs(model, input, "bedrock") and any(map(is_base64_encoded, input)):
+    if (
+        provider == "cohere"
+        and not sends_cohere_inputs(model, input, "bedrock", caller_fields)
+        and any(map(is_base64_encoded, input))
+    ):
         return {}
     source: Final = (
         _nova_options(_nova_model_input(extra_body))
@@ -670,7 +674,9 @@ class BedrockEmbedding(BaseAWSLLM):
         base64_embeddings: Final = _FIELDS.validate_python(optional_params).get("encoding_format") == "base64"
         inference_params = copy.deepcopy(optional_params)
         inference_params = {
-            **_caller_values_for_defaults(provider, bedrock_model, input, extra_body),
+            **_caller_values_for_defaults(
+                provider, bedrock_model, input, extra_body, (*_fields(optional_params), *extra_body)
+            ),
             **{
                 k: v
                 for k, v in inference_params.items()
@@ -684,7 +690,11 @@ class BedrockEmbedding(BaseAWSLLM):
         batch_data: list | None = None
         if provider == "cohere":
             data = BedrockCohereEmbeddingConfig().transform_request(
-                model=bedrock_model, input=input, inference_params=inference_params, custom_llm_provider="bedrock"
+                model=bedrock_model,
+                input=input,
+                inference_params=inference_params,
+                custom_llm_provider="bedrock",
+                extra_body_fields=tuple(extra_body),
             )
         elif provider == "amazon" and bedrock_model in [
             "amazon.titan-embed-image-v1",

@@ -1905,11 +1905,13 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
         )
 
-        data: Final = provider_config.transform_embedding_request(
+        data: Final = provider_config.transform_embedding_request_for_call(
             model=model,
             input=input,
             optional_params=optional_params,
             headers=headers,
+            api_base=api_base,
+            extra_body=embedding_extra_body,
         )
         if embedding_extra_body:
             data.update(embedding_extra_body)
