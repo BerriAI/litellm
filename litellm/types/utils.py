@@ -2726,6 +2726,19 @@ class TextChoices(OpenAIObject):
             return self.dict()
 
 
+def _as_text_choice(choice: object) -> TextChoices | None:
+    if isinstance(choice, TextChoices):
+        return choice
+    if isinstance(choice, dict):
+        return TextChoices(**choice)
+    if not isinstance(choice, BaseModel):
+        return None
+    fields: Final = choice.model_dump()
+    if "text" in fields:
+        return TextChoices(**fields)
+    return TextChoices(index=fields.get("index", 0), finish_reason=fields.get("finish_reason"))
+
+
 class TextCompletionResponse(OpenAIObject):
     """
     {
@@ -2776,15 +2789,7 @@ class TextCompletionResponse(OpenAIObject):
     ) -> None:
         object = "text_completion.chunk" if stream else "text_completion"
         if choices is not None and isinstance(choices, list):
-            new_choices: Final = []
-            for choice in choices:
-                _new_choice = None
-                if isinstance(choice, TextChoices):
-                    _new_choice = choice
-                elif isinstance(choice, dict):
-                    _new_choice = TextChoices(**choice)
-                new_choices.append(_new_choice)
-            choices = new_choices
+            choices = [_as_text_choice(choice) for choice in choices]
         else:
             choices = [TextChoices()]
         if object is not None:

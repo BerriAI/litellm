@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Final, Protocol, cast
 
 import pytest
+from openai.types.completion_choice import CompletionChoice
 
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.types.agents import (
@@ -24,6 +25,7 @@ from litellm.types.interactions.generated import (
 )
 from litellm.types.responses.main import DeleteResponseResult
 from litellm.types.utils import (
+    Delta,
     EmbeddingResponse,
     HiddenParams,
     ImageObject,
@@ -31,6 +33,7 @@ from litellm.types.utils import (
     LiteLLMBatch,
     ModelResponse,
     ModelResponseStream,
+    StreamingChoices,
     TextChoices,
     TextCompletionResponse,
     all_litellm_params,
@@ -116,14 +119,16 @@ def test_text_completion_response_hidden_params_setter_preserves_identity() -> N
             [TextChoices(index=0, text="Hi"), {"index": 1, "text": "Hey", "finish_reason": "stop"}],
             [(0, "Hi", None), (1, "Hey", "stop")],
         ),
+        ([CompletionChoice(index=2, text="Hello", finish_reason="length")], [(2, "Hello", "length")]),
+        ([StreamingChoices(index=2, delta=Delta(content="Hello"), finish_reason="length")], [(2, None, "length")]),
         ([], []),
         (None, [(0, None, None)]),
     ),
-    ids=("instance", "dict", "several", "empty", "omitted"),
+    ids=("instance", "dict", "several", "openai_choice", "chat_choice", "empty", "omitted"),
 )
 def test_text_completion_response_keeps_supplied_choices(
     stream: bool,
-    supplied: list[TextChoices | dict[str, object]] | None,
+    supplied: list[TextChoices | CompletionChoice | StreamingChoices | dict[str, object]] | None,
     expected: list[tuple[int, str | None, str | None]],
 ) -> None:
     response: Final = TextCompletionResponse(model="model", choices=supplied, stream=stream)
