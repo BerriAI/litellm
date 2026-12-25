@@ -2346,6 +2346,28 @@ class TestWebSocketProjectQuotaEnforcement:
         error_event = json.loads(mock_websocket.send_text.call_args[0][0])
         assert (error_event["status"], error_event["error"]["type"]) == (429, "rate_limit_exceeded")
 
+    def test_native_handler_logs_only_the_current_turn_request(self):
+        from unittest.mock import MagicMock
+
+        from litellm.responses.streaming_iterator import ResponsesWebSocketStreaming
+
+        first = {"type": "response.create", "input": "one", "instructions": "Reply briefly"}
+        tool = {"type": "function_call_output", "call_id": "call_1", "output": "two"}
+        second = {"type": "response.create", "response": {"input": [tool], "metadata": {"ignored": True}}}
+        request = {"body": {"model": "demo", "first_message": json.dumps(first)}}
+        connection = MagicMock()
+        connection.litellm_params = {"proxy_server_request": request}
+        connection.copy_for_new_call.side_effect = lambda **_: MagicMock(litellm_params=dict(connection.litellm_params))
+        handler = ResponsesWebSocketStreaming(websocket=MagicMock(), backend_ws=MagicMock(), logging_obj=connection)
+        handler._record_client_frame(json.dumps(first))
+        handler._record_client_frame(json.dumps(second))
+
+        assert [turn.logging_obj.litellm_params["proxy_server_request"]["body"] for turn in handler._open_turns] == [
+            {"model": "demo", "input": "one", "instructions": "Reply briefly"},
+            {"model": "demo", "input": [tool]},
+        ]
+        assert request["body"] == {"model": "demo", "first_message": json.dumps(first)}
+
     @pytest.mark.asyncio
     async def test_native_handler_runs_the_frame_guard_on_every_turn_and_bills_each_turn_its_own_guardrail_records(
         self,

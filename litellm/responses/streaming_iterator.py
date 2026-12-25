@@ -3236,14 +3236,37 @@ def _replace_guardrail_information(bucket: object, guardrail_information: tuple[
         ]
 
 
-def _logged_input_items(client_frame: object) -> tuple[object, ...]:
+def _set_turn_request(turn_logging_obj: LiteLLMLoggingObj, client_frame: object) -> None:
     frame: Final = _json_object_or_none(client_frame)
-    if frame is None or frame.get("type") != "response.create":
-        return ()
-    input_items: Final = _response_create_params(frame).get("input", [])
-    if isinstance(input_items, str):
-        return ({"role": "user", "content": input_items},)
-    return tuple(_json_array_or_empty(input_items))
+    params: Final = (
+        _response_create_params(frame) if frame is not None and frame.get("type") == "response.create" else None
+    )
+    input_items: Final[object] = params.get("input", []) if params is not None else []
+    turn_logging_obj.update_messages(
+        [{"role": "user", "content": input_items}]
+        if isinstance(input_items, str)
+        else list(_json_array_or_empty(input_items))
+    )
+
+    # The proxy's synthetic HTTP request is shared by all turns. Log only the
+    # current guarded frame's prompt fields, never the connection's first frame.
+    litellm_params: Final = turn_logging_obj.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.litellm_params is untyped
+    if not _is_json_object(litellm_params):
+        return
+    request: Final = litellm_params.get("proxy_server_request")
+    if not _is_json_object(request):
+        return
+    body: Final = request.get("body")
+    if not _is_json_object(body):
+        return
+    turn_body: Final = {
+        key: value for key, value in body.items() if key not in ("first_message", "input", "instructions")
+    }
+    if params is not None:
+        turn_body["input"] = input_items
+        if "instructions" in params:
+            turn_body["instructions"] = params["instructions"]
+    litellm_params["proxy_server_request"] = {**request, "body": turn_body}
 
 
 def _record_usage_for_failure(turn_logging_obj: LiteLLMLoggingObj, events: Sequence[Mapping[str, object]]) -> None:
@@ -3573,7 +3596,7 @@ class ResponsesWebSocketStreaming:
         self._detach_budget_reservation()
         _set_turn_guardrail_information(turn_logging_obj, guardrail_information)
         _set_turn_io_token_reservation(turn_logging_obj, io_token_reservation)
-        turn_logging_obj.update_messages(list(_logged_input_items(client_frame)))
+        _set_turn_request(turn_logging_obj, client_frame)
         turn_logging_obj.pre_call(input=client_frame, api_key="")
         self._open_turns = (
             *self._open_turns,

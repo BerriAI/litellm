@@ -25,7 +25,7 @@ export function PrettyMessagesView({ request, response, metrics }: PrettyMessage
     return <RealtimePrettyView response={response} metrics={metrics} />;
   }
 
-  const { requestMessages, responseMessage } = parseMessages(request, response);
+  const { requestMessages, responseMessages } = parseMessages(request, response);
 
   return (
     <div>
@@ -34,7 +34,7 @@ export function PrettyMessagesView({ request, response, metrics }: PrettyMessage
 
       {/* Output Card */}
       <OutputCard
-        message={responseMessage}
+        messages={responseMessages}
         completionTokens={metrics?.completion_tokens}
         outputCost={metrics?.output_cost}
       />

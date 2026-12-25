@@ -29,5 +29,5 @@ export interface ToolCall {
 
 export interface ParsedMessages {
   requestMessages: ParsedMessage[];
-  responseMessage: ParsedMessage | null;
+  responseMessages: ParsedMessage[];
 }
