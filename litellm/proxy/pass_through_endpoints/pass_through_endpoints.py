@@ -4647,16 +4647,44 @@ class SafeRouteAdder:
     def _is_path_registered(app: FastAPI, path: str, methods: list[str]) -> bool:
         """True when a route the app itself defines already serves the path with one of the methods."""
         lazy_owned: Final = lazy_owned_routes(app)
-        return any(id(route) not in lazy_owned for route in SafeRouteAdder._colliding_routes(app, path, methods))
+        return any(
+            id(route) not in lazy_owned and not isinstance(route, YieldsToConfiguredPassThroughRoute)
+            for route in SafeRouteAdder._colliding_routes(app, path, methods)
+        )
 
     @staticmethod
     def builtin_route_serves(app: FastAPI, path: str, methods: Sequence[str]) -> bool:
+        wanted: Final = frozenset(method.upper() for method in methods)
         lazy_owned: Final = lazy_owned_routes(app)
-        return any(
-            id(route) not in lazy_owned
-            and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True
-            for route in SafeRouteAdder._colliding_routes(app, path, methods)
+        builtin_routes: Final = (
+            route
+            for route in app.routes
+            if isinstance(route, Route) and id(route) not in lazy_owned and SafeRouteAdder._is_builtin_route(route)
         )
+        return any(SafeRouteAdder._takes_request(app, route, path, wanted) for route in builtin_routes)
+
+    @staticmethod
+    def _is_builtin_route(route: Route) -> bool:
+        return getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True and not isinstance(
+            route, YieldsToConfiguredPassThroughRoute
+        )
+
+    @staticmethod
+    def _takes_request(app: FastAPI, route: Route, path: str, methods: frozenset[str]) -> bool:
+        if isinstance(route, SwitchedRoute) and route.switched_off:
+            return False
+        if route.path == path:
+            return not methods.isdisjoint(route.methods or ())
+        if "{" in path:
+            return False
+        return any(
+            route.matches(dict(SafeRouteAdder._request_scope(app, path, method)))[0] is Match.FULL for method in methods
+        )
+
+    @staticmethod
+    def _request_scope(app: FastAPI, path: str, method: str) -> Mapping[str, object]:
+        headers: Final = list[tuple[bytes, bytes]]()
+        return {"type": "http", "path": path, "root_path": "", "method": method, "headers": headers, "app": app}
 
     @staticmethod
     def remove_unregistered_routes(app: FastAPI) -> None:
@@ -5453,11 +5481,9 @@ async def initialize_pass_through_endpoints(
     # Drop stale registry entries by their exact route key. registered_routes is keyed by route key
     # ("{id}:{type}:{path}:{methods}"), not endpoint id, so remove_endpoint_routes
     # (which matches on endpoint_id) never matched and left the registry growing every reload cycle.
-    # We pop the key directly and leave openai_routes alone: its append is path-deduped, and the path
-    # is still owned by the live endpoint that was just re-registered under a new id this same cycle.
     for endpoint_key in registered_routes:
         if endpoint_key not in kept_route_keys:
-            _registered_pass_through_routes.pop(endpoint_key, None)
+            InitPassThroughEndpointHelpers.forget_route(endpoint_key)
         elif endpoint_key not in visited_endpoints:
             _registered_pass_through_routes[endpoint_key] = _leaving_served_methods(
                 registered_routes[endpoint_key], served_methods

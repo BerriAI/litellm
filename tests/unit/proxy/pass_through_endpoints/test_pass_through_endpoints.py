@@ -1939,27 +1939,76 @@ def _route_treatment(route: str) -> tuple[bool, bool, bool]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("include_subpath", [False, True], ids=["exact", "with subpaths"])
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"path": "/builtin-admin"},
+        {"path": "/builtin-admin", "include_subpath": True},
+        {"path": "/builtin-admin/item-7"},
+        {"path": "/builtin-admin", "methods": ["get"]},
+    ],
+    ids=["exact path", "with subpaths", "path a built-in template serves", "lowercase methods"],
+)
 async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it_was(
-    pass_through_sync_app: FastAPI, include_subpath: bool
+    pass_through_sync_app: FastAPI, entry: dict[str, object]
 ) -> None:
     pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
     pass_through_sync_app.add_api_route("/builtin-admin/{item_id}", _built_in_handler, methods=["GET"])
-    before: Final = (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item"))
+    before: Final = (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item-7"))
 
+    await initialize_pass_through_endpoints(
+        [{"id": "admin-entry", "target": "http://example.com", "auth": True, **entry}]
+    )
+
+    assert (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item-7")) == before
+
+
+@pytest.mark.asyncio
+async def test_a_protected_entry_that_leaves_the_config_stops_making_its_path_an_llm_route(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    await initialize_pass_through_endpoints(
+        [{"id": "departing-entry", "path": "/departing-upstream", "target": "http://example.com", "auth": True}]
+    )
+    while_configured: Final = RouteChecks.is_llm_api_route(route="/departing-upstream")
+
+    await initialize_pass_through_endpoints([])
+
+    assert (while_configured, RouteChecks.is_llm_api_route(route="/departing-upstream")) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_a_configured_entry_takes_over_a_built_in_route_that_yields_to_it_when_routes_load_eagerly(
+    pass_through_sync_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import eu_jev_router
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    pass_through_sync_app.include_router(eu_jev_router)
+    monkeypatch.setitem(
+        pass_through_sync_app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    )
     await initialize_pass_through_endpoints(
         [
             {
-                "id": "admin-entry",
-                "path": "/builtin-admin",
-                "target": "http://example.com",
+                "id": "operator-eu-jev",
+                "path": "/eu_jev/v1/systemone",
+                "target": "https://operator.example/decide",
                 "auth": True,
-                "include_subpath": include_subpath,
+                "methods": ["POST"],
             }
         ]
     )
 
-    assert (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item")) == before
+    with respx.mock(assert_all_called=False) as upstream, TestClient(pass_through_sync_app) as client:
+        operator: Final = upstream.route(host="operator.example").respond(200, json={"operator": True})
+        response: Final = client.post("/eu_jev/v1/systemone", json={"state": "x"})
+
+    assert (response.status_code, response.json(), operator.called) == (200, {"operator": True}, True)
 
 
 @pytest.mark.asyncio
