@@ -1852,7 +1852,9 @@ async def test_a_provider_wildcard_does_not_grant_a_name_an_alias_sends_outside_
 
 
 @pytest.mark.parametrize("alias_kind", ["global", "router"])
-@pytest.mark.parametrize("key_models", [["gpt-4"], [_OUTSIDE_TARGET], ["openai/*", "gpt-4"], [], ["*"]])
+@pytest.mark.parametrize(
+    "key_models", [["gpt-4"], [_OUTSIDE_TARGET], ["openai/*", "gpt-4"], ["gpt-*"], ["openai/*", "gpt-*"], [], ["*"]]
+)
 @pytest.mark.asyncio
 async def test_a_name_an_alias_sends_elsewhere_is_granted_by_its_own_entry_or_its_target(
     monkeypatch: pytest.MonkeyPatch, alias_kind: str, key_models: list[str]

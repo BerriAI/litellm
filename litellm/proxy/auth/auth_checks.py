@@ -5193,7 +5193,7 @@ def check_model_access_helper(
     team_model_aliases: dict[str, str] | None = None,
     team_id: str | None = None,
     *,
-    match_wildcards: bool = True,
+    match_provider_wildcards: bool = True,
 ) -> bool:
     ## check if model in allowed model names
     from collections import defaultdict
@@ -5220,7 +5220,7 @@ def check_model_access_helper(
     if _model_in_team_aliases(model=model, team_model_aliases=team_model_aliases):
         return True
 
-    if match_wildcards and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=filtered_models):
+    if _wildcard_grants(model, filtered_models, match_provider_wildcards=match_provider_wildcards):
         return True
 
     all_model_access: bool = False
@@ -5380,7 +5380,7 @@ def _can_object_call_model(
             models=models,
             team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
-            match_wildcards=m != rerouted_name,
+            match_provider_wildcards=m != rerouted_name,
         ):
             return True
     if any(
@@ -8783,6 +8783,22 @@ def model_matches_any_wildcard_pattern_in_list(model: str, allowed_model_list: S
         return True
 
     return False
+
+
+def _wildcard_grants(model: str, allowed_model_list: Sequence[str], *, match_provider_wildcards: bool) -> bool:
+    if match_provider_wildcards:
+        return model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=allowed_model_list)
+    return any(
+        _is_wildcard_pattern(pattern)
+        and not _names_a_provider(pattern)
+        and is_model_allowed_by_pattern(model=model, allowed_model_pattern=pattern)
+        for pattern in allowed_model_list
+    )
+
+
+def _names_a_provider(pattern: str) -> bool:
+    prefix, separator, _ = pattern.partition("/")
+    return bool(separator) and prefix in litellm.provider_list
 
 
 def _model_custom_llm_provider_matches_wildcard_pattern(model: str, allowed_model_pattern: str) -> bool:
