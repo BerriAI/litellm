@@ -14,7 +14,9 @@ Flow:
 import json
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from asyncio import CancelledError
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
 
 from pydantic import TypeAdapter
@@ -22,7 +24,8 @@ from pydantic import TypeAdapter
 from litellm._internal_context import is_internal_call
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
-from litellm.responses.mcp.round_billing import first_round_billed_on_failure
+from litellm.litellm_core_utils.hidden_params import served_from_cache
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.llms.openai import ResponseOutputItem, ResponsesAPIResponse
 from litellm.types.vector_stores import VectorStoreSearchResult
 
@@ -371,6 +374,17 @@ def _synthesize_responses_api_response(
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def _first_round_billed_on_failure(logging_obj: object, first_response: ResponsesAPIResponse) -> Generator[None]:
+    try:
+        yield
+    except (Exception, CancelledError):
+        if isinstance(logging_obj, LiteLLMLoggingObj) and not served_from_cache(first_response):
+            served: Final = logging_obj.served_round(first_response)
+            logging_obj.record_served_rounds_for_failure(() if served is None else (served,))
+        raise
+
+
 async def _call_aresponses(input, model: str, tools, **kwargs):  # pragma: no cover – thin wrapper for patching in tests
     from litellm.responses.main import aresponses  # noqa: TID251  # inner call must not re-enter file-search emulation
 
@@ -567,7 +581,7 @@ async def aresponses_with_emulated_file_search(
             message_output=_build_message_output(response_text, []),
         )
 
-    with first_round_billed_on_failure(kwargs.get("litellm_logging_obj"), first_response):
+    with _first_round_billed_on_failure(kwargs.get("litellm_logging_obj"), first_response):
         # 4. Execute each file_search tool call
         file_search_call_id: Final = f"fs_{uuid.uuid4().hex[:24]}"
         tool_results, all_queries, all_results = await _execute_file_search_tool_calls(

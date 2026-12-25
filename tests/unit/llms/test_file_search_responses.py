@@ -18,8 +18,8 @@ import logging
 from datetime import datetime
 from importlib import import_module
 from types import MappingProxyType
-from collections.abc import Callable, Coroutine
-from typing import Any, Dict, Final, List, Optional
+from collections.abc import Callable, Coroutine, Mapping
+from typing import Any, Dict, Final, List, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -29,7 +29,9 @@ import respx
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.utils import _failure_fields_to_lift
-from litellm.types.utils import ModelResponse, Usage
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.utils import ModelResponse, StandardLoggingPayload, Usage
 
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     _decode_vector_store_ids_in_tools,
@@ -1158,37 +1160,54 @@ def _round_cost(usage: tuple[int, int]) -> float:
     )
 
 
+def _search_hits(warehouse_code: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "object": "vector_store.search_results.page",
+            "search_query": ["Zephyr warehouse code"],
+            "data": [
+                {
+                    "file_id": "file-zephyr",
+                    "filename": "zephyr.md",
+                    "score": 0.91,
+                    "attributes": {},
+                    "content": [{"type": "text", "text": f"Zephyr warehouse code: {warehouse_code}."}],
+                }
+            ],
+            "has_more": False,
+            "next_page": None,
+        },
+    )
+
+
 def _serve_early_end(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, rounds: list[httpx.Response | Callable[[httpx.Request], Coroutine[object, object, httpx.Response]]]
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    rounds: list[httpx.Response | Callable[[httpx.Request], Coroutine[object, object, httpx.Response]]],
+    searches: list[httpx.Response] | None = None,
 ) -> respx.Route:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     monkeypatch.setenv("OPENAI_API_KEY", "fs-early-end-openai")
     litellm.in_memory_llm_clients_cache.flush_cache()
-    respx_mock.post(f"https://api.openai.com/v1/vector_stores/{_EARLY_END_STORE}/search").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "object": "vector_store.search_results.page",
-                "search_query": ["Zephyr warehouse code"],
-                "data": [
-                    {
-                        "file_id": "file-zephyr",
-                        "filename": "zephyr.md",
-                        "score": 0.91,
-                        "attributes": {},
-                        "content": [{"type": "text", "text": "Zephyr warehouse code: WH-7."}],
-                    }
-                ],
-                "has_more": False,
-                "next_page": None,
-            },
-        )
-    )
+    vector_store: Final = respx_mock.post(f"https://api.openai.com/v1/vector_stores/{_EARLY_END_STORE}/search")
+    _ = vector_store.mock(return_value=_search_hits("WH-7")) if searches is None else vector_store.mock(side_effect=searches)
     return respx_mock.post(f"{_EARLY_END_API_BASE}/v1/messages").mock(side_effect=rounds)
 
 
-def _early_end_logging_obj(call_id: str) -> Logging:
+class _SuccessRows(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: tuple[StandardLoggingPayload, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.rows = (*self.rows, cast(StandardLoggingPayload, kwargs["standard_logging_object"]))
+
+
+def _early_end_logging_obj(call_id: str, success_rows: _SuccessRows | None = None) -> Logging:
     return Logging(
         model=_EARLY_END_MODEL,
         messages=[{"role": "user", "content": "What is Zephyr's warehouse code?"}],
@@ -1197,6 +1216,24 @@ def _early_end_logging_obj(call_id: str) -> Logging:
         start_time=datetime(2026, 1, 1),
         litellm_call_id=call_id,
         function_id=call_id,
+        dynamic_async_success_callbacks=[] if success_rows is None else [success_rows],
+    )
+
+
+def _router_retrying_once() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-fs",
+                "litellm_params": {
+                    "model": _EARLY_END_MODEL,
+                    "api_key": "fs-early-end-anthropic",
+                    "api_base": _EARLY_END_API_BASE,
+                },
+            }
+        ],
+        num_retries=1,
+        retry_after=0,
     )
 
 
@@ -1270,24 +1307,10 @@ async def test_emulated_file_search_failing_every_router_retry_bills_each_paid_f
         monkeypatch,
         [_search_round("msg_search_1", (610, 71)), _overloaded(), _search_round("msg_search_2", (640, 80)), _overloaded()],
     )
-    router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": "claude-fs",
-                "litellm_params": {
-                    "model": _EARLY_END_MODEL,
-                    "api_key": "fs-early-end-anthropic",
-                    "api_base": _EARLY_END_API_BASE,
-                },
-            }
-        ],
-        num_retries=1,
-        retry_after=0,
-    )
     logging_obj: Final = _early_end_logging_obj("fs-early-end-every-retry")
 
     with pytest.raises(litellm.InternalServerError):
-        await router.aresponses(
+        await _router_retrying_once().aresponses(
             model="claude-fs",
             input="What is Zephyr's warehouse code?",
             tools=[{"type": "file_search", "vector_store_ids": [_EARLY_END_STORE]}],
@@ -1298,3 +1321,61 @@ async def test_emulated_file_search_failing_every_router_retry_bills_each_paid_f
     billed_tokens, billed_cost = _billed_on_failure(logging_obj)
     assert billed_tokens == (610 + 640, 71 + 80)
     assert billed_cost == pytest.approx(_round_cost((610, 71)) + _round_cost((640, 80)))
+
+
+@pytest.mark.asyncio
+async def test_emulated_file_search_retry_that_succeeds_also_bills_the_failed_attempts_paid_first_round(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    anthropic: Final = _serve_early_end(
+        respx_mock,
+        monkeypatch,
+        [_search_round("msg_search_1", (610, 71)), _overloaded(), _search_round("msg_search_2", (640, 80)), _answer_round((900, 40))],
+    )
+    success_rows: Final = _SuccessRows()
+
+    response: Final = await _router_retrying_once().aresponses(
+        model="claude-fs",
+        input="What is Zephyr's warehouse code?",
+        tools=[{"type": "file_search", "vector_store_ids": [_EARLY_END_STORE]}],
+        litellm_logging_obj=_early_end_logging_obj("fs-early-end-retry-recovers", success_rows),
+    )
+    for _ in range(200):
+        if success_rows.rows:
+            break
+        await asyncio.sleep(0.01)
+
+    assert anthropic.call_count == 4
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.usage is not None
+    assert len(success_rows.rows) == 1
+    row: Final = success_rows.rows[0]
+    assert row["response_cost"] == pytest.approx(_round_cost((610, 71)) + _round_cost((640, 80)) + _round_cost((900, 40)))
+    assert (row["prompt_tokens"] - response.usage.input_tokens, row["completion_tokens"] - response.usage.output_tokens) == (
+        610,
+        71,
+    )
+
+
+@pytest.mark.asyncio
+async def test_emulated_file_search_bills_nothing_for_a_first_round_served_from_the_response_cache(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    anthropic: Final = _serve_early_end(
+        respx_mock,
+        monkeypatch,
+        [_search_round("msg_search", (610, 71)), _answer_round((900, 40)), _overloaded()],
+        searches=[_search_hits("WH-7"), _search_hits("WH-9")],
+    )
+    await _early_end_request(_early_end_logging_obj("fs-early-end-cache-warm"))
+    logging_obj: Final = _early_end_logging_obj("fs-early-end-cached-first-round")
+
+    with pytest.raises(litellm.InternalServerError):
+        await _early_end_request(logging_obj)
+
+    assert anthropic.call_count == 3
+    lifted: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    assert lifted.get("response_cost") in (None, 0, 0.0)
+    billed: Final = lifted.get("combined_usage_object")
+    assert billed is None or (isinstance(billed, Usage) and billed.completion_tokens == 0)
