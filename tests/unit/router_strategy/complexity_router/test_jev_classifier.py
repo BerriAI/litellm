@@ -1381,3 +1381,83 @@ def test_jev_input_targets_still_takes_a_router_with_a_deprecation_warning() -> 
 
     assert old_way == jev_input_targets(router._core_ctx, config)
     assert [target.max_tokens for target in old_way] == [1234]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_chars", "known_limit"), [(None, None), (100, None), (100, 8192)])
+async def test_jev_classifier_current_ask_max_chars_caps_ask_and_preserves_routed_messages(
+    max_chars: int | None,
+    known_limit: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(litellm.model_cost, "typesafe/jev-latest", deepcopy(litellm.model_cost["typesafe/jev-latest"]))
+    prior_ask: Final = "PRIOR_TURN_CONTEXT"
+    current_ask: Final = ("H" * 40) + ("_ELIDED_CENTER_TOKEN_" * 20) + ("T" * 80)
+    messages: Final = [
+        {"role": "user", "content": prior_ask},
+        {"role": "user", "content": current_ask},
+    ]
+    original: Final = deepcopy(messages)
+    router: Final = litellm.Router(
+        model_list=(
+            [
+                {
+                    "model_name": "budget-model",
+                    "litellm_params": {
+                        "model": "typesafe/jev-latest",
+                        "api_key": "test",
+                        "api_base": "https://budget.test",
+                    },
+                    "model_info": {"max_input_tokens": known_limit},
+                }
+            ]
+            if known_limit is not None
+            else []
+        ),
+        num_retries=0,
+    )
+    handler: Final = AsyncHTTPHandler()
+    handler.client = httpx.AsyncClient()
+    classifier: Final = ComplexityRouter(
+        "bounded-classifier",
+        RoutingContext(router),
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": ({"deployment_name": "budget-model"} if known_limit is not None else {}),
+            "tiers": {"SIMPLE": "cheap", "REASONING": "deep"},
+            "classifier_current_ask_max_chars": max_chars,
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+        jev_client=None if known_limit is not None else HttpJevClassifierClient("test", "https://budget.test", handler),
+        derive_savings_baseline=False,
+    )
+    try:
+        with respx.mock(assert_all_called=True) as upstream:
+            route: Final = upstream.route(method="POST").respond(json={"answers": {"tier": _answer().model_dump()}})
+            result: Final = await classifier.async_pre_routing_hook(
+                model="bounded-classifier",
+                request_kwargs={"messages": messages},
+                messages=messages,
+            )
+        assert result is not None and result.routing_decision is not None
+        decision: Final = result.routing_decision
+        assert decision["cause"] == "jev_classifier"
+        assert messages == original
+        assert result.messages is None or result.messages == original
+        sent: Final = JevSystemOneRequest.model_validate_json(route.calls[0].request.content)
+        assert prior_ask in sent.state
+        if max_chars is None:
+            assert sent.state.endswith(f"Classify this message:\n{current_ask}")
+            assert "..." not in sent.state
+        else:
+            expected_capped: Final = f"{current_ask[:30]}...{current_ask[len(current_ask) - 70 :]}"
+            assert sent.state.endswith(f"Classify this message:\n{expected_capped}")
+            assert "_ELIDED_CENTER_TOKEN_" not in sent.state
+            if known_limit is not None:
+                assert decision["classifier_input_budget_status"] == "within_budget"
+                assert decision["classifier_input_truncated"] is False
+    finally:
+        await GLOBAL_LOGGING_WORKER.flush()
+        await handler.client.aclose()

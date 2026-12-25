@@ -3058,6 +3058,50 @@ class TestCapabilityClassifier:
         assert (await router.aclassify("Fix another issue")).tier == ComplexityTier.REASONING
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("multi_turn", (False, True))
+    @pytest.mark.parametrize("max_chars", (None, 100))
+    async def test_capability_classifier_caps_current_ask_without_changing_routed_messages(
+        self, mock_router_instance: MagicMock, multi_turn: bool, max_chars: int | None
+    ) -> None:
+        mock_router_instance.acompletion = AsyncMock(return_value=_llm_response(_capability_reply(p_solve=0.8)))
+        router: Final = self._router(
+            mock_router_instance,
+            classifier_current_ask_max_chars=max_chars,
+            capability_classifier_config={
+                "efficient_tier": "SIMPLE",
+                "capable_tier": "REASONING",
+                "base_threshold": 0.5,
+            },
+        )
+        opening: Final = "INITIAL_OPENING_TASK_" + ("EARLY_DETAIL " * 15) + "_INITIAL_END"
+        current_ask: Final = "CURRENT_HEAD_START_" + ("MIDDLE_LOG_LINE " * 30) + "_CURRENT_TAIL_END"
+        messages: Final = (
+            [{"role": "user", "content": opening}, {"role": "user", "content": current_ask}]
+            if multi_turn
+            else [{"role": "user", "content": current_ask}]
+        )
+        original: Final = deepcopy(messages)
+
+        result: Final = await router.async_pre_routing_hook(
+            model="capability-router",
+            request_kwargs={"messages": messages},
+            messages=messages,
+        )
+
+        assert result is not None and result.model == "efficient-model"
+        assert messages == original
+        assert result.messages == original
+        sent_messages: Final = mock_router_instance.acompletion.call_args.kwargs["messages"]
+        expected_current: Final = (
+            current_ask if max_chars is None else f"{current_ask[:30]}...{current_ask[len(current_ask) - 70 :]}"
+        )
+        if multi_turn:
+            assert sent_messages[1]["content"] == opening
+            assert sent_messages[2]["content"] == expected_current
+        else:
+            assert sent_messages[1]["content"] == expected_current
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("reply", ("invalid JSON", _capability_reply(p_solve=0.0)))
     async def test_adaptive_selection_cannot_undo_a_capable_verdict(
         self, mock_router_instance: MagicMock, reply: str
@@ -11812,10 +11856,67 @@ class TestContextAwareClassifier:
             ComplexityRouterConfig,
         )
 
-        config = ComplexityRouterConfig()
+        config: Final = ComplexityRouterConfig()
 
         assert config.classifier_context_budget_chars == DEFAULT_CLASSIFIER_CONTEXT_BUDGET_CHARS
         assert config.classifier_context_per_turn_chars is None
+        assert config.classifier_current_ask_max_chars is None
+
+    @pytest.mark.parametrize("invalid_cap", [0, -10, True, False, 1.5, "200"])
+    def test_classifier_current_ask_max_chars_rejects_invalid_values(self, invalid_cap: object) -> None:
+        from litellm.router_strategy.complexity_router.config import ComplexityRouterConfig
+
+        with pytest.raises(ValidationError, match="classifier_current_ask_max_chars"):
+            ComplexityRouterConfig.model_validate({"classifier_current_ask_max_chars": invalid_cap})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_chars", [None, 100])
+    async def test_classifier_current_ask_max_chars_caps_quoted_ask_and_leaves_routed_ask_unchanged(
+        self,
+        mock_router_instance: MagicMock,
+        llm_classifier_config: Mapping[str, object],
+        max_chars: int | None,
+    ) -> None:
+        from litellm.router_strategy.complexity_router.complexity_router import _TRUNCATION_MARKER
+
+        mock_router_instance.acompletion = AsyncMock(return_value=_llm_response('{"tier": "COMPLEX"}'))
+        router: Final = ComplexityRouter(
+            model_name="test-complexity-router",
+            ctx=RoutingContext(mock_router_instance),
+            complexity_router_config={
+                **llm_classifier_config,
+                "classifier_current_ask_max_chars": max_chars,
+                "session_affinity": False,
+            },
+        )
+        prior_ask: Final = "PRIOR_TURN_CONTEXT"
+        current_ask: Final = ("H" * 40) + ("_ELIDED_CENTER_TOKEN_" * 20) + ("T" * 80)
+        messages: Final = [
+            {"role": "user", "content": prior_ask},
+            {"role": "user", "content": current_ask},
+        ]
+        original: Final = deepcopy(messages)
+
+        result: Final = await router.async_pre_routing_hook(
+            model="test-complexity-router",
+            request_kwargs={"messages": messages},
+            messages=messages,
+        )
+
+        assert result is not None and result.routing_decision is not None
+        assert result.routing_decision["cause"] == "llm_classifier"
+        assert result.routing_decision["tier"] == "COMPLEX"
+        assert messages == original
+        assert result.messages == original
+        user_payload: Final = str(mock_router_instance.acompletion.call_args.kwargs["messages"][1]["content"])
+        assert prior_ask in user_payload
+        if max_chars is None:
+            assert user_payload.endswith(f"Classify this message:\n{current_ask}")
+            assert _TRUNCATION_MARKER not in user_payload
+        else:
+            expected_capped: Final = f"{current_ask[:30]}{_TRUNCATION_MARKER}{current_ask[len(current_ask) - 70 :]}"
+            assert user_payload.endswith(f"Classify this message:\n{expected_capped}")
+            assert "_ELIDED_CENTER_TOKEN_" not in user_payload
 
     def test_prior_turn_context_strips_every_configured_pair(self):
         """The classifier's context window is stripped with the same pairs as the ask.

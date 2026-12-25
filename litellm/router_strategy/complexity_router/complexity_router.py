@@ -2386,7 +2386,12 @@ class ComplexityRouter(CustomLogger):
             )
 
         budgeted: Final = await offload_token_count(fit_jev_request)(
-            build_request, prompt, system_prompt, jev_input_targets(self.ctx, config), _truncate
+            build_request,
+            prompt,
+            system_prompt,
+            jev_input_targets(self.ctx, config),
+            _truncate,
+            self.config.classifier_current_ask_max_chars,
         )
         request: Final = budgeted.request
         if request is None:
@@ -2651,6 +2656,10 @@ class ComplexityRouter(CustomLogger):
             else system_prompt
         )
 
+    def _cap_classifier_current_ask(self, prompt: str) -> str:
+        max_chars: Final = self.config.classifier_current_ask_max_chars
+        return prompt if max_chars is None else _truncate(prompt, max_chars)
+
     def _classifier_context_payload(
         self,
         prompt: str,
@@ -2720,7 +2729,12 @@ class ComplexityRouter(CustomLogger):
         marker_pairs: Final = self._reminder_markers_for_request(request_kwargs or {})
         encrypted_task: Final = _encrypted_classifier_task(request_kwargs, marker_pairs)
         user_payload: Final = self._classifier_context_payload(
-            prompt, system_prompt, request_kwargs, messages, encrypted_task=encrypted_task is not None
+            self._cap_classifier_current_ask(prompt),
+            system_prompt,
+            request_kwargs,
+            messages,
+            encrypted_task=encrypted_task is not None,
+            current_ask_for_history=prompt,
         )
 
         image_parts: Final = self._classifier_image_parts(messages)
@@ -2769,14 +2783,18 @@ class ComplexityRouter(CustomLogger):
         asks_newest_first: Final = (
             () if encrypted_task is not None else tuple(_iter_human_asks_newest_first(messages or (), markers))
         )
+        raw_opening_task: Final = asks_newest_first[-1] if asks_newest_first else prompt
+        raw_latest_follow_up: Final = asks_newest_first[0] if len(asks_newest_first) > 1 else None
         opening_task: Final = (
             "The delegated task in the following agent_message."
             if encrypted_task is not None
-            else asks_newest_first[-1]
-            if asks_newest_first
-            else prompt
+            else raw_opening_task
+            if raw_latest_follow_up is not None
+            else self._cap_classifier_current_ask(raw_opening_task)
         )
-        latest_follow_up: Final = asks_newest_first[0] if len(asks_newest_first) > 1 else None
+        latest_follow_up: Final = (
+            None if raw_latest_follow_up is None else self._cap_classifier_current_ask(raw_latest_follow_up)
+        )
         task_messages: list[AllMessageValues] = [  # mutable-ok: the latest message gains optional image parts below
             {"role": "user", "content": opening_task},
         ]
@@ -2834,14 +2852,15 @@ class ComplexityRouter(CustomLogger):
         request: Final[Mapping[str, object]] = request_kwargs or MappingProxyType({})
         markers: Final = self._reminder_markers_for_request(request)
         encrypted: Final = _encrypted_classifier_task(request_kwargs, markers)
+        raw_asks: Final = tuple(reversed(tuple(_iter_human_asks_newest_first(messages or (), markers)))) or (prompt,)
         asks: Final = (
             ("The delegated task in the following agent_message.",)
             if encrypted is not None
-            else tuple(reversed(tuple(_iter_human_asks_newest_first(messages or (), markers))))
+            else (*raw_asks[:-1], self._cap_classifier_current_ask(raw_asks[-1]))
         )
         task_context: Final[LLMV2TaskContext] = {
             "caller_constraints": self._classifier_caller_constraints(system_prompt, request_kwargs),
-            "task_and_follow_ups": asks or (prompt,),
+            "task_and_follow_ups": asks,
         }
         task: Final = json.dumps(task_context)
         image_parts: Final = self._classifier_image_parts(messages)
