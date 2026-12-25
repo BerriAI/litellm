@@ -837,6 +837,18 @@ def test_json_data_that_names_a_type_of_its_own_is_not_seen_as_media() -> None:
 
 
 @pytest.mark.parametrize(
+    "decisions_input",
+    [
+        [{"type": ["image"], "text": "hi"}],
+        [{"role": "user", "content": [{"type": ["input_image"]}]}],
+        {"type": {"image": "document"}, "value": "refund please"},
+    ],
+)
+def test_a_decisions_input_whose_type_is_not_a_string_is_not_seen_as_media(decisions_input: object) -> None:
+    assert not decisions_body_holds_media({**DECISIONS_BODY, "input": decisions_input})
+
+
+@pytest.mark.parametrize(
     "part",
     [
         {"type": "input_image", "image_url": "https://example.com/receipt.png"},

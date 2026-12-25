@@ -403,9 +403,14 @@ _JSON_ARRAY: Final = TypeAdapter(Sequence[object])
 def _holds_media_part(decisions_input: object) -> bool:
     blocks: Final = tuple(str_keyed(block) for block in (_json_array(decisions_input) or (decisions_input,)))
     parts: Final = chain.from_iterable(_json_array(block.get("content")) for block in blocks)
-    return any(block.get("type") in _DECISIONS_MEDIA_BLOCK_TYPES for block in blocks) or any(
-        str_keyed(part).get("type") in _DECISIONS_MEDIA_PART_TYPES for part in parts
+    return any(_is_typed(block, _DECISIONS_MEDIA_BLOCK_TYPES) for block in blocks) or any(
+        _is_typed(str_keyed(part), _DECISIONS_MEDIA_PART_TYPES) for part in parts
     )
+
+
+def _is_typed(block: Mapping[str, object], types: frozenset[str]) -> bool:
+    block_type: Final = block.get("type")
+    return isinstance(block_type, str) and block_type in types
 
 
 def _json_array(value: object) -> Sequence[object]:
