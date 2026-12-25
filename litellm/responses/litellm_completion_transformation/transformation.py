@@ -4309,7 +4309,7 @@ class LiteLLMCompletionResponsesConfig:
         return anthropic_stop_reason(choice.message) == "pause_turn"
 
     @staticmethod
-    def _responses_status_for_choice(choice: Choices) -> ResponsesAPIStatus:
+    def responses_status_for_choice(choice: Choices) -> ResponsesAPIStatus:
         if LiteLLMCompletionResponsesConfig._is_paused_turn(choice):
             return "completed"
         return LiteLLMCompletionResponsesConfig._map_chat_completion_finish_reason_to_responses_status(
@@ -4497,7 +4497,7 @@ class LiteLLMCompletionResponsesConfig:
             previous_response_id=echoed.get("previous_response_id"),
             reasoning=echoed_reasoning(responses_api_request),
             status=(
-                LiteLLMCompletionResponsesConfig._responses_status_for_choice(choices[0]) if choices else "incomplete"
+                LiteLLMCompletionResponsesConfig.responses_status_for_choice(choices[0]) if choices else "incomplete"
             ),
             text=echoed.get("text") or {},
             truncation=echoed.get("truncation"),
@@ -4698,7 +4698,7 @@ class LiteLLMCompletionResponsesConfig:
                         GenericResponseOutputItem(
                             type="reasoning",
                             id=mint_reasoning_item_id(),
-                            status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice),
+                            status=LiteLLMCompletionResponsesConfig.responses_status_for_choice(choice),
                             role="assistant",
                             content=[
                                 OutputText(
@@ -4782,6 +4782,7 @@ class LiteLLMCompletionResponsesConfig:
             message.model_copy(
                 update={
                     "id": message.id if index == 0 else f"msg_{uuid.uuid4()}",
+                    "status": message.status if index == len(texts) - 1 and written[-1][0] else "completed",
                     "content": [
                         OutputText(
                             type="output_text",
@@ -4920,7 +4921,7 @@ class LiteLLMCompletionResponsesConfig:
                     GenericResponseOutputItem(
                         type="message",
                         id=f"msg_{uuid.uuid4()}",
-                        status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice),
+                        status=LiteLLMCompletionResponsesConfig.responses_status_for_choice(choice),
                         role=choice.message.role,
                         content=list(content),
                     )

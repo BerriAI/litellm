@@ -1426,7 +1426,9 @@ def resolve_counted_tool_fields(
     return resolved
 
 
-def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: dict[str, str]) -> ProxyException:
+def proxy_exception_from_http_exception(
+    exc: StarletteHTTPException, headers: dict[str, str], *, keep_status: bool = False
+) -> ProxyException:
     raw_detail: Final = attribute_of(exc, "detail", str(exc))
     message, structured_fields = serialize_http_exception_detail(raw_detail)
     existing_fields: Final = getattr(exc, "provider_specific_fields", None) or {}
@@ -1439,7 +1441,7 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
         code=error_status,
         provider_specific_fields=merged_fields,
         headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
-        keep_status=_message_beside_kind(raw_detail) is not None,
+        keep_status=keep_status or _message_beside_kind(raw_detail) is not None,
     )
 
 
