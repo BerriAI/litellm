@@ -1126,6 +1126,7 @@ class ModelResponseIterator:
         self._offsets_after_held_prose: Mapping[int, int] = MappingProxyType({})
         self._offsets_after_released_prose: Mapping[int, int] = MappingProxyType({})
         self._redacted_thinking_block_indexes: frozenset[int] = frozenset()
+        self._released_offsets_sent: bool = False
         self._schemaless_input_started: bool = False
 
         # For handling partial JSON chunks from fragmentation
@@ -1621,6 +1622,7 @@ class ModelResponseIterator:
                 provider_specific_fields.update(stop_reason_fields)
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 provider_specific_fields.update(self._released_text_offsets())
+                self._released_offsets_sent = True
                 if container:
                     provider_specific_fields["container"] = container
                     # Store container_id and re-emit code_interpreter_results
@@ -1885,14 +1887,15 @@ class ModelResponseIterator:
         text: Final = (
             unsent + self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
         )
-        if not text:
+        if not text and (self._released_offsets_sent or not self._offsets_after_released_prose):
             return None
+        self._released_offsets_sent = True
         return ModelResponseStream(
             choices=[
                 StreamingChoices(
                     index=0,
                     delta=Delta(
-                        content=text,
+                        content=text or None,
                         provider_specific_fields=dict(self._released_text_offsets()) or None,
                         thinking_blocks=list(self._released_offset_fragments()) or None,
                     ),

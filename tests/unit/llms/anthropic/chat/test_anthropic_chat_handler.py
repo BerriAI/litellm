@@ -6308,6 +6308,38 @@ def test_streamed_prose_released_before_a_caller_tool_keeps_its_place_without_pr
     ]
 
 
+def test_a_stream_cut_after_a_caller_tool_started_sends_the_place_of_the_thinking_once() -> None:
+    events: Final = (
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Here you go."}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "signature_delta", "signature": "sig"}},
+        {"type": "content_block_stop", "index": 1},
+        {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
+        },
+    )
+    iterator: Final = ModelResponseIterator(
+        streaming_response=iter([f"data: {json.dumps(event)}" for event in events]),
+        sync_stream=True,
+        json_mode=True,
+        response_format_schema=response_format_schema({"type": "object", "properties": {"city": {"type": "string"}}}),
+    )
+
+    chunks: Final = list(iterator)
+
+    fragments: Final = [getattr(chunk.choices[0].delta, "thinking_blocks", None) for chunk in chunks]
+    assert [fragment for fragment in fragments if fragment] == [
+        [{"type": "thinking", "thinking": "", "signature": "sig", "index": 0}],
+        [{"type": "thinking", "thinking": "", "index": 0, "text_offset": 12}],
+    ]
+    assert chunks[-1].choices[0].delta.provider_specific_fields == {"thinking_text_offsets": [12]}
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Here you go."
+
+
 def test_prose_released_by_a_cut_stream_keeps_the_place_of_the_thinking_after_it() -> None:
     iterator: Final = ModelResponseIterator(
         streaming_response=None,
