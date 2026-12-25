@@ -6075,6 +6075,12 @@ async def test_guarded_part_outside_user_turns_keeps_the_full_input_check_with_t
 
 _BLOCKED_QUESTION: Final = "Tell me about hexblade in one sentence."
 _REPLY_RULE: Final = "Reply with only the word OK."
+_IMAGE_PART: Final = {
+    "type": "image_url",
+    "image_url": {
+        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
+    },
+}
 
 
 def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
@@ -6131,6 +6137,31 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
                 {"role": "user", "content": "Be brief."},
                 reply_rule,
             ]
+        case "empty_user_turn":
+            return [question, {"role": "assistant", "content": "Sure."}, {"role": "user", "content": ""}]
+        case "empty_text_part_user_turn":
+            empty_part: Final = [{"type": "text", "text": ""}]
+            return [question, {"role": "assistant", "content": "Sure."}, {"role": "user", "content": empty_part}]
+        case "whitespace_user_turn":
+            return [question, {"role": "assistant", "content": "Sure."}, {"role": "user", "content": "  \n"}]
+        case "image_only_user_turn":
+            return [question, {"role": "assistant", "content": "Sure."}, {"role": "user", "content": [_IMAGE_PART]}]
+        case "system_after_image_only_user_turn":
+            return [*_conversation_ending_in("image_only_user_turn"), reply_rule]
+        case "system_after_empty_user_turn":
+            return [*_conversation_ending_in("empty_user_turn"), reply_rule]
+        case "empty_user_turn_after_tool_result":
+            return [*_conversation_ending_in("tool_result"), {"role": "user", "content": ""}]
+        case "empty_user_turn_after_user_turn":
+            return [*_conversation_ending_in("user_turn"), {"role": "user", "content": ""}]
+        case "user_turn_with_an_empty_text_part":
+            parts: Final = [{"type": "text", "text": _REPLY_RULE}, {"type": "text", "text": ""}]
+            return [question, {"role": "assistant", "content": "Sure."}, {"role": "user", "content": parts}]
+        case "empty_user_turn_after_guarded_question":
+            return [
+                {"role": "user", "content": [{"type": "guarded_text", "text": _BLOCKED_QUESTION}]},
+                *_conversation_ending_in("empty_user_turn")[1:],
+            ]
     raise AssertionError(shape)
 
 
@@ -6152,9 +6183,18 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
         ),
         ("user_turn", (_REPLY_RULE,)),
         ("system_after_user_turn", ("Be brief.", f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n")),
+        ("empty_user_turn", ()),
+        ("empty_text_part_user_turn", ()),
+        ("whitespace_user_turn", ()),
+        ("image_only_user_turn", ()),
+        ("system_after_image_only_user_turn", ()),
+        ("system_after_empty_user_turn", ()),
+        ("empty_user_turn_after_user_turn", (_REPLY_RULE,)),
+        ("user_turn_with_an_empty_text_part", (_REPLY_RULE,)),
+        ("empty_user_turn_after_guarded_question", (_BLOCKED_QUESTION,)),
     ],
 )
-async def test_trailing_guard_wrap_never_shrinks_the_input_check_to_a_converted_system_turn(
+async def test_trailing_guard_wrap_never_shrinks_the_input_check_to_turns_without_user_text(
     use_async: bool, shape: str, guarded_texts: tuple[str, ...]
 ):
     config: Final = AmazonConverseConfig()
@@ -6181,6 +6221,7 @@ async def test_trailing_guard_wrap_never_shrinks_the_input_check_to_a_converted_
     [
         ("tool_result", ()),
         ("system_after_tool_result", ()),
+        ("empty_user_turn_after_tool_result", ()),
         ("tool_result_after_guarded_question", (_BLOCKED_QUESTION, "[tool result for call_1: Sunny.]")),
         (
             "guarded_tool_call_after_guarded_question",

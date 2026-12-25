@@ -542,15 +542,21 @@ def _becomes_a_user_turn_with_tool_results_as_text(message: object) -> bool:
     return _becomes_a_user_turn(message) or message_field(message, "role") in ("tool", "function")
 
 
-def _gets_guarded_when_trailing(message: object) -> bool:
+def _is_blank_text(text: object) -> bool:
+    return isinstance(text, str) and not text.strip()
+
+
+def _is_text_part_to_check(part: object) -> bool:
+    return message_field(part, "type") == "text" and not _is_blank_text(message_field(part, "text"))
+
+
+def _has_user_text_to_check(message: object) -> bool:
+    if not _is_user_turn(message):
+        return False
     content: Final = message_field(message, "content")
-    if is_system_message(message):
-        return content != "" if isinstance(content, str) else any(map(_is_non_empty_text_part, parts_of(content)))
-    return isinstance(content, str) or any(message_field(part, "type") == "text" for part in parts_of(content))
-
-
-def _is_non_empty_text_part(part: object) -> bool:
-    return message_field(part, "type") == "text" and bool(message_field(part, "text"))
+    if isinstance(content, str):
+        return not _is_blank_text(content)
+    return any(map(_is_text_part_to_check, parts_of(content)))
 
 
 def _is_guarded_turn_outside_user_turns(message: object) -> bool:
@@ -873,7 +879,11 @@ class AmazonConverseConfig(BaseConfig):
                 # Convert text elements to guarded_text
                 new_content = []
                 for item in content:
-                    if isinstance(item, dict) and item.get("type") == "text":
+                    if (
+                        isinstance(item, dict)
+                        and item.get("type") == "text"
+                        and not _is_blank_text(_JSON_OBJECT.validate_python(item).get("text"))
+                    ):
                         new_item = {
                             "type": "guarded_text",
                             "text": item["text"],
@@ -884,7 +894,7 @@ class AmazonConverseConfig(BaseConfig):
                         new_content.append(item)
 
                 messages_copy[user_message_index]["content"] = new_content
-            elif isinstance(content, str):
+            elif isinstance(content, str) and not _is_blank_text(content):
                 # If content is a string, convert it to guarded_text
                 messages_copy[user_message_index]["content"] = [
                     {
@@ -2375,17 +2385,18 @@ class AmazonConverseConfig(BaseConfig):
         remaining: Final = messages[_leading_system_count(messages) :]
         return "guardrailConfig" in optional_params and (
             any(map(_is_guarded_user_turn, remaining))
-            or any(map(_gets_guarded_when_trailing, self._turns_the_trailing_wrap_guards(messages, optional_params)))
+            or bool(self._turns_the_trailing_wrap_guards(messages, optional_params))
         )
 
     def _turns_the_trailing_wrap_guards(
         self, messages: Sequence[AllMessageValues], optional_params: Mapping[str, object]
     ) -> tuple[AllMessageValues, ...]:
-        """The turns that end the request as user turns, or none when no user turn is among them.
+        """The turns that end the request as user turns, or none when no user turn among them has text to check.
 
-        A converted system turn is not user input, so guarding it alone would shrink the input check to the system
-        text and let a blocked word in an earlier user turn through. Tool results rewritten as text become user turns
-        too, so a user turn right before them stays in the wrap.
+        A converted system turn or a tool result is not the user's input, and neither is an empty or image-only user
+        turn, so guarding only those would shrink the input check to them and let a blocked word in an earlier user
+        turn through. Tool results rewritten as text become user turns too, so a user turn right before them stays in
+        the wrap.
         """
         remaining: Final = messages[_leading_system_count(messages) :]
         reordered: Final = chain.from_iterable(
@@ -2398,7 +2409,7 @@ class AmazonConverseConfig(BaseConfig):
             else _becomes_a_user_turn
         )
         trailing: Final = tuple(takewhile(ends_as_a_user_turn, reversed(tuple(reordered))))
-        return trailing if any(map(_is_user_turn, trailing)) else ()
+        return trailing if any(map(_has_user_text_to_check, trailing)) else ()
 
     def _reordered_around_tool_results(
         self, messages: Sequence[AllMessageValues], index: int
