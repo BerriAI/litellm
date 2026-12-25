@@ -4531,18 +4531,70 @@ def test_build_json_schema_treats_definitions_with_reordered_keys_as_one() -> No
     }
 
 
-def test_build_json_schema_keeps_every_definition_of_every_name_across_branches() -> None:
+_KIND_AND_VALUE_BRANCHES: Final = (
+    {"properties": {"kind": {"const": "text"}, "value": {"type": "string"}}},
+    {"properties": {"kind": {"const": "count"}, "value": {"type": "integer"}}},
+)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {"type": "object", "anyOf": list(_KIND_AND_VALUE_BRANCHES), "required": ["kind", "value"]},
+            id="one-branch-pairs-two-names",
+        ),
+        pytest.param(
+            {
+                "anyOf": [
+                    {
+                        "properties": {"kind": {"const": "text"}},
+                        "anyOf": [{"properties": {"value": {"type": "string"}}}],
+                    },
+                    {
+                        "properties": {"kind": {"const": "count"}},
+                        "anyOf": [{"properties": {"value": {"type": "integer"}}}],
+                    },
+                ],
+                "required": ["kind", "value"],
+            },
+            id="a-nested-branch-pairs-two-names",
+        ),
+        pytest.param(
+            {"properties": {"value": {}}, "anyOf": list(_KIND_AND_VALUE_BRANCHES), "required": ["kind", "value"]},
+            id="pairs-a-name-with-one-the-node-declares",
+        ),
+    ],
+)
+def test_build_json_schema_leaves_names_whose_branches_pair_their_values_as_sent(schema: dict[str, JsonValue]) -> None:
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
+def test_build_json_schema_declares_names_that_vary_in_separate_branch_groups() -> None:
     schema: Final = {
-        "anyOf": [
-            {"properties": {"b": {"const": 1}, "a": {"const": 2}}},
-            {"properties": {"a": {"const": 3}, "b": {"const": 4}}},
-        ],
-        "required": ["a", "b"],
+        "anyOf": [{"properties": {"kind": {"const": "text"}}}, {"properties": {"kind": {"const": "count"}}}],
+        "oneOf": [{"properties": {"value": {"type": "string"}}}, {"properties": {"value": {"type": "integer"}}}],
+        "required": ["kind", "value"],
     }
 
     assert build_json_schema(schema, pin_consts=False)["properties"] == {
-        "a": {"anyOf": [{"enum": [2]}, {"enum": [3]}]},
-        "b": {"anyOf": [{"enum": [1]}, {"enum": [4]}]},
+        "kind": {"anyOf": [{"enum": ["text"]}, {"enum": ["count"]}]},
+        "value": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+    }
+
+
+def test_build_json_schema_declares_a_varying_name_beside_one_every_branch_defines_alike() -> None:
+    schema: Final = {
+        "anyOf": [
+            {"properties": {"kind": {"const": "text"}, "value": {"type": "string"}}},
+            {"properties": {"kind": {"const": "count"}, "value": {"type": "string"}}},
+        ],
+        "required": ["kind", "value"],
+    }
+
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {
+        "kind": {"anyOf": [{"enum": ["text"]}, {"enum": ["count"]}]},
+        "value": {"type": "string"},
     }
 
 

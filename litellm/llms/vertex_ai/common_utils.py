@@ -1605,6 +1605,7 @@ class _MergedDefinition:
     definition: JsonValue
     size: int
     wider_than_the_schema: bool
+    varies: bool
 
 
 def _names_defined_in(schema: Mapping[str, JsonValue], names: frozenset[str]) -> frozenset[str]:
@@ -1811,7 +1812,53 @@ def _merged_definition(definitions: Sequence[JsonValue], *, conjoined: bool) -> 
         unique[0] if len(unique) == 1 else {"anyOf": list(unique)},
         sum(map(len, by_content)),
         (len(unique) > 1 and conjoined) or any(map(_pins_values_gemini_ignores, unique)),
+        len(unique) > 1,
     )
+
+
+def _names_defined_here(branch: _JsonSchemaBranch, names: frozenset[str]) -> frozenset[str]:
+    return _NO_NAMES if _excludes_objects(branch.schema) else _names_defined_in(branch.schema, names)
+
+
+def _names_each_branch_reaches(
+    levels: Sequence[_JsonSchemaBranchLevel], names: frozenset[str]
+) -> tuple[frozenset[str], ...]:
+    def reached_above(
+        below: tuple[frozenset[str], ...], pair: tuple[_JsonSchemaBranchLevel, _JsonSchemaBranchLevel]
+    ) -> tuple[frozenset[str], ...]:
+        upper, lower = pair
+        by_parent: Final = {
+            parent: _union(reached for _, reached in members)
+            for parent, members in groupby(
+                sorted(zip((branch.parent for branch in lower.branches), below), key=lambda item: item[0]),
+                key=lambda item: item[0],
+            )
+        }
+        return tuple(
+            _names_defined_here(branch, names) | by_parent.get(index, _NO_NAMES)
+            for index, branch in enumerate(upper.branches)
+        )
+
+    deepest: Final = tuple(_names_defined_here(branch, names) for branch in levels[-1].branches)
+    return reduce(reached_above, reversed(tuple(pairwise(levels[1:]))), deepest)
+
+
+def _narrowed_declared_names(schema: Mapping[str, JsonValue], branches: Iterable[_JsonSchemaBranch]) -> frozenset[str]:
+    declared: Final = schema.get("properties")
+    if not isinstance(declared, dict):
+        return _NO_NAMES
+    own: Final = {name: json.dumps(definition, sort_keys=True, default=str) for name, definition in declared.items()}
+    return frozenset(
+        name
+        for name, definition in _branch_property_definitions(branches, frozenset(own))
+        if json.dumps(definition, sort_keys=True, default=str) != own[name]
+    )
+
+
+def _names_varying_together(levels: Sequence[_JsonSchemaBranchLevel], varying: frozenset[str]) -> frozenset[str]:
+    if len(varying) < 2:
+        return _NO_NAMES
+    return _union(reached for reached in _names_each_branch_reaches(levels, varying) if len(reached) > 1)
 
 
 def _allows_any_extra_property(schema: Mapping[str, JsonValue]) -> bool:
@@ -1858,11 +1905,18 @@ def _hoisted_properties(
     copies_left: Final = budget.copies - sum(merge.size for merge in merged.values())
     if copies_left < 0:
         return _EMPTY_SCHEMA, _HoistBudget(search_left, 0)
+    copied_varying: Final = frozenset(name for name, merge in merged.items() if merge.varies)
+    narrowed: Final = (
+        _narrowed_declared_names(schema, chain.from_iterable(level.branches for level in levels[1:]))
+        if copied_varying
+        else _NO_NAMES
+    )
+    together: Final = _names_varying_together(levels, copied_varying | narrowed)
     return (
         {
             name: merged[name].definition
             for name in missing
-            if name in merged and not merged[name].wider_than_the_schema
+            if name in merged and not merged[name].wider_than_the_schema and name not in together
         },
         _HoistBudget(search_left, copies_left),
     )
@@ -2019,7 +2073,9 @@ def build_json_schema(parameters: Mapping[str, JsonValue], pin_consts: bool = Tr
     copied up to the node, with `const` as a one-value `enum` because Gemini ignores `const`. A name is
     copied only when the copy allows exactly what the branches allow, since Gemini enforces just that copy:
     every alternative that can match an object must define it, only those alternatives' definitions are
-    copied, and several definitions become their `anyOf` only when they are alternatives. A `const` or
+    copied, several definitions become their `anyOf` only when they are alternatives, and no alternative
+    defines it beside another declared name whose definition also differs between branches, since Gemini
+    keeps no pairing between the copies. A `const` or
     `enum` holding a boolean, null, object or array is not copied, since Gemini enforces only string and
     number enums. Copies follow the order of `required`. Gemini accepts a name an enclosing anyOf, oneOf or
     allOf node declares, and a `$defs` or `definitions` entry no `$ref` reaches, so both stay as sent. A
