@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Final
 
 import anthropic
+import httpx
 import openai
 import pytest
 import yaml
@@ -19,6 +20,7 @@ from integration._support.anthropic_sse import (
     dropping_reply,
     error_body,
     message_start,
+    parse_sse,
     stream_reply,
     text_delta,
 )
@@ -28,10 +30,12 @@ from integration._support.client import (
     Scenario,
     eventually,
     gateway_from_environment,
+    list_value,
     object_value,
     string_value,
 )
 from integration._support.database import read_rows
+from integration._support.ports import allocate_port
 from integration._support.process import graceful_stop_seconds, owned_proxy
 from integration._support.responses_stream import created, delta, failed, frame
 from integration._support.responses_ws_peer import PROVIDER_MODEL, Script, events, responses_peer, session
@@ -49,6 +53,9 @@ AZURE_KEY: Final = "synthetic-azure-key"
 API_VERSION: Final = "2025-04-01-preview"
 AZURE_CHAT_BACKEND: Final = "azure/gpt-4o-mini"
 ANTHROPIC_BACKEND: Final = "anthropic/claude-opus-5-5"
+GEMINI_BACKEND: Final = "gemini/gemini-3.8-flash"
+GEMINI_PASS_THROUGH_KEY: Final = f"gemini-pass-through-{uuid.uuid4().hex}"
+GEMINI_STREAM_PATH: Final = "/v1beta/models/gemini-3.8-flash:streamGenerateContent"
 PARTIAL_TEXT: Final = "partial answer"
 ALERT_SECONDS: Final = 40
 NO_RETRY_NO_CACHE: Final[Mapping[str, JsonValue]] = MappingProxyType({"num_retries": 0, "cache": {"no-cache": True}})
@@ -80,6 +87,7 @@ class AlertingProxy:
     alerts: Wire
     vertex: Wire
     cert: tuple[Path, Path]
+    gemini_port: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +130,7 @@ def alerting_config(directory: Path) -> Path:
 def alerting(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AlertingProxy]:
     directory: Final = tmp_path_factory.mktemp("stream-error-alerts")
     cert: Final = write_self_signed_cert(directory)
+    gemini_port: Final = allocate_port()
     with (
         gateway_from_environment() as shared,
         wire_server(accept_alert) as alerts,
@@ -135,10 +144,12 @@ def alerting(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AlertingProxy
                 "DEFAULT_FLUSH_INTERVAL_SECONDS": "1",
                 "SSL_CERT_FILE": str(cert[0]),
                 "VERTEXAI_API_BASE": vertex.url,
+                "GEMINI_API_BASE": f"http://127.0.0.1:{gemini_port}",
+                "GEMINI_API_KEY": GEMINI_PASS_THROUGH_KEY,
             },
             config=alerting_config(directory),
         ) as gateway:
-            yield AlertingProxy(gateway, alerts, vertex, cert)
+            yield AlertingProxy(gateway, alerts, vertex, cert, gemini_port)
 
 
 def alert_naming(alerts: Wire, marker: str) -> str:
@@ -531,6 +542,83 @@ def responses_cut_after_text(marker: str) -> Reply:
     )
 
 
+def gemini_frame(marker: str) -> bytes:
+    body: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": PARTIAL_TEXT}]}, "index": 0}],
+        "modelVersion": f"gemini-3.8-flash-{marker}",
+    }
+    return b"data: " + json.dumps(body).encode() + b"\n\n"
+
+
+def gemini_cut_after_text(marker: str) -> Reply:
+    return dropping_reply((gemini_frame(marker), b": never sent\n\n"), abort_after=1)
+
+
+def interactions_cut_after_text(marker: str) -> Reply:
+    step: Final = {
+        "event_type": "step.delta",
+        "id": f"interaction-{marker}",
+        "index": 0,
+        "delta": {"type": "text", "text": PARTIAL_TEXT},
+    }
+    return dropping_reply((b"data: " + json.dumps(step).encode() + b"\n\n", b": never sent\n\n"), abort_after=1)
+
+
+def gemini_text(event: Mapping[str, JsonValue]) -> str:
+    candidates: Final = event.get("candidates")
+    if not isinstance(candidates, list):
+        return ""
+    parts: Final = list_value(object_value(object_value(candidates[0])["content"])["parts"])
+    return "".join(string_value(object_value(part)["text"]) for part in parts)
+
+
+def interaction_text(event: Mapping[str, JsonValue]) -> str:
+    delta: Final = event.get("delta")
+    return string_value(object_value(delta)["text"]) if isinstance(delta, dict) else ""
+
+
+def event_failure(event: Mapping[str, JsonValue]) -> str:
+    error: Final = event.get("error")
+    return string_value(object_value(error)["message"]) if isinstance(error, dict) else ""
+
+
+def sse_outcome(
+    gateway: Gateway,
+    path: str,
+    body: Mapping[str, JsonValue],
+    headers: Mapping[str, str],
+    text_of: Callable[[Mapping[str, JsonValue]], str],
+) -> Outcome:
+    with gateway.client.stream("POST", path, json=dict(body), headers=dict(headers), timeout=60) as response:
+        lines: Final = tuple(items_or_error(response.iter_lines, httpx.HTTPError))
+    events: Final = parse_sse("\n".join(line for line in lines if isinstance(line, str)))
+    broken: Final = "".join(str(line) for line in lines if isinstance(line, Exception))
+    return Outcome(
+        "".join(text_of(event.data) for event in events),
+        "".join(event_failure(event.data) for event in events) + broken,
+    )
+
+
+def generate_content_outcome(gateway: Gateway, key: str, model: str) -> Outcome:
+    return sse_outcome(
+        gateway,
+        f"/v1beta/models/{model}:streamGenerateContent?alt=sse",
+        {"contents": [{"role": "user", "parts": [{"text": "stream an answer"}]}]},
+        {"Authorization": f"Bearer {key}"},
+        gemini_text,
+    )
+
+
+def interactions_outcome(gateway: Gateway, key: str, model: str) -> Outcome:
+    return sse_outcome(
+        gateway,
+        "/v1beta/interactions",
+        {"model": model, "input": "stream an answer", "stream": True},
+        {"Authorization": f"Bearer {key}"},
+        interaction_text,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CutPath:
     backend: str
@@ -544,6 +632,8 @@ CUT_PATHS: Final[Mapping[str, CutPath]] = MappingProxyType(
         "completions": CutPath(AZURE_CHAT_BACKEND, cut_after_text, completions_outcome),
         "native-responses": CutPath(AZURE_CHAT_BACKEND, responses_cut_after_text, responses_outcome),
         "native-messages": CutPath(ANTHROPIC_BACKEND, anthropic_cut_after_text, messages_outcome),
+        "native-generate-content": CutPath(GEMINI_BACKEND, gemini_cut_after_text, generate_content_outcome),
+        "interactions": CutPath(GEMINI_BACKEND, interactions_cut_after_text, interactions_outcome),
     }
 )
 
@@ -551,7 +641,7 @@ CUT_PATHS: Final[Mapping[str, CutPath]] = MappingProxyType(
 def scripted_model(scenario: Scenario, backend: str, api_base: str) -> str:
     if backend == AZURE_CHAT_BACKEND:
         return azure_chat(scenario, api_base)
-    return scenario.model(model=backend, api_base=api_base, api_key="synthetic-anthropic-key", num_retries=0)
+    return scenario.model(model=backend, api_base=api_base, api_key="synthetic-provider-key", num_retries=0)
 
 
 @pytest.mark.parametrize("path", list(CUT_PATHS))
@@ -564,6 +654,28 @@ def test_stream_cut_alert_names_the_deployment(alerting: AlertingProxy, path: st
         seen: Final = cut.call(alerting.gateway, caller.key, model)
         assert seen.text == PARTIAL_TEXT and seen.failure, seen
         assert_names_deployment(alert_naming(alerting.alerts, model), wire.url, model, cut.backend, caller)
+
+
+def test_gemini_pass_through_stream_cut_alert_names_the_upstream_and_the_caller(alerting: AlertingProxy) -> None:
+    marker: Final = uuid.uuid4().hex
+    with (
+        wire_server(chat_upstream(gemini_cut_after_text, marker), port=alerting.gemini_port) as wire,
+        alerting.gateway.scenario() as scenario,
+    ):
+        caller: Final = keyed_caller(scenario)
+        seen: Final = sse_outcome(
+            alerting.gateway,
+            f"/gemini{GEMINI_STREAM_PATH}?alt=sse&key={caller.key}",
+            {"contents": [{"role": "user", "parts": [{"text": "stream an answer"}]}]},
+            {},
+            gemini_text,
+        )
+        assert [request.target.split("?")[0] for request in wire.drain()] == [GEMINI_STREAM_PATH]
+    assert seen.text == PARTIAL_TEXT and seen.failure, seen
+    alert: Final = alert_naming(alerting.alerts, caller.key_alias)
+    assert api_base_line(alert) == f"API Base: `{wire.url}{GEMINI_STREAM_PATH}`", alert
+    assert f"Key Name: `{caller.key_alias}`\nTeam: `{caller.team_alias}`" in alert, alert
+    assert GEMINI_PASS_THROUGH_KEY not in alert and caller.key not in alert, alert
 
 
 def test_anthropic_rejection_before_stream_alert_names_the_deployment(alerting: AlertingProxy) -> None:

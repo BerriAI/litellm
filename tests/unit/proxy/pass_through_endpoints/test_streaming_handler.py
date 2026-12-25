@@ -1,7 +1,8 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Iterator, Mapping
+import uuid
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
@@ -11,9 +12,11 @@ import pytest
 
 import litellm
 from litellm.interactions.background_cost_polling import PollSchedule
+from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.pass_through_endpoints.background_response_creator import PrismaBackgroundResponseCreatorStore
 from litellm.proxy.pass_through_endpoints.background_response_polling import (
     BackgroundResponsePoller,
@@ -32,7 +35,6 @@ from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.proxy._types import SpendLogsPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.utils import ClaudeSubscriptionUsage
 
@@ -687,3 +689,95 @@ def test_a_flat_priced_fal_submit_relayed_as_a_stream_is_billed_its_request_pric
     assert kwargs["response_cost"] == pytest.approx(2 * FAL_FLAT_PRICE)
     assert kwargs["model"] == FAL_FLAT_PRICED_MODEL
     assert kwargs["custom_llm_provider"] == "fal_ai"
+
+
+GEMINI_STREAM_URL: Final = "https://generativelanguage.example/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+CALLER_METADATA: Final = {"user_api_key_alias": "alert-key", "user_api_key_team_alias": "alert-team"}
+ROUTED_METADATA: Final = {**CALLER_METADATA, "model_group": "vertex-alias", "deployment": "vertex_ai/gemini-3.8-flash"}
+
+
+class _CutUpstreamStream(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _chunks()[0].encode() + b"\n\n"
+        raise httpx.ReadError("Response payload is not completed")
+
+
+def _cut_stream_logging_obj(metadata: Mapping[str, object]) -> LiteLLMLoggingObj:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="5b1f0c7e-2d4a-4e8b-9a61-3c7d2e9f4a18",
+        function_id="cut-stream",
+    )
+    logging_obj.update_environment_variables(
+        model="unknown",
+        user="unknown",
+        optional_params={},
+        litellm_params={"metadata": dict(metadata)},
+        call_type="pass_through_endpoint",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "gemini"
+    return logging_obj
+
+
+async def _relay_cut_stream(
+    metadata: Mapping[str, object], url_route: str, on_upstream_error: Callable[[Exception], object] | None = None
+) -> httpx.ReadError:
+    stream: Final = PassThroughStreamingHandler.chunk_processor(
+        response=httpx.Response(200, stream=_CutUpstreamStream()),
+        request_body={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        litellm_logging_obj=_cut_stream_logging_obj(metadata),
+        endpoint_type=EndpointType.GEMINI,
+        start_time=datetime(2026, 1, 1),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route=url_route,
+        route_streaming_logging=_no_stream_end_logging,
+        on_upstream_error=on_upstream_error,
+    )
+    with pytest.raises(httpx.ReadError, match="Response payload is not completed") as raised:
+        _ = [chunk async for chunk in stream]
+    await GLOBAL_LOGGING_WORKER.flush()
+    return raised.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "deployment_lines"),
+    [
+        (CALLER_METADATA, ()),
+        (ROUTED_METADATA, ("model_group: `vertex-alias`", "deployment: `vertex_ai/gemini-3.8-flash`")),
+    ],
+    ids=["no-router-deployment", "router-deployment"],
+)
+async def test_a_pass_through_stream_cut_mid_way_raises_its_error_naming_the_upstream_and_the_caller(
+    metadata: Mapping[str, object], deployment_lines: tuple[str, ...]
+) -> None:
+    query_secret: Final = uuid.uuid4().hex
+
+    error: Final = await _relay_cut_stream(metadata, f"{GEMINI_STREAM_URL}?alt=sse&key={query_secret}")
+
+    debug_info: Final = getattr(error, "litellm_debug_info", None)
+    assert isinstance(debug_info, str)
+    assert f"API Base: `{GEMINI_STREAM_URL}`" in debug_info
+    assert "Key Name: `alert-key`\nTeam: `alert-team`" in debug_info
+    assert all(line in debug_info for line in deployment_lines), debug_info
+    assert ("model_group" in debug_info) is bool(deployment_lines), debug_info
+    assert query_secret not in debug_info
+
+
+@pytest.mark.asyncio
+async def test_a_pass_through_stream_cut_keeps_the_details_its_own_upstream_error_handler_attached() -> None:
+    def describe(exc: Exception) -> Exception:
+        return with_deployment_debug_info(
+            exc, "claude-opus-5-5", "anthropic", {"metadata": {"api_base": "https://relay.example/anthropic"}}
+        )
+
+    error: Final = await _relay_cut_stream(CALLER_METADATA, GEMINI_STREAM_URL, on_upstream_error=describe)
+
+    debug_info: Final = getattr(error, "litellm_debug_info", None)
+    assert isinstance(debug_info, str)
+    assert "API Base: `https://relay.example/anthropic`" in debug_info
+    assert GEMINI_STREAM_URL not in debug_info

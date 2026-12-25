@@ -12,6 +12,7 @@ from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
@@ -264,7 +265,9 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
                 await self.aclose()
             if not isinstance(error, httpx.TransportError):
                 raise
-            mapped: Final = _first_event_error(error, self.model, self.custom_llm_provider)
+            mapped: Final = self._with_deployment_debug_info(
+                _first_event_error(error, self.model, self.custom_llm_provider)
+            )
             _ = spawn_logging_task(
                 asyncio.get_running_loop(),
                 self.litellm_logging_obj.dispatch_failure_handlers(
@@ -288,6 +291,13 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         except StopAsyncIteration:
             await self._handle_async_streaming_logging()
             raise StopAsyncIteration
+        except Exception as error:
+            _ = self._with_deployment_debug_info(error)
+            raise
+
+    def _with_deployment_debug_info(self, error: Exception) -> Exception:
+        details: Final[Mapping[str, object]] = self.litellm_logging_obj.model_call_details
+        return with_deployment_debug_info(error, self.model, self.custom_llm_provider, details.get("litellm_params"))
 
     def close(self) -> None:
         close_async_stream(self.aclose)
@@ -374,13 +384,6 @@ def _bodies_billing_prompt_tokens(bodies: Sequence[str], count_prompt_tokens: Ca
     )
 
 
-def _mapped_custom_stream_error(error: Exception, model: str, custom_llm_provider: str) -> Exception:
-    try:
-        return litellm.exception_type(model=model, original_exception=error, custom_llm_provider=custom_llm_provider)
-    except Exception as raised:  # noqa: BLE001  # exception_type raises the mapped error for most providers
-        return raised
-
-
 class _CustomStreamFrames:
     def __init__(
         self,
@@ -417,7 +420,11 @@ class _CustomStreamFrames:
     def failure(self, error: Exception) -> tuple[Exception, str]:
         traceback_exception: Final = traceback.format_exc()
         self._record_partial_usage()
-        return _mapped_custom_stream_error(error, self.model, self.custom_llm_provider), traceback_exception
+        details: Final[Mapping[str, object]] = self.logging_obj.model_call_details
+        mapped: Final = mapped_stream_exception(
+            error, self.model, self.custom_llm_provider, details.get("litellm_params")
+        )
+        return mapped, traceback_exception
 
     def _record_partial_usage(self) -> None:
         if not self.bodies:

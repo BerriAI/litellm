@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     stream_cost_injection_requested,
 )
+from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.thread_pool_executor import executor
@@ -263,10 +264,18 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
                     return result
                 # If result is None, continue the loop to get the next chunk
 
-        except httpx.HTTPError as e:
-            # Handle HTTP errors
+        except StopAsyncIteration:
+            raise
+        except Exception as error:
             self.finished = True
-            raise e
+            _ = self._with_deployment_debug_info(error)
+            raise
+
+    def _with_deployment_debug_info(self, error: Exception) -> Exception:
+        details: Final[Mapping[str, object]] = self.logging_obj.model_call_details
+        return with_deployment_debug_info(
+            error, self.model or "", self.custom_llm_provider or "", details.get("litellm_params")
+        )
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in async context."""

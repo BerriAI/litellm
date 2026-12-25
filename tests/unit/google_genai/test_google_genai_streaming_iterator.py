@@ -1,13 +1,17 @@
 import asyncio
 import json
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from pydantic import JsonValue
 
+import litellm
 from litellm.google_genai.streaming_iterator import (
+    AsyncCustomGenerateContentStreamingIterator,
     AsyncGoogleGenAIGenerateContentStreamingIterator,
     GoogleGenAIGenerateContentStreamingIterator,
 )
@@ -418,3 +422,101 @@ async def test_concurrent_aclose_closes_google_genai_response_and_cleanup_once()
 
     assert events == ["response_aclose_start", "response_aclose_end", "cleanup_aclose"]
 
+
+
+_ROUTED_LITELLM_PARAMS: Final = {
+    "custom_llm_provider": "gemini",
+    "metadata": {
+        "api_base": "https://relay.example/gemini",
+        "model_group": "gemini-alias",
+        "deployment": "gemini/gemini-3.8-flash",
+    },
+}
+
+
+def _routed_logging_obj() -> LiteLLMLoggingObj:
+    logging_obj: Final = _logging_obj()
+    logging_obj.update_environment_variables(
+        model="gemini-3.8-flash",
+        user="",
+        optional_params={},
+        litellm_params=_ROUTED_LITELLM_PARAMS,
+        custom_llm_provider="gemini",
+    )
+    return logging_obj
+
+
+def _assert_names_the_deployment(error: BaseException) -> None:
+    debug_info: Final = getattr(error, "litellm_debug_info", None)
+    assert isinstance(debug_info, str)
+    assert "API Base: `https://relay.example/gemini`" in debug_info
+    assert "model_group: `gemini-alias`" in debug_info
+    assert "deployment: `gemini/gemini-3.8-flash`" in debug_info
+
+
+class _CutStream(httpx.AsyncByteStream):
+    def __init__(self, events: tuple[str, ...]) -> None:
+        self.events: Final = events
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for event in self.events:
+            yield event.encode()
+        raise httpx.ReadError("Response payload is not completed")
+
+
+def _cut_stream_iterator(events: tuple[str, ...]) -> AsyncGoogleGenAIGenerateContentStreamingIterator:
+    return AsyncGoogleGenAIGenerateContentStreamingIterator(
+        response=httpx.Response(200, stream=_CutStream(events)),
+        model="gemini-3.8-flash",
+        logging_obj=_routed_logging_obj(),
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_stream_cut_after_its_first_event_raises_its_transport_error_naming_the_deployment() -> None:
+    iterator: Final = _cut_stream_iterator((_gemini_event("Hel"),))
+    received: Final = await iterator.__anext__()
+
+    with pytest.raises(httpx.ReadError, match="Response payload is not completed") as raised:
+        _ = await iterator.__anext__()
+
+    assert received.startswith(b"data: ")
+    _assert_names_the_deployment(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_cut_before_its_first_event_raises_an_error_naming_the_deployment() -> None:
+    iterator: Final = _cut_stream_iterator(())
+
+    with pytest.raises(litellm.InternalServerError, match="before its first event") as raised:
+        await iterator.read_first_event()
+    await drain_logging_tasks()
+
+    _assert_names_the_deployment(raised.value)
+
+
+async def _custom_chunks_cut_after_one() -> AsyncGenerator[Mapping[str, JsonValue], None]:
+    yield {"candidates": [{"content": {"parts": [{"text": "Hel"}], "role": "model"}}]}
+    raise ConnectionResetError("Connection reset by peer")
+
+
+@pytest.mark.asyncio
+async def test_a_custom_provider_stream_cut_mid_way_raises_an_error_naming_the_deployment() -> None:
+    iterator: Final = AsyncCustomGenerateContentStreamingIterator(
+        chunks=_custom_chunks_cut_after_one(),
+        source=None,
+        logging_obj=_routed_logging_obj(),
+        model="stream-model",
+        custom_llm_provider="native_stream_test",
+        count_prompt_tokens=lambda: 0,
+    )
+    _ = await iterator.__anext__()
+
+    with pytest.raises(litellm.APIConnectionError, match="Connection reset by peer") as raised:
+        _ = await iterator.__anext__()
+    await drain_logging_tasks()
+
+    _assert_names_the_deployment(raised.value)
