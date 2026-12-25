@@ -3,7 +3,9 @@ import traceback
 from typing import Callable, Final, Optional
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+from openai import AzureOpenAI
 from openai._legacy_response import LegacyAPIResponse
 
 import litellm
@@ -260,3 +262,43 @@ async def test_azure_o1_series_response_format_extra_params():
         assert request_body["tools"] == tools
         assert request_body["response_format"] == response_format
         assert request_body["tool_choice"] == tool_choice
+
+
+def _azure_client_echoing_request_body_keys() -> AzureOpenAI:
+    def echo_body_keys(request: httpx.Request) -> httpx.Response:
+        sent_keys: Final = sorted(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-echo",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "o3-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": json.dumps(sent_keys)},
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    return AzureOpenAI(
+        api_key="fake-o-series-key",
+        base_url="https://o-series-echo.openai.azure.com",
+        api_version="2024-12-01-preview",
+        http_client=httpx.Client(transport=httpx.MockTransport(echo_body_keys)),
+    )
+
+
+@pytest.mark.parametrize("model", ["azure/o_series/my-random-deployment-name", "azure/o3-mini"])
+def test_azure_o_series_request_body_carries_only_the_params_the_caller_sent(model: str) -> None:
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Hello, world!"}],
+        client=_azure_client_echoing_request_body_keys(),
+    )
+
+    assert json.loads(response.choices[0].message.content) == ["messages", "model"]

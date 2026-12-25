@@ -22,10 +22,10 @@ from litellm.utils import get_model_info, supports_reasoning
 from ...openai.chat.o_series_transformation import OpenAIOSeriesConfig
 from .gpt_transformation import sanitized_tools_update
 
+AZURE_O_SERIES_ROUTE: Final = "o_series/"
+
 
 class AzureOpenAIO1Config(OpenAIOSeriesConfig):
-    O_SERIES_ROUTE: Final = "o_series/"
-
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get the supported OpenAI params for the Azure O-Series models
@@ -100,7 +100,7 @@ class AzureOpenAIO1Config(OpenAIOSeriesConfig):
         return True
 
     def is_o_series_model(self, model: str) -> bool:
-        return "o1" in model or "o3" in model or "o4" in model or self.O_SERIES_ROUTE in model
+        return "o1" in model or "o3" in model or "o4" in model or AZURE_O_SERIES_ROUTE in model
 
     def transform_request(
         self,
@@ -110,7 +110,7 @@ class AzureOpenAIO1Config(OpenAIOSeriesConfig):
         litellm_params: dict[str, object],
         headers: dict[str, object],
     ) -> dict[str, object]:
-        model = model.replace(self.O_SERIES_ROUTE, "")  # handle o_series/my-random-deployment-name
+        model = model.replace(AZURE_O_SERIES_ROUTE, "")  # handle o_series/my-random-deployment-name
         flattened_params: Final = {
             **optional_params,
             **sanitized_tools_update(optional_params),

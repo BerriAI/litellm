@@ -29,7 +29,7 @@ from litellm.litellm_core_utils.llm_response_utils.get_api_base import configure
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.chat.gpt_reasoning_transformation import AzureOpenAIGPT5Config
-from litellm.llms.azure.chat.o_series_transformation import AzureOpenAIO1Config
+from litellm.llms.azure.chat.o_series_transformation import AZURE_O_SERIES_ROUTE
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.bedrock.common_utils import (
@@ -997,7 +997,7 @@ def _azure_routing_segments() -> Iterable[str]:
     return (
         route.removesuffix("/")
         for route in (
-            AzureOpenAIO1Config.O_SERIES_ROUTE,
+            AZURE_O_SERIES_ROUTE,
             AzureOpenAIGPT5Config.GPT5_SERIES_ROUTE,
             RESPONSES_ROUTING_PREFIX,
         )
