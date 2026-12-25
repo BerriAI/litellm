@@ -77,6 +77,8 @@ from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    CALLER_ENDPOINTS,
+    caller_endpoints,
     is_blank_configurable_credential,
     is_blank_credential,
     is_whitespace_only,
@@ -130,6 +132,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_utils import (
     get_request_route,
     get_request_route_template,
+    iter_request_fallback_targets,
     reject_unopted_credential_document,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -2389,6 +2392,16 @@ def _carries_a_caller_header(headers: object) -> bool:
     return any(name.lower() not in _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH for name in _request_fields(headers))
 
 
+def _caller_endpoint_record(sent_fields: Mapping[str, object]) -> Mapping[str, object]:
+    targets: Final = (
+        _REQUEST_FIELDS.validate_python(target)
+        for target in iter_request_fallback_targets(sent_fields)
+        if isinstance(target, Mapping)
+    )
+    endpoints: Final = caller_endpoints((sent_fields, *targets))
+    return {CALLER_ENDPOINTS: endpoints} if endpoints else {}
+
+
 def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     """Names of the request fields through which the caller can change how the provider authenticates the call:
     ``api_key``, ``organization``, and ``headers``, ``extra_headers`` or a ``provider_specific_header`` entry's
@@ -3911,6 +3924,7 @@ async def add_litellm_data_to_request(
             )
         ),
         "arrival_time": arrival_time,  # Track when request arrived at proxy
+        **_caller_endpoint_record(sent_fields),
     }
 
     safe_add_api_version_from_query_params(data, request)

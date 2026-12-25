@@ -142,11 +142,6 @@ class BearerRequestTarget(BedrockRequestTarget):
     credentials: None = None
 
 
-def configured_runtime_endpoint(aws_bedrock_runtime_endpoint: object) -> str | None:
-    configured: Final = aws_bedrock_runtime_endpoint if isinstance(aws_bedrock_runtime_endpoint, str) else None
-    return configured or get_secret_str("AWS_BEDROCK_RUNTIME_ENDPOINT")
-
-
 def bedrock_bearer_token(api_key: str | None) -> str | None:
     token: Final = api_key if api_key is not None else get_secret_str("AWS_BEARER_TOKEN_BEDROCK")
     return token or None
@@ -1561,7 +1556,10 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         aws_region_name: str,
         endpoint_type: Literal["runtime", "agent", "agentcore"] | None = "runtime",
     ) -> tuple[str, str]:
-        runtime_endpoint: Final = configured_runtime_endpoint(aws_bedrock_runtime_endpoint)
+        configured_endpoint: Final = (
+            aws_bedrock_runtime_endpoint if isinstance(aws_bedrock_runtime_endpoint, str) else None
+        )
+        runtime_endpoint: Final = configured_endpoint or get_secret_str("AWS_BEDROCK_RUNTIME_ENDPOINT")
         endpoint_url: Final = (
             api_base
             or runtime_endpoint

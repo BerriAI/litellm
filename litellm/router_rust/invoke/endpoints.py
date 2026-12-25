@@ -32,10 +32,8 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
-    DISABLE_WORKLOAD_IDENTITY_PARAM,
     UPSTREAM_BOUND_PARAMS,
     blank_request_credentials_over_configured,
-    is_blank_credential,
 )
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
@@ -54,7 +52,6 @@ from litellm.router_rust.invoke.shaping import (
     Shaping,
     as_dict,
     deployment_params_with_request_reasoning_override,
-    deployment_provider,
     drop_unsupported_classifier_reasoning_effort,
     metadata_bucket,
     stamp_deployment_num_retries,
@@ -1038,36 +1035,6 @@ def _deployment_params(
     return as_dict(store_search_params(params)) if plan.host_op in _VECTOR_STORE_SEARCH_OPS else params
 
 
-def _proxy_caller_picks_bedrock_rerank_endpoint(
-    plan: Plan, data: Mapping[str, object], request: Mapping[str, object]
-) -> bool:
-    from litellm.llms.bedrock.base_aws_llm import configured_runtime_endpoint
-
-    if plan.kind != "rerank" or deployment_provider(data) != "bedrock" or "proxy_server_request" not in request:
-        return False
-    if not is_blank_credential(request.get("aws_bedrock_runtime_endpoint")):
-        return True
-    return not is_blank_credential(request.get("api_base")) and not configured_runtime_endpoint(
-        data.get("aws_bedrock_runtime_endpoint")
-    )
-
-
-def _caller_bedrock_rerank_connection(
-    plan: Plan, data: Mapping[str, object], request: Mapping[str, object]
-) -> Mapping[str, object] | None:
-    if not _proxy_caller_picks_bedrock_rerank_endpoint(plan, data, request):
-        return None
-    return {**only(request, *UPSTREAM_BOUND_PARAMS), DISABLE_WORKLOAD_IDENTITY_PARAM: True}
-
-
-def _with_only_caller_connection(
-    call: Mapping[str, object], caller_connection: Mapping[str, object] | None
-) -> Mapping[str, object]:
-    if caller_connection is None:
-        return call
-    return {**without(call, *UPSTREAM_BOUND_PARAMS, "litellm_credential_name"), **caller_connection}
-
-
 def _validate_decisions_connection(plan: Plan, data: Mapping[str, object], request: Mapping[str, object]) -> None:
     if _handler_name(plan.host_op) not in {"decisions", "adecisions", "systemone", "asystemone"}:
         return
@@ -1120,7 +1087,6 @@ def _attempt_call(
     kwargs: Final = without(request, *ROUTING_KEYS)
     named: Final = {name: kwargs.pop(name) for name in plan.named if name in kwargs}
     data: Final = _deployment_params(plan, deployment)
-    caller_connection: Final = _caller_bedrock_rerank_connection(plan, data, kwargs)
     model_name: Final = str(data.get("model"))
     _validate_decisions_connection(plan, data, request)
     caching: Final = shaping.cache_responses
@@ -1166,13 +1132,7 @@ def _attempt_call(
                 "client": model_client(core, plan, deployment, kwargs),
                 **kwargs,
             }
-            return AttemptCall(
-                plan.host_op,
-                without_router_only_kwargs(_with_only_caller_connection(final, caller_connection)),
-                kwargs,
-                model_name,
-                group,
-            )
+            return AttemptCall(plan.host_op, without_router_only_kwargs(final), kwargs, model_name, group)
         case "speech":
             update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
             voice = kwargs.pop("voice", None)  # rebind-ok: rebound as the Python router rebinds it

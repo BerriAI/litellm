@@ -6,7 +6,11 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.clientside_credential_handler import DISABLE_WORKLOAD_IDENTITY_PARAM
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    CallerEndpoint,
+    caller_endpoint,
+    is_blank_credential,
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -29,19 +33,26 @@ if TYPE_CHECKING:
 
 _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
 _CALLER_ENDPOINT_WITHOUT_OWN_KEYS: Final = (
-    "Rejected Request: a Bedrock rerank request that sets its own api_base or aws_bedrock_runtime_endpoint must "
-    "also send its own aws_access_key_id and aws_secret_access_key, so the model's and the proxy's AWS credentials "
-    "never sign a request to an endpoint the request chose."
+    "Rejected Request: a Bedrock rerank request sent to its own api_base or aws_bedrock_runtime_endpoint must sign "
+    "with only its own aws_access_key_id and aws_secret_access_key (plus an optional aws_session_token), so the "
+    "model's and the proxy's AWS credentials never sign a request to an endpoint the request chose."
 )
+_OWN_KEY_PAIR: Final = frozenset({"aws_access_key_id", "aws_secret_access_key"})
+_OWN_KEYS: Final = _OWN_KEY_PAIR | {"aws_session_token"}
 
 
-def _caller_key_pair(optional_params: Mapping[str, object]) -> "Credentials | None":
+def _caller_key_pair(optional_params: Mapping[str, object], caller: CallerEndpoint) -> "Credentials | None":
     from botocore.credentials import Credentials
 
+    sent: Final = frozenset(caller["aws_fields"])
+    if not _OWN_KEY_PAIR <= sent <= _OWN_KEYS or not is_blank_credential(
+        optional_params.get("litellm_credential_name")
+    ):
+        return None
     match (
         optional_params.get("aws_access_key_id"),
         optional_params.get("aws_secret_access_key"),
-        optional_params.get("aws_session_token"),
+        optional_params.get("aws_session_token") if "aws_session_token" in sent else None,
     ):
         case (str(key_id), str(secret), str() | None as token) if key_id.strip() and secret.strip():
             return Credentials(access_key=key_id, secret_key=secret, token=token or None)
@@ -165,8 +176,10 @@ class BedrockRerankHandler(BaseAWSLLM):
 
         return BedrockRerankConfig().transform_response(response_json)
 
-    def _caller_signing_target(self, model: str, optional_params: Mapping[str, object]) -> Boto3CredentialsInfo:
-        credentials: Final = _caller_key_pair(optional_params)
+    def _caller_signing_target(
+        self, model: str, optional_params: Mapping[str, object], caller: CallerEndpoint
+    ) -> Boto3CredentialsInfo:
+        credentials: Final = _caller_key_pair(optional_params, caller)
         if credentials is None:
             raise litellm.BadRequestError(
                 message=_CALLER_ENDPOINT_WITHOUT_OWN_KEYS, model=model, llm_provider="bedrock"
@@ -188,9 +201,16 @@ class BedrockRerankHandler(BaseAWSLLM):
         optional_params: dict[str, object],
         litellm_params: Mapping[str, object] | None = None,
     ) -> BedrockPreparedRequest:
+        runtime_endpoint: Final = optional_params.get("aws_bedrock_runtime_endpoint")
+        _, endpoint = self.get_runtime_endpoint(
+            api_base=api_base,
+            aws_bedrock_runtime_endpoint=runtime_endpoint if isinstance(runtime_endpoint, str) else None,
+            aws_region_name=self.get_aws_region_name(dict(optional_params), model),
+        )
+        caller: Final = caller_endpoint(as_str_mapping((litellm_params or {}).get("proxy_server_request")), endpoint)
         boto3_credentials_info: Final = (
-            self._caller_signing_target(model, optional_params)
-            if optional_params.get(DISABLE_WORKLOAD_IDENTITY_PARAM) is True
+            self._caller_signing_target(model, optional_params, caller)
+            if caller is not None
             else self._get_boto_credentials_from_optional_params(optional_params, model, litellm_params=litellm_params)
         )
 

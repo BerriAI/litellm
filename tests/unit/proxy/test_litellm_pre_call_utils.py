@@ -1455,6 +1455,38 @@ async def test_credential_fields_name_the_stripped_fields_the_caller_sent(
     assert updated["proxy_server_request"]["credential_fields"] == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sent, expected",
+    [
+        ({}, None),
+        (
+            {"api_base": "https://caller.example", "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "x"},
+            ({"endpoint": "https://caller.example", "aws_fields": ("aws_access_key_id", "aws_secret_access_key")},),
+        ),
+        (
+            {
+                "aws_bedrock_runtime_endpoint": " https://caller.example ",
+                "fallbacks": [{"model": "b", "api_base": "https://fallback.example", "aws_session_token": "t"}],
+            },
+            (
+                {"endpoint": "https://caller.example", "aws_fields": ()},
+                {"endpoint": "https://fallback.example", "aws_fields": ("aws_session_token",)},
+            ),
+        ),
+        ({"api_base": "", "base_url": None}, None),
+    ],
+    ids=["no-endpoint", "api-base-with-a-key-pair", "runtime-endpoint-and-fallback-target", "blank-endpoints"],
+)
+async def test_the_proxy_records_each_endpoint_the_caller_sent_with_the_aws_fields_beside_it(
+    sent: dict[str, object], expected: tuple[dict[str, object], ...] | None
+) -> None:
+    updated: Final = await _request_data_added_by_the_proxy(sent, {}, {})
+
+    assert updated["proxy_server_request"].get("caller_endpoints") == expected
+
+
+
 async def _request_data_added_by_the_proxy(
     sent: dict[str, object], request_headers: dict[str, str], general_settings: dict[str, object]
 ) -> dict:

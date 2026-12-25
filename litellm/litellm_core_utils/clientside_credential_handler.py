@@ -11,9 +11,13 @@ If given, generate a unique model_id for the deployment.
 Ensures cooldowns are applied correctly.
 """
 
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
+
+from pydantic import ConfigDict, TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
@@ -84,6 +88,55 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
 
 _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_clear_on_base_override()
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
+
+
+CALLER_ENDPOINTS: Final = "caller_endpoints"
+_CALLER_ENDPOINT_FIELDS: Final = ("api_base", "base_url", "aws_bedrock_runtime_endpoint")
+
+
+class CallerEndpoint(TypedDict):
+    endpoint: ReadOnly[str]
+    aws_fields: ReadOnly[tuple[str, ...]]
+
+
+_CALLER_ENDPOINT_RECORDS: Final = TypeAdapter(tuple[CallerEndpoint, ...], config=ConfigDict(hide_input_in_errors=True))
+
+
+def _level_endpoints(level: Mapping[str, object]) -> tuple[CallerEndpoint, ...]:
+    from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS
+
+    aws_fields: Final = tuple(sorted(key for key in AWS_AUTH_PARAM_KEYS if not is_blank_credential(level.get(key))))
+    values: Final = (level.get(field) for field in _CALLER_ENDPOINT_FIELDS)
+    return tuple(
+        CallerEndpoint(endpoint=value.strip(), aws_fields=aws_fields)
+        for value in values
+        if isinstance(value, str) and value.strip()
+    )
+
+
+def caller_endpoints(levels: Iterable[Mapping[str, object]]) -> tuple[CallerEndpoint, ...]:
+    """Every endpoint the caller itself sent, at each level of its request body that can carry one (the root and
+    each fallback target), with the AWS credential fields it sent beside that endpoint."""
+    return tuple(chain.from_iterable(_level_endpoints(level) for level in levels))
+
+
+def _endpoint_key(url: str) -> str:
+    scheme, separator, rest = url.strip().rstrip("/").partition("://")
+    host, slash, path = rest.partition("/")
+    return f"{scheme.lower()}{separator}{host.lower()}{slash}{path}"
+
+
+def caller_endpoint(proxy_server_request: Mapping[str, object] | None, endpoint: str) -> CallerEndpoint | None:
+    """The caller's own record of ``endpoint`` when the proxy saw the caller send it, preferring one sent beside an
+    AWS key pair, else None (an endpoint the operator configured, or a call that never came through the proxy)."""
+    try:
+        records: Final = _CALLER_ENDPOINT_RECORDS.validate_python(
+            (proxy_server_request or {}).get(CALLER_ENDPOINTS, ())
+        )
+    except ValidationError:
+        return None
+    matches: Final = tuple(record for record in records if _endpoint_key(record["endpoint"]) == _endpoint_key(endpoint))
+    return max(matches, key=lambda record: "aws_secret_access_key" in record["aws_fields"], default=None)
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
