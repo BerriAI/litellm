@@ -3,6 +3,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
+from functools import reduce
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -6558,6 +6559,50 @@ class TestHostedWebSearchReplay:
             )
 
         assert error.value.param == param
+
+    def test_replays_a_partial_search_holding_an_sdk_object_whose_class_was_never_built_in_an_extra_key(self) -> None:
+        class DeferredNote(BaseModel):
+            model_config = ConfigDict(defer_build=True, frozen=True)
+            text: str
+
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "note": {"found": [DeferredNote.model_construct(text="release notes")]},
+                },
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: "))["note"] == {"found": [{"text": "release notes"}]}
+
+    @pytest.mark.parametrize("shape", ("cycle", "deep-object", "deep-json"))
+    def test_rejects_a_partial_search_holding_a_cyclic_or_deeply_nested_value_that_cannot_be_serialized(
+        self, shape: str
+    ) -> None:
+        cycle: Final[dict[str, object]] = {}  # mutable-ok: a cycle needs a container that refers to itself
+        cycle["self"] = [cycle]
+        leaf: Final = {"leaf": object()} if shape == "deep-object" else {"leaf": "ok"}
+        deep: Final = reduce(lambda inner, _: {"next": inner}, range(200), cast(object, leaf))
+
+        note: Final = cycle if shape == "cycle" else deep
+
+        with pytest.raises(litellm.BadRequestError, match="Input should be JSON serializable") as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", "status": "completed", "note": note},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.status_code == 400
+        assert str(error.value.param).startswith("input[1].note")
 
     def test_replays_a_partial_search_whose_action_is_an_sdk_object(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(

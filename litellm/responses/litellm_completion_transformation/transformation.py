@@ -30,7 +30,7 @@ from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomPara
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from pydantic_core import ErrorDetails, PydanticSerializationError, to_json, to_jsonable_python
+from pydantic_core import ErrorDetails, PydanticSerializationError, to_jsonable_python
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -729,45 +729,56 @@ def _without_sdk_model(value: object) -> object:
     return value.model_dump(mode="json", exclude_none=True) if isinstance(value, BaseModel) else value
 
 
-def _plain_search_action(action: object) -> object:
-    plain: Final = _without_sdk_model(action)
-    try:
-        fields: Final = _INPUT_ITEM_FIELDS.validate_python(plain)
-    except ValidationError:
-        return plain
-    source_parts: Final = parts_of(fields.get("sources"))
-    if not source_parts:
-        return plain
-    return MappingProxyType({**fields, "sources": tuple(map(_without_sdk_model, source_parts))})
-
-
 @dataclass(frozen=True, slots=True)
 class _UnserializableSearch:
     fields: Mapping[str, object]
     path: tuple[str | int, ...]
 
 
-def _serializes(value: object) -> bool:
+_MAX_REPLAY_DEPTH: Final = 64
+_SERIALIZATION_ERRORS: Final = (PydanticSerializationError, TypeError, ValueError, RecursionError)
+_JSON_VALUE: Final = TypeAdapter(object)
+
+
+def _json_leaf(value: object, path: tuple[str | int, ...]) -> tuple[object, tuple[str | int, ...] | None]:
     try:
-        return bool(to_json(_without_sdk_model(value), fallback=dict))
-    except (PydanticSerializationError, TypeError, ValueError):
-        return False
+        return _JSON_VALUE.validate_python(to_jsonable_python(value)), None
+    except _SERIALIZATION_ERRORS:
+        return value, path
 
 
-def _first_unserializable_path(entries: Iterable[tuple[str | int, object]]) -> tuple[str | int, ...] | None:
-    paths: Final = ((key, _unserializable_path(entry)) for key, entry in entries)
-    return next(((key, *path) for key, path in paths if path is not None), None)
+def _json_entries(
+    entries: Iterable[tuple[str | int, object]], path: tuple[str | int, ...], ancestors: frozenset[int]
+) -> tuple[tuple[tuple[str | int, object], ...], tuple[str | int, ...] | None]:
+    converted: Final = tuple((key, _json_safe(entry, (*path, key), ancestors)) for key, entry in entries)
+    first_bad: Final = next((bad for _, (_, bad) in converted if bad is not None), None)
+    return tuple((key, safe) for key, (safe, _) in converted), first_bad
 
 
-def _unserializable_path(value: object) -> tuple[str | int, ...] | None:
+def _json_safe(
+    value: object, path: tuple[str | int, ...] = (), ancestors: frozenset[int] = frozenset()
+) -> tuple[object, tuple[str | int, ...] | None]:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value, None
+    if id(value) in ancestors:
+        return value, path
     try:
-        fields: Final = _INPUT_ITEM_FIELDS.validate_python(value)
+        plain: Final = _without_sdk_model(value)
+    except _SERIALIZATION_ERRORS:
+        return value, path
+    if len(path) >= _MAX_REPLAY_DEPTH:
+        return plain, path
+    inner: Final = ancestors | frozenset((id(value),))
+    try:
+        fields: Final = _INPUT_ITEM_FIELDS.validate_python(plain)
     except ValidationError:
-        parts: Final = parts_of(value)
-        if parts:
-            return _first_unserializable_path(enumerate(parts))
-        return None if _serializes(value) else ()
-    return _first_unserializable_path(fields.items())
+        parts: Final = () if isinstance(plain, (bytes, bytearray)) else parts_of(plain)
+        if not parts:
+            return _json_leaf(plain, path)
+        converted_parts, parts_bad = _json_entries(enumerate(parts), path, inner)
+        return tuple(part for _, part in converted_parts), parts_bad
+    entries, entries_bad = _json_entries(fields.items(), path, inner)
+    return MappingProxyType(dict(entries)), entries_bad
 
 
 def _plain_web_search_call(item: object) -> Mapping[str, object] | _UnserializableSearch | None:
@@ -775,15 +786,10 @@ def _plain_web_search_call(item: object) -> Mapping[str, object] | _Unserializab
         fields: Final = _INPUT_ITEM_FIELDS.validate_python(_without_sdk_model(item))
     except ValidationError:
         return None
-    with_plain_action: Final = (
-        MappingProxyType({**fields, "action": _plain_search_action(fields["action"])}) if "action" in fields else fields
-    )
-    try:
-        return _INPUT_ITEM_FIELDS.validate_python(
-            to_jsonable_python(with_plain_action, exclude_none=True, fallback=dict)
-        )
-    except (PydanticSerializationError, TypeError, ValueError):
-        return _UnserializableSearch(with_plain_action, _unserializable_path(with_plain_action) or ())
+    safe, bad_path = _json_safe(fields)
+    if bad_path is not None:
+        return _UnserializableSearch(_INPUT_ITEM_FIELDS.validate_python(safe), bad_path)
+    return _INPUT_ITEM_FIELDS.validate_python(to_jsonable_python(safe, exclude_none=True, fallback=dict))
 
 
 def _validated_fields(item: object, plain: Mapping[str, object] | _UnserializableSearch | None) -> object:
