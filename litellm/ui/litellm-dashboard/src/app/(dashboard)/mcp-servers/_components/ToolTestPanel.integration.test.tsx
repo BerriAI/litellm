@@ -351,6 +351,22 @@ describe("ToolTestPanel argument payload", () => {
 
     expect(onSubmit).toHaveBeenCalledWith({});
   });
+
+  it("sends no optional JSON field whose seed would lack a number or boolean the schema requires", async () => {
+    const onSubmit = await submitPanel({
+      type: "object",
+      properties: {
+        paging: {
+          type: "object",
+          properties: { limit: { type: "integer" }, include_archived: { type: "boolean" } },
+          required: ["limit", "include_archived"],
+        },
+        ids: { type: "array", items: { type: "integer" }, minItems: 1 },
+      },
+    });
+
+    expect(onSubmit).toHaveBeenCalledWith({});
+  });
 });
 
 describe("ToolTestPanel schema changes under a stable tool name", () => {

@@ -320,14 +320,19 @@ func resourceLiteLLMTeamMemberUpdate(d *schema.ResourceData, m interface{}) erro
 	return resourceLiteLLMTeamMemberRead(d, m)
 }
 
+// teamMemberDeletePayload leaves an empty email out, because the proxy removes
+// every member whose stored email equals the one in the request.
+func teamMemberDeletePayload(teamID, userID, userEmail string) map[string]interface{} {
+	if userEmail == "" {
+		return map[string]interface{}{"user_id": userID, "team_id": teamID}
+	}
+	return map[string]interface{}{"user_id": userID, "user_email": userEmail, "team_id": teamID}
+}
+
 func resourceLiteLLMTeamMemberDelete(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 
-	deleteData := map[string]interface{}{
-		"user_id":    d.Get("user_id").(string),
-		"user_email": d.Get("user_email").(string),
-		"team_id":    d.Get("team_id").(string),
-	}
+	deleteData := teamMemberDeletePayload(d.Get("team_id").(string), d.Get("user_id").(string), d.Get("user_email").(string))
 
 	log.Printf("[DEBUG] Delete team member request payload: %+v", deleteData)
 
