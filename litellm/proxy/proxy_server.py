@@ -654,6 +654,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     decode_form_routing_fields,
     dispatched_url_model,
     dispatches_url_model,
+    get_client_requested_model,
     get_form_data,
     parse_json_route_body,
     read_json_route_body,
@@ -21658,13 +21659,7 @@ async def async_queue_request(
             "body": copy.copy(data),  # use copy instead of deepcopy
         }
 
-        url_model: Final = dispatched_url_model(request, data.get("model"))
-        data["model"] = (
-            general_settings.get("completion_model", None)  # server default
-            or user_model  # model name passed via cli args
-            or (url_model.target if url_model is not None else model)  # for azure deployments
-            or data.get("model", None)  # default passed in http request
-        )
+        data["model"] = await _queued_served_model(request, data.get("model"), model, user_api_key_dict)
 
         # users can pass in 'user' param to /chat/completions. Don't override it
         if data.get("user", None) is None and user_api_key_dict.user_id is not None:
@@ -21746,6 +21741,7 @@ async def async_queue_request(
             async def produce_queue_stream() -> StreamingResponse | JSONResponse:
                 queued_stream: Final = await schedule_queued_call()
                 data["litellm_logging_obj"] = getattr(queued_stream, "logging_obj", None)
+                data.update(_client_requested_model_fields(request))
                 return await create_response(
                     generator=async_data_generator(
                         user_api_key_dict=user_api_key_dict,
@@ -21782,6 +21778,31 @@ async def async_queue_request(
         if failure is e:
             raise
         raise failure from e
+
+
+async def _queued_served_model(
+    request: Request, body_model: object, query_model: str | None, user_api_key_dict: UserAPIKeyAuth
+) -> object:
+    url_model: Final = dispatched_url_model(request, body_model)
+    selected: Final = resolve_inference_model(
+        body_model,
+        general_settings_view(),
+        user_model_view(),
+        url_model.target if url_model is not None else query_model,
+    )
+    if llm_router is None:
+        return selected
+    settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+    )
+    if not isinstance(settings, Mapping):
+        return selected
+    return await resolve_per_request_model_group_alias(selected, settings, user_api_key_dict, llm_router) or selected
+
+
+def _client_requested_model_fields(request: Request) -> Mapping[str, str]:
+    client_model: Final = get_client_requested_model(request)
+    return MappingProxyType({} if client_model is None else {"_litellm_client_requested_model": client_model})
 
 
 def _queued_call_failure(e: Exception) -> ProxyException:
