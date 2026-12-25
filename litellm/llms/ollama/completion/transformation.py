@@ -413,7 +413,7 @@ class OllamaConfig(BaseConfig):
                 completion_tokens=completion_tokens,
                 total_tokens=prompt_tokens + completion_tokens,
                 prompt_tokens_details=cached_prompt_tokens_details(
-                    response_json.get("prompt_eval_cached_count"), prompt_tokens
+                    response_json.get("prompt_eval_cached_count"), response_json.get("prompt_eval_count")
                 ),
             ),
         )

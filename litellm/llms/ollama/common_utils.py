@@ -40,10 +40,11 @@ _MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
 )
 
 
-def cached_prompt_tokens_details(cached_tokens: object, prompt_tokens: object) -> PromptTokensDetailsWrapper | None:
-    if type(cached_tokens) is not int or not isinstance(prompt_tokens, int) or cached_tokens <= 0:
+def cached_prompt_tokens_details(cached_tokens: object, prompt_eval_count: object) -> PromptTokensDetailsWrapper | None:
+    if type(cached_tokens) is not int or type(prompt_eval_count) is not int:
         return None
-    return PromptTokensDetailsWrapper(cached_tokens=min(cached_tokens, prompt_tokens))
+    capped: Final = min(cached_tokens, prompt_eval_count)
+    return PromptTokensDetailsWrapper(cached_tokens=capped) if capped > 0 else None
 
 
 def done_chunk_usage(
