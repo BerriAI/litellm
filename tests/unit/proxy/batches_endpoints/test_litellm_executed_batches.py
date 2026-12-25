@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 from openai.types.batch_request_counts import BatchRequestCounts
 
@@ -1589,6 +1590,41 @@ async def test_a_row_naming_a_managed_file_the_batch_key_may_not_read_fails_with
             "type": "permission_error",
             "param": None,
             "code": "403",
+        }
+    }
+
+
+async def test_a_line_a_guardrail_blocks_answers_the_direct_routes_full_error_body() -> None:
+    harness: Final = make_runner()
+    detail: Final = {
+        "error": "Content blocked: keyword 'launch' detected",
+        "keyword": "launch",
+        "guardrail_name": "keyword-filter",
+        "guardrail_mode": "pre_call",
+    }
+    reply: Final = chat_response("hi 1")
+
+    def dispatch(messages: Sequence[Mapping[str, str]], **_: object) -> ModelResponse:
+        if messages[0]["content"] == "hi 1":
+            return reply
+        raise HTTPException(status_code=400, detail=detail)
+
+    harness.router.acompletion.side_effect = dispatch
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    error_lines: Final = harness.uploads.calls[1].lines()
+    assert set(error_lines) == {"row-2"}
+    response: Final = error_lines["row-2"]["response"]
+    assert isinstance(response, dict)
+    assert response["status_code"] == 400
+    assert response["body"] == {
+        "error": {
+            "message": "Content blocked: keyword 'launch' detected",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "400",
+            "provider_specific_fields": detail,
         }
     }
 

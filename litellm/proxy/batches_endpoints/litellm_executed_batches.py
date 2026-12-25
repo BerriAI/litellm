@@ -32,6 +32,7 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -90,8 +91,8 @@ _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 class _ErrorDetail(TypedDict):
     message: ReadOnly[str]
     type: ReadOnly[str]
-    param: ReadOnly[str | None]
-    code: ReadOnly[str | None]
+    param: ReadOnly[None]
+    code: ReadOnly[None]
 
 
 class _ErrorBody(TypedDict):
@@ -377,10 +378,12 @@ def _error_body(error: Exception) -> _ErrorBody:
     return body
 
 
-def _proxy_error_body(error: ProxyException) -> _ErrorBody:
-    body: Final[_ErrorBody] = {
-        "error": {"message": error.message, "type": error.type, "param": error.param, "code": error.code}
-    }
+class _SerializedError(Protocol):
+    def to_dict(self) -> object: ...
+
+
+def _proxy_error_body(error: _SerializedError) -> Mapping[str, object]:
+    body: Final[Mapping[str, object]] = {"error": JSON_OBJECT.validate_python(error.to_dict())}
     return body
 
 
