@@ -13,7 +13,6 @@ IGNORE_FUNCTIONS = [
     "_with_turns_before_missed_lookups",  # DEFAULT_MAX_RECURSE_DEPTH bound, and each call grows the path it has read.
     "_with_original_numbers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep the guardrail's decoded JSON.
     "_with_references",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep their resolved form.
-    "_names_the_db_answered",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values count as not answered.
     "_anchored_opcodes",  # transcript guardrail alignment: max depth set (DEFAULT_MAX_RECURSE_DEPTH); falls back to SequenceMatcher at the cap.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
     "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
