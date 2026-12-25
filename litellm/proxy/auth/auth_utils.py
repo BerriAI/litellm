@@ -475,11 +475,18 @@ def _pins_api_base(api_base: str, configurable_clientside_auth_params: CONFIGURA
     )
 
 
+def _deployment_admits_its_key_at(litellm_params: LiteLLMParamsTypedDict, api_base: str) -> bool:
+    match litellm_params:
+        case {"api_base": str(configured)} if configured.rstrip("/") == api_base.rstrip("/"):
+            return True
+        case _:
+            return _pins_api_base(api_base, deployment_clientside_auth_params(litellm_params))
+
+
 def _model_group_pins_api_base(model: str, api_base: str, llm_router: Router, team_id: str | None) -> bool:
     deployments: Final = _model_group_deployments(model, llm_router, team_id)
     return bool(deployments) and all(
-        _pins_api_base(api_base, deployment_clientside_auth_params(deployment["litellm_params"]))
-        for deployment in deployments
+        _deployment_admits_its_key_at(deployment["litellm_params"], api_base) for deployment in deployments
     )
 
 
@@ -1031,32 +1038,6 @@ def _reject_caller_endpoint_without_own_key(
         raise _caller_endpoint_without_own_key_error(unkeyed)
 
 
-def _never_pinned(_param: str, _value: object) -> bool:
-    return False
-
-
-def _reject_user_config_endpoint_without_own_key(user_config: object, *, defer_model_checks: bool) -> None:
-    config: Final = _coerce_metadata_to_dict(user_config)
-    if config is None or defer_model_checks:
-        return
-    defaults: Final = _coerce_metadata_to_dict(config.get("default_litellm_params")) or {}
-    entries: Final = tuple(
-        params
-        for deployment in _mappings_in(config.get("model_list"))
-        if (params := _coerce_metadata_to_dict(deployment.get("litellm_params"))) is not None
-    )
-    default_caller_key: Final = _sends_caller_key(defaults)
-    for params in entries:
-        _reject_caller_endpoint_without_own_key(
-            params, has_caller_key=default_caller_key or _sends_caller_key(params), admin_pins=_never_pinned
-        )
-    _reject_caller_endpoint_without_own_key(
-        defaults,
-        has_caller_key=default_caller_key or all(_sends_caller_key(params) for params in entries),
-        admin_pins=_never_pinned,
-    )
-
-
 def _check_banned_params(
     body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -1424,7 +1405,6 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
-    _reject_user_config_endpoint_without_own_key(request_body.get("user_config"), defer_model_checks=defer_model_checks)
     return True
 
 

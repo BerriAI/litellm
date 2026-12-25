@@ -4425,49 +4425,36 @@ def test_a_nested_caller_chosen_endpoint_needs_a_caller_key_that_reaches_it(
     _assert_gpt_request(request_fields, _PROXY_WIDE, None, None if is_allowed else _NEEDS_OWN_KEY)
 
 
-def _gpt_user_config(
-    *entry_params: Mapping[str, object], defaults: Mapping[str, object] | None = None
-) -> dict[str, object]:
-    return {
-        "model_list": [
-            {"model_name": "gpt-5.6", "litellm_params": {"model": "openai/gpt-5.6", **params}}
-            for params in entry_params
-        ],
-        **({} if defaults is None else {"default_litellm_params": defaults}),
-    }
+_CONFIGURED_HOST: Final = "https://configured.example/v1"
 
 
 @pytest.mark.parametrize(
-    ("user_config", "is_allowed"),
+    ("deployment_api_bases", "api_base", "error"),
     [
-        pytest.param(_gpt_user_config({"api_base": _CALLER_HOST}), False, id="entry_without_api_key"),
-        pytest.param(
-            _gpt_user_config({"api_key": "caller-key"}, {"base_url": _CALLER_HOST, "api_key": ""}),
-            False,
-            id="second_entry_with_empty_api_key",
-        ),
-        pytest.param(_gpt_user_config({}, defaults={"api_base": _CALLER_HOST}), False, id="defaults_without_api_key"),
-        pytest.param(
-            _gpt_user_config({"api_key": "caller-key"}, defaults={"api_base": _CALLER_HOST}),
-            True,
-            id="defaults_endpoint_with_entry_api_key",
-        ),
-        pytest.param(
-            _gpt_user_config({"api_base": _CALLER_HOST, "api_key": "caller-key"}), True, id="entry_with_own_api_key"
-        ),
-        pytest.param(
-            _gpt_user_config({"api_base": _CALLER_HOST}, defaults={"api_key": "caller-key"}),
-            True,
-            id="entry_with_default_api_key",
-        ),
+        pytest.param((_CONFIGURED_HOST,), _CONFIGURED_HOST, None, id="the_deployments_own_api_base"),
+        pytest.param((_CONFIGURED_HOST,), f"{_CONFIGURED_HOST}/", None, id="the_own_api_base_with_a_trailing_slash"),
+        pytest.param((_CONFIGURED_HOST,), _CALLER_HOST, _NEEDS_OWN_KEY, id="another_api_base"),
+        pytest.param((_CONFIGURED_HOST, None), _CONFIGURED_HOST, _NEEDS_OWN_KEY, id="one_of_two_deployments_set_it"),
     ],
 )
-def test_a_user_config_endpoint_needs_its_own_or_a_default_api_key(
-    user_config: dict[str, object], is_allowed: bool
+def test_a_request_naming_the_deployments_own_api_base_keeps_the_deployment_key(
+    deployment_api_bases: tuple[str | None, ...], api_base: str, error: str | None
 ) -> None:
-    _assert_gpt_request(
-        {"user_config": user_config}, _PROXY_WIDE, None, None if is_allowed else f"sets \\w+ {_NEEDS_OWN_KEY}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "server-held-key",
+                    "configurable_clientside_auth_params": ["api_base"],
+                    **({} if deployment_api_base is None else {"api_base": deployment_api_base}),
+                },
+            }
+            for deployment_api_base in deployment_api_bases
+        ]
     )
+    _assert_gpt_request({"api_base": api_base}, {}, router, error)
 
 
 def test_the_deferred_body_check_leaves_the_api_key_check_to_the_second_pass() -> None:
