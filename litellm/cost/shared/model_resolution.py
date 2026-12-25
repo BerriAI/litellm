@@ -449,7 +449,7 @@ def _served_or_priced_requested_model(
     requested_sets_the_price: Final = (
         _is_bedrock_cross_region_profile_of(requested_model, served_model, pricing_provider)
         or _is_fireworks_router(requested_model, pricing_provider)
-        or _is_azure_ai_agent(requested_model, pricing_provider)
+        or _is_azure_ai_agent(requested, pricing_provider)
     )
     if requested_sets_the_price and _resolves_to_rates(requested, pricing_provider):
         return requested

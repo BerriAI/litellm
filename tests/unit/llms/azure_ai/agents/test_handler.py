@@ -230,6 +230,24 @@ async def test_a_run_that_ends_without_completing_raises_its_last_error_and_read
     )
 
 
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_run_waiting_for_tool_outputs_fails_at_once_with_a_bad_request(sync_mode: bool) -> None:
+    router: Final = _assistants_api(
+        "thread_tools",
+        "never read",
+        run={"id": "run_1", "object": "thread.run", "thread_id": "thread_tools", "status": "requires_action"},
+    )
+
+    with router:
+        with pytest.raises(openai.BadRequestError) as raised:
+            await _complete(sync_mode, {**_billing_request(), "num_retries": 0})
+        polls: Final = [call for call in router.calls if call.request.url.path.endswith("/runs/run_1")]
+
+    assert "Run requires_action: the agent asked for tool outputs" in raised.value.message
+    assert len(polls) == 1
+
+
 @pytest.mark.parametrize("status", ["cancelled", "expired"])
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
@@ -516,6 +534,7 @@ _SERVER_ERROR: Final = {"code": "server_error", "message": "Sorry, something wen
         ("failed", _SERVER_ERROR, "Sorry, something went wrong."),
         ("cancelled", None, "Unknown error"),
         ("expired", None, "Unknown error"),
+        ("requires_action", None, "the agent asked for tool outputs"),
     ],
 )
 @pytest.mark.asyncio

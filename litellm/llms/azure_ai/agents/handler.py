@@ -152,11 +152,18 @@ def _parsed_run(run: object) -> _AzureRun:
 
 _FAILED_RUN_STATUSES: Final = frozenset({"failed", "cancelled", "expired"})
 _RUN_SNAPSHOT_EVENTS: Final = frozenset({"thread.run.created", "thread.run.completed", "thread.run.incomplete"})
-_RUN_FAILURE_EVENTS: Final = frozenset({"thread.run.failed", "thread.run.cancelled", "thread.run.expired"})
+_RUN_FAILURE_EVENTS: Final = frozenset(
+    {"thread.run.failed", "thread.run.cancelled", "thread.run.expired", "thread.run.requires_action"}
+)
 
 
 def _run_failure(run: Mapping[str, object]) -> AzureAIAgentsError | None:
     status: Final = run.get("status")
+    if status == "requires_action":
+        return AzureAIAgentsError(
+            status_code=400,
+            message="Run requires_action: the agent asked for tool outputs, which azure_ai/agents does not support",
+        )
     if status not in _FAILED_RUN_STATUSES:
         return None
     error_msg: Final = decoded_json_object(run.get("last_error") or {}).get("message", "Unknown error")
