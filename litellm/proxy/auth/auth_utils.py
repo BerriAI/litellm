@@ -542,6 +542,10 @@ def _entra_params_owned_by_route(route: str | None) -> frozenset[str]:
 
 _NESTED_CONFIG_KEYS: Final[tuple[str, ...]] = ("litellm_embedding_config", "extra_body")
 _DESTINATION_URL_PARAMS: Final[tuple[str, ...]] = ("api_base", "base_url")
+_AWS_RESOURCE_NAME_PREFIX: Final = "arn:"
+_HTTP_SCHEME_FOR_CONNECTION_SCHEME: Final[Mapping[str, str]] = MappingProxyType(
+    {"http": "http", "https": "https", "ws": "http", "wss": "https"}
+)
 
 # Metadata containers that carry per-request configuration consumed by the
 # observability callbacks. The same banned-param list applies — a value
@@ -1444,12 +1448,22 @@ def _regex_admits_api_base(api_base: str, opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_
 
 
 def _reject_blocked_destination_url(field: str, url: str) -> None:
+    connectable_url: Final = _as_connectable_url(url)
+    if connectable_url is None:
+        return
     try:
-        validate_url(url)
+        validate_url(connectable_url)
     except OutboundDNSResolutionError:
         return
     except SSRFError as error:
         raise ValueError(f"Rejected Request: {field}={url!r} is rejected by the SSRF guard ({error}).") from error
+
+
+def _as_connectable_url(api_base: str) -> str | None:
+    scheme, separator, rest = api_base.partition("://")
+    if not separator:
+        return None if api_base.startswith(_AWS_RESOURCE_NAME_PREFIX) else f"https://{api_base}"
+    return f"{_HTTP_SCHEME_FOR_CONNECTION_SCHEME.get(scheme.lower(), 'https')}://{rest}"
 
 
 def carries_client_side_overrides(request_body: object) -> bool:

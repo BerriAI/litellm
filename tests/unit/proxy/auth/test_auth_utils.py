@@ -3688,10 +3688,27 @@ async def test_client_destination_url_whose_host_does_not_resolve_is_left_to_the
 
 
 @pytest.mark.usefixtures("_url_validation_on")
-@pytest.mark.parametrize("malformed_url", ("file:///etc/passwd", "10.0.0.1:8080/v1", "http:///v1"))
-async def test_client_destination_url_without_an_http_host_is_rejected(malformed_url: str) -> None:
+@pytest.mark.parametrize(
+    "api_base",
+    (
+        "10.0.0.1:8080/v1",
+        "localhost:11434",
+        "wss://10.0.0.1/v1/realtime",
+        "grpc://10.0.0.5:8001",
+        "unix:///var/run/docker.sock",
+        "file:///etc/passwd",
+        "http:///v1",
+    ),
+)
+async def test_an_api_base_in_another_form_is_checked_by_the_host_it_would_reach(api_base: str) -> None:
     with pytest.raises(ValueError, match="is rejected by the SSRF guard"):
-        await validate_client_destination_urls({"api_base": malformed_url})
+        await validate_client_destination_urls({"api_base": api_base})
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+async def test_an_aws_resource_name_api_base_is_not_a_url_to_check() -> None:
+    arn: Final = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/decider"
+    assert await validate_client_destination_urls({"model": "decider", "api_base": arn}) == (arn,)
 
 
 @pytest.mark.usefixtures("_url_validation_on")

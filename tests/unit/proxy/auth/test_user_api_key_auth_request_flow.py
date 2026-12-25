@@ -3676,7 +3676,7 @@ async def test_deferred_body_check_admits_query_credentials_only_on_a_user_defin
     assert "client_id is not allowed" in str(rejection.value)
 
 
-def _byok_chat_request(api_base: str) -> Request:
+def _byok_chat_request(api_base: str, route: str = "/v1/chat/completions") -> Request:
     body: Final = {
         "model": "byok",
         "messages": [{"role": "user", "content": "hi"}],
@@ -3693,10 +3693,10 @@ def _byok_chat_request(api_base: str) -> Request:
         {
             "type": "http",
             "method": "POST",
-            "path": "/v1/chat/completions",
+            "path": route,
             "headers": [(b"content-type", b"application/json")],
             "query_string": b"",
-            "route": SimpleNamespace(path="/v1/chat/completions"),
+            "route": SimpleNamespace(path=route),
         },
         receive=AsyncMock(return_value={"type": "http.request", "more_body": False, "body": json.dumps(body).encode()}),
     )
@@ -3737,6 +3737,15 @@ async def test_an_authenticated_key_is_refused_a_user_config_deployment_on_a_blo
         await user_api_key_auth(request=_byok_chat_request("http://127.0.0.1:8080/v1"), api_key="Bearer caller-key")
     assert int(rejection.value.code) == 401
     assert "api_base='http://127.0.0.1:8080/v1' is rejected by the SSRF guard" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_byok_proxy")
+async def test_a_route_that_calls_no_model_does_not_check_its_body_urls() -> None:
+    identity: Final = await user_api_key_auth(
+        request=_byok_chat_request("http://127.0.0.1:8080/v1", route="/vantage/init"), api_key="Bearer caller-key"
+    )
+    assert identity.user_role == LitellmUserRoles.INTERNAL_USER
 
 
 @pytest.mark.asyncio

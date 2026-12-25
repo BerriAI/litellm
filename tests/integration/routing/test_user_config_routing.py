@@ -63,6 +63,7 @@ def _opt_in_config(directory: Path, upstream_url: str) -> Path:
                     "database_url": "os.environ/DATABASE_URL",
                     "store_model_in_db": True,
                     "allow_client_side_credentials": True,
+                    "user_url_allowed_hosts": ["127.0.0.1"],
                 },
             }
         )

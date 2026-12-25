@@ -3068,7 +3068,7 @@ async def run_centralized_common_checks(
             team_id=user_api_key_auth_obj.team_id,
             defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
         )
-    if not sub_call:
+    if not sub_call and RouteChecks.is_llm_api_route(route):
         await validate_client_destination_urls(
             request_fields_for_body_check(request, request_data),
             llm_router=llm_router,
