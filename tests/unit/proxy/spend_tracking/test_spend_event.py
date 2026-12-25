@@ -177,6 +177,14 @@ def test_round_trip_preserves_identity_usage_reservation_and_tools():
             (5016, 4002, 9018),
             id="stream_continued_on_a_fallback",
         ),
+        pytest.param(
+            {
+                "continued_partial_usage": 1,
+                "combined_usage_object": {"prompt_tokens": 777777, "completion_tokens": 888888, "total_tokens": 1666665},
+            },
+            (5000, 4000, 9000),
+            id="combined_usage_that_is_not_a_usage_object",
+        ),
         pytest.param({}, (5000, 4000, 9000), id="no_failed_attempt"),
     ),
 )
