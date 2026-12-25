@@ -174,12 +174,9 @@ def deployment_model_and_provider(llm_router: "Router", model_id: str) -> tuple[
     deployment: Final = llm_router.registry().deployment(model_id)
     if deployment is None:
         return None
-    try:
-        model, provider, _, _ = litellm.get_llm_provider(
-            model=deployment.litellm_params.model, custom_llm_provider=deployment.litellm_params.custom_llm_provider
-        )
-    except litellm.BadRequestError:
-        return None
+    model, provider, _, _ = litellm.get_llm_provider(
+        model=deployment.litellm_params.model, custom_llm_provider=deployment.litellm_params.custom_llm_provider
+    )
     return model, provider
 
 

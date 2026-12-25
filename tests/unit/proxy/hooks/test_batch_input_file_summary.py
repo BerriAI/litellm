@@ -5,10 +5,13 @@ import pytest
 
 import litellm
 from litellm.models.managed_files import BatchInputRowGroup
+from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.proxy.hooks.batch_input_file_summary import (
     deployment_model_counted_at_upload,
+    summarize_batch_input,
     summarize_upload_to_deployment,
 )
+from litellm.types.llms.openai import BatchInputFormat
 
 
 def _router() -> litellm.Router:
@@ -89,6 +92,21 @@ def test_an_upload_is_counted_as_the_deployment_copy_with_rows_renamed_to_the_de
             request_count=2,
             input_tokens=2 * row_tokens,
             capped_output_tokens=7,
+            uncapped_outputs=1,
+        ),
+    )
+
+
+@pytest.mark.parametrize("row", [b"[1, 2]", b'"just a string"', b"{ not json"], ids=["list", "string", "malformed"])
+def test_a_row_that_is_not_an_object_still_counts_as_a_request_with_an_uncapped_output(row: bytes):
+    summary: Final = summarize_batch_input(row + b"\n", BatchInputFormat.OPENAI)
+
+    assert summary.row_groups == (
+        BatchInputRowGroup(
+            row_model=None,
+            request_count=1,
+            input_tokens=estimate_batch_entry_tokens(row),
+            capped_output_tokens=0,
             uncapped_outputs=1,
         ),
     )
