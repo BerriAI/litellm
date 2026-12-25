@@ -2395,6 +2395,27 @@ def test_an_azure_connection_reset_with_no_message_names_the_error_type(
     assert raised.value.message.endswith("APIConnectionError - ReadError")
 
 
+@pytest.mark.parametrize("custom_llm_provider", ["cohere", "cohere_chat"])
+def test_a_cohere_stream_cut_keeps_its_provider_and_model_without_a_traceback(
+    custom_llm_provider: str, quiet_exception_mapping
+) -> None:
+    stream_cut: Final = httpx.ReadError(
+        "Response payload is not completed: <TransferEncodingError: 400, "
+        "message='Not enough data to satisfy transfer length header.'>",
+        request=httpx.Request("POST", "https://api.cohere.com/v2/chat"),
+    )
+
+    with pytest.raises(litellm.APIConnectionError) as raised:
+        _raise_and_map(
+            model="command-a-plus-05-2026", original_exception=stream_cut, custom_llm_provider=custom_llm_provider
+        )
+
+    assert raised.value.llm_provider == custom_llm_provider
+    assert raised.value.model == "command-a-plus-05-2026"
+    assert raised.value.message.endswith(f"Exception - {stream_cut}")
+    assert "test_exception_mapping_utils.py" not in str(raised.value)
+
+
 CONTEXT_WINDOW_MESSAGE = "This model's maximum context length is 4096 tokens."
 CONTENT_POLICY_MESSAGE = '{"error": {"type": "invalid_request_error", "code": "content_policy_violation"}}'
 TIMEOUT_MESSAGE = "Request timed out."

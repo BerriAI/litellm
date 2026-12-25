@@ -1883,16 +1883,14 @@ def _map_cohere_exception(
             model=model,
             response=getattr(original_exception, "response", None),
         )
-    else:
-        if hasattr(original_exception, "status_code"):
-            raise APIError(
-                status_code=original_exception.status_code,
-                message=f"CohereException - {original_exception.message}",
-                llm_provider="cohere",
-                model=model,
-                request=getattr(original_exception, "request", None),
-            )
-        raise cast(Exception, original_exception)
+    elif hasattr(original_exception, "status_code"):
+        raise APIError(
+            status_code=original_exception.status_code,
+            message=f"CohereException - {original_exception.message}",
+            llm_provider="cohere",
+            model=model,
+            request=getattr(original_exception, "request", None),
+        )
 
 
 def _map_huggingface_exception(
