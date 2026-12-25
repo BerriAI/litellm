@@ -235,7 +235,11 @@ from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.guardrail_load_balancing import GUARDRAIL_PICKS_KEY, GuardrailPicks
+from litellm.litellm_core_utils.guardrail_load_balancing import (
+    GUARDRAIL_PICKS_KEY,
+    GuardrailPicks,
+    guardrail_names_listed_apart,
+)
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
@@ -1179,10 +1183,13 @@ def _guardrail_pools() -> Mapping[int, _GuardrailPool]:
 def _pools_of(same_list: _SameGuardrailList) -> Mapping[int, _GuardrailPool]:
     guardrail_list: Final = same_list.entries
     name_counts: Final = Counter(entry["guardrail_name"] for entry in guardrail_list)
+    listed_apart: Final = guardrail_names_listed_apart(guardrail_list)
     pooled: Final = tuple(
         entry
         for entry in guardrail_list
-        if name_counts[entry["guardrail_name"]] > 1 and entry.get("callback") is not None
+        if name_counts[entry["guardrail_name"]] > 1
+        and entry.get("callback") is not None
+        and entry["guardrail_name"] not in listed_apart
     )
     pools: Final = tuple(
         _GuardrailPool(name, tuple(entry for entry in pooled if entry["guardrail_name"] == name))

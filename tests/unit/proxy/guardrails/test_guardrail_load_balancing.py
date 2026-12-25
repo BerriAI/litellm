@@ -980,6 +980,29 @@ async def test_a_parallel_copy_picked_from_a_mixed_pool_still_runs_after_the_seq
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("weights", ((0, 1), (1, 0), ()))
+async def test_copies_with_another_guardrail_listed_between_them_each_see_what_they_saw_before(
+    weights: tuple[int, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    east: Final = ScanningGuardrail("scanner", "east", run_in_parallel=False)
+    west: Final = ScanningGuardrail("scanner", "west", run_in_parallel=False)
+    masker: Final = MaskingGuardrail("pii", "masker", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+    first, second = _pool("scanner", (east, west), "pre_call", weights)
+    router: Final = Router(model_list=[], guardrail_list=[first, *_pool("pii", (masker,), "pre_call"), second])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", [east, masker, west])
+    logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    for _ in range(5):
+        await logging.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            data={"model": "test", "messages": [{"role": "user", "content": "raw"}]},
+            call_type="completion",
+        )
+    assert east.seen == [[{"role": "user", "content": "raw"}]] * 5
+    assert west.seen == [[{"role": "user", "content": "masked"}]] * 5
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("weights", "expected"),
     (

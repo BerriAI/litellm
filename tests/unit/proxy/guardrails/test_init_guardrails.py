@@ -1178,3 +1178,32 @@ def test_init_guardrails_v2_warns_when_one_guardrail_name_lists_different_guardr
     ]
     assert len(warnings) == 1, warnings
     assert "'safety'" in warnings[0] and "aporia" in warnings[0] and "presidio" in warnings[0], warnings[0]
+
+
+def test_init_guardrails_v2_warns_when_another_guardrail_sits_between_copies_of_one_name(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails import guardrail_registry
+
+    router: Final = litellm.Router(model_list=[])
+    monkeypatch.setattr(guardrail_registry, "IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler())
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    init_guardrails_v2(
+        all_guardrails=[
+            _aporia_copy("split-pool", "east"),
+            _aporia_copy("between", "a"),
+            _aporia_copy("split-pool", "west"),
+            _aporia_copy("next-to-each-other", "east"),
+            _aporia_copy("next-to-each-other", "west"),
+        ],
+        llm_router=router,
+    )
+
+    warnings: Final = [
+        record.getMessage() for record in caplog.records if "listed between them" in record.getMessage()
+    ]
+    assert len(warnings) == 1, warnings
+    assert "'split-pool'" in warnings[0], warnings[0]

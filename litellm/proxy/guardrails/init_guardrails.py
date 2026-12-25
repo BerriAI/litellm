@@ -7,6 +7,7 @@ import litellm
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.guardrail_load_balancing import guardrail_names_listed_apart
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
 from litellm.router_api import ChangeSet
 
@@ -143,12 +144,18 @@ def _pool_types(guardrails: Sequence[GuardrailTypedDict], name: str) -> frozense
     return frozenset(_pool_type(guardrail) for guardrail in guardrails if guardrail["guardrail_name"] == name)
 
 
-def _mixed_type_pools(guardrails: Sequence[GuardrailTypedDict]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+def _mixed_type_pools(
+    guardrails: Sequence[GuardrailTypedDict], listed_apart: frozenset[str]
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
     types_by_name: Final = {
         guardrail["guardrail_name"]: tuple(sorted(_pool_types(guardrails, guardrail["guardrail_name"])))
         for guardrail in guardrails
     }
-    return tuple((name, types) for name, types in sorted(types_by_name.items()) if name and len(types) > 1)
+    return tuple(
+        (name, types)
+        for name, types in sorted(types_by_name.items())
+        if name and len(types) > 1 and name not in listed_apart
+    )
 
 
 def _populate_router_guardrail_list(guardrail_list: list[Guardrail], router: Router | None = None) -> None:
@@ -199,7 +206,14 @@ def _populate_router_guardrail_list(guardrail_list: list[Guardrail], router: Rou
 
         router_guardrail_list.append(router_guardrail)
 
-    for name, types in _mixed_type_pools(router_guardrail_list):
+    listed_apart: Final = guardrail_names_listed_apart(router_guardrail_list)
+    for name in sorted(listed_apart):
+        verbose_proxy_logger.warning(
+            "Guardrails named %r have another guardrail listed between them, so every one of them runs on each "
+            "check, as before load balancing. List them next to each other to load balance them",
+            name,
+        )
+    for name, types in _mixed_type_pools(router_guardrail_list, listed_apart):
         verbose_proxy_logger.warning(
             "Guardrails named %r are different guardrail types (%s), so each check runs only one of them, picked by "
             "weight. Give each its own guardrail_name to run all of them",

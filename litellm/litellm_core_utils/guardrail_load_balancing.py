@@ -1,10 +1,13 @@
 import sys
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.router import GuardrailTypedDict
 
 GUARDRAIL_PICKS_KEY: Final = "_litellm_guardrail_picks"
 
@@ -15,6 +18,12 @@ class GuardrailPicks:
 
     def remember(self, name: str, position: int) -> None:
         self.positions[name] = position
+
+
+def guardrail_names_listed_apart(guardrails: Iterable["GuardrailTypedDict"]) -> frozenset[str]:
+    running: Final = (guardrail["guardrail_name"] for guardrail in guardrails if guardrail.get("callback") is not None)
+    runs: Final = Counter(name for name, _run in groupby(running))
+    return frozenset(name for name, count in runs.items() if count > 1)
 
 
 def proxy_load_balanced_callbacks(
