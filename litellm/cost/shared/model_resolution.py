@@ -203,7 +203,11 @@ def base_model_for_pricing(base_model: object) -> str | None:
 
 
 def billed_base_model(
-    model: str | None, base_model: str | None, custom_llm_provider: str | None, custom_pricing: bool | None
+    model: str | None,
+    base_model: str | None,
+    custom_llm_provider: str | None,
+    custom_pricing: bool | None,
+    invoked_model_id: str | None,
 ) -> str | None:
     if custom_pricing is True or model is None or base_model_for_pricing(base_model) is not None:
         return base_model
@@ -213,6 +217,8 @@ def billed_base_model(
     from litellm.llms.bedrock.common_utils import BEDROCK_CONVERSE_ROUTE_PREFIX, strip_bedrock_routing_prefix
 
     profile: Final = strip_bedrock_routing_prefix(model)
+    if invoked_model_id is not None and strip_bedrock_routing_prefix(invoked_model_id) != profile:
+        return base_model
     spellings: Final = (profile, f"{BEDROCK_CONVERSE_ROUTE_PREFIX}{profile}")
     if any(_bedrock_cost_registration(name) is not None or not unpriced_bedrock_arn(name) for name in spellings):
         return base_model

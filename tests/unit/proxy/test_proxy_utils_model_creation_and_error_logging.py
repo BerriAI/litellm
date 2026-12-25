@@ -5646,6 +5646,49 @@ def test_a_bedrock_profile_with_no_base_model_is_estimated_at_the_profile_its_lo
     assert lifted["response_cost"] == pytest.approx(copied_profile_cost)
 
 
+def test_a_failed_bedrock_profile_call_that_runs_another_model_is_not_estimated_at_the_looked_up_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/failure-model-id-test"
+    FOUND_PROFILE_MODELS.set_cache(
+        profile,
+        FoundationModelFound(
+            model_id="anthropic.claude-haiku-5-5", regions=frozenset({"us-east-1", "us-east-2", "us-west-2"})
+        ),
+        ttl=float("inf"),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "opus-profile",
+                "litellm_params": {"model": f"bedrock/converse/{profile}", "aws_region_name": "us-east-1"},
+                "model_info": {"id": "dep-bedrock-profile-model-id"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj = _dispatched_failure_logging_obj(
+        f"converse/{profile}",
+        get_litellm_params(metadata={"model_group": "opus-profile", "model_info": {"id": "dep-bedrock-profile-model-id"}}),
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "bedrock"
+    logging_obj.model_call_details["optional_params"] = {"model_id": "anthropic.claude-sonnet-4-5-20250929-v1:0"}
+
+    lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    copied_profile_cost, _ = litellm.cost_per_token(
+        model="us.anthropic.claude-haiku-5-5",
+        custom_llm_provider="bedrock",
+        prompt_tokens=lifted["combined_usage_object"].prompt_tokens,
+    )
+    assert copied_profile_cost > 0
+    assert lifted["response_cost"] != pytest.approx(copied_profile_cost)
+
+
 def test_an_unmapped_base_model_falls_back_to_the_deployment_model_like_the_success_path():
     """``completion_cost`` tries ``base_model`` first and then the deployment model, so a
     ``model_info.base_model`` the cost map does not know still prices a success row at the

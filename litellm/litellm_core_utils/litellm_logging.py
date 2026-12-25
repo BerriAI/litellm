@@ -93,6 +93,7 @@ from litellm.cost.shared.model_resolution import (
     billed_base_model,
     declared_cost_map_pricing,
     foreign_deployment_model_info,
+    invoked_model_id_for_cost,
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
 )
@@ -3620,6 +3621,7 @@ class Logging(LiteLLMLoggingBaseClass):
             get_base_model_from_metadata(model_call_details=self.model_call_details),
             cost_custom_llm_provider,
             custom_pricing,
+            invoked_model_id_for_cost(self.model_call_details.get("optional_params"), self),
         )
 
         try:

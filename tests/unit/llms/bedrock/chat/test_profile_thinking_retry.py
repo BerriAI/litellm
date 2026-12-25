@@ -852,6 +852,22 @@ def test_profile_lookup_never_outprices_a_price_registered_for_the_profile(
     assert registered_price == pytest.approx(0.5 + 0.25)
 
 
+def test_a_profile_call_that_runs_another_model_through_model_id_is_billed_as_that_model(
+    router: respx.MockRouter,
+) -> None:
+    _bedrock(router)
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+    _cost(profile, BUDGET_THINKING)
+    looked_up: Final = _cost(profile, {})
+    sonnet: Final = _cost(f"bedrock/converse/{SONNET_4_5}", {})
+
+    through_the_profile_arn: Final = _cost(profile, {"model_id": HAIKU_PROFILE_ARN})
+    through_another_model: Final = _cost(profile, {"model_id": SONNET_4_5})
+
+    assert sonnet != pytest.approx(looked_up)
+    assert (through_the_profile_arn, through_another_model) == pytest.approx((looked_up, sonnet))
+
+
 def test_a_direct_cost_estimate_for_a_profile_ignores_the_model_a_served_call_looked_up(
     router: respx.MockRouter,
 ) -> None:

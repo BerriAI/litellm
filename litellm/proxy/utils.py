@@ -86,6 +86,7 @@ from litellm.cost.shared.model_resolution import (
     base_model_own_pricing_provider,
     base_model_pricing_provider,
     billed_base_model,
+    get_hidden_str_for_cost_calc,
 )
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
@@ -1903,6 +1904,8 @@ def _estimated_input_cost(
             base_model,
             provider if isinstance(provider, str) else None,
             None,
+            get_hidden_str_for_cost_calc(model_call_details.get("optional_params"), "model_id")
+            or get_hidden_str_for_cost_calc(model_call_details, "model_id"),
         )
     )
     query_rate: Final = (
