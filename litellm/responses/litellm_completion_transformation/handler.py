@@ -160,12 +160,12 @@ def _malformed_bridge_field(
 
 def _with_usable_bridge_fields(
     request: ResponsesAPIOptionalRequestParams, model: str, provider: str | None, drop_params: bool
-) -> ResponsesAPIOptionalRequestParams:
+) -> ResponsesAPIOptionalRequestParams | BadRequestError:
     malformed: Final = malformed_bridge_fields(request)
     if not malformed:
         return request
     if not drop_params:
-        raise _malformed_bridge_field(*malformed[0], model, provider)
+        return _malformed_bridge_field(*malformed[0], model, provider)
     names: Final = frozenset(name for name, _, _ in malformed)
     return {
         **request,
@@ -290,12 +290,15 @@ class LiteLLMCompletionTransformationHandler:
             raise missing_role
         summarizes: Final = ends_in_compaction_trigger(input)
         drop_params: Final = drops_unsupported_params(request_kwargs.get("drop_params"))
-        request: Final = _with_usable_bridge_fields(
+        usable_request: Final = _with_usable_bridge_fields(
             without_a_forced_tool(responses_api_request) if summarizes else responses_api_request,
             model,
             custom_llm_provider,
             drop_params,
         )
+        if isinstance(usable_request, BadRequestError):
+            raise usable_request
+        request: Final = usable_request
         hoisted: Final = hoist_additional_tools(
             with_trailing_compaction_trigger_as_summary_prompt(input),
             request.get("tools"),
