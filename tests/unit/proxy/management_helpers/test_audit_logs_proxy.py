@@ -1248,6 +1248,31 @@ async def test_audit_writes_of_simultaneous_requests_are_each_stored_inside_thei
 
 
 @pytest.mark.asyncio
+async def test_writes_the_database_saved_before_their_grouped_insert_failed_are_not_counted_as_lost(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    async def save_the_grouped_insert_but_lose_its_reply() -> None:
+        await asyncio.sleep(0)
+        if audit_log_store.attempts == 2:
+            raise _database_failure(unavailable=True)
+        if audit_log_store.attempts > 2:
+            raise _duplicate_id_failure()
+
+    audit_log_store.during_attempt = save_the_grouped_insert_but_lose_its_reply
+    writes: Final = tuple(
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(4)
+    )
+
+    await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+    await _wait_for_audit_retries()
+
+    assert audit_log_store.attempts == 5, "each write of the failed grouped insert is tried once more"
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
 async def test_each_failed_insert_during_a_database_outage_uses_up_an_attempt_of_the_oldest_waiting_write_only(
     audit_log_store: FakeAuditLogStore,
     audit_failure_metric: _RecordedFailureMetric,

@@ -8,7 +8,7 @@ import functools
 import json
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -397,6 +397,7 @@ class _QueuedAuditWrite:
     write: _AuditWrite
     outcome: asyncio.Future[Exception | None]
     request_span: object
+    may_be_stored: bool = False
 
 
 async def _insert_failure(insert: Callable[[], Awaitable[object]]) -> Exception | None:
@@ -440,6 +441,13 @@ class _AuditWriteQueue:
         return tuple(self._entries.popleft() for _ in range(max(fitting, 1)))
 
 
+def _failure_of_queued_insert(entry: _QueuedAuditWrite, failure: Exception | None) -> Exception | None:
+    """A write whose grouped insert failed after the database saved it is stored, not rejected as a duplicate."""
+    if failure is not None and entry.may_be_stored and _is_stored_by_an_earlier_attempt(failure):
+        return None
+    return failure
+
+
 async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_QueuedAuditWrite, ...]) -> None:
     """Stores the writes that queued up behind the last insert in one statement, not one round trip per row."""
     try:
@@ -456,9 +464,11 @@ async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_Qu
                 queued[0].outcome.set_result(failure)
                 return
         for entry in queued:
-            entry.outcome.set_result(queue.record_insert(await _insert_failure(entry.write.insert)))
+            entry.outcome.set_result(
+                _failure_of_queued_insert(entry, queue.record_insert(await _insert_failure(entry.write.insert)))
+            )
     finally:
-        queue.put_back(tuple(entry for entry in queued if not entry.outcome.done()))
+        queue.put_back(tuple(replace(entry, may_be_stored=True) for entry in queued if not entry.outcome.done()))
 
 
 async def _attempt_audit_write(write: _AuditWrite) -> Exception | None:
