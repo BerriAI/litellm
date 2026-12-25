@@ -5,7 +5,7 @@ import json
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -3650,7 +3650,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         wraps_raw_audio_as_wav: bool = False,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
-        streamed_answers: Mapping[int, str] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[list[dict[str, object]], list[dict[str, object]], list, list, int]:
         """
         Helper method to process candidates and extract metadata
@@ -3744,7 +3744,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 if candidate_grounding_metadata:
                     annotations = VertexGeminiConfig._convert_grounding_metadata_to_annotations(
                         grounding_metadata=candidate_grounding_metadata,
-                        content_text=streamed_answers.get(candidate.get("index", idx), "") + (content or ""),
+                        content_text="".join((*streamed_answers.get(candidate.get("index", idx), ()), content or "")),
                     )
                     if annotations:
                         chat_completion_message["annotations"] = annotations
@@ -3858,7 +3858,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         *,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
-        streamed_answers: Mapping[int, str] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[  # mutable-ok: mirrors override contract
         list[dict[str, object]],
         list[dict[str, object]],
@@ -5084,7 +5084,9 @@ class ModelResponseIterator:
         self._web_search_calls_by_choice: Mapping[int, Mapping[str, ResponseFunctionWebSearch]] = MappingProxyType({})
         self._answer_offset: int = 0
         self._hop_answer_bytes: int = 0
-        self._streamed_answers: Mapping[int, str] = MappingProxyType({})
+        self._streamed_answers: Final[  # mutable-ok: appending keeps the work per chunk constant on long answers
+            defaultdict[int, list[str]]
+        ] = defaultdict(list)
         self._held_thought_images: Mapping[int, tuple[ImageURLListItem, ...]] = MappingProxyType({})
         self._image_settled_indexes: frozenset[int] = frozenset()
 
@@ -5156,14 +5158,9 @@ class ModelResponseIterator:
             streamed_function_calls=streamed.fragments,
             streamed_answers=self._streamed_answers,
         )
-        self._streamed_answers = {
-            **self._streamed_answers,
-            **{
-                choice.index: self._streamed_answers.get(choice.index, "") + choice.delta.content
-                for choice in model_response.choices
-                if choice.delta.content
-            },
-        }
+        for choice in model_response.choices:
+            if choice.delta.content:
+                self._streamed_answers[choice.index].append(choice.delta.content)
 
         # Track whether tool_calls have been seen across streaming chunks.
         # Gemini sends tool_calls and finishReason in separate chunks,
