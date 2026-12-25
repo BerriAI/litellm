@@ -21,9 +21,11 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level, requested_thinking
 from litellm.llms.anthropic.common_utils import AnthropicError
+from litellm.llms.anthropic.messages.adapters.handler import model_info_with_request_base_model
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.anthropic.messages.native.handler import with_deployment_output_effort
 from litellm.llms.anthropic.messages.native.utils import AnthropicMessagesRequestUtils
+from litellm.llms.anthropic.messages.utils import normalize_reasoning_effort_value
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
 from litellm.responses.bridge_check import responses_api_bridge_check, serves_only_responses
@@ -246,7 +248,27 @@ def _messages_switches(request: MessagesCount, deployment: CountedDeployment) ->
         default_effort=reasoning_effort_level(deployment_effort),
     )
     sent: Final = _SENT_PARAMS.validate_python(translated)
-    return {**switches, **{name: sent[name] for name in _CHAT_REASONING_PARAMS if sent.get(name) is not None}}
+    merged: Final = {**switches, **{name: sent[name] for name in _CHAT_REASONING_PARAMS if sent.get(name) is not None}}
+    effort: Final = merged.get("reasoning_effort")
+    return merged if effort is None else {**merged, "reasoning_effort": _normalized_effort(effort, deployment)}
+
+
+def _normalized_effort(effort: object, deployment: CountedDeployment) -> object:
+    model_info: Final = model_info_with_request_base_model(
+        {"model_info": deployment.model_info, "base_model": deployment.base_model}
+    )
+
+    def normalized(level: str) -> str:
+        return normalize_reasoning_effort_value(level, deployment.model, deployment.custom_llm_provider, model_info)
+
+    options: Final = as_str_mapping(effort)
+    match effort, None if options is None else options.get("effort"):
+        case str() as level, _:
+            return normalized(level)
+        case _, str() as level:
+            return {**(options or {}), "effort": normalized(level)}
+        case _:
+            return effort
 
 
 def _native_messages_sent(

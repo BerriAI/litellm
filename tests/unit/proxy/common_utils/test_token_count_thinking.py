@@ -297,6 +297,8 @@ _ENABLED_THINKING: Final = {"thinking": {"type": "enabled", "budget_tokens": 102
         (ChatCount(params={"reasoning_effort": "high"}), "high"),
         (ChatCount(params={"reasoning_effort": "high", "extra_body": {"reasoning_effort": "none"}}), "none"),
         (MessagesCount(options=_ENABLED_THINKING, params={}, native=None), "low"),
+        (MessagesCount(options={"thinking": {"type": "enabled"}}, params={}, native=None), "low"),
+        (MessagesCount(options={"thinking": {"type": "enabled", "budget_tokens": 0}}, params={}, native=None), "low"),
         (ResponsesCount(request={"reasoning": {"effort": "high"}}, native=False), "high"),
         (ResponsesCount(request={"reasoning": {"effort": "high"}}, native=True), None),
     ],
