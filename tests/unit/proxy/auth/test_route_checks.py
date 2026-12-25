@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
 import pytest
-from fastapi import HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from starlette.routing import compile_path
 
 from litellm.llms.base_llm.managed_resources.utils import encode_unified_id
@@ -24,6 +24,10 @@ from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    InitPassThroughEndpointHelpers,
+    _register_pass_through_endpoint,
+)
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
@@ -5997,3 +6001,107 @@ def test_a_key_whose_allowed_routes_reach_a_configured_pass_through_path_is_admi
 
     assert outcome == "allowed"
 
+
+def test_a_jwt_team_granted_the_path_in_team_allowed_routes_is_admitted():
+    jwt_team_token: Final = UserAPIKeyAuth(
+        user_id="internal_user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id="team-a",
+        jwt_claims={"sub": "internal_user"},
+    )
+    route: Final = "/v1/live/sessions"
+
+    with patch(
+        "litellm.proxy.proxy_server.litellm_jwtauth",
+        LiteLLM_JWTAuth(team_allowed_routes=["openai_routes", "/v1/live/*"]),
+    ):
+        granted: Final = _outcome_for_internal_user_key(
+            route, _served_by_configured_pass_through(route), jwt_team_token, auth=False
+        )
+    with patch("litellm.proxy.proxy_server.litellm_jwtauth", LiteLLM_JWTAuth(team_allowed_routes=["openai_routes"])):
+        route_groups_only: Final = _outcome_for_internal_user_key(
+            route, _served_by_configured_pass_through(route), jwt_team_token, auth=False
+        )
+
+    assert granted == "allowed"
+    assert route_groups_only.startswith("401: Authentication Error, Only proxy admin")
+
+
+def test_an_admin_viewer_granted_the_path_may_write_while_an_ungranted_viewer_may_not():
+    route: Final = "/v1/live/sessions"
+
+    def viewer_outcome(metadata: Mapping[str, object]) -> str:
+        return _outcome_for_internal_user_key(
+            route,
+            _served_by_configured_pass_through(route),
+            UserAPIKeyAuth(user_id="viewer", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, metadata=metadata),
+            auth=False,
+            role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+        )
+
+    assert viewer_outcome({"allowed_passthrough_routes": ["/v1/live"]}) == "allowed"
+    assert viewer_outcome({}).startswith("403")
+
+
+def test_a_denied_passthrough_route_wins_over_a_grant_on_a_configured_pass_through():
+    route: Final = "/v1/live/sessions"
+    key: Final = _internal_user_key(
+        {"allowed_passthrough_routes": ["/v1/live"], "denied_passthrough_routes": ["/v1/live/sessions"]}
+    )
+
+    outcome: Final = _outcome_for_internal_user_key(route, _served_by_configured_pass_through(route), key, auth=False)
+
+    assert outcome.startswith("403")
+    assert "denied_passthrough_routes" in outcome
+
+
+def test_key_allowed_routes_are_matched_against_the_path_the_pass_through_forwards():
+    route: Final = "/v1/live/public/../admin"
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user", user_role=LitellmUserRoles.INTERNAL_USER, allowed_routes=["/v1/live/public"]
+    )
+
+    outcome: Final = _outcome_for_internal_user_key(route, _served_by_configured_pass_through(route), key, auth=False)
+
+    assert outcome.startswith("401: Authentication Error, Only proxy admin")
+
+
+def _route_check_outcome_on_the_live_registry(route: str, request: Request, valid_token: UserAPIKeyAuth) -> str:
+    with patch("litellm.proxy.utils.get_server_root_path", return_value="/"):
+        try:
+            RouteChecks.non_proxy_admin_allowed_routes_check(
+                user_obj=None,
+                _user_role=LitellmUserRoles.INTERNAL_USER.value,
+                route=route,
+                request=request,
+                valid_token=valid_token,
+                request_data={},
+            )
+        except ProxyException as refused:
+            return str(refused.code)
+    return "allowed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("auth_setting", "expected"), ((False, "allowed"), (None, "401")), ids=("auth-false", "unset"))
+async def test_an_explicit_auth_false_pass_through_keeps_its_answer_while_an_unset_one_is_admin_only(
+    auth_setting: bool | None, expected: str
+):
+    endpoint_id: Final = "opt-out-check"
+    raw: Final[dict[str, object]] = {
+        "id": endpoint_id,
+        "path": "/v1/live",
+        "target": "http://127.0.0.1:9/live",
+        "include_subpath": True,
+    }
+    endpoint: Final = raw if auth_setting is None else {**raw, "auth": auth_setting}
+    route: Final = "/v1/live/sessions"
+    await _register_pass_through_endpoint(endpoint=endpoint, app=FastAPI(), premium_user=False, visited_endpoints=set())
+    try:
+        outcome: Final = _route_check_outcome_on_the_live_registry(
+            route, _served_by_configured_pass_through(route), _internal_user_key()
+        )
+    finally:
+        InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=endpoint_id)
+
+    assert outcome == expected

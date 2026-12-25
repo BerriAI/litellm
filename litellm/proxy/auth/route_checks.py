@@ -445,7 +445,7 @@ class RouteChecks:
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
             )
-        elif RouteChecks._dispatched_to_configured_pass_through(request):
+        elif RouteChecks._served_by_pass_through_without_auth_opt_out(route=route, request=request):
             RouteChecks._configured_pass_through_access_check(
                 user_obj=user_obj,
                 _user_role=_user_role,
@@ -671,16 +671,42 @@ class RouteChecks:
         valid_token: UserAPIKeyAuth,
         request_data: Mapping[str, object],
     ) -> None:
+        RouteChecks._raise_if_passthrough_route_denied(route=route, valid_token=valid_token)
+        if RouteChecks._granted_configured_pass_through(route=route, valid_token=valid_token):
+            return
         if _user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value:
             RouteChecks._check_proxy_admin_viewer_access(
                 route=route, _user_role=_user_role, request_data=request_data, request=request
             )
             return
-        if RouteChecks.check_passthrough_route_access(route=route, user_api_key_dict=valid_token):
-            return
-        if RouteChecks._key_allowed_routes_reach(route=route, valid_token=valid_token):
-            return
         RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
+
+    @staticmethod
+    def _granted_configured_pass_through(route: str, valid_token: UserAPIKeyAuth) -> bool:
+        forwarded: Final = RouteChecks.forwarded_pass_through_routes(route)
+        return (
+            RouteChecks.check_passthrough_route_access(route=route, user_api_key_dict=valid_token)
+            or RouteChecks.jwt_team_routes_grant_pass_through(
+                route=route, team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token)
+            )
+            or bool(forwarded)
+            and all(RouteChecks._key_allowed_routes_reach(route=path, valid_token=valid_token) for path in forwarded)
+        )
+
+    @staticmethod
+    def _served_by_pass_through_without_auth_opt_out(route: str, request: Request) -> bool:
+        if not RouteChecks._dispatched_to_configured_pass_through(request):
+            return False
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
+            InitPassThroughEndpointHelpers,
+        )
+
+        serving: Final = tuple(
+            InitPassThroughEndpointHelpers.registered_pass_through_routes(
+                route=route, method=RouteChecks.get_request_method(request=request)
+            )
+        )
+        return not serving or any(entry.get("auth_opt_out") is not True for entry in serving)
 
     @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:

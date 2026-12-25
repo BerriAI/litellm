@@ -319,6 +319,7 @@ class _RegisteredPassThroughRoute(TypedDict):
     type: ReadOnly[str]
     methods: ReadOnly[str | bool | list[str] | tuple[str, ...] | Mapping[str, object]]
     auth: ReadOnly[bool]
+    auth_opt_out: NotRequired[ReadOnly[bool]]
     passthrough_params: ReadOnly[Mapping[str, object]]
     # methods a kept last working version leaves to the routes registered by the latest sync
     replaced_methods: NotRequired[ReadOnly[tuple[str, ...]]]
@@ -4754,6 +4755,7 @@ class InitPassThroughEndpointHelpers:
         *,
         preserve_trace_context: bool = False,
         strip_litellm_params: bool = True,
+        auth_opt_out: bool = False,
     ):
         """Add exact path route for pass-through endpoint"""
         # Default to all methods if none specified (backward compatibility)
@@ -4808,6 +4810,7 @@ class InitPassThroughEndpointHelpers:
             "type": "exact",
             "methods": methods,
             "auth": auth,
+            "auth_opt_out": auth_opt_out,
             "passthrough_params": {
                 "target": target,
                 "custom_headers": custom_headers,
@@ -4843,6 +4846,7 @@ class InitPassThroughEndpointHelpers:
         *,
         preserve_trace_context: bool = False,
         strip_litellm_params: bool = True,
+        auth_opt_out: bool = False,
     ):
         """Add wildcard route for sub-paths"""
         # Default to all methods if none specified (backward compatibility)
@@ -4898,6 +4902,7 @@ class InitPassThroughEndpointHelpers:
             "type": "subpath",
             "methods": methods,
             "auth": auth,
+            "auth_opt_out": auth_opt_out,
             "passthrough_params": {
                 "target": target,
                 "custom_headers": custom_headers,
@@ -5175,10 +5180,9 @@ async def _register_pass_through_endpoint(
     merge_query_params: Final = endpoint_data.get("merge_query_params")
     default_query_params: Final = endpoint_data.get("default_query_params")
     dependencies = None
-    auth_enforced: Final = pass_through_auth_enabled(
-        cast(dict[str, object], endpoint_data),  # cast-ok: raw config dict
-        default=False,
-    )
+    raw_endpoint: Final = cast(dict[str, object], endpoint_data)  # cast-ok: raw config dict
+    auth_enforced: Final = pass_through_auth_enabled(raw_endpoint, default=False)
+    auth_opt_out: Final = not pass_through_auth_enabled(raw_endpoint, default=True)
 
     if auth_enforced:
         # Authentication on a pass-through endpoint used to be enterprise-only.
@@ -5215,6 +5219,7 @@ async def _register_pass_through_endpoint(
         default_query_params=default_query_params,
         config_file_path=config_file_path,
         auth=auth_enforced,
+        auth_opt_out=auth_opt_out,
         timeout=timeout,
     )
 
@@ -5244,6 +5249,7 @@ async def _register_pass_through_endpoint(
             default_query_params=default_query_params,
             config_file_path=config_file_path,
             auth=auth_enforced,
+            auth_opt_out=auth_opt_out,
             timeout=timeout,
         )
         visited_endpoints.add(f"{endpoint_id}:subpath:{path}:{methods_str}")
@@ -5754,6 +5760,7 @@ async def update_pass_through_endpoints(
             methods=updated_endpoint.methods,
             default_query_params=updated_endpoint.default_query_params,
             auth=updated_endpoint.auth,
+            auth_opt_out=not updated_endpoint.auth,
             timeout=updated_endpoint.timeout,
             preserve_trace_context=updated_endpoint.preserve_trace_context,
             strip_litellm_params=updated_endpoint.strip_litellm_params,
@@ -5773,6 +5780,7 @@ async def update_pass_through_endpoints(
             methods=updated_endpoint.methods,
             default_query_params=updated_endpoint.default_query_params,
             auth=updated_endpoint.auth,
+            auth_opt_out=not updated_endpoint.auth,
             timeout=updated_endpoint.timeout,
             preserve_trace_context=updated_endpoint.preserve_trace_context,
             strip_litellm_params=updated_endpoint.strip_litellm_params,
@@ -5855,6 +5863,7 @@ async def create_pass_through_endpoints(
             methods=created_endpoint.methods,
             default_query_params=created_endpoint.default_query_params,
             auth=created_endpoint.auth,
+            auth_opt_out=not created_endpoint.auth,
             timeout=created_endpoint.timeout,
             preserve_trace_context=created_endpoint.preserve_trace_context,
             strip_litellm_params=created_endpoint.strip_litellm_params,
@@ -5874,6 +5883,7 @@ async def create_pass_through_endpoints(
             methods=created_endpoint.methods,
             default_query_params=created_endpoint.default_query_params,
             auth=created_endpoint.auth,
+            auth_opt_out=not created_endpoint.auth,
             timeout=created_endpoint.timeout,
             preserve_trace_context=created_endpoint.preserve_trace_context,
             strip_litellm_params=created_endpoint.strip_litellm_params,
