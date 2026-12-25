@@ -4829,23 +4829,70 @@ async def test_cancel_batch_reads_the_batch_around_a_cancel_that_answers_none(is
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
-    "finished_state,expected_status",
+    "finished_state,status",
     [
         ("BATCH_STATE_SUCCEEDED", "completed"),
         ("BATCH_STATE_FAILED", "failed"),
         ("BATCH_STATE_EXPIRED", "expired"),
-        ("BATCH_STATE_CANCELLED", "cancelled"),
     ],
 )
-async def test_cancel_batch_never_cancels_a_batch_that_already_finished(is_async, finished_state, expected_status):
+async def test_cancel_batch_refuses_a_batch_that_already_finished_without_cancelling_it(is_async, finished_state, status):
     """Gemini accepts a cancel on a succeeded batch and drops its results, so a batch the first
-    read finds finished is answered as-is with no cancel sent."""
+    read finds finished gets OpenAI's 409 with no cancel sent, and nothing about it changes."""
+    from litellm.llms.gemini.common_utils import GeminiError
+
     client, sent_requests = _gemini_batch_client([finished_state], 200, is_async)
+
+    with pytest.raises(GeminiError) as excinfo:
+        await _cancel_gemini_batch(client, is_async)
+
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.message == f"Cannot cancel a batch with status '{status}'."
+    assert [r.method for r in sent_requests] == ["GET"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_cancel_batch_cancels_again_a_batch_already_cancelled(is_async):
+    client, sent_requests = _gemini_batch_client(["BATCH_STATE_CANCELLED", "BATCH_STATE_CANCELLED"], 200, is_async)
 
     result = await _cancel_gemini_batch(client, is_async)
 
-    assert [r.method for r in sent_requests] == ["GET"]
-    assert result.status == expected_status
+    assert [r.method for r in sent_requests] == ["GET", "POST", "GET"]
+    assert result.status == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("finished_status,status", [("SUCCESS", "completed"), ("FAILED", "failed")])
+async def test_cancel_batch_refuses_a_cancel_the_provider_answered_with_a_finished_batch(
+    is_async, finished_status, status
+):
+    """Mistral answers a cancel on a finished job with the job unchanged, so the handler reports
+    OpenAI's 409 for it rather than a batch a caller would save as the cancel's result."""
+    from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
+    from litellm.llms.mistral.common_utils import MistralError
+
+    client, sent_requests = _mock_batch_client(
+        lambda request: httpx.Response(200, json=_mistral_job("job-1", finished_status), request=request), is_async
+    )
+
+    with pytest.raises(MistralError) as excinfo:
+        await _maybe_await(
+            BaseLLMHTTPHandler().cancel_batch(
+                batch_id="job-1",
+                litellm_params={"api_key": "sk-test"},
+                provider_config=MistralBatchesConfig(),
+                logging_obj=_mistral_batch_logging_obj("batch_cancel"),
+                _is_async=is_async,
+                client=client,
+                model="mistral/mistral-small-latest",
+            )
+        )
+
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.message == f"Cannot cancel a batch with status '{status}'."
+    assert [r.method for r in sent_requests] == ["POST"]
 
 
 @pytest.mark.asyncio

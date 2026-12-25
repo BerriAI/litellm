@@ -221,13 +221,13 @@ class BatchHttpRequest(TypedDict):
     headers: ReadOnly[Mapping[str, str]]
 
 
-FINISHED_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed", "expired", "cancelled"})
+UNCANCELLABLE_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"finalizing", "completed", "failed", "expired"})
 
 
 class BatchCancelRequest(TypedDict):
     """The cancel to send. A provider whose cancel answers no batch, and cancels a finished batch
     too (Gemini drops its results), also names ``read``: the shared HTTP handler sends it before the
-    cancel, answering a batch in ``FINISHED_BATCH_STATUSES`` without cancelling it, and again after."""
+    cancel, refusing a batch in ``UNCANCELLABLE_BATCH_STATUSES`` with no cancel sent, and again after."""
 
     cancel: ReadOnly[BatchHttpRequest]
     read: NotRequired[ReadOnly[BatchHttpRequest]]

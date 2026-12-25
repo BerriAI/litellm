@@ -2173,12 +2173,6 @@ async def update_batch_in_database(
         db_status: Final = response.status if response.status != "completed" else "complete"
 
         poller_owns: Final = batch_cost_poller_is_active() if poller_owns_accounting is None else poller_owns_accounting
-        if operation == "cancel" and db_status == "complete" and not poller_owns:
-            verbose_proxy_logger.info(
-                "Leaving batch %s for its next retrieve to record, since the provider finished it before the cancel",
-                batch_id,
-            )
-            return
         keep_stored_status: Final = poller_owns and db_status in UNPOLLED_BATCH_STATUSES
 
         update_data: Final[dict[str, object]] = {

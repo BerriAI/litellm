@@ -490,43 +490,6 @@ async def test_retrieving_a_completed_batch_still_marks_processed_without_a_cost
     assert data["status"] == "complete"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("poller_active", [False, True])
-async def test_cancelling_a_batch_the_provider_already_completed_leaves_it_billable(monkeypatch, poller_active):
-    """A cancel records no cost, so with no cost poller the row keeps its old status and the next
-    retrieve fetches the batch from the provider and records its spend; a poller bills it as usual."""
-    import litellm.proxy.openai_files_endpoints.common_utils as cu
-
-    monkeypatch.setattr(cu, "batch_cost_poller_is_active", lambda: poller_active)
-    monkeypatch.setattr(cu, "ensure_batch_response_managed_file_ids", AsyncMock())
-
-    prisma_client = MagicMock()
-    update_mock = AsyncMock()
-    prisma_client.db.litellm_managedobjecttable.update = update_mock
-
-    db_batch_object = MagicMock()
-    db_batch_object.status = "in_progress"
-
-    await cu.update_batch_in_database(
-        batch_id="unified-batch-id",
-        unified_batch_id="unified-batch-id",
-        response=_completed_batch(),
-        managed_files_obj=MagicMock(),
-        prisma_client=prisma_client,
-        verbose_proxy_logger=MagicMock(),
-        db_batch_object=db_batch_object,
-        operation="cancel",
-        poller_owns_accounting=poller_active,
-    )
-
-    if not poller_active:
-        update_mock.assert_not_awaited()
-        return
-    written = update_mock.await_args.kwargs["data"]
-    assert written["status"] == "complete"
-    assert "batch_processed" not in written
-
-
 def test_batch_cost_poller_is_active_is_false_when_the_job_has_no_bound_poller(monkeypatch):
     import litellm.constants
     import litellm.proxy.proxy_server as proxy_server_module
