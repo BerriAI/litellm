@@ -412,11 +412,34 @@ def test_tool_mode_reaches_a_non_gemini_model_in_either_nested_spelling(
 
 
 @pytest.mark.parametrize(
+    ("function_calling_config", "expected_choice"),
+    [
+        ({"mode": None}, "auto"),
+        ({"mode": 2}, "required"),
+        ({"mode": 3}, "none"),
+        ({"mode": "VALIDATED"}, "auto"),
+    ],
+)
+def test_tool_mode_accepts_every_mode_spelling_google_accepts(
+    function_calling_config: Mapping[str, object], expected_choice: str
+) -> None:
+    completion_request = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-3.5-turbo",
+        contents={"role": "user", "parts": [{"text": "Test"}]},
+        tool_config={"function_calling_config": function_calling_config},
+        litellm_params=litellm.types.router.GenericLiteLLMParams(),
+    )
+
+    assert completion_request["tool_choice"] == expected_choice
+
+
+@pytest.mark.parametrize(
     "tool_config",
     [
         {"function_calling_config": {"mode": ["ANY"]}},
         {"functionCallingConfig": {"mode": ["ANY"]}},
         {"function_calling_config": "ANY"},
+        {"function_calling_config": {"mode": True}},
         "auto",
     ],
 )

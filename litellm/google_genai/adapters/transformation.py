@@ -123,7 +123,7 @@ class _GenAITool(TypedDict, total=False):
 
 
 class _GenAIFunctionCallingConfig(TypedDict, total=False):
-    mode: ReadOnly[str]
+    mode: ReadOnly[StrictStr | StrictInt | None]
 
 
 class _GenAISystemInstruction(TypedDict, total=False):
@@ -160,6 +160,7 @@ _GENAI_FILE_DATA: Final = TypeAdapter(_GenAIFileData)
 _GENAI_FUNCTION_RESPONSE: Final = TypeAdapter(_GenAIFunctionResponse)
 _GENAI_FUNCTION_CALL: Final = TypeAdapter(_GenAIRequestFunctionCall)
 _GENAI_FUNCTION_CALLING_CONFIG: Final = TypeAdapter(_GenAIFunctionCallingConfig)
+_FUNCTION_CALLING_MODE_NAMES: Final = MappingProxyType({1: "AUTO", 2: "ANY", 3: "NONE", 4: "VALIDATED"})
 _GenAIMessagePart: TypeAlias = ChatCompletionTextObject | ChatCompletionImageObject | ChatCompletionFileObject
 
 
@@ -715,7 +716,7 @@ class GoogleGenAIAdapter:
                 completion_request["tool_choice"] = tool_choice
             elif litellm_params is not None and not drops_unsupported_params(litellm_params.drop_params):
                 raise BadRequestError(
-                    message="toolConfig must be an object whose functionCallingConfig mode is a string. "
+                    message="toolConfig must be an object whose functionCallingConfig mode is a mode name or number. "
                     "Set drop_params=True to drop it.",
                     model=model,
                     llm_provider=litellm_params.custom_llm_provider,
@@ -800,11 +801,12 @@ class GoogleGenAIAdapter:
         function_calling_config: Final = _function_calling_config(tool_config)
         if function_calling_config is None:
             return None
-        mode: Final = function_calling_config.get("mode", "AUTO")
+        mode: Final = function_calling_config.get("mode")
+        mode_name: Final = _FUNCTION_CALLING_MODE_NAMES.get(mode) if isinstance(mode, int) else mode
 
         mode_mapping: Final = {"AUTO": "auto", "ANY": "required", "NONE": "none"}
 
-        tool_choice: Final = mode_mapping.get(mode, "auto")
+        tool_choice: Final = mode_mapping.get(mode_name or "AUTO", "auto")
         return cast(ChatCompletionToolChoiceValues, tool_choice)
 
     def _transform_contents_to_messages(

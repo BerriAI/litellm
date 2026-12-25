@@ -534,7 +534,11 @@ async def test_adapter_path_rejects_an_invalid_config_before_calling_upstream(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tool_config",
-    [{"function_calling_config": {"mode": ["ANY"]}}, {"functionCallingConfig": {"mode": ["ANY"]}}, "auto"],
+    [
+        {"function_calling_config": {"mode": ["ANY"]}},
+        {"functionCallingConfig": {"mode": True}},
+        "auto",
+    ],
 )
 async def test_adapter_path_rejects_a_malformed_tool_config_before_calling_upstream(
     _httpx_transport: None, tool_config: object
