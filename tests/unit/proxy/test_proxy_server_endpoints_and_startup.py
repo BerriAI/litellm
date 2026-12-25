@@ -15311,7 +15311,6 @@ async def test_config_field_update_rejects_mock_testing_flag():
     assert exc_info.value.status_code == 400
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "allowed_routes",

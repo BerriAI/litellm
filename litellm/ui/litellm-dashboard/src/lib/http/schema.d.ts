@@ -34615,7 +34615,7 @@ export interface components {
              * Allowed Routes
              * @description Proxy API Endpoints you want users to be able to access
              */
-            allowed_routes?: unknown[] | null;
+            allowed_routes?: string[] | null;
             /**
              * Apply User Budget To Team Keys
              * @description If True, a user's personal max_budget is enforced on every request they make, including requests made with a team-scoped key. Defaults to False, where a team-scoped key is governed only by the team and team-member budgets and the key owner's personal max_budget does not apply (see GitHub issue #12905).

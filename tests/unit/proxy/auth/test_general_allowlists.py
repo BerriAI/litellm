@@ -19,6 +19,9 @@ def test_a_malformed_allowlist_matches_nothing_and_warns_once_naming_its_setting
 
 def test_a_list_of_strings_is_read_as_written_without_a_warning() -> None:
     with patch.object(verbose_proxy_logger, "warning") as warning:
-        assert configured_allowlist(f"allowlist_{uuid4().hex}", ["10.0.0.1", "10.0.0.0/8"]) == ("10.0.0.1", "10.0.0.0/8")
+        assert configured_allowlist(f"allowlist_{uuid4().hex}", ["10.0.0.1", "10.0.0.0/8"]) == (
+            "10.0.0.1",
+            "10.0.0.0/8",
+        )
 
     warning.assert_not_called()
