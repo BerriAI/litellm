@@ -24,7 +24,7 @@ from typing import (
 )
 
 from fastapi import HTTPException, Request, status
-from pydantic import AllowInfNan, BaseModel, ConfigDict, PlainValidator, PositiveInt, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, PlainValidator, PositiveInt, TypeAdapter, ValidationError
 
 import litellm
 from litellm import Router, constants, provider_list
@@ -1757,8 +1757,15 @@ def normalize_request_route(route: str) -> str:
     return route
 
 
-_MAX_REQUEST_SIZE_MB_NUMBER: Final = TypeAdapter[int | float | None](int | Annotated[float, AllowInfNan(False)] | None)
+_MAX_REQUEST_SIZE_MB_NUMBER: Final = TypeAdapter[int | float | None](int | float | None)
 _ENV_REFERENCE_PREFIX: Final = "os.environ/"
+
+
+def _log_ignored_max_request_size_mb() -> None:
+    verbose_proxy_logger.error(
+        "Ignoring general_settings.max_request_size_mb because its value is not a number of MB the proxy can use. "
+        "Requests have no global size limit until it is set to one."
+    )
 
 
 @lru_cache(maxsize=1)
@@ -1766,12 +1773,12 @@ def _max_request_size_mb_or_none(raw: float | str | None) -> int | float | None:
     try:
         limit: Final = _MAX_REQUEST_SIZE_MB_NUMBER.validate_python(raw)
     except ValidationError:
-        verbose_proxy_logger.error(
-            "Ignoring general_settings.max_request_size_mb because its value is not a finite number. Requests have "
-            "no global size limit until it is set to a number of MB."
-        )
+        _log_ignored_max_request_size_mb()
         return None
-    return limit if limit is None or limit * 1024 * 1024 < math.inf else None
+    if limit is None or limit * 1024 * 1024 < math.inf:
+        return limit
+    _log_ignored_max_request_size_mb()
+    return None
 
 
 def _max_request_size_mb_setting(raw: object) -> int | float | None:
