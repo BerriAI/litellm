@@ -1424,9 +1424,14 @@ def _target_keeps_item_marks(
 
 
 def _target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) -> bool:
-    """Only Claude models declare the flag, and looking it up for any other model can call its provider."""
-    return "claude" in model.lower() and AnthropicModelInfo.supports_model_capability(
-        model, "supports_thinking_block_binding", custom_llm_provider or ""
+    """Reads the flag from the model map alone for a name that is not Claude's, since the
+    provider-aware lookup can call the provider to describe a model the map does not list."""
+    key: Final = "supports_thinking_block_binding"
+    if "claude" in model.lower():
+        return AnthropicModelInfo.supports_model_capability(model, key, custom_llm_provider or "")
+    return (
+        AnthropicModelInfo._get_model_capability(model, key)  # pyright: ignore[reportPrivateUsage]  # Shared API
+        is True
     )
 
 

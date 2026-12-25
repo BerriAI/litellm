@@ -292,11 +292,17 @@ class TestEncryptedReasoningRoundTrip:
         [
             pytest.param("claude-opus-4-6", 1, id="claude_4_6_takes_the_newest_block"),
             pytest.param("claude-opus-5-6", 2, id="claude_5_6_needs_every_block"),
+            pytest.param("team-reasoner", 2, id="custom_name_registered_as_needing_every_block"),
         ],
     )
     def test_tool_call_turn_with_text_and_unplaced_blocks_replays_what_the_target_model_accepts(
-        self, model: str, replayed_blocks: int
+        self, model: str, replayed_blocks: int, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "team-reasoner",
+            {"litellm_provider": "anthropic", "mode": "chat", "supports_thinking_block_binding": True},
+        )
         blocks: Final = [
             {"type": "thinking", "thinking": "", "signature": "sig-before-text"},
             {"type": "thinking", "thinking": "", "signature": "sig-after-text"},
@@ -452,9 +458,7 @@ class TestEncryptedReasoningRoundTrip:
             ],
         }
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
-            [answer, reasoning, {"role": "user", "content": "and?"}]
-            if reasoning_after_answer
-            else [reasoning, answer]
+            [answer, reasoning, {"role": "user", "content": "and?"}] if reasoning_after_answer else [reasoning, answer]
         )
         kept: Final = [
             block["thinking"]
