@@ -127,6 +127,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     chat_template_tool_section,
     served_by_xai,
 )
+from litellm.litellm_core_utils.ptu_pricing import ptu_terms
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
     resolve_model_group_alias,
@@ -5555,7 +5556,7 @@ def prepare_config_models(
     *,
     capability_limit: int | None,
     raw_model_list: Sequence[Mapping[str, object]] = (),
-    set_only_by_the_db: frozenset[str] | None = None,
+    db_values: Mapping[str, str] | None = None,
 ) -> None:
     validate_auto_router_capability_limits(model_list, limit=capability_limit)
     for model in model_list:
@@ -5564,8 +5565,8 @@ def prepare_config_models(
         validate_deployment_complexity_router_placement(model)
         validate_deployment_access_windows(model)
         pin_complexity_router_model_id(model)
-    if set_only_by_the_db is not None:
-        pin_ids_of_config_models_reading_unset_references(model_list, raw_model_list, set_only_by_the_db)
+    if db_values is not None:
+        pin_ids_of_config_models_reading_unset_references(model_list, raw_model_list, db_values)
 
 
 def resolve_config_model_plugins(
@@ -5617,10 +5618,10 @@ def config_models_by_id(model_list: Iterable[Mapping[str, object]]) -> Mapping[s
 def pin_ids_of_config_models_reading_unset_references(
     model_list: Sequence[dict[str, object]],  # mutable-ok: out-param, model_info is stamped in place
     raw_model_list: Sequence[Mapping[str, object]],
-    set_only_by_the_db: frozenset[str],
+    db_values: Mapping[str, str],
 ) -> None:
     unset: Final = tuple(
-        _names_unset_without_the_db(model, raw_model, set_only_by_the_db)
+        _names_unset_without_the_db(model, raw_model, db_values)
         for model, raw_model in zip(model_list, raw_model_list, strict=True)
     )
     as_booted: Final = tuple(
@@ -5639,16 +5640,43 @@ def pin_ids_of_config_models_reading_unset_references(
 
 
 def _names_unset_without_the_db(
-    model: Mapping[str, object], raw_model: Mapping[str, object], set_only_by_the_db: frozenset[str]
+    model: Mapping[str, object], raw_model: Mapping[str, object], db_values: Mapping[str, str]
 ) -> frozenset[str]:
     references: Final = _secret_references(
         "litellm_params", raw_model.get("litellm_params"), model.get("litellm_params")
     )
-    return frozenset(name for name, is_set in references if not is_set or _only_the_db_sets(name, set_only_by_the_db))
+    return frozenset(name for name, is_set in references if not is_set) | _names_the_db_answered(
+        raw_model.get("litellm_params"), model.get("litellm_params"), db_values
+    )
 
 
-def _only_the_db_sets(name: str, set_only_by_the_db: frozenset[str]) -> bool:
-    return name in set_only_by_the_db and not secret_manager_would_be_consulted(_SECRET_REFERENCE_PREFIX + name)
+def _names_the_db_answered(
+    raw: object, resolved: object, db_values: Mapping[str, str], depth: int = 0
+) -> frozenset[str]:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return frozenset()
+    if isinstance(raw, str) and raw.startswith(_SECRET_REFERENCE_PREFIX):
+        name: Final = raw.removeprefix(_SECRET_REFERENCE_PREFIX)
+        return frozenset({name}) if name in db_values and resolved == db_values[name] else frozenset()
+    raw_mapping: Final = _str_keyed(raw)
+    resolved_mapping: Final = _str_keyed(resolved)
+    if raw_mapping is not None and resolved_mapping is not None:
+        return frozenset[str]().union(
+            *(
+                _names_the_db_answered(raw_mapping.get(key), value, db_values, depth + 1)
+                for key, value in resolved_mapping.items()
+            )
+        )
+    raw_items: Final = _list_entries(raw)
+    resolved_items: Final = _list_entries(resolved)
+    if raw_items is None or resolved_items is None or len(raw_items) != len(resolved_items):
+        return frozenset()
+    return frozenset[str]().union(
+        *(
+            _names_the_db_answered(raw_item, resolved_item, db_values, depth + 1)
+            for raw_item, resolved_item in zip(raw_items, resolved_items, strict=True)
+        )
+    )
 
 
 def _config_model_id_with_references(
@@ -5669,7 +5697,7 @@ def _pin_config_model_id(
     model_id: str,
 ) -> None:
     model_info: Final = _str_keyed(model.get("model_info")) or {}
-    if model_info.get("id") is not None:
+    if model_info.get("id") is not None or ptu_terms(model_info) is not None:
         return
     model["model_info"] = {**model_info, "id": model_id}  # rebind-ok: out-param, model_info is stamped in place
 
@@ -8358,7 +8386,7 @@ class ProxyConfig:
                 raw_model_list=_CONFIG_MODEL_LIST.validate_python(self._bucket_config_read.get("model_list") or ())
                 if bucket_reload
                 else (),
-                set_only_by_the_db=frozenset() if bucket_reload else None,
+                db_values=MappingProxyType({}) if bucket_reload else None,
             )
         config_models: Final[Mapping[str, Mapping[str, object]]] = (
             config_models_by_id(model_list or ())
@@ -8925,13 +8953,13 @@ class ProxyConfig:
         try:
             config_data = await proxy_config.get_config()
             search_tools = self.parse_search_tools(config_data)
+            await self._resolve_bucket_config_against_db_environment()
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Failed to load config in _update_llm_router: %s. "
                 "Proceeding with model loading using cached/empty config.",
                 str(e),
             )
-        await self._resolve_bucket_config_against_db_environment()
 
         try:
             # new_models is None when _get_models_from_db failed (transient DB error).
@@ -9963,7 +9991,7 @@ class ProxyConfig:
                 model_list,
                 capability_limit=_license_check.auto_router_capability_limit(),
                 raw_model_list=_CONFIG_MODEL_LIST.validate_python(raw.get("model_list") or ()),
-                set_only_by_the_db=set_only_by_the_db,
+                db_values={key: reapplied[key] for key in set_only_by_the_db},
             )
             models: Final = config_models_by_id(model_list)
             deployments: Final = MappingProxyType(
@@ -10112,7 +10140,8 @@ class ProxyConfig:
                 sorted(needing_restart),
             )
         self._bucket_config_accepted = MappingProxyType(copy.deepcopy(dict(content)))
-        self._bucket_config_refusal_logged = None
+        if self._bucket_config_refusal_logged is None or self._bucket_config_refusal_logged[0] != content:
+            self._bucket_config_refusal_logged = None
         self._bucket_models_refused = None
 
     async def _apply_bucket_config(self, upload: _BucketConfigUpload) -> bool:
