@@ -59,32 +59,19 @@ def deployment_routing_mode(deployment_model_info: Mapping[str, object] | None, 
 
 
 def keep_registered_mode(backend_key: str, shared_model_info: Mapping[str, object]) -> Mapping[str, object]:
-    """A deployment's ``chat`` or ``responses`` pin routes only that deployment, so it never replaces the
-    routing mode registered for its shared backend row, which the SDK and every sibling deployment route by,
-    and no other mode replaces a registered ``responses`` mode either.
+    """A deployment's ``mode`` routes, probes, and describes only that deployment, since those readers read its own
+    ``model_info`` first, so it never reaches the shared backend row the SDK and every sibling deployment read.
 
-    A ``responses`` pin still marks a row that has no routing mode, since that is how a model missing from
-    the cost map opts into the Responses API. A mode the row inherits from the built-in entry its registration
-    falls back to counts as registered, since the first registration writes it whichever deployment that is. A ``chatgpt`` or ``github_copilot`` row takes any mode until it
-    is ``responses``, since those providers read it by name to pick their endpoint. Elsewhere a ``chat`` pin
-    never marks a row, so the outcome does not depend on which deployment registers first. A ``mode`` that
-    is not a string names no mode, so it never reaches the row."""
+    A ``chatgpt`` or ``github_copilot`` row is the exception: those providers read the row's mode by name to pick
+    their endpoint, so it takes a string mode until it is ``responses``."""
     deployment_mode: Final = shared_model_info.get("mode")
     without_mode: Final = {key: value for key, value in shared_model_info.items() if key != "mode"}
-    if not isinstance(deployment_mode, str):
+    if not isinstance(deployment_mode, str) or backend_key.split("/", 1)[0] not in RESPONSES_ONLY_PROVIDERS:
         return without_mode
     registered_mode: Final = model_cost_registration_row(
         backend_key, shared_model_info.get("litellm_provider", "")
     ).get("mode")
-    if registered_mode != "responses" and (
-        deployment_mode not in ROUTABLE_MODES or backend_key.split("/", 1)[0] in RESPONSES_ONLY_PROVIDERS
-    ):
-        return shared_model_info
-    if registered_mode is None and deployment_mode == "chat":
-        return without_mode
-    if registered_mode is None:
-        return shared_model_info
-    return {**shared_model_info, "mode": registered_mode}
+    return {**shared_model_info, "mode": "responses"} if registered_mode == "responses" else shared_model_info
 
 
 _OPENAI_API_HOST: Final = "api.openai.com"

@@ -4510,8 +4510,8 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
     }
 )
 
-DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS: Final[frozenset[str]] = frozenset(
-    {"max_input_tokens", "max_output_tokens", "max_tokens"}
+DEPLOYMENT_SCOPED_LIMIT_FIELDS: Final[frozenset[str]] = frozenset(
+    {"max_input_tokens", "max_output_tokens", "max_tokens", "tpm", "rpm"}
 )
 
 DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
@@ -4530,6 +4530,7 @@ SHARED_BACKEND_MODEL_INFO_FIELDS: Final[frozenset[str]] = (
     - DEPLOYMENT_SCOPED_PRICING_FIELDS
     - DEPLOYMENT_SCOPED_CAPABILITY_FIELDS
     - DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS
+    - DEPLOYMENT_SCOPED_LIMIT_FIELDS
 )
 
 SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
@@ -4546,8 +4547,9 @@ def _belongs_on_shared_backend_key(field: str, value: object) -> bool:
 def shared_backend_model_info(model_info: dict[str, Any]) -> dict[str, Any]:
     """Return only the fields safe to register under a shared ``{provider}/{model}``
     key in ``litellm.model_cost``: cost-map schema fields (``ModelInfoBase``) minus
-    per-deployment pricing overrides and deployment-scoped pricing blocks such as
-    ``off_peak_pricing``. Per-deployment metadata (``id``, ``access_via_team_ids``,
+    per-deployment pricing overrides, deployment-scoped pricing blocks such as
+    ``off_peak_pricing``, and a deployment's token and rate limits, which every sibling on
+    the same backend model would otherwise report as its own. Per-deployment metadata (``id``, ``access_via_team_ids``,
     arbitrary custom keys) never belongs on the shared key; it stays under the
     deployment's unique model id.
 

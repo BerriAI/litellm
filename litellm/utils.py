@@ -2638,6 +2638,7 @@ def clamp_max_tokens(
                     provider if isinstance(provider, str) else None,
                     sent_bearer_credential(call_headers(kwargs), kwargs.get("api_key")),
                 ),
+                deployment_model_info=deployment_model_info(kwargs),
             )
         except Exception as e:
             print_verbose(f"Error while checking max token limit: {e}")

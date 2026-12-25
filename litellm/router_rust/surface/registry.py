@@ -151,7 +151,6 @@ from litellm.types.router import (
 )
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
-    DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
     LlmProviders,
@@ -759,27 +758,6 @@ def _backend_cost_map_keys(model: str, custom_llm_provider: str | None) -> tuple
     return (backend_key,)
 
 
-def _catalog_entry_has_token_limit(catalog_entry: Mapping[str, object], field: str) -> bool:
-    return catalog_entry.get(field) is not None or (
-        field == "max_tokens" and catalog_entry.get("max_output_tokens") is not None
-    )
-
-
-def _shared_backend_model_info_for_keys(
-    catalog: Mapping[str, Mapping[str, object]],
-    backend_keys: tuple[str, ...],
-    shared_model_info: Mapping[str, object],
-) -> Mapping[str, object]:
-    """``shared_model_info`` without a deployment's token limit the catalog already sets on one of
-    ``backend_keys`` (``_shared_backend_model_info_for_keys``)."""
-    catalog_token_limit_fields: Final = frozenset(
-        field
-        for field in DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS
-        if any(_catalog_entry_has_token_limit(catalog.get(key) or {}, field) for key in backend_keys)
-    )
-    return {field: value for field, value in shared_model_info.items() if field not in catalog_token_limit_fields}
-
-
 def _catalog_backend_keys(
     model: str, custom_llm_provider: str | None, backend_keys: tuple[str, ...]
 ) -> tuple[str, ...]:
@@ -861,12 +839,8 @@ def register_deployment_in_model_cost(
         model_cost_registration_key(key) in catalog for key in backend_keys
     ):
         return
-    shared_model_info: Final = _shared_backend_model_info_for_keys(
-        catalog=catalog,
-        backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
-        shared_model_info=_without_bedrock_native_output_flag(
-            shared_backend_model_info(registered), model, custom_llm_provider
-        ),
+    shared_model_info: Final = _without_bedrock_native_output_flag(
+        shared_backend_model_info(registered), model, custom_llm_provider
     )
     register_model(
         model_cost={key: keep_registered_mode(key, shared_model_info) for key in backend_keys},
