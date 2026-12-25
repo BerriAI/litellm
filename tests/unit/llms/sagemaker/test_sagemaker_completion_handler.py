@@ -998,6 +998,36 @@ async def test_a_key_in_the_models_message_is_masked_without_losing_the_containe
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.usefixtures("fake_provider_credentials")
+async def test_a_model_rejection_after_a_dropped_connection_keeps_the_containers_status_and_message(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ENDPOINT_URL).mock(
+        side_effect=[
+            httpx.ConnectError("connection reset by peer"),
+            _sagemaker_error_response(
+                424,
+                "ModelError",
+                {
+                    "Message": "Received client error (422) from primary",
+                    "OriginalStatusCode": 422,
+                    "OriginalMessage": '{"error":"top_p must be < 1, see https://files.example/doc?key=SECRETVALUE1"}',
+                },
+            ),
+        ]
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await _complete_sagemaker(False)
+
+    assert route.call_count == 2
+    assert exc_info.value.status_code == 422
+    assert "top_p must be < 1" in exc_info.value.message
+    assert "SECRETVALUE" not in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.parametrize("container_status", [0, 424, 500])
 async def test_a_sagemaker_container_failure_is_retried_on_non_streaming_chat_as_before(

@@ -649,7 +649,10 @@ async def test_lmi_failed_generation_raises_after_the_chunks_before_it(
     assert exc_info.value.message == message
 
 
-_ECHOED_SECRETS: Final = "fetch https://f.example/d?api_key='SECRETVALUE1'&x-api-key=SECRETVALUE2 with key=\"SECRETVALUE3\" in us-east-1"
+_ECHOED_SECRETS: Final = (
+    "fetch https://f.example/d?api_key='SECRETVALUE1'&x-api-key=SECRETVALUE2 with key=\"SECRETVALUE3\","
+    r" api_key=\\\"SECRETVALUE4\\\" and api_key='SECRETVALUE5 in us-east-1"
+)
 
 
 @pytest.mark.asyncio
@@ -993,6 +996,26 @@ def test_an_embedding_error_masks_a_key_value_and_keeps_the_rest_of_the_message(
     assert "SECRETVALUE" not in message
     assert message.startswith("could not fetch https://files.example/doc?key=")
     assert message.endswith(" in us-east-1")
+
+
+@pytest.mark.parametrize("wrap", [_masked, lambda error: error], ids=["masked", "plain"])
+def test_a_model_message_masks_key_values_in_escaped_or_unclosed_quotes_and_keeps_the_rest(wrap):
+    error: Final = _sagemaker_http_error(
+        424,
+        "ModelError",
+        {
+            "Message": "Received client error (422) from primary",
+            "OriginalStatusCode": 422,
+            "OriginalMessage": r'{"error":"grammar is not valid: \"api_key=\\\"SECRETVALUE1\\\" or api_key='
+            "'SECRETVALUE2 in us-east-1\"}",
+        },
+    )
+    status, message = client_error_details(wrap(error))
+    assert status == 422
+    assert "SECRETVALUE" not in message
+    assert message.startswith('{"error":"grammar is not valid: \\"api_key=')
+    assert "or api_key=" in message
+    assert message.endswith(' in us-east-1"}')
 
 
 @pytest.mark.parametrize(

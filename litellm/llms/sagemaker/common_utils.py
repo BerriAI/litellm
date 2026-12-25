@@ -258,14 +258,16 @@ _INFERENCE_COMPONENT_WITHOUT_CAPACITY: Final = "Inference Component has no capac
 _REDACTED_VALUE: Final = "[REDACTED_API_KEY]"
 _NAMED_KEY_VALUE: Final = re.compile(
     rf"""(?<=key=)(?!{re.escape(_REDACTED_VALUE)})"""
-    + r"""(?:(?P<quote>\\?["'])(?!\[REDACTED)[^"'\\]*(?P=quote)|[^&,\s"'\\<>]+)""",
+    + r"""(?:(?P<quote>\\*["'])(?!\[REDACTED)[^"'\\]*(?P=quote)|(?P<open>\\*["'])?(?!\[REDACTED)[^&,\s"'\\<>]+)""",
     re.IGNORECASE,
 )
 
 
 def _masked_key_value(found: re.Match[str]) -> str:
-    quote: Final = found.group("quote") or ""
-    return f"{quote}{_REDACTED_VALUE}{quote}"
+    quote: Final = found.group("quote")
+    if quote:
+        return f"{quote}{_REDACTED_VALUE}{quote}"
+    return f"{found.group('open') or ''}{_REDACTED_VALUE}"
 
 
 def _masked_error_text(text: str) -> str:
@@ -314,12 +316,21 @@ def http_error_details(status_code: int, headers: httpx.Headers, body: str) -> t
     return caller_status, _masked_error_text(parsed.original_message or parsed.message or body)
 
 
+def _read_body(response: httpx.Response) -> str:
+    try:
+        return response.text
+    except httpx.ResponseNotRead:
+        return ""
+
+
 def client_error_details(error: Exception) -> tuple[int, str]:
     match error:
         case MaskedHTTPStatusError(text=str() as masked_body) if masked_body:
             return http_error_details(
                 error.response.status_code, error.response.headers, error.response.text or masked_body
             )
+        case httpx.HTTPStatusError() if body := _read_body(error.response):
+            return http_error_details(error.response.status_code, error.response.headers, body)
         case httpx.HTTPStatusError():
             return _caller_status(
                 error.response.status_code, _error_type(error.response.headers), None, None, None
