@@ -379,6 +379,7 @@ def _stream_decoder(
     json_mode: bool | None,
     sync_stream: bool,
     response_format_schema: ResponseFormatSchema | None = None,
+    tool_name_reverse_map: Mapping[str, str] | None = None,
 ) -> "AWSEventStreamDecoder":
     if bedrock_invoke_provider == "anthropic":
         return AmazonAnthropicClaudeStreamDecoder(
@@ -386,6 +387,7 @@ def _stream_decoder(
             sync_stream=sync_stream,
             json_mode=json_mode,
             response_format_schema=response_format_schema,
+            tool_name_reverse_map=tool_name_reverse_map,
         )
     if bedrock_invoke_provider == "deepseek_r1":
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
@@ -438,6 +440,7 @@ async def make_call(
     timeout: float | httpx.Timeout | None = None,
     optional_params: Mapping[str, object] | None = None,
     signed_json_body: bytes | None = None,
+    tool_name_reverse_map: Mapping[str, str] | None = None,
 ) -> tuple[
     base_model_iterator.MockResponseIterator | AsyncIterator[GChunk | ModelResponseStream | dict[str, object]],
     httpx.Headers,
@@ -497,6 +500,7 @@ async def make_call(
                 json_mode=json_mode,
                 sync_stream=False,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                tool_name_reverse_map=tool_name_reverse_map,
             )
             completion_stream = AsyncStreamThatClosesItsResponse(
                 decoder.aiter_bytes(
@@ -544,6 +548,7 @@ def make_sync_call(
     bedrock_invoke_provider: litellm.BEDROCK_INVOKE_PROVIDERS_LITERAL | None = None,
     stream_chunk_size: int | None = None,
     timeout: float | httpx.Timeout | None = None,
+    tool_name_reverse_map: Mapping[str, str] | None = None,
 ) -> tuple[
     base_model_iterator.MockResponseIterator | Iterator[GChunk | ModelResponseStream | dict[str, object]], httpx.Headers
 ]:
@@ -600,6 +605,7 @@ def make_sync_call(
                 json_mode=json_mode,
                 sync_stream=True,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                tool_name_reverse_map=tool_name_reverse_map,
             )
             completion_stream = SyncStreamThatClosesItsResponse(
                 decoder.iter_bytes(
@@ -1194,6 +1200,7 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
         sync_stream: bool,
         json_mode: bool | None = None,
         response_format_schema: ResponseFormatSchema | None = None,
+        tool_name_reverse_map: Mapping[str, str] | None = None,
     ) -> None:
         """
         Child class of AWSEventStreamDecoder that handles the streaming response from the Anthropic family of models
@@ -1206,6 +1213,7 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
             sync_stream=sync_stream,
             json_mode=json_mode,
             response_format_schema=response_format_schema,
+            tool_name_reverse_map=dict(tool_name_reverse_map or {}),
         )
 
     def _chunk_parser(self, chunk_data: dict[str, object]) -> ModelResponseStream:

@@ -3113,3 +3113,74 @@ async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
     assert logged["response_cost"] == pytest.approx(
         1000 * (price["input_cost_per_token"] + price["output_cost_per_token"])
     )
+
+
+_CLAUDE_TOOL_USE_STREAM: Final = b"".join(
+    _bedrock_event_stream_frame(event)
+    for event in (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "usage": {"input_tokens": 5, "output_tokens": 1},
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "fs_read", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"path": "a"}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}},
+        {"type": "message_stop"},
+    )
+)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_claude_invoke_stream_returns_the_tool_name_the_caller_sent(_aws_test_credentials: None, is_async: bool):
+    sent: Final[list[bytes]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, content=_CLAUDE_TOOL_USE_STREAM, headers=_event_stream_headers())
+
+    params: Final = {
+        "model": "bedrock/invoke/anthropic.claude-3-5-sonnet-20240620-v1:0",
+        "messages": [{"role": "user", "content": "read a"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "fs/read",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                },
+            }
+        ],
+        "stream": True,
+    }
+
+    async def collect() -> list[ModelResponseStream]:
+        client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(reply))
+        return [chunk async for chunk in await litellm.acompletion(client=client, **params)]
+
+    chunks: Final = (
+        asyncio.run(collect())
+        if is_async
+        else list(
+            litellm.completion(client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply))), **params)
+        )
+    )
+
+    assert [tool["name"] for tool in json.loads(sent[0])["tools"]] == ["fs_read"]
+    assert [
+        call.function.name for chunk in chunks for call in chunk.choices[0].delta.tool_calls or [] if call.function.name
+    ] == ["fs/read"]
