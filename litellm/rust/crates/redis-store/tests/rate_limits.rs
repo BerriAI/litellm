@@ -86,7 +86,7 @@ const SCRIPTS: [(&str, &str); 8] = [
     ),
     (
         "window_guarded_token_increment",
-        "bc4372cfc57eea9d481c8ab5e20c82b01e8c0bd2",
+        "bf75bb2ce2342708117b0f4cf0179569c45b535a",
     ),
     (
         "parallel_acquire",
@@ -99,7 +99,7 @@ const SCRIPTS: [(&str, &str); 8] = [
     ("parallel_count", "9ae6ae0ca54e4c1930356965275e1d442b2f25ba"),
     (
         "token_increment",
-        "90b63b55e8a1435055887c35e4225fd1d1a5b1d5",
+        "cb38a8dc8284365c5e2fa27526a2a58601483615",
     ),
 ];
 
@@ -833,13 +833,20 @@ async fn a_cross_slot_token_script_on_the_post_call_batch_falls_back_to_plain_in
     assert_eq!(local, Some(Local::Number(Number::Int(25))));
 }
 
-struct SilentReplies {
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    UnansweredAfterRunning,
+    NeverArrived,
+    RetryUnansweredToo,
+}
+
+struct FaultyRedis {
     deployment: RedisDeployment,
     proxy: TcpProxy,
     limits: Arc<RateLimits>,
 }
 
-impl SilentReplies {
+impl FaultyRedis {
     async fn start() -> Self {
         let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
         let RedisDeployment::Standalone(server) = &deployment else {
@@ -857,9 +864,9 @@ impl SilentReplies {
         }
     }
 
-    // A cold script cache answers the first EVALSHA with NOSCRIPT, and a dropped NOSCRIPT leaves the
-    // script unrun, so both scripts run once before the replies stop, as in a proxy already serving
-    async fn drop_replies_once_the_scripts_are_cached(&self) {
+    // A cold script cache answers the first EVALSHA with NOSCRIPT, and a lost NOSCRIPT leaves the
+    // script unrun, so both scripts run once before the fault, as in a proxy already serving
+    async fn inject_once_the_scripts_are_cached(&self, fault: Fault) {
         let warm = counter(&scope("api_key", "warm"), Kind::Tokens);
         let ttl = Some(Duration::from_secs(60));
         self.limits
@@ -887,14 +894,27 @@ impl SilentReplies {
             .unwrap()
             .await
             .unwrap();
-        self.proxy.drop_replies_on_open_connections();
+        match fault {
+            Fault::UnansweredAfterRunning => self.proxy.drop_replies_on_open_connections(),
+            Fault::NeverArrived => self.proxy.blackhole_open_connections(),
+            Fault::RetryUnansweredToo => self.proxy.drop_every_reply(),
+        }
     }
 }
 
 #[rstest]
+#[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
+#[case::the_retry_got_no_reply_either(
+    Fault::RetryUnansweredToo,
+    Some(Local::Number(Number::Int(25)))
+)]
 #[tokio::test]
-async fn a_post_call_token_script_whose_reply_never_comes_is_counted_once() {
-    let redis = SilentReplies::start().await;
+async fn a_post_call_token_script_that_times_out_is_counted_once(
+    #[case] fault: Fault,
+    #[case] in_memory: Option<Local>,
+) {
+    let redis = FaultyRedis::start().await;
     let raw = connect(&redis.deployment);
     let request = RequestRedis::new(Handle::current(), Duration::from_secs(60));
     let increment = Increment {
@@ -902,7 +922,7 @@ async fn a_post_call_token_script_whose_reply_never_comes_is_counted_once() {
         amount: Number::Int(25),
         ttl: Some(Duration::from_secs(60)),
     };
-    redis.drop_replies_once_the_scripts_are_cached().await;
+    redis.inject_once_the_scripts_are_cached(fault).await;
 
     assert!(
         redis
@@ -920,14 +940,23 @@ async fn a_post_call_token_script_whose_reply_never_comes_is_counted_once() {
             .limits
             .get_local(&Entry::Counter(increment.counter))
             .unwrap(),
-        Some(Local::Number(Number::Int(25)))
+        in_memory
     );
 }
 
 #[rstest]
+#[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
+#[case::the_retry_got_no_reply_either(
+    Fault::RetryUnansweredToo,
+    Some(Local::Number(Number::Int(50)))
+)]
 #[tokio::test]
-async fn a_post_call_guarded_adjustment_whose_reply_never_comes_is_counted_once() {
-    let redis = SilentReplies::start().await;
+async fn a_post_call_guarded_adjustment_that_times_out_is_counted_once(
+    #[case] fault: Fault,
+    #[case] in_memory: Option<Local>,
+) {
+    let redis = FaultyRedis::start().await;
     let raw = connect(&redis.deployment);
     let request = RequestRedis::new(Handle::current(), Duration::from_secs(60));
     let key = scope("team", "slow");
@@ -941,7 +970,7 @@ async fn a_post_call_guarded_adjustment_whose_reply_never_comes_is_counted_once(
     else {
         panic!("the reservation was refused");
     };
-    redis.drop_replies_once_the_scripts_are_cached().await;
+    redis.inject_once_the_scripts_are_cached(fault).await;
 
     assert!(redis.limits.guarded_increment_post_call(
         &request,
@@ -961,7 +990,7 @@ async fn a_post_call_guarded_adjustment_whose_reply_never_comes_is_counted_once(
     );
     assert_eq!(
         redis.limits.get_local(&Entry::Counter(tokens)).unwrap(),
-        Some(Local::Number(Number::Int(50)))
+        in_memory
     );
 }
 

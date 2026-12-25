@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use tokio::{
     io::AsyncWriteExt,
@@ -14,6 +17,7 @@ pub struct TcpProxy {
     port: u16,
     cuts: Arc<watch::Sender<u64>>,
     mutes: Arc<watch::Sender<u64>>,
+    silent: Arc<AtomicBool>,
     accepting: JoinHandle<()>,
 }
 
@@ -23,16 +27,21 @@ impl TcpProxy {
         let port = listener.local_addr().map_err(Error::Port)?.port();
         let cuts = Arc::new(watch::Sender::new(0));
         let mutes = Arc::new(watch::Sender::new(0));
+        let silent = Arc::new(AtomicBool::new(false));
         let accepting = litellm_call_scope::spawn_detached(accept(
             listener,
             upstream,
             cuts.clone(),
-            mutes.clone(),
+            Faults {
+                mutes: mutes.clone(),
+                silent: silent.clone(),
+            },
         ));
         Ok(Self {
             port,
             cuts,
             mutes,
+            silent,
             accepting,
         })
     }
@@ -54,6 +63,17 @@ impl TcpProxy {
     pub fn drop_replies_on_open_connections(&self) {
         self.mutes.send_modify(|mute| *mute += 1);
     }
+
+    /// `drop_replies_on_open_connections`, and for every connection opened afterwards too.
+    pub fn drop_every_reply(&self) {
+        self.silent.store(true, Ordering::SeqCst);
+        self.drop_replies_on_open_connections();
+    }
+}
+
+struct Faults {
+    mutes: Arc<watch::Sender<u64>>,
+    silent: Arc<AtomicBool>,
 }
 
 impl Drop for TcpProxy {
@@ -66,14 +86,15 @@ async fn accept(
     listener: TcpListener,
     upstream: u16,
     cuts: Arc<watch::Sender<u64>>,
-    mutes: Arc<watch::Sender<u64>>,
+    faults: Faults,
 ) {
     while let Ok((client, _)) = listener.accept().await {
         litellm_call_scope::spawn_detached(forward(
             client,
             upstream,
             cuts.subscribe(),
-            mutes.subscribe(),
+            faults.mutes.subscribe(),
+            faults.silent.load(Ordering::SeqCst),
         ));
     }
 }
@@ -83,6 +104,7 @@ async fn forward(
     upstream: u16,
     mut cut: watch::Receiver<u64>,
     mut mute: watch::Receiver<u64>,
+    silent: bool,
 ) {
     let Ok(server) = TcpStream::connect((HOST, upstream)).await else {
         return;
@@ -94,6 +116,10 @@ async fn forward(
         let _ = server_writes.shutdown().await;
     };
     let replies = async {
+        if silent {
+            let _ = tokio::io::copy(&mut server_reads, &mut tokio::io::sink()).await;
+            return;
+        }
         tokio::select! {
             _ = tokio::io::copy(&mut server_reads, &mut client_writes) => {
                 let _ = client_writes.shutdown().await;

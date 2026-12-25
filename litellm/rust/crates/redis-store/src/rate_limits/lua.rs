@@ -1,6 +1,7 @@
 //! The limiter's Lua, byte for byte as Python registered it, so both share one script SHA.
 //! The exceptions are the window-guarded increment, which only Rust runs and which floors its counter at zero,
-//! and `TOKEN_INCREMENT`, which also opens a window for a scope that has none.
+//! and `TOKEN_INCREMENT`, which also opens a window for a scope that has none. Both apply a settlement key at
+//! most once, so a send that may have run without answering can go out again.
 
 pub(super) const BATCH_RATE_LIMITER: &str = r#"
 local results = {}
@@ -145,8 +146,20 @@ return results
 "#;
 
 pub(super) const WINDOW_GUARDED_TOKEN_INCREMENT: &str = r#"
+-- KEYS: (window_key, counter_key) pairs, then the settlement key. ARGV: (expected_window_start,
+-- increment, ttl_seconds) triples, then the settlement key's TTL. A settlement already applied
+-- answers each counter as it stands, unapplied.
+local settlement = KEYS[#KEYS]
+local last_pair = #KEYS - 1
 local results = {}
-for i = 1, #KEYS, 2 do
+if not redis.call('SET', settlement, '1', 'NX', 'EX', ARGV[#ARGV]) then
+    for i = 1, last_pair, 2 do
+        table.insert(results, 0)
+        table.insert(results, tonumber(redis.call('GET', KEYS[i + 1]) or 0))
+    end
+    return results
+end
+for i = 1, last_pair, 2 do
     local window_key = KEYS[i]
     local counter_key = KEYS[i + 1]
     local arg_base = ((i - 1) / 2) * 3 + 1
@@ -238,14 +251,23 @@ return results
 "#;
 
 pub(super) const TOKEN_INCREMENT: &str = r#"
--- KEYS: (window_key, counter_key) pairs. ARGV: (increment, ttl_seconds) pairs.
+-- KEYS: (window_key, counter_key) pairs, then the settlement key. ARGV: (increment, ttl_seconds)
+-- pairs, then the settlement key's TTL. A settlement already applied answers each counter as it stands.
 -- A charge into a scope with no window opens one as admission does, and a refund into one is dropped.
 -- A live window is never reset, since its length can exceed this TTL.
+local settlement = KEYS[#KEYS]
+local last_pair = #KEYS - 1
+local results = {}
+if not redis.call('SET', settlement, '1', 'NX', 'EX', ARGV[#ARGV]) then
+    for i = 1, last_pair, 2 do
+        table.insert(results, redis.call('GET', KEYS[i + 1]) or '0')
+    end
+    return results
+end
 local time_reply = redis.call('TIME')
 local now = tonumber(time_reply[1])
-local results = {}
 
-for i = 1, #KEYS, 2 do
+for i = 1, last_pair, 2 do
     local window_key = KEYS[i]
     local counter_key = KEYS[i + 1]
     local increment_value = tonumber(ARGV[i])

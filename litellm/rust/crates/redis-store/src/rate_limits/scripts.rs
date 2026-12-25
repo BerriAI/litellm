@@ -29,6 +29,8 @@ static PARALLEL_RELEASE: LazyLock<Script> = LazyLock::new(|| Script::new(lua::PA
 static PARALLEL_COUNT: LazyLock<Script> = LazyLock::new(|| Script::new(lua::PARALLEL_COUNT));
 static TOKEN_INCREMENT: LazyLock<Script> = LazyLock::new(|| Script::new(lua::TOKEN_INCREMENT));
 
+const SETTLEMENT_TTL_SECONDS: u64 = 60;
+
 pub(super) fn sliding_window(
     batch: &RedisBatch,
     counters: &[Counter],
@@ -87,15 +89,18 @@ pub(super) fn check_and_increment(
 pub(super) fn guarded_increment(
     batch: &RedisBatch,
     increment: &GuardedIncrement,
+    settlement: &str,
 ) -> Declared<GuardedReply> {
     let keys = [
         increment.counter.scope.window_key(),
         increment.counter.key(),
+        increment.counter.scope.settlement_key(settlement),
     ];
     let args = vec![
         increment.expected_window_start.clone(),
         python_arg(increment.amount),
         ttl_arg(increment.ttl),
+        SETTLEMENT_TTL_SECONDS.to_string(),
     ];
     batch.add(eval(&WINDOW_GUARDED_TOKEN_INCREMENT, &keys, args).map(guarded_reply))
 }
@@ -146,7 +151,15 @@ pub(super) fn parallel_count(
     batch.add(eval(&PARALLEL_COUNT, &keys, args).map(integers))
 }
 
-pub(super) fn token_increment(batch: &RedisBatch, increments: &[Increment]) -> Declared<Vec<f64>> {
+pub(super) fn token_increment(
+    batch: &RedisBatch,
+    increments: &[Increment],
+    settlement: &str,
+) -> Declared<Vec<f64>> {
+    let settlement_key = increments.first().map_or_else(
+        || settlement.to_owned(),
+        |first| first.counter.scope.settlement_key(settlement),
+    );
     let keys = increments
         .iter()
         .flat_map(|increment| {
@@ -155,10 +168,12 @@ pub(super) fn token_increment(batch: &RedisBatch, increments: &[Increment]) -> D
                 increment.counter.key(),
             ]
         })
+        .chain([settlement_key])
         .collect::<Vec<_>>();
     let args = increments
         .iter()
         .flat_map(|increment| [python_arg(increment.amount), ttl_arg(increment.ttl)])
+        .chain([SETTLEMENT_TTL_SECONDS.to_string()])
         .collect();
     batch.add(eval(&TOKEN_INCREMENT, &keys, args).map(floats))
 }

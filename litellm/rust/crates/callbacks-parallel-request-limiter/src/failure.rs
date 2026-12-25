@@ -33,10 +33,6 @@ impl Failure {
         }
     }
 
-    pub fn may_have_applied(&self) -> bool {
-        self.kind().is_some_and(ErrorKind::may_have_applied)
-    }
-
     pub fn exception(&self) -> &'static str {
         match self {
             Self::Store(_) => "RedisStoreError",

@@ -1108,7 +1108,14 @@ async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_ag
     );
 }
 
-struct SilentReplies {
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    UnansweredAfterRunning,
+    NeverArrived,
+    RetryUnansweredToo,
+}
+
+struct FaultyRedis {
     _server: RedisServer,
     proxy: TcpProxy,
     raw: RedisClient,
@@ -1116,7 +1123,7 @@ struct SilentReplies {
     store: Arc<RateLimits>,
 }
 
-impl SilentReplies {
+impl FaultyRedis {
     async fn start() -> Self {
         let server = RedisServer::start().await.unwrap();
         let proxy = TcpProxy::start(server.port()).await.unwrap();
@@ -1134,9 +1141,9 @@ impl SilentReplies {
         }
     }
 
-    // A cold script cache answers the first EVALSHA with NOSCRIPT, and a dropped NOSCRIPT leaves the
-    // script unrun, so both scripts run once before the replies stop, as in a proxy already serving
-    async fn drop_replies_once_the_scripts_are_cached(&self) {
+    // A cold script cache answers the first EVALSHA with NOSCRIPT, and a lost NOSCRIPT leaves the
+    // script unrun, so both scripts run once before the fault, as in a proxy already serving
+    async fn inject_once_the_scripts_are_cached(&self, fault: Fault) {
         let warm = tokens_of("api_key", "warm", 1);
         self.store
             .token_increment(RedisSend::Now, std::slice::from_ref(&warm))
@@ -1156,7 +1163,11 @@ impl SilentReplies {
             .unwrap()
             .await
             .unwrap();
-        self.proxy.drop_replies_on_open_connections();
+        match fault {
+            Fault::UnansweredAfterRunning => self.proxy.drop_replies_on_open_connections(),
+            Fault::NeverArrived => self.proxy.blackhole_open_connections(),
+            Fault::RetryUnansweredToo => self.proxy.drop_every_reply(),
+        }
     }
 
     async fn redis_tokens(&self, key: &str) -> Option<String> {
@@ -1172,10 +1183,16 @@ fn without_a_request() -> Ctx<'static> {
 }
 
 #[rstest]
+#[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
+#[case::the_retry_got_no_reply_either(Fault::RetryUnansweredToo, Some(100.0))]
 #[tokio::test]
-async fn a_token_script_whose_reply_never_comes_is_counted_once() {
-    let redis = SilentReplies::start().await;
-    redis.drop_replies_once_the_scripts_are_cached().await;
+async fn a_token_script_that_times_out_is_counted_once(
+    #[case] fault: Fault,
+    #[case] in_memory: Option<f64>,
+) {
+    let redis = FaultyRedis::start().await;
+    redis.inject_once_the_scripts_are_cached(fault).await;
 
     redis
         .limiter
@@ -1187,13 +1204,19 @@ async fn a_token_script_whose_reply_never_comes_is_counted_once() {
         redis.redis_tokens("{api_key:slow}:tokens").await,
         Some("100".to_owned())
     );
-    assert_eq!(tokens(&redis.store, "api_key", "slow"), Some(100.0));
+    assert_eq!(tokens(&redis.store, "api_key", "slow"), in_memory);
 }
 
 #[rstest]
+#[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
+#[case::the_retry_got_no_reply_either(Fault::RetryUnansweredToo, Some(50.0))]
 #[tokio::test]
-async fn a_guarded_adjustment_whose_reply_never_comes_is_counted_once() {
-    let redis = SilentReplies::start().await;
+async fn a_guarded_adjustment_that_times_out_is_counted_once(
+    #[case] fault: Fault,
+    #[case] in_memory: Option<f64>,
+) {
+    let redis = FaultyRedis::start().await;
     let adjustment = tokens_of("team", "slow", 50);
     let AtomicReply::Applied(reserved) = redis
         .store
@@ -1213,7 +1236,7 @@ async fn a_guarded_adjustment_whose_reply_never_comes_is_counted_once() {
     else {
         panic!("the reservation was refused");
     };
-    redis.drop_replies_once_the_scripts_are_cached().await;
+    redis.inject_once_the_scripts_are_cached(fault).await;
 
     redis
         .limiter
@@ -1232,5 +1255,5 @@ async fn a_guarded_adjustment_whose_reply_never_comes_is_counted_once() {
         redis.redis_tokens("{team:slow}:tokens").await,
         Some("350".to_owned())
     );
-    assert_eq!(tokens(&redis.store, "team", "slow"), Some(50.0));
+    assert_eq!(tokens(&redis.store, "team", "slow"), in_memory);
 }
