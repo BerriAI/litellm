@@ -950,7 +950,8 @@ class CustomStreamWrapper:
         reference count then, since the logging object no longer keeps it.
         Waiting for the cyclic collector instead can close the connection
         inside httpcore's pool lock while a later sync call holds it, which
-        deadlocks that call.
+        deadlocks that call. close() runs in a copy of the current context, so
+        its unguarded correlation restore cannot overwrite a newer call's ids.
 
         The correlation-context cleanup only meaningfully applies to streams created by wrapper_async(): it
         leaves contextvars "open" across the caller's iteration, so if the
@@ -974,11 +975,11 @@ class CustomStreamWrapper:
         guarded=True additionally ensures it never clobbers a different,
         still-active call's context within that same Task if this fires late.
         """
-        if self._is_open_for_a_sync_caller():
-            try:
-                self.close()
-            except Exception as e:  # noqa: BLE001  # best-effort cleanup; a finalizer must not raise
-                verbose_logger.debug("CustomStreamWrapper.__del__: error closing an abandoned sync stream: %s", e)
+        try:
+            if self._is_open_for_a_sync_caller():
+                contextvars.copy_context().run(self.close)
+        except Exception as e:  # noqa: BLE001  # best-effort cleanup; a finalizer must not raise
+            verbose_logger.debug("CustomStreamWrapper.__del__: error closing an abandoned sync stream: %s", e)
         self._restore_consumer_correlation_context(guarded=True)
 
     def _is_open_for_a_sync_caller(self) -> bool:
