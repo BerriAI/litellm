@@ -294,7 +294,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._open_message_text_parts: list[str] = []  # mutable-ok: text streamed into the open message item
         self._closed_message_text_length: int = 0
         self._closed_message_text_lengths: list[int] = []  # mutable-ok: grows once per closed message item
-        self._streamed_reasoning_deltas: tuple[tuple[int, str], ...] = ()
+        self._streamed_reasoning_deltas: list[tuple[int, str]] = []  # mutable-ok: appended once per delta
         self._reasoning_first_chunk: int = 0
         self._closed_message_ids: list[str] = []  # mutable-ok: grows once per closed message item
         self._closed_reasoning_ids: list[str] = []  # mutable-ok: grows once per closed reasoning item
@@ -1883,10 +1883,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
             if self._cached_reasoning_item_id is None:
                 self._cached_reasoning_item_id = mint_reasoning_item_id()
-            self._streamed_reasoning_deltas = (
-                *self._streamed_reasoning_deltas,
-                (self._closed_message_text_length, reasoning_content),
-            )
+            self._streamed_reasoning_deltas.append((self._closed_message_text_length, reasoning_content))
 
             return ReasoningSummaryTextDeltaEvent(
                 type=ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,
