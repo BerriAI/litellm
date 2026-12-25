@@ -7758,26 +7758,29 @@ class ProxyConfig:
                     litellm.default_max_internal_user_budget = float(value)
                     if litellm.max_internal_user_budget is None:
                         litellm.max_internal_user_budget = litellm.default_max_internal_user_budget
-                elif key == "default_internal_user_params" and value is not None:
+                elif key == "default_internal_user_params":
                     if (
-                        budget_error := default_internal_user_params_error(_UNTYPED_VALUE.validate_python(value))
-                    ) is not None:
+                        value is not None
+                        and (budget_error := default_internal_user_params_error(_UNTYPED_VALUE.validate_python(value)))
+                        is not None
+                    ):
                         raise ValueError(budget_error)
-                    if isinstance(value, dict):
-                        litellm.default_internal_user_params = (
+                    litellm.default_internal_user_params = (
+                        (
                             {**value, "max_budget": float(value["max_budget"])}
                             if value.get("max_budget") is not None
                             else value
                         )
-                        verbose_proxy_logger.debug(
-                            "%s setting litellm.%s=%s%s",
-                            blue_color_code,
-                            key,
-                            _redact_general_setting_value(
-                                key, litellm.default_internal_user_params, is_full_admin=False
-                            ),
-                            reset_color_code,
-                        )
+                        if isinstance(value, dict)
+                        else None
+                    )
+                    verbose_proxy_logger.debug(
+                        "%s setting litellm.%s=%s%s",
+                        blue_color_code,
+                        key,
+                        _redact_general_setting_value(key, litellm.default_internal_user_params, is_full_admin=False),
+                        reset_color_code,
+                    )
                 elif key == "internal_user_budget_duration" and (
                     duration_error := internal_user_budget_duration_error(_UNTYPED_VALUE.validate_python(value))
                 ):
@@ -9671,9 +9674,9 @@ class ProxyConfig:
         self._db_default_user_params_refusal_logged = budget_error
         if budget_error is None:
             return value
+        stored: Final = _as_settings_mapping(value)
         if not isinstance(value, Mapping):
             return None
-        stored: Final = _as_settings_mapping(value)
         refused: Final = refused_budget_keys(stored)
         return {name: item for name, item in stored.items() if name not in refused}
 
