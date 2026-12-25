@@ -295,12 +295,18 @@ class GenerateContentHelper:
         )
 
 
+def _sent_spellings(request_kwargs: Mapping[str, object], field: str) -> tuple[str, ...]:
+    snake_case: Final = camel_to_snake(field)
+    spellings: Final = (field,) if snake_case == field else (field, snake_case)
+    return tuple(name for name in spellings if name in request_kwargs)
+
+
 def _native_request_fields(request_kwargs: Mapping[str, object], fields: Sequence[str]) -> dict[str, object]:
-    spellings: Final = tuple((field, camel_to_snake(field)) for field in fields)
+    sent: Final = tuple((field, _sent_spellings(request_kwargs, field)) for field in fields)
     return {
-        field: request_kwargs[field] if field in request_kwargs else request_kwargs[snake_case]
-        for field, snake_case in spellings
-        if field in request_kwargs or snake_case in request_kwargs
+        field: request_kwargs[next((name for name in names if request_kwargs[name]), names[0])]
+        for field, names in sent
+        if names
     }
 
 

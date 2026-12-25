@@ -21,7 +21,12 @@ from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, iter_items
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    drops_unsupported_params,
+    iter_items,
+)
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd
@@ -121,11 +126,6 @@ class _GenAIFunctionCallingConfig(TypedDict, total=False):
     mode: ReadOnly[str]
 
 
-class _GenAIToolConfig(TypedDict, total=False):
-    functionCallingConfig: ReadOnly[_GenAIFunctionCallingConfig]
-    function_calling_config: ReadOnly[_GenAIFunctionCallingConfig]
-
-
 class _GenAISystemInstruction(TypedDict, total=False):
     parts: ReadOnly[Sequence[Mapping[str, str]]]
 
@@ -159,6 +159,7 @@ _GENAI_INLINE_DATA: Final = TypeAdapter(_GenAIInlineData)
 _GENAI_FILE_DATA: Final = TypeAdapter(_GenAIFileData)
 _GENAI_FUNCTION_RESPONSE: Final = TypeAdapter(_GenAIFunctionResponse)
 _GENAI_FUNCTION_CALL: Final = TypeAdapter(_GenAIRequestFunctionCall)
+_GENAI_FUNCTION_CALLING_CONFIG: Final = TypeAdapter(_GenAIFunctionCallingConfig)
 _GenAIMessagePart: TypeAlias = ChatCompletionTextObject | ChatCompletionImageObject | ChatCompletionFileObject
 
 
@@ -275,6 +276,16 @@ def _validated(adapter: TypeAdapter[_Validated], value: object) -> _Validated | 
         return adapter.validate_python(value)
     except ValidationError:
         return None
+
+
+def _function_calling_config(tool_config: object) -> _GenAIFunctionCallingConfig | None:
+    fields: Final = as_str_mapping(tool_config)
+    if fields is None:
+        return None
+    sent: Final = (
+        fields.get("functionCallingConfig") or fields.get("function_calling_config") or _GenAIFunctionCallingConfig()
+    )
+    return _validated(_GENAI_FUNCTION_CALLING_CONFIG, sent)
 
 
 def _translate_response_format(config: object) -> Mapping[str, object] | None:
@@ -702,6 +713,13 @@ class GoogleGenAIAdapter:
             tool_choice: Final = self._transform_google_genai_tool_config_to_openai(tool_config)
             if tool_choice:
                 completion_request["tool_choice"] = tool_choice
+            elif litellm_params is not None and not drops_unsupported_params(litellm_params.drop_params):
+                raise BadRequestError(
+                    message="toolConfig must be an object whose functionCallingConfig mode is a string. "
+                    "Set drop_params=True to drop it.",
+                    model=model,
+                    llm_provider=litellm_params.custom_llm_provider,
+                )
 
         #########################################################
         # forward any litellm specific params
@@ -776,12 +794,12 @@ class GoogleGenAIAdapter:
 
     def _transform_google_genai_tool_config_to_openai(
         self,
-        tool_config: _GenAIToolConfig,
+        tool_config: object,
     ) -> ChatCompletionToolChoiceValues | None:
-        """Transform Google GenAI tool_config to OpenAI tool_choice"""
-        function_calling_config: Final = (
-            tool_config.get("functionCallingConfig") or tool_config.get("function_calling_config") or {}
-        )
+        """Transform Google GenAI tool_config to OpenAI tool_choice, or None when it is malformed"""
+        function_calling_config: Final = _function_calling_config(tool_config)
+        if function_calling_config is None:
+            return None
         mode: Final = function_calling_config.get("mode", "AUTO")
 
         mode_mapping: Final = {"AUTO": "auto", "ANY": "required", "NONE": "none"}
