@@ -479,50 +479,69 @@ class HookRequesterMetadata:
 
     applies: bool
     for_hooks: Mapping[str, object]
-    seeded: Mapping[str, object] | None
+    seeded: Mapping[str, object]
+    caller_sent_metadata: bool
     sent: tuple[object, ...]
 
 
-_NO_HOOK_REQUESTER_METADATA: Final = HookRequesterMetadata(applies=False, for_hooks={}, seeded=None, sent=())
+@dataclass(frozen=True, slots=True)
+class SettledRequesterMetadata:
+    fields: Mapping[str, object]
+    removed: tuple[str, ...]
+
+
+_NO_HOOK_REQUESTER_METADATA: Final = HookRequesterMetadata(
+    applies=False, for_hooks={}, seeded={}, caller_sent_metadata=False, sent=()
+)
+_NOTHING_TO_SETTLE: Final = SettledRequesterMetadata(fields={}, removed=())
 
 
 def requester_metadata_for_hooks(data: Mapping[str, object], metadata_variable_name: str) -> HookRequesterMetadata:
-    if metadata_variable_name != "litellm_metadata":
-        return _NO_HOOK_REQUESTER_METADATA
     caller_metadata: Final = as_str_mapping(data.get("metadata"))
-    if caller_metadata is None:
-        return HookRequesterMetadata(applies=True, for_hooks={}, seeded=None, sent=())
+    if metadata_variable_name != "litellm_metadata" or (caller_metadata is None and "metadata" in data):
+        return _NO_HOOK_REQUESTER_METADATA
     route_bucket: Final = as_str_mapping(data.get("litellm_metadata")) or {}
     snapshot: Final = dict(as_str_mapping(route_bucket.get("requester_metadata")) or {})
     sent: Final = (
-        (copy.deepcopy(caller_metadata["requester_metadata"]),) if "requester_metadata" in caller_metadata else ()
+        (copy.deepcopy(caller_metadata["requester_metadata"]),)
+        if caller_metadata is not None and "requester_metadata" in caller_metadata
+        else ()
     )
     return HookRequesterMetadata(
         applies=True,
-        for_hooks={"metadata": {**caller_metadata, "requester_metadata": copy.deepcopy(snapshot)}},
+        for_hooks={"metadata": {**(caller_metadata or {}), "requester_metadata": copy.deepcopy(snapshot)}},
         seeded=copy.deepcopy(snapshot),
+        caller_sent_metadata=caller_metadata is not None,
         sent=sent,
     )
 
 
 def requester_metadata_after_hooks(
     data: Mapping[str, object], before: HookRequesterMetadata
-) -> Mapping[str, Mapping[str, object]]:
+) -> SettledRequesterMetadata:
+    if not before.applies:
+        return _NOTHING_TO_SETTLE
     caller_metadata: Final = as_str_mapping(data.get("metadata"))
-    if not before.applies or caller_metadata is None:
-        return {}
-    hooked: Final = as_str_mapping(caller_metadata.get("requester_metadata"))
-    provider_metadata: Final = {key: value for key, value in caller_metadata.items() if key != "requester_metadata"}
-    restored: Final = {
-        "metadata": {**provider_metadata, **({"requester_metadata": before.sent[0]} if before.sent else {})}
+    hooked: Final = (as_str_mapping(caller_metadata.get("requester_metadata")) if caller_metadata else None) or {}
+    changed: Final = {
+        key: value for key, value in hooked.items() if key not in before.seeded or before.seeded[key] != value
     }
-    if hooked is None or hooked == before.seeded:
-        return {} if before.seeded is None else restored
+    dropped: Final = frozenset(before.seeded) - frozenset(hooked)
     route_bucket: Final = as_str_mapping(data.get("litellm_metadata")) or {}
     current: Final = as_str_mapping(route_bucket.get("requester_metadata")) or {}
-    removed: Final = frozenset(before.seeded or {}) - frozenset(hooked)
-    merged: Final = {key: value for key, value in {**current, **hooked}.items() if key not in removed}
-    return {**restored, "litellm_metadata": {**route_bucket, "requester_metadata": merged}}
+    requester: Final = {key: value for key, value in {**current, **changed}.items() if key not in dropped}
+    route_fields: Final = (
+        {"litellm_metadata": {**route_bucket, "requester_metadata": requester}} if changed or dropped else {}
+    )
+    if caller_metadata is None:
+        return SettledRequesterMetadata(fields=route_fields, removed=())
+    provider_metadata: Final = {
+        **{key: value for key, value in caller_metadata.items() if key != "requester_metadata"},
+        **({"requester_metadata": before.sent[0]} if before.sent else {}),
+    }
+    if not provider_metadata and not before.caller_sent_metadata:
+        return SettledRequesterMetadata(fields=route_fields, removed=("metadata",))
+    return SettledRequesterMetadata(fields={**route_fields, "metadata": provider_metadata}, removed=())
 
 
 def _stampable_key_hash(user_api_key_dict: UserAPIKeyAuth) -> str | None:

@@ -433,6 +433,7 @@ from litellm.proxy.anthropic_endpoints.streaming_model_restamp import (
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_SCHEDULED_ROUTE_TYPES,
     SCHEDULER_PRIORITY_HEADER,
+    HookRequesterMetadata,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
     bind_v2_request_scope,
@@ -3907,6 +3908,12 @@ class ProxyBaseLLMRequestProcessing:
             key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
         }
 
+    def _settle_hook_requester_metadata(self, before: HookRequesterMetadata) -> None:
+        settled: Final = requester_metadata_after_hooks(self.data, before)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+        self.data.update(settled.fields)  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
+        for key in settled.removed:
+            self.data.pop(key, None)  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
+
     async def common_processing_pre_call_logic(
         self,
         request: Request,
@@ -4211,13 +4218,15 @@ class ProxyBaseLLMRequestProcessing:
         )
         hook_requester_metadata: Final = requester_metadata_for_hooks(self.data, metadata_variable_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
         self.data.update(hook_requester_metadata.for_hooks)  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
-        self.data = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=self.data,
-            call_type=route_type,
-            skip_guardrails=skip_guardrails,
-        )
-        self.data.update(requester_metadata_after_hooks(self.data, hook_requester_metadata))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+        try:
+            self.data = await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data=self.data,
+                call_type=route_type,
+                skip_guardrails=skip_guardrails,
+            )
+        finally:
+            self._settle_hook_requester_metadata(hook_requester_metadata)
         await _enforce_guardrail_added_tag_budgets(
             data=self.data,
             tags_before_guardrails=self._tags_before_guardrails,

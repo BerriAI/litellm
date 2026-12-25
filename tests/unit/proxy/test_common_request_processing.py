@@ -351,17 +351,44 @@ class _UserIdDroppingHook(CustomLogger):
         return data
 
 
-async def _pre_call_with_team_label_hook(
+class _RequesterMetadataDeletingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        del data["metadata"]["requester_metadata"]
+        return data
+
+
+class _LitellmMetadataUserIdDroppingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        data["litellm_metadata"]["requester_metadata"].pop("user_id")
+        return data
+
+
+class _HookBlockedRequest(Exception):
+    pass
+
+
+class _RejectingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        raise _HookBlockedRequest
+
+
+async def _pre_call_with_hooks(
     monkeypatch: pytest.MonkeyPatch,
+    processing: ProxyBaseLLMRequestProcessing,
     route_type: str,
     path: str,
-    body: dict[str, object],
-    hook: CustomLogger | None = None,
+    hooks: Sequence[CustomLogger],
 ) -> dict[str, object]:
     from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
 
-    monkeypatch.setattr(litellm, "callbacks", [hook or _TeamLabelHook()])
-    data, _ = await ProxyBaseLLMRequestProcessing(data=copy.deepcopy(body)).common_processing_pre_call_logic(
+    monkeypatch.setattr(litellm, "callbacks", list(hooks))
+    data, _ = await processing.common_processing_pre_call_logic(
         request=Request({"type": "http", "method": "POST", "path": path, "query_string": b"", "headers": []}),
         general_settings={},
         user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
@@ -370,6 +397,22 @@ async def _pre_call_with_team_label_hook(
         route_type=route_type,
     )
     return data
+
+
+async def _pre_call_with_team_label_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    route_type: str,
+    path: str,
+    body: dict[str, object],
+    *hooks: CustomLogger,
+) -> dict[str, object]:
+    return await _pre_call_with_hooks(
+        monkeypatch,
+        ProxyBaseLLMRequestProcessing(data=copy.deepcopy(body)),
+        route_type,
+        path,
+        hooks or (_TeamLabelHook(),),
+    )
 
 
 _LITELLM_METADATA_ROUTE_BODIES: Final = [
@@ -389,6 +432,12 @@ _LITELLM_METADATA_ROUTE_BODIES: Final = [
 ]
 
 
+def _requester_metadata_bucket(data: Mapping[str, object]) -> object:
+    litellm_metadata: Final = data["litellm_metadata"]
+    assert isinstance(litellm_metadata, dict)
+    return litellm_metadata.get("requester_metadata")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
 async def test_a_hooks_requester_metadata_joins_the_callers_on_litellm_metadata_routes(
@@ -398,23 +447,22 @@ async def test_a_hooks_requester_metadata_joins_the_callers_on_litellm_metadata_
         monkeypatch, route_type, path, {**body, "metadata": {"user_id": "caller-1"}}
     )
 
-    litellm_metadata: Final = data["litellm_metadata"]
-    assert isinstance(litellm_metadata, dict)
-    assert litellm_metadata["requester_metadata"] == {"user_id": "caller-1", "litellm-team": "ai-platform"}
+    assert _requester_metadata_bucket(data) == {"user_id": "caller-1", "litellm-team": "ai-platform"}
     assert data["metadata"] == {"user_id": "caller-1"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
-async def test_a_hook_that_creates_metadata_sends_the_provider_none_of_it_on_litellm_metadata_routes(
-    monkeypatch: pytest.MonkeyPatch, route_type: str, path: str, body: dict[str, object]
+@pytest.mark.parametrize(
+    "hook", [pytest.param(_TeamLabelHook(), id="setdefault"), pytest.param(_UserIdDroppingHook(), id="in-place")]
+)
+async def test_a_hook_finds_requester_metadata_when_the_caller_sent_no_metadata_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch, route_type: str, path: str, body: dict[str, object], hook: CustomLogger
 ) -> None:
-    data: Final = await _pre_call_with_team_label_hook(monkeypatch, route_type, path, body)
+    data: Final = await _pre_call_with_team_label_hook(monkeypatch, route_type, path, body, hook)
 
-    litellm_metadata: Final = data["litellm_metadata"]
-    assert isinstance(litellm_metadata, dict)
-    assert litellm_metadata["requester_metadata"] == {"litellm-team": "ai-platform"}
-    assert data["metadata"] == {}
+    assert _requester_metadata_bucket(data) == {"litellm-team": "ai-platform"}
+    assert "metadata" not in data
 
 
 @pytest.mark.asyncio
@@ -433,25 +481,52 @@ async def test_a_callers_nested_requester_metadata_stays_nested_beside_the_hooks
         monkeypatch, route_type, path, {**body, "metadata": {"requester_metadata": sent}}
     )
 
-    litellm_metadata: Final = data["litellm_metadata"]
-    assert isinstance(litellm_metadata, dict)
-    assert litellm_metadata["requester_metadata"] == {"requester_metadata": sent, "litellm-team": "ai-platform"}
+    assert _requester_metadata_bucket(data) == {"requester_metadata": sent, "litellm-team": "ai-platform"}
     assert data["metadata"] == {"requester_metadata": sent}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
-async def test_a_key_a_hook_drops_from_requester_metadata_is_dropped_on_litellm_metadata_routes(
-    monkeypatch: pytest.MonkeyPatch, route_type: str, path: str, body: dict[str, object]
+@pytest.mark.parametrize(
+    ("hooks", "expected"),
+    [
+        pytest.param((_UserIdDroppingHook(),), {"litellm-team": "ai-platform"}, id="hook-drops-a-key"),
+        pytest.param((_RequesterMetadataDeletingHook(),), {}, id="hook-deletes-requester-metadata"),
+        pytest.param(
+            (_LitellmMetadataUserIdDroppingHook(), _TeamLabelHook()),
+            {"litellm-team": "ai-platform"},
+            id="another-hook-dropped-it-from-litellm-metadata",
+        ),
+    ],
+)
+async def test_a_key_a_hook_drops_stays_dropped_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    route_type: str,
+    path: str,
+    body: dict[str, object],
+    hooks: tuple[CustomLogger, ...],
+    expected: dict[str, str],
 ) -> None:
     data: Final = await _pre_call_with_team_label_hook(
-        monkeypatch, route_type, path, {**body, "metadata": {"user_id": "caller-1"}}, _UserIdDroppingHook()
+        monkeypatch, route_type, path, {**body, "metadata": {"user_id": "caller-1"}}, *hooks
     )
 
-    litellm_metadata: Final = data["litellm_metadata"]
-    assert isinstance(litellm_metadata, dict)
-    assert litellm_metadata["requester_metadata"] == {"litellm-team": "ai-platform"}
+    assert _requester_metadata_bucket(data) == expected
     assert data["metadata"] == {"user_id": "caller-1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
+async def test_a_request_a_later_hook_rejects_keeps_the_hooks_label_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch, route_type: str, path: str, body: dict[str, object]
+) -> None:
+    processing: Final = ProxyBaseLLMRequestProcessing(data={**body, "metadata": {"user_id": "caller-1"}})
+
+    with pytest.raises(_HookBlockedRequest):
+        await _pre_call_with_hooks(monkeypatch, processing, route_type, path, (_TeamLabelHook(), _RejectingHook()))
+
+    assert _requester_metadata_bucket(processing.data) == {"user_id": "caller-1", "litellm-team": "ai-platform"}
+    assert processing.data["metadata"] == {"user_id": "caller-1"}
 
 
 @pytest.mark.asyncio
