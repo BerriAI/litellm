@@ -203,7 +203,7 @@ def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, gateway:
     plain: Final = gateway.request("GET", "/v2/guardrails/list", key=key)
     _give(scenario, user_id, "guardrail.read", "guardrail.approve")
     assert _answers(gateway, key, guardrail_id, name) == before
-    for value in ("true", "zz"):
+    for value in ("true", "false"):
         asked = gateway.request("GET", "/v2/guardrails/list", key=key, params={"usable_only": value})
         assert (asked.status_code, asked.json()) == (plain.status_code, plain.json())
     assert [status for status, _ in before] == [200, 200, 403, 401]

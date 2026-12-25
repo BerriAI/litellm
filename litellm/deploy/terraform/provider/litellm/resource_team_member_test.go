@@ -120,6 +120,58 @@ func TestTeamMemberDeleteTreatsAlreadyRemovedMemberAsDeleted(t *testing.T) {
 	}
 }
 
+// membersKeptByDelete applies the proxy's /team/member_delete rule: a member is
+// removed when the request carries its user_id or its email.
+func membersKeptByDelete(request map[string]interface{}, roster []teamRosterMember) []string {
+	if len(roster) == 0 {
+		return nil
+	}
+	member := roster[0]
+	rest := membersKeptByDelete(request, roster[1:])
+	userEmail, hasEmail := request["user_email"]
+	if request["user_id"] == member.UserID || (hasEmail && userEmail == member.UserEmail) {
+		return rest
+	}
+	return append([]string{member.UserID}, rest...)
+}
+
+func TestTeamMemberDeleteKeepsTeammatesWithTheSameEmail(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		stateEmail    string
+		teammateEmail string
+	}{
+		{"both emails empty", "", ""},
+		{"only the removed member has an email", "user@example.com", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, calls := newTeamMemberDeleteServer(t, http.StatusOK, `{}`)
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMTeamMember().Schema, map[string]interface{}{
+				"team_id":    "team-1",
+				"user_id":    "user-1",
+				"user_email": tc.stateEmail,
+				"role":       "user",
+			})
+			d.SetId("team-1:user-1")
+
+			if err := resourceLiteLLMTeamMemberDelete(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("delete failed: %v", err)
+			}
+			if len(*calls) != 1 {
+				t.Fatalf("member_delete calls = %v, want one", *calls)
+			}
+
+			kept := membersKeptByDelete((*calls)[0], []teamRosterMember{
+				{UserID: "user-1", UserEmail: "user@example.com", Role: "user"},
+				{UserID: "user-2", UserEmail: tc.teammateEmail, Role: "user"},
+			})
+			if len(kept) != 1 || kept[0] != "user-2" {
+				t.Fatalf("members left after removing user-1 = %v, want only user-2", kept)
+			}
+		})
+	}
+}
+
 func TestTeamMemberAddDeleteTreatsAlreadyRemovedMembersAsDeleted(t *testing.T) {
 	for _, tc := range teamMemberDeleteCases {
 		t.Run(tc.name, func(t *testing.T) {

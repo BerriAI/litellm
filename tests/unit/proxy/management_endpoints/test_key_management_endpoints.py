@@ -6454,7 +6454,7 @@ async def test_delete_key_fn_persists_deleted_keys(monkeypatch):
     )
 
     key1 = LiteLLM_VerificationToken(
-        token="hashed-token-1",
+        token=hash_token("sk-token-1"),
         user_id="user-123",
         team_id="team-456",
         key_alias="test-key-1",
@@ -6500,6 +6500,37 @@ async def test_delete_key_fn_persists_deleted_keys(monkeypatch):
     )
 
     assert result["deleted_keys"] == ["sk-token-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested_by", ["keys", "key_aliases"])
+async def test_delete_key_fn_reports_only_the_keys_that_existed(
+    monkeypatch: pytest.MonkeyPatch, requested_by: str
+) -> None:
+    """A mistyped key or alias sent beside a real one must not come back in deleted_keys, or the
+    caller believes a key that still authenticates was revoked
+    """
+    from litellm.proxy._types import KeyRequest
+    from litellm.proxy.management_endpoints.key_management_endpoints import delete_key_fn
+
+    real_key: Final = "sk-" + uuid4().hex
+    key_row: Final = _owned_key_row(hash_token(real_key))
+    _ = _install_channel(monkeypatch, Worker(UserApiKeyCache()))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _prisma_with_key_row(key_row))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    requests: Final = {
+        "keys": (KeyRequest(keys=[real_key, "sk-" + uuid4().hex]), [real_key]),
+        "key_aliases": (KeyRequest(key_aliases=[key_row.key_alias, "mistyped-alias"]), [key_row.key_alias]),
+    }
+    data, expected = requests[requested_by]
+
+    result: Final = await delete_key_fn(
+        data=data,
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN.value),
+        litellm_changed_by="admin-user",
+    )
+
+    assert result == {"deleted_keys": expected}
 
 
 @pytest.mark.asyncio

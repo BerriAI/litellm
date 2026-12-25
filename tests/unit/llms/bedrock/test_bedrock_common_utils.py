@@ -2581,6 +2581,12 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
     assert is_bedrock_native_output_rejection(status_code, error_text) is expected
 
 
+_COPIED_CATALOG_ROW: Final = {
+    "supports_native_structured_output": False,
+    "supports_bedrock_native_structured_output": True,
+}
+
+
 @pytest.mark.parametrize(
     ("model", "model_info", "expected", "custom_llm_provider", "expected_native"),
     [
@@ -2593,6 +2599,8 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
         ("us.anthropic.claude-4-5", {"supports_bedrock_native_structured_output": True}, True, "bedrock", True),
         ("anthropic.claude-opus-5", None, True, "bedrock_converse", True),
         ("anthropic.claude-opus-5", {"supports_native_structured_output": False}, False, "bedrock_converse", False),
+        ("us.anthropic.claude-sonnet-5", _COPIED_CATALOG_ROW, True, "bedrock", True),
+        ("us.anthropic.claude-opus-4-1-20250805-v1:0", _COPIED_CATALOG_ROW, False, "bedrock", False),
     ],
     ids=[
         "default_model",
@@ -2604,6 +2612,8 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
         "deprecated_opt_in_honored",
         "default_bare_model",
         "bare_model_deployment_opt_out",
+        "copied_catalog_row_on_a_native_model",
+        "copied_catalog_row_on_a_model_without_native_output",
     ],
 )
 def test_bedrock_native_output_uses_map_defaults_and_deployment_overrides(
@@ -2705,7 +2715,9 @@ def test_deprecated_native_output_model_info_warns_once(
     _warn_deprecated_bedrock_native_output_model_info.cache_clear()
 
 
-def test_for_bedrock_json_tool_retry_disables_only_the_new_native_output_flag(local_model_cost_map: None) -> None:
+def test_for_bedrock_json_tool_retry_turns_native_output_off_and_leaves_the_deployment_alone(
+    local_model_cost_map: None,
+) -> None:
     litellm_params: Final = {
         "model_info": {
             "id": "deployment-1",
@@ -2716,16 +2728,23 @@ def test_for_bedrock_json_tool_retry_disables_only_the_new_native_output_flag(lo
 
     retry_params: Final = for_bedrock_json_tool_retry(litellm_params)
 
-    assert deployment_model_info(retry_params) == {
-        "id": "deployment-1",
-        "supports_native_structured_output": False,
-        "supports_bedrock_native_structured_output": True,
-    }
+    assert deployment_model_info(retry_params) == {"id": "deployment-1", "supports_native_structured_output": False}
     assert litellm_params["model_info"] == {
         "id": "deployment-1",
         "supports_native_structured_output": True,
         "supports_bedrock_native_structured_output": True,
     }
+
+
+def test_a_copied_catalog_row_goes_native_and_its_json_tool_retry_does_not(local_model_cost_map: None) -> None:
+    model: Final = "us.anthropic.claude-sonnet-5"
+    litellm_params: Final = {"model_info": {"id": "deployment-1", **_COPIED_CATALOG_ROW}}
+
+    retry_info: Final = deployment_model_info(for_bedrock_json_tool_retry(litellm_params))
+
+    assert bedrock_chat_uses_native_structured_output(model, "bedrock", litellm_params["model_info"]) is True
+    assert bedrock_batch_record_takes_native_output(model, None, litellm_params["model_info"]) is True
+    assert bedrock_chat_uses_native_structured_output(model, "bedrock", retry_info) is False
 
 
 def test_bedrock_claude_model_maps_preserve_legacy_flags_and_match(local_model_cost_map: None) -> None:

@@ -11,7 +11,8 @@ from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Final
 
-from pydantic import AliasChoices, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AliasChoices, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from litellm.proxy._types import MCPApprovalStatus, NewMCPServerRequest
 from litellm.proxy.mcp_server.mcp_catalog import CatalogPreset, mcp_url_key, one_click_refusal
@@ -33,6 +34,8 @@ class MCPConnectorEntry(LiteLLMBaseModel):
     args: tuple[str, ...] = Field(default_factory=tuple)
     env: Mapping[str, str] = Field(default_factory=dict)
     description: str | None = None
+    # Read only to refuse it: an import that dropped accounts would look like it kept them.
+    additional_auth: SkipJsonSchema[JsonValue] = Field(default=None, exclude=True, repr=False)
 
 
 class MCPConnectorImportRequest(LiteLLMBaseModel):

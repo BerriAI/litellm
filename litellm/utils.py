@@ -89,6 +89,7 @@ from litellm.constants import (
     PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
+    SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
@@ -141,7 +142,6 @@ from litellm.litellm_core_utils.model_cost_table import (
     VersionCached,
     changed_in_place,
     model_cost_version,
-    row_fingerprint,
 )
 from litellm.litellm_core_utils.model_cost_table import (
     published as published_model_cost,
@@ -157,6 +157,7 @@ from litellm.litellm_core_utils.on_end_byte_stream import (
     StreamEnd,
     StreamFailed,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import turns_reasoning_off
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
@@ -1477,6 +1478,22 @@ def _replayed_when_run_unstreamed(result: object, runs_unstreamed: bool) -> obje
     if not runs_unstreamed or not isinstance(result, TranscriptionResponse):
         return result
     return GuardedTranscriptionReplay(result)
+
+
+def _cached_text_completion_stream(result: object, call_type: str, kwargs: Mapping[str, object]) -> object:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+
+    if call_type != CallTypes.atext_completion.value or not isinstance(result, CustomStreamWrapper):
+        return result
+    return TextCompletionStreamWrapper(
+        completion_stream=result,
+        cached_stream=result,
+        custom_llm_provider=result.custom_llm_provider,
+        model=kwargs.get("model"),
+        stream_options=as_str_mapping(kwargs.get("stream_options")),
+        usage_injected_by_proxy=kwargs.get("_litellm_strip_stream_usage") is True,
+    )
 
 
 def _is_converted_stream_result(result: object) -> bool:
@@ -3035,8 +3052,12 @@ def client(original_function):
                     if _is_converted_stream_result(_caching_handler_response.cached_result):
                         logging_obj.stream = True
                         logging_obj.model_call_details["stream"] = True
-                    return _replayed_when_run_unstreamed(
-                        _caching_handler_response.cached_result, transcription_runs_unstreamed
+                    return _cached_text_completion_stream(
+                        _replayed_when_run_unstreamed(
+                            _caching_handler_response.cached_result, transcription_runs_unstreamed
+                        ),
+                        call_type,
+                        modified_kwargs,
                     )
 
                 elif _caching_handler_response.embedding_all_elements_cache_hit is True:
@@ -4977,7 +4998,7 @@ def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_
     for key, registration in unmatched.items():
         if _prices_tokens_without_cache_read_price(registration):
             verbose_logger.warning(
-                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, usually this model's input price (0 when it has none). To price them separately, add %s to model_info",
+                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, usually this model's input price (0 when it has none), and a higher rate for a 1-hour cache write unless cache writes are priced at 0. To price them separately, add %s to model_info",
                 warning_display_name or key,
                 _unset_cache_prices(registration),
             )
@@ -6541,14 +6562,6 @@ _DROP_UNREAD_OUTPUT_CONFIG_WARNING: Final = (
 )
 
 
-def _turns_reasoning_off(value: object) -> bool:
-    match value:
-        case "none" | {"effort": "none"} | {"type": "disabled"}:
-            return True
-        case _:
-            return False
-
-
 def is_known_non_reasoning_model(model: str, custom_llm_provider: str | None) -> bool:
     info: Final = lookup_catalog_model_info(model, custom_llm_provider)
     if isinstance(info, ModelInfoLookupMiss) or info.get("supports_reasoning") is True:
@@ -6579,7 +6592,7 @@ def _dropped_reasoning_warning(model: str, custom_llm_provider: str | None) -> s
 
 
 def _warns_on_dropped_reasoning(value: object, model: str, custom_llm_provider: str | None) -> bool:
-    return not (_turns_reasoning_off(value) and is_known_non_reasoning_model(model, custom_llm_provider))
+    return not (turns_reasoning_off(value) and is_known_non_reasoning_model(model, custom_llm_provider))
 
 
 def _params_supported_at_api_base(
@@ -6773,7 +6786,7 @@ def get_optional_params(
                     if reasoning_param in unsupported_params and _warns_on_dropped_reasoning(
                         unsupported_params[reasoning_param], base_model or model, custom_llm_provider
                     ):
-                        verbose_logger.warning(
+                        _litellm_reasoning_drop_logger.warning(
                             _dropped_reasoning_warning(base_model or model, custom_llm_provider),
                             reasoning_param,
                             unsupported_params[reasoning_param],
@@ -8153,8 +8166,8 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
         return None
 
 
-def _model_cost_row_read(model_info: ModelInfoBase) -> int:
-    return row_fingerprint(model_info["key"])
+def _model_cost_row_key(model_info: ModelInfoBase) -> str:
+    return model_info["key"]
 
 
 def _uncached_get_model_info_helper(
@@ -8174,7 +8187,7 @@ def _uncached_get_model_info_helper(
     )
 
 
-cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, rows_read=_model_cost_row_read)
+cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, row_key=_model_cost_row_key)
 _cached_get_model_info_helper = cached_get_model_info_helper
 
 
@@ -8777,6 +8790,13 @@ def _look_up_model_info(
                 token_count_tool_framing=_model_info.get("token_count_tool_framing", None),
                 token_count_responses_framing=_model_info.get("token_count_responses_framing", None),
                 token_count_responses_tool_framing=_model_info.get("token_count_responses_tool_framing", None),
+                token_count_thinking_framing=_model_info.get("token_count_thinking_framing", None),
+                token_count_non_thinking_framing=_model_info.get("token_count_non_thinking_framing", None),
+                token_count_thinking_on_by_default=_model_info.get("token_count_thinking_on_by_default", None),
+                token_count_thinking_switches=_model_info.get("token_count_thinking_switches", None),
+                token_count_responses_thinking_switches=_model_info.get(
+                    "token_count_responses_thinking_switches", None
+                ),
                 token_count_model=_model_info.get("token_count_model", None),
                 token_count_tokenizer=_model_info.get("token_count_tokenizer", None),
                 vertex_ai_audio_api=_model_info.get("vertex_ai_audio_api", None),
@@ -8877,12 +8897,19 @@ def _uncached_get_model_info(
 
 
 _cached_get_model_info: Final = VersionCached(
-    _uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+    _uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE, row_key=_model_cost_row_key
 )
-_cached_get_server_derived_model_info: Final = VersionCached(_uncached_get_model_info)
+_cached_get_server_derived_model_info: Final = VersionCached(
+    _uncached_get_model_info,
+    maxsize=MODEL_INFO_CACHE_SIZE,
+    row_key=_model_cost_row_key,
+    refreshed_every=SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
+)
 
 
-_cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+_cached_server_model_info: Final = VersionCached(
+    _build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE, row_key=_model_cost_row_key
+)
 
 
 def _uncached_get_catalog_model_info(
@@ -8896,7 +8923,7 @@ def _uncached_get_catalog_model_info(
 
 
 get_catalog_model_info: Final = VersionCached(
-    _uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+    _uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE, row_key=_model_cost_row_key
 )
 
 
@@ -8910,9 +8937,14 @@ def _uncached_model_info_with_batch_rates(
 
 
 _cached_model_info_with_batch_rates: Final = VersionCached(
-    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE, row_key=_model_cost_row_key
 )
-_cached_server_derived_model_info_with_batch_rates: Final = VersionCached(_uncached_model_info_with_batch_rates)
+_cached_server_derived_model_info_with_batch_rates: Final = VersionCached(
+    _uncached_model_info_with_batch_rates,
+    maxsize=MODEL_INFO_CACHE_SIZE,
+    row_key=_model_cost_row_key,
+    refreshed_every=SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
+)
 
 
 def get_model_info(
