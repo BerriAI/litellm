@@ -139,11 +139,7 @@ def _model_priced_image_cost_calculator(
         ) if custom_llm_provider == litellm.LlmProviders.DASHSCOPE.value or call_type in _IMAGE_EDIT_CALL_TYPES:
             if _deployment_prices_images_without_an_output_price(pricing):
                 return None
-            from litellm.cost.image.providers.dashscope import (
-                cost_calculator as dashscope_image_cost_calculator,
-            )
-
-            return partial(dashscope_image_cost_calculator, custom_llm_provider=custom_llm_provider)
+            return partial(_unpriced_returned_image_cost, custom_llm_provider=custom_llm_provider)
         case litellm.LlmProviders.MINIMAX.value:
             from litellm.cost.image.providers.openai import (
                 cost_calculator as openai_gpt_image_cost_calculator,
@@ -180,11 +176,6 @@ _RETURNED_IMAGE_PROVIDERS: Final = frozenset(
 )
 
 
-def _beyond_the_typed_count(count: object) -> bool:
-    """A count the Python calculator multiplies and the typed query cannot hold: a bool or a negative number."""
-    return isinstance(count, int) and (type(count) is not int or count < 0)
-
-
 def _rust_returned_image_cost(
     model: str,
     custom_llm_provider: str | None,
@@ -202,13 +193,13 @@ def _rust_returned_image_cost(
         return None
     row: Final = None if pricing is None else dict(resolve_image_model_info(model, custom_llm_provider, pricing))
     input_images: Final = image_response.hidden_params.get("billable_input_image_count")
-    if bills_input_images and _beyond_the_typed_count(input_images):
-        return None
     return rust_returned_image_cost(
         model,
         custom_llm_provider,
         len(image_response.data or ()),
-        input_images if type(input_images) is int and input_images > 0 else 0,
+        max(int(input_images), 0)
+        if isinstance(input_images, int) and (bills_input_images or type(input_images) is int)
+        else 0,
         row,
     )
 
@@ -369,28 +360,42 @@ def volcengine_image_cost(model: str, image_response: ImageResponse, model_info:
 def _bedrock_image_cost(
     model: str, image_response: ImageResponse, size: str, optional_params: Mapping[str, object] | None
 ) -> float:
-    """The cost from the Rust cost core, else from the Bedrock model family's calculator."""
-    from litellm.cost.image.providers.bedrock import cost_calculator as bedrock_image_cost_calculator
+    """The cost from the Rust cost core. Only the first Stability family reads ``steps``, and only as over 50 or not,
+    so the query carries a whole count on the same side of 50."""
+    from litellm.llms.bedrock.image_generation.amazon_titan_transformation import AmazonTitanImageGenerationConfig
+    from litellm.llms.bedrock.image_generation.image_handler import BedrockImageGeneration
 
-    steps: Final = (optional_params or {}).get("steps")
-    rust_cost: Final = (
-        rust_image_cost(
-            model,
-            litellm.LlmProviders.BEDROCK.value,
-            {"returned_images": len(image_response.data or ()), "requested_size": size, "steps": steps},
+    config: Final = BedrockImageGeneration.get_config_class(model=model)
+    steps: Final[object] = (optional_params or {}).get("steps", 50)
+    if config is litellm.AmazonStabilityConfig and not isinstance(steps, int | float):
+        raise TypeError(f"steps must be a number, got {type(steps).__name__}")
+    over_50_steps: Final = (
+        steps > 50 if isinstance(steps, int | float) and config is litellm.AmazonStabilityConfig else None
+    )
+    if config is AmazonTitanImageGenerationConfig:
+        # Titan resolves its row by the bare name, so a region-prefixed name stays unmapped
+        litellm.get_model_info(model=model)
+    cost: Final = rust_image_cost(
+        model,
+        litellm.LlmProviders.BEDROCK.value,
+        {
+            "returned_images": len(image_response.data or ()),
+            "requested_size": size,
+            "steps": None if over_50_steps is None else 50 + over_50_steps,
+        },
+    )
+    if cost is not None:
+        return cost
+    if config is AmazonTitanImageGenerationConfig:
+        pass
+    elif over_50_steps is None:
+        litellm.get_model_info(model=model, custom_llm_provider=litellm.LlmProviders.BEDROCK.value)
+    else:
+        litellm.get_model_info(
+            model=f"{size or '1024-x-1024'}/{'max-steps' if over_50_steps else '50-steps'}/{model}",
+            custom_llm_provider=litellm.LlmProviders.BEDROCK.value,
         )
-        # a step count that is not a whole number is compared by Python its own way
-        if steps is None or (type(steps) is int and steps >= 0)
-        else None
-    )
-    if rust_cost is not None:
-        return rust_cost
-    return bedrock_image_cost_calculator(
-        model=model,
-        size=size,
-        image_response=image_response,
-        optional_params=None if optional_params is None else dict(optional_params),
-    )
+    raise ValueError(f"No image price found for bedrock/{model}")
 
 
 def _rust_xai_image_cost(
