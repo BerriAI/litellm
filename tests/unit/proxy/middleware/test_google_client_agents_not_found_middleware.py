@@ -10,6 +10,7 @@ from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 
 from litellm.proxy.middleware.google_client_agents_not_found_middleware import GoogleClientAgentsNotFoundMiddleware
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 _SDK_CLIENT: Final = "google-genai-sdk/3.12.0 gl-python/3.12.3"
 _SDK_HEADERS: Final = {"x-goog-api-client": _SDK_CLIENT, "x-goog-api-key": "caller-key", "user-agent": _SDK_CLIENT}
@@ -30,21 +31,35 @@ _SDK_AGENT_REQUESTS: Final = (
 )
 
 
-def _recording_app(handled: list[str]) -> Starlette:
+def _recording_app(handled: list[str], pass_through_paths: tuple[str, ...] = ()) -> Starlette:
     async def record(request: Request) -> JSONResponse:
         handled.append(f"{request.method} {request.url.path}")
         return JSONResponse({"handled": True})
 
-    app: Final = Starlette(routes=[Route("/{path:path}", record, methods=["GET", "POST", "PATCH", "DELETE"])])
+    async def pass_through(request: Request) -> JSONResponse:
+        handled.append(f"pass-through {request.method} {request.url.path}")
+        return JSONResponse({"forwarded": True})
+
+    setattr(pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    pass_through_routes: Final = tuple(Route(path, pass_through, methods=["GET"]) for path in pass_through_paths)
+    app: Final = Starlette(
+        routes=[*pass_through_routes, Route("/{path:path}", record, methods=["GET", "POST", "PATCH", "DELETE"])]
+    )
     app.add_middleware(GoogleClientAgentsNotFoundMiddleware)
     return app
 
 
 def _send(
-    method: str, path: str, headers: Mapping[str, str], *, root_path: str = "", mount_prefix: str = ""
+    method: str,
+    path: str,
+    headers: Mapping[str, str],
+    *,
+    root_path: str = "",
+    mount_prefix: str = "",
+    pass_through_paths: tuple[str, ...] = (),
 ) -> tuple[httpx.Response, list[str]]:
     handled: Final[list[str]] = []
-    app: Final = _recording_app(handled)
+    app: Final = _recording_app(handled, pass_through_paths)
     served: Final = Starlette(routes=[Mount(mount_prefix, app=app)]) if mount_prefix else app
     with TestClient(served, root_path=root_path) as client:
         response: Final = client.request(method, path, headers=headers, json={} if method in ("POST", "PATCH") else None)
@@ -109,3 +124,24 @@ def test_a_root_path_that_only_prefixes_a_segment_is_not_stripped() -> None:
 
     assert response.status_code == 200, response.text
     assert handled == ["GET /genai/v1/agents"]
+
+
+@pytest.mark.parametrize(
+    "route,path",
+    [
+        ("/v1/agents/pt-gemini-models", "/v1/agents/pt-gemini-models"),
+        ("/v1/agents/pt/{subpath:path}", "/v1/agents/pt/models/gemini-flash"),
+    ],
+)
+def test_a_google_client_reaches_a_configured_pass_through_under_v1_agents(route: str, path: str) -> None:
+    response, handled = _send("GET", path, _SDK_HEADERS, pass_through_paths=(route,))
+
+    assert response.status_code == 200, response.text
+    assert handled == [f"pass-through GET {path}"]
+
+
+def test_a_pass_through_under_v1_agents_leaves_the_other_agent_paths_answering_404() -> None:
+    response, handled = _send("GET", "/v1/agents/agent-1", _SDK_HEADERS, pass_through_paths=("/v1/agents/pt",))
+
+    _assert_google_not_found(response)
+    assert handled == []
