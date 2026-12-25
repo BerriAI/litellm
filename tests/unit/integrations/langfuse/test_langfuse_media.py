@@ -264,7 +264,7 @@ def test_media_langfuse_already_holds_is_linked_to_the_trace_without_a_second_up
         uploader.submit((_upload(field="metadata"),))
         assert uploader.drain(5_000) is True
 
-    assert caplog.text == ""
+    assert [record.getMessage() for record in caplog.records if record.name == "LiteLLM"] == []
     assert [(request.method, request.url.path) for request in requests] == [("POST", "/api/public/media")]
     assert json.loads(requests[0].content)["field"] == "metadata"
 

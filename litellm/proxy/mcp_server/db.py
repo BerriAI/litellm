@@ -53,17 +53,12 @@ from litellm.proxy.mcp_server.oauth_utils import (
 from litellm.proxy.utils import PrismaClient, query_raw_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     MCPServerOAuthClientRepository,
     MCPServerRepository,
     MCPUserCredentialsRepository,
     PrismaTableRepository,
-)
-from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import MCPCredentials, MCPTransportType, MCPUpstreamProtocol, validate_mcp_protocol_transport
@@ -640,22 +635,6 @@ def _mcp_server_table_actions(
     return table
 
 
-def _verification_token_table_actions(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_db_models.LiteLLM_VerificationToken]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_VerificationToken]] = VerificationTokenRepository(
-        prisma_client
-    ).table
-    return table
-
-
-def _team_table_actions(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_db_models.LiteLLM_TeamTable]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_TeamTable]] = TeamRepository(prisma_client).table
-    return table
-
-
 def _oauth_client_table_actions(
     prisma_client: PrismaClient, *, use_writer: bool = False
 ) -> "TableActions[prisma_db_models.LiteLLM_MCPServerOAuthClient]":
@@ -731,22 +710,6 @@ async def _find_mcp_server_identifier_conflict(
         if (row := await table.find_first(where=_identifier_where(value, exclude_server_id))) is not None:
             return McpIdentifierConflict(field=field_name, value=value, server_id=row.server_id)
     return None
-
-
-async def find_mcp_server_identifier_conflict(
-    prisma_client: PrismaClient,
-    *,
-    server_name: str | None,
-    alias: str | None,
-    exclude_server_id: str | None,
-) -> McpIdentifierConflict | None:
-    """Unlocked identifier-collision check, for callers outside a write path."""
-    return await _find_mcp_server_identifier_conflict(
-        _mcp_server_table_actions(prisma_client),
-        server_name=server_name,
-        alias=alias,
-        exclude_server_id=exclude_server_id,
-    )
 
 
 def _advisory_lock_key(name: str) -> int:
@@ -1069,98 +1032,6 @@ async def get_mcp_servers(prisma_client: PrismaClient, server_ids: Iterable[str]
         }
     )
     return list(_readable_mcp_servers(_mcp_servers))
-
-
-async def get_mcp_servers_by_verificationtoken(prisma_client: PrismaClient, token: str) -> list[str]:
-    """
-    Returns the mcp servers from the db for the verification token
-    """
-    verification_token_record: (
-        prisma_db_models.LiteLLM_VerificationToken | None
-    ) = await _verification_token_table_actions(prisma_client).find_unique(
-        where={
-            "token": token,
-        },
-        include={
-            "object_permission": True,
-        },
-    )
-
-    mcp_servers: list[str] | None = []
-    if verification_token_record is not None and verification_token_record.object_permission is not None:
-        mcp_servers = verification_token_record.object_permission.mcp_servers
-    return mcp_servers or []
-
-
-async def get_mcp_servers_by_team(prisma_client: PrismaClient, team_id: str) -> list[str]:
-    """
-    Returns the mcp servers from the db for the team id
-    """
-    team_record: prisma_db_models.LiteLLM_TeamTable | None = await _team_table_actions(prisma_client).find_unique(
-        where={
-            "team_id": team_id,
-        },
-        include={
-            "object_permission": True,
-        },
-    )
-
-    mcp_servers: list[str] | None = []
-    if team_record is not None and team_record.object_permission is not None:
-        mcp_servers = team_record.object_permission.mcp_servers
-    return mcp_servers or []
-
-
-async def get_objectpermissions_for_mcp_server(
-    prisma_client: PrismaClient, mcp_server_id: str
-) -> "Sequence[prisma_db_models.LiteLLM_ObjectPermissionTable]":
-    """
-    Get all the object permissions records and the associated team and verficiationtoken records that have access to the mcp server
-    """
-    object_permission_records: Final[
-        Sequence[prisma_db_models.LiteLLM_ObjectPermissionTable]
-    ] = await ObjectPermissionRepository(prisma_client).table.find_many(
-        where={
-            "mcp_servers": {"has": mcp_server_id},
-        },
-        include={
-            "teams": True,
-            "verification_tokens": True,
-        },
-    )
-
-    return object_permission_records
-
-
-async def get_virtualkeys_for_mcp_server(
-    prisma_client: PrismaClient, server_id: str
-) -> "Sequence[prisma_db_models.LiteLLM_VerificationToken]":
-    """
-    Get all the virtual keys that have access to the mcp server
-    """
-    virtual_keys: Final[
-        Sequence[prisma_db_models.LiteLLM_VerificationToken] | None
-    ] = await VerificationTokenRepository(prisma_client).table.find_many(
-        where={
-            "mcp_servers": {"has": server_id},
-        },
-    )
-
-    if virtual_keys is None:  # pyright: ignore[reportUnnecessaryComparison]  # unreachable per seam types; kept as-is
-        return []
-    return virtual_keys
-
-
-async def delete_mcp_server_from_team(prisma_client: PrismaClient, server_id: str):
-    """
-    Remove the mcp server from the team
-    """
-
-
-async def delete_mcp_server_from_virtualkey():
-    """
-    Remove the mcp server from the virtual key
-    """
 
 
 async def _delete_server_row(

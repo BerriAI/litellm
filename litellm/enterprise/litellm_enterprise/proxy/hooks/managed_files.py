@@ -902,12 +902,19 @@ def _file_hidden_params(file_object: OpenAIFileObject) -> dict[str, object]:
 def _refuse_a_target_with_no_loaded_credential(llm_router: Router, target_model_names: Sequence[str]) -> None:
     from litellm.utils import names_unloaded_credential, unloaded_credential_error
 
-    for model in target_model_names:
-        params: Final = tuple(
-            deployment["litellm_params"] for deployment in llm_router.registry().deployments(model) or ()
-        )
-        if params and all(names_unloaded_credential(each) for each in params):
-            raise unloaded_credential_error(params[0])
+    def target_params(model: str) -> tuple[Mapping[str, object], ...]:
+        return tuple(deployment["litellm_params"] for deployment in llm_router.registry().deployments(model) or ())
+
+    refused: Final = next(
+        (
+            params
+            for params in map(target_params, target_model_names)
+            if params and all(names_unloaded_credential(each) for each in params)
+        ),
+        None,
+    )
+    if refused is not None:
+        raise unloaded_credential_error(refused[0])
 
 
 def _targets_covered_by(file_objects: Sequence[OpenAIFileObject]) -> frozenset[str]:
@@ -2620,6 +2627,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         - A list of input items, where each item can have:
           - type: "input_file" with file_id
           - content: a list whose parts of any type (input_file, input_image, input_video_reference) can have a file_id
+          - output: a tool call output's list, whose parts of any type (input_audio, input_file) can have a file_id,
+            or a computer call output's single screenshot object with a file_id
         """
         file_ids: List[str] = []
 
@@ -2639,13 +2648,15 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 if isinstance(file_id, str) and file_id:
                     file_ids.append(file_id)
 
-            content = item.get("content")
-            if isinstance(content, list):
-                for content_item in content:
-                    if isinstance(content_item, dict):
-                        file_id = content_item.get("file_id")
-                        if isinstance(file_id, str) and file_id:
-                            file_ids.append(file_id)
+            for parts_field in ("content", "output"):
+                field_value = item.get(parts_field)
+                parts = [field_value] if isinstance(field_value, dict) else field_value
+                if isinstance(parts, list):
+                    for part in parts:
+                        if isinstance(part, dict):
+                            file_id = part.get("file_id")
+                            if isinstance(file_id, str) and file_id:
+                                file_ids.append(file_id)
 
         return file_ids
 

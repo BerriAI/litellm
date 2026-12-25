@@ -865,38 +865,6 @@ def construct_format_tool_for_claude_prompt(name: object, description: object, p
     return constructed_prompt
 
 
-def construct_tool_use_system_prompt(
-    tools: Iterable[object],
-):  # from https://github.com/anthropics/anthropic-cookbook/blob/main/function_calling/function_calling.ipynb
-    tool_str_list: Final = []
-    for tool in tools:
-        tool_function = get_attribute_or_key(tool, "function")
-        tool_str = construct_format_tool_for_claude_prompt(
-            get_attribute_or_key(tool_function, "name"),
-            get_attribute_or_key(tool_function, "description", ""),
-            get_attribute_or_key(tool_function, "parameters", {}),
-        )
-        tool_str_list.append(tool_str)
-    tool_use_system_prompt: Final = (
-        "In this environment you have access to a set of tools you can use to answer the user's question.\n"
-        "\n"
-        "You may call them like this:\n"
-        "<function_calls>\n"
-        "<invoke>\n"
-        "<tool_name>$TOOL_NAME</tool_name>\n"
-        "<parameters>\n"
-        "<$PARAMETER_NAME>$PARAMETER_VALUE</$PARAMETER_NAME>\n"
-        "...\n"
-        "</parameters>\n"
-        "</invoke>\n"
-        "</function_calls>\n"
-        "\n"
-        "Here are the tools available:\n"
-        "<tools>\n" + "\n".join([tool_str for tool_str in tool_str_list]) + "\n</tools>"
-    )
-    return tool_use_system_prompt
-
-
 def convert_generic_image_chunk_to_openai_image_obj(
     image_chunk: GenericImageParsingChunk,
 ) -> str:
@@ -1242,33 +1210,6 @@ def convert_to_azure_openai_messages(
 
 
 # ------------------------------------------------------------------------------
-
-
-def infer_protocol_value(
-    value: object,
-) -> Literal[
-    "string_value",
-    "number_value",
-    "bool_value",
-    "struct_value",
-    "list_value",
-    "null_value",
-    "unknown",
-]:
-    if value is None:
-        return "null_value"
-    if isinstance(value, int) or isinstance(value, float):
-        return "number_value"
-    if isinstance(value, str):
-        return "string_value"
-    if isinstance(value, bool):
-        return "bool_value"
-    if isinstance(value, dict):
-        return "struct_value"
-    if isinstance(value, list):
-        return "list_value"
-
-    return "unknown"
 
 
 def _parsed_gemini_function_call(name: str, arguments: object) -> VertexFunctionCall:
@@ -4549,21 +4490,6 @@ def anthropic_messages_pt(
     return [_with_known_tool_callers(message, server_tool_use_ids) for message in new_messages]
 
 
-def extract_between_tags(tag: str, string: str, strip: bool = False) -> list[str]:
-    ext_list = re.findall(f"<{tag}>(.+?)</{tag}>", string, re.DOTALL)
-    if strip:
-        ext_list = list(_stripped(ext_list))
-    return ext_list
-
-
-def _stripped(values: Iterable[str]) -> Iterator[str]:
-    return (value.strip() for value in values)
-
-
-def contains_tag(tag: str, string: str) -> bool:
-    return bool(re.search(f"<{tag}>(.+?)</{tag}>", string, re.DOTALL))
-
-
 def parse_xml_params(xml_content: str | bytes, json_schema: dict | None = None):
     """
     Compare the xml output to the json schema
@@ -4612,19 +4538,6 @@ def parse_xml_params(xml_content: str | bytes, json_schema: dict | None = None):
 
 
 ### GEMINI HELPER FUNCTIONS ###
-
-
-def get_system_prompt(messages):
-    system_prompt_indices: Final = []
-    system_prompt = ""
-    for idx, message in enumerate(messages):
-        if message["role"] == "system":
-            system_prompt += message["content"]
-            system_prompt_indices.append(idx)
-    if len(system_prompt_indices) > 0:
-        for idx in reversed(system_prompt_indices):
-            messages.pop(idx)
-    return system_prompt, messages
 
 
 from litellm.types.llms.cohere import (

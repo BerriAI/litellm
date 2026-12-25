@@ -50,6 +50,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.requests import HTTPConnection
 from starlette.routing import BaseRoute, Match, Route
 from starlette.types import Scope
 from starlette.websockets import WebSocketState
@@ -181,6 +182,7 @@ from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
+    GuardrailRequestContext,
     LiteLLMProxyRequestSetup,
     _get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _key_or_team_allows_client_pricing_override,  # pyright: ignore[reportPrivateUsage]  # reuse the proxy's pricing trust policy
@@ -190,6 +192,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     filter_iap_provider_headers,
     filter_iap_provider_query,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
+    guardrail_request_context,
     matches_proxy_key_header,
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
@@ -281,6 +284,7 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
             "used_client_oauth_token",
             "claude_subscription_usage",
             "routing_decision",
+            "headers",
             SESSION_ID_INHERITED_METADATA_KEY,
         )
         and (key != "model_info" or isinstance(value, Mapping))
@@ -649,37 +653,6 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         elif is_tinyfish_agent_url(url):
             return EndpointType.TINYFISH
         return EndpointType.GENERIC
-
-    @staticmethod
-    async def _make_non_streaming_http_request(
-        request: Request,
-        async_client: httpx.AsyncClient,
-        url: str,
-        headers: Mapping[str, str],
-        requested_query_params: dict | None = None,
-        custom_body: dict[str, object] | None = None,
-    ) -> httpx.Response:
-        """
-        Make a non-streaming HTTP request
-
-        If request is GET, don't include a JSON body
-        """
-        if request.method == "GET":
-            response = await async_client.request(
-                method=request.method,
-                url=url,
-                headers=headers,
-                params=requested_query_params,
-            )
-        else:
-            response = await async_client.request(
-                method=request.method,
-                url=url,
-                headers=headers,
-                params=requested_query_params,
-                json=custom_body,
-            )
-        return response
 
     @staticmethod
     async def non_streaming_http_request_handler(
@@ -1888,6 +1861,29 @@ def _prepare_passthrough_billing(
         prepare_custom_guardrail_billing(body)
 
 
+def _guardrail_request_context(request: HTTPConnection, auth: UserAPIKeyAuth) -> GuardrailRequestContext:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import redact_caller_secrets
+    from litellm.proxy.proxy_server import general_settings_view
+
+    context: Final = guardrail_request_context(request, general_settings_view(), auth)
+    return {
+        "url": context["url"],
+        "method": context["method"],
+        "headers": redact_caller_secrets(context["headers"], auth),
+    }
+
+
+def _guardrail_context_fields(body: object, context: GuardrailRequestContext) -> Mapping[str, object]:
+    metadata: Final = _json_object(body).get("metadata")
+    client_metadata: Final = _json_object(metadata)
+    with_headers: Final[Mapping[str, object]] = (
+        {"metadata": {**client_metadata, "headers": context["headers"]}}
+        if metadata is None or isinstance(metadata, Mapping)
+        else {}
+    )
+    return {"proxy_server_request": context, **with_headers}
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -2040,7 +2036,7 @@ async def pass_through_request(
         )
 
         # Add guardrails to metadata if any should run
-        if guardrails_to_run and len(guardrails_to_run) > 0:
+        if guardrails_to_run:
             if "metadata" not in _parsed_body:
                 _parsed_body["metadata"] = {}
             _parsed_body["metadata"]["guardrails"] = guardrails_to_run
@@ -2078,8 +2074,10 @@ async def pass_through_request(
 
         # Store logging_obj in data so guardrails can access it
         _parsed_body["litellm_logging_obj"] = logging_obj
+        request_context: Final = _guardrail_request_context(request, user_api_key_dict)
 
         typed_body: Final = cast(dict[str, object], _parsed_body)  # cast-ok: JSON request after client field filtering
+        typed_body.update(_guardrail_context_fields(typed_body, request_context))
         _prepare_passthrough_billing(typed_body, general_settings_view())
         is_streaming_pass_through: Final = bool(
             HttpPassThroughEndpointHelpers._update_stream_param_based_on_request_body(
@@ -2653,11 +2651,13 @@ async def pass_through_request(
             # so we re-attach the configured guardrails here so should_run_guardrail
             # sees them.
             hook_data: Final = dict(_parsed_body or {})
+            hook_data["proxy_server_request"] = request_context
             existing_metadata = hook_data.get("metadata")
             if not isinstance(existing_metadata, dict):
                 existing_metadata = {}
             hook_data["metadata"] = {
                 **existing_metadata,
+                "headers": request_context["headers"],
                 "guardrails": guardrails_to_run,
                 "user_api_key_team_id": user_api_key_dict.team_id,
             }
@@ -4116,8 +4116,10 @@ async def websocket_passthrough_request(
         ledger.close_turn(lane, end_time)
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
+    websocket_request_context: Final = _guardrail_request_context(websocket, user_api_key_dict)
     websocket_hook_data: Final = guardrail_request_data_with_streaming(
-        MappingProxyType({"litellm_call_id": litellm_call_id}), is_streaming=True
+        MappingProxyType({"litellm_call_id": litellm_call_id, "proxy_server_request": websocket_request_context}),
+        is_streaming=True,
     )
     stamp_request_team_id(websocket_hook_data, user_api_key_dict.team_id)
     try:
@@ -4388,7 +4390,10 @@ async def websocket_passthrough_request(
 
             # Call the proxy logging success hook
             if proxy_logging_obj:
-                success_hook_data: Final = {"metadata": {"user_api_key_team_id": user_api_key_dict.team_id}}
+                success_hook_data: Final = {
+                    "metadata": {"user_api_key_team_id": user_api_key_dict.team_id},
+                    "proxy_server_request": websocket_request_context,
+                }
                 await proxy_logging_obj.post_call_success_hook(
                     data=success_hook_data,
                     user_api_key_dict=user_api_key_dict,
