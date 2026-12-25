@@ -3803,7 +3803,7 @@ def test_web_identity_login_succeeds_with_external_id_set(
 def test_web_identity_access_denied_names_the_unsendable_external_id(
     deployment_external_id: str | None, env_external_id: str | None
 ) -> None:
-    """A trust policy requiring sts:ExternalId can never pass a web identity login, so the error must say why."""
+    """A trust policy requiring sts:ExternalId can never pass a web identity login, so the denial must say so."""
     sts, stubber = _stubbed_sts_client()
     stubber.add_client_error(
         "assume_role_with_web_identity",
@@ -3812,25 +3812,39 @@ def test_web_identity_access_denied_names_the_unsendable_external_id(
         http_status_code=403,
     )
 
-    with stubber, pytest.raises(AwsAuthError) as raised:
+    with stubber, pytest.raises(ClientError) as raised:
         _web_identity_login(sts, deployment_external_id, env_external_id)
 
-    assert raised.value.status_code == 403
-    assert "AccessDenied" in raised.value.message
-    assert "AWS_EXTERNAL_ID" in raised.value.message
+    assert raised.value.response["Error"]["Code"] == "AccessDenied"
+    assert "Not authorized to perform sts:AssumeRoleWithWebIdentity" in str(raised.value)
+    assert "AWS_EXTERNAL_ID" in str(raised.value)
 
 
-def test_web_identity_access_denied_without_external_id_keeps_the_sts_error() -> None:
+@pytest.mark.parametrize(
+    ("error_code", "deployment_external_id", "env_external_id"),
+    [
+        ("AccessDenied", None, None),
+        ("AccessDenied", None, ""),
+        ("IDPRejectedClaim", "litellm-external-id", None),
+    ],
+    ids=["no-external-id", "empty-env-var", "other-sts-error"],
+)
+def test_web_identity_denial_keeps_the_bare_sts_error_when_no_external_id_applies(
+    error_code: str, deployment_external_id: str | None, env_external_id: str | None
+) -> None:
     sts, stubber = _stubbed_sts_client()
     stubber.add_client_error(
         "assume_role_with_web_identity",
-        service_error_code="AccessDenied",
-        service_message="Not authorized to perform sts:AssumeRoleWithWebIdentity",
+        service_error_code=error_code,
+        service_message="STS refused the login",
         http_status_code=403,
     )
 
-    with stubber, pytest.raises(ClientError, match="AccessDenied"):
-        _web_identity_login(sts, None, None)
+    with stubber, pytest.raises(ClientError) as raised:
+        _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    assert raised.value.response["Error"]["Code"] == error_code
+    assert "AWS_EXTERNAL_ID" not in str(raised.value)
 
 
 @pytest.mark.parametrize(

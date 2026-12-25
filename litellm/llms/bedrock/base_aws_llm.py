@@ -1122,11 +1122,11 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             "Policy": self._effective_web_identity_session_policy_document,
         }
 
-        if aws_external_id is not None:
+        if aws_external_id:
             verbose_logger.warning(
                 "Ignoring the external id (aws_external_id or AWS_EXTERNAL_ID) for web identity auth on role %s, "
-                "since STS AssumeRoleWithWebIdentity takes no ExternalId. A role trust policy that requires "
-                "sts:ExternalId denies this login.",
+                "since STS AssumeRoleWithWebIdentity takes no ExternalId. If the role's trust policy requires "
+                "sts:ExternalId, this login is denied.",
                 aws_role_name,
             )
 
@@ -1140,15 +1140,21 @@ class BaseAWSLLM(SignsRequestsWithAWS):
                 message=f"AWS STS rejected the web identity token: {e}.{detail}",
             ) from e
         except sts_client.exceptions.ClientError as e:
-            if aws_external_id is None or e.response.get("Error", {}).get("Code") != "AccessDenied":
+            error: Final = e.response.get("Error", {})
+            if not aws_external_id or error.get("Code") != "AccessDenied":
                 raise
-            raise AwsAuthError(
-                status_code=403,
-                message=(
-                    f"AWS STS denied the web identity login: {e}. An external id is set (aws_external_id or "
-                    "AWS_EXTERNAL_ID), but web identity logins cannot send one, so a role trust policy that "
-                    "requires sts:ExternalId always denies them."
-                ),
+            raise sts_client.exceptions.ClientError(
+                {
+                    "Error": {
+                        "Code": "AccessDenied",
+                        "Message": (
+                            f"{error.get('Message', '')} An external id is set (aws_external_id or "
+                            "AWS_EXTERNAL_ID) but is never sent, since web identity logins cannot carry one, so if "
+                            "this role's trust policy requires sts:ExternalId, no web identity login can pass it."
+                        ),
+                    }
+                },
+                e.operation_name,
             ) from e
 
         iam_creds_dict: Final = {
