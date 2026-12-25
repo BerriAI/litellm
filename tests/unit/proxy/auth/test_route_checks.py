@@ -6105,3 +6105,47 @@ async def test_an_explicit_auth_false_pass_through_keeps_its_answer_while_an_uns
         InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=endpoint_id)
 
     assert outcome == expected
+
+
+_NARROW_AUTH_FALSE_ENTRY: Final[dict[str, object]] = {
+    "id": "overlap-narrow",
+    "path": "/v1/live",
+    "target": "http://127.0.0.1:9/live",
+    "include_subpath": True,
+    "auth": False,
+}
+_BROAD_AUTH_UNSET_ENTRY: Final[dict[str, object]] = {
+    "id": "overlap-broad",
+    "path": "/v1",
+    "target": "http://127.0.0.1:9/v1",
+    "include_subpath": True,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    (
+        ((_NARROW_AUTH_FALSE_ENTRY, _BROAD_AUTH_UNSET_ENTRY), "allowed"),
+        ((_BROAD_AUTH_UNSET_ENTRY, _NARROW_AUTH_FALSE_ENTRY), "401"),
+    ),
+    ids=("auth-false-entry-forwards", "auth-unset-entry-forwards"),
+)
+async def test_the_pass_through_entry_that_forwards_decides_when_entries_overlap(
+    listed: tuple[dict[str, object], ...], expected: str
+):
+    route: Final = "/v1/live/sessions"
+    for endpoint in listed:
+        await _register_pass_through_endpoint(
+            endpoint=dict(endpoint), app=FastAPI(), premium_user=False, visited_endpoints=set()
+        )
+    try:
+        outcome: Final = _route_check_outcome_on_the_live_registry(
+            route, _served_by_configured_pass_through(route), _internal_user_key()
+        )
+    finally:
+        for endpoint in listed:
+            InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=str(endpoint["id"]))
+
+    assert outcome == expected
+

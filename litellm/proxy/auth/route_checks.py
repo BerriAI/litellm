@@ -701,12 +701,10 @@ class RouteChecks:
             InitPassThroughEndpointHelpers,
         )
 
-        serving: Final = tuple(
-            InitPassThroughEndpointHelpers.registered_pass_through_routes(
-                route=route, method=RouteChecks.get_request_method(request=request)
-            )
+        forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+            route=route, method=RouteChecks.get_request_method(request=request)
         )
-        return not serving or any(entry.get("auth_opt_out") is not True for entry in serving)
+        return forwarding is None or forwarding.get("auth_opt_out") is not True
 
     @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:
