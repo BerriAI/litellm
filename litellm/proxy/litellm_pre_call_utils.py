@@ -472,10 +472,10 @@ def _requester_metadata_snapshot(metadata: Mapping[str, object]) -> Mapping[str,
 
 @dataclass(frozen=True, slots=True)
 class HookRequesterMetadata:
-    """On routes that keep proxy fields in ``litellm_metadata``, ``metadata`` is the provider's own param. Pre-call hooks
-    still find the route's ``requester_metadata`` under ``metadata`` (the /chat/completions shape), what they change
-    there moves to ``litellm_metadata``, where labels and loggers read it, and the provider gets back what the caller
-    sent."""
+    """On routes that keep proxy fields in ``litellm_metadata``, ``metadata`` is the provider's own param. When the caller
+    sent ``metadata``, pre-call hooks find the route's ``requester_metadata`` under it (the /chat/completions shape).
+    What hooks change there moves to ``litellm_metadata``, where labels and loggers read it, and the provider gets back
+    what the caller sent."""
 
     applies: bool
     for_hooks: Mapping[str, object]
