@@ -32,6 +32,7 @@ from fastapi.testclient import TestClient
 from starlette.datastructures import FormData, Headers
 
 from litellm.redis.stores.auth_cache import AuthObject
+from tests._support.clock_loops import AutojumpClockLoop
 import litellm
 from litellm._logging import LevelRoutingStreamHandler
 from litellm.caching.caching import DualCache
@@ -5292,28 +5293,35 @@ class TestVertexRawPredictStreamingClassification:
         assert captured, "create_pass_through_route was never called"
         return captured
 
-    @pytest.mark.asyncio
-    async def test_claude_raw_predict_ends_a_late_upstream_error_with_an_anthropic_error_event(self):
-        captured = await self._capture_passthrough_kwargs(
-            endpoint=self.RAW_PREDICT_ENDPOINT,
-            body={
-                "anthropic_version": "vertex-2023-10-16",
-                "messages": [{"role": "user", "content": "Explain MLOps"}],
-                "max_tokens": 64,
-                "stream": True,
-            },
-        )
-
+    def test_claude_raw_predict_ends_a_late_upstream_error_with_an_anthropic_error_event(self):
         async def upstream_errors_late() -> Response:
             await asyncio.sleep(0.2)
             return JSONResponse(status_code=404, content=dict(_ANTHROPIC_NOT_FOUND))
 
-        response = await open_sse_before_first_byte(
-            upstream_errors_late(), ping_interval_seconds=0.05, late_framing=captured["late_sse_framing"]
-        )
-        streamed = b"".join(
-            [chunk if isinstance(chunk, bytes) else str(chunk).encode() async for chunk in response.body_iterator]
-        )
+        async def stream_a_late_error() -> bytes:
+            captured: Final = await self._capture_passthrough_kwargs(
+                endpoint=self.RAW_PREDICT_ENDPOINT,
+                body={
+                    "anthropic_version": "vertex-2023-10-16",
+                    "messages": [{"role": "user", "content": "Explain MLOps"}],
+                    "max_tokens": 64,
+                    "stream": True,
+                },
+            )
+            response: Final = await open_sse_before_first_byte(
+                upstream_errors_late(), ping_interval_seconds=0.05, late_framing=captured["late_sse_framing"]
+            )
+            body_chunks: Final = [
+                chunk if isinstance(chunk, bytes) else str(chunk).encode() async for chunk in response.body_iterator
+            ]
+            return b"".join(body_chunks)
+
+        loop: Final = AutojumpClockLoop()
+        try:
+            streamed: Final = loop.run_until_complete(stream_a_late_error())
+        finally:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.close()
 
         assert b"[DONE]" not in streamed
         assert _late_error_event(streamed)["error"] == _ANTHROPIC_NOT_FOUND["error"]
@@ -8357,8 +8365,7 @@ def _late_error_event(body: bytes) -> Mapping[str, object]:
     return json.loads(data_line.removeprefix("data: "))
 
 
-@pytest.mark.asyncio
-async def test_anthropic_proxy_route_sends_an_upstream_error_after_a_keepalive_ping_as_an_error_event(monkeypatch):
+def test_anthropic_proxy_route_sends_an_upstream_error_after_a_keepalive_ping_as_an_error_event(monkeypatch):
     for name in (
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_API_BASE",
@@ -8414,32 +8421,41 @@ async def test_anthropic_proxy_route_sends_an_upstream_error_after_a_keepalive_p
         receive,
     )
 
-    with (
-        patch(  # test-quality-ok: the upstream http client is the boundary, it answers with a real Anthropic error
-            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
-            return_value=client_wrapper,
-        ),
-        patch(  # test-quality-ok: the relay calls these hooks, and they need a db this test has no use for
-            "litellm.proxy.proxy_server.proxy_logging_obj"
-        ) as mock_logging_obj,
-    ):
-        mock_logging_obj.pre_call_hook = AsyncMock(side_effect=_hook_passes_body_through)
-        mock_logging_obj.post_call_success_hook = AsyncMock()
-        mock_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
-        mock_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+    async def stream_through_the_route() -> tuple[int, bytes]:
+        with (
+            patch(  # test-quality-ok: the upstream http client is the boundary, it answers with a real Anthropic error
+                "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
+                return_value=client_wrapper,
+            ),
+            patch(  # test-quality-ok: the relay calls these hooks, and they need a db this test has no use for
+                "litellm.proxy.proxy_server.proxy_logging_obj"
+            ) as mock_logging_obj,
+        ):
+            mock_logging_obj.pre_call_hook = AsyncMock(side_effect=_hook_passes_body_through)
+            mock_logging_obj.post_call_success_hook = AsyncMock()
+            mock_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+            mock_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
 
-        response: Final = await anthropic_proxy_route(
-            endpoint="v1/messages",
-            request=request,
-            fastapi_response=MagicMock(spec=Response),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-caller-virtual-key"),
-        )
-        assert isinstance(response, StreamingResponse)
-        streamed: Final = b"".join(
-            [chunk if isinstance(chunk, bytes) else str(chunk).encode() async for chunk in response.body_iterator]
-        )
+            response: Final = await anthropic_proxy_route(
+                endpoint="v1/messages",
+                request=request,
+                fastapi_response=MagicMock(spec=Response),
+                user_api_key_dict=UserAPIKeyAuth(api_key="caller-virtual-key"),
+            )
+            assert isinstance(response, StreamingResponse)
+            body_chunks: Final = [
+                chunk if isinstance(chunk, bytes) else str(chunk).encode() async for chunk in response.body_iterator
+            ]
+            return response.status_code, b"".join(body_chunks)
 
-    assert response.status_code == 200
+    loop: Final = AutojumpClockLoop()
+    try:
+        status_code, streamed = loop.run_until_complete(stream_through_the_route())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+    assert status_code == 200
     assert streamed.startswith(b": ping\n\n")
     assert b"[DONE]" not in streamed
     assert _late_error_event(streamed)["error"] == _ANTHROPIC_NOT_FOUND["error"]
