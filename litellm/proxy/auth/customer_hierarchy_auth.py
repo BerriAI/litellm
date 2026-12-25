@@ -606,13 +606,17 @@ def _check_customer_window_usage(hierarchy: CustomerHierarchyAuth) -> None:
 
 
 def check_customer_hierarchy_model_access(
-    hierarchy: CustomerHierarchyAuth, model: str, llm_router: "RegistryReader | None"
+    hierarchy: CustomerHierarchyAuth, model: str, llm_router: "RegistryReader | None", *, teamless_caller: bool = False
 ) -> None:
     """Every level with an ``allowed_models`` list must permit ``model``; a level without one permits every model."""
     for scope in hierarchy.scopes:
         if scope.allowed_models:
             can_object_call_model(
-                model=model, llm_router=llm_router, models=list(scope.allowed_models), object_type="customer"
+                model=model,
+                llm_router=llm_router,
+                models=list(scope.allowed_models),
+                object_type="customer",
+                teamless_caller=teamless_caller,
             )
 
 

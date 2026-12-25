@@ -39,6 +39,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import (
     _team_soft_budget_check,
+    can_agent_call_model,
     can_customer_access_model,
     can_key_call_model,
     can_team_access_model,
@@ -1843,7 +1844,9 @@ _TEAM_B_INTERNAL_NAME: Final = "model_name_team-b_1234"
 
 
 def _router_where_team_b_shares_access_groups() -> litellm.Router:
-    def deployment(model_name: str, model_id: str, groups: list[str], team_id: str | None = None) -> dict[str, object]:
+    def deployment(
+        model_name: str, model_id: str, groups: list[str | int], team_id: str | None = None
+    ) -> dict[str, object]:
         team_info: Final = {} if team_id is None else {"team_id": team_id, "team_public_model_name": "nova"}
         return {
             "model_name": model_name,
@@ -1859,6 +1862,7 @@ def _router_where_team_b_shares_access_groups() -> litellm.Router:
             deployment("teamwild/*", "wild-team-b", ["wild-group"], team_id="team-b"),
             deployment("mixed", "mixed-team-b", ["mixed-group"], team_id="team-b"),
             deployment("mixed", "mixed-global", ["other-group"]),
+            deployment("numbered", "numbered-global", [2024]),
         ],
         model_group_alias={"alias-to-internal": _TEAM_B_INTERNAL_NAME, "alias-to-global": "nova"},
     )
@@ -1875,7 +1879,8 @@ def _router_where_team_b_shares_access_groups() -> litellm.Router:
         (None, LitellmUserRoles.INTERNAL_USER, "wild-group", "wild/gpt-5.4-nano", True),
         (None, LitellmUserRoles.INTERNAL_USER, "wild-group", "teamwild/gpt-5.4-nano", False),
         (None, LitellmUserRoles.INTERNAL_USER, "other-group", "mixed", True),
-        (None, LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", False),
+        (None, LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "2024", "numbered", True),
         (None, LitellmUserRoles.PROXY_ADMIN, "nova-group", _TEAM_B_INTERNAL_NAME, True),
         ("team-b", LitellmUserRoles.INTERNAL_USER, "nova-group", _TEAM_B_INTERNAL_NAME, True),
         ("team-b", LitellmUserRoles.INTERNAL_USER, "nova-group", "alias-to-internal", True),
@@ -1950,6 +1955,42 @@ def test_a_teamless_end_users_access_group_grants_only_deployments_no_team_owns(
         return
     with pytest.raises(ProxyException) as exc_info:
         can_customer_access_model(model=model, end_user_object=end_user, llm_router=router, valid_token=key)
+    assert exc_info.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "model", "allowed"),
+    [(None, "nova", True), (None, _TEAM_B_INTERNAL_NAME, False), ("team-b", _TEAM_B_INTERNAL_NAME, True)],
+)
+async def test_a_managed_agents_access_group_grants_another_teams_deployment_only_to_that_team(
+    team_id: str | None, model: str, allowed: bool
+):
+    from litellm.types.agents import AgentResponse
+
+    agent_key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[], agent_id="agent-1", team_id=team_id)
+    agent_key.managed_agent_policy = AgentResponse(
+        agent_id="agent-1",
+        agent_name="Agent",
+        agent_card_params={},
+        object_permission={"object_permission_id": "grant-1", "models": ["nova-group"]},
+    )
+
+    async def run_agent_check() -> None:
+        await can_agent_call_model(
+            model=model,
+            valid_token=agent_key,
+            llm_router=_router_where_team_b_shares_access_groups(),
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        )
+
+    if allowed:
+        await run_agent_check()
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await run_agent_check()
     assert exc_info.value.code == "403"
 
 

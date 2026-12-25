@@ -5189,12 +5189,8 @@ def _resolve_all_team_model_sentinel_for_auth_check(
     return list(dict.fromkeys(non_sentinel_models + proxy_models))
 
 
-def _access_groups_a_teamless_caller_may_use(deployment: Mapping[str, object]) -> tuple[str, ...]:
-    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
-    groups: Final = model_info.get("access_groups")
-    if not team_may_use_deployment(model_info.get("team_id"), None) or not isinstance(groups, list):
-        return ()
-    return tuple(group for group in _OBJECTS_ADAPTER.validate_python(groups) if isinstance(group, str))
+def _a_teamless_caller_may_use(deployment: Mapping[str, object]) -> bool:
+    return team_may_use_deployment((as_str_mapping(deployment.get("model_info")) or {}).get("team_id"), None)
 
 
 def is_teamless_caller(valid_token: UserAPIKeyAuth | None) -> bool:
@@ -5212,10 +5208,9 @@ def _model_access_groups(
     access_groups: Final = registry.access_groups(model_name=model, team_id=team_id)
     if not teamless_caller or not any(m in access_groups for m in models):
         return access_groups
-    teamless_groups: Final = frozenset(
-        chain.from_iterable(map(_access_groups_a_teamless_caller_may_use, registry.deployments(model) or ()))
-    )
-    return {group: names for group, names in access_groups.items() if group in teamless_groups}
+    if any(map(_a_teamless_caller_may_use, registry.deployments(model) or ())):
+        return access_groups
+    return MappingProxyType({})
 
 
 def check_model_access_helper(
@@ -5491,6 +5486,7 @@ async def can_agent_call_model(
             team_id=valid_token.team_id,
             object_type="agent",
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+            teamless_caller=is_teamless_caller(valid_token),
         )
     await _check_agent_access_group_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     await _check_agent_caller_model_access(
@@ -5562,6 +5558,7 @@ async def _check_agent_access_group_model_access(
             team_id=valid_token.team_id,
             object_type="agent",
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+            teamless_caller=is_teamless_caller(valid_token),
         )
     return True
 
@@ -6001,7 +5998,9 @@ async def _can_key_call_resolved_model(
 
     check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     if valid_token.customer_hierarchy is not None:
-        check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router)
+        check_customer_hierarchy_model_access(
+            valid_token.customer_hierarchy, model, llm_router, teamless_caller=is_teamless_caller(valid_token)
+        )
     if not _key_inherits_team_models(valid_token):
         await can_key_call_model(
             model=model,
