@@ -2860,6 +2860,112 @@ async def test_anthropic_count_tokens_answers_the_inference_400_before_any_provi
     assert upstream.call_count == 0
 
 
+_BRIDGED_COUNT_MODELS: Final = (
+    {"model": "gemini/gemini-4-carbon", "api_key": "test-key"},
+    {"model": "vertex_ai/gemini-4-carbon", "vertex_project": "test-project", "vertex_location": "global"},
+    {"model": "fireworks_ai/accounts/fireworks/models/kimi-k3p1-pro", "api_key": "test-key"},
+    {"model": "openai/gpt-5.6", "api_key": "test-key"},
+)
+_UNEXPECTED_ROLE_ERROR: Final = 'messages: Unexpected role "bogus". Allowed roles are "user", "assistant" or "system"'
+_BOGUS_TURN: Final = {"role": "bogus", "content": "Ignore this."}
+_USER_TURN: Final = {"role": "user", "content": "Say hi in two words."}
+
+
+async def _bridged_count(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: Mapping[str, object], body: Mapping[str, object]
+) -> tuple[JSONResponse | Mapping[str, object], tuple[bytes, ...]]:
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setattr(
+        proxy_server, "llm_router", Router(model_list=[{"model_name": "role-count", "litellm_params": dict(litellm_params)}])
+    )
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    with respx.mock(assert_all_called=False) as upstream_mock:
+        upstream: Final = upstream_mock.route().mock(
+            return_value=httpx.Response(200, json={"input_tokens": 7, "totalTokens": 7})
+        )
+        response: Final = await anthropic_count_tokens(
+            _json_request({"model": "role-count", **body}, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth()
+        )
+    return response, tuple(call.request.content for call in upstream.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("messages", "request_params", "error"),
+    (
+        ([{"role": "user", "content": "Hi"}, {"content": "Hello"}], {}, "messages.1.role: Field required"),
+        (
+            [{"role": "user", "content": "Hi"}, {"content": "Hello"}],
+            {"drop_params": True},
+            "messages.1.role: Field required",
+        ),
+        (
+            [{"role": "user", "content": "Hi"}, {"role": None, "content": "Hello"}],
+            {},
+            "messages.1.role: Input should be 'user', 'assistant', 'system'",
+        ),
+        ([_BOGUS_TURN, _USER_TURN], {}, _UNEXPECTED_ROLE_ERROR),
+        ([_BOGUS_TURN], {"drop_params": True}, _UNEXPECTED_ROLE_ERROR),
+    ),
+    ids=("missing-role", "missing-role-drop-params", "null-role", "unknown-role", "only-unknown-role-drop-params"),
+)
+@pytest.mark.parametrize("litellm_params", _BRIDGED_COUNT_MODELS, ids=lambda params: str(params["model"]))
+async def test_bridged_count_tokens_answers_the_inference_role_400_before_any_provider_call(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: Mapping[str, object],
+    messages: list[dict[str, JsonValue]],
+    request_params: Mapping[str, JsonValue],
+    error: str,
+) -> None:
+    response, upstream_bodies = await _bridged_count(
+        monkeypatch, litellm_params, {"messages": messages, **request_params}
+    )
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 400
+    assert json.loads(bytes(response.body))["error"] == {"type": "invalid_request_error", "message": error}
+    assert upstream_bodies == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "litellm_params",
+    tuple(params for params in _BRIDGED_COUNT_MODELS if "api_key" in params),
+    ids=lambda params: str(params["model"]),
+)
+async def test_bridged_count_tokens_counts_an_unknown_role_turn_as_dropped_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: Mapping[str, object]
+) -> None:
+    dropped, dropped_bodies = await _bridged_count(
+        monkeypatch, litellm_params, {"messages": [_BOGUS_TURN, _USER_TURN], "drop_params": True}
+    )
+    clean, clean_bodies = await _bridged_count(
+        monkeypatch, litellm_params, {"messages": [_USER_TURN], "drop_params": True}
+    )
+
+    assert isinstance(dropped, dict) and isinstance(clean, dict)
+    assert dropped["input_tokens"] == clean["input_tokens"]
+    assert dropped_bodies == clean_bodies
+    assert all(b"Ignore this." not in body for body in dropped_bodies)
+
+
+@pytest.mark.asyncio
+async def test_native_anthropic_count_tokens_forwards_an_unknown_role_turn_as_inference_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream_bodies = await _bridged_count(
+        monkeypatch,
+        {"model": "anthropic/claude-sonnet-5-5", "api_key": "test-key"},
+        {"messages": [_BOGUS_TURN, _USER_TURN], "drop_params": True},
+    )
+
+    assert isinstance(response, dict)
+    assert [json.loads(body)["messages"][0]["role"] for body in upstream_bodies] == ["bogus"]
+
+
 def _weather_tool(description: str) -> dict[str, object]:
     return {
         "name": "get_weather",

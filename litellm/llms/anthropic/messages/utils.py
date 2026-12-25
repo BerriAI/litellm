@@ -928,45 +928,45 @@ _Message = TypeVar("_Message")
 
 
 @dataclass(frozen=True, slots=True)
-class _MalformedMessage:
+class MalformedMessage:
     param: str
     message: str
     droppable: bool = False
 
 
-def _not_an_object(index: int) -> _MalformedMessage:
-    return _MalformedMessage(f"messages.{index}", f"messages.{index}: Input does not match the expected shape.")
+def _not_an_object(index: int) -> MalformedMessage:
+    return MalformedMessage(f"messages.{index}", f"messages.{index}: Input does not match the expected shape.")
 
 
 def message_fields(message: object) -> Mapping[str, object] | None:
     return as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message)
 
 
-def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
+def _malformed_message(index: int, message: object) -> MalformedMessage | None:
     match message_fields(message):
         case None:
             return _not_an_object(index)
         case {"role": str() as role} if role in _MESSAGE_ROLES:
             return None
         case {"role": str() as role} if role:
-            return _MalformedMessage(
+            return MalformedMessage(
                 f"messages.{index}.role",
                 f'messages: Unexpected role "{role}". Allowed roles are "user", "assistant" or "system"',
                 droppable=True,
             )
         case {"role": _}:
-            return _MalformedMessage(
+            return MalformedMessage(
                 f"messages.{index}.role", f"messages.{index}.role: Input should be 'user', 'assistant', 'system'"
             )
         case _:
-            return _MalformedMessage(f"messages.{index}.role", f"messages.{index}.role: Field required")
+            return MalformedMessage(f"messages.{index}.role", f"messages.{index}.role: Field required")
 
 
 def has_valid_role(message: object) -> bool:
     return _malformed_message(0, message) is None
 
 
-def _rejection(error: _MalformedMessage, model: str, custom_llm_provider: str | None) -> MissingMessageRoleError:
+def _rejection(error: MalformedMessage, model: str, custom_llm_provider: str | None) -> MissingMessageRoleError:
     return MissingMessageRoleError(
         message=error.message,
         model=model,
@@ -981,9 +981,9 @@ def reject_messages_that_are_not_objects(messages: Sequence[object], model: str)
         raise _rejection(_not_an_object(index), model, None)
 
 
-def messages_with_valid_roles(
-    messages: Sequence[_Message], model: str, custom_llm_provider: str | None, drop_params: object
-) -> Sequence[_Message]:
+def valid_role_messages(
+    messages: Sequence[_Message], model: str, drop_params: object
+) -> Sequence[_Message] | MalformedMessage:
     malformed: Final = tuple(starmap(_malformed_message, enumerate(messages)))
     first_malformed: Final = next((error for error in malformed if error is not None), None)
     if first_malformed is None:
@@ -998,4 +998,13 @@ def messages_with_valid_roles(
             _DROP_MALFORMED_MESSAGES_WARNING, len(messages) - len(kept), model, first_malformed.param
         )
         return kept
-    raise _rejection(first_undroppable or first_malformed, model, custom_llm_provider)
+    return first_undroppable or first_malformed
+
+
+def messages_with_valid_roles(
+    messages: Sequence[_Message], model: str, custom_llm_provider: str | None, drop_params: object
+) -> Sequence[_Message]:
+    checked: Final = valid_role_messages(messages, model, drop_params)
+    if isinstance(checked, MalformedMessage):
+        raise _rejection(checked, model, custom_llm_provider)
+    return checked

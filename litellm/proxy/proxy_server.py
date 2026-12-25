@@ -493,6 +493,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     without_non_string_system_texts,
 )
 from litellm.llms.anthropic.messages.native.utils import native_messages_to_send
+from litellm.llms.anthropic.messages.utils import MalformedMessage, valid_role_messages
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, exclude_rsa_key_exchange_and_chacha20
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler as JwksHTTPHandler
@@ -16599,6 +16600,8 @@ def _counted_request_messages(
     messages: Sequence[dict[str, object]] | None,  # mutable-ok: TokenCountRequest.messages is typed list[dict]
     messages_format: TokenCountMessagesFormat,
     deployment: Mapping[str, object] | None,
+    route: Target | None,
+    model: str,
 ) -> list[dict[str, object]] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes list messages
     if messages is None:
         return None
@@ -16612,7 +16615,14 @@ def _counted_request_messages(
     emptied_error: Final = emptied_messages_error(messages, kept)
     if emptied_error is not None:
         raise ProxyException(message=emptied_error, type="invalid_request_error", param="messages", code=400)
-    return kept or list(messages)
+    sent: Final = kept or list(messages)
+    if route not in _GATEWAY_EDIT_ROUTES:
+        return sent
+    match valid_role_messages(sent, model, drops):
+        case MalformedMessage(param=param, message=message):
+            raise ProxyException(message=message, type="invalid_request_error", param=param, code=400)
+        case bridged:
+            return list(bridged)
 
 
 def _counted_request_system(
@@ -18015,7 +18025,14 @@ async def _count_request_tokens(
     completion_target: Final = _dropping_completion_target(
         deployment_view, request.model, responses_request, messages_format, count_deployment, count_litellm_params
     )
-    sent_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
+    route: Final = (
+        _messages_route(deployment_view, request.model, count_litellm_params)
+        if messages is not None and messages_format == "anthropic"
+        else None
+    )
+    sent_messages: Final = _counted_request_messages(
+        messages, messages_format, count_deployment, route, request.model
+    )
     continues_conversation: Final = bool(_responses_routing_kwargs(responses_request).get("previous_response_id"))
     readable_messages: Final = (
         None
@@ -18057,11 +18074,6 @@ async def _count_request_tokens(
         else ProxyException(message=local_count_error, type="token_counting_error", param="messages", code=400)
     )
     context_edits: Final = _count_context_management(context_management, count_route, request_litellm_params)
-    route: Final = (
-        _messages_route(deployment_view, request.model, count_litellm_params)
-        if request_messages is not None and messages_format == "anthropic"
-        else None
-    )
     _reject_unsupported_messages_params(route, count_litellm_params)
     if context_edits is not None and route in _GATEWAY_EDIT_ROUTES and malformed_messages is not None:
         raise malformed_messages
