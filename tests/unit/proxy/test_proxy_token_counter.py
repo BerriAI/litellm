@@ -4606,7 +4606,51 @@ def _get_weather_copies(count: int) -> tuple[dict[str, object], ...]:
     return tuple({**_GET_WEATHER, "name": f"get_weather_{index}"} for index in range(count))
 
 
+_EDIT_FILE: Final = {
+    "name": "edit_file",
+    "description": "Apply a list of edits to a file in the workspace",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Absolute path of the file to edit"},
+            "mode": {
+                "type": "string",
+                "enum": ["replace", "insert", "delete"],
+                "description": "How to apply the edits",
+            },
+            "options": {
+                "type": "object",
+                "description": "Edit options",
+                "properties": {
+                    "create_if_missing": {"type": "boolean", "description": "Create the file when it does not exist"},
+                    "encoding": {"type": "string", "description": "Text encoding of the file"},
+                },
+            },
+            "edits": {
+                "type": "array",
+                "description": "Edits to apply in order",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_text": {"type": "string", "description": "Text to replace"},
+                        "new_text": {"type": "string", "description": "Replacement text"},
+                        "line": {"type": "integer", "description": "1-based line number"},
+                    },
+                    "required": ["old_text", "new_text"],
+                },
+            },
+        },
+        "required": ["path", "edits"],
+    },
+}
+
+
+def _edit_file_copies(count: int) -> tuple[dict[str, object], ...]:
+    return tuple({**_EDIT_FILE, "name": f"edit_file_{index}"} for index in range(1, count + 1))
+
+
 _MAX_TOKENS_OVER_A_FLAT_HOST_BILL: Final = 4
+_MOST_OVER_A_NORMALIZING_HOST_BILL: Final = 1.03
 
 
 @pytest.fixture
@@ -4866,6 +4910,50 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
     assert billed_prompt_tokens <= counted <= billed_prompt_tokens * 1.025
 
 
+# usage.input_tokens that POST /v1/responses billed through Perplexity xai/grok-4.3 and Azure AI Foundry
+# grok-4-1-fast-non-reasoning for the input "What is the weather in Paris?" with these tools, on 2026-11-17 for one to
+# three tools and on 2026-12-25 for 10 and 30 copies of _EDIT_FILE. Both hosts render each schema strict-normalized,
+# so one host-rendered tool framing per host keeps every tool count from one small tool to 30 nested ones near its bill
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "tools", "strict", "billed_prompt_tokens"),
+    [
+        (_PERPLEXITY_GROK_4_3, (_GET_WEATHER,), {}, 308),
+        (_PERPLEXITY_GROK_4_3, _THREE_TOOLS, {}, 442),
+        (_PERPLEXITY_GROK_4_3, (_FILL_FORM,), {}, 555),
+        (_PERPLEXITY_GROK_4_3, _DEPLOYMENT_TOOLS, {}, 913),
+        (_PERPLEXITY_GROK_4_3, _edit_file_copies(10), {}, 3218),
+        (_PERPLEXITY_GROK_4_3, _edit_file_copies(10), {"strict": True}, 3218),
+        (_PERPLEXITY_GROK_4_3, _edit_file_copies(10), {"strict": False}, 3018),
+        (_PERPLEXITY_GROK_4_3, _edit_file_copies(30), {}, 9158),
+        (_AZURE_GROK_4_1_NON_REASONING, (_GET_WEATHER,), {}, 178),
+        (_AZURE_GROK_4_1_NON_REASONING, _THREE_TOOLS, {}, 276),
+        (_AZURE_GROK_4_1_NON_REASONING, (_FILL_FORM,), {}, 371),
+        (_AZURE_GROK_4_1_NON_REASONING, _DEPLOYMENT_TOOLS, {}, 614),
+        (_AZURE_GROK_4_1_NON_REASONING, _edit_file_copies(10), {}, 2344),
+        (_AZURE_GROK_4_1_NON_REASONING, _edit_file_copies(10), {"strict": False}, 2084),
+        (_AZURE_GROK_4_1_NON_REASONING, _edit_file_copies(30), {}, 6764),
+    ],
+)
+async def test_a_host_that_strict_normalizes_tool_schemas_counts_near_the_bill_at_any_tool_count(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    tools: tuple[dict[str, object], ...],
+    strict: dict[str, bool],
+    billed_prompt_tokens: int,
+):
+    router: Final = _single_deployment_router({"model": model, "api_base": _NATIVE_RESPONSES_BASE[model]}, {})
+
+    counted: Final = await _count_with_router(
+        monkeypatch, router, tuple(_responses_function(tool, **strict) for tool in tools), responses=True
+    )
+
+    assert (
+        billed_prompt_tokens <= counted <= billed_prompt_tokens * _MOST_OVER_A_NORMALIZING_HOST_BILL
+    ), f"{model} counted {counted} for a request billed {billed_prompt_tokens}"
+
+
 def _ticket_function(parameters: Mapping[str, object] | None, **strict: bool) -> dict[str, object]:
     return {
         "type": "function",
@@ -4967,12 +5055,11 @@ async def test_an_azure_responses_count_of_an_unset_strict_matches_strict_false_
     )
 
 
-# usage.input_tokens that POST /v1/messages billed through Bedrock Mantle xai.grok-4.3, and POST /v1/responses through
-# Perplexity xai/grok-4.3 and Azure AI Foundry grok-4-1-fast-non-reasoning, on 2026-11-17 for the input "What is the
-# weather in Paris?" with these tools, and through Bedrock us.xai.grok-4.6, global.xai.grok-4.6 and moonshotai.kimi-k2.5
-# on 2026-12-08, the /v1/messages bills adding cache_read_input_tokens and cache_creation_input_tokens. Each host bills
-# more hidden tokens per tool as the schema grows, so one flat tool framing per host lands from 0 to 175 tokens over
-# these bills on Mantle, 102 on Perplexity, 74 on Azure, 26 on Bedrock grok-4.6 and 56 on Bedrock Kimi K2.5
+# usage.input_tokens that POST /v1/messages billed through Bedrock Mantle xai.grok-4.3 on 2026-11-17 for the input "What
+# is the weather in Paris?" with these tools, and through Bedrock us.xai.grok-4.6, global.xai.grok-4.6 and
+# moonshotai.kimi-k2.5 on 2026-12-08, the /v1/messages bills adding cache_read_input_tokens and
+# cache_creation_input_tokens. Each host bills more hidden tokens per tool as the schema grows, so one flat tool framing
+# per host lands from 0 to 175 tokens over these bills on Mantle, 26 on Bedrock grok-4.6 and 56 on Bedrock Kimi K2.5
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4982,14 +5069,6 @@ async def test_an_azure_responses_count_of_an_unset_strict_matches_strict_false_
         (_MANTLE_GROK_4_3, False, _THREE_TOOLS, 256, 180),
         (_MANTLE_GROK_4_3, False, (_FILL_FORM,), 424, 180),
         (_MANTLE_GROK_4_3, False, _DEPLOYMENT_TOOLS, 789, 180),
-        (_PERPLEXITY_GROK_4_3, True, (_GET_WEATHER,), 308, 110),
-        (_PERPLEXITY_GROK_4_3, True, _THREE_TOOLS, 442, 110),
-        (_PERPLEXITY_GROK_4_3, True, (_FILL_FORM,), 555, 110),
-        (_PERPLEXITY_GROK_4_3, True, _DEPLOYMENT_TOOLS, 913, 110),
-        (_AZURE_GROK_4_1_NON_REASONING, True, (_GET_WEATHER,), 178, 80),
-        (_AZURE_GROK_4_1_NON_REASONING, True, _THREE_TOOLS, 276, 80),
-        (_AZURE_GROK_4_1_NON_REASONING, True, (_FILL_FORM,), 371, 80),
-        (_AZURE_GROK_4_1_NON_REASONING, True, _DEPLOYMENT_TOOLS, 614, 80),
         (_BEDROCK_GROK_4_6, False, (_GET_WEATHER,), 124, 30),
         (_BEDROCK_GROK_4_6, False, _THREE_TOOLS, 246, 30),
         (_BEDROCK_GROK_4_6, False, (_FILL_FORM,), 371, 30),
@@ -5268,6 +5347,261 @@ async def test_an_azure_responses_count_leaves_strict_unset_for_templates_not_me
         return await _count_with_router(monkeypatch, router, (_responses_function(_GET_WEATHER, **strict),), True)
 
     assert await counted() < await counted(strict=True)
+
+
+_AZURE_FOUNDRY_BASE: Final = "https://unused.services.ai.azure.com/models"
+_OPEN_EDIT_SCHEMA: Final = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string"},
+        "options": {"type": "object", "properties": {"force": {"type": "boolean"}}},
+        "edits": {"type": "array", "items": {"type": "object", "properties": {"old": {"type": "string"}}}},
+    },
+    "required": ["path"],
+}
+_NORMALIZED_EDIT_SCHEMA: Final = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string"},
+        "options": {
+            "type": "object",
+            "properties": {"force": {"type": "boolean"}},
+            "required": ["force"],
+            "additionalProperties": False,
+        },
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"old": {"type": "string"}},
+                "required": ["old"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["path", "options", "edits"],
+    "additionalProperties": False,
+}
+_CLOSED_EDIT_SCHEMA: Final = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string"},
+        "options": {"type": "object", "properties": {"force": {"type": "boolean"}}, "additionalProperties": False},
+        "edits": {
+            "type": "array",
+            "items": {"type": "object", "properties": {"old": {"type": "string"}}, "additionalProperties": False},
+        },
+    },
+    "required": ["path"],
+    "additionalProperties": False,
+}
+
+
+def _edit_file_tool(
+    request_format: str, schema: Mapping[str, object], strict: Mapping[str, bool | None]
+) -> Mapping[str, object]:
+    function: Final = {"name": "edit_file", "description": "Edit a file", "parameters": schema, **strict}
+    match request_format:
+        case "chat":
+            return {"type": "function", "function": function}
+        case "messages":
+            return {"name": "edit_file", "description": "Edit a file", "input_schema": schema, **strict}
+        case _:
+            return {"type": "function", **function}
+
+
+@dataclass(frozen=True, slots=True)
+class _CountedDeployment:
+    model: str
+    api_base: str
+    model_info: Mapping[str, object] = MappingProxyType({})
+
+
+async def _deployment_count(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: _CountedDeployment,
+    request_format: str,
+    tools: Sequence[Mapping[str, object]],
+) -> int:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _single_deployment_router(
+            {"model": deployment.model, "api_base": deployment.api_base}, dict(deployment.model_info)
+        ),
+    )
+    counted: Final = await count_request_tokens(
+        request=TokenCountRequest(
+            model="counted",
+            messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+            tools=[dict(tool) for tool in tools] or None,
+        ),
+        responses_request=(
+            {"model": "counted", "input": "What is the weather in Paris?"} if request_format == "responses" else None
+        ),
+        messages_format="anthropic" if request_format == "messages" else "openai",
+    )
+    return counted.total_tokens
+
+
+async def _edit_file_count(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: _CountedDeployment,
+    request_format: str,
+    schema: Mapping[str, object],
+    strict: Mapping[str, bool | None],
+) -> int:
+    return await _deployment_count(
+        monkeypatch, deployment, request_format, (_edit_file_tool(request_format, schema, strict),)
+    )
+
+
+_PERPLEXITY_GROK: Final = _CountedDeployment(_PERPLEXITY_GROK_4_3, "https://unused.invalid")
+_AZURE_FOUNDRY_GROK: Final = _CountedDeployment(_AZURE_GROK_4_1, _AZURE_FOUNDRY_BASE)
+_AZURE_FOUNDRY_GROK_NON_REASONING: Final = _CountedDeployment(_AZURE_GROK_4_1_NON_REASONING, _AZURE_FOUNDRY_BASE)
+_AZURE_FOUNDRY_GROK_ON_RESPONSES: Final = replace(
+    _AZURE_FOUNDRY_GROK, model_info=MappingProxyType({"mode": "responses"})
+)
+_XAI_GROK: Final = _CountedDeployment(_XAI_GROK_4_3, "https://unused.invalid")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment", "request_format", "strict"),
+    [
+        (_PERPLEXITY_GROK, "responses", {}),
+        (_PERPLEXITY_GROK, "responses", {"strict": True}),
+        (_PERPLEXITY_GROK, "responses", {"strict": None}),
+        (_PERPLEXITY_GROK, "chat", {}),
+        (_PERPLEXITY_GROK, "chat", {"strict": True}),
+        (_PERPLEXITY_GROK, "chat", {"strict": None}),
+        (_PERPLEXITY_GROK, "messages", {}),
+        (_PERPLEXITY_GROK, "messages", {"strict": True}),
+        (_CountedDeployment("perplexity/xai/grok-4.6", "https://unused.invalid"), "chat", {}),
+        (_CountedDeployment("perplexity/xai/grok-4-1-fast-non-reasoning", "https://unused.invalid"), "responses", {}),
+    ],
+)
+async def test_a_perplexity_grok_tool_counts_with_every_property_required_and_every_object_closed_on_every_route(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: _CountedDeployment,
+    request_format: str,
+    strict: Mapping[str, bool | None],
+):
+    sent: Final = await _edit_file_count(monkeypatch, deployment, request_format, _OPEN_EDIT_SCHEMA, strict)
+
+    assert sent == await _edit_file_count(monkeypatch, deployment, request_format, _NORMALIZED_EDIT_SCHEMA, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_format", ["responses", "chat", "messages"])
+async def test_a_false_strict_on_perplexity_grok_counts_every_object_closed_with_its_required_kept(
+    monkeypatch: pytest.MonkeyPatch, request_format: str
+):
+    no_strict: Final = {"strict": False}
+
+    sent: Final = await _edit_file_count(monkeypatch, _PERPLEXITY_GROK, request_format, _OPEN_EDIT_SCHEMA, no_strict)
+
+    assert sent == await _edit_file_count(
+        monkeypatch, _PERPLEXITY_GROK, request_format, _CLOSED_EDIT_SCHEMA, no_strict
+    )
+    assert sent < await _edit_file_count(
+        monkeypatch, _PERPLEXITY_GROK, request_format, _NORMALIZED_EDIT_SCHEMA, no_strict
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment", "request_format", "strict"),
+    [
+        (_XAI_GROK, "responses", {}),
+        (_XAI_GROK, "chat", {}),
+        (_XAI_GROK, "messages", {}),
+        (_CountedDeployment(_VERTEX_GROK_4_3, "https://unused.invalid"), "responses", {}),
+        (_AZURE_FOUNDRY_GROK, "chat", {}),
+        (_AZURE_FOUNDRY_GROK, "chat", {"strict": True}),
+        (_AZURE_FOUNDRY_GROK, "messages", {}),
+        (_AZURE_FOUNDRY_GROK_NON_REASONING, "chat", {}),
+        (_AZURE_FOUNDRY_GROK_ON_RESPONSES, "chat", {}),
+        (_AZURE_FOUNDRY_GROK_ON_RESPONSES, "chat", {"strict": True}),
+        (_AZURE_FOUNDRY_GROK, "responses", {"strict": False}),
+    ],
+)
+async def test_a_grok_tool_counts_its_schema_as_sent_where_no_responses_host_normalizes_it(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: _CountedDeployment,
+    request_format: str,
+    strict: Mapping[str, bool | None],
+):
+    sent: Final = await _edit_file_count(monkeypatch, deployment, request_format, _OPEN_EDIT_SCHEMA, strict)
+
+    assert sent < await _edit_file_count(monkeypatch, deployment, request_format, _NORMALIZED_EDIT_SCHEMA, strict)
+
+
+_HOSTED_WEB_SEARCH: Final = {"type": "web_search"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment", "request_format", "carries_edit_file", "host_renders"),
+    [
+        (_PERPLEXITY_GROK, "responses", True, True),
+        (_PERPLEXITY_GROK, "chat", True, True),
+        (_PERPLEXITY_GROK, "messages", True, True),
+        (_AZURE_FOUNDRY_GROK_NON_REASONING, "responses", True, True),
+        (_PERPLEXITY_GROK, "responses", False, False),
+        (_PERPLEXITY_GROK, "chat", False, False),
+        (_AZURE_FOUNDRY_GROK_NON_REASONING, "responses", False, False),
+        (_AZURE_FOUNDRY_GROK_NON_REASONING, "chat", True, False),
+        (_AZURE_FOUNDRY_GROK_ON_RESPONSES, "chat", True, False),
+        (_XAI_GROK, "responses", True, False),
+        (_XAI_GROK, "chat", True, False),
+    ],
+)
+async def test_the_host_rendered_tool_framing_counts_only_where_the_host_renders_the_function_tools_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: _CountedDeployment,
+    request_format: str,
+    carries_edit_file: bool,
+    host_renders: bool,
+):
+    tools: Final = (
+        (_edit_file_tool(request_format, _OPEN_EDIT_SCHEMA, {}),)
+        if carries_edit_file
+        else (() if request_format == "chat" else (_HOSTED_WEB_SEARCH,))
+    )
+
+    async def counted(host_rendered_tool_framing: int) -> int:
+        framed: Final = replace(
+            deployment,
+            model_info=MappingProxyType(
+                {**deployment.model_info, "token_count_host_rendered_tool_framing": host_rendered_tool_framing}
+            ),
+        )
+        return await _deployment_count(monkeypatch, framed, request_format, tools)
+
+    assert await counted(1000) - await counted(0) == (1000 if host_renders else 0)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment", "request_format", "framing_key"),
+    [
+        (_PERPLEXITY_GROK, "responses", "token_count_tool_framing"),
+        (_PERPLEXITY_GROK, "chat", "token_count_tool_framing"),
+        (_PERPLEXITY_GROK, "chat", "token_count_framing"),
+        (_AZURE_FOUNDRY_GROK_NON_REASONING, "responses", "token_count_responses_tool_framing"),
+        (_AZURE_FOUNDRY_GROK_NON_REASONING, "responses", "token_count_responses_framing"),
+    ],
+)
+async def test_an_operator_framing_key_counts_in_place_of_the_cost_map_host_rendered_tool_framing(
+    monkeypatch: pytest.MonkeyPatch, deployment: _CountedDeployment, request_format: str, framing_key: str
+):
+    async def counted(framing: int) -> int:
+        configured: Final = replace(deployment, model_info=MappingProxyType({framing_key: framing}))
+        return await _edit_file_count(monkeypatch, configured, request_format, _OPEN_EDIT_SCHEMA, {})
+
+    assert await counted(1000) - await counted(0) == 1000
 
 
 _KIMI_WEATHER: Final = {

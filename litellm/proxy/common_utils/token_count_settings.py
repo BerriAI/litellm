@@ -17,6 +17,13 @@ REGION_DENIED_STATUSES: Final = frozenset({401, 403})
 TOKENIZER_LOAD_WAIT_SECONDS: Final = 5.0
 TOKENIZER_LOAD_REUSE_SECONDS: Final = 60.0
 TOKENIZER_LOAD_MAX_RUNNING: Final = 4
+_FRAMING_KEYS: Final = (
+    "token_count_framing",
+    "token_count_tool_framing",
+    "token_count_responses_framing",
+    "token_count_responses_tool_framing",
+    "token_count_host_rendered_tool_framing",
+)
 
 
 class _UpstreamErrorDetail(BaseModel):
@@ -59,15 +66,24 @@ class TokenCountSettings:
     tool_framing: int | None = None
     responses_framing: int | None = None
     responses_tool_framing: int | None = None
+    host_rendered_tool_framing: int | None = None
 
     @property
     def frames_counts(self) -> bool:
         return any(
             framing is not None
-            for framing in (self.framing, self.tool_framing, self.responses_framing, self.responses_tool_framing)
+            for framing in (
+                self.framing,
+                self.tool_framing,
+                self.responses_framing,
+                self.responses_tool_framing,
+                self.host_rendered_tool_framing,
+            )
         )
 
-    def hidden_prompt_tokens(self, carries_tools: bool, responses_api: bool) -> int:
+    def hidden_prompt_tokens(self, carries_tools: bool, responses_api: bool, host_renders_tools: bool = False) -> int:
+        if carries_tools and host_renders_tools and self.host_rendered_tool_framing is not None:
+            return self.host_rendered_tool_framing
         chat: Final = self.tool_framing if carries_tools else None
         responses: Final = self.responses_tool_framing if carries_tools else self.responses_framing
         narrower: Final = responses if responses_api else chat
@@ -128,6 +144,11 @@ def _first_framing(source: Mapping[str, object], keys: tuple[str, ...]) -> int |
 def _configured_framing(configured: Mapping[str, object], default: Mapping[str, object], *keys: str) -> int | None:
     operator_sets_one: Final = _first_framing(configured, (*keys, "token_count_framing")) is not None
     return _first_framing(configured if operator_sets_one else default, keys)
+
+
+def _host_rendered_tool_framing(configured: Mapping[str, object], default: Mapping[str, object]) -> int | None:
+    operator_sets_one: Final = _first_framing(configured, _FRAMING_KEYS) is not None
+    return _framing((configured if operator_sets_one else default).get("token_count_host_rendered_tool_framing"))
 
 
 def _non_blank(value: object) -> str | None:
@@ -223,6 +244,7 @@ def resolve_token_count_settings(
             "token_count_responses_framing",
             "token_count_tool_framing",
         ),
+        host_rendered_tool_framing=_host_rendered_tool_framing(configured, default),
     )
 
 

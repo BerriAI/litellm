@@ -214,7 +214,10 @@ from litellm.proxy.common_utils.token_count_settings import (
     cost_map_entry,
     resolve_token_count_settings,
 )
-from litellm.proxy.common_utils.token_count_strict_tools import azure_responses_billed_tool
+from litellm.proxy.common_utils.token_count_strict_tools import (
+    azure_responses_billed_tool,
+    perplexity_responses_billed_tool,
+)
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.model_runtime_pricing import (
@@ -17535,6 +17538,33 @@ def _serves_native_responses(
 
 
 _AZURE_PROVIDERS: Final = frozenset((litellm.LlmProviders.AZURE.value, litellm.LlmProviders.AZURE_AI.value))
+_PERPLEXITY: Final = litellm.LlmProviders.PERPLEXITY.value
+_RESPONSES_HOST_BILLED_TOOL: Final[Mapping[str, Callable[[Mapping[str, object]], Mapping[str, object]]]] = (
+    MappingProxyType(
+        {
+            **dict.fromkeys(_AZURE_PROVIDERS, azure_responses_billed_tool),
+            _PERPLEXITY: perplexity_responses_billed_tool,
+        }
+    )
+)
+
+
+def _host_billed_tool(
+    tool_section: ChatTemplateToolSection | None,
+    provider: str | None,
+    responses_request: Mapping[str, object] | None,
+    native_responses: bool,
+    route: Target | None,
+    ends_in_responses: Callable[[], bool],
+) -> Callable[[Mapping[str, object]], Mapping[str, object]] | None:
+    if tool_section is None or not tool_section.renders_strict_only_when_true or provider is None:
+        return None
+    if responses_request is not None:
+        return _RESPONSES_HOST_BILLED_TOOL.get(provider) if native_responses else None
+    bridged_to_perplexity_responses: Final = (
+        provider == _PERPLEXITY and route == Target.CHAT_COMPLETIONS and ends_in_responses()
+    )
+    return perplexity_responses_billed_tool if bridged_to_perplexity_responses else None
 
 
 def _system_message(system: object) -> ChatCompletionSystemMessage | None:
@@ -18165,19 +18195,6 @@ async def _count_request_tokens(
     openai_model: Final = deployment_openai_model(deployment_view)
     template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
     tool_section: Final = chat_template_tool_section(template_model)
-    bills_tools_like_azure_responses: Final = (
-        native_responses
-        and _deployment_provider(deployment_view, request.model, responses_request) in _AZURE_PROVIDERS
-        and tool_section is not None
-        and tool_section.renders_strict_only_when_true
-    )
-    request_tools: Final = (
-        None
-        if count_tools is None
-        else list(map(azure_responses_billed_tool, count_tools))
-        if bills_tools_like_azure_responses
-        else list(count_tools)
-    )
     host_tool_choice: Final = None if "tool_choice" in dropped_tools else request.tool_choice
     sent_tool_choice: Final = (
         host_tool_choice
@@ -18208,6 +18225,31 @@ async def _count_request_tokens(
     forwarded_count_options: Final = _count_options_with_defaults(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
     )
+    ends_in_responses: Final = partial(
+        chat_ends_in_responses,
+        messages_format,
+        _chat_request_params(deployment_view, request.model, count_litellm_params),
+        count_tools,
+        chat_params,
+        forwarded_count_options,
+        output_format,
+    )
+    host_billed_tool: Final = _host_billed_tool(
+        tool_section,
+        _deployment_provider(deployment_view, request.model, responses_request),
+        responses_request,
+        native_responses,
+        route if messages_format == "anthropic" else Target.CHAT_COMPLETIONS,
+        ends_in_responses,
+    )
+    request_tools: Final = (
+        None
+        if count_tools is None
+        else list(count_tools)
+        if host_billed_tool is None
+        else list(map(host_billed_tool, count_tools))
+    )
+    host_renders_tools: Final = host_billed_tool is not None
     ladder: Final = (
         None
         if provider_counter is None
@@ -18260,7 +18302,11 @@ async def _count_request_tokens(
             added_framing=(
                 0
                 if provider_counter.includes_framing
-                else settings.hidden_prompt_tokens(carries_tools=counted_carries_tools, responses_api=native_responses)
+                else settings.hidden_prompt_tokens(
+                    carries_tools=counted_carries_tools,
+                    responses_api=native_responses,
+                    host_renders_tools=host_renders_tools,
+                )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
@@ -18326,15 +18372,7 @@ async def _count_request_tokens(
             request.model,
             count_litellm_params,
             local_system,
-            partial(
-                chat_ends_in_responses,
-                messages_format,
-                _chat_request_params(deployment_view, request.model, count_litellm_params),
-                count_tools,
-                chat_params,
-                forwarded_count_options,
-                output_format,
-            ),
+            ends_in_responses,
         )
         if responses_request is None
         else (local_system, _responses_sent_instructions(deployment_view, request.model, responses_request))
@@ -18364,7 +18402,9 @@ async def _count_request_tokens(
         0
         if counted_messages is None
         else settings.hidden_prompt_tokens(
-            carries_tools=sends_function_tools(counted_tools), responses_api=native_responses
+            carries_tools=sends_function_tools(counted_tools),
+            responses_api=native_responses,
+            host_renders_tools=host_renders_tools,
         )
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
