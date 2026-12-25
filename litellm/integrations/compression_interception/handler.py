@@ -90,6 +90,16 @@ def _read_back_breaks_thinking(model: str, kwargs: Mapping[str, object], binds_t
     return AnthropicModelInfo.will_think(resolved_model, provider, kwargs)
 
 
+def _is_github_copilot(model: str, kwargs: Mapping[str, object]) -> bool:
+    try:
+        _resolved_model, provider = resolve_model_and_provider_for_metadata(
+            model, optional_str(kwargs.get("custom_llm_provider")), optional_str(kwargs.get("api_base"))
+        )
+    except BadRequestError:
+        return False
+    return provider == "github_copilot"
+
+
 def _stub_attachments_past_tokens(model: str, model_info: Mapping[str, object]) -> int:
     deployment_limit: Final = model_info.get("max_input_tokens")
     limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
@@ -221,8 +231,12 @@ class CompressionInterceptionLogger(CustomLogger):
                 binds_thinking_to_history(name, optional_str(custom_llm_provider)) for name in (model, catalog_model)
             )
         )
-        if not self._route_answers_retrieval(model, kwargs) or _read_back_breaks_thinking(
-            catalog_model, kwargs, binds_thinking
+        # TODO(#61439): compress GitHub Copilot like every other route once a Copilot login that can call Claude on
+        # /v1/messages gives live proof there. Until then its requests are compressed exactly as before that change.
+        compresses_as_before: Final = _is_github_copilot(model, kwargs)
+        if not compresses_as_before and (
+            not self._route_answers_retrieval(model, kwargs)
+            or _read_back_breaks_thinking(catalog_model, kwargs, binds_thinking)
         ):
             return None
         compressed: Final = await asyncify(compress)(
@@ -237,6 +251,7 @@ class CompressionInterceptionLogger(CustomLogger):
             base_model=base_model if isinstance(base_model, str) else None,
             thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
             stub_attachments_past_tokens=_stub_attachments_past_tokens(catalog_model, model_info),
+            drops_left_out_tool_exchanges=compresses_as_before,
         )
 
         cache: Final = compressed.get("cache", {})
@@ -249,7 +264,10 @@ class CompressionInterceptionLogger(CustomLogger):
         # leave ``messages`` and ``tools`` untouched — injecting an empty
         # ``tools: []`` onto a request that originally had no tools breaks
         # Anthropic Messages requests.
-        if skip_reason is None:
+        rewrites_request: Final = (
+            bool(cache or compressed.get("replayed_thinking_dropped")) if compresses_as_before else skip_reason is None
+        )
+        if rewrites_request:
             kwargs["messages"] = compressed["messages"]
             if compressed_tools:
                 kwargs["tools"] = self._merge_tools(
@@ -285,7 +303,7 @@ class CompressionInterceptionLogger(CustomLogger):
                 compressed.get("compressed_tokens"),
                 len(cache),
             )
-        else:
+        elif skip_reason is not None:
             verbose_logger.debug(
                 "CompressionInterception: compression skipped [reason=%s original=%d compressed=%d]",
                 skip_reason,

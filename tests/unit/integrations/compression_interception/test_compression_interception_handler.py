@@ -905,15 +905,6 @@ _KNOWN_WINDOW: Final = {"max_input_tokens": 1_000_000}
             True,
             True,
         ),
-        (
-            {
-                "model": "github_copilot/claude-sonnet-4-5",
-                "litellm_credential_name": "copilot-team",
-                "github_copilot_auth_type": "per_user_oauth",
-            },
-            True,
-            True,
-        ),
         ({"model": "openai/gpt-5.5", "model_info": _KNOWN_WINDOW}, False, False),
         ({"model": "gemini/gemini-3-pro", "model_info": _KNOWN_WINDOW}, False, False),
         ({"model": "openai/my-company-finetune"}, False, False),
@@ -944,6 +935,34 @@ async def test_a_left_out_tool_result_is_stubbed_only_where_the_proxy_can_safely
     assert offers_retrieval is retrieval_offered
     assert (sent_result != _WEATHER_REPORT) is results_stubbed
     assert sent_unchanged is not retrieval_offered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_params",
+    [
+        {},
+        {"stream": True},
+        {"stream": True, "thinking": {"type": "enabled", "budget_tokens": 2048}},
+    ],
+)
+async def test_a_github_copilot_request_keeps_its_tool_result_whole_and_is_offered_no_retrieval_tool(
+    request_params: dict[str, object],
+) -> None:
+    request: Final = {
+        "model": "github_copilot/claude-sonnet-4-5",
+        "litellm_credential_name": "copilot-team",
+        "github_copilot_auth_type": "per_user_oauth",
+        **request_params,
+        "messages": list(_LONG_SESSION),
+    }
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**request, "messages": list(_LONG_SESSION)}, call_type=CallTypes.anthropic_messages
+    )
+
+    assert sent == request
 
 
 @pytest.mark.asyncio

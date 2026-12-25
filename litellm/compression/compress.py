@@ -469,6 +469,7 @@ def _select_kept_indices_for_budget(
     initial_kept_indices: set[int],
     tool_exchange_spans: list[set[int]],
     tool_exchange_costs: Sequence[tuple[int, int]],
+    notes_removed_parts: bool = True,
 ) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = sum(
@@ -533,7 +534,7 @@ def _select_kept_indices_for_budget(
         elif can_truncate and len(indices) == 1 and remaining >= 100:
             # Too large to fit whole single message, but we have budget — truncate it.
             idx = indices[0]
-            truncated = truncate_message(original_messages[idx], remaining)
+            truncated = truncate_message(original_messages[idx], remaining, notes_removed_parts=notes_removed_parts)
             truncated_tokens = token_counter(
                 model=model,
                 text=truncated.get("content", "") or "",
@@ -656,14 +657,15 @@ def _tool_exchange_costs(
     return call_tokens + whole_result, call_tokens + stubbed_result
 
 
-_StubbedToolResults: TypeAlias = tuple[AbstractSet[str], Mapping[int, tuple[Mapping[str, object], Mapping[str, str]]]]
+_SentMessage: TypeAlias = tuple[Mapping[str, object], Mapping[str, str]]
+_StubbedToolResults: TypeAlias = tuple[AbstractSet[str], Mapping[int, _SentMessage]]
 
 
 def _stub_every_tool_result(
     messages: Sequence[Mapping[str, object]],
     tool_exchange_spans: Sequence[AbstractSet[int]],
     stubs_unreadable: bool,
-) -> Mapping[int, tuple[Mapping[str, object], Mapping[str, str]]]:
+) -> Mapping[int, _SentMessage]:
     result_indices: Final = sorted(max(span) for span in tool_exchange_spans)
 
     def stub_next(done: _StubbedToolResults, index: int) -> _StubbedToolResults:
@@ -678,6 +680,67 @@ def _stub_every_tool_result(
 
     empty: Final[_StubbedToolResults] = (frozenset(), MappingProxyType({}))
     return reduce(stub_next, result_indices, empty)[1]
+
+
+def _stubs_attachments(original_tokens: int, past_tokens: int | None, drops_left_out_tool_exchanges: bool) -> bool:
+    return drops_left_out_tool_exchanges or (past_tokens is not None and original_tokens > past_tokens)
+
+
+def _server_tool_turns_kept_whole(
+    messages: Sequence[Mapping[str, object]],
+    tool_exchange_spans: Sequence[AbstractSet[int]],
+    drops_left_out_tool_exchanges: bool,
+) -> frozenset[int]:
+    if drops_left_out_tool_exchanges:
+        return frozenset()
+    return _server_tool_turns(messages) - frozenset(chain.from_iterable(tool_exchange_spans))
+
+
+def _left_out_tool_results(
+    messages: Sequence[Mapping[str, object]],
+    tool_exchange_spans: Sequence[AbstractSet[int]],
+    stubs_unreadable: bool,
+    drops_left_out_tool_exchanges: bool,
+) -> Mapping[int, _SentMessage]:
+    if drops_left_out_tool_exchanges:
+        return MappingProxyType({})
+    return _stub_every_tool_result(messages, tool_exchange_spans, stubs_unreadable=stubs_unreadable)
+
+
+def _left_out_exchange_costs(
+    messages: Sequence[Mapping[str, object]],
+    normalized_messages: Sequence[Mapping[str, object]],
+    span: AbstractSet[int],
+    model: str,
+    stubbed_tool_results: Mapping[int, _SentMessage],
+) -> tuple[int, int]:
+    stubbed: Final = stubbed_tool_results.get(max(span))
+    if stubbed is not None:
+        return _tool_exchange_costs(messages, span, model, stubbed[0])
+    dropped: Final = sum(
+        token_counter(model=model, text=str(normalized_messages[index].get("content", "") or "")) for index in span
+    )
+    return dropped, 0
+
+
+def _message_as_sent(
+    message: Mapping[str, object],
+    index: int,
+    normalized: Mapping[str, object],
+    truncated: Mapping[str, object] | None,
+    taken_keys: AbstractSet[str],
+    kept: bool,
+    in_left_out_tool_exchange: bool,
+    stubbed_tool_results: Mapping[int, _SentMessage],
+    drops_left_out_tool_exchanges: bool,
+) -> _SentMessage | None:
+    if in_left_out_tool_exchange:
+        return None if drops_left_out_tool_exchanges else stubbed_tool_results.get(index, (message, {}))
+    if kept and drops_left_out_tool_exchanges:
+        return (message if truncated is None else truncated), {}
+    if kept:
+        return _kept_message(message, index=index, normalized=normalized, truncated=truncated, taken_keys=taken_keys)
+    return _left_out_message(message, index=index, normalized=normalized, taken_keys=taken_keys)
 
 
 def _has_attachment(content: object) -> bool:
@@ -729,6 +792,7 @@ def compress(
     base_model: str | None = None,
     thinking_block_binding: bool | None = None,
     stub_attachments_past_tokens: int | None = None,
+    drops_left_out_tool_exchanges: bool = False,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -768,6 +832,10 @@ def compress(
             model's context window, so a left-out message holding an image or document is
             stubbed too, as is a left-out tool result holding one, though only their text can
             be read back. Below it they are sent whole.
+        drops_left_out_tool_exchanges: Compress the way this function did before it kept
+            left-out tool calls, for a route with no live proof of the newer behavior. A
+            left-out tool exchange is dropped whole, attachments and server tool turns get
+            no special handling, and a result that saves nothing is still returned.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -786,8 +854,8 @@ def compress(
         model=model,
         messages=original_messages,
     )
-    past_stub_threshold: Final = (
-        stub_attachments_past_tokens is not None and original_tokens > stub_attachments_past_tokens
+    past_stub_threshold: Final = _stubs_attachments(
+        original_tokens, stub_attachments_past_tokens, drops_left_out_tool_exchanges
     )
 
     # Pass through if below trigger
@@ -825,6 +893,7 @@ def compress(
                 custom_llm_provider=custom_llm_provider,
                 base_model=base_model,
                 stub_attachments_past_tokens=stub_attachments_past_tokens,
+                drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
             )
 
         return _compress_around_replayed_thinking(
@@ -882,21 +951,21 @@ def compress(
                 compression_skipped_reason=tool_sequence_error,
             )
 
-        kept_indices.update(_server_tool_turns(original_messages) - frozenset(chain.from_iterable(tool_exchange_spans)))
+        kept_indices.update(
+            _server_tool_turns_kept_whole(original_messages, tool_exchange_spans, drops_left_out_tool_exchanges)
+        )
         for span in tool_exchange_spans:
             # If any message in the span is protected, keep the whole span.
             if any(idx in kept_indices for idx in span):
                 kept_indices.update(span)
 
-    stubbed_tool_results: Final = _stub_every_tool_result(
-        original_messages,
-        tool_exchange_spans,
-        stubs_unreadable=past_stub_threshold,
+    stubbed_tool_results: Final = _left_out_tool_results(
+        original_messages, tool_exchange_spans, past_stub_threshold, drops_left_out_tool_exchanges
     )
     tool_exchange_costs: Final = tuple(
         (0, 0)
         if span & kept_indices
-        else _tool_exchange_costs(original_messages, span, model, stubbed_tool_results[max(span)][0])
+        else _left_out_exchange_costs(original_messages, normalized_messages, span, model, stubbed_tool_results)
         for span in tool_exchange_spans
     )
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(
@@ -908,6 +977,7 @@ def compress(
         initial_kept_indices=kept_indices,
         tool_exchange_spans=tool_exchange_spans,
         tool_exchange_costs=tool_exchange_costs,
+        notes_removed_parts=not drops_left_out_tool_exchanges,
     )
 
     # Build compressed messages and cache
@@ -920,23 +990,20 @@ def compress(
 
     used_keys.update(chain.from_iterable(results for _stubbed, results in stubbed_tool_results.values()))
     for i, msg in enumerate(original_messages):
-        if i in dropped_tool_span_indices:
-            sent, sent_cache = stubbed_tool_results.get(i, (msg, {}))
-        elif i in kept_indices:
-            sent, sent_cache = _kept_message(
-                msg,
-                index=i,
-                normalized=normalized_messages[i],
-                truncated=truncated_overrides.get(i),
-                taken_keys=used_keys,
-            )
-        else:
-            sent, sent_cache = _left_out_message(
-                msg,
-                index=i,
-                normalized=normalized_messages[i],
-                taken_keys=used_keys,
-            )
+        as_sent = _message_as_sent(
+            msg,
+            index=i,
+            normalized=normalized_messages[i],
+            truncated=truncated_overrides.get(i),
+            taken_keys=used_keys,
+            kept=i in kept_indices,
+            in_left_out_tool_exchange=i in dropped_tool_span_indices,
+            stubbed_tool_results=stubbed_tool_results,
+            drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+        )
+        if as_sent is None:
+            continue
+        sent, sent_cache = as_sent
         compressed_messages.append(dict(sent))
         cache.update(sent_cache)
         used_keys.update(sent_cache)
@@ -949,7 +1016,7 @@ def compress(
         messages=compressed_messages,
     )
     retrieval_tool_tokens: Final = token_counter(model=model, text=json.dumps(tools)) if tools else 0
-    if compressed_tokens + retrieval_tool_tokens >= original_tokens:
+    if not drops_left_out_tool_exchanges and compressed_tokens + retrieval_tool_tokens >= original_tokens:
         return CompressedResult(
             messages=original_messages,
             original_tokens=original_tokens,

@@ -1193,3 +1193,38 @@ def test_binding_check_never_starts_an_interactive_provider_sign_in(monkeypatch:
     )
 
     assert result["cache"]
+
+
+def test_a_route_compressed_as_before_drops_a_left_out_tool_exchange_whole_and_offers_nothing_to_read_back() -> None:
+    weather_report: Final = "Wind gusts reach 47 km/h from the north-northwest.\n" * 150
+    opening: Final = {"role": "user", "content": "Check the weather in Paris."}
+    tail: Final = (
+        {"role": "assistant", "content": "Bring a jacket."},
+        {"role": "user", "content": "Which month should I book the plumber for?"},
+    )
+
+    result: Final = compress(
+        [
+            opening,
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": weather_report}],
+            },
+            *tail,
+        ],
+        model="github_copilot/claude-sonnet-4-5",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+        drops_left_out_tool_exchanges=True,
+    )
+
+    assert result["messages"] == [opening, *tail]
+    assert result["cache"] == {}
+    assert result["tools"] == []
+    assert result.get("compression_skipped_reason") is None
+

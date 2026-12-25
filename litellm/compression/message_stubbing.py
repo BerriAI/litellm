@@ -126,7 +126,7 @@ def _shortened_text(content: str, max_tokens: int) -> str:
     return "\n".join(lines[:first_count]) + f"\n{TRUNCATION_MARKER}\n" + "\n".join(lines[-last_count:])
 
 
-def truncate_message(message: dict, max_tokens: int) -> dict:
+def truncate_message(message: dict, max_tokens: int, notes_removed_parts: bool = True) -> dict:
     """
     Truncate a message's content to approximately max_tokens by keeping
     the first 70% and last 30% of lines with a separator in between.
@@ -144,5 +144,7 @@ def truncate_message(message: dict, max_tokens: int) -> dict:
 
     text: Final = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
     shortened: Final = _shortened_text(text, max_tokens)
-    drops_non_text: Final = any(isinstance(p, dict) and p.get("type") != "text" for p in content)
+    drops_non_text: Final = notes_removed_parts and any(
+        isinstance(p, dict) and p.get("type") != "text" for p in content
+    )
     return {**message, "content": f"{shortened}\n{NON_TEXT_REMOVED_NOTE}" if drops_non_text else shortened}
