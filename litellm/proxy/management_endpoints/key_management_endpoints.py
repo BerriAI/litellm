@@ -5905,8 +5905,6 @@ async def delete_key_fn(
         ## only allow user to delete keys they own
         verbose_proxy_logger.debug("user_api_key_dict.user_role: %s", user_api_key_dict.user_role)
 
-        num_keys_to_be_deleted = 0
-        deleted_keys = []
         if data.keys:
             number_deleted_keys, _keys_being_deleted = await delete_verification_tokens(
                 tokens=data.keys,
@@ -5914,8 +5912,8 @@ async def delete_key_fn(
                 user_api_key_dict=user_api_key_dict,
                 litellm_changed_by=litellm_changed_by,
             )
-            num_keys_to_be_deleted = len(data.keys)
-            deleted_keys = data.keys
+            deleted_tokens: Final = {key.token for key in _keys_being_deleted}
+            deleted_keys = [key for key in data.keys if hash_token_if_needed(token=key) in deleted_tokens]
         elif data.key_aliases:
             number_deleted_keys, _keys_being_deleted = await delete_key_aliases(
                 key_aliases=data.key_aliases,
@@ -5924,8 +5922,8 @@ async def delete_key_fn(
                 user_api_key_dict=user_api_key_dict,
                 litellm_changed_by=litellm_changed_by,
             )
-            num_keys_to_be_deleted = len(data.key_aliases)
-            deleted_keys = data.key_aliases
+            deleted_aliases: Final = {key.key_alias for key in _keys_being_deleted}
+            deleted_keys = [alias for alias in data.key_aliases if alias in deleted_aliases]
         else:
             raise ValueError("Invalid request type")
 
@@ -5937,16 +5935,6 @@ async def delete_key_fn(
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
         verbose_proxy_logger.debug("/key/delete - deleted_keys=%s", number_deleted_keys)
-
-        try:
-            assert num_keys_to_be_deleted == len(deleted_keys)
-        except Exception:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": f"Not all keys passed in were deleted. This probably means you don't have access to delete all the keys passed in. Keys passed in={num_keys_to_be_deleted}, Deleted keys ={number_deleted_keys}"
-                },
-            )
 
         asyncio.create_task(
             KeyManagementEventHooks.async_key_deleted_hook(
