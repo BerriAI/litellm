@@ -9,7 +9,6 @@ pub enum Mode {
     Completion,
     Decisions,
     Embedding,
-    Evaluation,
     Extraction,
     Guardrail,
     ImageEdit,
@@ -22,6 +21,8 @@ pub enum Mode {
     Search,
     VectorStore,
     VideoGeneration,
+    #[serde(rename = "3d_generation")]
+    ThreeDGeneration,
 }
 
 /// Gemini audio generation API the model is served through.

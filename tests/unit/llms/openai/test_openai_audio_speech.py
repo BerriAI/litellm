@@ -291,12 +291,12 @@ async def test_speech_model_priced_per_character_is_not_asked_for_sse():
     assert response.content == b"audio"
 
 
-def _sync_streamed_speech(transport: httpx.MockTransport):
+def _sync_streamed_speech(transport: httpx.MockTransport, extra_headers: dict[str, str] | None = None):
     return OpenAIChatCompletion().audio_speech(
         model="gpt-4o-mini-tts",
         input="hello",
         voice="alloy",
-        optional_params={},
+        optional_params={"extra_headers": extra_headers} if extra_headers else {},
         api_key="fake-key",
         api_base=None,
         organization=None,
@@ -323,6 +323,17 @@ def test_token_priced_speech_asks_the_provider_not_to_compress_the_events_it_dec
     encodings: Final[list[str]] = []
 
     response: Final = _sync_streamed_speech(_sse_transport([], 64, encodings=encodings))
+
+    assert b"".join(response.iter_bytes()) == b"first-half|second-half"
+    assert encodings == ["identity"]
+
+
+def test_token_priced_speech_overrides_a_caller_accept_encoding_in_any_letter_case():
+    encodings: Final[list[str]] = []
+
+    response: Final = _sync_streamed_speech(
+        _sse_transport([], 64, encodings=encodings), extra_headers={"accept-encoding": "gzip"}
+    )
 
     assert b"".join(response.iter_bytes()) == b"first-half|second-half"
     assert encodings == ["identity"]

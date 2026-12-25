@@ -265,7 +265,15 @@ def _top_api_keys_sql(pg_table: str, where_clause: str, *, sentinel_param: int, 
         """
 
 
-def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> SqlQuery:
+def _aggregate_page_filter(page_dates: tuple[str, str] | None, *, next_param: int) -> str:
+    if page_dates is None:
+        return ""
+    return f" AND date >= ${next_param} AND date <= ${next_param + 1}"
+
+
+def build_aggregated_sql(
+    scope: DailyActivityScope, *, api_key_limit: int, page_dates: tuple[str, str] | None = None
+) -> SqlQuery:
     pg_table: Final = PRISMA_TO_PG_TABLE[scope.table]
     where_clause, where_params = build_where_clause(scope)
     _validate_api_key_limit(api_key_limit)
@@ -275,7 +283,30 @@ def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> Sq
         pg_table, where_clause, sentinel_param=sentinel_param, limit_param=top_keys_limit_param
     )
     metric_select: Final = _rollup_metric_select(scope.table)
+    page_filter: Final = _aggregate_page_filter(page_dates, next_param=top_keys_limit_param + 1)
+    grand_total_group: Final = ", ()" if page_dates is None else ""
+    page_metadata_columns: Final = (
+        ", NULL::text AS first_date, NULL::text AS last_date" if page_dates is not None else ""
+    )
+    grand_total_query: Final = (
+        ""
+        if page_dates is None
+        else f"""
+        UNION ALL
+        (SELECT NULL::text AS date, NULL::text AS api_key, NULL::text AS model,
+                NULL::text AS model_group, NULL::text AS custom_llm_provider,
+                NULL::text AS mcp_namespaced_tool_name, NULL::text AS endpoint,
+                127 AS group_level, (SELECT MAX(distinct_api_keys) FROM top_api_keys) AS distinct_api_keys,
+                {metric_select}, MIN(date) AS first_date, MAX(date) AS last_date
+         FROM "{pg_table}"
+         WHERE {where_clause})
+        """
+    )
+    top_keys_cte: Final = f"WITH top_api_keys AS ({top_api_keys})"
+    leading_cte: Final = top_keys_cte if page_dates is not None else ""
+    inner_cte: Final = top_keys_cte if page_dates is None else ""
     sql: Final = f"""
+        {leading_cte}
         (SELECT
             date,
             NULL::text AS api_key,
@@ -288,22 +319,19 @@ def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> Sq
                 | GROUPING({_MODEL_EXPR}, {_MODEL_GROUP_EXPR},
                            custom_llm_provider, mcp_namespaced_tool_name,
                            endpoint) AS group_level,
-            NULL::bigint AS distinct_api_keys,{metric_select}
+            NULL::bigint AS distinct_api_keys,{metric_select}{page_metadata_columns}
         FROM "{pg_table}"
-        WHERE {where_clause}
+        WHERE {where_clause}{page_filter}
         GROUP BY GROUPING SETS (
             (date),
             (date, {_MODEL_EXPR}),
             (date, {_MODEL_GROUP_EXPR}),
             (date, custom_llm_provider),
             (date, mcp_namespaced_tool_name),
-            (date, endpoint),
-            ()
+            (date, endpoint){grand_total_group}
         ))
         UNION ALL
-        (WITH top_api_keys AS (
-            {top_api_keys}
-        )
+        ({inner_cte}
         SELECT
             date,
             api_key,
@@ -315,9 +343,9 @@ def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> Sq
             GROUPING(date, api_key, {_MODEL_EXPR}, {_MODEL_GROUP_EXPR},
                      custom_llm_provider, mcp_namespaced_tool_name,
                      endpoint) AS group_level,
-            MAX(top_api_keys.distinct_api_keys) AS distinct_api_keys,{metric_select}
+            MAX(top_api_keys.distinct_api_keys) AS distinct_api_keys,{metric_select}{page_metadata_columns}
         FROM "{pg_table}" JOIN top_api_keys USING (api_key)
-        WHERE {where_clause}
+        WHERE {where_clause}{page_filter}
         GROUP BY GROUPING SETS (
             (date, api_key),
             (date, {_MODEL_EXPR}, api_key),
@@ -326,14 +354,17 @@ def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> Sq
             (date, mcp_namespaced_tool_name, api_key),
             (date, endpoint, api_key)
         ))
+        {grand_total_query}
     """
     return SqlQuery(
         sql=sql,
-        params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit),
+        params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit, *(page_dates or ())),
     )
 
 
-def build_entity_rollup_sql(scope: DailyActivityScope, *, api_key_limit: int) -> SqlQuery:
+def build_entity_rollup_sql(
+    scope: DailyActivityScope, *, api_key_limit: int, page_dates: tuple[str, str] | None = None
+) -> SqlQuery:
     pg_table: Final = PRISMA_TO_PG_TABLE[scope.table]
     where_clause, where_params = build_where_clause(scope)
     _validate_api_key_limit(api_key_limit)
@@ -343,6 +374,7 @@ def build_entity_rollup_sql(scope: DailyActivityScope, *, api_key_limit: int) ->
         pg_table, where_clause, sentinel_param=sentinel_param, limit_param=top_keys_limit_param
     )
     metric_select: Final = _rollup_metric_select(scope.table)
+    page_filter: Final = _aggregate_page_filter(page_dates, next_param=top_keys_limit_param + 1)
     sql: Final = f"""
         WITH top_api_keys AS (
             {top_api_keys}
@@ -361,7 +393,7 @@ def build_entity_rollup_sql(scope: DailyActivityScope, *, api_key_limit: int) ->
                     NULL::text AS api_key,
                     1 AS api_key_rolled,{metric_select}
              FROM "{pg_table}"
-             WHERE {where_clause}
+             WHERE {where_clause}{page_filter}
              GROUP BY date, COALESCE("{scope.entity_id_field}", '')
          ) e
          LEFT JOIN entity_api_keys k ON k.entity_id = e.entity_id)
@@ -372,10 +404,10 @@ def build_entity_rollup_sql(scope: DailyActivityScope, *, api_key_limit: int) ->
                 0 AS api_key_rolled,{metric_select},
                 NULL::bigint AS distinct_api_keys
          FROM "{pg_table}" JOIN top_api_keys USING (api_key)
-         WHERE {where_clause}
+         WHERE {where_clause}{page_filter}
          GROUP BY date, COALESCE("{scope.entity_id_field}", ''), api_key)
     """
-    return SqlQuery(sql=sql, params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit))
+    return SqlQuery(sql=sql, params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit, *(page_dates or ())))
 
 
 def build_guardrail_spend_sql(scope: DailyActivityScope) -> SqlQuery:
@@ -562,7 +594,9 @@ def build_export_sql(
 ) -> SqlQuery:
     _bounded_limit(batch_size)
     where_clause, where_params = build_where_clause(scope)
-    group_key, output_key, user_fields, type_joins = _export_grouping(export_type, include_metadata=include_metadata)
+    group_key, output_key, user_fields, type_joins = _export_grouping(
+        export_type, include_metadata=include_metadata, user_id=_export_user_id(scope.table)
+    )
     grouping_keys: Final = (
         f"scoped.date, COALESCE(scoped.\"{scope.entity_id_field}\", '')",
         *((group_key,) if export_type is not ExportType.DAILY else ()),
@@ -649,7 +683,19 @@ _KEY_METADATA_FIELD: Final = _metadata_object_field(
 )
 
 
-def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tuple[str, str, str, tuple[str, ...]]:
+def _export_user_id(table: DailyActivityTable) -> str:
+    token_owner: Final = "COALESCE(vt.user_id, dvt.user_id)"
+    if table is not DailyActivityTable.USER:
+        return token_owner
+    return (
+        f"CASE WHEN NULLIF({token_owner}, '') IS NOT NULL AND NULLIF(scoped.user_id, '') IS NOT NULL "
+        f"THEN scoped.user_id ELSE {token_owner} END"
+    )
+
+
+def _export_grouping(
+    export_type: ExportType, *, include_metadata: bool, user_id: str
+) -> tuple[str, str, str, tuple[str, ...]]:
     key_metadata: Final = _KEY_METADATA_FIELD if include_metadata else _EMPTY_KEY_METADATA_FIELD
     user_metadata: Final = _USER_METADATA_FIELD if include_metadata else _EMPTY_USER_METADATA_FIELD
     if export_type is ExportType.DAILY:
@@ -665,7 +711,7 @@ def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tupl
             _API_KEY_EXPR,
             "MAX(CASE WHEN scoped.api_key = '' THEN 'Unattributed' "
             "ELSE COALESCE(vt.key_alias, dvt.key_alias) END) AS key_alias, "
-            f"MAX(COALESCE(vt.user_id, dvt.user_id)) AS user_id, MAX(u.user_email) AS user_email, "
+            f"MAX({user_id}) AS user_id, MAX(u.user_email) AS user_email, "
             f"{key_metadata}, {user_metadata}",
             (
                 "LEFT JOIN \"LiteLLM_VerificationToken\" vt ON vt.token = scoped.api_key AND scoped.api_key <> ''",
@@ -676,7 +722,7 @@ def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tupl
                     ORDER BY deleted_at DESC
                     LIMIT 1
                 ) dvt ON vt.token IS NULL AND scoped.api_key <> ''""",
-                'LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = COALESCE(vt.user_id, dvt.user_id)',
+                f'LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = {user_id}',
             ),
         )
     if export_type is ExportType.DAILY_WITH_MODELS:
@@ -688,9 +734,9 @@ def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tupl
         )
     if export_type is ExportType.DAILY_WITH_USERS:
         return (
-            "COALESCE(vt.user_id, dvt.user_id, '')",
+            f"COALESCE({user_id}, '')",
             "NULL::text",
-            "NULL::text AS key_alias, MAX(COALESCE(vt.user_id, dvt.user_id)) AS user_id, "
+            f"NULL::text AS key_alias, MAX({user_id}) AS user_id, "
             f"MAX(u.user_email) AS user_email, {_EMPTY_KEY_METADATA_FIELD}, {user_metadata}",
             (
                 'LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = scoped.api_key',
@@ -701,7 +747,7 @@ def _export_grouping(export_type: ExportType, *, include_metadata: bool) -> tupl
                     ORDER BY deleted_at DESC
                     LIMIT 1
                 ) dvt ON vt.token IS NULL""",
-                'LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = COALESCE(vt.user_id, dvt.user_id)',
+                f'LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = {user_id}',
             ),
         )
     assert_never(export_type)

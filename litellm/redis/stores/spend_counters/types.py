@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Final, Literal, TypeAlias
 from urllib.parse import quote, unquote
 
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 SPEND_COUNTERS_TARGET: Final = "spend_counters"
 SPEND_COUNTER_PREFIX: Final = "spend:"
@@ -89,7 +89,16 @@ def team_window_counter(team_id: str, budget_duration: str) -> str:
 
 
 def team_member_counter(user_id: str, team_id: str) -> str:
-    return f"spend:team_member:{user_id}:{team_id}"
+    return f"spend:team_member:{user_id}:{team_id.replace('%', '%25').replace(':', '%3A')}"
+
+
+def parse_team_member_counter(counter_key: str) -> tuple[str, str] | None:
+    if not counter_key.startswith("spend:team_member:"):
+        return None
+    user_id, separator, team_id = counter_key.removeprefix("spend:team_member:").rpartition(":")
+    if not separator:
+        return None
+    return user_id, team_id.replace("%3A", ":").replace("%25", "%")
 
 
 def user_counter(user_id: str) -> str:
@@ -127,4 +136,9 @@ def committed_counter(counter_key: str) -> str:
 
 def is_unavailable(error: BaseException) -> bool:
     """Redis timed out or its breaker is open, the failures a post-call increment drops."""
-    return isinstance(error, NativeRedisStoreError) and error.args[:1] in (("timeout",), ("breaker_open",))
+    return isinstance(error, RedisStoreError) and error.args[:1] in (("timeout",), ("breaker_open",))
+
+
+def is_rejected(error: BaseException) -> bool:
+    """Redis answered and refused the command, so it did not apply."""
+    return isinstance(error, RedisStoreError) and error.args[:1] == ("rejected",)

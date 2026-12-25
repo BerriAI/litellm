@@ -1,6 +1,8 @@
 import base64
 import copy
+import logging
 import os
+import shlex
 import sys
 from collections.abc import Mapping
 from itertools import chain
@@ -13,15 +15,23 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
+from litellm._logging import LevelRoutingStreamHandler
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.types.utils import CountContextManagement
+from litellm.types.utils import (
+    ChatCompletionMessageToolCall,
+    CountContextManagement,
+    Function,
+    TokenCountMessagesFormat,
+)
 
 RUNTIME_HOST: Final = "bedrock-runtime.us-east-1.amazonaws.com"
 MANTLE_HOST: Final = "bedrock-mantle.us-east-1.api.aws"
+PRIVATE_RUNTIME_HOST: Final = "vpce-0a1b2c3d.bedrock-runtime.us-east-1.vpce.amazonaws.com"
+PRIVATE_MANTLE_HOST: Final = "vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com"
 UNSUPPORTED: Final = {"message": "The provided model doesn't support counting tokens."}
 DEPLOYMENT: Final = {
     "litellm_params": {
@@ -42,7 +52,7 @@ class _Bedrock:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests = (*self.requests, request)
-        status_code, body = self.runtime if request.url.host == RUNTIME_HOST else self.mantle
+        status_code, body = self.mantle if request.url.path.endswith("/messages/count_tokens") else self.runtime
         return httpx.Response(status_code, json=dict(body), request=request)
 
     def posted_hosts(self) -> tuple[str, ...]:
@@ -156,6 +166,36 @@ async def test_bedrock_runtime_count_is_kept_when_it_answers() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("model_to_use", "runtime", "expected_hosts", "expected_tokens"),
+    (
+        ("us.anthropic.claude-sonnet-4-6", (200, {"inputTokens": 1353}), (RUNTIME_HOST,), 1353),
+        ("us.anthropic.claude-opus-5-5", (400, UNSUPPORTED), (RUNTIME_HOST, MANTLE_HOST), 2177),
+    ),
+)
+async def test_deployment_with_an_empty_api_base_counts_on_the_default_runtime_host(
+    model_to_use: str,
+    runtime: tuple[int, Mapping[str, object]],
+    expected_hosts: tuple[str, ...],
+    expected_tokens: int,
+) -> None:
+    bedrock: Final = _Bedrock(runtime=runtime, mantle=(200, {"input_tokens": 2177}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "api_base": ""}},
+        request_model=model_to_use,
+    )
+
+    assert result is not None
+    assert result.error is False
+    assert result.total_tokens == expected_tokens
+    assert bedrock.posted_hosts() == expected_hosts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("model_to_use", "runtime"),
     (
         ("global.anthropic.claude-opus-4-8", (401, {"Message": "not authorized to perform: bedrock:CountTokens"})),
@@ -182,6 +222,140 @@ async def test_other_bedrock_runtime_failures_are_not_retried_on_mantle(
     assert result.status_code == runtime[0]
     assert result.tokenizer_type == "bedrock_api"
     assert bedrock.posted_hosts() == (RUNTIME_HOST,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("messages", "runtime", "stream"),
+    (
+        (MESSAGES, (400, UNSUPPORTED), "stdout"),
+        (MESSAGES, (429, {"message": "Too many requests, please wait before trying again."}), "stdout"),
+        ([{"role": "user"}], (200, {"inputTokens": 12}), "stdout"),
+        (MESSAGES, (400, {"message": "The provided model identifier is invalid."}), "stderr"),
+        (MESSAGES, (403, {"message": "The security token included in the request is invalid."}), "stderr"),
+        (MESSAGES, (500, {"message": "The count failed."}), "stderr"),
+    ),
+)
+async def test_bedrock_count_failure_warning_goes_to_stdout_only_when_the_caller_caused_it(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    messages: list[dict[str, str]],
+    runtime: tuple[int, Mapping[str, object]],
+    stream: str,
+) -> None:
+    bedrock: Final = _Bedrock(runtime=runtime, mantle=(200, {"input_tokens": 2177}))
+
+    with caplog.at_level(logging.WARNING):
+        result: Final = await _counter(bedrock).count_tokens(
+            model_to_use="amazon.nova-pro-v1:0",
+            messages=messages,
+            contents=None,
+            deployment=DEPLOYMENT,
+            request_model="amazon.nova-pro-v1:0",
+        )
+
+    assert result is not None and result.error is True
+    warnings: Final = _count_failure_warnings(caplog)
+    assert [(record.name, record.levelno) for record in warnings] == [("LiteLLM", logging.WARNING)]
+    assert _default_handler_stream(warnings[0], capsys) == stream
+
+
+def _count_failure_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if "CountTokens API error" in record.getMessage()]
+
+
+def _default_handler_stream(record: logging.LogRecord, capsys: pytest.CaptureFixture[str]) -> str:
+    _ = capsys.readouterr()
+    routing: Final = LevelRoutingStreamHandler()
+    routing.setFormatter(logging.Formatter("%(message)s"))
+    routing.emit(record)
+    written: Final = capsys.readouterr()
+    line: Final = f"{record.getMessage()}\n"
+    return {(line, ""): "stdout", ("", line): "stderr"}.get((written.out, written.err), "both or neither")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("messages_format", ("anthropic", "openai"))
+@pytest.mark.parametrize(
+    ("model_to_use", "runtime"),
+    (
+        ("us.anthropic.claude-sonnet-4-6", (200, {"inputTokens": 36})),
+        ("us.anthropic.claude-opus-5-5", (400, UNSUPPORTED)),
+    ),
+)
+async def test_claude_count_sends_a_history_echoing_a_fallback_block_as_the_history_without_it(
+    model_to_use: str, runtime: tuple[int, Mapping[str, object]], messages_format: TokenCountMessagesFormat
+) -> None:
+    fallback_block: Final = {
+        "type": "fallback",
+        "from": {"model": "claude-opus-5-5"},
+        "to": {"model": "claude-haiku-5-5"},
+        "trigger": {"type": "refusal", "category": "cyber"},
+    }
+    reply: Final = ({"type": "text", "text": "Hello"}, {"type": "text", "text": "there"})
+    echoed_bedrock: Final = _Bedrock(runtime=runtime, mantle=(200, {"input_tokens": 20}))
+    plain_bedrock: Final = _Bedrock(runtime=runtime, mantle=(200, {"input_tokens": 20}))
+
+    echoed: Final = await _counter(echoed_bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=[
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [reply[0], fallback_block, reply[1]]},
+            {"role": "user", "content": "thanks"},
+        ],
+        contents=None,
+        deployment=DEPLOYMENT,
+        request_model=model_to_use,
+        messages_format=messages_format,
+    )
+    plain: Final = await _counter(plain_bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=[
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": list(reply)},
+            {"role": "user", "content": "thanks"},
+        ],
+        contents=None,
+        deployment=DEPLOYMENT,
+        request_model=model_to_use,
+        messages_format=messages_format,
+    )
+
+    assert echoed is not None and plain is not None
+    assert (echoed.error, plain.error) == (False, False)
+    assert echoed.total_tokens == plain.total_tokens
+    assert [request.content for request in echoed_bedrock.requests] == [
+        request.content for request in plain_bedrock.requests
+    ]
+
+
+@pytest.mark.asyncio
+async def test_runtime_count_sends_a_response_tool_call_object_the_way_it_sends_its_dict() -> None:
+    tool_call: Final = ChatCompletionMessageToolCall(
+        id="call_1", type="function", function=Function(name="get_weather", arguments="{}")
+    )
+    object_bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 12}), mantle=(200, {"input_tokens": 20}))
+    dict_bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 12}), mantle=(200, {"input_tokens": 20}))
+
+    counts: Final = [
+        await _counter(bedrock).count_tokens(
+            model_to_use="amazon.nova-pro-v1:0",
+            messages=[
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+            ],
+            contents=None,
+            deployment=DEPLOYMENT,
+            request_model="amazon.nova-pro-v1:0",
+            messages_format="openai",
+        )
+        for bedrock, call in ((object_bedrock, tool_call), (dict_bedrock, tool_call.model_dump()))
+    ]
+
+    assert [(count.error, count.total_tokens) for count in counts if count is not None] == [(False, 12), (False, 12)]
+    assert [request.content for request in object_bedrock.requests] == [
+        request.content for request in dict_bedrock.requests
+    ]
 
 
 @pytest.mark.asyncio
@@ -217,7 +391,7 @@ def _no_aws_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
         "sso_account_id = 123456789012\n"
         "sso_role_name = litellm-test\n"
         "[profile litellm-test-failing-credential-process]\n"
-        f"credential_process = {sys.executable} -c \"import sys; sys.exit('credential helper timed out')\"\n"
+        f"credential_process = {shlex.quote(sys.executable)} -c \"import sys; sys.exit('credential helper timed out')\"\n"
     )
     credentials: Final = tmp_path / "aws-credentials"
     credentials.write_text("")
@@ -243,7 +417,13 @@ def _no_aws_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
             "aws_role_name needs one of these to assume the role from",
         ),
     ),
-    ids=("none", "unknown-profile", "access-key-without-secret", "sso-never-logged-in", "role-without-base-credentials"),
+    ids=(
+        "none",
+        "unknown-profile",
+        "access-key-without-secret",
+        "sso-never-logged-in",
+        "role-without-base-credentials",
+    ),
 )
 @pytest.mark.parametrize(
     "model_to_use",
@@ -276,6 +456,35 @@ async def test_count_without_usable_aws_credentials_is_a_401_rejected_before_cal
     ), result.error_message
     assert fix in (result.error_message or ""), result.error_message
     assert bedrock.posted_hosts() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_aws_credentials")
+@pytest.mark.parametrize(
+    "model_to_use",
+    ("global.anthropic.claude-sonnet-5-5", "bedrock_mantle/anthropic.claude-opus-5-5"),
+    ids=("runtime", "mantle"),
+)
+async def test_count_without_usable_aws_credentials_warns_on_stderr_as_an_operator_fault(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    model_to_use: str,
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 1353}), mantle=(200, {"input_tokens": 1336}))
+
+    with caplog.at_level(logging.WARNING):
+        result: Final = await _counter(bedrock).count_tokens(
+            model_to_use=model_to_use,
+            messages=MESSAGES,
+            contents=None,
+            deployment={"litellm_params": {"aws_region_name": "us-east-1"}},
+            request_model="claude-sonnet-5-5",
+        )
+
+    assert result is not None and (result.status_code, result.rejected_before_provider_call) == (401, True)
+    warnings: Final = _count_failure_warnings(caplog)
+    assert [(record.name, record.levelno) for record in warnings] == [("LiteLLM", logging.WARNING)]
+    assert _default_handler_stream(warnings[0], capsys) == "stderr"
 
 
 @pytest.mark.asyncio
@@ -539,7 +748,10 @@ def _invoke_body(request: httpx.Request) -> dict[str, JsonValue]:
         {
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {"name": "city", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+                "json_schema": {
+                    "name": "city",
+                    "schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
             }
         },
         {"reasoning_effort": "low"},
@@ -665,7 +877,6 @@ async def test_claude_count_rejects_a_lone_responses_tool_without_calling_bedroc
     assert result is not None
     assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
     assert bedrock.posted_hosts() == ()
-
 
 
 def _deployment(model: str) -> dict[str, JsonValue]:
@@ -810,6 +1021,7 @@ async def test_claude_count_sends_a_chat_tool_call_turn_sent_without_a_content_k
     assert result is not None
     assert (result.error, result.total_tokens) == (False, 412)
     assert bedrock.posted_hosts() == (RUNTIME_HOST,)
+
 
 _CLAUDE_REPLY: Final = {
     "id": "msg_1",
@@ -1312,11 +1524,13 @@ async def test_claude_converse_count_sends_system_messages_where_converse_infere
     converse_sent, counted = await _converse_sent_and_counted(messages, [])
 
     assert counted == converse_sent
-    assert "Be brief." in (text for _, text in converse_sent)
+    assert "Be brief." in (text.strip() for _, text in converse_sent)
 
 
 @pytest.mark.asyncio
-async def test_claude_converse_count_keeps_tool_history_when_neutralizing_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_claude_converse_count_keeps_tool_history_when_neutralizing_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(litellm, "modify_params", True)
     monkeypatch.setattr(litellm, "bedrock_neutralize_orphaned_tool_blocks", False)
 
@@ -1357,6 +1571,71 @@ async def test_claude_converse_count_decides_the_response_format_tool_by_the_dep
     )
 
     assert counted == converse_sent
+
+
+@pytest.mark.asyncio
+async def test_claude_converse_count_preserves_search_results_without_tools() -> None:
+    messages: Final[list[dict[str, JsonValue]]] = [
+        {"role": "user", "content": "What is XX?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "tooluse_1",
+                    "type": "function",
+                    "function": {"name": "RAGRequest", "arguments": '{"query": "What is XX?"}'},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "tooluse_1",
+            "content": "XX makes calls to Bedrock via LiteLLM.",
+            "search_results": [
+                {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [{"text": "XX makes calls to Bedrock via LiteLLM."}],
+                    "citations": {"enabled": True},
+                }
+            ],
+        },
+    ]
+
+    inference_body, counted_body = await _converse_inference_and_count_bodies(
+        messages,
+        [],
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        counted_model="anthropic.claude-sonnet-4-5-20250929-v1:0",
+    )
+
+    assert "toolConfig" not in inference_body
+    assert inference_body["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [{"text": "XX makes calls to Bedrock via LiteLLM."}],
+                    "citations": {"enabled": True},
+                }
+            }
+        ],
+    }
+    assert counted_body["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "type": "search_result",
+                "source": "https://www.xx.com/about",
+                "title": "About XX",
+                "content": [{"type": "text", "text": "XX makes calls to Bedrock via LiteLLM."}],
+                "citations": {"enabled": True},
+            }
+        ],
+    }
 
 
 @pytest.mark.asyncio
@@ -1612,7 +1891,9 @@ async def test_claude_converse_count_of_a_message_without_a_role_answers_bedrock
         model_to_use="us.anthropic.claude-haiku-5-5",
         messages=[{"content": "What is 2+2?"}],
         contents=None,
-        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": "bedrock/us.anthropic.claude-haiku-5-5"}},
+        deployment={
+            "litellm_params": {**DEPLOYMENT["litellm_params"], "model": "bedrock/us.anthropic.claude-haiku-5-5"}
+        },
         request_model="claude-haiku-5-5",
         messages_format="openai",
     )
@@ -1686,6 +1967,9 @@ async def test_claude_chat_tool_use_counted_on_mantle_metadata_route_is_translat
     ("model", "host", "tokenizer", "expected_tokens"),
     (
         ("bedrock_mantle/anthropic.claude-opus-5-5", MANTLE_HOST, "bedrock_mantle_api", 271),
+        ("mantle/anthropic.claude-opus-5-5", MANTLE_HOST, "bedrock_mantle_api", 271),
+        ("bedrock/mantle/anthropic.claude-opus-5-5", MANTLE_HOST, "bedrock_mantle_api", 271),
+        ("bedrock/mantle/openai.gpt-oss-120b", RUNTIME_HOST, "bedrock_api", 193),
         ("bedrock/anthropic.claude-3-haiku-20240307-v1:0", RUNTIME_HOST, "bedrock_api", 193),
     ),
 )
@@ -1707,7 +1991,140 @@ async def test_qualified_counting_model_uses_its_endpoint_without_a_failed_probe
     assert result.tokenizer_type == tokenizer
     assert bedrock.posted_hosts() == (host,)
     if host == MANTLE_HOST:
-        assert _JSON_BODY.validate_json(bedrock.requests[0].content)["model"] == model.split("/", 1)[1]
+        assert _JSON_BODY.validate_json(bedrock.requests[0].content)["model"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_param", ("api_base", "aws_bedrock_runtime_endpoint"))
+async def test_mantle_route_counts_once_on_the_mantle_count_path_when_its_deployment_sets_an_endpoint(
+    endpoint_param: str,
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="mantle/anthropic.claude-opus-5-5",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock/mantle/anthropic.claude-opus-5-5",
+                endpoint_param: f"https://{PRIVATE_MANTLE_HOST}",
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 271, "bedrock_mantle_api")
+    assert tuple(request.url.path for request in bedrock.requests) == ("/anthropic/v1/messages/count_tokens",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_to_use", "expected_hosts"),
+    (
+        ("us.anthropic.claude-opus-5-5", (PRIVATE_RUNTIME_HOST, MANTLE_HOST)),
+        ("bedrock_mantle/anthropic.claude-opus-5-5", (MANTLE_HOST,)),
+        ("bedrock/mantle/anthropic.claude-opus-5-5", (MANTLE_HOST,)),
+    ),
+    ids=("runtime-retry", "cost-map-mantle-count-model", "configured-mantle-count-model"),
+)
+async def test_runtime_deployments_endpoint_never_receives_a_mantle_count(
+    model_to_use: str, expected_hosts: tuple[str, ...]
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(400, UNSUPPORTED), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock/us.anthropic.claude-opus-5-5",
+                "api_base": f"https://{PRIVATE_RUNTIME_HOST}",
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 271)
+    assert bedrock.posted_hosts() == expected_hosts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_param", ("api_base", "aws_bedrock_runtime_endpoint"))
+async def test_mantle_deployments_runtime_count_model_counts_on_bedrock_runtime_not_its_mantle_endpoint(
+    endpoint_param: str,
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="bedrock/anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock/mantle/anthropic.claude-haiku-4-5",
+                endpoint_param: f"https://{PRIVATE_MANTLE_HOST}",
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 193, "bedrock_api")
+    assert bedrock.posted_hosts() == (RUNTIME_HOST,)
+
+
+@pytest.mark.asyncio
+async def test_mantle_deployments_runtime_count_model_counts_on_the_runtime_endpoint_it_sets_beside_api_base() -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="bedrock/anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock/mantle/anthropic.claude-haiku-4-5",
+                "api_base": f"https://{PRIVATE_MANTLE_HOST}",
+                "aws_bedrock_runtime_endpoint": f"https://{PRIVATE_RUNTIME_HOST}",
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 193, "bedrock_api")
+    assert bedrock.posted_hosts() == (PRIVATE_RUNTIME_HOST,)
+
+
+@pytest.mark.asyncio
+async def test_non_claude_mantle_deployment_keeps_its_runtime_count_on_its_own_endpoint() -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="bedrock/mantle/openai.gpt-oss-120b",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock/mantle/openai.gpt-oss-120b",
+                "api_base": f"https://{PRIVATE_MANTLE_HOST}",
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 193, "bedrock_api")
+    assert bedrock.posted_hosts() == (PRIVATE_MANTLE_HOST,)
 
 
 @pytest.mark.asyncio
@@ -1726,3 +2143,69 @@ async def test_explicit_mantle_failure_does_not_probe_runtime() -> None:
     assert result.status_code == 404
     assert result.tokenizer_type == "bedrock_mantle_api"
     assert bedrock.posted_hosts() == (MANTLE_HOST,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_to_use", ("anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5"))
+@pytest.mark.parametrize(
+    ("deployment_params", "expected_host"),
+    (
+        ({"model": "bedrock_mantle/anthropic.claude-opus-5-5"}, MANTLE_HOST),
+        (
+            {"model": "bedrock_mantle/anthropic.claude-opus-5-5", "api_base": f"https://{PRIVATE_MANTLE_HOST}/v1"},
+            PRIVATE_MANTLE_HOST,
+        ),
+        ({"model": "anthropic.claude-opus-5-5", "custom_llm_provider": "bedrock_mantle"}, MANTLE_HOST),
+    ),
+    ids=("bedrock-mantle-model", "private-api-base", "custom-llm-provider"),
+)
+async def test_bedrock_mantle_deployment_counts_claude_once_on_its_mantle_endpoint(
+    model_to_use: str, deployment_params: Mapping[str, str], expected_host: str
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], **deployment_params}},
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 271, "bedrock_mantle_api")
+    assert tuple((request.url.host, request.url.path) for request in bedrock.requests) == (
+        (expected_host, "/anthropic/v1/messages/count_tokens"),
+    )
+    assert _JSON_BODY.validate_json(bedrock.requests[0].content)["model"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runtime_endpoint", "expected_host"),
+    ((None, RUNTIME_HOST), (f"https://{PRIVATE_RUNTIME_HOST}", PRIVATE_RUNTIME_HOST)),
+    ids=("default-runtime-host", "configured-runtime-endpoint"),
+)
+async def test_bedrock_mantle_deployments_runtime_count_model_never_counts_on_its_mantle_api_base(
+    runtime_endpoint: str | None, expected_host: str
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="bedrock/anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
+                "api_base": f"https://{PRIVATE_MANTLE_HOST}/v1",
+                **({} if runtime_endpoint is None else {"aws_bedrock_runtime_endpoint": runtime_endpoint}),
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 193, "bedrock_api")
+    assert bedrock.posted_hosts() == (expected_host,)

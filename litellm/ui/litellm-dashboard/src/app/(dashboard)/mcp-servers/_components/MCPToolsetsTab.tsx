@@ -2,10 +2,12 @@ import React, { useState } from "react";
 import type { TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
-import { SortingState } from "@tanstack/react-table";
 import { Inbox, Plus, X } from "lucide-react";
 import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
+import { useMyPermissions } from "@/app/(dashboard)/hooks/roles/useMyPermissions";
+import { mcpPageAccess } from "./mcpAccess";
 import { useQueryClient } from "@tanstack/react-query";
 import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
 import {
@@ -13,7 +15,7 @@ import {
   type MCPServerToolEntry,
   type MCPServerToolsState,
 } from "@/app/(dashboard)/hooks/mcpServers/useMCPServerTools";
-import { DataTable } from "@/components/shared/DataTable";
+import { DataTable, useUrlTableState, type UrlTableStateOptions } from "@/components/shared/DataTable";
 import { createMCPToolset, updateMCPToolset, deleteMCPToolset, getGatewayBaseUrl } from "@/components/networking";
 import { MCPServer, MCPToolset, MCPToolsetTool } from "@/components/mcp_tools/types";
 import { FieldGroup } from "@/components/ui/field";
@@ -25,6 +27,7 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
+import { hasPermission } from "@/utils/permissions";
 import { displayToolName, getMCPToolsetTableColumns } from "./MCPToolsetTableColumns";
 import {
   deselectTools,
@@ -37,6 +40,14 @@ import {
   type SelectionState,
 } from "./toolsetSelection";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+
+const TOOLSET_TABLE_STATE: UrlTableStateOptions<never> = {
+  sortFields: ["toolset_name", "created_at"],
+  defaultSort: { id: "created_at", desc: true },
+  defaultPageSize: 25,
+  filterColumns: [],
+  keyPrefix: "toolset_",
+};
 
 interface MCPToolsetsTabProps {
   accessToken: string | null;
@@ -277,7 +288,8 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToo
     () => serversToFetch(open, searching, serverIds, expandedServerIds),
     [open, searching, serverIds, expandedServerIds],
   );
-  const toolsByServer = useMCPServerTools(serverIds, fetchServerIds);
+  const { permissions } = useMyPermissions();
+  const toolsByServer = useMCPServerTools(serverIds, fetchServerIds, hasPermission(permissions, "mcp.server.read"));
   const serverPrefixById = React.useMemo(
     () => new Map(mcpServers.map((s) => [s.server_id, s.alias || s.server_name || s.server_id])),
     [mcpServers],
@@ -581,6 +593,7 @@ function ToolsetUsageGuide() {
 
 export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
   const { data: toolsets = [], isLoading } = useMCPToolsets();
   const { data: mcpServers = [] } = useMCPServers();
@@ -589,7 +602,8 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const isAdmin = userRole === "Admin" || userRole === "proxy_admin";
+  const { permissions } = useMyPermissions();
+  const canWrite = !controlPlane && mcpPageAccess(userRole, permissions).canWriteToolsets;
 
   const handleCreate = async (name: string, description: string | undefined, tools: MCPToolsetTool[]) => {
     if (!accessToken) return;
@@ -623,17 +637,17 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
     () => new Map(mcpServers.map((s) => [s.server_id, s.alias || s.server_name || s.server_id])),
     [mcpServers],
   );
-  const [sorting, setSorting] = useState<SortingState>([]);
+  const { sorting, onSortingChange, pagination, onPaginationChange } = useUrlTableState(TOOLSET_TABLE_STATE);
   const columns = React.useMemo(() => {
     const deps = {
-      isAdmin,
+      isAdmin: canWrite,
       serverPrefixById,
       onEditClick: setEditToolset,
       onDeleteClick: setDeleteId,
       t,
     };
     return getMCPToolsetTableColumns(deps);
-  }, [isAdmin, serverPrefixById, t]);
+  }, [canWrite, serverPrefixById, t]);
 
   return (
     <div className="mt-4">
@@ -642,7 +656,7 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
           <h3 className="text-lg font-medium text-foreground">{t("mcpServers.toolsetsTab.header.title")}</h3>
           <p className="text-muted-foreground text-sm">{t("mcpServers.toolsetsTab.header.description")}</p>
         </div>
-        {isAdmin && (
+        {canWrite && (
           <Button onClick={() => setCreateOpen(true)}>
             <Plus />
             {t("mcpServers.toolsetsTab.header.newToolset")}
@@ -659,7 +673,9 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
         getRowId={(toolset, index) => toolset.toolset_id || String(index)}
         sortingMode="client"
         sorting={sorting}
-        onSortingChange={setSorting}
+        onSortingChange={onSortingChange}
+        pagination={pagination}
+        onPaginationChange={onPaginationChange}
         isLoading={isLoading}
         loadingMessage={t("mcpServers.toolsetsTab.loading")}
         noDataMessage={<ToolsetsEmptyState />}

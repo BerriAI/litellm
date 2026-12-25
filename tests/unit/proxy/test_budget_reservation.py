@@ -4,7 +4,9 @@ from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from starlette.requests import Request
 
+from litellm.proxy.auth.user_api_key_auth import _reserve_budget_after_common_checks, reserve_chat_turn_budget
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
@@ -15,6 +17,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.reset_budget_job import _model_access_group_counter_key
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.budget_reservation import (
     _get_model_access_group_budget_counters,
     estimate_request_max_cost,
@@ -73,6 +76,44 @@ def test_should_not_serialize_budget_reservation_on_user_api_key_auth():
     assert "budget_reservation" not in auth.model_dump()
     assert "budget_reservation" not in auth.model_dump(exclude_none=True)
     assert "budget_reservation" not in auth.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_deferred_chat_reserves_key_team_and_header_tag_budgets(
+    spend_counter_state, native_budgets_on, monkeypatch
+):
+    import litellm.proxy.proxy_server as proxy
+
+    _, cache = spend_counter_state
+    store = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(proxy, "spend_counter_store", store)
+    install_native_owner(store)
+    logging = ProxyLogging(user_api_key_cache=cache)
+    tags = ("key-tag", "team-tag", "header-tag")
+    for tag in tags:
+        await cache.async_set_cache(
+            key=AuthObject.tag(tag),
+            value=LiteLLM_TagTable(
+                tag_name=tag, spend=0, litellm_budget_table=LiteLLM_BudgetTable(max_budget=1)
+            ).model_dump(),
+        )
+    route = "/v1/litellm-chat/vercel-ai/chat"
+    request = Request(
+        {"type": "http", "method": "POST", "path": route, "headers": [(b"x-litellm-tags", b"header-tag")]}
+    )
+    auth = UserAPIKeyAuth(metadata={"tags": ["key-tag"]}, team_metadata={"tags": ["team-tag"]})
+    auth_body = {"model": "gpt-4o-mini"}
+    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(request, auth_body, auth)
+    LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(auth_body, auth)
+    await _reserve_budget_after_common_checks(
+        auth, auth_body, route, None, None, None, object(), cache, logging, False, {}, request=request
+    )
+    assert auth.budget_reservation is None
+    await reserve_chat_turn_budget(request, auth, _request_body(), None)
+    assert request.state.budget_reservation is auth.budget_reservation
+    assert {entry["counter_key"] for entry in auth.budget_reservation["entries"]} == {
+        f"spend:tag:{tag}" for tag in tags
+    }
 
 
 @pytest.mark.asyncio
@@ -199,19 +240,12 @@ def test_tiered_reservation_is_all_or_nothing_with_output_tier_from_input_length
             "litellm.proxy.spend_tracking.budget_reservation._get_model_cost_info",
             return_value={"tiered_pricing": tiered_pricing, "max_output_tokens": 200000},
         ),
-        patch(
-            "litellm.proxy.spend_tracking.budget_reservation._estimate_input_tokens",
-            return_value=input_tokens,
-        ),
-        patch(
-            "litellm.proxy.spend_tracking.budget_reservation._estimate_output_tokens",
-            return_value=output_tokens,
-        ),
     ):
         estimated = estimate_request_max_cost(
-            request_body=_request_body(),
+            request_body={**_request_body(), "max_tokens": output_tokens},
             route="/chat/completions",
             llm_router=None,
+            input_token_counts={"gpt-4o-mini": input_tokens},
         )
 
     expected = (input_tokens * 4e-06) + (output_tokens * 8e-06)
@@ -244,19 +278,12 @@ def test_tiered_reservation_uses_higher_reasoning_output_rate():
             "litellm.proxy.spend_tracking.budget_reservation._get_model_cost_info",
             return_value={"tiered_pricing": tiered_pricing, "max_output_tokens": 200000},
         ),
-        patch(
-            "litellm.proxy.spend_tracking.budget_reservation._estimate_input_tokens",
-            return_value=input_tokens,
-        ),
-        patch(
-            "litellm.proxy.spend_tracking.budget_reservation._estimate_output_tokens",
-            return_value=output_tokens,
-        ),
     ):
         estimated = estimate_request_max_cost(
-            request_body=_request_body(),
+            request_body={**_request_body(), "max_tokens": output_tokens},
             route="/chat/completions",
             llm_router=None,
+            input_token_counts={"gpt-4o-mini": input_tokens},
         )
 
     expected = (input_tokens * 1e-06) + (output_tokens * 4e-06)
@@ -283,19 +310,12 @@ def test_flat_reservation_uses_higher_reasoning_output_rate():
                 "max_output_tokens": 200000,
             },
         ),
-        patch(
-            "litellm.proxy.spend_tracking.budget_reservation._estimate_input_tokens",
-            return_value=input_tokens,
-        ),
-        patch(
-            "litellm.proxy.spend_tracking.budget_reservation._estimate_output_tokens",
-            return_value=output_tokens,
-        ),
     ):
         estimated = estimate_request_max_cost(
-            request_body=_request_body(),
+            request_body={**_request_body(), "max_tokens": output_tokens},
             route="/chat/completions",
             llm_router=None,
+            input_token_counts={"gpt-4o-mini": input_tokens},
         )
 
     expected = (input_tokens * 1e-06) + (output_tokens * 4e-06)
@@ -323,19 +343,12 @@ def test_reservation_uses_most_expensive_deployment_in_group():
             "litellm.proxy.spend_tracking.budget_reservation._get_deployment_tiered_pricing_tables",
             return_value=[cheap, expensive],
         ),
-        patch(
-            "litellm.proxy.spend_tracking.budget_reservation._estimate_input_tokens",
-            return_value=input_tokens,
-        ),
-        patch(
-            "litellm.proxy.spend_tracking.budget_reservation._estimate_output_tokens",
-            return_value=output_tokens,
-        ),
     ):
         estimated = estimate_request_max_cost(
-            request_body=_request_body(),
+            request_body={**_request_body(), "max_tokens": output_tokens},
             route="/chat/completions",
             llm_router=None,
+            input_token_counts={"gpt-4o-mini": input_tokens},
         )
 
     expected_expensive = (input_tokens * 5e-06) + (output_tokens * 1e-05)
@@ -445,7 +458,9 @@ async def _model_access_group_counters(stores: RustAuthStores, matched, **max_bu
 
 
 @pytest.mark.asyncio
-async def test_model_access_group_with_a_budget_reserves_against_the_reset_jobs_counter_key(rust_auth_stores: RustAuthStores):
+async def test_model_access_group_with_a_budget_reserves_against_the_reset_jobs_counter_key(
+    rust_auth_stores: RustAuthStores,
+):
     counters = await _model_access_group_counters(rust_auth_stores, ["premium"], premium=25.0)
 
     assert len(counters) == 1

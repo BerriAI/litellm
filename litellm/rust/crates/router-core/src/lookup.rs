@@ -7,13 +7,15 @@
 //! a [`Row::Raw`] is handed back for the host to index its list by, which raises exactly where the
 //! Python router's own read raised (an index a caller wrote junk into).
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use litellm_python_compat::truthy::json_truthy as truthy;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    host_index::{HostIndexes, python_str},
+    host_index::{HostIndexes, id_text},
     registry::{Deployment, Registry},
 };
 
@@ -194,6 +196,19 @@ impl<'a> Lookup<'a> {
     /// `_core_get_all_deployments`: the team's deployments under public name `model_name`, else
     /// the group's, else (for a team) every deployment the name includes; each under `rename`.
     pub fn all(&self, model_name: &str, team_id: Option<&str>, rename: Option<&str>) -> Vec<Row> {
+        self.all_among(model_name, team_id, rename, || {
+            (0..self.deployments.len()).collect()
+        })
+    }
+
+    /// [`Self::all`], looking for a name the indexes do not hold among `unindexed`'s positions.
+    fn all_among(
+        &self,
+        model_name: &str,
+        team_id: Option<&str>,
+        rename: Option<&str>,
+        unindexed: impl FnOnce() -> Vec<usize>,
+    ) -> Vec<Row> {
         let rows = |positions: Vec<usize>| -> Vec<Row> {
             positions
                 .into_iter()
@@ -218,16 +233,57 @@ impl<'a> Lookup<'a> {
                 Err(raw) => return vec![raw],
             }
         }
-        if let Some(held) = self.host.named(model_name) {
+        if let Some(held) = self.host.name_entry(model_name) {
             return match self.positions(held) {
                 Ok(positions) => rows(positions),
                 Err(raw) => vec![raw],
             };
         }
         if team_id.is_some() {
-            return rows((0..self.deployments.len()).collect());
+            return rows(unindexed());
         }
         Vec::new()
+    }
+
+    /// The positions of the deployments listed under `name`, reading every deployment only the
+    /// first time one whole listing asks.
+    fn positions_named(
+        &self,
+        by_name: &OnceCell<HashMap<&'a str, Vec<usize>>>,
+        aliases: &'a [AliasItem],
+        name: &str,
+    ) -> Vec<usize> {
+        by_name
+            .get_or_init(|| self.positions_by_name(aliases))
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Each alias target to the positions listed under it (a deployment's own name, or its
+    /// team's public one), so listing many unindexed targets reads the deployments once.
+    fn positions_by_name(&self, aliases: &'a [AliasItem]) -> HashMap<&'a str, Vec<usize>> {
+        let mut by_name: HashMap<&'a str, Vec<usize>> = aliases
+            .iter()
+            .map(|alias| (alias.target.as_str(), Vec::new()))
+            .collect();
+        for (position, deployment) in self.deployments.iter().enumerate() {
+            let name = deployment.model_name.as_str();
+            if let Some(positions) = by_name.get_mut(name) {
+                positions.push(position);
+            }
+            if let Some(positions) = deployment
+                .model_info
+                .raw
+                .get("team_public_model_name")
+                .and_then(Value::as_str)
+                .filter(|public| *public != name)
+                .and_then(|public| by_name.get_mut(public))
+            {
+                positions.push(position);
+            }
+        }
+        by_name
     }
 
     /// `_team_deployments_across_teams`: every team's deployments under public name `model`, and
@@ -286,7 +342,7 @@ impl<'a> Lookup<'a> {
                 && !(exclude_team_models && view.info.get("team_id").is_some_and(truthy))
         };
         if let Some(name) = model_name {
-            let Some(held) = self.host.named(name) else {
+            let Some(held) = self.host.name_entry(name) else {
                 return Ok(Vec::new());
             };
             return Ok(self
@@ -294,7 +350,7 @@ impl<'a> Lookup<'a> {
                 .into_iter()
                 .map(|position| self.view(position))
                 .filter(kept)
-                .map(|view| python_str(&view.info["id"]))
+                .map(|view| id_text(&view.info["id"]))
                 .collect());
         }
         let mut ids = Vec::new();
@@ -320,6 +376,7 @@ impl<'a> Lookup<'a> {
     ) -> Vec<Row> {
         let only = scope.only.as_deref();
         let mut rows = Vec::new();
+        let by_name: OnceCell<HashMap<&str, Vec<usize>>> = OnceCell::new();
         if let Some(name) = model_name
             && only.is_none()
         {
@@ -344,7 +401,12 @@ impl<'a> Lookup<'a> {
                         other => other,
                     }))
                 }
-                None => rows.extend(self.all(&alias.target, None, Some(&alias.alias))),
+                None => rows.extend(self.all_among(
+                    &alias.target,
+                    team_id,
+                    Some(&alias.alias),
+                    || self.positions_named(&by_name, aliases, &alias.target),
+                )),
             }
         }
         match (model_name, only) {
@@ -365,6 +427,9 @@ impl<'a> Lookup<'a> {
         }
         if let Some(name) = model_name
             && rows.is_empty()
+            && !aliases
+                .iter()
+                .any(|alias| !self.all(&alias.target, None, None).is_empty())
         {
             rows.extend(self.wildcard(name, team_id, &scope.wildcard));
         }
@@ -407,9 +472,10 @@ impl<'a> Lookup<'a> {
         rows
     }
 
-    /// `_get_wildcard_deployments`: the global router's routes for the requests, then the team's.
+    /// `_get_wildcard_deployments`: the global router's routes for the requests the team may
+    /// use (every route without a team), then the team's own.
     fn wildcard(&self, name: &str, team_id: Option<&str>, requests: &[String]) -> Vec<Row> {
-        let route = |router: &crate::host_index::PatternRouter| -> Vec<Value> {
+        let route = |router: &crate::host_index::PatternRouter| -> Vec<Row> {
             requests
                 .iter()
                 .find_map(|request| {
@@ -418,20 +484,24 @@ impl<'a> Lookup<'a> {
                         .filter(|routed| !routed.is_empty())
                 })
                 .unwrap_or_default()
+                .into_iter()
+                .map(|entry| Row::Pattern {
+                    entry,
+                    name: name.to_owned(),
+                })
+                .collect()
         };
-        let mut routed = route(&self.host.patterns);
-        if let Some(team) = team_id
-            && let Some((_, router)) = self.host.team_patterns.iter().find(|(t, _)| t == team)
-        {
-            routed.extend(route(router));
-        }
-        routed
-            .into_iter()
-            .map(|entry| Row::Pattern {
-                entry,
-                name: name.to_owned(),
-            })
-            .collect()
+        let global = route(&self.host.patterns).into_iter().filter(|row| {
+            team_id.is_none()
+                || self
+                    .row_view(row)
+                    .is_some_and(|view| usable_by_team(&view, team_id))
+        });
+        let team_owned = team_id
+            .and_then(|team| self.host.team_patterns.iter().find(|(t, _)| t == team))
+            .map(|(_, router)| route(router))
+            .unwrap_or_default();
+        global.chain(team_owned).collect()
     }
 
     pub fn has_team_wildcards(&self, team_id: &str) -> bool {
@@ -448,7 +518,7 @@ impl<'a> Lookup<'a> {
             .route(name, None)
             .unwrap_or_default()
             .iter()
-            .filter_map(|entry| entry.get("model_info")?.get("id").map(python_str))
+            .filter_map(|entry| entry.get("model_info")?.get("id").map(id_text))
             .filter_map(|id| self.deployments.iter().find(|d| d.id == id).cloned())
             .collect()
     }
@@ -474,7 +544,7 @@ impl<'a> Lookup<'a> {
                             .get("team_public_model_name")
                             .filter(|public| truthy(public))
                     {
-                        names.push(python_str(public));
+                        names.push(id_text(public));
                     }
                 }
                 None => names.push(view.name.to_owned()),
@@ -502,7 +572,7 @@ impl<'a> Lookup<'a> {
             }
             // `access_groups or []`, iterated: a list's items, a string's characters.
             let declared: Vec<String> = match view.info.get("access_groups") {
-                Some(Value::Array(items)) => items.iter().map(python_str).collect(),
+                Some(Value::Array(items)) => items.iter().map(id_text).collect(),
                 Some(Value::String(text)) => text.chars().map(String::from).collect(),
                 _ => continue,
             };
@@ -574,7 +644,11 @@ impl<'a> Lookup<'a> {
         team_id: Option<&str>,
     ) -> Result<Option<usize>, Row> {
         // `.get(name) or ()`: nothing held, or a falsy value, reads no position.
-        let Some(held) = self.host.named(model_group).filter(|held| truthy(held)) else {
+        let Some(held) = self
+            .host
+            .name_entry(model_group)
+            .filter(|held| truthy(held))
+        else {
             return Ok(None);
         };
         let Value::Array(items) = held else {
@@ -650,7 +724,7 @@ impl<'a> Lookup<'a> {
                 _ => self.row_view(row).expect("a readable row"),
             };
             if let Some(id) = view.info.get("id").filter(|id| !id.is_null()) {
-                let id = python_str(id);
+                let id = id_text(id);
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -736,20 +810,18 @@ impl<'a> Lookup<'a> {
 /// `_core_should_include_deployment`: the team's deployment under its public name, or a
 /// deployment of the group the team may use.
 fn should_include(model_name: &str, view: &View<'_>, team_id: Option<&str>) -> bool {
-    let team_value = team_id.map(|team| Value::String(team.to_owned()));
     let model_team = view.info.get("team_id");
-    if let Some(team) = &team_value
-        && model_team == Some(team)
-        && view.info.get("team_public_model_name") == Some(&Value::String(model_name.to_owned()))
-    {
-        return true;
-    }
+    let owned_by_caller =
+        team_id.is_some_and(|team| model_team.and_then(Value::as_str) == Some(team));
     if view.name == model_name {
-        return team_value.is_none()
-            || model_team.is_none_or(Value::is_null)
-            || model_team == team_value.as_ref();
+        return team_id.is_none() || owned_by_caller || model_team.is_none_or(Value::is_null);
     }
-    false
+    owned_by_caller
+        && view
+            .info
+            .get("team_public_model_name")
+            .and_then(Value::as_str)
+            == Some(model_name)
 }
 
 /// `deployment_usable_by_team`: a deployment no team owns, or one the team owns.
@@ -767,6 +839,9 @@ fn empty() -> &'static Map<String, Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use rstest::{fixture, rstest};
     use serde_json::json;
 
     use super::*;
@@ -831,6 +906,39 @@ mod tests {
     }
 
     #[test]
+    fn a_team_scan_of_an_unindexed_name_keeps_shared_deployments_and_the_teams_own() {
+        let registry = registry(json!([
+            entry("gpt", "a", json!({})),
+            entry(
+                "team-gpt",
+                "t",
+                json!({"team_id": "T", "team_public_model_name": "gpt"})
+            ),
+            entry("gpt", "b", json!({"team_id": "U"})),
+            entry("gpt", "c", json!({"team_id": null})),
+        ]));
+        let changes = crate::registry::ChangeSet {
+            host_index: Some(crate::host_index::IndexWrite {
+                model_name: Some(serde_json::Map::new()),
+                team_model: Some(Vec::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let registry = registry.apply(&changes, None).unwrap();
+        let lookup = Lookup::new(&registry);
+        assert_eq!(
+            lookup.all("gpt", Some("T"), None),
+            vec![at(0), at(1), at(3)]
+        );
+        assert_eq!(
+            lookup.all("gpt", Some("U"), None),
+            vec![at(0), at(2), at(3)]
+        );
+        assert_eq!(lookup.all("gpt", Some("V"), None), vec![at(0), at(3)]);
+    }
+
+    #[test]
     fn a_junk_position_is_handed_back_to_raise() {
         let mut registry = registry(json!([entry("gpt", "a", json!({}))]));
         let mut model_name = registry.host_indexes().model_name.clone();
@@ -884,5 +992,134 @@ mod tests {
             lookup.access_groups(None, None, None, &scope).unwrap(),
             vec![("g1".to_owned(), vec!["fast".to_owned(), "gpt".to_owned()])]
         );
+    }
+
+    #[fixture]
+    fn config_wildcards() -> Registry {
+        let wildcard = |id: &str, info: Value| {
+            let mut info = info.as_object().cloned().unwrap_or_default();
+            info.insert("id".to_owned(), json!(id));
+            json!({"model_name": "vendor/*", "litellm_params": {"model": "openai/*"}, "model_info": info})
+        };
+        registry(json!([
+            wildcard(
+                "x",
+                json!({"team_id": "team-x", "access_groups": ["x-tag"]})
+            ),
+            wildcard(
+                "y",
+                json!({"team_id": "team-y", "access_groups": ["y-tag"]})
+            ),
+            wildcard("open", json!({"access_groups": ["open-tag"]})),
+        ]))
+    }
+
+    #[rstest]
+    #[case::owning_team(Some("team-x"), &["x-tag", "open-tag"])]
+    #[case::team_owning_none(Some("team-z"), &["open-tag"])]
+    #[case::no_team(None, &["x-tag", "y-tag", "open-tag"])]
+    fn a_teams_access_groups_read_only_the_config_wildcards_the_team_may_use(
+        config_wildcards: Registry,
+        #[case] team: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let lookup = Lookup::new(&config_wildcards);
+        let scope = ListScope {
+            aliases: Vec::new(),
+            groups: Vec::new(),
+            wildcard: vec!["vendor/m".to_owned()],
+            only: None,
+        };
+        let groups: BTreeSet<String> = lookup
+            .access_groups(Some("vendor/m"), None, team, &scope)
+            .unwrap()
+            .into_iter()
+            .map(|(group, _)| group)
+            .collect();
+        assert_eq!(
+            groups,
+            expected.iter().map(|group| (*group).to_owned()).collect()
+        );
+    }
+
+    fn alias(alias: &str, target: &str) -> AliasItem {
+        AliasItem {
+            alias: alias.to_owned(),
+            target: target.to_owned(),
+        }
+    }
+
+    #[rstest]
+    #[case::a_team_the_target_does_not_serve("openai/my-alias", Some("T"), &[])]
+    #[case::the_team_that_owns_the_target("openai/my-alias", Some("U"), &["u-group"])]
+    #[case::no_team("openai/my-alias", None, &["u-group"])]
+    #[case::an_alias_nothing_serves("openai/dangling", Some("T"), &["wild-group"])]
+    fn an_alias_to_another_teams_model_does_not_list_the_wildcard_its_name_matches(
+        #[case] name: &str,
+        #[case] team_id: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let registry = registry(json!([
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "wild", "access_groups": ["wild-group"]}},
+            entry("tgt", "u", json!({"team_id": "U", "access_groups": ["u-group"]})),
+        ]));
+        let lookup = Lookup::new(&registry);
+        let target = if name == "openai/my-alias" {
+            "tgt"
+        } else {
+            "missing"
+        };
+        let scope = ListScope {
+            aliases: vec![alias(name, target)],
+            wildcard: vec![name.to_owned()],
+            ..Default::default()
+        };
+
+        let groups: Vec<String> = lookup
+            .access_groups(Some(name), None, team_id, &scope)
+            .unwrap()
+            .into_iter()
+            .map(|(group, _)| group)
+            .collect();
+
+        assert_eq!(groups, expected);
+    }
+
+    fn unindexed_alias_registry(aliases: usize) -> (Registry, ListScope) {
+        let entries: Vec<Value> = (0..2000)
+            .map(|i| entry(&format!("m{i}"), &format!("id{i}"), json!({})))
+            .chain([entry(
+                "team-gpt",
+                "own",
+                json!({"team_id": "T", "team_public_model_name": "unindexed0"}),
+            )])
+            .collect();
+        let scope = ListScope {
+            aliases: (0..aliases)
+                .map(|i| alias(&format!("alias{i}"), &format!("unindexed{i}")))
+                .collect(),
+            ..Default::default()
+        };
+        (registry(Value::Array(entries)), scope)
+    }
+
+    #[rstest]
+    fn a_teams_whole_list_finds_its_own_copy_of_an_unindexed_alias_target() {
+        let (registry, scope) = unindexed_alias_registry(3);
+        let lookup = Lookup::new(&registry);
+
+        let rows = lookup.model_list(None, Some("T"), &scope);
+
+        assert_eq!(
+            rows[0],
+            Row::At {
+                position: 2000,
+                name: Some("alias0".to_owned()),
+                group: None
+            }
+        );
+        assert_eq!(rows.len(), 1 + 2001);
+        assert_eq!(lookup.model_list(None, Some("V"), &scope).len(), 2001);
     }
 }

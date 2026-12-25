@@ -25,7 +25,7 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
     release_spend_counter_batch,
     spend_counter_batch_scope,
 )
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.caching.redis_batch import request_redis_batch_scope
 from tests.unit.caching.redis_batch_double import FakeNativePending, FakeNatives, fake_send
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
@@ -583,7 +583,7 @@ async def test_a_failed_post_call_pipeline_invalidates_every_counter_it_carried_
         monkeypatch.setattr(ps, "prisma_client", None)
         reservation = await _held(spend, reserved_cost=0.4, counter_keys=RESERVED_KEYS)
         redis.failing = frozenset({"INCRBYFLOAT"})
-        with pytest.raises(NativeRedisStoreError):
+        with pytest.raises(RedisStoreError):
             await ps.increment_spend_counters(
                 token="hashed",
                 team_id="team",

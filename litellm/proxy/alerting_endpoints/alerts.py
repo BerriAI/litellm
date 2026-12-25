@@ -19,10 +19,15 @@ from litellm.models.performance_alert import (
     AlertMonitoringUpdate,
     AlertThresholdsUpdate,
     ModelDeprecationMonitoringUpdate,
+    PromptCacheMonitoringUpdate,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.deps.repositories import AlertMonitoringRepositoryDep, AlertRepositoryDep
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    PROMPT_CACHE_ALERTS_DISABLED_DETAIL,
+    prompt_cache_alerts_flag_enabled,
+)
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
 router: Final = APIRouter(tags=["alerts"])
@@ -74,18 +79,28 @@ async def update_open_alerts(data: AlertBulkUpdate, user: Auth, repository: Aler
     return AlertBulkResult(updated=await store.set_open_status(data, user.user_id or "proxy-admin"))
 
 
+def _without_experimental(monitoring: AlertMonitoring) -> AlertMonitoring:
+    """The saved prompt cache switch is kept but reads as off while the experimental cost features flag is off."""
+    if prompt_cache_alerts_flag_enabled():
+        return monitoring
+    return monitoring.model_copy(update={"prompt_cache_alerts_enabled": False})
+
+
 @router.get("/alerts/monitoring", response_model=AlertMonitoring, summary="Read alert monitoring settings")
 async def get_monitoring(user: Auth, repository: AlertMonitoringRepositoryDep) -> AlertMonitoring:
     """Read the gateway's opt-out setting and free allowance. Requires a gateway admin or view-only admin."""
     _authorize(user, write=False)
     if repository is None:
         raise HTTPException(status_code=503, detail="Alerts require a database connection")
-    return await repository.monitoring()
+    return _without_experimental(await repository.monitoring())
 
 
 @router.patch("/alerts/monitoring", response_model=AlertMonitoring, summary="Enable or disable alert monitoring")
 async def update_monitoring(
-    data: AlertMonitoringUpdate | ModelDeprecationMonitoringUpdate | AlertThresholdsUpdate,
+    data: AlertMonitoringUpdate
+    | ModelDeprecationMonitoringUpdate
+    | PromptCacheMonitoringUpdate
+    | AlertThresholdsUpdate,
     user: Auth,
     repository: AlertMonitoringRepositoryDep,
 ) -> AlertMonitoring:
@@ -96,12 +111,16 @@ async def update_monitoring(
     if isinstance(data, AlertThresholdsUpdate):
         if (await repository.monitoring()).alert_limit is not None:
             raise HTTPException(status_code=403, detail="Custom alert thresholds require Enterprise")
-        return await repository.set_thresholds(data.thresholds)
+        return _without_experimental(await repository.set_thresholds(data.thresholds))
     if isinstance(data, ModelDeprecationMonitoringUpdate):
-        return await repository.set_model_deprecations_enabled(data.model_deprecations_enabled)
+        return _without_experimental(await repository.set_model_deprecations_enabled(data.model_deprecations_enabled))
+    if isinstance(data, PromptCacheMonitoringUpdate):
+        if not prompt_cache_alerts_flag_enabled():
+            raise HTTPException(status_code=404, detail=PROMPT_CACHE_ALERTS_DISABLED_DETAIL)
+        return await repository.set_prompt_cache_alerts_enabled(data.prompt_cache_alerts_enabled)
     if data.enabled and (await repository.monitoring()).disabled_by_config:
         raise HTTPException(status_code=409, detail="Performance monitoring is disabled in proxy settings")
-    return await repository.set_enabled(data.enabled)
+    return _without_experimental(await repository.set_enabled(data.enabled))
 
 
 @router.get("/alerts/{alert_id}", response_model=AlertView, summary="Read an alert")

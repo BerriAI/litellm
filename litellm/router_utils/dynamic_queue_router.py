@@ -19,7 +19,7 @@ from typing_extensions import Self, assert_never
 
 from litellm.exceptions import ServiceUnavailableError, Timeout
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.total_deadline import TotalDeadline, current_total_deadline
+from litellm.litellm_core_utils.total_deadline import TotalDeadline, async_total_deadline
 from litellm.router_utils.dynamic_queue import (
     Admitted,
     Attempt,
@@ -157,7 +157,7 @@ class RequestQueue:
         self.router = router
         self._priority = priority
         self._request_id = request_id
-        self._deadline: Final[TotalDeadline | None] = current_total_deadline()
+        self._deadline: Final[TotalDeadline | None] = async_total_deadline()
         self._remaining_s = router.queue_timeout_s
         self._waits = 0
         self.coordinated = True
@@ -166,7 +166,7 @@ class RequestQueue:
         self.coordinated = False
 
     def _budget_s(self) -> float:
-        deadline: Final = self._deadline or current_total_deadline()
+        deadline: Final = self._deadline or async_total_deadline()
         left: Final = None if deadline is None else deadline.remaining()
         return self._remaining_s if left is None else min(self._remaining_s, left)
 
