@@ -17089,6 +17089,13 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
             None,
             id="echoed_deployment_api_key_as_a_key_header",
         ),
+        pytest.param(
+            {"model": "openrouter/openai/gpt-6.2-sol", "api_key": "configured-key"},
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}},
+            litellm.AuthenticationError,
+            None,
+            id="provider_account_header_on_a_provider_without_its_own_header_list",
+        ),
     ],
 )
 async def test_router_failure_a_caller_field_cannot_cause_cools_down_the_shared_deployment(
@@ -17152,6 +17159,26 @@ async def test_router_caller_chatgpt_account_header_leaves_the_shared_deployment
         )
         is False
     )
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
+async def test_router_image_deployment_rejecting_its_own_key_cools_down_when_the_caller_sends_other_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _shared_pair_router({"model": "fal_ai/fal-ai/flux/schnell", "api_key": "configured-key"})
+    caller_headers: Final = {"x-trace-id": "trace-caller"}
+
+    with respx.mock:
+        upstream: Final = respx.post("https://fal.run/fal-ai/flux/schnell").mock(
+            return_value=httpx.Response(401, json={"detail": "Invalid key"})
+        )
+        with pytest.raises(litellm.AuthenticationError):
+            await router.aimage_generation(model="shared-model", prompt="a red square", extra_headers=caller_headers)
+
+    assert upstream.called
+    assert caller_headers == {"x-trace-id": "trace-caller"}
+    assert await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")

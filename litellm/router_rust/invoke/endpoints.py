@@ -36,6 +36,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
     without,
 )
@@ -915,6 +916,21 @@ class AttemptCall:
     # `_embedding`'s batch-size refusal, raised by the driver in place of the host call.
     refused: Exception | None = None
     ignored_cache_controls: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        self.kwargs = _with_own_header_dicts(self.kwargs)
+
+
+_HEADER_FIELDS: Final = ("extra_headers", "headers")
+
+
+def _with_own_header_dicts(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """A provider that adds its own credential to the headers it is handed must not write it into the
+    caller's dict: that dict is what the failure accounting reads as the caller's headers."""
+    copies: Final = {
+        field: dict(headers) for field in _HEADER_FIELDS if (headers := as_str_mapping(kwargs.get(field))) is not None
+    }
+    return {**kwargs, **copies} if copies else kwargs
 
 
 def reports_own_success(call: AttemptCall) -> bool:

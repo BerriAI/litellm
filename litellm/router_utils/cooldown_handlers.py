@@ -143,6 +143,7 @@ _CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[str]]] = MappingPr
     }
 )
 _PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(itertools.chain.from_iterable(_CREDENTIAL_HEADERS_BY_PROVIDER.values()))
+_GENERIC_KEY_HEADERS: Final = frozenset({"authorization", "x-api-key", "api-key"})
 _API_KEY_HEADERS: Final = ("x-api-key", "api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
 _HEADERS_ADAPTER: Final = TypeAdapter(Mapping[object, object])
@@ -1047,7 +1048,7 @@ def is_caller_credential_failure(
 
 
 def _caller_credential_headers(call_params: Mapping[str, object], provider: str | None) -> tuple[tuple[str, str], ...]:
-    read_by_provider: Final = _CREDENTIAL_HEADERS_BY_PROVIDER.get(provider or "", _PROVIDER_CREDENTIAL_HEADERS)
+    read_by_provider: Final = _CREDENTIAL_HEADERS_BY_PROVIDER.get(provider or "", _GENERIC_KEY_HEADERS)
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))
         for entry in _provider_specific_entries(call_params.get("provider_specific_header"))
