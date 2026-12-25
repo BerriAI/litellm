@@ -2861,6 +2861,28 @@ def test_client_ids_reach_upstream_unchanged_up_to_64_chars_and_are_shortened_to
     assert _tool_response_ids(messages) == upstream_ids
 
 
+@pytest.mark.parametrize("name_length", [59, 60, 64])
+@pytest.mark.parametrize("calls", [1, 2], ids=["one_call", "two_calls_to_the_function"])
+def test_calls_without_ids_to_a_long_function_name_go_upstream_with_ids_of_at_most_64_chars(
+    name_length: int, calls: int
+) -> None:
+    name: Final = ("look_up_the_weather_forecast_for_the_city_the_user_named_" + "x" * 64)[:name_length]
+    cities: Final = ("Paris", "Rome")[:calls]
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather?"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": name, "args": {"city": city}}} for city in cities]},
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": name, "response": {"city": city}}} for city in cities],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    upstream_ids: Final = tuple(call["id"] for call in _upstream_tool_calls(messages))
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", call_id) for call_id in upstream_ids)
+    assert len(set(upstream_ids)) == calls
+    assert _tool_response_ids(messages) == upstream_ids
+
+
 def test_thought_signed_client_ids_keep_their_signature_when_shortened_or_numbered() -> None:
     signature: Final = "CiQBjz1rX" + "s" * 300
     paris_id: Final = f"call_{'p' * 70}{THOUGHT_SIGNATURE_SEPARATOR}{signature}"
