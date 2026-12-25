@@ -43,6 +43,8 @@ const PAGES_PARAM: &str = "pages";
 const FEATURES_PARAM: &str = "features";
 const LOCALE_PARAM: &str = "locale";
 const QUERY_FIELDS_PARAM: &str = "queryFields";
+const QUERY_FIELDS_FEATURE: &str = "queryFields";
+const PAGE_PRICED_ADD_ON_FEATURES: [&str; 3] = ["ocrHighResolution", "formulas", "styleFont"];
 const OUTPUT_PARAM: &str = "output";
 const EXTRA_BODY_PARAM: &str = "extra_body";
 const STRING_INDEX_TYPE_FIELD: &str = "stringIndexType";
@@ -375,6 +377,7 @@ impl BaseOcrConfig for AzureDocumentIntelligenceOcrConfig {
                 model,
                 response,
                 OcrSettings::default().document_intelligence_dpi,
+                None,
             )
         })
     }
@@ -401,6 +404,7 @@ impl BaseOcrConfig for AzureDocumentIntelligenceOcrConfig {
                 model,
                 decoded.data,
                 context.connection.settings.document_intelligence_dpi,
+                requested_features(context.url).as_deref(),
             )?
         })
     }
@@ -696,10 +700,44 @@ fn build_request(document: OcrDocument) -> Result<DocumentIntelligenceRequest, E
     })
 }
 
+fn requested_features(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()?
+        .query_pairs()
+        .find(|(name, _)| name == FEATURES_PARAM)
+        .map(|(_, features)| features.into_owned())
+}
+
+fn usage_info(pages_processed: i64, features: Option<&str>) -> Result<OcrUsageInfo, Error> {
+    let requested = |name: &str| {
+        features.is_some_and(|features| {
+            features
+                .split(',')
+                .any(|feature| feature.trim().eq_ignore_ascii_case(name))
+        })
+    };
+    let add_ons = PAGE_PRICED_ADD_ON_FEATURES
+        .into_iter()
+        .filter(|name| requested(name))
+        .count();
+    let add_on_pages = i64::try_from(add_ons)
+        .ok()
+        .and_then(|add_ons| pages_processed.checked_mul(add_ons))
+        .ok_or(Error::NumericRange("pages"))?;
+    Ok(OcrUsageInfo {
+        pages_processed: Some(pages_processed),
+        pages_processed_add_on: (add_on_pages > 0).then_some(add_on_pages),
+        pages_processed_query_fields: (pages_processed > 0 && requested(QUERY_FIELDS_FEATURE))
+            .then_some(pages_processed),
+        ..Default::default()
+    })
+}
+
 fn transform_completed_response(
     model: &str,
     response: AzureDocumentIntelligenceOperation,
     dpi: i64,
+    features: Option<&str>,
 ) -> Result<LiteLLMOcrResponse, Error> {
     if response.status != Some(OperationStatus::Succeeded) {
         return Err(Error::OperationStatus(
@@ -744,10 +782,7 @@ fn transform_completed_response(
         content: result.content,
         tables: result.tables,
         key_value_pairs: result.key_value_pairs,
-        usage_info: Some(OcrUsageInfo {
-            pages_processed: Some(pages_processed),
-            ..Default::default()
-        }),
+        usage_info: Some(usage_info(pages_processed, features)?),
         extra_fields: result
             .string_index_type
             .filter(|unit| unit != <&str>::from(StringIndexType::TextElements))

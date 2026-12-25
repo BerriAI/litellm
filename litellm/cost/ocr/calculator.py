@@ -11,13 +11,21 @@ from litellm.cost.shared.model_resolution import deployment_model_info as _deplo
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.types.utils import ModelInfo
 
-OCRPricingField = Literal["ocr_cost_per_page", "ocr_cost_per_credit", "annotation_cost_per_page"]
+OCRPricingField = Literal[
+    "ocr_cost_per_page",
+    "ocr_cost_per_credit",
+    "annotation_cost_per_page",
+    "ocr_add_on_cost_per_page",
+    "ocr_query_fields_cost_per_page",
+]
 
 
 class OCRPricing(TypedDict, total=False):
     ocr_cost_per_page: ReadOnly[float | None]
     ocr_cost_per_credit: ReadOnly[float | None]
     annotation_cost_per_page: ReadOnly[float | None]
+    ocr_add_on_cost_per_page: ReadOnly[float | None]
+    ocr_query_fields_cost_per_page: ReadOnly[float | None]
 
 
 def _first_ocr_price(field: OCRPricingField, *sources: Mapping[str, object] | None) -> float | None:
@@ -32,6 +40,16 @@ def layered_ocr_pricing(*sources: Mapping[str, object] | None) -> OCRPricing:
         ocr_cost_per_page=_first_ocr_price("ocr_cost_per_page", *sources),
         ocr_cost_per_credit=_first_ocr_price("ocr_cost_per_credit", *sources),
         annotation_cost_per_page=_first_ocr_price("annotation_cost_per_page", *sources),
+        ocr_add_on_cost_per_page=_first_ocr_price("ocr_add_on_cost_per_page", *sources),
+        ocr_query_fields_cost_per_page=_first_ocr_price("ocr_query_fields_cost_per_page", *sources),
+    )
+
+
+def _add_on_pages_cost(pricing: OCRPricing, usage_info: OCRUsageInfo) -> float:
+    add_on_rate: Final = pricing.get("ocr_add_on_cost_per_page") or 0.0
+    query_fields_rate: Final = pricing.get("ocr_query_fields_cost_per_page") or 0.0
+    return add_on_rate * (usage_info.pages_processed_add_on or 0) + query_fields_rate * (
+        usage_info.pages_processed_query_fields or 0
     )
 
 
@@ -83,7 +101,7 @@ def ocr_cost(
 
     ocr_pages_cost: Final = (ocr_cost_per_page or 0.0) * (pages_processed or 0)
     annotation_pages_cost: Final = (annotation_rate or 0.0) * annotation_pages
-    return ocr_pages_cost + annotation_pages_cost, 0.0
+    return ocr_pages_cost + annotation_pages_cost + _add_on_pages_cost(pricing, response.usage_info), 0.0
 
 
 _OCR_BATCH_PAGE_RATE_KEYS: Final = ("ocr_cost_per_page_batches", "ocr_cost_per_page")

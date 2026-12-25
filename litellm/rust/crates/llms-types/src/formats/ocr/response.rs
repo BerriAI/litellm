@@ -47,6 +47,12 @@ pub struct OcrUsageInfo {
     pub pages_processed: Option<i64>,
     #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub pages_processed_annotation: Option<i64>,
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages_processed_add_on: Option<i64>,
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages_processed_query_fields: Option<i64>,
     #[serde_as(deserialize_as = "Option<FiniteF64>")]
     pub credits: Option<f64>,
     #[serde_as(deserialize_as = "Option<ValidatedI64>")]

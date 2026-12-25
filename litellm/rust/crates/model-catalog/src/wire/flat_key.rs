@@ -126,6 +126,8 @@ fn meter(base: &str) -> Option<Meter> {
         }
         "ocr_cost_per_credit" => Some(Meter::Feature(Feature::OcrCredit)),
         "ocr_cost_per_page" => Some(Meter::Feature(Feature::OcrPage)),
+        "ocr_add_on_cost_per_page" => Some(Meter::Feature(Feature::OcrAddOnPage)),
+        "ocr_query_fields_cost_per_page" => Some(Meter::Feature(Feature::OcrQueryFieldsPage)),
         "browser_open_cost_per_request" => Some(Meter::Feature(Feature::BrowserOpen)),
         "cost_per_additional_result" => Some(Meter::Feature(Feature::AdditionalResult)),
         _ => None,

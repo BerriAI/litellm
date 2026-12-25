@@ -77,6 +77,10 @@ pub enum Feature {
     GoogleMapsGroundingQuery,
     OcrCredit,
     OcrPage,
+    /// `ocr_add_on_cost_per_page`, Azure Document Intelligence high resolution, formula and font style pages
+    OcrAddOnPage,
+    /// `ocr_query_fields_cost_per_page`, Azure Document Intelligence query fields pages
+    OcrQueryFieldsPage,
     /// `browser_open_cost_per_request`, Groq `browser.open`
     BrowserOpen,
     /// `cost_per_additional_result`, Parallel AI results past the ones the query price includes

@@ -465,6 +465,58 @@ async fn other_azure_query_options_reach_the_analyze_query(#[case] options: Valu
 }
 
 #[rstest]
+#[case::no_features(json!({}), [None, None])]
+#[case::free_features_only(
+    json!({"features": ["languages", "barcodes", "keyValuePairs"]}),
+    [None, None]
+)]
+#[case::every_paid_add_on(
+    json!({
+        "features": ["ocrHighResolution", "formulas", "styleFont", "queryFields"],
+        "queryFields": ["Total"]
+    }),
+    [Some(6), Some(2)]
+)]
+#[case::extra_body_in_any_case(
+    json!({"extra_body": {"features": "STYLEFONT, queryFields", "queryFields": "Total"}}),
+    [Some(2), Some(2)]
+)]
+#[case::query_fields_only(
+    json!({"features": ["queryFields"], "queryFields": ["Total"]}),
+    [None, Some(2)]
+)]
+#[case::dropped_invalid_features(
+    json!({"features": "ocrHighResolution&pages=1", "drop_params": true}),
+    [None, None]
+)]
+#[tokio::test]
+async fn usage_counts_the_pages_each_paid_add_on_bills(
+    #[case] options: Value,
+    #[case] expected: [Option<i64>; 2],
+) {
+    let upstream = upstream([json_response(json!({
+        "status": "succeeded",
+        "analyzeResult": {"pages": [
+            {"pageNumber": 1, "lines": [{"content": "Total: $42.00"}]},
+            {"pageNumber": 2, "lines": [{"content": "E = m c^2"}]}
+        ]}
+    }))])
+    .await;
+
+    let usage = perform(ocr_request(LAYOUT_MODEL, &upstream.uri(), options))
+        .await
+        .unwrap()
+        .usage_info
+        .unwrap();
+
+    assert_eq!(usage.pages_processed, Some(2));
+    assert_eq!(
+        [usage.pages_processed_add_on, usage.pages_processed_query_fields],
+        expected
+    );
+}
+
+#[rstest]
 #[case::top_level(json!({"output": "figures"}), "output")]
 #[case::extra_body(json!({"extra_body": {"output": "pdf"}}), "extra_body.output")]
 #[tokio::test]
