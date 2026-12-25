@@ -733,10 +733,7 @@ class AzureAIStudioConfig(OpenAIConfig):
         chat_has_explicit_entra: bool = False,
     ) -> tuple[str | None, str | None, str]:
         api_base = api_base or get_secret_str("AZURE_AI_API_BASE")
-        skip_ambient_key: Final = (
-            chat_has_explicit_entra and AzureFoundryModelInfo.get_azure_ai_route(model) != "agents"
-        )
-        dynamic_api_key: Final = api_key or (None if skip_ambient_key else get_secret_str("AZURE_AI_API_KEY"))
+        dynamic_api_key: Final = api_key or (None if chat_has_explicit_entra else get_secret_str("AZURE_AI_API_KEY"))
 
         if self._is_azure_openai_model(model=model, api_base=api_base):
             verbose_logger.debug("Model=%s is Azure OpenAI model. Setting custom_llm_provider='azure'.", model)

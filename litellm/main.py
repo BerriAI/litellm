@@ -2234,7 +2234,6 @@ def _complete_azure_ai(
 ) -> _CompletionDispatchResult | AsyncIterator[ModelResponseStream]:
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
-    api_key = ctx.api_key
     client: Final = _dispatch_client_http(ctx)
     custom_llm_provider: Final = ctx.custom_llm_provider
     extra_headers: Final = ctx.extra_headers
@@ -2253,8 +2252,7 @@ def _complete_azure_ai(
     from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
 
     azure_ai_route: Final = AzureFoundryModelInfo.get_azure_ai_route(model)
-    if azure_ai_route == "agents" or not has_explicit_azure_entra_credentials(litellm_params):
-        api_key = AzureFoundryModelInfo.get_api_key(api_key)
+    api_key: Final = AzureFoundryModelInfo.get_api_key(ctx.api_key, litellm_params=litellm_params)
 
     # Check if this is an agents route - model format: azure_ai/agents/<agent_id>
     if azure_ai_route == "agents":

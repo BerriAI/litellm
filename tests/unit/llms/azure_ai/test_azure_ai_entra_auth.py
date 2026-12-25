@@ -663,3 +663,55 @@ def test_azure_ai_rerank_prefers_deployment_entra_over_ambient_azure_ai_api_key(
     request: Final = route.calls.last.request
     assert request.headers["Authorization"] == "Bearer entra-rerank-token"
     assert "api-key" not in request.headers
+
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_a_foundry_agent_on_responses_prefers_its_service_principal_over_an_ambient_azure_ai_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setenv("AZURE_AI_API_KEY", "ambient-foundry-key")
+    project_base: Final = "https://example-resource.services.ai.azure.com/api/projects/example-project"
+    route: Final = respx_mock.post(url__startswith=project_base).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_test",
+                "object": "response",
+                "created_at": 1700000000,
+                "status": "completed",
+                "model": "gpt-4.1",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    with patch(
+        "litellm.llms.azure.common_utils.get_azure_ad_token_from_entra_id"
+    ) as mint:  # test-quality-ok: azure-identity fetches the token over its own transport, so the stub stands in for Entra
+        mint.return_value = lambda: "sp-token"
+        litellm.responses(
+            model="azure_ai/agents/example-agent",
+            input="hi",
+            api_base=project_base,
+            tenant_id="tenant",
+            client_id="client",
+            client_secret="secret",
+        )
+
+    request: Final = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer sp-token"
+    assert "api-key" not in request.headers
+    mint.assert_called_once_with(
+        tenant_id="tenant", client_id="client", client_secret="secret", scope="https://ai.azure.com/.default"
+    )

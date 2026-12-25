@@ -2,6 +2,7 @@ import datetime
 import json
 from collections.abc import Mapping
 from typing import Final
+from unittest.mock import patch
 
 import httpx
 import openai
@@ -297,3 +298,65 @@ async def test_acompletion_stream_keeps_unicode_line_separators_inside_a_delta(r
     chunks: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) async for chunk in response]
 
     assert chunks == [(separated_text, None), (None, "stop")]
+
+
+SERVICE_PRINCIPAL: Final = {"tenant_id": "tenant", "client_id": "client", "client_secret": "secret"}
+
+
+@pytest.fixture
+def _no_ambient_azure_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_var in ("AZURE_AI_API_KEY", "AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_AD_TOKEN"):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(litellm, "api_key", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_ambient_azure_credentials")
+async def test_the_agent_service_principal_wins_over_an_ambient_azure_ai_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AZURE_AI_API_KEY", "ambient-foundry-key")
+    router: Final = _assistants_api("thread_new", "42")
+
+    with (
+        patch("litellm.llms.azure.common_utils.get_azure_ad_token_from_entra_id") as mint,
+        router,
+    ):  # test-quality-ok: azure-identity fetches the token over its own transport, so the stub stands in for Entra
+        mint.return_value = lambda: "sp-token"
+        response: Final = await litellm.acompletion(
+            model=f"azure_ai/agents/{AGENT_ID}",
+            messages=[{"role": "user", "content": "What is 6 times 7?"}],
+            api_base=API_BASE,
+            stream=False,
+            **SERVICE_PRINCIPAL,
+        )
+        recorded: Final = _recorded(router)
+
+    assert {auth for _, _, auth, _ in recorded} == {"Bearer sp-token"}
+    mint.assert_called_once_with(**SERVICE_PRINCIPAL, scope="https://ai.azure.com/.default")
+    assert response.choices[0].message.content == "42"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_ambient_azure_credentials")
+async def test_an_empty_azure_ai_api_key_still_mints_the_agent_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AZURE_AI_API_KEY", "")
+    monkeypatch.setenv("AZURE_TENANT_ID", "tenant")
+    monkeypatch.setenv("AZURE_CLIENT_ID", "client")
+    monkeypatch.setenv("AZURE_CLIENT_SECRET", "secret")
+    router: Final = _assistants_api("thread_new", "42")
+
+    with (
+        patch("litellm.llms.azure.common_utils.get_azure_ad_token_from_entra_id") as mint,
+        router,
+    ):  # test-quality-ok: azure-identity fetches the token over its own transport, so the stub stands in for Entra
+        mint.return_value = lambda: "env-sp-token"
+        await litellm.acompletion(
+            model=f"azure_ai/agents/{AGENT_ID}",
+            messages=[{"role": "user", "content": "What is 6 times 7?"}],
+            api_base=API_BASE,
+            stream=False,
+        )
+        recorded: Final = _recorded(router)
+
+    assert {auth for _, _, auth, _ in recorded} == {"Bearer env-sp-token"}

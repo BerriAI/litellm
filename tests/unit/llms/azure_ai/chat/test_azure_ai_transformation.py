@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import respx
+import httpx
 from httpx import Response
 from requests_mock import Mocker
 
@@ -551,7 +552,18 @@ def test_azure_openai_v1_base_ignores_the_dated_azure_api_version_the_proxy_cli_
             id="project-configured-scope",
         ),
         pytest.param(
-            FOUNDRY_PROJECT_BASE, None, "https://ai.azure.us/.default", "https://ai.azure.us/.default", id="project-env"
+            FOUNDRY_PROJECT_BASE,
+            None,
+            "https://cognitiveservices.azure.com/.default",
+            AZURE_AI_AGENTS_SCOPE,
+            id="project-ignores-env-scope",
+        ),
+        pytest.param(
+            "https://example-resource.services.ai.azure.us/api/projects/example-project",
+            None,
+            "https://ai.azure.us/.default",
+            "https://ai.azure.us/.default",
+            id="other-cloud-project-env",
         ),
         pytest.param(
             f"{FOUNDRY_RESOURCE_BASE}/openai/v1",
@@ -583,9 +595,9 @@ def test_azure_ai_completion_mints_the_service_principal_token_for_the_base_scop
         monkeypatch.delenv("AZURE_SCOPE", raising=False)
     else:
         monkeypatch.setenv("AZURE_SCOPE", env_scope)
-    route: Final = respx_mock.post(
-        host="example-resource.services.ai.azure.com", path__regex=r"/openai/v1/chat/completions$"
-    ).mock(return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD))
+    route: Final = respx_mock.post(host=httpx.URL(api_base).host, path__regex=r"/openai/v1/chat/completions$").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
 
     with patch("litellm.llms.azure.common_utils.get_azure_ad_token_from_entra_id") as mock_entra_id:
         mock_entra_id.return_value = lambda: "foundry-sp-token"
