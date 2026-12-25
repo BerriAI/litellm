@@ -1,16 +1,22 @@
 from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from concurrent.futures import Future as _Future
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
 import litellm
 from litellm._logging import print_verbose, verbose_logger
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
+)
 from litellm.litellm_core_utils.core_helpers import (
+    KeywordArguments,
     iter_items,
     length_of,
     require_attributes,
     unpackable_mapping,
+    without,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse
@@ -145,17 +151,15 @@ def batch_completion(
     return results
 
 
-def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[str, object], ...]:
-    entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
-    deployments: Final = tuple(
+def _deployments_named(entries: Sequence[KeywordArguments], model: str) -> tuple[Mapping[str, object], ...]:
+    return tuple(
         MappingProxyType({**unpackable_mapping(entry["litellm_params"])})
         for entry in entries
         if entry["model_name"] == model
     )
-    if not deployments:
-        raise litellm.BadRequestError(
-            message=f"model_list has no deployment named {model}", model=model, llm_provider=None
-        )
+
+
+def _each_with_a_model(deployments: tuple[Mapping[str, object], ...], model: str) -> tuple[Mapping[str, object], ...]:
     if any("model" not in deployment for deployment in deployments):
         raise litellm.BadRequestError(
             message=f"every model_list deployment named {model} needs a model in its litellm_params",
@@ -163,6 +167,34 @@ def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[s
             llm_provider=None,
         )
     return deployments
+
+
+def _served_through(
+    entries: Sequence[KeywordArguments], deployment: Mapping[str, object]
+) -> tuple[Mapping[str, object], ...]:
+    agent_model: Final = deployment["model"]
+    if not isinstance(agent_model, str) or not agent_model.startswith(_LITELLM_AGENT_PREFIX):
+        return (deployment,)
+    served_name: Final = agent_model.removeprefix(_LITELLM_AGENT_PREFIX)
+    served: Final = _deployments_named(entries, served_name)
+    if not served:
+        return (deployment,)
+    agent_params: Final = without(deployment, "model")
+    return tuple(MappingProxyType({**target, **agent_params}) for target in _each_with_a_model(served, served_name))
+
+
+def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[str, object], ...]:
+    entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
+    deployments: Final = _deployments_named(entries, model)
+    if not deployments:
+        raise litellm.BadRequestError(
+            message=f"model_list has no deployment named {model}", model=model, llm_provider=None
+        )
+    return tuple(
+        chain.from_iterable(
+            _served_through(entries, deployment) for deployment in _each_with_a_model(deployments, model)
+        )
+    )
 
 
 async def acompletion_from_deployments(

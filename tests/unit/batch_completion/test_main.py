@@ -403,13 +403,102 @@ async def _complete(acompletion: bool, request: Mapping[str, object]) -> object:
 
 
 @pytest.mark.parametrize("acompletion", [False, True])
+async def test_a_model_list_agent_deployment_calls_the_model_after_its_prefix(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    agent_route: Final = respx_mock.post("https://agent.deployment.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from the agent's model")
+    )
+
+    response: Final = await _complete(
+        acompletion,
+        {
+            "model": "agent",
+            "messages": [{"role": "user", "content": "hi"}],
+            "model_list": [_deployment("agent", "agent.deployment.test", "litellm_agent/openai/agent-model")],
+            "max_retries": 0,
+        },
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "from the agent's model"
+    assert [json.loads(call.request.content)["model"] for call in agent_route.calls] == ["agent-model"]
+
+
+@pytest.mark.parametrize("acompletion", [False, True])
+async def test_a_model_list_name_with_the_agent_prefix_calls_its_own_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    support_route: Final = respx_mock.post("https://support.deployment.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from the support deployment")
+    )
+
+    response: Final = await _complete(
+        acompletion,
+        {
+            "model": "litellm_agent/support-bot",
+            "messages": [{"role": "user", "content": "hi"}],
+            "model_list": [_deployment("litellm_agent/support-bot", "support.deployment.test", "openai/support-model")],
+            "max_retries": 0,
+        },
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "from the support deployment"
+    assert [json.loads(call.request.content)["model"] for call in support_route.calls] == ["support-model"]
+
+
+@pytest.mark.parametrize("acompletion", [False, True])
+async def test_a_model_list_agent_deployment_answers_through_the_group_it_names(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    served_route: Final = respx_mock.post("https://served.deployment.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from the served group")
+    )
+
+    response: Final = await _complete(
+        acompletion,
+        {
+            "model": "agent",
+            "messages": [{"role": "user", "content": "hi"}],
+            "model_list": [
+                {"model_name": "agent", "litellm_params": {"model": "litellm_agent/served", "temperature": 0.25}},
+                {
+                    "model_name": "served",
+                    "litellm_params": {
+                        "model": "openai/served-model",
+                        "api_base": "https://served.deployment.test/v1",
+                        "api_key": "served-key",
+                        "temperature": 0.9,
+                    },
+                },
+            ],
+            "max_retries": 0,
+        },
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "from the served group"
+    sent: Final = [json.loads(call.request.content) for call in served_route.calls]
+    assert [(body["model"], body["temperature"]) for body in sent] == [("served-model", 0.25)]
+    assert served_route.calls[0].request.headers["authorization"] == "Bearer served-key"
+
+
+@pytest.mark.parametrize("acompletion", [False, True])
 @pytest.mark.parametrize(
     "model_list",
     [
         [{"model_name": "other", "litellm_params": {"model": "openai/shared-model"}}],
         [{"model_name": "chat", "litellm_params": {"modle": "openai/shared-model"}}],
+        [
+            {"model_name": "chat", "litellm_params": {"model": "litellm_agent/served"}},
+            {"model_name": "served", "litellm_params": {"modle": "openai/shared-model"}},
+        ],
     ],
-    ids=["no deployment of the model", "deployment without a model"],
+    ids=["no deployment of the model", "deployment without a model", "agent naming a deployment without a model"],
 )
 async def test_model_list_without_a_usable_deployment_is_a_bad_request(
     acompletion: bool, model_list: list[dict[str, object]]

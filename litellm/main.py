@@ -89,6 +89,9 @@ from litellm.constants import (
 )
 from litellm.exceptions import AuthenticationError, LiteLLMUnknownProvider
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
+)
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     drops_unsupported_allowed_tools_tool_choice,
     parse_allowed_tools_tool_choice,
@@ -928,7 +931,7 @@ async def acompletion(
         and not prompt_management_applied(caller_kwargs)
         and litellm_logging_obj.should_run_prompt_management_hooks(
             prompt_id=prompt_id,
-            non_default_params=kwargs,
+            non_default_params=kwargs if model_list is not None else {**kwargs, "model": model},
             tools=tools,
         )
         else None
@@ -5161,10 +5164,11 @@ def completion(
     )
     from litellm.types.llms.openai import AllMessageValues
 
+    model_is_a_model_list_name: Final = model_list is not None
     AnthropicCacheControlHook.maybe_seed_default_injection_points(
         non_default_params=non_default_params,
         messages=messages,
-        model=model,
+        model=model if model_is_a_model_list_name else model.removeprefix(_LITELLM_AGENT_PREFIX),
         custom_llm_provider=cast(str | None, kwargs.get("custom_llm_provider")),  # cast-ok: untyped kwargs
         tools=tools,
         enable_prompt_caching=cast(bool | None, kwargs.get("enable_prompt_caching")),  # cast-ok: untyped kwargs
@@ -5174,20 +5178,23 @@ def completion(
     )
 
     prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
-    if (
-        isinstance(litellm_logging_obj, LiteLLMLoggingObj)
-        and not prompt_applied_elsewhere
-        and litellm_logging_obj.should_run_prompt_management_hooks(
-            prompt_id=prompt_id, non_default_params=non_default_params
+    prompt_logging: Final = (
+        litellm_logging_obj
+        if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and not prompt_applied_elsewhere
+        else None
+    )
+    agent_route: Final = (
+        prompt_logging.get_chat_completion_prompt(
+            model=model, messages=messages, non_default_params=non_default_params, prompt_variables=None
         )
-    ):
-        (
-            model,
-            messages,
-            optional_params,
-        ) = litellm_logging_obj.get_chat_completion_prompt(
-            model=model,
-            messages=messages,
+        if prompt_logging is not None and not model_is_a_model_list_name and model.startswith(_LITELLM_AGENT_PREFIX)
+        else None
+    )
+    prompt_model: Final = model if agent_route is None else agent_route[0]
+    prompt_managed: Final = (
+        prompt_logging.get_chat_completion_prompt(
+            model=prompt_model,
+            messages=messages if agent_route is None else agent_route[1],
             non_default_params=non_default_params,
             prompt_id=prompt_id,
             prompt_variables=prompt_variables,
@@ -5196,6 +5203,17 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
+        if prompt_logging is not None
+        and prompt_logging.should_run_prompt_management_hooks(
+            prompt_id=prompt_id,
+            non_default_params=(
+                non_default_params if model_is_a_model_list_name else {**non_default_params, "model": prompt_model}
+            ),
+        )
+        else agent_route
+    )
+    if prompt_managed is not None:
+        model, messages, optional_params = prompt_managed
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
