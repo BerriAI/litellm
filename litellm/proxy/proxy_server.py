@@ -17170,6 +17170,16 @@ class CountRoute:
     def usable_deployment(self) -> Mapping[str, object] | None:
         return self.deployment if self.deployment is not None else self.fallback
 
+    async def usable_deployment_where(
+        self, keep: Callable[[Mapping[str, object]], bool]
+    ) -> Mapping[str, object] | None:
+        usable: Final = self.usable_deployment()
+        if usable is not None and keep(usable):
+            return usable
+        return await _first_caller_allowed_deployment(
+            self.served, self.select_request, tuple(filter(keep, self.routable))
+        )
+
 
 def _count_context_management(
     context_management: JsonValue, route: CountRoute, request_litellm_params: Mapping[str, JsonValue]

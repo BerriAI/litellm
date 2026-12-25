@@ -1950,7 +1950,8 @@ async def handle_bedrock_count_tokens(
 _BEDROCK_COUNT_TOKENS_PROVIDERS: Final = frozenset((LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value))
 
 
-def _is_bedrock_count_tokens_deployment(litellm_params: Mapping[str, object]) -> bool:
+def _is_bedrock_count_tokens_deployment(deployment: Mapping[str, object]) -> bool:
+    litellm_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
     model: Final = litellm_params.get("model")
     custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
     if not isinstance(model, str):
@@ -2022,8 +2023,10 @@ async def _bedrock_count_tokens(
         route: Final = await route_count(
             model, None, user_api_key_dict, request_routing_metadata(request, request_body, user_api_key_dict)
         )
-        deployment: Final = route.usable_deployment()
-        if route.miss is not None and (deployment is None or not isinstance(route.miss, _ROUTING_CAPACITY_MISSES)):
+        routed_deployment: Final = route.usable_deployment()
+        if route.miss is not None and (
+            routed_deployment is None or not isinstance(route.miss, _ROUTING_CAPACITY_MISSES)
+        ):
             raise rejected_token_count(
                 HTTPException(
                     status_code=int(proxy_exception_status_code(str(route.miss), "400")),
@@ -2032,8 +2035,12 @@ async def _bedrock_count_tokens(
                 litellm_call_id,
                 model,
             )
-        model_litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params"))
-        if model_litellm_params is not None and not _is_bedrock_count_tokens_deployment(model_litellm_params):
+        deployment: Final = (
+            None
+            if routed_deployment is None
+            else await route.usable_deployment_where(_is_bedrock_count_tokens_deployment)
+        )
+        if routed_deployment is not None and deployment is None:
             raise rejected_token_count(
                 HTTPException(
                     status_code=400,
@@ -2044,6 +2051,7 @@ async def _bedrock_count_tokens(
                 litellm_call_id,
                 model,
             )
+        model_litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params"))
         deployment_model: Final = None if model_litellm_params is None else model_litellm_params.get("model")
         resolved_model: Final = deployment_model if isinstance(deployment_model, str) else model
         # Copy all litellm_params - BaseAWSLLM will handle AWS credential discovery
