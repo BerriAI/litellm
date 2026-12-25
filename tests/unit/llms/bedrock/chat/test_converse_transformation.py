@@ -6170,6 +6170,11 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
+    "model",
+    ["us.anthropic.claude-haiku-5-5", "us.amazon.nova-2-lite-v1:0"],
+    ids=["model_without_assistant_prefill", "model_with_assistant_prefill"],
+)
+@pytest.mark.parametrize(
     ("shape", "guarded_texts"),
     [
         ("system_after_assistant", ()),
@@ -6198,11 +6203,11 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
     ],
 )
 async def test_trailing_guard_wrap_never_shrinks_the_input_check_to_turns_without_user_text(
-    use_async: bool, shape: str, guarded_texts: tuple[str, ...]
+    use_async: bool, model: str, shape: str, guarded_texts: tuple[str, ...]
 ):
     config: Final = AmazonConverseConfig()
     kwargs: Final = dict(
-        model="us.anthropic.claude-haiku-5-5",
+        model=model,
         messages=_conversation_ending_in(shape),
         optional_params={**_GUARDRAIL_CONFIG, "tools": [_LOOKUP_TOOL]},
         litellm_params={},
