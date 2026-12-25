@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, TypeAlias
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.vertex_ai.common_utils import get_vertex_interaction_id_from_url
 from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec, InvalidInteractionId
+from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -23,29 +25,65 @@ class InteractionRoute:
     location: str | None
     body: InteractionBody | None = None
     pinned: bool = False
+    credentials: VertexPassThroughCredentials | None = field(default=None, repr=False)
 
     def accepts_credentials(self, project: str | None, location: str | None) -> bool:
         return not self.pinned or (project in (None, self.project) and location in (None, self.location))
 
 
-async def _deployment_project_location(model: str, router: Router, call_id: str) -> tuple[str | None, str | None]:
+@dataclass(frozen=True, slots=True)
+class _Deployment:
+    model: str
+    credentials: VertexPassThroughCredentials = field(repr=False)
+
+
+def _vertex_deployment(params: Mapping[str, object]) -> _Deployment | None:
+    model: Final = params.get("model")
+    if params.get("use_in_pass_through") is not True or not isinstance(model, str):
+        return None
+    override: Final = params.get("custom_llm_provider")
+    try:
+        upstream, provider, _, _ = litellm.get_llm_provider(
+            model=model, custom_llm_provider=override if isinstance(override, str) else None
+        )
+    except litellm.BadRequestError:
+        return None
+    if provider != "vertex_ai":
+        return None
+    name: Final = params.get("litellm_credential_name")
+    named: Final = CredentialAccessor.get_credential_values(name) if isinstance(name, str) else {}
+    credentials: Final = VertexPassThroughCredentials.model_validate(
+        {key: named.get(key) or params.get(key) for key in ("vertex_project", "vertex_location", "vertex_credentials")}
+    )
+    if not credentials.vertex_project or not credentials.vertex_location:
+        return None
+    return _Deployment(upstream, credentials)
+
+
+async def _select_deployment(model: str, router: Router, call_id: str) -> _Deployment | None:
     try:
         deployment: Final = await router.select(model, {"litellm_call_id": call_id}, kind="pass_through")
     except Exception as error:  # noqa: BLE001  # a model outside the router can still use the URL credentials
         verbose_proxy_logger.debug(
             "Vertex interactions deployment lookup failed for %s: %s", model, type(error).__name__
         )
-        return None, None
+        return None
     if not isinstance(deployment, Mapping):
-        return None, None
+        return None
     params: Final = as_str_mapping(deployment.get("litellm_params"))
-    if not params:
-        return None, None
-    name: Final = params.get("litellm_credential_name")
-    named: Final = CredentialAccessor.get_credential_values(name) if isinstance(name, str) else {}
-    project: Final = named.get("vertex_project") or params.get("vertex_project")
-    location: Final = named.get("vertex_location") or params.get("vertex_location")
-    return (str(project) if project else None, str(location) if location else None)
+    return _vertex_deployment(params) if params else None
+
+
+def _pinned_deployment(route: InteractionRoute, model: str, router: Router) -> _Deployment | None:
+    candidates: Final = tuple(
+        target
+        for row in router.registry().deployments(model) or ()
+        if (target := _vertex_deployment(row["litellm_params"])) is not None
+    )
+    for candidate in candidates:
+        if route.accepts_credentials(candidate.credentials.vertex_project, candidate.credentials.vertex_location):
+            return candidate
+    return candidates[0] if len({candidate.model for candidate in candidates}) == 1 else None
 
 
 async def resolve_interaction_route(
@@ -63,20 +101,43 @@ async def resolve_interaction_route(
     decoded: Final = codec.decode(value) if isinstance(value, str) else None
     if isinstance(decoded, InvalidInteractionId):
         return decoded
-    if decoded is not None:
-        target: Final = (
-            endpoint.replace(f"interactions/{item}", f"interactions/{decoded.raw_id}", 1) if item else endpoint
-        )
-        forwarded: Final = (
-            {**body, "previous_interaction_id": decoded.raw_id} if item is None and body is not None else body
-        )
-        return InteractionRoute(target, decoded.project, decoded.location, forwarded, pinned=True)
+    if item is not None:
+        if decoded is None:
+            return InteractionRoute(endpoint, url_project, url_location, body)
+        target: Final = endpoint.replace(f"interactions/{item}", f"interactions/{decoded.raw_id}", 1)
+        return InteractionRoute(target, decoded.project, decoded.location, body, pinned=True)
 
-    model: Final = body.get("model") if body is not None and item is None else None
-    if isinstance(model, str) and model and llm_router is not None:
-        project, location = await _deployment_project_location(model, llm_router, call_id)
-        return InteractionRoute(endpoint, project or url_project, location or url_location, body)
-    return InteractionRoute(endpoint, url_project, url_location, body)
+    if body is None:
+        return InteractionRoute(endpoint, url_project, url_location)
+    explicit_origin: Final = bool(url_project and url_location)
+    pinned: Final = decoded is not None or (explicit_origin and isinstance(previous, str) and bool(previous))
+    forwarded: Final = {**body, "previous_interaction_id": decoded.raw_id} if decoded is not None else body
+    route: Final = InteractionRoute(
+        endpoint,
+        decoded.project if decoded else url_project,
+        decoded.location if decoded else url_location,
+        forwarded,
+        pinned=pinned,
+    )
+    model: Final = forwarded.get("model")
+    if not isinstance(model, str) or not model or llm_router is None:
+        return route
+    deployment: Final = (
+        _pinned_deployment(route, model, llm_router) if pinned else await _select_deployment(model, llm_router, call_id)
+    )
+    if deployment is None:
+        return route
+    payload: Final = {**forwarded, "model": deployment.model}
+    credentials: Final = deployment.credentials
+    if not route.accepts_credentials(credentials.vertex_project, credentials.vertex_location):
+        return replace(route, body=payload)
+    return replace(
+        route,
+        body=payload,
+        project=credentials.vertex_project,
+        location=credentials.vertex_location,
+        credentials=credentials,
+    )
 
 
 def encode_interaction_response_id(

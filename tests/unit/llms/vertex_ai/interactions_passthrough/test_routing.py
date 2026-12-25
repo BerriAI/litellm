@@ -15,10 +15,18 @@ _PATH: Final = "v1beta1/projects/placeholder/locations/global/interactions"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", [None, {}, {"input": []}, {"model": "unconfigured", "previous_interaction_id": "raw"}])
-async def test_without_a_router_or_routing_id_the_url_and_body_are_unchanged(body: dict[str, object] | None) -> None:
+@pytest.mark.parametrize(
+    ("body", "pinned"),
+    [
+        (None, False),
+        ({}, False),
+        ({"input": []}, False),
+        ({"model": "unconfigured", "previous_interaction_id": "raw"}, True),
+    ],
+)
+async def test_explicit_url_is_pinned_only_for_a_continuation(body: dict[str, object] | None, pinned: bool) -> None:
     route: Final = await resolve_interaction_route(_PATH, "placeholder", "global", body, None, "call", _CODEC)
-    assert route == InteractionRoute(_PATH, "placeholder", "global", body)
+    assert route == InteractionRoute(_PATH, "placeholder", "global", body, pinned=pinned)
 
 
 @pytest.mark.asyncio
