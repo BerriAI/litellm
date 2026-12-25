@@ -17,6 +17,7 @@ import uuid
 from asyncio import CancelledError
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
+from itertools import chain
 from typing import Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
 
 from pydantic import TypeAdapter
@@ -26,6 +27,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.types.llms.openai import ResponseOutputItem, ResponsesAPIResponse
 from litellm.types.vector_stores import VectorStoreSearchResult
 
@@ -313,18 +315,22 @@ def _build_message_output(
     }
 
 
+def _output_texts(item: object) -> Iterable[str]:
+    if _get_field(item, "type") != "message":
+        return
+    for block in parts_of(_get_field(item, "content")):
+        if _get_field(block, "type") == "output_text":
+            raw = _get_field(block, "text")
+            yield "" if raw is None else str(raw)
+
+
 def _extract_text_from_responses_output(response: ResponsesAPIResponse) -> str:
-    """Pull the assistant's text from the provider's response."""
-    for item in response.output:
-        item_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
-        if item_type == "message":
-            content = item.get("content") if isinstance(item, dict) else getattr(item, "content", [])
-            for block in content or []:
-                block_type = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-                if block_type == "output_text":
-                    raw = block.get("text") if isinstance(block, dict) else getattr(block, "text", "")
-                    return str(raw) if raw is not None else ""
-    return ""
+    """
+    Pull the assistant's text from the provider's response. A model that thinks
+    between sentences gets one message item per stretch of text, so the answer
+    is every message item's text in order.
+    """
+    return "".join(chain.from_iterable(map(_output_texts, parts_of(response.output))))
 
 
 def _synthesize_responses_api_response(
