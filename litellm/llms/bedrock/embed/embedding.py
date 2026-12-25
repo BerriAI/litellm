@@ -44,7 +44,12 @@ from ..base_aws_llm import (
     pop_aws_auth_params,
     run_aws_signing,
 )
-from ..common_utils import BedrockError, split_bedrock_region_path
+from ..common_utils import (
+    BEDROCK_ASYNC_INVOKE_ROUTE_PREFIX,
+    BedrockError,
+    split_bedrock_region_path,
+    without_bedrock_async_invoke_route,
+)
 from ..request_metadata import bedrock_request_metadata_headers
 from ..web_identity_session_policy import BEDROCK_EMBEDDING_SESSION_POLICY, WebIdentitySessionPolicy
 from .amazon_nova_transformation import AmazonNovaEmbeddingConfig
@@ -649,9 +654,9 @@ class BedrockEmbedding(BaseAWSLLM):
             if owned_header_names
             else extra_headers
         )
-        has_async_invoke: Final = "async_invoke/" in model
-        model_without_async_route: Final = model.replace("async_invoke/", "", 1)
-        path_region: Final = split_bedrock_region_path(model_without_async_route)[0] if model_id_param is None else None
+        has_async_invoke: Final = BEDROCK_ASYNC_INVOKE_ROUTE_PREFIX in model
+        model_without_async_route: Final = without_bedrock_async_invoke_route(model)
+        path_region: Final = split_bedrock_region_path(model_without_async_route)[0]
         bedrock_model: Final = _without_region_path(model_without_async_route)
         credentials, aws_region_name = self._load_credentials(
             optional_params,

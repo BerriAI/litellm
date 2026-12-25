@@ -29,6 +29,8 @@ from litellm.constants import (
     DEFAULT_HEALTH_CHECK_PROMPT,
     HEALTH_CHECK_TIMEOUT_SECONDS,
 )
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.health_check_helpers import native_health_check_mode
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
@@ -953,6 +955,29 @@ def _same_health_check_model(deployment_model: str | None, probe_params: Mapping
     return (deployment_name, deployment_provider) == (probe_name, probe_provider)
 
 
+def _credential_sets_aws_region_name(params: Mapping[str, object]) -> bool:
+    credential_name: Final = params.get("litellm_credential_name")
+    if not isinstance(credential_name, str) or not credential_name:
+        return False
+    credential: Final = CredentialAccessor.find_credential(credential_name)
+    return credential is not None and bool(credential.credential_values.get("aws_region_name"))
+
+
+def _bedrock_health_check_region_params(params: Mapping[str, object]) -> Mapping[str, str]:
+    from litellm.llms.bedrock.common_utils import split_bedrock_region_path, without_bedrock_async_invoke_route
+
+    model: Final = params.get("model")
+    model_id: Final = params.get("model_id")
+    if not isinstance(model, str) or not model.startswith("bedrock/") or params.get("aws_region_name"):
+        return {}
+    if _credential_sets_aws_region_name(params):
+        return {}
+    if contains_bedrock_arn(model) or (isinstance(model_id, str) and contains_bedrock_arn(model_id)):
+        return {}
+    path_region: Final = split_bedrock_region_path(without_bedrock_async_invoke_route(model))[0]
+    return {} if path_region is None else {"aws_region_name": path_region}
+
+
 def update_litellm_params_for_health_check(
     model_info: dict, litellm_params: dict, deployment_model: str | None = None
 ) -> dict[str, object]:
@@ -1026,6 +1051,10 @@ def update_litellm_params_for_health_check(
         else {key: value for key, value in logging_model_info.items() if key == "id"}
     )
 
+    bedrock_region_params: Final = _bedrock_health_check_region_params(
+        _PROBE_PARAMS_ADAPTER.validate_python(litellm_params)
+    )
+
     # Handle Bedrock region routing format: bedrock/region/model
     # This is needed because health checks bypass get_llm_provider() for the model param
     # Issue #15807: Without this, health checks send "region/model" as the model ID to AWS
@@ -1076,6 +1105,7 @@ def update_litellm_params_for_health_check(
             **audio_output_params,
             **model_id_params,
             **probe_params,
+            **bedrock_region_params,
             **({"model_info": probe_logging_model_info} if "model_info" in probe_params else {}),
         }.items()
         if not is_model_capability_field(key)
