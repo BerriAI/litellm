@@ -152,12 +152,19 @@ def not_text(info: Mapping[str, object]) -> Sequence[str]:
     )
 
 
+def connects(fields: frozenset[str], changed: frozenset[str]) -> bool:
+    """True when an edit of these fields and ``mcp_info`` keys changes a server's connection."""
+    keys: Final = (INFO_PERMISSION.get(key) for key in changed)
+    return bool(fields & _CONNECTION) or Permission.MCP_SERVER_CONNECTION_UPDATE in keys
+
+
 def edit_needs(
     fields: frozenset[str],
     *,
     stored: LiteLLM_MCPServerTable,
     merged: LiteLLM_MCPServerTable,
     sent: frozenset[str] = frozenset(),
+    has_accounts: bool = False,
 ) -> Needs | None:
     """What is left to ask for once the row is read, the names of ``fields`` having been judged already. A key of
     ``mcp_info`` counts when the save would change it.
@@ -170,11 +177,8 @@ def edit_needs(
     changed: Final = sent | {
         key for key in before.keys() | after.keys() if written_as(before, key) != written_as(after, key)
     }
-    connects: Final = fields & _CONNECTION or any(
-        INFO_PERMISSION.get(key) == Permission.MCP_SERVER_CONNECTION_UPDATE for key in changed
-    )
-    # Such a server acts with the gateway's own power, so no role says which of its tools run or how.
-    if connects and gateway_only(stored):
+    # A server with accounts, or that acts with the gateway's own power, so no role says which of its tools run or how.
+    if connects(fields, changed) and (has_accounts or gateway_only(stored)):
         return NeedsProxyAdmin()
     return info_needs(changed) if changed else None
 
@@ -246,3 +250,28 @@ def role_may_approve(submitted: LiteLLM_MCPServerTable, shown: LiteLLM_MCPServer
 
 def in_service(approval_status: str | None) -> bool:
     return approval_status in (None, "approved", MCPApprovalStatus.active)
+
+
+def beyond_any_role(server: NewMCPServerRequest) -> bool:
+    """Whether a new server acts with the gateway's own power or passes on a caller's headers."""
+    token_header: Final = str((server.credentials or {}).get("upstream_token_header") or "")
+    return (
+        gateway_only(server)
+        or server.auth_type in _SENDS_CALLERS_TOKEN
+        or bool(server.delegate_auth_to_upstream or server.extra_headers or server.tool_name_to_display_name)
+        # A Host header can route a call to another site behind the same address.
+        or any(name.strip().lower() == "host" for name in (*(server.static_headers or {}), token_header))
+    )
+
+
+def add_needs(server: NewMCPServerRequest) -> Needs:
+    """What adding ``server`` asks for. No role adds one that keys reach without being granted it."""
+    reaches: Final = server.mcp_access_groups or server.allow_all_keys or server.oauth_passthrough
+    info: Final = server.mcp_info or {}
+    set_info: Final = frozenset(key for key, value in info.items() if value is not None)
+    # An import from the catalog titles the server with ``display_name``.
+    titled: Final = isinstance(info.get("display_name"), (str, type(None)))
+    settable: Final = set_info <= INFO_PERMISSION.keys() | {"display_name"} and titled
+    if reaches or beyond_any_role(server) or not settable:
+        return NeedsProxyAdmin()
+    return NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE}))

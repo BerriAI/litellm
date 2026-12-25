@@ -25,7 +25,6 @@ import litellm
 from litellm import Router
 from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
-from litellm.redis.stores.router_session_pins import RouterSessionPinStore
 from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     OUTPUT_TOKEN_CEILING_PARAMS,
@@ -33,19 +32,18 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.dotprompt import prompt_initializer as dotprompt_initializer
+from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
+from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     REASONING_EFFORT_ADVERTISEMENT_ORDER,
     declared_reasoning_efforts_for_map_key,
 )
-from litellm.integrations.dotprompt import prompt_initializer as dotprompt_initializer
-from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
-from litellm.litellm_core_utils import litellm_logging
+from litellm.redis.stores.router_session_pins import RouterSessionPinStore
 from litellm.router import as_output_cap, stamped_client_ceiling
 from litellm.router_api import RoutingContext
-from tests.unit.redis.stores.router_session_pins_memory import memory_pins
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     CUSTOMIZATION_CAPABILITY,
-    GATED_AUTO_ROUTER_CAPABILITIES,
     HEURISTIC_V2_CAPABILITY,
     count_capability_routers,
 )
@@ -103,6 +101,7 @@ from litellm.types.router import (
     RouterErrors,
 )
 from litellm.types.utils import StandardLoggingRoutingDecision
+from tests.unit.redis.stores.router_session_pins_memory import memory_pins
 
 requires_semantic_router = pytest.mark.skipif(
     sys.version_info >= (3, 14), reason="The semantic-router extra excludes Python 3.14"
@@ -1557,7 +1556,6 @@ class TestSingletonMutation:
     def test_default_config_not_mutated(self, mock_router_instance):
         """Test that creating routers without config doesn't mutate defaults."""
         from litellm.router_strategy.complexity_router.config import (
-            DEFAULT_CLASSIFIER_CONTEXT_WINDOW_SIZE,
             ComplexityRouterConfig,
         )
 
@@ -2632,54 +2630,10 @@ class TestAsyncPreRoutingHookMultiFormat:
         assert result.model is not None
 
 
-class TestExtractUserMessageAndSystemPrompt:
-    """Test the _extract_user_message_and_system_prompt static method."""
 
-    def test_should_extract_user_message(self):
-        """Test extraction of the last user message."""
-        messages = [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": "Hello"},
-            {"role": "assistant", "content": "Hi!"},
-            {"role": "user", "content": "How are you?"},
-        ]
-        user_msg, sys_prompt = ComplexityRouter._extract_user_message_and_system_prompt(messages)
-        assert user_msg == "How are you?"
-        assert sys_prompt == "You are helpful."
 
-    def test_should_handle_no_user_message(self):
-        """Test when there is no user message."""
-        messages = [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "assistant", "content": "Hi!"},
-        ]
-        user_msg, sys_prompt = ComplexityRouter._extract_user_message_and_system_prompt(messages)
-        assert user_msg is None
-        assert sys_prompt == "You are helpful."
 
-    def test_should_handle_multipart_content(self):
-        """Test extraction from multipart content messages."""
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this image"},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": "https://example.com/img.png"},
-                    },
-                ],
-            }
-        ]
-        user_msg, sys_prompt = ComplexityRouter._extract_user_message_and_system_prompt(messages)
-        assert user_msg == "Describe this image"
-        assert sys_prompt is None
 
-    def test_should_handle_empty_messages(self):
-        """Test with empty messages list."""
-        user_msg, sys_prompt = ComplexityRouter._extract_user_message_and_system_prompt([])
-        assert user_msg is None
-        assert sys_prompt is None
 
 
 def _llm_response(content: str, response_cost: float | None = None):

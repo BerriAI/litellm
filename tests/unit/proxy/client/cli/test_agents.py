@@ -1,3 +1,4 @@
+import errno
 import functools
 import inspect
 import json
@@ -634,9 +635,20 @@ class TestOpencodeModelSync:
     def _listing(*models):
         return {"object": "list", "data": list(models)}
 
-    def _sync(self, listing, base_env=None, base_url="http://localhost:4000/", groups=()):
+    def _sync(self, listing, base_env=None, base_url="http://localhost:4000/", groups=(), resolved_config="{}"):
         captured = {}
-        env = opencode_model_sync_env(base_env or {}, base_url, "sk-key", get=_routed_get(captured, listing, groups))
+
+        def run(command, **kwargs):
+            captured["command"] = tuple(command)
+            return subprocess.CompletedProcess(command, 0, stdout=resolved_config, stderr="")
+
+        env = opencode_model_sync_env(
+            base_env if base_env is not None else {},
+            base_url,
+            "sk-key",
+            get=_routed_get(captured, listing, groups),
+            run=run,
+        )
         return captured, env
 
     def test_the_unrestricted_access_label_is_not_offered_as_a_model(self):
@@ -772,12 +784,55 @@ class TestOpencodeModelSync:
         _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": inherited})
         assert reference in env["OPENCODE_CONFIG_CONTENT"]
 
-    @pytest.mark.parametrize("blank", ["", "  "])
-    def test_blank_config_content_counts_as_unset(self, blank):
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "",
+            "  ",
+            '{"enabled_providers": ["openai"]}',
+            '{"disabled_providers": ["litellm"]}',
+            '{"username": "\\u007benv:HOME}"}',
+            '{"username": "{env\\u003aHOME}"}',
+            '{"username": "{env:HOME\\u007d"}',
+            '{"compaction": {"reserved": 1e400}}',
+        ],
+    )
+    def test_inline_config_a_rewrite_would_change_or_that_turns_litellm_off_is_left_alone(self, content):
         listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
-        _, unset = self._sync(listing)
-        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": blank})
-        assert env == unset
+        captured, result = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": content})
+        assert isinstance(result, ModelSyncSkipped)
+        assert captured == {}
+
+    @pytest.mark.parametrize(
+        "resolved_config",
+        [
+            '{"provider": {"litellm": {"options": {"baseURL": "http://mine/v1"}}}}',
+            '[{"type": "document", "info": {}}, {"type": "document", "info": {"providers": {"litellm": {}}}}]',
+        ],
+    )
+    @pytest.mark.parametrize("content", ["{}", '{"skills": {}}'])
+    def test_inline_config_beside_the_users_own_litellm_provider_is_left_alone(self, resolved_config, content):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        captured, result = self._sync(
+            listing, base_env={"OPENCODE_CONFIG_CONTENT": content}, resolved_config=resolved_config
+        )
+        assert isinstance(result, ModelSyncSkipped)
+        assert captured == {"command": ("opencode", "debug", "config")}
+
+    def test_inline_config_still_gains_the_provider_when_opencode_cannot_print_its_config(self):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"skills": {}}'}, resolved_config="oops")
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
+
+    def test_config_stays_ascii_when_the_launch_environment_cannot_carry_other_text(self, monkeypatch):
+        def ascii_only(text):
+            return text.encode("ascii")
+
+        monkeypatch.setattr(os, "fsencode", ascii_only)
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"username": "caf\\u00e9"}'})
+        assert env["OPENCODE_CONFIG_CONTENT"].isascii()
+        assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["username"] == "caf\u00e9"
 
     @pytest.mark.parametrize(
         "content",
@@ -1465,6 +1520,114 @@ class TestCodexModelSync:
         entry = self._entries(tmp_path)["gpt-5.5"]
         assert (entry["display_name"], entry["service_tiers"]) == expected
 
+    @staticmethod
+    def _served_in_order(*slugs: str) -> _FakeResponse:
+        return _FakeResponse(
+            200,
+            {
+                "models": [
+                    {"slug": slug, "display_name": slug, "priority": priority, "visibility": "list"}
+                    for priority, slug in enumerate(slugs)
+                ]
+            },
+        )
+
+    def _written_order(self, codex_home: Path) -> tuple[tuple[str, int], ...]:
+        written: Final = json.loads((codex_home / "litellm-models.json").read_text())["models"]
+        return tuple((model["slug"], model["priority"]) for model in written)
+
+    def test_a_configured_codex_priority_takes_the_order_the_proxy_serves_this_key(self, tmp_path: Path) -> None:
+        names: Final = ("first", "second", "prioritized-last")
+        self._sync(
+            self._listing(*(self._row(name) for name in names)),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("first"),
+                self._deployment("second"),
+                self._deployment("prioritized-last", codex_priority=0),
+            ),
+            served=self._served_in_order("prioritized-last", "first", "second"),
+        )
+
+        assert self._written_order(tmp_path) == (("prioritized-last", 0), ("first", 1), ("second", 2))
+
+    def test_a_key_alias_keeps_the_place_the_proxy_gives_it_once_a_priority_is_set(self, tmp_path: Path) -> None:
+        self._sync(
+            self._listing(*(self._row(name) for name in ("gpt-6.1-sol", "review-bot", "in-house-coder", "my-fast"))),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("gpt-6.1-sol"),
+                self._deployment("review-bot", codex_priority=1),
+                self._deployment("in-house-coder", codex_priority=0),
+            ),
+            served=self._served_in_order("in-house-coder", "my-fast", "review-bot", "gpt-6.1-sol"),
+        )
+
+        assert self._written_order(tmp_path) == (
+            ("in-house-coder", 0),
+            ("my-fast", 1),
+            ("review-bot", 2),
+            ("gpt-6.1-sol", 3),
+        )
+
+    def test_an_alias_whose_prioritized_target_the_key_cannot_see_keeps_the_place_the_proxy_gives_it(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("team-fast")),
+            tmp_path,
+            model_info=self._deployments(self._deployment("plain")),
+            served=self._served_in_order("team-fast", "plain"),
+        )
+
+        assert self._written_order(tmp_path) == (("team-fast", 0), ("plain", 1))
+
+    def test_a_priority_only_a_paused_deployment_sets_keeps_listing_order_for_models_the_proxy_left_out(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("cut"), self._row("paused-pri")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"),
+                self._deployment("cut"),
+                self._deployment("paused-pri", codex_priority=0, blocked=True),
+            ),
+            served=self._served_in_order("plain", "paused-pri"),
+        )
+
+        assert self._written_order(tmp_path) == (("plain", 0), ("cut", 1), ("paused-pri", 2))
+
+    def test_a_served_name_the_listing_lacks_does_not_reorder_the_catalog_when_no_priority_is_set(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("cut"), self._row("named")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"), self._deployment("cut"), self._deployment("named", display_name="Named")
+            ),
+            served=self._served_in_order("all-proxy-models", "plain", "named"),
+        )
+
+        assert self._written_order(tmp_path) == (("plain", 0), ("cut", 1), ("named", 2))
+
+    def test_a_teams_copy_with_a_priority_orders_the_catalog_the_proxy_serves_that_team(self, tmp_path: Path) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("coder")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"),
+                self._deployment("coder"),
+                self._deployment(
+                    "model_name_team-1_d1", team_id="team-1", team_public_model_name="coder", codex_priority=-10
+                ),
+            ),
+            served=self._served_in_order("coder", "plain"),
+        )
+
+        assert self._written_order(tmp_path) == (("coder", 0), ("plain", 1))
+
     @pytest.mark.parametrize(
         "configured",
         [{"display_name": "Configured"}, {}],
@@ -1597,7 +1760,7 @@ class TestCodexModelSync:
                 _FakeResponse(500),
                 None,
                 [
-                    "litellm: Codex keeps its own display names and service tiers: "
+                    "litellm: Codex keeps its own display names, service tiers and model order: "
                     "http://localhost:4000/v1/models?client_version=0.165.0 served no Codex catalog"
                 ],
             ),
@@ -1605,7 +1768,10 @@ class TestCodexModelSync:
                 {"display_name": "Configured"},
                 None,
                 _FakeRun(version=None),
-                ["litellm: Codex keeps its own display names and service tiers: `codex --version` printed no version"],
+                [
+                    "litellm: Codex keeps its own display names, service tiers and model order: "
+                    "`codex --version` printed no version"
+                ],
             ),
         ],
         ids=["nothing_configured", "served_catalog_fails", "codex_version_unreadable"],
@@ -2004,6 +2170,26 @@ class TestRunAgent:
         )
         assert calls["env"]["OPENAI_API_KEY"] == "sk-key"
         assert "model_catalog_json" not in json.dumps(calls["env"])
+
+    def test_a_model_list_too_large_to_pass_on_launches_with_the_config_it_started_with(self):
+        launches = []
+
+        def launcher(path, args, env):
+            launches.append(env.get("OPENCODE_CONFIG_CONTENT"))
+            if len(launches) == 1:
+                raise OSError(errno.E2BIG, "Argument list too long")
+
+        run_agent(
+            "http://localhost:4000",
+            "sk-key",
+            ["opencode"],
+            base_env={"OPENCODE_CONFIG_CONTENT": '{"skills":{}}'},
+            sync_models=lambda *a: {"OPENCODE_CONFIG_CONTENT": '{"skills":{},"provider":{}}'},
+            which=lambda name: "/usr/local/bin/opencode",
+            verify=lambda *a: None,
+            launcher=launcher,
+        )
+        assert launches == ['{"skills":{},"provider":{}}', '{"skills":{}}']
 
     def test_synced_model_config_reaches_the_agent_alongside_profile_env(self):
         calls = {}

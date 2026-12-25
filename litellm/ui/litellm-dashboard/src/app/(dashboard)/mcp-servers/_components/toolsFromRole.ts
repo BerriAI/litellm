@@ -6,17 +6,13 @@ interface ManagedServer {
   readonly serverId: string;
   readonly managesServers: boolean;
   readonly headers?: Record<string, string>;
+  readonly includeDisabled?: boolean;
 }
 
-/** A tool list the caller was refused, read again as someone who may see every server. */
-export const orToolsFromRole = async (
-  granted: Awaited<ReturnType<typeof listMCPTools>>,
-  { serverId, managesServers, headers }: ManagedServer,
-) => {
-  if (!managesServers || granted.status !== 403) return granted;
+export const toolsFromRole = async ({ serverId, headers, includeDisabled }: Omit<ManagedServer, "managesServers">) => {
   try {
     const { data } = await backgroundFetchClient.GET("/v1/mcp/server/{server_id}/tools", {
-      params: { path: { server_id: serverId } },
+      params: { path: { server_id: serverId }, query: { include_disabled_tools: includeDisabled } },
       headers,
     });
     return { tools: data?.tools ?? [], error: null, message: null };
@@ -25,3 +21,9 @@ export const orToolsFromRole = async (
     return { tools: [], error: "unexpected_error", message: error instanceof Error ? error.message : "", status };
   }
 };
+
+/** A tool list the caller was refused, read again as someone who may see every server. */
+export const orToolsFromRole = async (
+  granted: Awaited<ReturnType<typeof listMCPTools>>,
+  { managesServers, ...server }: ManagedServer,
+) => (!managesServers || granted.status !== 403 ? granted : toolsFromRole(server));
