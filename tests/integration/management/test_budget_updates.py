@@ -5,8 +5,8 @@ from typing import Final
 import pytest
 from pydantic import JsonValue, TypeAdapter
 
-from tests.integration._support.client import Gateway, string_value
-from tests.integration._support.database import read_rows
+from tests.integration._support.client import Gateway, object_value, string_value
+from tests.integration._support.database import read_rows, write_rows
 from tests.integration._support.process import owned_proxy
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -237,3 +237,50 @@ def test_model_max_budget_update_is_refused_by_the_handler_without_a_license(gat
             served: Final = unlicensed.request("POST", "/budget/update", {"budget_id": budget_id, "max_budget": 20.0})
             assert served.status_code == 200, served.text
             assert _budget_row(budget_id) == {**before, "max_budget": 20.0}
+
+
+def _team_metadata(gateway: Gateway, team_id: str) -> dict[str, object]:
+    info: Final = object_value(gateway.get("/team/info", params={"team_id": team_id})["team_info"])
+    return dict(object_value(info["metadata"]))
+
+
+def test_team_takes_a_new_member_budget_after_its_member_budget_is_deleted(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team_id: Final = scenario.team(team_member_budget=10.0, metadata={"cost_center": "kept"})
+        untouched_team_id: Final = scenario.team(team_member_budget=5.0)
+        deleted_budget_id: Final = string_value(_team_metadata(gateway, team_id)["team_member_budget_id"])
+        untouched_metadata: Final = _team_metadata(gateway, untouched_team_id)
+
+        deleted: Final = gateway.request("POST", "/budget/delete", {"id": deleted_budget_id})
+        assert deleted.status_code == 200, deleted.text
+        assert _team_metadata(gateway, team_id) == {"cost_center": "kept"}
+        assert _team_metadata(gateway, untouched_team_id) == untouched_metadata
+
+        updated: Final = gateway.request("POST", "/team/update", {"team_id": team_id, "team_member_budget": 20.0})
+        assert updated.status_code == 200, updated.text
+        new_budget_id: Final = string_value(_team_metadata(gateway, team_id)["team_member_budget_id"])
+        assert new_budget_id != deleted_budget_id
+        scenario.cleanups.callback(scenario.delete_budget, new_budget_id)
+        assert gateway.rows('SELECT max_budget FROM "LiteLLM_BudgetTable" WHERE budget_id = %s', (new_budget_id,)) == [
+            {"max_budget": 20.0}
+        ]
+
+
+def test_team_whose_metadata_names_a_missing_member_budget_takes_a_new_one(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team_id: Final = scenario.team(metadata={"cost_center": "kept"})
+        write_rows(
+            """UPDATE "LiteLLM_TeamTable" SET metadata = metadata || '{"team_member_budget_id": "missing-budget"}'
+            WHERE team_id = %s""",
+            (team_id,),
+        )
+
+        updated: Final = gateway.request("POST", "/team/update", {"team_id": team_id, "team_member_budget": 20.0})
+        assert updated.status_code == 200, updated.text
+        metadata: Final = _team_metadata(gateway, team_id)
+        new_budget_id: Final = string_value(metadata["team_member_budget_id"])
+        scenario.cleanups.callback(scenario.delete_budget, new_budget_id)
+        assert metadata == {"cost_center": "kept", "team_member_budget_id": new_budget_id}
+        assert gateway.rows('SELECT max_budget FROM "LiteLLM_BudgetTable" WHERE budget_id = %s', (new_budget_id,)) == [
+            {"max_budget": 20.0}
+        ]

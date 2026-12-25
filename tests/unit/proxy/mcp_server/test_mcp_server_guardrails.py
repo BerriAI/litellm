@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from typing import Final, Literal, cast
+from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
@@ -797,6 +798,11 @@ async def _call_lookup(
         ProxyLogging._callback_capabilities_cache.clear()
 
 
+def _grant_every_loaded_server(monkeypatch: pytest.MonkeyPatch, manager: MCPServerManager) -> None:
+    granted: Final = [server.server_id for server in manager.get_registry().values()]
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=granted))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("config", "requested", "served", "checks"),
@@ -834,6 +840,7 @@ async def test_model_tool_loop_checks_a_call_with_the_guardrails_of_the_server_t
     called: Final = _ServedRecorder()
     manager: Final = await _loaded_manager(config, _fake_upstream(called))
     manager.tool_name_to_mcp_server_name_mapping = {f"{requested}-lookup": requested, "lookup": requested}
+    _grant_every_loaded_server(monkeypatch, manager)
     guardrail: Final = _InputTypeRecorder()
     monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
@@ -869,6 +876,7 @@ async def test_model_tool_loop_keeps_the_result_of_a_call_whose_server_is_droppe
         {"notes": _upstream("https://notes.example.invalid/mcp")}, _fake_upstream(_ServedRecorder(), on_call=drop)
     )
     manager.tool_name_to_mcp_server_name_mapping = {"notes-lookup": "notes", "lookup": "notes"}
+    _grant_every_loaded_server(monkeypatch, manager)
     monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
 

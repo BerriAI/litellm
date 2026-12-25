@@ -6,10 +6,12 @@ Covers ``failed_tracking_alert``, ``budget_alerts``, ``alerting_handler``,
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from prisma.errors import PrismaError
@@ -306,6 +308,51 @@ async def test_failure_handler_alerts_but_leaves_prisma_error_event_to_log_db_me
         "service_failure_called": proxy_logging.service_logging_obj.async_service_failure_hook.called,
     }
     assert snapshot == {"alerting_handler_scheduled": True, "service_failure_called": False}
+
+
+async def _db_failure_sentry_message(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, error: Exception, traceback_str: str
+) -> str:
+    sentry: Final = MagicMock()
+    monkeypatch.setattr(litellm_logging, "sentry_sdk_instance", sentry)
+    monkeypatch.setattr(litellm_logging, "capture_exception", None)
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    proxy_logging.alerting = ["sentry"]
+    proxy_logging.alert_types = [AlertType.db_exceptions]
+    await proxy_logging.failure_handler(
+        original_exception=error, duration=1.0, call_type="get_data", traceback_str=traceback_str
+    )
+    for _ in range(20):
+        if sentry.capture_message.called:
+            break
+        await asyncio.sleep(0)
+    return sentry.capture_message.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_failure_handler_alert_names_the_exception_and_keeps_the_traceback_tail(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head: Final = "Args passed in: {'table_name': 'combined_view'}\n" * 40
+    tail: Final = 'File "httpx/_transports/default.py", line 101\nhttpx.ReadError: connection reset\n'
+    alert: Final = await _db_failure_sentry_message(
+        proxy_logging, monkeypatch, httpx.ReadError("connection reset"), head + tail
+    )
+    lead: Final = "Message: DB read/write call failed: ReadError: connection reset"
+    assert lead in alert, alert
+    assert alert.endswith(tail), alert
+    assert len(alert.split(lead, 1)[1]) == 1000, alert
+
+
+@pytest.mark.asyncio
+async def test_failure_handler_alert_redacts_a_secret_cut_by_the_traceback_window(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_tail: Final = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"
+    traceback_str: Final = "x" * 2000 + f"'token': 'sk-0123456789{secret_tail}'\n" + "y" * 960
+    alert: Final = await _db_failure_sentry_message(proxy_logging, monkeypatch, httpx.ReadError(""), traceback_str)
+    assert "y" * 960 in alert, alert
+    assert secret_tail[-20:] not in alert, alert
 
 
 @pytest.mark.asyncio

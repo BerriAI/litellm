@@ -1,11 +1,13 @@
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Final
 
 import httpx
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import (
     get_secret_str,
@@ -94,4 +96,14 @@ class CloudflareChatConfig(OpenAIGPTConfig):
         return CloudflareError(
             status_code=status_code,
             message=error_message,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key
+            or litellm.cloudflare_api_key
+            or litellm.api_key
+            or get_secret_str("CLOUDFLARE_API_KEY"),
+            api_base=target.api_base or litellm.api_base or get_secret_str("CLOUDFLARE_API_BASE"),
         )
