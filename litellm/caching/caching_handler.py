@@ -1783,7 +1783,12 @@ class LLMCachingHandler:
         )
         from litellm.utils import call_headers
 
-        logging_obj.record_call_credential(request_kwargs.get("api_key"), call_headers(request_kwargs))
+        cached_api_base: Final = request_kwargs.get("api_base")
+        logging_obj.record_call_target(
+            cached_api_base if isinstance(cached_api_base, str) else None,
+            request_kwargs.get("api_key"),
+            call_headers(request_kwargs),
+        )
 
         logging_obj.caching_details = CachingDetails(
             cache_hit=True,

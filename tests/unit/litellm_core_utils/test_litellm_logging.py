@@ -928,6 +928,9 @@ _URL_PASSWORD: Final = "pass" + "word-" + "x" * 8
         ),
         pytest.param("", "", id="empty"),
         pytest.param("https://*****@host.test/v1", "https://*****@host.test/v1", id="already_masked"),
+        pytest.param(
+            "https://host.test/v1?key=*****efg", "https://host.test/v1?key=*****efg", id="masked_key_without_its_slash"
+        ),
     ],
 )
 def test_mask_api_base_credentials_hides_the_userinfo_and_a_key_query(api_base: str, masked: str) -> None:
@@ -1019,7 +1022,7 @@ async def test_a_cache_hit_logs_the_api_base_without_its_userinfo_password(
     monkeypatch.setattr(litellm, "cache", Cache(type="local"))
     respx_mock.post(host="host.test", path="/v1/chat/completions").respond(200, json=_OPENAI_ANSWER)
 
-    async def logged_call() -> StandardLoggingPayload:
+    async def logged_call() -> tuple[bool, str, str]:
         _ = await litellm.acompletion(
             model="openai/gpt-5.6",
             api_base=f"https://user:{_URL_PASSWORD}@host.test/v1",
@@ -1028,14 +1031,15 @@ async def test_a_cache_hit_logs_the_api_base_without_its_userinfo_password(
             caching=True,
         )
         logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
-        return cast(StandardLoggingPayload, logged["standard_logging_object"])
+        payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+        callback_params: Final = cast(dict[str, str], logged["litellm_params"])
+        return payload["cache_hit"] is True, payload["api_base"], callback_params["api_base"].rstrip("/")
 
     provider_call: Final = await logged_call()
     await asyncio.sleep(0.5)
-    payloads: Final = [provider_call, await logged_call()]
-    assert [(payload["cache_hit"] is True, payload["api_base"]) for payload in payloads] == [
-        (False, "https://*****@host.test/v1"),
-        (True, "https://*****@host.test/v1"),
+    assert [provider_call, await logged_call()] == [
+        (False, "https://*****@host.test/v1", "https://*****@host.test/v1"),
+        (True, "https://*****@host.test/v1", "https://*****@host.test/v1"),
     ]
 
 

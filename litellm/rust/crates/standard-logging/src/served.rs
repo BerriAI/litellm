@@ -73,12 +73,15 @@ fn is_host_and_port(authority: &str) -> bool {
 }
 
 /// `mask_api_base_credentials(api_base)`: the userinfo is masked by [`mask_url_userinfo`], then a
-/// `key=` query value is cut down to its last four characters.
+/// `key=` query value not masked already is cut down to its last four characters.
 pub fn mask_api_base_credentials(api_base: &str) -> String {
     let masked = mask_url_userinfo(api_base);
     let Some(at) = masked.find("key=") else {
         return masked;
     };
+    if masked[at + 4..].starts_with("*****") {
+        return masked;
+    }
     let tail_start = masked
         .char_indices()
         .rev()
@@ -222,6 +225,10 @@ mod tests {
     )]
     #[case::empty(Some(""), "")]
     #[case::already_masked(Some("https://*****@h.test/v1"), "https://*****@h.test/v1")]
+    #[case::masked_key_without_its_slash(
+        Some("https://h.test/v1?key=*****efg"),
+        "https://h.test/v1?key=*****efg"
+    )]
     fn the_api_base_is_masked_then_loses_its_trailing_slash(
         #[case] sent_to: Option<&str>,
         #[case] logged: &str,

@@ -894,6 +894,8 @@ def mask_api_base_credentials(api_base: str) -> str:
     if "key=" not in masked:
         return masked
     key_end: Final = masked.find("key=") + 4
+    if masked.startswith("*****", key_end):
+        return masked
     return masked[:key_end] + "*" * 5 + masked[-4:]
 
 
