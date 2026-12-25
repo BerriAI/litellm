@@ -89,6 +89,7 @@ from litellm.constants import (
     PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
+    SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
@@ -141,7 +142,6 @@ from litellm.litellm_core_utils.model_cost_table import (
     VersionCached,
     changed_in_place,
     model_cost_version,
-    row_fingerprint,
 )
 from litellm.litellm_core_utils.model_cost_table import (
     published as published_model_cost,
@@ -224,20 +224,6 @@ def _get_cached_custom_guardrail():
 
         _CustomGuardrail = CustomGuardrail
     return _CustomGuardrail
-
-
-def _get_cached_caching_handler_response():
-    """
-    Get cached CachingHandlerResponse class.
-    Lazy imports on first call to avoid loading caching_handler at import time.
-    Subsequent calls use cached class for better performance.
-    """
-    global _CachingHandlerResponse
-    if _CachingHandlerResponse is None:
-        from litellm.caching.caching_handler import CachingHandlerResponse
-
-        _CachingHandlerResponse = CachingHandlerResponse
-    return _CachingHandlerResponse
 
 
 def _get_cached_llm_caching_handler():
@@ -4562,17 +4548,6 @@ def _convert_stringified_numbers(value: object):
     return value
 
 
-_BEDROCK_REGION_PREFIXES: Final = (
-    "us.",
-    "eu.",
-    "apac.",
-    "jp.",
-    "au.",
-    "us-gov.",
-    "global.",
-    "ap-northeast-1.",
-)
-
 _TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
 _DERIVED_NATIVE_OUTPUT_FIELDS: Final = frozenset(
     {"supports_native_structured_output", "supports_bedrock_native_structured_output_by_default"}
@@ -4817,7 +4792,10 @@ def _resolve_builtin_model_cost_entry(
     the value names none, for the provider prefix the key itself carries,
     which is what ``get_model_info`` derives when it reads the key back.
     """
-    from litellm.llms.bedrock.common_utils import strip_bedrock_routing_prefix
+    from litellm.llms.bedrock.common_utils import (
+        get_bedrock_cross_region_inference_regions,
+        strip_bedrock_routing_prefix,
+    )
 
     segments: Final = key.split("/")
     match_provider: Final = provider or (segments[0] if len(segments) > 1 and segments[0] in LlmProvidersSet else "")
@@ -4829,8 +4807,12 @@ def _resolve_builtin_model_cost_entry(
     base: Final = (
         strip_bedrock_routing_prefix(prefix_free) if match_provider in ("bedrock", "bedrock_converse") else prefix_free
     )
+    region_prefixes: Final = (
+        *(f"{region}." for region in get_bedrock_cross_region_inference_regions()),
+        "ap-northeast-1.",
+    )
     region_stripped: Final = tuple(
-        base[len(region_prefix) :] for region_prefix in _BEDROCK_REGION_PREFIXES if base.startswith(region_prefix)
+        base[len(region_prefix) :] for region_prefix in region_prefixes if base.startswith(region_prefix)
     )
     stripped: Final = _strip_model_name(model=base, custom_llm_provider=match_provider) if match_provider else base
     row_names: Final = (key, *prefix_stripped, base, stripped)
@@ -4995,7 +4977,7 @@ def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_
     for key, registration in unmatched.items():
         if _prices_tokens_without_cache_read_price(registration):
             verbose_logger.warning(
-                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, usually this model's input price (0 when it has none). To price them separately, add %s to model_info",
+                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, usually this model's input price (0 when it has none), and a higher rate for a 1-hour cache write unless cache writes are priced at 0. To price them separately, add %s to model_info",
                 warning_display_name or key,
                 _unset_cache_prices(registration),
             )
@@ -5246,17 +5228,6 @@ class _LiveDeploymentReplay:
 def add_live_deployment_replay(replay: Callable[[], None]) -> None:
     """Add a callback that re-asserts another router core's live deployments after a refresh."""
     _LiveDeploymentReplay.extra = (*_LiveDeploymentReplay.extra, replay)
-
-
-def set_live_deployment_replay(replay: Callable[[], None]) -> None:
-    """Install the callback that re-asserts live router deployments after a refresh.
-
-    ``litellm.router`` installs this at import time. The seam exists because the
-    deployment metadata a refresh has to restore belongs to whichever Router
-    objects are alive at that moment, which this module cannot see, and importing
-    the router here would be circular.
-    """
-    _LiveDeploymentReplay.callback = replay
 
 
 def reapply_runtime_model_cost_registrations() -> None:
@@ -6233,23 +6204,6 @@ def remove_json_schema_refs(schema: _SchemaT, max_depth: int = 10) -> _SchemaT:
 
 
 _remove_json_schema_refs = remove_json_schema_refs
-
-
-def _remove_unsupported_params(
-    non_default_params: dict[str, object], supported_openai_params: list[str] | None
-) -> dict[str, object]:
-    """
-    Remove unsupported params from non_default_params
-    """
-    remove_keys: Final[list[str]] = []
-    if supported_openai_params is None:
-        return {}  # no supported params, so no optional openai params to send
-    for param in non_default_params:
-        if param not in supported_openai_params:
-            remove_keys.append(param)
-    for key in remove_keys:
-        non_default_params.pop(key, None)
-    return non_default_params
 
 
 def filter_out_litellm_params(
@@ -7269,6 +7223,7 @@ def get_optional_params(
             optional_params=optional_params,
             model=model,
             drop_params=bool(drop_params),
+            reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
         )
     elif custom_llm_provider == "azure":
         _azure_detection_model: Final = base_model or model
@@ -7610,31 +7565,6 @@ def get_order_filtered_deployments(
 
         return filtered_deployments
     return healthy_deployments
-
-
-def get_excluded_filtered_deployments(
-    healthy_deployments: list[dict],
-    excluded_deployment_ids: Iterable[str] | None = None,
-) -> list:
-    """
-    Filter out deployments whose `model_info.id` appears in `excluded_deployment_ids`.
-
-    Used by weighted-routing failover so a single logical request can re-pick
-    across the remaining deployments in the same model group after one of them
-    has failed.
-
-    If the filter would leave no deployments, an empty list is returned and the
-    caller decides what that means. Weighted failover lets it raise the usual
-    no-deployments error and fall through to the cross-group fallback path; the
-    retry skip in `async_get_healthy_deployments` deliberately falls back to the
-    unfiltered list, so a request every deployment refused still comes back with
-    the provider's own error rather than a no-deployments one.
-    """
-    if not excluded_deployment_ids:
-        return healthy_deployments
-
-    excluded_set: Final = set(excluded_deployment_ids)
-    return [d for d in healthy_deployments if (d.get("model_info") or {}).get("id") not in excluded_set]
 
 
 def _get_model_region(custom_llm_provider: str, litellm_params: LiteLLM_Params) -> str | None:
@@ -8223,8 +8153,8 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
         return None
 
 
-def _model_cost_row_read(model_info: ModelInfoBase) -> int:
-    return row_fingerprint(model_info["key"])
+def _model_cost_row_key(model_info: ModelInfoBase) -> str:
+    return model_info["key"]
 
 
 def _uncached_get_model_info_helper(
@@ -8244,7 +8174,7 @@ def _uncached_get_model_info_helper(
     )
 
 
-cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, rows_read=_model_cost_row_read)
+cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, row_key=_model_cost_row_key)
 _cached_get_model_info_helper = cached_get_model_info_helper
 
 
@@ -8947,12 +8877,19 @@ def _uncached_get_model_info(
 
 
 _cached_get_model_info: Final = VersionCached(
-    _uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+    _uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE, row_key=_model_cost_row_key
 )
-_cached_get_server_derived_model_info: Final = VersionCached(_uncached_get_model_info)
+_cached_get_server_derived_model_info: Final = VersionCached(
+    _uncached_get_model_info,
+    maxsize=MODEL_INFO_CACHE_SIZE,
+    row_key=_model_cost_row_key,
+    refreshed_every=SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
+)
 
 
-_cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+_cached_server_model_info: Final = VersionCached(
+    _build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE, row_key=_model_cost_row_key
+)
 
 
 def _uncached_get_catalog_model_info(
@@ -8966,7 +8903,7 @@ def _uncached_get_catalog_model_info(
 
 
 get_catalog_model_info: Final = VersionCached(
-    _uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+    _uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE, row_key=_model_cost_row_key
 )
 
 
@@ -8980,9 +8917,14 @@ def _uncached_model_info_with_batch_rates(
 
 
 _cached_model_info_with_batch_rates: Final = VersionCached(
-    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE, row_key=_model_cost_row_key
 )
-_cached_server_derived_model_info_with_batch_rates: Final = VersionCached(_uncached_model_info_with_batch_rates)
+_cached_server_derived_model_info_with_batch_rates: Final = VersionCached(
+    _uncached_model_info_with_batch_rates,
+    maxsize=MODEL_INFO_CACHE_SIZE,
+    row_key=_model_cost_row_key,
+    refreshed_every=SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
+)
 
 
 def get_model_info(
@@ -12328,6 +12270,8 @@ class ProviderConfigManager:
             from litellm.llms.deepseek.common_utils import DeepSeekModelInfo
 
             return DeepSeekModelInfo()
+        elif LlmProviders.NEBIUS == provider:
+            return litellm.NebiusConfig()
         elif LlmProviders.OPENROUTER == provider:
             from litellm.llms.openrouter.common_utils import OpenRouterModelInfo
 
@@ -12463,18 +12407,6 @@ class ProviderConfigManager:
             from litellm.llms.gemini.batches.transformation import GeminiBatchesConfig
 
             return GeminiBatchesConfig()
-        return None
-
-    @staticmethod
-    def get_provider_vector_store_config(
-        provider: LlmProviders,
-    ) -> CustomLogger | None:
-        from litellm.integrations.vector_store_integrations.bedrock_vector_store import (
-            BedrockVectorStore,
-        )
-
-        if LlmProviders.BEDROCK == provider:
-            return BedrockVectorStore.get_initialized_custom_logger()
         return None
 
     @staticmethod

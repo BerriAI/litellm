@@ -235,6 +235,7 @@ from litellm.litellm_core_utils.redact_messages import (
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
+    served_output_texts,
     with_served_output_texts,
 )
 from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier, usage_with_service_tier
@@ -266,7 +267,6 @@ from litellm.types.interactions import (
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_STRIPPED_FIELD
 from litellm.types.llms.openai import (
     AllMessageValues,
-    Batch,
     ChatCompletionSystemMessage,
     FineTuningJob,
     HttpxBinaryResponseContent,
@@ -502,6 +502,7 @@ _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit"})
+COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -1266,8 +1267,14 @@ class _LoggedReply:
 def _with_logged_reply(
     details: Mapping[str, object], logged: _LoggedReply
 ) -> dict[str, object]:  # mutable-ok: legacy logging hooks take and return the live call details
+    # Handlers that log this call later rebuild the reply from the provider's chunks, so they still need the text
+    # the caller was served, as the guardrail left it
+    masked_served_texts: Final = (
+        served_output_texts(logged.reply) if details.get(SERVED_OUTPUT_TEXTS_KEY) is not None else None
+    )
     return {
         **{key: value for key, value in details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
+        **({} if masked_served_texts is None else {SERVED_OUTPUT_TEXTS_KEY: masked_served_texts}),
         **{
             key: logged.reply
             for key in (*_SYNC_STREAMED_REPLY_KEYS, *_ASYNC_STREAMED_REPLY_KEYS)
@@ -4000,22 +4007,6 @@ class Logging(LiteLLMLoggingBaseClass):
             verbose_logger.debug("generate_content response cost normalization failed: %s", e)
             return None
 
-    async def _response_cost_calculator_async(
-        self,
-        result: ModelResponse
-        | ModelResponseStream
-        | EmbeddingResponse
-        | ImageResponse
-        | TranscriptionResponse
-        | TextCompletionResponse
-        | HttpxBinaryResponseContent
-        | RerankResponse
-        | Batch
-        | FineTuningJob,
-        cache_hit: bool | None = None,
-    ) -> float | None:
-        return self.response_cost_calculator(result=result, cache_hit=cache_hit)
-
     @staticmethod
     def is_sync_litellm_request(litellm_params: _ParamsLookup) -> bool:
         """True for sync SDK entrypoints (``completion``), false for async (``acompletion``, etc.)."""
@@ -4679,13 +4670,6 @@ class Logging(LiteLLMLoggingBaseClass):
                 "current_attempt_api_call_start_time"
             )
         return
-
-    def has_run_logging(
-        self,
-        event_type: Literal["async_success", "sync_success", "async_failure", "sync_failure"],
-    ) -> None:
-        """Deprecated alias of mark_logging_complete, kept for callers of the old name"""
-        self.mark_logging_complete(event_type=event_type)
 
     def should_run_callback(self, callback: object, litellm_params: object, event_hook: str) -> bool:
         if litellm.global_disable_no_log_param:
