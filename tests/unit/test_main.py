@@ -6607,13 +6607,27 @@ async def test_acompletion_assembles_an_openai_stream_into_a_complete_response(m
     assert (response.choices[0].finish_reason, response.choices[0].message.content) == ("stop", "Hello")
 
 
-async def test_acompletion_assembles_a_mock_response_stream_into_a_complete_response() -> None:
+@pytest.mark.parametrize(
+    "routing",
+    [
+        pytest.param({}, id="direct"),
+        pytest.param({"fallbacks": ["openai/gpt-6-sol"]}, id="fallbacks"),
+        pytest.param(
+            {"model_list": [{"model_name": "openai/gpt-6-luna", "litellm_params": {"model": "openai/gpt-6-luna"}}]},
+            id="model_list",
+        ),
+    ],
+)
+async def test_acompletion_assembles_a_mock_response_stream_into_a_complete_response(
+    routing: dict[str, object],
+) -> None:
     response: Final = await litellm.acompletion(
         model="openai/gpt-6-luna",
         messages=[{"role": "user", "content": "Say hello."}],
         mock_response="Hello there",
         stream=True,
         complete_response=True,
+        **routing,
     )
 
     assert isinstance(response, litellm.ModelResponse), response

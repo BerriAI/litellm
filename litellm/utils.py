@@ -3074,7 +3074,11 @@ def client(original_function):
                     await _run_success_deployment_hook_on_converted_chat_stream(
                         result=result, request_data=kwargs, call_type=call_type
                     )
-                if "complete_response" in kwargs and kwargs["complete_response"] is True:
+                if (
+                    "complete_response" in kwargs
+                    and kwargs["complete_response"] is True
+                    and not isinstance(result, (ModelResponse, TextCompletionResponse))
+                ):
                     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
                     bedrock_stream: Final = (
