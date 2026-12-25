@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
+from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.base_llm.managed_resources.utils import (
@@ -5186,20 +5187,42 @@ def _resolve_all_team_model_sentinel_for_auth_check(
     return list(dict.fromkeys(non_sentinel_models + proxy_models))
 
 
+def _access_groups_a_teamless_caller_may_use(deployment: Mapping[str, object]) -> tuple[str, ...]:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    groups: Final = model_info.get("access_groups")
+    if not team_may_use_deployment(model_info.get("team_id"), None) or not isinstance(groups, list):
+        return ()
+    return tuple(group for group in _OBJECTS_ADAPTER.validate_python(groups) if isinstance(group, str))
+
+
+def _model_access_groups(
+    model: str,
+    llm_router: RegistryReader,
+    models: Sequence[str],
+    team_id: str | None,
+    teamless_key: bool,
+) -> Mapping[str, Sequence[str]]:
+    registry: Final = llm_router.registry()
+    access_groups: Final = registry.access_groups(model_name=model, team_id=team_id)
+    if not teamless_key or not any(m in access_groups for m in models):
+        return access_groups
+    teamless_groups: Final = frozenset(
+        chain.from_iterable(map(_access_groups_a_teamless_caller_may_use, registry.deployments(model) or ()))
+    )
+    return {group: names for group, names in access_groups.items() if group in teamless_groups}
+
+
 def check_model_access_helper(
     model: str,
     llm_router: RegistryReader | None,
     models: list[str],
     team_model_aliases: dict[str, str] | None = None,
     team_id: str | None = None,
+    teamless_key: bool = False,
 ) -> bool:
-    ## check if model in allowed model names
-    from collections import defaultdict
-
-    access_groups: dict[str, list[str]] = defaultdict(list)
-
-    if llm_router:
-        access_groups = llm_router.registry().access_groups(model_name=model, team_id=team_id)
+    access_groups: Final[Mapping[str, Sequence[str]]] = (
+        _model_access_groups(model, llm_router, models, team_id, teamless_key) if llm_router else MappingProxyType({})
+    )
 
     models = _resolve_all_team_model_sentinel_for_auth_check(
         models=models,
@@ -5374,6 +5397,7 @@ def _can_object_call_model(
             models=models,
             team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
+            teamless_key=object_type == "key" and team_id is None,
         ):
             return True
     if any(

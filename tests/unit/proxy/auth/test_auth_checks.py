@@ -39,6 +39,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import (
     _team_soft_budget_check,
+    can_key_call_model,
     can_team_access_model,
     check_opaque_inference_controls,
     common_checks,
@@ -1835,6 +1836,64 @@ async def test_a_team_model_limit_reads_only_the_config_wildcards_the_team_may_u
             llm_router=router,
         )
     assert exc_info.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+_TEAM_B_INTERNAL_NAME: Final = "model_name_team-b_1234"
+
+
+def _router_where_team_b_shares_access_groups() -> litellm.Router:
+    def deployment(model_name: str, model_id: str, groups: list[str], team_id: str | None = None) -> dict[str, object]:
+        team_info: Final = {} if team_id is None else {"team_id": team_id, "team_public_model_name": "nova"}
+        return {
+            "model_name": model_name,
+            "litellm_params": {"model": "openai/*" if "*" in model_name else "openai/gpt-5.4-nano", "api_key": "k"},
+            "model_info": {"id": model_id, "access_groups": groups, **team_info},
+        }
+
+    return litellm.Router(
+        model_list=[
+            deployment("nova", "nova-global", ["nova-group"]),
+            deployment(_TEAM_B_INTERNAL_NAME, "nova-team-b", ["nova-group"], team_id="team-b"),
+            deployment("wild/*", "wild-global", ["wild-group"]),
+            deployment("teamwild/*", "wild-team-b", ["wild-group"], team_id="team-b"),
+            deployment("mixed", "mixed-team-b", ["mixed-group"], team_id="team-b"),
+            deployment("mixed", "mixed-global", ["other-group"]),
+        ],
+        model_group_alias={"alias-to-internal": _TEAM_B_INTERNAL_NAME, "alias-to-global": "nova"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "group", "model", "allowed"),
+    [
+        (None, "nova-group", "nova", True),
+        (None, "nova-group", _TEAM_B_INTERNAL_NAME, False),
+        (None, "nova-group", "alias-to-global", True),
+        (None, "nova-group", "alias-to-internal", False),
+        (None, "wild-group", "wild/gpt-5.4-nano", True),
+        (None, "wild-group", "teamwild/gpt-5.4-nano", False),
+        (None, "other-group", "mixed", True),
+        (None, "mixed-group", "mixed", False),
+        ("team-b", "nova-group", _TEAM_B_INTERNAL_NAME, True),
+        ("team-b", "nova-group", "alias-to-internal", True),
+        ("team-b", "wild-group", "teamwild/gpt-5.4-nano", True),
+        ("team-b", "mixed-group", "mixed", True),
+    ],
+)
+async def test_a_key_access_group_grants_another_teams_deployment_only_to_that_team(
+    team_id: str | None, group: str, model: str, allowed: bool
+):
+    router: Final = _router_where_team_b_shares_access_groups()
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[group], team_id=team_id)
+
+    if allowed:
+        assert await can_key_call_model(model=model, llm_model_list=None, valid_token=key, llm_router=router) is True
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await can_key_call_model(model=model, llm_model_list=None, valid_token=key, llm_router=router)
+    assert exc_info.value.code == "403"
+    assert exc_info.value.type == ProxyErrorTypes.key_model_access_denied
 
 
 # ---------------------------------------------------------------------------
