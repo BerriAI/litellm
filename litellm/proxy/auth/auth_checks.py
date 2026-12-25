@@ -5958,7 +5958,9 @@ async def can_key_call_resolved_model(
     valid_token: UserAPIKeyAuth,
     llm_router: RegistryReader | None,
 ) -> None:
-    await _can_key_call_resolved_model(model, llm_model_list, valid_token.dashboard_model_access_auth(), llm_router)
+    await _can_key_call_resolved_model(
+        model, llm_model_list, valid_token.dashboard_model_access_auth(), llm_router, customer_auth=valid_token
+    )
 
 
 async def _can_key_call_resolved_model(
@@ -5966,6 +5968,8 @@ async def _can_key_call_resolved_model(
     llm_model_list: Sequence[object] | None,
     valid_token: UserAPIKeyAuth,
     llm_router: RegistryReader | None,
+    *,
+    customer_auth: UserAPIKeyAuth,
 ) -> None:
     from litellm.proxy.auth.customer_hierarchy_auth import check_customer_hierarchy_model_access
     from litellm.proxy.proxy_server import (
@@ -5974,9 +5978,11 @@ async def _can_key_call_resolved_model(
         user_api_key_cache,
     )
 
-    check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
-    if valid_token.customer_hierarchy is not None:
-        check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router, valid_token.team_id)
+    check_customer_model_access(model=model, valid_token=customer_auth, llm_router=llm_router)
+    if customer_auth.customer_hierarchy is not None:
+        check_customer_hierarchy_model_access(
+            customer_auth.customer_hierarchy, model, llm_router, customer_auth.team_id
+        )
     if not _key_inherits_team_models(valid_token):
         await can_key_call_model(
             model=model,
@@ -6088,7 +6094,7 @@ async def _can_key_call_resolved_model(
                 model=model,
                 end_user_object=end_user_object,
                 llm_router=llm_router,
-                valid_token=valid_token,
+                valid_token=customer_auth,
             )
 
 

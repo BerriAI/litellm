@@ -3430,3 +3430,53 @@ def test_end_user_model_limit_reads_only_the_calling_teams_wildcard(team_id: str
     with pytest.raises(ProxyException) as denied:
         check()
     assert denied.value.code == "403"
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["customer_hierarchy", "customer_scope", "end_user"])
+@pytest.mark.parametrize(("billed_team_id", "allowed"), [("team-y", True), ("team-x", False)])
+async def test_dashboard_session_customer_limit_reads_the_billed_teams_deployments(
+    monkeypatch: pytest.MonkeyPatch, limit: str, billed_team_id: str, allowed: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UI_TEAM_ID
+    from litellm.proxy.auth import auth_checks
+    from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
+
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(auth_checks, "can_personal_key_call_model_via_teams", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        auth_checks,
+        "get_end_user_object",
+        AsyncMock(return_value=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["my-tag"])),
+    )
+    origin_auth: Final = UserAPIKeyAuth(
+        user_id="member",
+        team_id=UI_TEAM_ID,
+        api_key="dashboard",
+        end_user_id="end-user" if limit == "end_user" else None,
+        customer_hierarchy=CustomerHierarchyAuth(
+            customer_member_id="customer-member",
+            scopes=(CustomerScopeAuth(key="customer_member", entity_id="customer-member", allowed_models=("my-tag",)),),
+        )
+        if limit == "customer_hierarchy"
+        else None,
+    )
+    origin: Final = (
+        origin_auth.with_customer_model_scopes((("my-tag",),)) if limit == "customer_scope" else origin_auth
+    )
+    billed: Final = origin.model_copy(update={"team_id": billed_team_id})
+    billed.bind_dashboard_session(origin, model="dup-name")
+
+    def check() -> "asyncio.Future[None]":
+        return auth_checks.can_key_call_resolved_model(
+            model="dup-name", llm_model_list=None, valid_token=billed, llm_router=_two_teams_sharing_a_model_name()
+        )
+
+    if allowed:
+        await check()
+        return
+    with pytest.raises(ProxyException) as denied:
+        await check()
+    assert denied.value.type == "customer_model_access_denied"
