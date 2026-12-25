@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
+import time_machine
 
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
 from litellm.litellm_core_utils.cli_keyring import (
@@ -1222,7 +1223,7 @@ class _FakeKeyringModule:
         if self.set_error is not None:
             raise self.set_error
         if not self.discard:
-            self.entries[username] = password
+            self.entries = {**self.entries, username: password}
 
     def delete_password(self, service_name, username):
         self.calls.append(("delete", service_name, username))
@@ -1230,7 +1231,11 @@ class _FakeKeyringModule:
             raise self.delete_error
         if username not in self.entries:
             raise _NoSuchEntry(username)
-        del self.entries[username]
+        self.entries = _without_entry(self.entries, username)
+
+
+def _without_entry(entries, username):
+    return {name: value for name, value in entries.items() if name != username}
 
 
 class _ProcessKilled(BaseException):
@@ -1255,9 +1260,9 @@ class _DeleteThenAddKeyringModule(_FakeKeyringModule):
             raise RuntimeError(f"{username} refused")
         self._die_at(("replace", username))
         if username in self.entries:
-            del self.entries[username]
+            self.entries = _without_entry(self.entries, username)
             self._die_at(("deleted", username))
-        self.entries[username] = password
+        self.entries = {**self.entries, username: password}
 
     def delete_password(self, service_name, username):
         self._count_a_write()
@@ -1517,15 +1522,18 @@ class TestKeyringVault:
         assert KeyringVault().erase() == KeyringUnreachable()
 
 
+_RENEWED_AT: Final = 1_900_000_000.0
+
+
 def _about_to_expire():
     return CliTokenRecord(
-        base_url=SERVER, key="sk-first", refresh_token="rt-spent", timestamp=1000.0, expires_at=time.time() + 60
+        base_url=SERVER, key="sk-first", refresh_token="rt-spent", timestamp=1000.0, expires_at=_RENEWED_AT + 60
     )
 
 
 def _renewed():
     return CliTokenRecord(
-        base_url=SERVER, key="sk-renewed", refresh_token="rt-renewed", timestamp=2000.0, expires_at=time.time() + 86400
+        base_url=SERVER, key="sk-renewed", refresh_token="rt-renewed", timestamp=2000.0, expires_at=_RENEWED_AT + 86400
     )
 
 
@@ -1627,7 +1635,7 @@ class TestARenewalStoppedMidSave:
         save_cli_token(_about_to_expire(), vault=KeyringVault())
         fake.kill_at = ("replace", KEYRING_ACCOUNT)
         new_login = CliTokenRecord(
-            base_url=base_url, key="sk-new", refresh_token="rt-new", timestamp=2000.0, expires_at=time.time() + 86400
+            base_url=base_url, key="sk-new", refresh_token="rt-new", timestamp=2000.0, expires_at=_RENEWED_AT + 86400
         )
 
         with pytest.raises(_ProcessKilled):
@@ -1639,8 +1647,10 @@ class TestARenewalStoppedMidSave:
     def test_the_renewed_key_is_judged_by_its_own_expiry(self, renewal_stopped_at):
         """The stopped save never rewrote the token file, which still carries the expiry of the key it replaced."""
         renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
+        record = load_cli_token(vault=KeyringVault())
 
-        assert is_cli_token_fresh(load_cli_token(vault=KeyringVault())) is True
+        with time_machine.travel(_RENEWED_AT, tick=False):
+            assert is_cli_token_fresh(record) is True
 
     def test_a_later_write_to_the_live_entry_alone_wins(self, renewal_stopped_at):
         """A sign-in by a litellm version that predates staging writes only the live entry, and is newer
@@ -1658,7 +1668,7 @@ class TestARenewalStoppedMidSave:
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
         fake.kill_at = ("deleted", KEYRING_STAGING_ACCOUNT)
         next_renewal = CliTokenRecord(
-            base_url=SERVER, key="sk-next", refresh_token="rt-next", timestamp=3000.0, expires_at=time.time() + 86400
+            base_url=SERVER, key="sk-next", refresh_token="rt-next", timestamp=3000.0, expires_at=_RENEWED_AT + 86400
         )
 
         with pytest.raises(_ProcessKilled):
