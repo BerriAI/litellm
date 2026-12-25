@@ -1206,8 +1206,21 @@ def _remembered_deployment(pool: _GuardrailPool, picks: GuardrailPicks | None) -
     return pool.deployments[position]
 
 
+def _deployments_running(
+    pool: _GuardrailPool, eligible: Callable[[CustomGuardrail], bool] | None
+) -> tuple["GuardrailTypedDict", ...]:
+    if eligible is None:
+        return ()
+    return tuple(
+        entry for entry in pool.deployments if any(eligible(member) for member in _deployment_callbacks(entry))
+    )
+
+
 def _pick_guardrail_deployment(
-    pool: _GuardrailPool, eligible: Callable[[CustomGuardrail], bool], picks: GuardrailPicks | None = None
+    pool: _GuardrailPool,
+    eligible: Callable[[CustomGuardrail], bool],
+    picks: GuardrailPicks | None = None,
+    eligible_if_none_is: Callable[[CustomGuardrail], bool] | None = None,
 ) -> tuple[CustomGuardrail, ...]:
     from litellm.proxy.proxy_server import llm_router
     from litellm.router_strategy.simple_shuffle import simple_shuffle
@@ -1215,9 +1228,7 @@ def _pick_guardrail_deployment(
     remembered: Final = _remembered_deployment(pool, picks)
     if remembered is not None:
         return _deployment_callbacks(remembered)
-    candidates: Final = tuple(
-        entry for entry in pool.deployments if any(eligible(member) for member in _deployment_callbacks(entry))
-    )
+    candidates: Final = _deployments_running(pool, eligible) or _deployments_running(pool, eligible_if_none_is)
     if not candidates or llm_router is None:
         return ()
     registry: Final = llm_router.registry()
@@ -1246,6 +1257,7 @@ def load_balanced_callbacks(
     *,
     eligible_only: bool = False,
     picks: GuardrailPicks | None = None,
+    eligible_if_none_is: Callable[[CustomGuardrail], bool] | None = None,
 ) -> tuple[CustomLogger, ...]: ...
 
 
@@ -1256,6 +1268,7 @@ def load_balanced_callbacks(
     *,
     eligible_only: bool = False,
     picks: GuardrailPicks | None = None,
+    eligible_if_none_is: Callable[[CustomGuardrail], bool] | None = None,
 ) -> tuple[object, ...]: ...
 
 
@@ -1265,6 +1278,7 @@ def load_balanced_callbacks(
     *,
     eligible_only: bool = False,
     picks: GuardrailPicks | None = None,
+    eligible_if_none_is: Callable[[CustomGuardrail], bool] | None = None,
 ) -> tuple[object, ...]:
     pools: Final = _guardrail_pools()
     if not pools:
@@ -1278,7 +1292,7 @@ def load_balanced_callbacks(
             return ()
         return tuple(
             member
-            for member in _pick_guardrail_deployment(pool, eligible, picks)
+            for member in _pick_guardrail_deployment(pool, eligible, picks, eligible_if_none_is)
             if not eligible_only or eligible(member)
         )
 

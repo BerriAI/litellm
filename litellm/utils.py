@@ -134,7 +134,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
 )
 from litellm.litellm_core_utils.guardrail_load_balancing import (
     GuardrailPicks,
-    custom_code_overrides_hook_without_its_check,
+    overrides_hook_without_its_check,
     proxy_load_balanced_callbacks,
 )
 from litellm.litellm_core_utils.model_cost_table import (
@@ -2256,13 +2256,11 @@ async def async_pre_call_deployment_hook(
     modified_kwargs = dict(resolved)
     callbacks: Final = proxy_load_balanced_callbacks(
         litellm.callbacks,
-        lambda member: (
-            member.runs_pre_call_deployment_hook(kwargs)
-            or custom_code_overrides_hook_without_its_check(
-                member, "async_pre_call_deployment_hook", "runs_pre_call_deployment_hook"
-            )
-        ),
+        lambda member: member.runs_pre_call_deployment_hook(kwargs),
         GuardrailPicks(),
+        eligible_if_none_is=lambda member: overrides_hook_without_its_check(
+            member, "async_pre_call_deployment_hook", "runs_pre_call_deployment_hook"
+        ),
     )
     if (
         include_v2
@@ -2351,13 +2349,11 @@ async def _post_call_success_deployment_response(
 
     callbacks: Final = proxy_load_balanced_callbacks(
         litellm.callbacks,
-        lambda member: (
-            member.runs_post_call_deployment_hook(request_data)
-            or custom_code_overrides_hook_without_its_check(
-                member, "async_post_call_success_deployment_hook", "runs_post_call_deployment_hook"
-            )
-        ),
+        lambda member: member.runs_post_call_deployment_hook(request_data),
         GuardrailPicks(),
+        eligible_if_none_is=lambda member: overrides_hook_without_its_check(
+            member, "async_post_call_success_deployment_hook", "runs_post_call_deployment_hook"
+        ),
     )
     if (
         include_v2

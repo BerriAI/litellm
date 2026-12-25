@@ -26,6 +26,7 @@ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessin
 from litellm.proxy.guardrails import guardrail_registry
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPI
 from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.llm_shield_proxy import LLMShieldProxyGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.payload import MutableRequest
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
@@ -34,7 +35,7 @@ from litellm.router_api import ChangeSet
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.guardrails import Guardrail, GuardrailEventHooks, GuardrailStreamScope
 from litellm.types.router import GuardrailTypedDict
-from litellm.types.utils import CallTypes, CallTypesLiteral, ModelResponseStream
+from litellm.types.utils import CallTypes, CallTypesLiteral, LLMResponseTypes, ModelResponseStream
 
 
 class MockGuardrail(CustomGuardrail):
@@ -1056,16 +1057,27 @@ async def _fake_llm_shield(
     )
 
 
+class WrappingLLMShield(LLMShieldProxyGuardrail):
+    async def async_pre_call_deployment_hook(
+        self, kwargs: MutableRequest, call_type: CallTypes | None
+    ) -> MutableRequest | None:
+        return await super().async_pre_call_deployment_hook(kwargs, call_type)
+
+    async def async_post_call_success_deployment_hook(
+        self, request_data: MutableRequest, response: LLMResponseTypes, call_type: CallTypes | None
+    ) -> object:
+        return await super().async_post_call_success_deployment_hook(request_data, response, call_type)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shield_class", (LLMShieldProxyGuardrail, WrappingLLMShield))
 @pytest.mark.parametrize("second_copy_mode", ("post_call", "pre_call"))
 async def test_a_pooled_llm_shield_behind_the_deployment_hooks_masks_and_restores_every_request(
-    second_copy_mode: str, monkeypatch: pytest.MonkeyPatch
+    shield_class: type[LLMShieldProxyGuardrail], second_copy_mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     modes: Final = (["pre_call", "post_call"], second_copy_mode)
     copies: Final = tuple(
-        LLMShieldProxyGuardrail(
-            api_key="test-key", api_base="http://shield.test", guardrail_name="shield", event_hook=mode
-        )
+        shield_class(api_key="test-key", api_base="http://shield.test", guardrail_name="shield", event_hook=mode)
         for mode in modes
     )
     for copy in copies:
