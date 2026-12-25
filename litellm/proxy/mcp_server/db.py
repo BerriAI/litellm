@@ -2878,11 +2878,16 @@ _SAVED_NAMES: Final = TypeAdapter(tuple[SavedServerNames, ...])
 
 
 async def saved_server_names(prisma_client: PrismaClient, *, leaving_out: str) -> tuple[SavedServerNames, ...]:
-    """Every saved server's names but one's, whatever its approval status, as the primary has them now."""
+    """Every saved server's names but one's, waiting and rejected ones included, as the primary has them now.
+
+    A sign-in draft is left out: it is no saved server, and an add may take its name.
+    """
     query: Final = (
-        'SELECT server_id, alias, server_name, mcp_access_groups FROM "LiteLLM_MCPServerTable" WHERE server_id <> $1'
+        'SELECT server_id, alias, server_name, mcp_access_groups FROM "LiteLLM_MCPServerTable" '
+        "WHERE server_id <> $1 AND approval_status IS DISTINCT FROM $2"
     )
-    return _SAVED_NAMES.validate_python(await query_raw_rows(prisma_client.writer_db, query, leaving_out))
+    rows: Final = await query_raw_rows(prisma_client.writer_db, query, leaving_out, MCPApprovalStatus.draft.value)
+    return _SAVED_NAMES.validate_python(rows)
 
 
 async def mcp_identifier_is_granted(prisma_client: PrismaClient, identifiers: Sequence[str]) -> bool:

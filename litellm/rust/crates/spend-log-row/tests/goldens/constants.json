@@ -99,6 +99,9 @@
   "instruction",
   "task"
  ],
+ "_REDACTED_SEARCH_REQUEST_FIELDS": [
+  "query"
+ ],
  "_NESTED_REQUEST_FIELDS": [
   "extra_body",
   "additional_args",
@@ -168,6 +171,12 @@
  "_RERANK_CALL_TYPES": [
   "arerank",
   "rerank"
+ ],
+ "_SEARCH_CALL_TYPES": [
+  "asearch",
+  "avector_store_search",
+  "search",
+  "vector_store_search"
  ],
  "BATCH_COST_REQUEST_ID_SUFFIX": [
   "_batch_cost"

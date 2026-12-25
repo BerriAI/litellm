@@ -93,6 +93,20 @@ def _refuse_closed_server(
         )
 
 
+async def servers_open_to_roles(prisma_client: "PrismaClient", server_ids: Sequence[str]) -> tuple[str, ...]:
+    """Which of these servers a role may add a tool of, by the rules the save follows, so a picker lists no tool the
+    save refuses."""
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    configured: Final = global_mcp_server_manager.config_mcp_servers
+    named: Final = tuple(dict.fromkeys(server_ids))
+    asked: Final = frozenset(named)
+    rows: Final = await MCPServerRepository(prisma_client, use_writer=True).table.find_many()
+    saved: Final = {row.server_id: readable_mcp_server(row) for row in rows if row.server_id in asked}
+    with_accounts: Final = await servers_with_accounts(prisma_client.writer_db, named)
+    return tuple(each for each in named if each not in with_accounts and _may_be_added(each, saved, configured))
+
+
 async def check_role_toolset(
     prisma_client: "PrismaClient",
     caller: UserAPIKeyAuth,

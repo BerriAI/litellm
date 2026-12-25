@@ -313,6 +313,7 @@ def test_a_used_link_stays_ended_when_the_sign_up_that_used_it_fails(
 
 _HOLD: Final = """
 CREATE SEQUENCE claim_writes;
+GRANT USAGE ON SEQUENCE claim_writes TO PUBLIC;
 CREATE FUNCTION hold_first_claim_write() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF nextval('claim_writes') = 1 THEN PERFORM pg_advisory_xact_lock(hashtext('first_claim')); END IF;
