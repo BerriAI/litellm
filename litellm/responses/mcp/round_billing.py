@@ -175,9 +175,18 @@ def billed_for_every_round(
         if isinstance(first_cost, (int, float)) and isinstance(final_cost, (int, float))
         else None
     )
-    billed: Final = final.model_copy(update=MappingProxyType({"usage": _usage_of_both_rounds(first, final)}))
+    billed: Final = final.model_copy(
+        update=MappingProxyType({"usage": _costing(_usage_of_both_rounds(first, final), total_cost)})
+    )
     set_hidden_params(billed, {**(get_hidden_params(final) or {}), "response_cost": total_cost})
     return billed
+
+
+def _costing(usage: ResponseAPIUsage | Usage | None, total_cost: float | None) -> ResponseAPIUsage | Usage | None:
+    """The summed `usage.cost` counts each round's fixed margin, so it shows the bill of every round instead."""
+    if usage is None or total_cost is None or not isinstance(getattr(usage, "cost", None), (int, float)):
+        return usage
+    return usage.model_copy(update={"cost": total_cost})
 
 
 @contextmanager

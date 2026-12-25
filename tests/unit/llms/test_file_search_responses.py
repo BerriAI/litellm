@@ -1154,6 +1154,7 @@ class _RowRecorder(CustomLogger):
         super().__init__()
         self.logged: tuple[StandardLoggingPayload, ...] = ()
         self.responses: tuple[object, ...] = ()
+        self.client_usage_cost: float | None = None
         self.first_row: Final = asyncio.Event()
 
     async def async_log_success_event(
@@ -1238,12 +1239,11 @@ async def _logged_emulated_file_search(stream: bool, call_id: str, **kwargs: Any
         ),
         **kwargs,
     )
-    client_text: Final = (
-        _streamed_text([event async for event in response])
-        if stream
-        else response.model_dump()["output"][1]["content"][0]["text"]
-    )
+    events: Final = [event async for event in response] if stream else []
+    final: Final = events[-1].response if stream else response
+    client_text: Final = _streamed_text(events) if stream else final.model_dump()["output"][1]["content"][0]["text"]
     assert client_text == _FS_ANSWER
+    recorder.client_usage_cost = final.usage.cost
     assert len(await recorder.rows()) == 1
     return recorder
 
@@ -1310,9 +1310,11 @@ async def test_emulated_file_search_charges_a_fixed_margin_once_per_request(anth
     monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": 0.01}})
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
 
-    row: Final = await _emulated_file_search_row(stream, f"fs-margin-{stream}")
+    recorder: Final = await _logged_emulated_file_search(stream, f"fs-margin-{stream}")
 
-    assert row["response_cost"] == pytest.approx(_round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND) + 0.01)
+    billed_once: Final = _round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND) + 0.01
+    assert recorder.logged[0]["response_cost"] == pytest.approx(billed_once)
+    assert recorder.client_usage_cost == pytest.approx(billed_once)
 
 
 @pytest.mark.asyncio
@@ -1460,6 +1462,8 @@ async def test_streamed_emulated_file_search_reports_the_search_progress_like_na
         for event in events
         if getattr(event, "output_index", None) == 0
     ]
+    opened: Final = next(event for event in events if event.type == "response.output_item.added")
+    assert opened.item.status == "in_progress"
     assert search_events == [
         ("response.output_item.added", search_call_id),
         ("response.file_search_call.in_progress", search_call_id),
