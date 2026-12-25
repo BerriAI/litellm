@@ -89,7 +89,6 @@ from litellm.proxy.auth.resolvers.grants import (
     LookupDegraded,
     ResolvedGrants,
     UserGone,
-    UserLoader,
     UserLookup,
     raise_public,
     user_models,
@@ -313,13 +312,13 @@ class PythonAuthHost:
             check_cache_only=check_cache_only,
         )
 
-    def _grants(self, prisma_client: PrismaClient | None, load_user: UserLoader = get_user_object) -> GrantResolver:
+    def _grants(self, prisma_client: PrismaClient | None, *, from_database: bool = False) -> GrantResolver:
         return GrantResolver(
             prisma_client,
             self.user_api_key_cache,
             parent_otel_span=self.parent_otel_span,
             proxy_logging_obj=self.proxy_logging_obj,
-            load_user=load_user,
+            load_user=_user_object_from_database if from_database else get_user_object,
             load_team=get_team_object,
             load_membership=get_team_membership,
         )
@@ -418,7 +417,7 @@ class PythonAuthHost:
             UserLookup(user_id=key.user_id), team_id=key.team_id
         )
         outcome: Final = (
-            await self._grants(self.prisma_client, load_user=_user_object_from_database).resolve(
+            await self._grants(self.prisma_client, from_database=True).resolve(
                 UserLookup(user_id=key.user_id), team_id=key.team_id
             )
             if _minted_for_an_earlier_user_row(key, _resolved_user(cached))
