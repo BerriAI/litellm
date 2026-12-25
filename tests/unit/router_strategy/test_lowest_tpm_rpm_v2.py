@@ -1647,3 +1647,37 @@ def test_v2_sync_response_cache_hits_add_no_tokens_to_a_deployments_tpm(monkeypa
             router.completion(model="cached", messages=_asking("third provider call"))
 
     assert provider.call_count == 2, "only the two provider calls' 60 tokens count toward tpm 50"
+
+
+@pytest.mark.asyncio
+async def test_v2_counts_a_provider_response_whose_request_claims_a_cache_hit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _cached_router_with_tpm_for_one_provider_call()
+    deployment_id: Final = router.get_model_ids()[0]
+    logged: Final = create_standard_logging_payload()
+    logged["model_group"] = "cached"
+    logged["model_id"] = deployment_id
+    logged["total_tokens"] = 60
+    logged["hidden_params"]["litellm_model_name"] = "gpt-4o-mini"
+
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_FIXED_MINUTE),
+        respx.mock(assert_all_called=False) as upstream,
+    ):
+        provider: Final = _mock_chat_answer_of_30_tokens(upstream)
+        await router.lowesttpm_logger_v2.async_log_success_event(
+            kwargs={
+                "cache_hit": True,
+                "litellm_params": {"metadata": {"model_group": "cached"}, "model_info": {"id": deployment_id}},
+                "standard_logging_object": logged,
+            },
+            response_obj=litellm.ModelResponse(usage=litellm.Usage(total_tokens=60)),
+            start_time=_FIXED_MINUTE,
+            end_time=_FIXED_MINUTE,
+        )
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(model="cached", messages=_asking("over tpm 50"))
+
+    assert provider.call_count == 0, "the provider response's 60 tokens count toward tpm 50"
