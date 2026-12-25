@@ -2859,11 +2859,11 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
     if "input_schema" not in tool and is_custom_tool_fields(tool.get("type"), function, custom):
         yield _custom_tool_definition(custom if custom is not None else tool)
         return
-    declarations: Final = tool.get("functionDeclarations") or tool.get("function_declarations")
-    if isinstance(declarations, list):
+    declarations: Final = as_object_list(tool.get("functionDeclarations") or tool.get("function_declarations"))
+    if declarations is not None:
         for declaration in declarations:
-            if isinstance(declaration, Mapping):
-                yield declaration
+            if (fields := as_str_mapping(declaration)) is not None:
+                yield _google_declaration_definition(fields)
         return
     input_schema: Final = tool.get("input_schema")
     parameters: Final = input_schema or tool.get("parameters") or {}
@@ -2895,7 +2895,14 @@ def _custom_tool_definition(custom: Mapping[str, object]) -> Mapping[str, object
     }
 
 
-_FUNCTION_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters_json_schema", "parameters")
+_GOOGLE_DECLARATION_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters_json_schema", "parameters")
+
+
+def _google_declaration_definition(declaration: Mapping[str, object]) -> Mapping[str, object]:
+    parameters: Final = next(
+        (declaration[key] for key in _GOOGLE_DECLARATION_PARAMETERS_KEYS if declaration.get(key)), None
+    )
+    return {**declaration, "parameters": parameters}
 
 
 def _format_single_function_definition(function: Mapping[str, object]) -> tuple[str, ...]:
@@ -2903,7 +2910,7 @@ def _format_single_function_definition(function: Mapping[str, object]) -> tuple[
     if not function_name:
         return ()
     function_description: Final = function.get("description")
-    parameters_value: Final = next((function[key] for key in _FUNCTION_PARAMETERS_KEYS if function.get(key)), None)
+    parameters_value: Final = function.get("parameters") or function.get("parametersJsonSchema")
     parameters: Final = as_str_mapping(parameters_value) or {}
     properties: Final = parameters.get("properties")
     if isinstance(properties, Mapping) and properties:

@@ -1020,6 +1020,29 @@ def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters(sc
     )
 
 
+@pytest.mark.parametrize("alias_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_token_counter_counts_a_chat_tools_parameters_not_a_schema_alias_beside_it(alias_key: str):
+    with_alias: Final = {**_WEATHER_FUNCTION, alias_key: {"type": "object"}}
+
+    assert token_counter_new(
+        model="gpt-4o", messages=list(_USER_MESSAGES), tools=[_openai_tool(with_alias)]
+    ) == token_counter_new(model="gpt-4o", messages=list(_USER_MESSAGES), tools=[_openai_tool(_WEATHER_FUNCTION)])
+
+
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_token_counter_counts_the_json_schema_a_gemini_declaration_sends_over_its_parameters(schema_key: str):
+    json_schema_only: Final = {
+        "name": _WEATHER_FUNCTION["name"],
+        "description": _WEATHER_FUNCTION["description"],
+        schema_key: _WEATHER_FUNCTION["parameters"],
+    }
+    both: Final = {**json_schema_only, "parameters": {"type": "object"}}
+
+    assert token_counter_new(
+        model="gemini-2.5-pro", messages=list(_USER_MESSAGES), tools=[_gemini_tool(both)]
+    ) == token_counter_new(model="gemini-2.5-pro", messages=list(_USER_MESSAGES), tools=[_gemini_tool(json_schema_only)])
+
+
 # Azure AI Foundry DeepSeek-V4-Flash-0731 billed 295 prompt tokens for the weather tool with each of
 # these tool_choice values on 2026-10-17, the same as without one. On 2026-10-29 aiand's
 # deepseek-v4.1-flash billed 296 for each, and Fireworks' deepseek-v4p1-flash and OpenRouter's
