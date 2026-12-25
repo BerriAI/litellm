@@ -914,7 +914,14 @@ def _enforce_user_param_check(
         route=route, allowed_routes=LiteLLMRoutes.mcp_routes.value
     )
 
-    if is_post_method and is_openai_route and not is_mcp_route and "user" not in request_body:
+    unbilled_live_control: Final = RouteChecks.is_unbilled_live_session_control(route)
+    if (
+        is_post_method
+        and is_openai_route
+        and not is_mcp_route
+        and not unbilled_live_control
+        and "user" not in request_body
+    ):
         raise Exception(f"'user' param not passed in. 'enforce_user_param'={general_settings['enforce_user_param']}")
 
 
@@ -1240,9 +1247,9 @@ def model_max_budget_of(holder: ModelMaxBudgetHolder) -> Mapping[str, object] | 
 
 
 def route_skips_budget_checks(route: str) -> bool:
-    if route in BUDGET_ENFORCED_SIDE_EFFECT_ROUTES:
+    if route in BUDGET_ENFORCED_SIDE_EFFECT_ROUTES or RouteChecks.is_live_session_accept_route(route):
         return False
-    if route in MODEL_DISCOVERY_ROUTES:
+    if route in MODEL_DISCOVERY_ROUTES or RouteChecks.is_unbilled_live_session_control(route):
         return True
     if RouteChecks.runs_inference_checks(route=route):
         return False

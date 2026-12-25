@@ -1,5 +1,5 @@
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -5738,6 +5738,62 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         pytest.fail(f"History visibility could not run: {exc.detail}")
 
 
+def _live_request(route: str) -> Request:
+    return Request(scope={"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""})
+
+
+def _check_non_admin_route(route: str, key: UserAPIKeyAuth) -> None:
+    RouteChecks.non_proxy_admin_allowed_routes_check(
+        user_obj=None,
+        _user_role=LitellmUserRoles.INTERNAL_USER,
+        route=route,
+        request=_live_request(route),
+        valid_token=key,
+        request_data={},
+    )
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_the_live_inbound_grant_wildcard_passes_both_route_checks(action: str) -> None:
+    route: Final = f"/v1/live/sessions/live_abc/{action}"
+    granted: Final = UserAPIKeyAuth(
+        token="operator", user_role=LitellmUserRoles.INTERNAL_USER, allowed_routes=["/v1/live/sessions/*"]
+    )
+
+    assert RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=granted) is True
+    assert _check_non_admin_route(route, granted) is None
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+@pytest.mark.parametrize("allowed_routes", [None, []], ids=["none", "empty"])
+def test_an_ordinary_key_is_refused_the_live_inbound_routes(action: str, allowed_routes: list[str] | None) -> None:
+    ordinary: Final = UserAPIKeyAuth(
+        token="ordinary", user_role=LitellmUserRoles.INTERNAL_USER, allowed_routes=allowed_routes
+    )
+
+    with pytest.raises(ProxyException, match=r"allowed_routes include /v1/live/sessions/\* can accept or reject"):
+        _check_non_admin_route(f"/v1/live/sessions/live_abc/{action}", ordinary)
+
+
+@pytest.mark.parametrize("prefix", ["/live/sessions", "/v1/live/sessions"])
+@pytest.mark.parametrize("action", ["hangup", "refer", "fork", "content"])
+def test_an_ordinary_key_passes_the_route_check_for_owner_bound_live_controls(prefix: str, action: str) -> None:
+    ordinary: Final = UserAPIKeyAuth(token="ordinary", user_role=LitellmUserRoles.INTERNAL_USER)
+
+    assert _check_non_admin_route(f"{prefix}/live_abc/{action}", ordinary) is None
+
+
+@pytest.mark.parametrize("prefix", ["/live/sessions", "/v1/live/sessions"])
+@pytest.mark.parametrize(
+    ("action", "billed"),
+    [("hangup", False), ("refer", False), ("reject", False), ("content", False), ("accept", True), ("fork", True)],
+)
+def test_only_live_controls_that_start_a_session_are_subject_to_budget(prefix: str, action: str, billed: bool) -> None:
+    from litellm.proxy.auth.auth_checks import route_skips_budget_checks
+
+    assert route_skips_budget_checks(f"{prefix}/live_abc/{action}") is not billed
+
+
 def test_internal_users_can_discover_plugins_for_add_model_but_viewers_cannot() -> None:
     route: Final = "/model/provider_plugins"
     request: Final = Request({"type": "http", "method": "GET", "path": route, "headers": []})
@@ -5805,6 +5861,62 @@ def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
     with pytest.raises(ProxyException) as refused:
         check()
     assert (refused.value.code, refused.value.param) == ("404", "change_request")
+
+
+@pytest.fixture
+def live_sessions_pass_through() -> Iterator[None]:
+    from fastapi import FastAPI
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        InitPassThroughEndpointHelpers,
+        _registered_pass_through_routes,
+    )
+
+    saved: Final = dict(_registered_pass_through_routes)
+    InitPassThroughEndpointHelpers.add_subpath_route(
+        app=FastAPI(),
+        path="/v1/live/sessions",
+        target="https://api.openai.com/v1/live/sessions",
+        custom_headers=None,
+        forward_headers=None,
+        merge_query_params=None,
+        dependencies=None,
+        cost_per_request=None,
+        endpoint_id="operator-live-sessions",
+    )
+    try:
+        yield
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved)
+
+
+@pytest.mark.parametrize("action", ["accept", "reject", "hangup", "refer", "fork", "content"])
+def test_a_pass_through_configured_on_the_live_path_keeps_the_route_checks_its_subpaths_had(
+    live_sessions_pass_through: None, action: str
+) -> None:
+    from litellm.proxy.auth.auth_checks import route_skips_budget_checks
+
+    ordinary: Final = UserAPIKeyAuth(token="ordinary", user_role=LitellmUserRoles.INTERNAL_USER)
+    covered: Final = f"/v1/live/sessions/live_abc/{action}"
+
+    with pytest.raises(ProxyException, match="Only proxy admin can be used"):
+        _check_non_admin_route(covered, ordinary)
+    assert RouteChecks.is_llm_api_route(route=covered) is False
+    assert route_skips_budget_checks(covered) is False
+
+
+def test_with_built_in_routes_first_the_live_controls_keep_their_own_route_checks(
+    live_sessions_pass_through: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.auth_checks import route_skips_budget_checks
+
+    monkeypatch.setenv("LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST", "true")
+    ordinary: Final = UserAPIKeyAuth(token="ordinary", user_role=LitellmUserRoles.INTERNAL_USER)
+    hangup: Final = "/v1/live/sessions/live_abc/hangup"
+
+    assert _check_non_admin_route(hangup, ordinary) is None
+    assert route_skips_budget_checks(hangup) is True
 
 
 @pytest.mark.parametrize(

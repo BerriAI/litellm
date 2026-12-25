@@ -27,6 +27,7 @@ from python_multipart.multipart import parse_options_header
 from starlette._utils import get_route_path
 from starlette.datastructures import FormData
 from starlette.requests import ClientDisconnect, HTTPConnection
+from starlette.routing import Route
 from typing_extensions import NotRequired, ReadOnly, Required, assert_never
 
 import litellm
@@ -828,6 +829,32 @@ def _check_json_repair_size(body: bytes, e: Exception) -> None:
         )
 
 
+_NATIVE_LIVE_SESSION_BODY_HANDLERS: Final = frozenset({"create_live_session", "fork_live_session"})
+
+
+def _without_live_trunk_password(
+    request: Request, body: Mapping[str, object]
+) -> dict[str, object] | None:  # mutable-ok: the parsed-body cache hands out a dict
+    route: Final = request.scope.get("route")
+    if not isinstance(route, Route) or route.name not in _NATIVE_LIVE_SESSION_BODY_HANDLERS:
+        return None
+    transport: Final = as_str_mapping(body.get("transport"))
+    trunk: Final = None if transport is None else as_str_mapping(transport.get("trunk"))
+    trunk_auth: Final = None if trunk is None else as_str_mapping(trunk.get("auth"))
+    if trunk_auth is None or "password" not in trunk_auth:
+        return None
+    return {
+        **body,
+        "transport": {
+            **(transport or {}),
+            "trunk": {
+                **(trunk or {}),
+                "auth": {name: value for name, value in trunk_auth.items() if name != "password"},
+            },
+        },
+    }
+
+
 async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
     """
     Safely read the request body and parse it as JSON.
@@ -891,8 +918,9 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
                     parsed_body = dict(_decode_surrogate_repaired_json(body_str, e))
 
         # Cache the parsed result
-        safe_set_request_parsed_body(request=request, parsed_body=parsed_body)
-        return parsed_body
+        readable_body: Final = _without_live_trunk_password(request, parsed_body) or parsed_body
+        safe_set_request_parsed_body(request=request, parsed_body=readable_body)
+        return readable_body
 
     except ValidationError as e:
         from fastapi.routing import APIRoute
