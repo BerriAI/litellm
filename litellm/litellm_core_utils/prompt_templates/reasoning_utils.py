@@ -3,7 +3,8 @@ import binascii
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from itertools import chain, groupby
+from dataclasses import dataclass
+from itertools import accumulate, chain, groupby
 from typing import Final, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -46,22 +47,76 @@ def extract_reasoning_content(message: Mapping[str, object]) -> tuple[str | None
 _extract_reasoning_content = extract_reasoning_content
 
 
-def flatten_content_parts(
-    message: Mapping[str, object],
-) -> tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]:
-    """Return the message with a content part list turned into string content, and the reference parts it cited."""
+_FLATTENED_PART_TYPES: Final = frozenset({"text", "thinking", "reasoning", "reference", "image_url"})
+
+
+@dataclass(frozen=True, slots=True)
+class FlattenedContentParts:
+    message: Mapping[str, object]
+    provider_fields: Mapping[str, object]
+    images: tuple[Mapping[str, object], ...]
+
+
+def flatten_content_parts(message: Mapping[str, object]) -> FlattenedContentParts:
+    """Turn a content part list into string content, keeping the provider fields and images its parts carried."""
     content: Final = as_object_list(message.get("content"))
     if content is None:
-        return message, ()
+        return FlattenedContentParts(message=message, provider_fields={}, images=())
+    _warn_on_dropped_parts(content)
     parts: Final = tuple(part for item in content if (part := as_str_mapping(item)) is not None)
-    texts: Final = tuple(part.get("text") for part in parts if part.get("type") == "text")
+    texts: Final = tuple(map(_part_text, parts))
     reasoning: Final = "\n".join(filter(None, map(_readable_part_reasoning, parts)))
-    flattened: Final = {
-        **message,
-        "content": "".join(text for text in texts if isinstance(text, str)),
-        **({"reasoning_content": reasoning} if reasoning else {}),
+    provider_sent_reasoning: Final = (
+        message.get("reasoning_content") is not None or message.get("reasoning") is not None
+    )
+    return FlattenedContentParts(
+        message={
+            **message,
+            "content": "".join(texts),
+            **({"reasoning_content": reasoning} if reasoning and not provider_sent_reasoning else {}),
+        },
+        provider_fields=_part_provider_fields(parts, texts),
+        images=tuple(part for part in parts if part.get("type") == "image_url"),
+    )
+
+
+def _part_provider_fields(parts: Sequence[Mapping[str, object]], texts: Sequence[str]) -> Mapping[str, object]:
+    offsets: Final = accumulate(map(len, texts), initial=0)
+    references: Final = tuple(
+        {**part, "text_offset": offset}
+        for part, offset in zip(parts, offsets, strict=False)
+        if part.get("type") == "reference"
+    )
+    citations: Final = tuple(
+        [{**citation, "supported_text": part.get("text")} for citation in part_citations]
+        for part in parts
+        if (part_citations := _text_part_citations(part))
+    )
+    return {
+        **({"references": list(references)} if references else {}),
+        **({"citations": list(citations)} if citations else {}),
     }
-    return flattened, tuple(part for part in parts if part.get("type") == "reference")
+
+
+def _part_text(part: Mapping[str, object]) -> str:
+    text: Final = part.get("text")
+    return text if part.get("type") == "text" and isinstance(text, str) else ""
+
+
+def _text_part_citations(part: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    citations: Final = as_object_list(part.get("citations")) if part.get("type") == "text" else None
+    return tuple(citation for item in citations or () if (citation := as_str_mapping(item)) is not None)
+
+
+def _warn_on_dropped_parts(content: Iterable[object]) -> None:
+    dropped: Final = ", ".join(sorted({_part_type_name(item) for item in content} - _FLATTENED_PART_TYPES))
+    if dropped:
+        verbose_logger.warning("Dropped chat response content parts a message cannot carry, types: %s", dropped)
+
+
+def _part_type_name(item: object) -> str:
+    part: Final = as_str_mapping(item)
+    return str(part.get("type")) if part is not None else type(item).__name__
 
 
 def _readable_part_reasoning(part: Mapping[str, object]) -> str:

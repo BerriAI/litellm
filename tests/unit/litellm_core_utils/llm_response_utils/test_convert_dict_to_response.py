@@ -3641,11 +3641,13 @@ def _message_from_provider(message: Mapping[str, object]) -> Message:
 def test_cited_content_list_becomes_text_and_keeps_its_references() -> None:
     """Regression for https://github.com/BerriAI/litellm/issues/46209."""
     message: Final = _message_from_provider({"content": list(_CITED_CONTENT)})
+    references: Final = message.provider_specific_fields["references"]
 
     assert message.content == "Sunny, high of 17 C. No alerts."
-    assert message.provider_specific_fields["citations"] == [
-        {"type": "reference", "reference_ids": [1]},
-        {"type": "reference", "reference_ids": [2, 3]},
+    assert [reference["reference_ids"] for reference in references] == [[1], [2, 3]]
+    assert [message.content[: reference["text_offset"]] for reference in references] == [
+        "Sunny, high of 17 C",
+        "Sunny, high of 17 C. No alerts",
     ]
 
 
@@ -3662,7 +3664,16 @@ def test_content_list_thinking_becomes_reasoning_content() -> None:
 
     assert message.reasoning_content == "Check the sky.\nThen answer."
     assert message.content == "Sunny."
-    assert "citations" not in (message.provider_specific_fields or {})
+    assert "references" not in (message.provider_specific_fields or {})
+
+
+def test_reasoning_the_provider_sent_beside_thinking_parts_wins() -> None:
+    message: Final = _message_from_provider(
+        {"content": [{"type": "thinking", "thinking": "From parts."}, {"type": "text", "text": "Sunny."}], "reasoning_content": "From field."}
+    )
+
+    assert message.reasoning_content == "From field."
+    assert message.content == "Sunny."
 
 
 @pytest.mark.parametrize(
@@ -3716,6 +3727,34 @@ def test_content_list_beside_tool_calls_keeps_both() -> None:
 
 def test_references_do_not_replace_citations_the_provider_already_sent() -> None:
     sent: Final = [{"url": "https://example.com"}]
-    message: Final = _message_from_provider({"content": "Hi.", "citations": sent})
+    message: Final = _message_from_provider({"content": list(_CITED_CONTENT), "citations": sent})
 
     assert message.provider_specific_fields["citations"] == sent
+    assert [reference["reference_ids"] for reference in message.provider_specific_fields["references"]] == [[1], [2, 3]]
+
+
+def test_text_part_citations_come_back_one_list_per_text_part() -> None:
+    cited: Final = {"type": "char_location", "cited_text": "17 C", "document_index": 0}
+    message: Final = _message_from_provider(
+        {"content": [{"type": "text", "text": "High of 17 C", "citations": [cited]}, {"type": "text", "text": "."}]}
+    )
+
+    assert message.content == "High of 17 C."
+    assert message.provider_specific_fields["citations"] == [[{**cited, "supported_text": "High of 17 C"}]]
+
+
+def test_image_parts_come_back_as_message_images() -> None:
+    message: Final = _message_from_provider(
+        {"content": [{"type": "text", "text": "Here it is."}, {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}
+    )
+
+    assert message.content == "Here it is."
+    assert [image["image_url"]["url"] for image in message.images] == ["https://example.com/a.png"]
+
+
+def test_dropped_content_parts_are_logged_by_type(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        message: Final = _message_from_provider({"content": [{"type": "input_audio", "input_audio": {}}, "stray", *_CITED_CONTENT]})
+
+    assert message.content == "Sunny, high of 17 C. No alerts."
+    assert "types: input_audio, str" in caplog.text
