@@ -55907,12 +55907,19 @@
         "mode": "chat",
         "output_cost_per_token": 4.4e-06,
         "output_cost_per_token_batches": 2.2e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
         "source": "https://docs.mistral.ai/models/zai-glm-5-3",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
         "supports_logprobs": true,
         "supports_prompt_caching": true,
-        "supports_response_schema": true
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
     },
     "mistral/glm-5-2": {
         "successor_model": "mistral/zai-glm-5-3",
