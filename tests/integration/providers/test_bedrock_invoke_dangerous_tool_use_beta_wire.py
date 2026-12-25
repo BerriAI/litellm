@@ -160,16 +160,33 @@ def test_invoke_chat_shaped_routes_without_safeguards_drop_only_the_default_dang
 
 
 @pytest.mark.parametrize(
-    ("route", "path", "build", "body_betas"),
+    ("route", "path", "build", "header_betas", "body_betas"),
     [
-        ("bedrock", "/v1/messages", _messages_body, {KEPT_BETA}),
-        ("bedrock/invoke", "/v1/chat/completions", _chat_body, {KEPT_BETA, NEWER_DANGEROUS_TOOL_USE_BETA}),
-        ("bedrock/invoke", "/v1/responses", _responses_body, {KEPT_BETA, NEWER_DANGEROUS_TOOL_USE_BETA}),
+        ("bedrock", "/v1/messages", _messages_body, {KEPT_BETA, DANGEROUS_TOOL_USE_BETA}, {KEPT_BETA}),
+        (
+            "bedrock/invoke",
+            "/v1/chat/completions",
+            _chat_body,
+            {KEPT_BETA, NEWER_DANGEROUS_TOOL_USE_BETA, DANGEROUS_TOOL_USE_BETA},
+            {KEPT_BETA, NEWER_DANGEROUS_TOOL_USE_BETA},
+        ),
+        (
+            "bedrock/invoke",
+            "/v1/responses",
+            _responses_body,
+            {KEPT_BETA, NEWER_DANGEROUS_TOOL_USE_BETA, DANGEROUS_TOOL_USE_BETA},
+            {KEPT_BETA, NEWER_DANGEROUS_TOOL_USE_BETA},
+        ),
     ],
     ids=["messages", "chat_completions", "responses"],
 )
-def test_invoke_without_safeguards_keeps_only_the_default_dangerous_beta_in_the_header(
-    gateway: Gateway, route: str, path: str, build: Callable[[str], dict[str, JsonValue]], body_betas: set[str]
+def test_invoke_without_safeguards_sends_the_header_main_sends(
+    gateway: Gateway,
+    route: str,
+    path: str,
+    build: Callable[[str], dict[str, JsonValue]],
+    header_betas: set[str],
+    body_betas: set[str],
 ) -> None:
     with wire_server(_peer) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(
@@ -182,7 +199,7 @@ def test_invoke_without_safeguards_keeps_only_the_default_dangerous_beta_in_the_
             build(model),
             f"{KEPT_BETA},{NEWER_DANGEROUS_TOOL_USE_BETA},{DANGEROUS_TOOL_USE_BETA}",
         )
-    assert _header_betas(sent) == {KEPT_BETA, DANGEROUS_TOOL_USE_BETA}, sent.headers
+    assert _header_betas(sent) == header_betas, sent.headers
     assert _invoke_body_betas(sent) == body_betas
 
 
