@@ -80,7 +80,7 @@ def _placed_input_and_params(
     declared: Final = declared_mid_conversation_system_support(model, LlmProviders.FIREWORKS_AI.value, model_info)
     if declared is False:
         placement: Final = system_first_placement(input, params)
-        return (input if placement is None else system_first_input(input, placement)), params
+        return (developer_items_as_system(input) if placement is None else system_first_input(input, placement)), params
     keeps_developer_items_in_place: Final = declared is True and (
         deployment_declared_mid_conversation_system_support(model_info) is True
         or _bundled_cost_map_declares_mid_conversation_system(model)

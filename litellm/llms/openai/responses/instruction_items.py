@@ -159,24 +159,16 @@ def has_instruction_items(input: str | ResponseInputParam, from_index: int) -> b
     return isinstance(input, list) and any(_role(item) in _INSTRUCTION_ROLES for item in input[from_index:])
 
 
-def _first_item_to_place(input: str | ResponseInputParam) -> int:
-    match input:
-        case [{"role": "system"}, *_]:
-            return 1
-        case _:
-            return 0
-
-
 def system_first_placement(input: str | ResponseInputParam, params: Mapping[str, object]) -> SystemItemPlacement | None:
     """
     The template takes one leading system message. The caller's `instructions` take it when set, and a
     `previous_response_id` turn's stored history already opens with it, so there every system and developer item
     becomes a user turn in place, which the provider stores for later turns while it drops `instructions`.
-    Otherwise the first turn's leading block becomes that one system item.
+    Otherwise the first turn's leading block becomes that one system item, and a lone leading item stays as sent.
     """
     if params.get("previous_response_id") is not None or params.get("instructions"):
         return "every_item_in_place" if has_instruction_items(input, 0) else None
-    return "leading_block_into_system_item" if has_instruction_items(input, _first_item_to_place(input)) else None
+    return "leading_block_into_system_item" if has_instruction_items(input, 1) else None
 
 
 def _items_as_user_turns(items: Sequence[ResponseInputItemParam]) -> ResponseInputParam:

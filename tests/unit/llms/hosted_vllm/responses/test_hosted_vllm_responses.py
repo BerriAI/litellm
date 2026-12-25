@@ -452,8 +452,8 @@ _DEVELOPER_ITEM: Final = {"role": "developer", "content": "Keep answers short."}
             None,
             (_DEVELOPER_ITEM, _FIRST_USER_ITEM),
             None,
-            ({"type": "message", "role": "system", "content": "Keep answers short."}, _FIRST_USER_ITEM),
-            id="first-turn-lone-developer-item-becomes-a-system-item",
+            (_DEVELOPER_ITEM, _FIRST_USER_ITEM),
+            id="first-turn-lone-developer-item-stays-in-input",
         ),
         pytest.param(
             "Answer in one word.",

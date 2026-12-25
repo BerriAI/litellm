@@ -5404,17 +5404,12 @@ def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_leading
     assert ("instructions" in request, request["input"]) == (False, list(_CONTINUED_TURN_INPUT))
 
 
-def test_a_system_first_openai_compatible_deployment_sends_a_first_turns_lone_developer_item_as_a_system_item() -> None:
-    request: Final = _responses_request_sent(
-        _FIREWORKS_API_BASE,
-        _SYSTEM_FIRST_DEPLOYMENT,
-        ({"role": "developer", "content": "Reply in French."}, _CONTINUED_TURN_INPUT[1]),
-    )
+def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_lone_developer_item_in_input() -> None:
+    lone_developer_input: Final = ({"role": "developer", "content": "Reply in French."}, _CONTINUED_TURN_INPUT[1])
 
-    assert ("instructions" in request, request["input"]) == (
-        False,
-        [{"type": "message", "role": "system", "content": "Reply in French."}, _CONTINUED_TURN_INPUT[1]],
-    )
+    request: Final = _responses_request_sent(_FIREWORKS_API_BASE, _SYSTEM_FIRST_DEPLOYMENT, lone_developer_input)
+
+    assert ("instructions" in request, request["input"]) == (False, list(lone_developer_input))
 
 
 _LATER_SYSTEM_ITEM_AS_USER: Final = {
