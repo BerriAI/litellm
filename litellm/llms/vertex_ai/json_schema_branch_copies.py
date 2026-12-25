@@ -300,12 +300,17 @@ def _gemini_enforces_enum_value(value: JsonValue) -> bool:
     return isinstance(value, (str, int, float)) and not isinstance(value, bool)
 
 
-def _pins_values_gemini_ignores(definition: JsonValue) -> bool:
+def _holds_values_gemini_ignores(schema: Mapping[str, JsonValue]) -> bool:
+    enum: Final = schema.get("enum")
+    return "const" in schema or (isinstance(enum, list) and not all(map(_gemini_enforces_enum_value, enum)))
+
+
+def _pins_values_gemini_ignores(definition: JsonValue, root: Mapping[str, JsonValue]) -> bool:
     if not isinstance(definition, dict):
         return False
-    enum: Final = definition.get("enum")
-    unenforced_enum: Final = isinstance(enum, list) and not all(map(_gemini_enforces_enum_value, enum))
-    return unenforced_enum or any("const" in subschema for subschema in (definition, *_nested_subschemas(definition)))
+    reached: Final = chain.from_iterable(step.frontier for step in _definitions_reached((definition,), root))
+    schemas: Final = chain.from_iterable((schema, *_nested_subschemas(schema)) for schema in reached)
+    return any(map(_holds_values_gemini_ignores, schemas))
 
 
 def _single_value_enum(definition: JsonValue) -> bool:
@@ -333,16 +338,17 @@ def _one_enum(definitions: Sequence[JsonValue]) -> JsonValue:
 
 
 def _merged_definition(
-    definitions: Sequence[JsonValue], pin_copy: Callable[[JsonValue], JsonValue], *, conjoined: bool
+    definitions: Sequence[JsonValue], rewrite: _JsonSchemaRewrite, *, conjoined: bool
 ) -> _MergedDefinition:
     distinct: Final = {id(definition): definition for definition in definitions}
-    as_enums: Final = map(pin_copy, distinct.values())
+    as_enums: Final = map(rewrite.pin_copy, distinct.values())
     by_content: Final = {json.dumps(definition, sort_keys=True, default=str): definition for definition in as_enums}
     unique: Final = tuple(by_content.values())
     return _MergedDefinition(
         unique[0] if len(unique) == 1 else _one_enum(unique),
         sum(map(len, by_content)),
-        (len(unique) > 1 and conjoined) or any(map(_pins_values_gemini_ignores, unique)),
+        (len(unique) > 1 and conjoined)
+        or any(_pins_values_gemini_ignores(definition, rewrite.root) for definition in unique),
         len(unique) > 1,
     )
 
@@ -529,9 +535,7 @@ def _hoisted_properties(
     )
     conjoined: Final = _conjoined_names(levels, names)
     merged: Final = {
-        name: _merged_definition(
-            tuple(definition for _, definition in group), rewrite.pin_copy, conjoined=name in conjoined
-        )
+        name: _merged_definition(tuple(definition for _, definition in group), rewrite, conjoined=name in conjoined)
         for name, group in groupby(found, key=lambda item: item[0])
     }
     copies_left: Final = budget.copies - sum(merge.size for merge in merged.values())
@@ -661,20 +665,24 @@ def _ref_targets(
     return (target for target in targets if isinstance(target, dict))
 
 
-def _referenced_definitions(root: Mapping[str, JsonValue]) -> frozenset[int]:
+def _definitions_reached(
+    start: tuple[Mapping[str, JsonValue], ...], root: Mapping[str, JsonValue]
+) -> Iterator[_DefinitionsReached]:
     def reach_next(reached: _DefinitionsReached, _: None) -> _DefinitionsReached:
         targets: Final = {
             id(target): target for target in _ref_targets(reached.frontier, root) if id(target) not in reached.ids
         }
         return _DefinitionsReached(reached.ids | frozenset(targets), tuple(targets.values()))
 
+    steps: Final = accumulate(repeat(None), reach_next, initial=_DefinitionsReached(frozenset(), start))
+    return takewhile(lambda step: bool(step.frontier), steps)
+
+
+def _referenced_definitions(root: Mapping[str, JsonValue]) -> frozenset[int]:
     outside_definitions: Final = MappingProxyType(
         {keyword: value for keyword, value in root.items() if keyword not in _DEFINITIONS_KEYWORDS}
     )
-    steps: Final = accumulate(
-        repeat(None), reach_next, initial=_DefinitionsReached(frozenset(), (outside_definitions,))
-    )
-    return frozenset(chain.from_iterable(step.ids for step in takewhile(lambda step: bool(step.frontier), steps)))
+    return frozenset(chain.from_iterable(step.ids for step in _definitions_reached((outside_definitions,), root)))
 
 
 def declare_branch_required_names(
@@ -693,17 +701,18 @@ def declare_branch_required_names(
     _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, takes fewer types than the node (an
     object-only branch under a nullable node), or sits in a `oneOf` whose alternatives no copied name's single value
     tells apart. A copy that still holds a `const` after pinning, or an `enum` holding a boolean, null, object or
-    array, is not copied, since Gemini enforces only string and number enums. Copies follow the order of `required`.
-    Gemini accepts a name an enclosing anyOf, oneOf or allOf node declares, and a `$defs` or `definitions` entry no
-    `$ref` reaches, so both stay as sent. A `$defs` entry some `$ref` reaches is rewritten wherever it is used, even
-    when every node using it already declares the name, since one entry can serve several nodes. The google-genai
-    SDK's `any_of` counts as `anyOf`, and a branch whose `$ref` points anywhere but a `$defs` or `definitions` entry
-    gets the node no copy. A node whose `additionalProperties` is `false` or a non-empty schema, or whose
-    `properties` is not a map, stays as sent, and so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past
-    which Gemini answers "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent, since a
-    copy would move a reference or an identifier into another resource. A path stops copying after
-    _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET branch entries per
-    missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size.
+    array, anywhere in it or in a `$defs` entry it reaches, is not copied, since Gemini enforces only string and
+    number enums. Copies follow the order of `required`. Gemini accepts a name an enclosing anyOf, oneOf or allOf
+    node declares, and a `$defs` or `definitions` entry no `$ref` reaches, so both stay as sent. A `$defs` entry
+    some `$ref` reaches is rewritten wherever it is used, even when every node using it already declares the name,
+    since one entry can serve several nodes. The google-genai SDK's `any_of` counts as `anyOf`, and a branch whose
+    `$ref` points anywhere but a `$defs` or `definitions` entry gets the node no copy. A node whose
+    `additionalProperties` is `false` or a non-empty schema, or whose `properties` is not a map, stays as sent, and
+    so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past which Gemini answers "Message too deep". A schema
+    with `$id` or `$anchor` below its root stays as sent, since a copy would move a reference or an identifier into
+    another resource. A path stops copying after _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most
+    _JSON_SCHEMA_SEARCH_BUDGET branch entries per missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes
+    plus its own size.
     """
     schema: Final = dict(parameters)
     if not _has_hoist_candidate(schema):

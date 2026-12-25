@@ -4722,6 +4722,33 @@ def test_build_json_schema_leaves_a_node_whose_branch_points_where_the_copy_cann
     assert build_json_schema(schema, pin_consts=False) == schema
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {
+                "anyOf": [{"properties": {"check": {"type": "object", "properties": {"passed": {"const": True}}}}}],
+                "required": ["check"],
+            },
+            id="nested-in-the-definition",
+        ),
+        pytest.param(
+            {
+                "$defs": {"Check": {"type": "object", "properties": {"passed": {"const": True}}}},
+                "anyOf": [{"properties": {"check": {"$ref": "#/$defs/Check"}}}],
+                "required": ["check"],
+            },
+            id="behind-a-ref-in-the-definition",
+        ),
+    ],
+)
+@pytest.mark.parametrize("pin_consts", [True, False], ids=["pinned", "unpinned"])
+def test_build_json_schema_copies_no_definition_holding_a_boolean_value_anywhere(
+    schema: dict[str, JsonValue], pin_consts: bool
+) -> None:
+    assert "properties" not in build_json_schema(schema, pin_consts=pin_consts)
+
+
 def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
     schema: Final = {
         "anyOf": [{**branch, "required": ["name"]} for branch in _NAME_BRANCHES],
