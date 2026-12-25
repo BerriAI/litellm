@@ -151,6 +151,31 @@ async def test_context_copied_inside_operation_releases_server_copies_on_close(
 
 
 @pytest.mark.asyncio
+async def test_reordered_registry_moves_a_shared_prefix_to_the_new_first_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    manager: Final = MCPServerManager()
+    for server_id in ("catalog-a", "catalog-b"):
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id,
+            name=server_id,
+            alias="shared",
+            url=f"https://{server_id}.test/mcp",
+            transport=MCPTransport.http,
+        )
+
+    async with manager.catalog.operation() as registered:
+        assert manager.server_owning_tool_name_prefix("shared-lookup") == registered.servers["catalog-a"]
+    manager.registry["catalog-a"] = manager.registry.pop("catalog-a")
+    async with manager.catalog.operation() as reordered:
+        assert tuple(reordered.servers)[:2] == ("catalog-b", "catalog-a")
+        assert manager.server_owning_tool_name_prefix("shared-lookup") == reordered.servers["catalog-b"]
+
+
+@pytest.mark.asyncio
 async def test_operation_sees_registry_edits_made_since_the_previous_operation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

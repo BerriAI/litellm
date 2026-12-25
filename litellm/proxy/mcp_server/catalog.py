@@ -211,11 +211,13 @@ class CatalogSnapshots:
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
         sources: Final = (self._database_identity, tuple(sorted(self.manager.registry)))
+        live: Final = self.manager.live_registry()
         previous: Final = self._local
-        if previous is not None and (previous.sources, previous.config_servers, previous.snapshot.servers) == (
-            sources,
-            self.manager.config_mcp_servers,
-            self.manager.live_registry(),
+        if (
+            previous is not None
+            and (previous.sources, previous.config_servers, previous.snapshot.servers)
+            == (sources, self.manager.config_mcp_servers, live)
+            and tuple(previous.snapshot.servers) == tuple(live)
         ):
             return replace(
                 previous.snapshot,
