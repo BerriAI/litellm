@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from typing import Final
@@ -5,13 +6,16 @@ from typing import Final
 import httpx
 import pytest
 import respx
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
+from websockets.exceptions import ConnectionClosedOK
+from websockets.frames import Close
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -277,11 +281,21 @@ def test_create_refuses_a_transport_other_than_webrtc_without_calling_the_provid
     assert started_sidebands == []
 
 
-def test_create_refuses_a_session_the_proxy_could_not_join_to_meter(
+@pytest.mark.parametrize(
+    ("hangup_status", "outcome"),
+    [
+        (200, (logging.WARNING, "The proxy hung up Live session live_upstream on deployment deployment-1")),
+        (404, (logging.ERROR, "The proxy could neither meter nor end Live session live_upstream on deployment deployment-1")),
+    ],
+    ids=["hung-up", "could-not-end"],
+)
+def test_create_refuses_a_session_the_proxy_could_not_join_to_meter_and_hangs_it_up(
     live_client: TestClient,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    hangup_status: int,
+    outcome: tuple[int, str],
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -289,6 +303,9 @@ def test_create_refuses_a_session_the_proxy_could_not_join_to_meter(
         return_value=httpx.Response(
             201, json={"session": {"id": "live_upstream"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
         )
+    )
+    hangup: Final = respx_mock.post("https://api.openai.com/v1/live/sessions/live_upstream/hangup").mock(
+        return_value=httpx.Response(hangup_status)
     )
 
     async def _provider_refuses_the_sideband(client: SidebandClientWebSocket, *_args: object, **_kwargs: object) -> None:
@@ -303,10 +320,83 @@ def test_create_refuses_a_session_the_proxy_could_not_join_to_meter(
     assert response.status_code == 503, response.text
     assert "v=0 answer" not in response.text, "without the SDP answer the browser cannot start an unmetered session"
     assert "could not join this session to meter it" in response.text
+    assert hangup.call_count == 1, "a session the provider would not let the proxy join must still be ended"
+    assert hangup.calls.last.request.headers["authorization"] == "Bearer sk-upstream"
+    logged: Final = [(record.levelno, record.getMessage()) for record in caplog.records]
     assert (
+        logging.WARNING,
         "The proxy's sideband could not join live_upstream on /v1/live/sessions to meter it: "
-        "Upstream realtime handshake rejected with HTTP 404"
-    ) in [record.getMessage() for record in caplog.records]
+        "Upstream realtime handshake rejected with HTTP 404",
+    ) in logged
+    level, message = outcome
+    assert any(logged_level == level and logged_message.startswith(message) for logged_level, logged_message in logged)
+
+
+class _KeyAtItsRateLimit(CustomLogger):
+    async def async_pre_call_hook(self, *_args: object, **_kwargs: object) -> None:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded for the key")
+
+
+class _ProviderSession:
+    """The provider's end of an attach socket: it ends the session when told to and reports the seconds it billed."""
+
+    def __init__(self) -> None:
+        self.attached_urls: Final[list[str]] = []  # mutable-ok: records each attach the proxy opens
+        self.received: Final[list[str]] = []  # mutable-ok: records each frame the proxy sends
+        self._close_asked: Final = asyncio.Event()
+        self._reported: Final[list[str]] = []  # mutable-ok: holds the one session.closed frame once sent
+
+    def __call__(self, url: str, **_kwargs: object) -> "_ProviderSession":
+        self.attached_urls.append(url)
+        return self
+
+    async def __aenter__(self) -> "_ProviderSession":
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+    async def send(self, frame: str) -> None:
+        self.received.append(frame)
+        if json.loads(frame).get("type") == "session.close":
+            self._close_asked.set()
+
+    async def recv(self) -> str:
+        await self._close_asked.wait()
+        if self._reported:
+            raise ConnectionClosedOK(Close(1000, "session closed"), Close(1000, "session closed"), True)
+        closed: Final = json.dumps({"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 15}})
+        self._reported.append(closed)
+        return closed
+
+
+def test_create_ends_a_session_the_keys_rate_limit_kept_its_meter_from_joining_without_a_hangup(
+    live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(
+            201, json={"session": {"id": "live_upstream"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
+        )
+    )
+    hangup: Final = respx_mock.post("https://api.openai.com/v1/live/sessions/live_upstream/hangup").mock(
+        return_value=httpx.Response(200)
+    )
+    provider: Final = _ProviderSession()
+    monkeypatch.setattr("websockets.connect", provider)
+    monkeypatch.setattr(litellm, "callbacks", [_KeyAtItsRateLimit()])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "master_key", None)
+
+    response: Final = live_client.post("/v1/live/sessions", json=_CREATE_BODY)
+
+    assert response.status_code == 503, response.text
+    assert provider.attached_urls == ["wss://api.openai.com/v1/live/sessions/live_upstream/attach"], (
+        "the key's limits turned the meter away, so only the sideband that ends the session may reach the provider"
+    )
+    assert [json.loads(frame)["type"] for frame in provider.received] == ["session.close"]
+    assert hangup.call_count == 0, "the session ended over its sideband, which also reports what it billed"
 
 
 def test_create_starts_a_session_without_a_sideband_when_webrtc_metering_is_turned_off(

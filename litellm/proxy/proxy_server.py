@@ -16123,6 +16123,7 @@ async def _route_realtime_websocket_session(
     live_attach: LiveAttach | None = None,
     pinned_deployment_id: str | None = None,
     live_client_frame_gate: LiveProviderFrameGate | None = None,
+    limits_apply: bool = True,
 ) -> None:
     # Only use explicit parameters, not all query params
     query_model: Final = route_model if is_translation else model
@@ -16199,6 +16200,7 @@ async def _route_realtime_websocket_session(
             user_max_tokens=user_max_tokens,
             user_api_base=user_api_base,
             route_type="_arealtime",
+            guardrails_only=not limits_apply,
         )
     except Exception as e:
         if sideband_call_id is None and live_attach is None:

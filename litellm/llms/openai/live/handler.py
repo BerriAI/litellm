@@ -94,6 +94,8 @@ class LiveAttach:
     """Seconds of this session that earlier sidebands already billed, which the provider's running total repeats."""
     on_metered: Callable[[float], None] | None = None
     """Told the seconds this sideband billed, so the sideband that follows it can leave them out."""
+    closes_session: bool = False
+    """Ends the session as soon as the sideband joins it, so the provider reports what the session billed."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,6 +563,8 @@ class OpenAILiveSessions(OpenAIRealtime):
                 connected_at: Final = self._clock()
                 if attach is None:
                     await backend_websocket.send(upstream_start)
+                elif attach.closes_session:
+                    await backend_websocket.send(_LIVE_SESSION_CLOSE_FRAME)
                 try:
                     await self._bidirectional_forward(
                         websocket=websocket,

@@ -1450,6 +1450,41 @@ async def test_a_metering_sideband_bills_the_session_total_less_what_earlier_sid
     assert reported == [billed_event[1]]
 
 
+@pytest.mark.asyncio
+async def test_a_closing_sideband_ends_the_session_and_bills_what_the_provider_reports_for_it() -> None:
+    logger: Final = _FakeLogging()
+    worker: Final = _FakeLoggingWorker()
+    upstream: Final = _FakeUpstream(
+        client_frames=(),
+        upstream_frames=(),
+        close_response='{"type":"session.closed","reason":"close_requested","usage":{"seconds":15}}',
+    )
+    upstream.client_frames_sent.set()
+
+    await asyncio.wait_for(
+        OpenAILiveSessions(logging_worker=worker, websocket_connector=_FakeConnector(upstream)).async_live_session(
+            model="gpt-live-1",
+            websocket=_FakeClientWebSocket(messages=()),
+            logging_obj=cast(Logging, logger),
+            session_start={"type": "session.start", "session": {"model": "gpt-live-1"}},
+            api_base="https://api.openai.com/",
+            api_key="live-test-key",
+            attach=LiveAttach(session_id="live_abc", metered=True, closes_session=True),
+        ),
+        _HANG_GUARD_SECONDS,
+    )
+    assert worker.coroutine is not None
+    await worker.coroutine
+
+    assert [_event_type(upstream.sent_text.get_nowait()) for _ in range(upstream.sent_text.qsize())] == [
+        "session.close"
+    ], "the sideband must end the session and send nothing else"
+    logged: Final = cast(LiteLLMRealtimeStreamLoggingObject, logger.dispatched_result)
+    assert [(event["type"], event["usage"]["seconds"]) for event in logged.results if "usage" in event] == [
+        ("session.closed", 15.0)
+    ]
+
+
 @dataclass(frozen=True)
 class _GatedFrame:
     frame: str
