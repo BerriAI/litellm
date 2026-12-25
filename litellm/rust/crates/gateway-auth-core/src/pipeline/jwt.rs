@@ -365,6 +365,7 @@ async fn resolve_jwt_principal<H: AuthHost>(
         claims::email_verified(claims),
         upsert,
         selected_team_id.as_deref(),
+        &settings.user_id_affixes,
     )
     .await?;
     if user.as_ref().is_some_and(|user| user.deactivated) {
@@ -1674,6 +1675,30 @@ mod tests {
         assert_eq!(
             identity.map(|identity| (identity.user_id, identity.original_user_id)),
             Ok((Some("u-9f2".to_owned()), Some("a1_example".to_owned())))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stripped_user_id_claim_the_lookup_matches_to_a_user_stored_under_an_affixed_id_is_refused()
+     {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("ext-b1", "internal_user", &[]))]),
+            ..host(json!({"sub": "a1_example"}))
+        };
+        let settings = JwtSettings {
+            user_id_affixes: Box::new([
+                UserIdAffix::Suffix(Affix::try_from("_example".to_owned()).unwrap()),
+                UserIdAffix::Prefix(Affix::try_from("ext-".to_owned()).unwrap()),
+            ]),
+            ..settings(config())
+        };
+        let identity = authorize_with(&host, request(CHAT), &settings, PROVISIONED).await;
+        assert_eq!(
+            identity.map(|identity| identity.user_id),
+            Err(JwtDenial::UserNotFound {
+                user_id: "a1".to_owned(),
+            }
+            .into())
         );
     }
 

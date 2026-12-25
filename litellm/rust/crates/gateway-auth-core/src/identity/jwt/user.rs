@@ -1,3 +1,4 @@
+use litellm_config::UserIdAffix;
 use serde_json::Value;
 
 use super::{
@@ -8,6 +9,7 @@ use crate::{
     AuthHost, Error, JwtDenial,
     authn::jwt::{Claims, JwtSettings},
     host::{MembershipRow, UserRow},
+    identity::user_id::canonical_user_id,
 };
 
 type HostUser<H> = User<UserRow<H>>;
@@ -28,6 +30,7 @@ pub(crate) async fn resolve_user<H: AuthHost>(
     email_verified: Option<&Value>,
     upsert: bool,
     team_id: Option<&str>,
+    user_id_affixes: &[UserIdAffix],
 ) -> Result<ResolvedUser<H>, Error> {
     let Some(user_id) = user_id.filter(|text| !text.is_empty()) else {
         return Ok(ResolvedUser {
@@ -55,6 +58,12 @@ pub(crate) async fn resolve_user<H: AuthHost>(
     } else {
         user.user_id.clone()
     };
+    if effective != user_id && canonical_user_id(user_id_affixes, effective.clone()) != effective {
+        return Err(JwtDenial::UserNotFound {
+            user_id: user_id.to_owned(),
+        }
+        .into());
+    }
     Ok(ResolvedUser {
         user: Some(user),
         user_id: Some(effective),
@@ -84,6 +93,7 @@ pub(crate) async fn claim_identity<H: AuthHost>(
         claims::email_verified(claims),
         false,
         None,
+        &settings.user_id_affixes,
     )
     .await
     {
