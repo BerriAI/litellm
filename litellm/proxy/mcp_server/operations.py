@@ -2531,7 +2531,7 @@ async def _execute_mcp_tool(
         name=original_tool_name,  # Use original name for logging
         arguments=arguments,
         server_name=server_name,
-        resolved_server=_server_the_call_runs_on(mcp_server, server_name, original_tool_name, name),
+        resolved_server=mcp_server,
         session_id=_mcp_session_id_from_headers(raw_headers),
     )
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
@@ -2681,6 +2681,18 @@ async def _execute_mcp_tool(
     # Primary and recommended way to use external MCP servers
     #########################################################
     elif mcp_server:
+        dispatched_server: Final = _server_the_call_runs_on(mcp_server, server_name, original_tool_name, name)
+        if litellm_logging_obj and dispatched_server and dispatched_server.server_id != mcp_server.server_id:
+            dispatched_tool_call: Final = _get_standard_logging_mcp_tool_call(
+                name=original_tool_name,
+                arguments=arguments,
+                server_name=server_name,
+                resolved_server=dispatched_server,
+                session_id=_mcp_session_id_from_headers(raw_headers),
+            )
+            if "mcp_server_cost_info" in standard_logging_mcp_tool_call:
+                dispatched_tool_call["mcp_server_cost_info"] = standard_logging_mcp_tool_call["mcp_server_cost_info"]
+            litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = dispatched_tool_call
         managed_execution: Final = _handle_managed_mcp_tool(
             server_name=server_name,
             name=original_tool_name,
