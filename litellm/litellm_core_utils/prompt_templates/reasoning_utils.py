@@ -55,13 +55,22 @@ def flatten_content_parts(
         return message, ()
     parts: Final = tuple(part for item in content if (part := as_str_mapping(item)) is not None)
     texts: Final = tuple(part.get("text") for part in parts if part.get("type") == "text")
-    reasoning: Final = "\n".join(filter(None, map(_readable_thinking_text, parts)))
+    reasoning: Final = "\n".join(filter(None, map(_readable_part_reasoning, parts)))
     flattened: Final = {
         **message,
         "content": "".join(text for text in texts if isinstance(text, str)),
         **({"reasoning_content": reasoning} if reasoning else {}),
     }
     return flattened, tuple(part for part in parts if part.get("type") == "reference")
+
+
+def _readable_part_reasoning(part: Mapping[str, object]) -> str:
+    if part.get("type") != "reasoning":
+        return _readable_thinking_text(part)
+    summaries: Final = as_object_list(part.get("summary")) or ()
+    return "".join(
+        text for summary in summaries if isinstance(text := (as_str_mapping(summary) or {}).get("text"), str)
+    )
 
 
 def _readable_thinking_text(block: Mapping[str, object]) -> str:

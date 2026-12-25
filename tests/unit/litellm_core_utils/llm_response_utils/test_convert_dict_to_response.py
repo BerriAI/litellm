@@ -3665,6 +3665,25 @@ def test_content_list_thinking_becomes_reasoning_content() -> None:
     assert "citations" not in (message.provider_specific_fields or {})
 
 
+@pytest.mark.parametrize(
+    ("summary", "expected_reasoning"),
+    [
+        pytest.param([{"type": "summary_text", "text": "Ball is x.", "signature": "sig-1"}], "Ball is x.", id="summarized"),
+        pytest.param([{"type": "summary_text", "text": "Half "}, {"type": "summary_text", "text": "of it."}], "Half of it.", id="two summaries"),
+        pytest.param([{"type": "summary_text", "text": "", "signature": "sig-1"}], None, id="signature only"),
+    ],
+)
+def test_databricks_reasoning_part_becomes_reasoning_content(
+    summary: list[dict[str, str]], expected_reasoning: str | None
+) -> None:
+    message: Final = _message_from_provider(
+        {"content": [{"type": "reasoning", "summary": summary}, {"type": "text", "text": "The ball costs $0.05."}]}
+    )
+
+    assert getattr(message, "reasoning_content", None) == expected_reasoning
+    assert message.content == "The ball costs $0.05."
+
+
 @pytest.mark.parametrize("reasoning_field", ["reasoning_content", "reasoning"])
 def test_content_list_without_thinking_keeps_the_reasoning_sent_beside_it(reasoning_field: str) -> None:
     message: Final = _message_from_provider({"content": list(_CITED_CONTENT), reasoning_field: "Check the sky."})
