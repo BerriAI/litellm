@@ -91,7 +91,8 @@ class RecordingDataLakeSink:
     HEAD/PUT, blob HEAD for `exists`, PUT ?resource=directory|file, PATCH ?action=append|flush. Flushed
     files are kept by path and can be failed, delayed or served slowly for the chaos cells, and an append can be
     held until `appends_released` is set. With a `bearer_token` it takes the Entra ID REST requests signed with that
-    token instead of SharedKey."""
+    token instead of SharedKey. Each step named in `throttled` (`file`, `append` or `flush`) is answered 429 once,
+    which neither the SDK nor the REST path retries by itself."""
 
     fail_status: int = 0
     delay_seconds: float = 0.0
@@ -102,6 +103,7 @@ class RecordingDataLakeSink:
     files: dict[str, bytes] = field(default_factory=dict)  # mutable-ok: flushed files must be readable later
     flush_count: dict[str, int] = field(default_factory=dict)  # mutable-ok: re-flush of one path means double upload
     rejected: list[str] = field(default_factory=list)  # mutable-ok: rejected request methods seen while failing
+    throttled: list[str] = field(default_factory=list)  # mutable-ok: upload steps still owed one 429
     unauthenticated: list[str] = field(
         default_factory=list
     )  # mutable-ok: targets whose SharedKey signature did not verify
@@ -121,6 +123,10 @@ class RecordingDataLakeSink:
             if self.fail_status:
                 self.rejected.append(request.method)
                 return Reply(status=self.fail_status, body=b'{"error":{"code":"SinkFailure"}}')
+            step: Final = query.get("resource") or query.get("action") or ""
+            if step in self.throttled:
+                self.throttled.remove(step)
+                return Reply(status=429, body=b'{"error":{"code":"TooManyRequests"}}')
             presented: Final = next(
                 (value for name, value in request.headers.items() if name.lower() == "authorization"), ""
             )
@@ -189,6 +195,14 @@ class RecordingDataLakeSink:
     def attempts(self) -> int:
         with self.lock:
             return self.attempt_count
+
+    def throttle_once(self, step: str) -> None:
+        with self.lock:
+            self.throttled.append(step)
+
+    def still_throttled(self) -> tuple[str, ...]:
+        with self.lock:
+            return tuple(self.throttled)
 
     def rejected_methods(self) -> tuple[str, ...]:
         with self.lock:
