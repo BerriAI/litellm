@@ -1,7 +1,7 @@
 import asyncio
 import sys
-from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -16,6 +16,7 @@ import litellm
 from litellm import DualCache, EmbeddingResponse, ModelResponse, TextCompletionResponse
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.evicted_client_closer import running_loop_token
 from litellm.constants import REALTIME_SESSION_SLOT_RELEASED_KEY, USAGE_ONLY_SETTLEMENT_KEY
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
@@ -91,6 +92,7 @@ def _response_total_tokens(kwargs: Mapping[str, object], response_obj: object) -
 
 _CONNECTION_SCOPED_CALL_TYPES: Final = frozenset({CallTypes.aresponses_websocket.value})
 _CACHED_REQUEST_COUNT: Final = TypeAdapter(object)
+_CACHED_COUNTER: Final[TypeAdapter[Mapping[str, int] | None]] = TypeAdapter(Mapping[str, int] | None)
 
 
 def _is_websocket_passthrough_row(kwargs: Mapping[str, object]) -> bool:
@@ -147,6 +149,21 @@ class _SettledCounter:
 class _KeyModelLimits:
     tpm_limit: int | None
     rpm_limit: int | None
+
+
+def _settled(
+    current: Mapping[str, int] | None, uncounted_requests: int, uncounted_rpm: int, released: int, total_tokens: int
+) -> Mapping[str, int]:
+    counted: Final = current or {
+        "current_requests": uncounted_requests,
+        "current_tpm": 0,
+        "current_rpm": uncounted_rpm,
+    }
+    return {
+        "current_requests": max(counted["current_requests"] - released, 0),
+        "current_tpm": counted["current_tpm"] + total_tokens,
+        "current_rpm": counted["current_rpm"],
+    }
 
 
 def _limit_or_unlimited(limit: int | None) -> int:
@@ -223,46 +240,25 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
     def __init__(self, internal_usage_cache: InternalUsageCache, *, clock: Callable[[], datetime] = datetime.now):
         self.internal_usage_cache = internal_usage_cache
         self._clock: Final = clock
-        self._counter_locks: Final = WeakValueDictionary[str, asyncio.Lock]()
+        self._key_locks: Final = WeakValueDictionary[tuple[int | None, str], asyncio.Lock]()
 
-    def _counter_lock(self, counter_key: str) -> asyncio.Lock:
-        held: Final = self._counter_locks.get(counter_key)
+    def _settling(self, api_key: str | None) -> AbstractAsyncContextManager[None]:
+        """Settle one key's counters one at a time in this process, so a socket's turn callback and its close never
+        overwrite each other's write. Per event loop, since an asyncio lock cannot wake a waiter on another loop."""
+        if api_key is None:
+            return nullcontext()
+        slot: Final = (running_loop_token(), api_key)
+        held: Final = self._key_locks.get(slot)
         if held is not None:
             return held
         lock: Final = asyncio.Lock()
-        self._counter_locks[counter_key] = lock
+        self._key_locks[slot] = lock
         return lock
 
-    @asynccontextmanager
-    async def _counters_held(self, counter_keys: Iterable[str]) -> AsyncGenerator[None]:
-        """Hold these counters from their read to their write, so two settlements of one counter in this process (a
-        socket's turn callback and its disconnect release) never overwrite each other. Sorted to rule out deadlocks."""
-        async with AsyncExitStack() as held:
-            for counter_key in sorted(frozenset(counter_keys)):
-                _ = await held.enter_async_context(self._counter_lock(counter_key))
-            yield
-
-    async def _settled(
-        self,
-        counter: _SettledCounter,
-        uncounted_minute_requests: int,
-        released: int,
-        total_tokens: int,
-        litellm_parent_otel_span: Span | None,
-    ) -> Mapping[str, int]:
-        current: Final[Mapping[str, int]] = await self.internal_usage_cache.async_get_cache(
-            key=counter.key,
-            litellm_parent_otel_span=litellm_parent_otel_span,
-        ) or {
-            "current_requests": uncounted_minute_requests,
-            "current_tpm": 0,
-            "current_rpm": counter.uncounted_rpm,
-        }
-        return {
-            "current_requests": max(current["current_requests"] - released, 0),
-            "current_tpm": current["current_tpm"] + total_tokens,
-            "current_rpm": current["current_rpm"],
-        }
+    async def _counter(self, key: str, litellm_parent_otel_span: Span | None) -> Mapping[str, int] | None:
+        return _CACHED_COUNTER.validate_python(
+            await self.internal_usage_cache.async_get_cache(key=key, litellm_parent_otel_span=litellm_parent_otel_span)
+        )
 
     def print_verbose(self, print_statement: object) -> None:
         try:
@@ -771,18 +767,20 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 if counter is not None
             )
 
-            async with self._counters_held(counter.key for counter in counters):
+            async with self._settling(user_api_key):
+                currents: Final = await asyncio.gather(
+                    *(self._counter(counter.key, litellm_parent_otel_span) for counter in counters)
+                )
                 values_to_update_in_cache: Final[list[tuple[str, object]]] = [
                     (
                         counter.key,
-                        await self._settled(
-                            counter, uncounted_minute_requests, released, total_tokens, litellm_parent_otel_span
-                        ),
+                        _settled(current, uncounted_minute_requests, counter.uncounted_rpm, released, total_tokens),
                     )
-                    for counter in counters
+                    for counter, current in zip(counters, currents, strict=True)
                 ]
                 self.print_verbose(
-                    f"updated_values in success call: {values_to_update_in_cache}, precise_minute: {precise_minute}"
+                    f"updated_value in success call: {[value for _, value in values_to_update_in_cache]}, "
+                    f"precise_minute: {precise_minute}"
                 )
                 await self.internal_usage_cache.async_batch_set_cache(
                     cache_list=values_to_update_in_cache,
@@ -841,15 +839,15 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 # ------------
                 # Update usage
                 # ------------
-                async with self._counters_held((request_count_api_key,)):
-                    new_val: Final = await self._settled(
-                        _SettledCounter(request_count_api_key, uncounted_rpm=0),
+                async with self._settling(user_api_key):
+                    new_val: Final = _settled(
+                        await self._counter(request_count_api_key, litellm_parent_otel_span),
                         _request_count_for_an_uncounted_minute(
                             kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
                         ),
+                        0,
                         released,
                         0,
-                        litellm_parent_otel_span,
                     )
                     self.print_verbose(f"updated_value in failure call: {new_val}")
                     await self.internal_usage_cache.async_set_cache(

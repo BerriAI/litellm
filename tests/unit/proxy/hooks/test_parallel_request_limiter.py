@@ -654,6 +654,51 @@ async def test_settlements_of_one_counter_that_run_at_once_all_land(
     assert await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == expected
 
 
+class _FirstWriteHeldUsageCache(InternalUsageCache):
+    """Holds the first counter write until the test lets it land, so that settlement stays mid-write."""
+
+    def __init__(self, dual_cache: DualCache, first_write_allowed: asyncio.Event) -> None:
+        super().__init__(dual_cache)
+        self.first_write_started: Final = asyncio.Event()
+        self._first_write_allowed: Final = first_write_allowed
+
+    async def async_batch_set_cache(
+        self,
+        cache_list: list[tuple[str, object]],
+        litellm_parent_otel_span: None,
+        local_only: bool = False,
+        **kwargs: object,
+    ) -> None:
+        if not self.first_write_started.is_set():
+            self.first_write_started.set()
+            await self._first_write_allowed.wait()
+        await super().async_batch_set_cache(cache_list, litellm_parent_otel_span, local_only, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_on_another_event_loop_is_not_held_behind_this_loops_settlement_of_the_same_key():
+    first_write_allowed: Final = asyncio.Event()
+    cache: Final = _FirstWriteHeldUsageCache(DualCache(), first_write_allowed)
+    handler: Final = PROXY_MaxParallelRequestsHandler(internal_usage_cache=cache, clock=_frozen_clock)
+    held_mid_write: Final = asyncio.create_task(_request_succeeded(handler))
+    await cache.first_write_started.wait()
+
+    def settle_on_another_loop() -> None:
+        asyncio.run(asyncio.wait_for(_request_succeeded(handler), timeout=5))
+
+    try:
+        await asyncio.to_thread(settle_on_another_loop)
+        settled_on_the_other_loop: Final = await cache.async_get_cache(
+            key=f"{_CONCURRENT_KEY}::{FROZEN_INSTANT.strftime('%Y-%m-%d-%H-%M')}::request_count",
+            litellm_parent_otel_span=None,
+        )
+    finally:
+        first_write_allowed.set()
+        await held_mid_write
+
+    assert settled_on_the_other_loop == {"current_requests": 0, "current_tpm": 300, "current_rpm": 0}
+
+
 @pytest.mark.asyncio
 async def test_a_realtime_slot_freed_at_hang_up_stays_free_for_the_reconnect_when_the_session_logs_its_usage():
     api_key: Final = hash_token("sk-realtime-hang-up")
