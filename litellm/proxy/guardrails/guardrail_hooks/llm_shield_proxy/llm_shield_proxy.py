@@ -87,6 +87,8 @@ _VAULT_PREFIX: Final = f"litellm-{uuid.uuid4().hex}"
 
 _DEFAULT_TIMEOUT_SECONDS: Final = 10.0
 
+_MAX_SHIELD_ERROR_CHARS: Final = 500
+
 _SHIELD_BODY: Final = TypeAdapter(dict[str, object])
 
 
@@ -96,7 +98,10 @@ def _shield_error_message(response: httpx.Response) -> str | None:
     except ValidationError:
         return None
     message: Final = error.get("message") if error is not None else None
-    return message if isinstance(message, str) and message else None
+    if not isinstance(message, str):
+        return None
+    printable: Final = "".join(ch if ch.isprintable() else " " for ch in message[:_MAX_SHIELD_ERROR_CHARS])
+    return " ".join(printable.split()) or None
 
 
 def _server_tool_call_slots(message: object) -> tuple[Slot, ...]:

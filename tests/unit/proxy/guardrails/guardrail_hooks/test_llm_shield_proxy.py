@@ -1517,6 +1517,31 @@ class TestFailClosed:
         assert blocked.value.message.endswith("LLM Shield Proxy returned 502; blocking the request.")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reason", "shown"),
+        [
+            ("first line\r\nsecond\tline\x1b[31m\x00", " first line second line [31m"),
+            ("x" * 501, f" {'x' * 500}"),
+            ("\r\n", ""),
+        ],
+    )
+    async def test_the_shields_message_is_one_short_printable_line(self, reason: str, shown: str):
+        guardrail = _guardrail()
+        guardrail.async_handler.post = AsyncMock(
+            return_value=_response({"error": {"message": reason}}, status_code=500)
+        )
+
+        with pytest.raises(GuardrailRaisedException) as blocked:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+        assert blocked.value.message.endswith(f"LLM Shield Proxy returned 500; blocking the request.{shown}")
+
+    @pytest.mark.asyncio
     async def test_short_payload_blocks_the_request(self):
         """A response that loses an entry would silently misalign the write-back."""
         guardrail = _guardrail()
