@@ -10,7 +10,7 @@ from litellm.types.llms.openai import AllMessageValues
 
 from ...openai_like.chat.handler import OpenAILikeChatConfig
 
-_UNSUPPORTED_OPENAI_PARAMS: Final = frozenset({"web_search_options", "prompt_cache_key"})
+_UNSUPPORTED_OPENAI_PARAMS: Final = frozenset({"web_search_options"})
 
 
 class FriendliaiChatConfig(OpenAILikeChatConfig):

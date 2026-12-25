@@ -1415,9 +1415,13 @@ def _count_messages(
         return num_tokens
     for message in messages:
         num_tokens += params.tokens_per_message
+        msg_map = as_str_mapping(message)
+        thinking_block_texts = _thinking_block_texts(msg_map.get("thinking_blocks")) if msg_map is not None else ()
         for key, value in message.items():
             if value is None:
                 pass
+            elif key == "reasoning_content" and thinking_block_texts:
+                continue
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
             elif key == "tool_call_id" and isinstance(value, str):
@@ -1435,6 +1439,11 @@ def _count_messages(
                     params.pdf_pricing,
                     media_models=params.media_models,
                     text_field_by_block_type=params.text_field_by_block_type,
+                )
+            elif key == "thinking_blocks":
+                num_tokens += max(
+                    sum(map(params.count_function, thinking_block_texts)),
+                    _skipped_reasoning_tokens(msg_map, thinking_block_texts, params.count_function),
                 )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
@@ -1454,6 +1463,30 @@ def _count_messages(
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 REPLY_PRIMER_TOKENS: Final = 3
+
+
+def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
+    if not isinstance(thinking_blocks, Sequence) or isinstance(thinking_blocks, (str, bytes, bytearray)):
+        return ()
+    return tuple(
+        thinking
+        for item in _OBJECT_LIST.validate_python(thinking_blocks)
+        if (block := as_str_mapping(item)) is not None
+        and block.get("type") == "thinking"
+        and isinstance(thinking := block.get("thinking"), str)
+        and thinking
+    )
+
+
+def _skipped_reasoning_tokens(
+    msg_map: Mapping[str, object] | None, thinking_block_texts: tuple[str, ...], count_function: TokenCounterFunction
+) -> int:
+    if msg_map is None or not thinking_block_texts:
+        return 0
+    reasoning_content: Final = msg_map.get("reasoning_content")
+    if not isinstance(reasoning_content, str) or reasoning_content == "".join(thinking_block_texts):
+        return 0
+    return count_function(reasoning_content)
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:

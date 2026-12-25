@@ -101,7 +101,12 @@ from litellm.types.utils import (
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
 from ..exceptions import OpenAIError, Timeout
-from .core_helpers import map_finish_reason, process_response_headers, upstream_non_openai_attributes
+from .core_helpers import (
+    finish_reason_cuts_generation_short,
+    map_finish_reason,
+    process_response_headers,
+    upstream_non_openai_attributes,
+)
 from .exception_mapping_utils import exception_type, with_deployment_api_base
 from .llm_response_utils.get_api_base import get_api_base
 from .rules import Rules
@@ -2841,11 +2846,14 @@ class CustomStreamWrapper:
             or self.intermittent_finish_reason
         )
         sent_finish_reason: Final = _finish_reason or "stop"
+        keeps_sent_finish_reason: Final = self._is_registered_custom_provider()
         mapped_finish_reason: Final = (
-            sent_finish_reason if self._is_registered_custom_provider() else map_finish_reason(sent_finish_reason)
+            sent_finish_reason if keeps_sent_finish_reason else map_finish_reason(sent_finish_reason)
         )
-        model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
-            mapped_finish_reason, model_response.choices[0].index
+        model_response.choices[0].finish_reason = (
+            mapped_finish_reason
+            if not keeps_sent_finish_reason and finish_reason_cuts_generation_short(sent_finish_reason)
+            else self._normalize_tool_call_finish_reason(mapped_finish_reason, model_response.choices[0].index)
         )
         self._apply_finish_choice_fields(model_response.choices[0])
         sent_provider_fields: Final = _provider_specific_fields_sent(model_response.choices[0])
@@ -3847,10 +3855,13 @@ def _coerce_token_details(usage: object, field: str, details_type: type[_TokenDe
     return details_type(**(raw if isinstance(raw, dict) else raw.model_dump()))
 
 
+def _reports_usage(chunk: ModelResponse | ModelResponseStream) -> bool:
+    return "usage" in chunk and chunk["usage"] is not None and not isinstance(chunk["usage"], UnreportedUsage)
+
+
 def _reported_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage | None:
-    if not any("usage" in chunk and chunk["usage"] is not None for chunk in chunks):
-        return None
-    return calculate_total_usage(chunks=chunks)
+    reporting_chunks: Final = tuple(filter(_reports_usage, chunks))
+    return calculate_total_usage(chunks=reporting_chunks) if reporting_chunks else None
 
 
 def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage:

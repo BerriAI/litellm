@@ -2983,15 +2983,6 @@ class _StandardLoggingRecorder(CustomLogger):
         self.logged = (*self.logged, kwargs.get("standard_logging_object"))
 
 
-def _responses_result_echoing_a_lazily_validated_allowed_tools_list() -> litellm.ResponsesAPIResponse:
-    return litellm.ResponsesAPIResponse.model_validate(
-        {
-            **mock_responses_api_response(SECRET).model_dump(),
-            "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": ["get_weather"]},
-        }
-    )
-
-
 def _responses_result_nested_past_the_recursion_limit() -> litellm.ResponsesAPIResponse:
     nested: Final = reduce(lambda inner, _: {"next": inner}, range(sys.getrecursionlimit()), {})
     return litellm.ResponsesAPIResponse.model_validate(
@@ -3034,7 +3025,7 @@ def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelRespons
 @pytest.mark.parametrize(
     ("call_type", "build_served"),
     [
-        pytest.param("aresponses", _responses_result_echoing_a_lazily_validated_allowed_tools_list, id="iterator"),
+        pytest.param("acompletion", partial(_chat_result_carrying, (item for item in ())), id="iterator"),
         pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
         pytest.param("acompletion", _chat_result_holding_a_response_that_points_back_at_itself, id="cycle"),
         pytest.param("aresponses", _responses_result_nested_past_the_recursion_limit, id="too-deep"),
@@ -4347,6 +4338,93 @@ def test_one_callback_opting_out_redacts_a_query_image_only_for_itself() -> None
     assert SECRET in json.dumps(details, default=str)
 
 
+def _search_query_details(call_type: str, query: str | list[str]) -> dict[str, object]:
+    return {
+        "call_type": call_type,
+        "optional_params": {"vector_store_id": "vs_1", "query": query, "max_num_results": 2},
+        "litellm_params": {"proxy_server_request": {"body": {"query": query, "max_num_results": 2}}},
+        "additional_args": {"complete_input_dict": {"query": query, "max_num_results": 2}},
+        "standard_logging_object": {
+            "call_type": call_type,
+            "model_parameters": {"vector_store_id": "vs_1", "query": query, "max_num_results": 2},
+            "messages": [],
+            "response": {},
+        },
+    }
+
+
+_SEARCH_QUERIES: Final = pytest.mark.parametrize("query", [SECRET, [SECRET, SECRET]], ids=["text", "list"])
+_SEARCH_CALL_TYPES: Final = pytest.mark.parametrize(
+    "call_type", ["vector_store_search", "avector_store_search", "search", "asearch"]
+)
+
+
+@_SEARCH_CALL_TYPES
+@_SEARCH_QUERIES
+def test_redaction_removes_a_search_query_from_every_logged_copy(call_type: str, query: str | list[str]) -> None:
+    details: Final = _search_query_details(call_type, query)
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+    assert (
+        details["optional_params"],
+        details["additional_args"]["complete_input_dict"],
+        details["standard_logging_object"]["model_parameters"],
+    ) == (
+        {"vector_store_id": "vs_1", "query": REDACTED_BY_LITELLM, "max_num_results": 2},
+        {"query": REDACTED_BY_LITELLM, "max_num_results": 2},
+        {"vector_store_id": "vs_1", "query": REDACTED_BY_LITELLM, "max_num_results": 2},
+    )
+
+
+@_SEARCH_CALL_TYPES
+@_SEARCH_QUERIES
+def test_one_callback_opting_out_redacts_a_search_query_only_for_itself(call_type: str, query: str | list[str]) -> None:
+    details: Final = _search_query_details(call_type, query)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _search_query_details(call_type, query)
+
+
+@_SEARCH_CALL_TYPES
+@_SEARCH_QUERIES
+def test_logger_that_turned_off_message_logging_receives_no_search_query(call_type: str, query: str | list[str]) -> None:
+    details: Final = _search_query_details(call_type, query)
+
+    redacted: Final = CustomLogger(
+        turn_off_message_logging=True
+    ).redact_standard_logging_payload_from_model_call_details(details)
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _search_query_details(call_type, query)
+
+
+@_SEARCH_CALL_TYPES
+def test_opted_out_callback_gets_a_redacted_search_query_when_call_type_is_an_excluded_field(call_type: str) -> None:
+    details: Final = _search_query_details(call_type, SECRET)
+    logged_without_call_type: Final = {
+        **details,
+        "standard_logging_object": {
+            "model_parameters": {"vector_store_id": "vs_1", "query": SECRET, "max_num_results": 2},
+            "messages": [],
+            "response": {},
+        },
+    }
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        logged_without_call_type, TestCustomLogger(message_logging=False)
+    )
+
+    assert redacted["standard_logging_object"]["model_parameters"] == {
+        "vector_store_id": "vs_1",
+        "query": REDACTED_BY_LITELLM,
+        "max_num_results": 2,
+    }
+
+
 def _rerank_request() -> dict[str, object]:
     return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "instruction": SECRET, "top_n": 3}
 
@@ -4477,9 +4555,8 @@ def test_redaction_reads_the_payload_call_type_when_the_request_one_is_unusable(
     }
 
 
-@pytest.mark.parametrize("call_type", ["asearch", "avector_store_search", "aocr"])
-def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank(call_type: str) -> None:
-    details: Final = _logged_request_details(call_type, _rerank_request())
+def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank() -> None:
+    details: Final = _logged_request_details("aocr", _rerank_request())
 
     perform_redaction(details, result=None)
 
@@ -4518,10 +4595,10 @@ def test_one_callback_opting_out_redacts_a_rerank_request_only_for_itself(
     "call_type,logged_request",
     [
         pytest.param("arerank", dict.fromkeys(("query", "documents", "instruction"), REDACTED_BY_LITELLM), id="rerank"),
-        pytest.param("asearch", _rerank_request(), id="search"),
+        pytest.param("asearch", {**_rerank_request(), "query": REDACTED_BY_LITELLM}, id="search"),
     ],
 )
-def test_logger_level_redaction_redacts_query_and_documents_only_on_rerank_calls(
+def test_logger_level_redaction_redacts_documents_only_on_rerank_calls(
     call_type: str, logged_request: Mapping[str, object]
 ) -> None:
     details: Final = _logged_request_details(call_type, _rerank_request())
@@ -4597,6 +4674,70 @@ def test_one_callback_opting_out_gets_no_raw_rerank_response_only_for_itself(ori
     redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
 
     assert (redacted["original_response"], details["original_response"]) == (REDACTED_BY_LITELLM, original_response)
+
+
+_LOGGED_MCP_TOOL_CALL: Final = MappingProxyType(
+    {
+        "name": "lookup",
+        "mcp_server_name": "records",
+        "namespaced_tool_name": "records/lookup",
+        "mcp_session_id": "session-1",
+        "mcp_server_cost_info": {"default_cost_per_query": 0.25},
+    }
+)
+
+
+def _mcp_call_details(call_type: str = "call_mcp_tool") -> dict[str, object]:
+    tool_call: Final = {**_LOGGED_MCP_TOOL_CALL, "arguments": {"note": SECRET}, "result": {"note": SECRET}}
+    return {
+        "call_type": call_type,
+        "mcp_tool_call_metadata": tool_call,
+        "litellm_params": {"proxy_server_request": {"body": {"name": "lookup", "arguments": {"note": SECRET}}}},
+        "standard_logging_object": {
+            "call_type": call_type,
+            "messages": [],
+            "response": {},
+            "metadata": {"user_api_key_alias": "some-key", "mcp_tool_call_metadata": dict(tool_call)},
+        },
+    }
+
+
+@pytest.mark.parametrize("opt_out", [{"message_logging": False}, {"turn_off_message_logging": True}], ids=str)
+def test_one_callback_turning_message_logging_off_loses_mcp_tool_content_only_for_itself(
+    opt_out: Mapping[str, bool],
+) -> None:
+    details: Final = _mcp_call_details()
+    callback: Final = CustomLogger(**opt_out)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        callback.redact_standard_logging_payload_from_model_call_details(details), callback
+    )
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert redacted["mcp_tool_call_metadata"] == _LOGGED_MCP_TOOL_CALL
+    assert redacted["standard_logging_object"]["metadata"] == {
+        "user_api_key_alias": "some-key",
+        "mcp_tool_call_metadata": _LOGGED_MCP_TOOL_CALL,
+    }
+    assert details == _mcp_call_details()
+
+
+def test_redaction_keeps_the_shared_tool_arguments_for_the_guardrails_that_run_after_it() -> None:
+    details: Final = _mcp_call_details()
+
+    perform_redaction(details, result=None)
+
+    assert details["mcp_tool_call_metadata"] == _mcp_call_details()["mcp_tool_call_metadata"]
+    assert SECRET not in json.dumps({**details, "mcp_tool_call_metadata": None}, default=str)
+
+
+@pytest.mark.parametrize("call_type", ["acompletion", "aresponses", "list_mcp_tools", "allm_passthrough_route"])
+def test_redaction_keeps_a_field_named_arguments_in_the_request_body_of_other_calls(call_type: str) -> None:
+    details: Final = _mcp_call_details(call_type)
+
+    perform_redaction(details, result=None)
+
+    assert details["litellm_params"]["proxy_server_request"]["body"]["arguments"] == {"note": SECRET}
 
 
 def test_one_callback_opting_out_redacts_an_image_sent_to_apply_guardrail_only_for_itself() -> None:
