@@ -7659,13 +7659,11 @@ class TestResponsesWebSocketCredentials:
             await turn_done.wait()
             raise RuntimeError("client closed")
 
-        dispatch_success: Final = Logging.dispatch_success_handlers
+        class CostRecordingLogging(Logging):
+            async def dispatch_success_handlers(self, result: object = None, **kwargs: object) -> None:
+                await super().dispatch_success_handlers(result, **kwargs)
+                costs.append(self._response_cost_calculator(result=self.normalize_logging_result(result)))
 
-        async def record_the_turn_cost(logging_obj: Logging, result: object = None, **kwargs: object) -> None:
-            await dispatch_success(logging_obj, result, **kwargs)
-            costs.append(logging_obj._response_cost_calculator(result=logging_obj.normalize_logging_result(result)))
-
-        monkeypatch.setattr(Logging, "dispatch_success_handlers", record_the_turn_cost)
         websocket: Final = MagicMock()
         websocket.close = AsyncMock()
         websocket.send_text = AsyncMock()
@@ -7673,7 +7671,7 @@ class TestResponsesWebSocketCredentials:
         with patch("websockets.connect", FakeConnect):
             await responses_main._aresponses_websocket.__wrapped__(
                 websocket=websocket,
-                litellm_logging_obj=Logging(
+                litellm_logging_obj=CostRecordingLogging(
                     model="azure/gpt-4o-mini",
                     messages=[],
                     stream=True,
