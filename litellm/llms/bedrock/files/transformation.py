@@ -209,9 +209,14 @@ def _upload_deployment_model_info(litellm_params: object) -> Mapping[str, object
     )
 
 
+def _is_providerless_profile_arn(model: str) -> bool:
+    return (
+        is_bedrock_application_inference_profile_arn(model)
+        and BaseAWSLLM.get_bedrock_invoke_provider(_strip_llm_routing_prefix(model)) is None
+    )
+
+
 def _model_behind_target(target_model: str, litellm_params: Mapping[str, object]) -> str:
-    if not is_bedrock_application_inference_profile_arn(target_model):
-        return target_model
     behind: Final = model_behind_profile(target_model, _profile_lookup_params(litellm_params))
     if behind is None:
         verbose_logger.warning(PROFILE_RECORD_SHAPE_UNKNOWN_WARNING, target_model)
@@ -253,10 +258,7 @@ def _strip_llm_routing_prefix(model: str) -> str:
     try:
         stripped_model, _, _, _ = get_llm_provider(model=model, custom_llm_provider=None)
     except Exception as e:
-        verbose_logger.exception(
-            "litellm.llms.bedrock.files.transformation.py::_strip_llm_routing_prefix() - Error inferring custom_llm_provider - %s",
-            e,
-        )
+        verbose_logger.debug("Bedrock batch model %s names no provider LiteLLM can infer: %s", model, e)
         return model
     return stripped_model
 
@@ -1317,8 +1319,8 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         self,
         record_model: str,
         target_model: str,
+        record_provider: BEDROCK_INVOKE_PROVIDERS_LITERAL | None,
     ) -> tuple[str, BEDROCK_INVOKE_PROVIDERS_LITERAL | None]:
-        record_provider: Final = self.get_bedrock_invoke_provider(_strip_llm_routing_prefix(record_model))
         if record_provider is not None or not target_model:
             return record_model, record_provider
         target_provider: Final = self.get_bedrock_invoke_provider(_strip_llm_routing_prefix(target_model))
@@ -1409,12 +1411,16 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         record_model: Final = openai_body.get("model", "")
         resolved_model: Final = litellm.model_alias_map.get(record_model, record_model)
         record_kind: Final = self._classify_batch_record(openai_record)
+        record_provider: Final = self.get_bedrock_invoke_provider(_strip_llm_routing_prefix(resolved_model))
         model_for_transform, provider = (
             (resolved_model, None)
             if keep_native_lines
+            and record_provider is None
             and record_kind is BedrockBatchRecordKind.CHAT
             and _is_bedrock_native_chat_body(openai_body)
-            else self._resolve_batch_record_model_and_provider(record_model=resolved_model, target_model=target_model)
+            else self._resolve_batch_record_model_and_provider(
+                record_model=resolved_model, target_model=target_model, record_provider=record_provider
+            )
         )
 
         # Route to the embedding transformer when the OpenAI batch line
@@ -1479,12 +1485,13 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
             batch_input_lines: Final = _parse_batch_jsonl(original_file_content)
             litellm_params_model: Final = litellm_params.get("model")
             target_model: Final = model or (litellm_params_model if isinstance(litellm_params_model, str) else "")
+            profile_target: Final = _is_providerless_profile_arn(target_model)
             bedrock_jsonl_content: Final = self.transform_batch_input_lines(
                 batch_input_lines,
-                target_model=_model_behind_target(target_model, litellm_params),
+                target_model=_model_behind_target(target_model, litellm_params) if profile_target else target_model,
                 model_info=_upload_deployment_model_info(litellm_params),
                 deployment_drop_params=litellm_params.get("drop_params"),
-                keep_native_lines=is_bedrock_application_inference_profile_arn(target_model),
+                keep_native_lines=profile_target,
             )
             file_content = "\n".join(json.dumps(item) for item in bedrock_jsonl_content)
         elif isinstance(extracted_file_data_content, bytes):

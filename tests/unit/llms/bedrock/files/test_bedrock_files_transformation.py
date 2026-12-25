@@ -1266,6 +1266,41 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
 
         assert record["modelInput"] == native_line
 
+    def test_bedrock_format_line_naming_a_model_is_translated_for_that_model_as_before(self):
+        with respx.mock(assert_all_called=False) as aws:
+            aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
+            record: Final = self._uploaded_record(
+                {"model": f"bedrock/{self.PROFILE_ARN}", "drop_params": True},
+                body={
+                    "model": "anthropic.claude-opus-5",
+                    "anthropic_version": "bedrock-2023-05-31",
+                    "max_tokens": 16,
+                    "temperature": 0.2,
+                    "messages": [{"role": "user", "content": "Reply with only the number 1."}],
+                },
+            )
+
+        assert record["modelInput"]["anthropic_version"] == "bedrock-2023-05-31"
+        assert "temperature" not in record["modelInput"]
+
+    def test_profile_arn_route_that_names_its_provider_is_shaped_as_before_with_no_lookup(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        with respx.mock(assert_all_called=False) as aws, caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+            lookup: Final = aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
+            record: Final = self._uploaded_record({"model": f"bedrock/invoke/anthropic/{self.PROFILE_ARN}"})
+
+        assert lookup.call_count == 0
+        assert record["modelInput"]["anthropic_version"] == "bedrock-2023-05-31"
+        assert not any("OpenAI record shape" in message for message in caplog.messages)
+
+    def test_upload_logs_no_error_for_lines_that_name_a_model_group(self, caplog: pytest.LogCaptureFixture):
+        with respx.mock(assert_all_called=False) as aws, caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
+            self._uploaded_record({"model": f"bedrock/{self.PROFILE_ARN}"})
+
+        assert [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR] == []
+
     @pytest.mark.parametrize(
         ("deployment", "lookups"),
         [
