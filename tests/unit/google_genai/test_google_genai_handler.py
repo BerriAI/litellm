@@ -936,3 +936,71 @@ async def test_stream_generate_content_bridged_to_another_provider_adds_no_provi
 
     assert get_hidden_params_dict(stream) == {}
     assert [frame async for frame in stream] == []
+
+
+_RESPONSES_BODY: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6-luna",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "from responses", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+}
+
+@pytest.mark.asyncio
+async def test_generate_content_with_a_cache_key_a_responses_call_already_used_reaches_the_provider(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/responses").mock(return_value=httpx.Response(200, json=_RESPONSES_BODY))
+        chat_route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BODY)
+        )
+        await litellm.aresponses(
+            model="openai/gpt-6-luna", input="Pick a number", api_base="http://upstream.test/v1", api_key="k",
+            cache_key="shared",
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        response: Final = await litellm.google_genai.agenerate_content(
+            model="hosted_vllm/grok",
+            contents=[{"role": "user", "parts": [{"text": "Pick a number"}]}],
+            api_base="http://upstream.test/v1",
+            api_key="k",
+            cache_key="shared",
+        )
+
+    assert chat_route.call_count == 1
+    assert response["candidates"][0]["content"]["parts"][0]["text"] == "144"
+
+
+@pytest.mark.asyncio
+async def test_messages_call_with_a_cache_key_generate_content_already_used_gets_a_message(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(return_value=httpx.Response(200, json=_CHAT_BODY))
+        await _call_generate_content("agenerate_content", {"cache_key": "shared"})
+        message: Final = await litellm.anthropic.messages.acreate(
+            model="hosted_vllm/grok",
+            messages=[{"role": "user", "content": "Pick a number"}],
+            max_tokens=16,
+            api_base="http://upstream.test/v1",
+            api_key="k",
+            cache_key="shared",
+        )
+
+    assert message["type"] == "message"
+    assert message["content"][0]["text"] == "144"

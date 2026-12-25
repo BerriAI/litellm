@@ -4576,3 +4576,58 @@ def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeyp
     assert from_cache == from_provider == "the code word is ZEBRA"
     assert len(recorder.cache_hit_original_responses) == 1, recorder.cache_hit_original_responses
     assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses
+
+
+def test_sync_completion_with_a_cache_key_a_responses_call_already_used_reaches_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    responses_body: Final = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-6-luna",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "from responses", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+    }
+    chat_body: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "grok",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "from chat"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+    }
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/responses").mock(return_value=httpx.Response(200, json=responses_body))
+        chat_route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=chat_body)
+        )
+        responses(
+            model="openai/gpt-6-luna",
+            input="Pick a number",
+            api_base="http://upstream.test/v1",
+            api_key="k",
+            cache_key="shared",
+        )
+        response: Final = completion(
+            model="hosted_vllm/grok",
+            messages=[{"role": "user", "content": "Pick a number"}],
+            api_base="http://upstream.test/v1",
+            api_key="k",
+            cache_key="shared",
+        )
+
+    assert chat_route.call_count == 1
+    assert response.choices[0].message.content == "from chat"

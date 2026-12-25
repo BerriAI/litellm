@@ -377,6 +377,23 @@ def _is_cache_miss(cached_result: object) -> bool:
     return cached_result is None or isinstance(cached_result, list)
 
 
+_CHAT_COMPLETION_CALL_TYPES: Final = frozenset((CallTypes.completion.value, CallTypes.acompletion.value))
+_ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset(
+    (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value)
+)
+
+
+def _is_another_endpoints_entry(call_type: str, cached_result: object) -> bool:
+    cached: Final = as_str_mapping(cached_result)
+    if cached is None:
+        return False
+    if call_type in _CHAT_COMPLETION_CALL_TYPES:
+        return "choices" not in cached
+    if call_type in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return "choices" in cached or cached.get("object") == "response"
+    return False
+
+
 def _set_cached_hidden_param(response: object, key: str, value: object) -> None:
     if isinstance(response, TextCompletionResponse):
         setattr(response.hidden_params, key, value)
@@ -746,6 +763,11 @@ class LLMCachingHandler:
                 )
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
+                return CachingHandlerResponse(cached_result=None)
+            if _is_another_endpoints_entry(original_function.__name__, cached_result):
+                verbose_logger.debug(
+                    "LiteLLM Cache: cached entry was written by another endpoint, treating it as a miss"
+                )
                 return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
@@ -1273,6 +1295,9 @@ class LLMCachingHandler:
         if is_response_without_output(cached_result):
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
+            return None
+        if _is_another_endpoints_entry(self.original_function.__name__, cached_result):
+            verbose_logger.debug("LiteLLM Cache: cached entry was written by another endpoint, treating it as a miss")
             return None
         return cached_result
 
