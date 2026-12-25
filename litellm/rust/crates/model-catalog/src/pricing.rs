@@ -34,9 +34,11 @@ impl<V: CatalogView + ?Sized> PricingTable for CostLookup<'_, V> {
             .get("litellm_provider")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let filled: Fields = fills_this_mode
-            .then(|| self.context.rules.filling_prices(key, entry_provider))
-            .unwrap_or_default();
+        let filled = if fills_this_mode {
+            self.context.rules.filling_prices(key, entry_provider)
+        } else {
+            Fields::new()
+        };
         if filled.keys().all(|name| lowered.fields.contains_key(name)) {
             return Some(lowered);
         }
