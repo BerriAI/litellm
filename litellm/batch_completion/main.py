@@ -178,7 +178,7 @@ def _served_through(
     served_name: Final = agent_model.removeprefix(_LITELLM_AGENT_PREFIX)
     served: Final = _deployments_named(entries, served_name)
     if not served:
-        return (deployment,)
+        return (MappingProxyType({**deployment, "model": served_name}),)
     agent_params: Final = without(deployment, "model")
     return tuple(MappingProxyType({**target, **agent_params}) for target in _each_with_a_model(served, served_name))
 

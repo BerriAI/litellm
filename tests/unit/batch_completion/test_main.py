@@ -451,6 +451,49 @@ async def test_a_model_list_name_with_the_agent_prefix_calls_its_own_deployment(
 
 
 @pytest.mark.parametrize("acompletion", [False, True])
+async def test_a_model_list_agent_deployment_keeps_the_prompt_caching_the_caller_asked_for(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        200,
+        json={
+            "id": "msg_cached",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [{"type": "text", "text": "Blue"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+    await _complete(
+        acompletion,
+        {
+            "model": "agent",
+            "messages": [
+                {"role": "system", "content": "You answer in colors. " * 400},
+                {"role": "user", "content": "What color is the sky?"},
+            ],
+            "model_list": [
+                {
+                    "model_name": "agent",
+                    "litellm_params": {"model": "litellm_agent/anthropic/claude-haiku-5-5", "api_key": "anthropic-key"},
+                }
+            ],
+            "cache_control_injection_points": [{"location": "message", "role": "system"}],
+            "max_retries": 0,
+        },
+    )
+
+    sent: Final = [json.loads(call.request.content) for call in anthropic_route.calls]
+    assert [body["model"] for body in sent] == ["claude-haiku-5-5"]
+    assert sent[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.parametrize("acompletion", [False, True])
 async def test_a_model_list_agent_deployment_answers_through_the_group_it_names(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
 ) -> None:
