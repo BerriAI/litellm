@@ -1,5 +1,6 @@
 import contextlib
 import json
+import secrets
 from collections.abc import Callable
 from datetime import datetime
 from types import SimpleNamespace
@@ -1697,6 +1698,67 @@ async def test_a_proxy_search_tool_created_through_the_api_keeps_its_downstream_
         (tool["search_tool_name"], tool["litellm_params"].get("search_tool_name"))
         for tool in router.settings().search_tools
     ] == [("proxy-alias", "remote-tavily")]
+
+
+@pytest.mark.asyncio
+async def test_provider_params_created_through_the_api_survive_a_dashboard_edit(salt_key):
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    access_key_id: Final = "-".join(("access", secrets.token_hex(8)))
+    secret_access_key: Final = "-".join(("secret", secrets.token_hex(16)))
+    sent_params: Final = {
+        "search_provider": "agentcore",
+        "api_base": "https://web.gateway.bedrock-agentcore.eu-west-1.amazonaws.com/mcp",
+        "aws_region_name": "eu-west-1",
+        "aws_role_name": "search-gateway-invoker",
+        "aws_access_key_id": access_key_id,
+        "aws_secret_access_key": secret_access_key,
+        "timeout": 30,
+    }
+    proxy_config: Final = ProxyConfig()
+    proxy_config.update_config_state({})
+    router: Final = Router(model_list=[], search_tools=[])
+    table: Final = _InMemorySearchToolsTable()
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
+    )
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", _prisma_client_over(table)),  # test-quality-ok: proxy globals are the only seam
+            patch("litellm.proxy.proxy_server.proxy_config", proxy_config),  # test-quality-ok: proxy globals are the only seam
+            patch("litellm.proxy.proxy_server.llm_router", router),  # test-quality-ok: proxy globals are the only seam
+        ):
+            client: Final = TestClient(app)
+            created: Final = client.post(
+                "/search_tools",
+                json={"search_tool": {"search_tool_name": "web", "litellm_params": sent_params}},
+            )
+            identity: Final = created.json()["search_tool_id"]
+            shown_params: Final = client.get(f"/search_tools/{identity}").json()["litellm_params"]
+            edited: Final = client.put(
+                f"/search_tools/{identity}",
+                json={
+                    "search_tool": {
+                        "search_tool_name": "web",
+                        "litellm_params": shown_params,
+                        "search_tool_info": {"description": "edited in the dashboard"},
+                    }
+                },
+            )
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert (created.status_code, edited.status_code) == (200, 200), created.text + edited.text
+    assert shown_params == {
+        **sent_params,
+        "aws_access_key_id": f"{access_key_id[:2]}****{access_key_id[-2:]}",
+        "aws_secret_access_key": f"{secret_access_key[:2]}****{secret_access_key[-2:]}",
+    }
+    assert [tool["litellm_params"] for tool in router.settings().search_tools] == [sent_params]
+    stored_params: Final = next(iter(table.rows.values())).litellm_params
+    assert sorted(stored_params) == sorted(sent_params)
+    assert [key for key, value in sent_params.items() if isinstance(value, str) and stored_params[key] == value] == []
 
 
 def test_test_connection_on_a_proxy_search_tool_calls_the_downstream_tool_it_names(

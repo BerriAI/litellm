@@ -1,4 +1,5 @@
 import json
+import secrets
 import uuid
 from pathlib import Path
 from types import MappingProxyType
@@ -9,6 +10,7 @@ import pytest
 from integration._support.client import Gateway, string_value
 from integration._support.database import read_rows
 from integration._support.process import owned_proxy
+from integration._support.sigv4 import signature
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
@@ -145,3 +147,100 @@ def test_search_tool_create_update_delete_is_read_back_and_applied_without_resta
             ("POST", "/original/search"),
             ("POST", "/rotated/search"),
         ]
+
+
+def test_agentcore_params_created_through_the_api_reach_the_gateway_signed_after_a_dashboard_edit(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    access_key_id: Final = "-".join(("access", secrets.token_hex(8)))
+    secret_access_key: Final = "-".join(("secret", secrets.token_hex(16)))
+    region: Final = "eu-west-1"
+
+    def respond(request: Request) -> Reply:
+        signed: Final = dict(
+            part.split("=", 1) for part in request.headers["authorization"].removeprefix("AWS4-HMAC-SHA256 ").split(", ")
+        )
+        sent_key, *scope = signed["Credential"].rsplit("/", 4)
+        expected: Final = signature(
+            request.method,
+            request.target,
+            request.headers,
+            signed["SignedHeaders"],
+            request.body,
+            secret_access_key,
+            "/".join(scope),
+        )[1]
+        if (sent_key, scope[1], scope[2], signed["Signature"]) != (access_key_id, region, "bedrock-agentcore", expected):
+            return Reply(status=403, body=b'{"message": "The security token included in the request is invalid."}')
+        call: Final = json.loads(request.body)
+        hit: Final = {"title": "gateway", "url": "https://agentcore.invalid", "text": call["params"]["arguments"]["query"]}
+        return Reply(
+            body=json.dumps(
+                {"jsonrpc": "2.0", "id": call["id"], "result": {"content": [{"type": "text", "text": json.dumps([hit])}]}}
+            ).encode()
+        )
+
+    name: Final = f"agentcore-tool-{uuid.uuid4().hex}"
+    with (
+        wire_server(respond) as wire,
+        owned_proxy(
+            gateway,
+            tmp_path,
+            {"AGENTCORE_GATEWAY_URL": f"{wire.url}/mcp"},
+            config=_config_without_periodic_reload(tmp_path),
+            remove_environment=("AGENTCORE_GATEWAY_TOKEN",),
+        ) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        sent: Final = {
+            "search_provider": "agentcore",
+            "api_base": f"{wire.url}/mcp",
+            "aws_region_name": region,
+            "aws_access_key_id": access_key_id,
+            "aws_secret_access_key": secret_access_key,
+        }
+        created: Final = candidate.post(
+            "/search_tools",
+            {"search_tool": {"search_tool_name": name, "litellm_params": sent, "search_tool_info": _TOOL_INFO}},
+        )
+        identity: Final = string_value(created["search_tool_id"])
+        scenario.cleanups.callback(candidate.request, "DELETE", f"/search_tools/{identity}")
+        _assert_stored_encrypted(identity, name, sent)
+
+        def search_status() -> tuple[int, object]:
+            response: Final = candidate.request("POST", f"/v1/search/{name}", {"query": _QUERY})
+            return response.status_code, response.json().get("results")
+
+        def listed_params() -> object:
+            return next(
+                tool["litellm_params"]
+                for tool in candidate.get("/search_tools/list")["search_tools"]
+                if isinstance(tool, dict) and tool["search_tool_id"] == identity
+            )
+
+        shown: Final = listed_params()
+        assert shown == {
+            **sent,
+            "aws_access_key_id": _masked(access_key_id),
+            "aws_secret_access_key": _masked(secret_access_key),
+        }, shown
+        hit: Final = [
+            {"title": "gateway", "url": "https://agentcore.invalid", "snippet": _QUERY, "date": None, "last_updated": None}
+        ]
+        assert search_status() == (200, hit)
+
+        edited: Final = candidate.request(
+            "PUT",
+            f"/search_tools/{identity}",
+            {
+                "search_tool": {
+                    "search_tool_name": name,
+                    "litellm_params": shown,
+                    "search_tool_info": {"description": "edited in the dashboard"},
+                }
+            },
+        )
+        assert edited.status_code == 200, edited.text
+        assert listed_params() == shown
+        assert search_status() == (200, hit)
+        assert [request.target for request in wire.drain()] == ["/mcp", "/mcp"]

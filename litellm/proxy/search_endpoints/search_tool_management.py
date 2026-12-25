@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Final, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -27,6 +28,7 @@ from litellm.types.search import (
     ListSearchToolsResponse,
     SearchTool,
     SearchToolInfoResponse,
+    SearchToolLiteLLMParams,
 )
 from litellm.types.utils import SearchProviders
 
@@ -371,23 +373,28 @@ class UpdateSearchToolRequest(LiteLLMBaseModel):
     search_tool: SearchTool
 
 
-def _keep_stored_api_key_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool:
+_SEARCH_TOOL_LITELLM_PARAMS: Final = TypeAdapter(SearchToolLiteLLMParams)
+
+
+def _keep_stored_secrets_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool:
     from litellm.litellm_core_utils.litellm_logging import get_masked_values
 
     sent_params: Final = sent["litellm_params"]
     stored_params: Final = stored["litellm_params"]
-    stored_key: Final = stored_params.get("api_key")
-    if stored_key is None:
-        return sent
     if (sent_params.get("search_provider"), sent_params.get("api_base")) != (
         stored_params.get("search_provider"),
         stored_params.get("api_base"),
     ):
         return sent
-    masked_stored_key: Final = get_masked_values({"api_key": stored_key}, unmasked_length=4, number_of_asterisks=4)
-    if sent_params.get("api_key") != masked_stored_key["api_key"]:
+    shown_params: Final = get_masked_values(stored_params, unmasked_length=4, number_of_asterisks=4)
+    restored_secrets: Final[Mapping[str, object]] = {
+        key: stored_value
+        for key, stored_value in stored_params.items()
+        if shown_params[key] != stored_value and sent_params.get(key) == shown_params[key]
+    }
+    if not restored_secrets:
         return sent
-    return {**sent, "litellm_params": {**sent_params, "api_key": stored_key}}
+    return {**sent, "litellm_params": _SEARCH_TOOL_LITELLM_PARAMS.validate_python({**sent_params, **restored_secrets})}
 
 
 @router.put(
@@ -454,7 +461,7 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
 
         result: Final = await SEARCH_TOOL_REGISTRY.update_search_tool_in_db(
             search_tool_id=search_tool_id,
-            search_tool=_keep_stored_api_key_sent_back_masked(request.search_tool, existing_tool),
+            search_tool=_keep_stored_secrets_sent_back_masked(request.search_tool, existing_tool),
             prisma_client=prisma_client,
         )
 

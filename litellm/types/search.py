@@ -14,9 +14,9 @@ SearchProvider = SearchProviders
 __all__ = ["SearchProvider", "SearchProviders"]
 
 
-class SearchToolLiteLLMParams(TypedDict, total=False):
+class SearchToolLiteLLMParams(TypedDict, total=False, extra_items=object):
     """
-    LiteLLM params for search tools configuration.
+    LiteLLM params for search tools configuration, plus any provider-specific key, as a config.yaml tool takes.
     """
 
     search_provider: Required[str]

@@ -63743,7 +63743,8 @@
           "type": "object"
         },
         "SearchToolLiteLLMParams": {
-          "description": "LiteLLM params for search tools configuration.",
+          "additionalProperties": true,
+          "description": "LiteLLM params for search tools configuration, plus any provider-specific key, as a config.yaml tool takes.",
           "properties": {
             "api_base": {
               "anyOf": [
