@@ -5199,3 +5199,60 @@ def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validat
         getattr(litellm.proxy._types, model_name).model_validate(b'{"model": "m"}')
 
     assert [error["type"] for error in raised.value.errors()] == ["model_type"]
+
+
+@pytest.mark.parametrize("premium_user", [True, False])
+@pytest.mark.parametrize("stored_limit", ["not-a-number", "inf", "1e303", [10]])
+def test_a_non_numeric_max_request_size_mb_leaves_every_request_served(
+    stored_limit: str | list[int], premium_user: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"max_request_size_mb": stored_limit})
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", premium_user)
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+
+    assert client.get("/get_logo_url").status_code == 200
+
+
+def test_an_unlicensed_proxy_logs_nothing_about_a_non_numeric_max_request_size_mb(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"max_request_size_mb": "unlicensed-limit-typo"}
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", False)
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        assert client.get("/get_logo_url").status_code == 200
+
+    assert [record for record in caplog.records if "max_request_size_mb" in record.getMessage()] == []
+
+
+def test_a_max_request_size_mb_left_unresolved_by_a_config_reload_still_applies_its_env_var(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LUNA_RELOAD_LIMIT_MB", "1")
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"max_request_size_mb": "os.environ/LUNA_RELOAD_LIMIT_MB"}
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.post(
+        "/v1/chat/completions", content=b"x" * (2 * 1024 * 1024), headers={"content-type": "application/json"}
+    )
+
+    assert response.status_code == 413, response.text
+
+
+def test_a_quoted_max_request_size_mb_still_refuses_a_larger_request_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"max_request_size_mb": "1"})
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.post(
+        "/v1/chat/completions", content=b"x" * (2 * 1024 * 1024), headers={"content-type": "application/json"}
+    )
+
+    assert response.status_code == 413, response.text
