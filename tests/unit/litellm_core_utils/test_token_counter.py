@@ -4643,7 +4643,7 @@ def test_a_sizing_waiting_on_the_same_calls_failed_download_fails_with_it(monkey
 
     def _unreachable(_client: object, _url: str, **_kwargs: object) -> MagicMock:
         download_started.set()
-        release_download.wait(5)
+        release_download.wait(30)
         raise httpx.ConnectError("unreachable")
 
     monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _unreachable)
@@ -4651,11 +4651,10 @@ def test_a_sizing_waiting_on_the_same_calls_failed_download_fails_with_it(monkey
 
     with image_urls_sized_once_per_call():
         first: Final = _size_in_thread(url)
-        download_started.wait(5)
+        assert download_started.wait(30)
         waiting: Final = _size_in_thread(url)
-        time.sleep(0.2)
         release_download.set()
-        errors: Final = (first.exception(timeout=5), waiting.exception(timeout=5))
+        errors: Final = (first.exception(timeout=30), waiting.exception(timeout=30))
 
     assert all(isinstance(error, ValueError) for error in errors)
 

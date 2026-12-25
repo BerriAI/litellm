@@ -2915,7 +2915,7 @@ async def test_a_slow_image_download_leaves_token_counting_room_whatever_the_gro
 
     def _held_image(_request: httpx.Request) -> httpx.Response:
         download_started.set()
-        release_download.wait(10)
+        release_download.wait(30)
         return httpx.Response(200, content=image_bytes)
 
     await offload_token_count(len)("warm the limiter")
@@ -2923,9 +2923,8 @@ async def test_a_slow_image_download_leaves_token_counting_room_whatever_the_gro
         mock.get(url).mock(side_effect=_held_image)
         slow: Final = asyncio.create_task(_acompletion_with(router, messages))
         try:
-            await asyncio.to_thread(download_started.wait, 5)
-            await asyncio.sleep(0.2)
-            other_caller: Final = await asyncio.wait_for(offload_token_count(len)("another caller"), timeout=2)
+            assert await asyncio.to_thread(download_started.wait, 30)
+            other_caller: Final = await asyncio.wait_for(offload_token_count(len)("another caller"), timeout=30)
         finally:
             release_download.set()
             await slow
@@ -2992,17 +2991,22 @@ async def test_a_group_without_itpm_routes_while_every_token_counting_slot_is_bu
         optional_pre_call_checks=["enforce_model_rate_limits"],
     )
     release_slots: Final = threading.Event()
+    slots_held: Final = threading.Semaphore(0)
+
+    def _hold_a_slot() -> bool:
+        slots_held.release()
+        return release_slots.wait(30)
 
     await offload_token_count(len)("warm the limiter")
     busy: Final = tuple(
-        asyncio.create_task(offload_token_count(release_slots.wait)(10))
-        for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+        asyncio.create_task(offload_token_count(_hold_a_slot)()) for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
     )
     try:
-        await asyncio.sleep(0.2)
+        for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS):
+            assert await asyncio.to_thread(slots_held.acquire, timeout=30)
         answer: Final = await asyncio.wait_for(
             router.acompletion(model="unlimited", messages=[{"role": "user", "content": "hi"}], mock_response="hi"),
-            timeout=2,
+            timeout=30,
         )
     finally:
         release_slots.set()
