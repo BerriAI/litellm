@@ -1721,9 +1721,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         optional_params: dict[str, object],  # mutable-ok: mirrors override contract
         send_integer_enums: bool = False,
         allow_parameters_json_schema: bool = True,
+        budgeted_part: Callable[[object], JsonValue] = whole_part,
         outside_declarations: JsonValue = None,
         tool_choice: object = None,
-        budgeted_part: Callable[[object], JsonValue] = whole_part,
     ) -> list[Tools]:  # mutable-ok: mirrors override contract
         return with_pins_that_fit(
             partial(
@@ -1994,7 +1994,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         budgeted_part: Callable[[object], JsonValue] = whole_part,
     ) -> list[Tools]:  # mutable-ok: mirrors override contract
         return self._map_function(
-            value, optional_params, send_integer_enums, allow_parameters_json_schema, budgeted_part=budgeted_part
+            value, optional_params, send_integer_enums, allow_parameters_json_schema, budgeted_part
         )
 
     def _map_response_schema(
