@@ -25,6 +25,7 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.router import AllowedModelRegion
 from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
+from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
 
 @pytest.mark.parametrize("region", ("eu", "us", None))
@@ -350,6 +351,35 @@ async def test_memory_embeds_for_callers_whose_request_meets_the_embeddings_rout
     store: Final = await scoped.store_for(caller, headers)
 
     assert await embed("note", store.encode) == ((1.0,) if embedded else ())
+
+
+@pytest.mark.asyncio
+async def test_memory_embeds_for_a_custom_auth_caller_whose_team_has_no_litellm_row(
+    proxy_auth_state: ProxyAuthState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.memory import scoped
+
+    router: Final = Router(
+        model_list=[{"model_name": _EMBED, "litellm_params": {"model": "openai/embed", "api_key": "placeholder"}}]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    # Custom auth vouches for the caller, and common checks stay off, as when `custom_auth_run_common_checks` is unset
+    monkeypatch.setattr(proxy_server, "user_custom_auth", AsyncMock())
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
+    caller: Final = UserAPIKeyAuth(
+        api_key="custom-auth-token", user_id="user-1", team_id="team-not-in-litellm", request_route="/v1/memory"
+    )
+
+    store: Final = await scoped.store_for(caller)
+
+    assert await embed("note", store.encode) == (1.0,), "a team id LiteLLM has no row for must not drop the embedding"
+    assert ("team-not-in-litellm", False) in stores.team.lookups, "the team was never looked up, so nothing was proven"
 
 
 @pytest.mark.parametrize(
