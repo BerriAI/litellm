@@ -2,7 +2,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from typing import Final, Protocol
 
-from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, VLLM_CHOICE_FIELDS
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, TEXT_COMPLETION_VLLM_CHOICE_FIELDS
 from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     json_contains,
@@ -31,7 +31,11 @@ class _StreamHolder(Protocol):
 
 def _text_choice(chat_choice: object) -> TextChoices:
     choice_fields: Final = decoded_json_object(
-        {field: subscript(chat_choice, field) for field in VLLM_CHOICE_FIELDS if json_contains(chat_choice, field)}
+        {
+            field: subscript(chat_choice, field)
+            for field in TEXT_COMPLETION_VLLM_CHOICE_FIELDS
+            if json_contains(chat_choice, field)
+        }
     )
     delta: Final = require_attributes(subscript(chat_choice, "delta"), _SupportsGet, "get")
     reasoning_details: Final = delta.get("reasoning_details")

@@ -16,7 +16,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import (
     STREAM_USAGE_METRICS_FIELD,
-    VLLM_CHOICE_FIELDS,
+    TEXT_COMPLETION_VLLM_CHOICE_FIELDS,
     VLLM_PROMPT_CHOICE_FIELDS,
     VLLM_STREAM_PROMPT_FIELDS,
 )
@@ -1808,7 +1808,9 @@ def _streamed_vllm_choice_fields(choices: Iterable[object]) -> Mapping[str, obje
         }
     )
     present_fields: Final = frozenset(chain.from_iterable(fields.keys() for fields in extras))
-    return MappingProxyType({field: streamed_values[field] for field in VLLM_CHOICE_FIELDS if field in present_fields})
+    return MappingProxyType(
+        {field: streamed_values[field] for field in TEXT_COMPLETION_VLLM_CHOICE_FIELDS if field in present_fields}
+    )
 
 
 def invocation_with_half(joined: Mapping[str, object], half: Mapping[str, object]) -> Mapping[str, object]:

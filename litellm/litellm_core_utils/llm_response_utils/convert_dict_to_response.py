@@ -18,9 +18,10 @@ from litellm._logging import verbose_logger
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_FORMAT_TOOL_NAME,
-    STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
+    TEXT_COMPLETION_CHUNK_CHOICE_FIELDS,
     VLLM_CHOICE_FIELDS,
+    VLLM_PROMPT_CHOICE_FIELDS,
 )
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
@@ -239,6 +240,15 @@ def _vllm_choice_fields(choice: Mapping[str, object]) -> Mapping[str, object]:
     )
 
 
+def _replayed_choice_fields(choice: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            **_vllm_choice_fields(choice),
+            **{field: value for field in VLLM_PROMPT_CHOICE_FIELDS if (value := choice.get(field)) is not None},
+        }
+    )
+
+
 def _choice_provider_specific_fields(choice: Mapping[str, object]) -> Mapping[str, object]:
     fields: Final = choice.get("provider_specific_fields")
     return _FIELD_MAP.validate_python(fields) if isinstance(fields, dict) else MappingProxyType({})
@@ -342,7 +352,7 @@ def _replay_frame(
         frame.provider_specific_fields = {**(frame.provider_specific_fields or {}), **chunk.provider_specific_fields}
     if not keeps_choice_metadata:
         choice.logprobs = None
-        _drop_choice_fields(choice, ("enhancements", *STREAM_CHUNK_CHOICE_FIELDS))
+        _drop_choice_fields(choice, ("enhancements", *TEXT_COMPLETION_CHUNK_CHOICE_FIELDS))
     if finish_reason is None:
         _drop_choice_fields(choice, STREAM_FINISH_CHOICE_FIELDS)
     return frame
@@ -455,7 +465,7 @@ async def convert_to_streaming_response_async(
         logprobs = choice.get("logprobs", None)
 
         choice = StreamingChoices(
-            finish_reason=finish_reason, index=idx, delta=delta, logprobs=logprobs, **_vllm_choice_fields(choice)
+            finish_reason=finish_reason, index=idx, delta=delta, logprobs=logprobs, **_replayed_choice_fields(choice)
         )
         choice_list.append(choice)
 
@@ -524,7 +534,7 @@ def convert_to_streaming_response(
             delta=delta,
             logprobs=logprobs,
             enhancements=enhancements,
-            **_vllm_choice_fields(choice),
+            **_replayed_choice_fields(choice),
         )
 
         choice_list.append(choice)

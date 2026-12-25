@@ -337,8 +337,21 @@ def _accepts_any_text(text: str) -> bool:
             ),
             [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
         ),
+        (
+            (
+                _completion_chunk("", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[12]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
     ],
-    ids=["first-text-chunk", "token-only-first-chunk", "second-choice-starts-after-the-first-finishes"],
+    ids=[
+        "first-text-chunk",
+        "token-only-first-chunk",
+        "second-choice-starts-after-the-first-finishes",
+        "second-choice-starts-after-the-first-finishes-with-no-text",
+    ],
 )
 def test_text_completion_stream_relays_vllm_prompt_token_ids_but_holds_back_token_ids_under_post_call_rules(
     upstream: Sequence[Completion], expected: Sequence[tuple[int, Sequence[int]]], monkeypatch: pytest.MonkeyPatch
@@ -353,7 +366,11 @@ def test_text_completion_stream_relays_vllm_prompt_token_ids_but_holds_back_toke
         if choice.get("prompt_token_ids") is not None
     ) == list(expected)
     assert [choice.get("token_ids") for choice in choices if choice.get("token_ids") is not None] == []
-    assert all(choice.get("text") for choice in choices if choice.get("prompt_token_ids") is not None)
+    assert all(
+        choice.get("text") or choice.get("finish_reason")
+        for choice in choices
+        if choice.get("prompt_token_ids") is not None
+    )
 
 
 def _rejects_a_two(text: str) -> bool:
@@ -373,6 +390,24 @@ def test_text_completion_stream_sends_nothing_before_a_post_call_rule_rejects_it
 
     with pytest.raises(MidStreamFallbackError, match="post-call-rule"):
         next(frames)
+
+
+def test_text_completion_stream_sends_no_prompt_token_ids_of_a_choice_whose_first_text_a_post_call_rule_rejects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "post_call_rules", [_rejects_a_two])
+    frames: Final = _text_completion_frames(
+        (
+            _completion_chunk("", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+            _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[12]),
+            _completion_chunk(" 2", "stop", index=1, prompt_token_ids=None, token_ids=[17]),
+        )
+    )
+    first_frame: Final = next(frames)
+
+    with pytest.raises(MidStreamFallbackError, match="post-call-rule"):
+        next(frames)
+    assert [choice.get("prompt_token_ids") for choice in first_frame.choices if choice.index == 1] == []
 
 
 @pytest.mark.parametrize(

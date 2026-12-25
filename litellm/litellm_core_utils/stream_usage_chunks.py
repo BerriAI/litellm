@@ -1,7 +1,7 @@
 from collections.abc import Iterable
 from typing import Final
 
-from litellm.constants import VLLM_CHOICE_FIELDS
+from litellm.constants import TEXT_COMPLETION_VLLM_CHOICE_FIELDS
 from litellm.types.utils import ModelResponseStream, StreamingChoices
 
 
@@ -20,7 +20,7 @@ def is_empty_streaming_choice(choice: StreamingChoices) -> bool:
 
 def _vllm_choice_values(choice: StreamingChoices) -> Iterable[object]:
     choice_extras: Final = choice.model_extra or {}
-    return (choice_extras.get(field) for field in VLLM_CHOICE_FIELDS)
+    return (choice_extras.get(field) for field in TEXT_COMPLETION_VLLM_CHOICE_FIELDS)
 
 
 def _all_values_none(values: Iterable[object]) -> bool:
