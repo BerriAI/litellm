@@ -475,7 +475,7 @@ def _rust_override_row_token_cost(
 ) -> tuple[float, float] | None:
     """Rust's token cost on an override row, the generic rule whatever the provider. None leaves the call to the
     Python generic rule."""
-    if not custom_llm_provider or completion_window is not None:
+    if not custom_llm_provider:
         return None
     return rust_token_kind_cost(
         "generic_tokens",
@@ -487,6 +487,7 @@ def _rust_override_row_token_cost(
         vertex_location,
         row=dict(row),
         generated_songs=generated_songs,
+        completion_window=completion_window,
     )
 
 
@@ -771,10 +772,7 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
 
 def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
     """The token rule Rust ports for the call's provider. None leaves the call to the provider's Python rule."""
-    if (
-        # the Vertex AI rule never read the completion window
-        call.completion_window is not None and call.custom_llm_provider != "vertex_ai"
-    ) or _reads_a_price_rust_has_no_meter_for(call):
+    if _reads_a_price_rust_has_no_meter_for(call):
         return None
     return rust_token_kind_cost(
         "tokens",
@@ -793,7 +791,13 @@ def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
         if call.custom_llm_provider == "vertex_ai"
         else None,
         model_router_fee_request_model=_model_router_fee_request_model(call),
+        completion_window=_openai_completion_window(call),
     )
+
+
+def _openai_completion_window(call: _PricedCall) -> str | None:
+    """The background completion window, which only the OpenAI rule reads."""
+    return call.completion_window if call.custom_llm_provider == "openai" else None
 
 
 def _model_router_fee_request_model(call: _PricedCall) -> tuple[str | None] | None:
@@ -812,7 +816,7 @@ def _vertex_characters(
 
 def _rust_decisions_cost(call: _PricedCall) -> tuple[float, float] | None:
     """A decisions call on the row's decisions prices, or as the token call it otherwise is."""
-    if call.completion_window is not None or _reads_a_price_rust_has_no_meter_for(call):
+    if _reads_a_price_rust_has_no_meter_for(call):
         return None
     return rust_token_kind_cost(
         "decisions",
@@ -824,6 +828,7 @@ def _rust_decisions_cost(call: _PricedCall) -> tuple[float, float] | None:
         call.vertex_location,
         _reported_cost(call),
         model_router_fee_request_model=_model_router_fee_request_model(call),
+        completion_window=_openai_completion_window(call),
     )
 
 

@@ -227,6 +227,7 @@ mod tests {
                     service_tier: Default::default(),
                     data_residency: None,
                     vertex_location: None,
+                    completion_window: None,
                     at: jiff::Timestamp::UNIX_EPOCH,
                 },
                 adjustments: AdjustmentPolicy::Apply {

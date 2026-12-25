@@ -105,6 +105,7 @@ pub(crate) fn basis() -> Basis {
         service_tier: ServiceTier::Standard,
         data_residency: None,
         vertex_location: None,
+        completion_window: None,
         at: call().at,
     }
 }

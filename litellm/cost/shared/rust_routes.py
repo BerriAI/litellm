@@ -30,6 +30,7 @@ def _header(
     service_tier: str | None = None,
     data_residency: str | None = None,
     vertex_location: str | None = None,
+    completion_window: str | None = None,
 ) -> Mapping[str, object]:
     return {
         "candidates": [{"model": model, "provider": provider}],
@@ -39,6 +40,7 @@ def _header(
             "service_tier": service_tier if isinstance(service_tier, str) else None,
             "data_residency": data_residency if isinstance(data_residency, str) else None,
             "vertex_location": vertex_location if isinstance(vertex_location, str) else None,
+            "completion_window": completion_window if isinstance(completion_window, str) else None,
             "at": billed_at(None),
         },
         "adjustments": {"policy": "none"},
@@ -310,12 +312,18 @@ def rust_token_kind_cost(
     vertex_characters: tuple[float | None, float | None] | None = None,
     vertex_bills_any_model_by_character: bool = False,
     model_router_fee_request_model: tuple[str | None] | None = None,
+    completion_window: str | None = None,
 ) -> tuple[float, float] | None:
     """A kind Rust prices from token usage: ``tokens``, ``generic_tokens``, ``decisions`` or ``batch_line``. ``reported_cost`` is the
     cost the provider stated on the usage, for the providers that bill it, and ``row`` the row the caller resolved
     for this call."""
     header: Final = _header(
-        _azure_deployment_names().get(model, model), custom_llm_provider, service_tier, data_residency, vertex_location
+        _azure_deployment_names().get(model, model),
+        custom_llm_provider,
+        service_tier,
+        data_residency,
+        vertex_location,
+        completion_window,
     )
     return _split(
         price_query(

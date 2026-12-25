@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::call::{InferenceGeo, Speed};
+use crate::call::{CompletionWindow, InferenceGeo, Speed};
 use crate::money::UnitPrice;
 use crate::price::{CacheReadMode, CacheTtl, Residency, SearchContextSize, ServiceTier, TokenKind};
 use crate::row::RowRef;
@@ -172,6 +172,10 @@ pub struct Basis {
     /// The Vertex AI location that served the call
     #[cfg_attr(feature = "serde", serde(default))]
     pub vertex_location: Option<Box<str>>,
+    /// OpenAI background `completion_window` as the request wrote it, which only the OpenAI rule and a
+    /// caller-given row read
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub completion_window: Option<Box<str>>,
     /// When the call was billed, for off-peak windows
     pub at: jiff::Timestamp,
 }
@@ -404,6 +408,12 @@ impl Basis {
         }
     }
 
+    pub fn window(&self) -> Option<CompletionWindow> {
+        self.completion_window
+            .as_deref()
+            .and_then(CompletionWindow::named)
+    }
+
     pub fn fedramp(&self) -> bool {
         self.data_residency == Some(DataResidency::Fedramp)
     }
@@ -560,6 +570,7 @@ mod tests {
             service_tier: ServiceTier::Standard,
             data_residency: None,
             vertex_location: location.map(Into::into),
+            completion_window: None,
             at: jiff::Timestamp::UNIX_EPOCH,
         };
         assert_eq!(basis.non_global_endpoint(), expected);

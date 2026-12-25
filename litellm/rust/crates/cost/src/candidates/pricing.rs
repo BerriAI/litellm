@@ -199,6 +199,7 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
                 service_tier: service_tier_named(call.service_tier.as_deref()),
                 data_residency: data_residency_named(call.data_residency.as_deref()),
                 vertex_location: call.vertex_location,
+                completion_window: None,
                 at: call.at,
             },
             adjustments: call.adjust.map_or(AdjustmentPolicy::None, |key| {

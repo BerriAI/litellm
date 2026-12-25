@@ -1077,6 +1077,43 @@ mod tests {
     }
 
     #[rstest]
+    #[case::openai_discounts_the_window_the_call_names("openai", Some("2h"), 15.0)]
+    #[case::openai_bills_an_unknown_window_in_full("openai", Some("24h"), 30.0)]
+    #[case::openai_bills_no_window_in_full("openai", None, 30.0)]
+    #[case::a_provider_whose_rule_never_reads_the_window("deepseek", Some("2h"), 30.0)]
+    fn only_the_openai_rule_reads_the_completion_window(
+        #[case] provider: &str,
+        #[case] window: Option<&str>,
+        #[case] expected: f64,
+    ) {
+        let half = crate::money::Multiplier::from(
+            crate::money::DiscountMultiplier::new(0.5).expect("a discount"),
+        );
+        let row = TestRow {
+            adjustments: crate::price::Adjustments::new([(
+                crate::price::Uplift::CompletionWindow(crate::call::CompletionWindow::TwoHours),
+                half,
+            )]),
+            ..text_row(1.0, 2.0)
+        };
+        let source = TestSource::with_row("gpt", row);
+        let query = tokens_query(Provider::Other(provider.into()), "gpt", usage(10, 10));
+        let query = TokensQuery {
+            header: crate::query::Header {
+                basis: crate::query::Basis {
+                    completion_window: window.map(Into::into),
+                    ..query.header.basis
+                },
+                ..query.header
+            },
+            ..query
+        };
+        let receipt = priced(price(&source, &query));
+
+        assert_eq!(receipt.total, expected);
+    }
+
+    #[rstest]
     fn the_generic_rule_prices_a_given_row_whatever_the_provider() {
         let source = TestSource::with_row("override", text_row(3.0, 2.0));
         let query = tokens_query(Provider::Other("dashscope".into()), "qwen", usage(10, 10));

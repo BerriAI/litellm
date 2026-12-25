@@ -316,6 +316,7 @@ impl Rule {
             Self::GenericWithResidency => Some(CallContext {
                 residency: basis.residency(),
                 fedramp_endpoint: basis.fedramp(),
+                completion_window: basis.window(),
                 ..base
             }),
             Self::Vertex => Some(CallContext {
@@ -326,6 +327,7 @@ impl Rule {
                 residency: basis.residency(),
                 fedramp_endpoint: basis.fedramp(),
                 non_global_endpoint: basis.non_global_endpoint(),
+                completion_window: basis.window(),
                 ..base
             }),
         }
