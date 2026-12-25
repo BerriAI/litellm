@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_ERROR_BODY: Final = TypeAdapter(dict[str, object])
 
 _DETECTOR_CATEGORY_PHRASES: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -71,10 +72,10 @@ _DETECTOR_CATEGORY_PHRASES: Final[Mapping[str, str]] = MappingProxyType(
 def _lakera_error_reason(response: httpx.Response) -> str:
     """Lakera's error body without its per-response request id, so repeats of one failure read the same."""
     try:
-        body: Final = _DECODED_JSON.validate_python(response.json())
+        body: Final = _ERROR_BODY.validate_python(response.json())
     except ValueError:
         return response.text
-    if not isinstance(body, dict) or "request_id" not in body:
+    if "request_id" not in body:
         return response.text
     return json.dumps({key: value for key, value in body.items() if key != "request_id"}, separators=(",", ":"))
 
