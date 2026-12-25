@@ -2895,12 +2895,15 @@ def _custom_tool_definition(custom: Mapping[str, object]) -> Mapping[str, object
     }
 
 
+_FUNCTION_PARAMETERS_KEYS: Final = ("parameters", "parametersJsonSchema", "parameters_json_schema")
+
+
 def _format_single_function_definition(function: Mapping[str, object]) -> tuple[str, ...]:
     function_name: Final = function.get("name")
     if not function_name:
         return ()
     function_description: Final = function.get("description")
-    parameters_value: Final = function.get("parameters") or function.get("parametersJsonSchema")
+    parameters_value: Final = next((function[key] for key in _FUNCTION_PARAMETERS_KEYS if function.get(key)), None)
     parameters: Final = as_str_mapping(parameters_value) or {}
     properties: Final = parameters.get("properties")
     if isinstance(properties, Mapping) and properties:

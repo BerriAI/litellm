@@ -111,10 +111,12 @@ class _GenAIFunctionDeclaration(TypedDict, total=False):
     description: ReadOnly[str]
     parameters: ReadOnly[object]
     parametersJsonSchema: ReadOnly[object]
+    parameters_json_schema: ReadOnly[object]
 
 
 class _GenAITool(TypedDict, total=False):
     functionDeclarations: ReadOnly[Sequence[_GenAIFunctionDeclaration]]
+    function_declarations: ReadOnly[Sequence[_GenAIFunctionDeclaration]]
 
 
 class _GenAIFunctionCallingConfig(TypedDict, total=False):
@@ -132,7 +134,7 @@ class _GenAISystemInstruction(TypedDict, total=False):
 _EMPTY_STR_MAPPING: Final[Mapping[str, str]] = MappingProxyType({})
 _RESPONSE_MIME_TYPE_KEYS: Final = ("responseMimeType", "response_mime_type")
 _RESPONSE_SCHEMA_KEYS: Final = ("responseJsonSchema", "response_json_schema", "responseSchema", "response_schema")
-_TOOL_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters")
+_TOOL_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters_json_schema", "parameters")
 _JSON_MIME_TYPE: Final = "application/json"
 _TEXT_MIME_TYPE: Final = "text/plain"
 _RESPONSE_FORMAT_CONFIG_KEYS: Final = frozenset({*_RESPONSE_MIME_TYPE_KEYS, *_RESPONSE_SCHEMA_KEYS})
@@ -753,20 +755,17 @@ class GoogleGenAIAdapter:
         openai_tools: Final = list[_JsonDict]()
 
         for tool in tools:
-            if "functionDeclarations" in tool:
-                for func_decl in tool["functionDeclarations"]:
-                    function_chunk: _JsonDict = {
-                        "name": func_decl.get("name", ""),
-                    }
+            for func_decl in tool.get("functionDeclarations") or tool.get("function_declarations") or ():
+                function_chunk: _JsonDict = {"name": func_decl.get("name", "")}
 
-                    if "description" in func_decl:
-                        function_chunk["description"] = func_decl["description"]
-                    parameters = _validated(_JSON_OBJECT_SCHEMA, _first_present(func_decl, _TOOL_PARAMETERS_KEYS))
-                    if parameters is not None:
-                        function_chunk["parameters"] = parameters
+                if "description" in func_decl:
+                    function_chunk["description"] = func_decl["description"]
+                parameters = _validated(_JSON_OBJECT_SCHEMA, _first_present(func_decl, _TOOL_PARAMETERS_KEYS))
+                if parameters is not None:
+                    function_chunk["parameters"] = parameters
 
-                    openai_tool: _JsonDict = {"type": "function", "function": function_chunk}
-                    openai_tools.append(openai_tool)
+                openai_tool: _JsonDict = {"type": "function", "function": function_chunk}
+                openai_tools.append(openai_tool)
 
         # normalize the tool schemas
         normalized_tools: Final = [normalize_tool_schema(tool) for tool in openai_tools]

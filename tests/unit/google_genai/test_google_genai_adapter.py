@@ -1503,6 +1503,20 @@ def test_tools_transformation_reads_parameters_declaration():
     }
 
 
+@pytest.mark.parametrize("declarations_key", ["functionDeclarations", "function_declarations"])
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_tools_transformation_reads_function_declarations_in_either_case(declarations_key: str, schema_key: str):
+    """google-genai 3.x sends a Python function tool's schema as snake_case `parameters_json_schema`"""
+    schema: Final = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    tools: Final = [{declarations_key: [{"name": "get_weather", schema_key: schema}]}]
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-4.1", contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]}, tools=tools
+    )
+
+    assert completion_request["tools"][0]["function"]["parameters"] == schema
+
+
 def test_tools_transformation_prefers_parameters_json_schema_over_parameters():
     from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
 
