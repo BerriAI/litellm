@@ -403,10 +403,10 @@ class AzureAIStudioConfig(OpenAIConfig):
         """The params a base_model adds to a deployment's own: only those the deployment's request carries,
         since the request keeps the deployment name's shape."""
         base_model_params: Final = tuple(self.get_supported_openai_params(base_model))
-        if azureAIGPT5Config.is_model_gpt_5_model(model):
-            return base_model_params
         carried: Final = frozenset(
-            (
+            azureAIGPT5Config.supported_openai_params(model, refuses_tool_choice=lambda _: False)
+            if azureAIGPT5Config.is_model_gpt_5_model(model)
+            else (
                 *cast(  # cast-ok: OpenAIConfig returns parameter names but leaves the list elements untyped
                     Sequence[str], super().get_supported_openai_params(model)
                 ),
