@@ -1,6 +1,8 @@
 import pytest
 from unittest.mock import Mock, patch
 
+from litellm.router_api import RouterSettings
+
 
 def create_mock_user_api_key_auth():
     """Create mock user API key authentication."""
@@ -16,15 +18,17 @@ def create_mock_user_api_key_auth():
 def create_mock_router_with_fallbacks():
     """Create a mock router with fallback configurations."""
     router = Mock()
-    router.fallbacks = [
-        {"claude-4-sonnet": ["bedrock-claude-sonnet-4", "google-claude-sonnet-4"]},
-        {"gpt-4": ["gpt-4-turbo", "gpt-3.5-turbo"]},
-    ]
-    router.context_window_fallbacks = [
-        {"claude-4-sonnet": ["claude-3-sonnet"]},
-        {"gpt-4": ["gpt-3.5-turbo"]},
-    ]
-    router.content_policy_fallbacks = [{"claude-4-sonnet": ["claude-3-haiku"]}]
+    router.settings.return_value = RouterSettings(
+        fallbacks=[
+            {"claude-4-sonnet": ["bedrock-claude-sonnet-4", "google-claude-sonnet-4"]},
+            {"gpt-4": ["gpt-4-turbo", "gpt-3.5-turbo"]},
+        ],
+        context_window_fallbacks=[
+            {"claude-4-sonnet": ["claude-3-sonnet"]},
+            {"gpt-4": ["gpt-3.5-turbo"]},
+        ],
+        content_policy_fallbacks=[{"claude-4-sonnet": ["claude-3-haiku"]}],
+    )
     router.get_model_names.return_value = [
         "claude-4-sonnet",
         "bedrock-claude-sonnet-4",
@@ -168,105 +172,6 @@ def test_model_list_with_fallback_metadata(
     assert "metadata" in bedrock_model
     assert "fallbacks" in bedrock_model["metadata"]
     assert bedrock_model["metadata"]["fallbacks"] == []
-
-
-def test_model_list_invalid_fallback_type_validation():
-    """Test that invalid fallback_type raises proper validation error."""
-    # Test the validation logic
-    valid_fallback_types = ["general", "context_window", "content_policy"]
-
-    # Valid types should pass
-    for valid_type in valid_fallback_types:
-        assert valid_type in valid_fallback_types
-
-    # Invalid type should fail validation
-    invalid_type = "invalid"
-    assert invalid_type not in valid_fallback_types
-
-    # Test HTTPException creation logic
-    try:
-        from fastapi import HTTPException
-
-        # This is the logic from our endpoint
-        if invalid_type not in valid_fallback_types:
-            error = HTTPException(
-                status_code=400,
-                detail=f"Invalid fallback_type. Must be one of: {valid_fallback_types}",
-            )
-            assert error.status_code == 400
-            assert "Invalid fallback_type" in error.detail
-            assert "general" in error.detail
-            assert "context_window" in error.detail
-            assert "content_policy" in error.detail
-    except ImportError:
-        # FastAPI not available, skip this part
-        pass
-
-
-def test_fallback_type_defaults_to_general():
-    """Test that fallback_type defaults to 'general' when include_metadata=True."""
-    # Test the defaulting logic
-    include_metadata = True
-    fallback_type = None
-
-    if include_metadata:
-        effective_fallback_type = (
-            fallback_type if fallback_type is not None else "general"
-        )
-        assert effective_fallback_type == "general"
-
-    # Test with explicit general type
-    fallback_type = "general"
-    effective_fallback_type = fallback_type if fallback_type is not None else "general"
-    assert effective_fallback_type == "general"
-
-    # Test with other types
-    fallback_type = "context_window"
-    effective_fallback_type = fallback_type if fallback_type is not None else "general"
-    assert effective_fallback_type == "context_window"
-
-
-def test_response_structure_compatibility():
-    """Test that response structure maintains OpenAI compatibility."""
-    # Test basic model structure (without metadata)
-    basic_model = {
-        "id": "claude-4-sonnet",
-        "object": "model",
-        "created": 1640995200,
-        "owned_by": "openai",
-    }
-
-    required_keys = ["id", "object", "created", "owned_by"]
-    for key in required_keys:
-        assert key in basic_model, f"Required OpenAI key '{key}' missing"
-
-    # Test model with metadata
-    metadata_model = {
-        **basic_model,
-        "metadata": {
-            "fallbacks": ["bedrock-claude-sonnet-4", "google-claude-sonnet-4"]
-        },
-    }
-
-    # Should still have all required keys
-    for key in required_keys:
-        assert (
-            key in metadata_model
-        ), f"Required OpenAI key '{key}' missing from metadata model"
-
-    # Should have metadata
-    assert "metadata" in metadata_model
-    assert "fallbacks" in metadata_model["metadata"]
-    assert isinstance(metadata_model["metadata"]["fallbacks"], list)
-
-    # Test complete response structure
-    response = {"data": [basic_model, metadata_model], "object": "list"}
-
-    assert "data" in response
-    assert "object" in response
-    assert response["object"] == "list"
-    assert isinstance(response["data"], list)
-    assert len(response["data"]) == 2
 
 
 def test_get_all_fallbacks_integration():

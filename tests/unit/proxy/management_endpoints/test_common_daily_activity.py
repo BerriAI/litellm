@@ -1,11 +1,14 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict, fields, replace
 from datetime import date, datetime
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
+from prisma.errors import DataError, PrismaError, TableNotFoundError
 
 import litellm.proxy.management_endpoints.common_daily_activity as common_daily_activity_module
 from litellm.constants import USAGE_TOP_API_KEYS_DEFAULT
@@ -18,7 +21,6 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     compute_tag_metadata_totals,
     daily_activity_repository,
     daily_activity_scope,
-    get_api_key_metadata,
     get_daily_activity,
     parse_canonical_date,
     parse_canonical_date_range,
@@ -29,13 +31,356 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     get_daily_activity_aggregated as _get_daily_activity_aggregated,
 )
 from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
-from litellm.proxy.utils import PrismaClient, hash_token
+from litellm.proxy.utils import PrismaClient
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     DailySpendMetadata,
+    KeyMetadata,
     SpendAnalyticsPaginatedResponse,
     SpendMetrics,
 )
-from litellm.types.repositories.daily_activity import GroupingSetsRow, KeyMetadataRow
+from litellm.types.repositories.daily_activity import (
+    AggregatedRows,
+    CustomerTeamRollupRow,
+    DailyActivityScope,
+    DailyActivityTable,
+    EntityRollupRow,
+    GroupingSetsRow,
+    KeyMetadataRow,
+)
+
+
+def _raise_missing_error_meta() -> None:
+    raise AttributeError("'NoneType' object has no attribute 'get'")
+
+
+def _query_engine_crash_on_closed_connection() -> AttributeError:
+    raise_inside_query_engine: Final = FunctionType(
+        _raise_missing_error_meta.__code__, {"__name__": "prisma.engine.utils"}
+    )
+    with pytest.raises(AttributeError) as crash:
+        raise_inside_query_engine()
+    return crash.value
+
+
+DATABASE_FAILURES: Final = pytest.mark.parametrize(
+    "failure",
+    [
+        DataError(
+            {"user_facing_error": {"error_code": "P1001", "message": "Can't reach database server at `db:5432`"}}
+        ),
+        PrismaError("metadata unavailable"),
+        httpx.ReadTimeout("the query engine stopped answering"),
+        httpx.ConnectError("the query engine refused the connection"),
+        _query_engine_crash_on_closed_connection(),
+    ],
+    ids=[
+        "unreachable-database",
+        "prisma-error",
+        "engine-read-timeout",
+        "engine-connect-error",
+        "engine-crash-on-closed-connection",
+    ],
+)
+
+CODE_BUGS: Final = (
+    pytest.param(TypeError("not a database failure"), id="type-error"),
+    pytest.param(AttributeError("not a database failure"), id="attribute-error"),
+)
+REJECTED_QUERIES: Final = (
+    pytest.param(
+        DataError({"user_facing_error": {"error_code": "P2010", "message": "not a database failure"}}),
+        id="rejected-query",
+    ),
+    pytest.param(
+        TableNotFoundError(
+            {
+                "user_facing_error": {
+                    "error_code": "P2021",
+                    "message": "not a database failure",
+                    "meta": {"table": "LiteLLM_VerificationToken"},
+                }
+            }
+        ),
+        id="missing-table",
+    ),
+)
+NOT_DATABASE_OUTAGES: Final = pytest.mark.parametrize("bug", (*CODE_BUGS, *REJECTED_QUERIES))
+
+
+@pytest.mark.asyncio
+@DATABASE_FAILURES
+@pytest.mark.parametrize(
+    ("key_failure", "user_failure", "empty"),
+    [(False, False, False), (True, False, False), (False, True, False), (True, True, False), (False, False, True)],
+)
+async def test_entity_metadata_outages_preserve_daily_spend_and_other_metadata(
+    failure: Exception, key_failure: bool, user_failure: bool, empty: bool
+) -> None:
+    prisma: Final = MagicMock()
+    key: Final = SimpleNamespace(token="key", key_alias="Alias", team_id=None, user_id=None, metadata=None)
+    user: Final = SimpleNamespace(user_id="user", user_email="user@example.com", user_alias="User")
+    main_rows: Final = tuple(
+        asdict(_grouping_row(level, api_key=api_key, spend=2.0))
+        for level, api_key in ((127, None), (63, None), (31, "key"))
+    )
+    entity_rows: Final = tuple(
+        {**asdict(_grouping_row(63, api_key=api_key, spend=2.0)), "entity_id": "user", "api_key_rolled": rolled}
+        for rolled, api_key in ((1, None), (0, "key"))
+    )
+    prisma.db.query_raw = AsyncMock(side_effect=[main_rows, entity_rows])
+    prisma.db.litellm_verificationtoken.find_many = AsyncMock(
+        side_effect=[[key], failure if key_failure else ([] if empty else [key])]
+    )
+    prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_usertable.find_many = AsyncMock(
+        side_effect=failure if user_failure else None,
+        return_value=[] if empty else [user],
+    )
+
+    result: Final = await get_daily_activity_aggregated(
+        prisma_client=prisma,
+        table_name="litellm_dailyuserspend",
+        entity_id_field="user_id",
+        entity_id=None,
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        model=None,
+        api_key=None,
+        include_entity_breakdown=True,
+    )
+
+    day: Final = result.results[0]
+    entity: Final = day.breakdown.entities["user"]
+    assert result.metadata.total_spend == day.metrics.spend == entity.metrics.spend == 2.0
+    assert day.breakdown.api_keys["key"].metadata.key_alias == "Alias"
+    assert entity.metadata == (
+        {} if user_failure or empty else {"user_email": "user@example.com", "user_alias": "User"}
+    )
+    assert entity.api_key_breakdown["key"].metrics.spend == 2.0
+    assert entity.api_key_breakdown["key"].metadata == (
+        KeyMetadata() if key_failure else KeyMetadata(key_alias=None if empty else "Alias", key_exists=not empty)
+    )
+
+
+def _usage_scope() -> DailyActivityScope:
+    return daily_activity_scope(
+        "litellm_dailyuserspend", "user_id", None, None, None, "2024-01-01", "2024-01-01", None, None
+    )
+
+
+def _entity_row() -> EntityRollupRow:
+    grouping: Final = asdict(_grouping_row(63, api_key="key", spend=2.0))
+    return EntityRollupRow(
+        **{
+            **{field.name: grouping[field.name] for field in fields(EntityRollupRow) if field.name in grouping},
+            "entity_id": "user",
+            "api_key_rolled": 0,
+        }
+    )
+
+
+def _usage_repository() -> MagicMock:
+    repository: Final = MagicMock()
+    repository.aggregated = AsyncMock(
+        return_value=AggregatedRows(
+            grouping_rows=tuple(
+                _grouping_row(level, api_key=api_key, spend=2.0)
+                for level, api_key in ((127, None), (63, None), (31, "key"))
+            ),
+            entity_rows=(_entity_row(),),
+            distinct_api_keys=1,
+        )
+    )
+    repository.key_metadata = AsyncMock(return_value={})
+    repository.user_metadata = AsyncMock(return_value={})
+    repository.guardrail_spend = AsyncMock(return_value=())
+    return repository
+
+
+@pytest.mark.asyncio
+@DATABASE_FAILURES
+async def test_usage_keeps_spend_when_the_first_key_lookup_hits_a_database_failure(failure: Exception) -> None:
+    repository: Final = _usage_repository()
+    repository.key_metadata = AsyncMock(side_effect=failure)
+
+    result: Final = await _get_daily_activity_aggregated(repository, _usage_scope())
+
+    day: Final = result.results[0]
+    assert result.metadata.total_spend == day.metrics.spend == 2.0
+    assert day.breakdown.api_keys["key"].metrics.spend == 2.0
+    assert day.breakdown.api_keys["key"].metadata == KeyMetadata()
+
+
+@pytest.mark.asyncio
+@DATABASE_FAILURES
+async def test_usage_keeps_spend_when_the_guardrail_lookup_hits_a_database_failure(failure: Exception) -> None:
+    repository: Final = _usage_repository()
+    repository.guardrail_spend = AsyncMock(side_effect=failure)
+
+    result: Final = await _get_daily_activity_aggregated(repository, _usage_scope(), include_guardrail_breakdown=True)
+
+    assert result.metadata.total_spend == result.results[0].metrics.spend == 2.0
+    assert result.results[0].breakdown.guardrails == {}
+
+
+@pytest.mark.asyncio
+@DATABASE_FAILURES
+async def test_customer_usage_keeps_spend_when_the_team_lookup_hits_a_database_failure(failure: Exception) -> None:
+    repository: Final = _usage_repository()
+    repository.customer_team_spend = AsyncMock(side_effect=failure)
+    scope: Final = replace(_usage_scope(), table=DailyActivityTable.CUSTOMER, entity_id_field="end_user_id")
+
+    result: Final = await _get_daily_activity_aggregated(repository, scope)
+
+    assert result.metadata.total_spend == result.results[0].metrics.spend == 2.0
+    assert result.results[0].breakdown.api_keys["key"].metrics.spend == 2.0
+    assert result.results[0].breakdown.teams == {}
+
+
+@pytest.mark.asyncio
+@DATABASE_FAILURES
+async def test_customer_daily_activity_keeps_spend_when_the_team_lookup_hits_a_database_failure(
+    failure: Exception,
+) -> None:
+    prisma: Final = _daily_user_spend_prisma(AsyncMock(return_value=[]))
+    prisma.db.litellm_dailyenduserspend.count = AsyncMock(return_value=1)
+    prisma.db.litellm_dailyenduserspend.find_many = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                **vars(_daily_user_spend_record(user_id="user", api_key="key", spend=7.0)),
+                end_user_id="customer",
+                id="row",
+            )
+        ]
+    )
+    prisma.db.query_raw = AsyncMock(side_effect=failure)
+
+    result: Final = await get_daily_activity(
+        prisma_client=prisma,
+        table_name="litellm_dailyenduserspend",
+        entity_id_field="end_user_id",
+        entity_id=None,
+        entity_metadata_field=None,
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        model=None,
+        api_key=None,
+        page=1,
+        page_size=1000,
+    )
+
+    assert result.metadata.total_spend == result.results[0].metrics.spend == 7.0
+    assert result.results[0].breakdown.teams == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", REJECTED_QUERIES)
+async def test_usage_keeps_spend_when_the_guardrail_table_rejects_the_query(failure: Exception) -> None:
+    repository: Final = _usage_repository()
+    repository.guardrail_spend = AsyncMock(side_effect=failure)
+
+    result: Final = await _get_daily_activity_aggregated(repository, _usage_scope(), include_guardrail_breakdown=True)
+
+    assert result.metadata.total_spend == result.results[0].metrics.spend == 2.0
+    assert result.results[0].breakdown.guardrails == {}
+
+
+async def _assert_usage_reports_the_bug(repository: MagicMock) -> None:
+    with pytest.raises(HTTPException) as error:
+        await _get_daily_activity_aggregated(
+            repository, _usage_scope(), include_entity_breakdown=True, include_guardrail_breakdown=True
+        )
+
+    assert error.value.status_code == 500
+    assert error.value.detail == {"error": "Failed to fetch analytics: not a database failure"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["key_metadata", "user_metadata"])
+@NOT_DATABASE_OUTAGES
+async def test_usage_still_reports_a_lookup_bug_that_is_not_a_database_failure(lookup: str, bug: Exception) -> None:
+    repository: Final = _usage_repository()
+    setattr(repository, lookup, AsyncMock(side_effect=bug))
+
+    await _assert_usage_reports_the_bug(repository)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bug", CODE_BUGS)
+async def test_usage_still_reports_a_guardrail_lookup_bug_that_is_not_a_database_error(bug: Exception) -> None:
+    repository: Final = _usage_repository()
+    repository.guardrail_spend = AsyncMock(side_effect=bug)
+
+    await _assert_usage_reports_the_bug(repository)
+
+
+def _daily_user_spend_prisma(key_lookup: AsyncMock) -> MagicMock:
+    prisma: Final = MagicMock()
+    records: Final = [_daily_user_spend_record(user_id="user", api_key="key", spend=7.0)]
+    prisma.db.litellm_dailyuserspend.count = AsyncMock(return_value=len(records))
+    prisma.db.litellm_dailyuserspend.find_many = AsyncMock(return_value=records)
+    prisma.db.litellm_verificationtoken.find_many = key_lookup
+    prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
+    return prisma
+
+
+async def _daily_user_activity(prisma: MagicMock, user_emails: AsyncMock) -> SpendAnalyticsPaginatedResponse:
+    return await get_daily_activity(
+        prisma_client=prisma,
+        table_name="litellm_dailyuserspend",
+        entity_id_field="user_id",
+        entity_id=None,
+        entity_metadata_field=None,
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        model=None,
+        api_key=None,
+        page=1,
+        page_size=1000,
+        resolve_entity_metadata=user_emails,
+    )
+
+
+@pytest.mark.asyncio
+@DATABASE_FAILURES
+@pytest.mark.parametrize(("key_failure", "email_failure"), [(True, False), (False, True)])
+async def test_daily_activity_keeps_spend_when_a_metadata_lookup_hits_a_database_failure(
+    failure: Exception, key_failure: bool, email_failure: bool
+) -> None:
+    key: Final = SimpleNamespace(token="key", key_alias="Alias", team_id=None, user_id=None, metadata=None)
+    prisma: Final = _daily_user_spend_prisma(
+        AsyncMock(side_effect=failure if key_failure else None, return_value=[key])
+    )
+    user_emails: Final = AsyncMock(
+        side_effect=failure if email_failure else None, return_value={"user": {"user_email": "user@example.com"}}
+    )
+
+    result: Final = await _daily_user_activity(prisma, user_emails)
+
+    day: Final = result.results[0]
+    assert result.metadata.total_spend == day.metrics.spend == 7.0
+    assert day.breakdown.api_keys["key"].metadata == (
+        KeyMetadata() if key_failure else KeyMetadata(key_alias="Alias", key_exists=True)
+    )
+    assert day.breakdown.entities["user"].metadata == ({} if email_failure else {"user_email": "user@example.com"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["key metadata", "user emails"])
+@NOT_DATABASE_OUTAGES
+async def test_daily_activity_still_reports_a_metadata_lookup_bug_that_is_not_a_database_failure(
+    lookup: str, bug: Exception
+) -> None:
+    prisma: Final = _daily_user_spend_prisma(
+        AsyncMock(side_effect=bug if lookup == "key metadata" else None, return_value=[])
+    )
+    user_emails: Final = AsyncMock(side_effect=bug if lookup == "user emails" else None, return_value={})
+
+    with pytest.raises(HTTPException) as error:
+        await _daily_user_activity(prisma, user_emails)
+
+    assert error.value.status_code == 500
+    assert error.value.detail == {"error": "Failed to fetch analytics: not a database failure"}
 
 
 async def _run_aggregated_daily_activity(
@@ -364,6 +709,8 @@ async def test_get_daily_activity_aggregated_with_endpoint_breakdown():
         "prompt_caching_savings_spend": 0.0,
         "gateway_injected_caching_savings_spend": 0.0,
         "autorouter_savings_spend": 0.0,
+        "guardrail_spend": 0.0,
+        "customer_margin_spend": 0.0,
         "total_response_time_ms": 0,
         "timed_requests": 0,
         "failed_requests": 0,
@@ -503,27 +850,6 @@ async def test_get_daily_activity_aggregated_with_endpoint_breakdown():
     mock_prisma.db.query_raw.assert_called_once()
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_returns_active_key_metadata():
-    """Test that get_api_key_metadata should return metadata for active keys."""
-    mock_prisma = MagicMock()
-
-    # Mock active key record
-    mock_active_key = MagicMock()
-    mock_active_key.token = "active-key-hash-123"
-    mock_active_key.key_alias = "my-active-key"
-    mock_active_key.team_id = "team-abc"
-
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[mock_active_key])
-
-    result = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={"active-key-hash-123"},
-    )
-
-    assert "active-key-hash-123" in result
-    assert result["active-key-hash-123"]["key_alias"] == "my-active-key"
-    assert result["active-key-hash-123"]["team_id"] == "team-abc"
 
 
 @pytest.mark.asyncio
@@ -569,212 +895,18 @@ async def test_recovered_key_metadata_preserves_resolved_tags_after_user_details
     attach_details.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_falls_back_to_deleted_keys():
-    """Test that get_api_key_metadata should fall back to deleted keys table for missing keys."""
-    mock_prisma = MagicMock()
-
-    # No active keys found
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-
-    # Deleted key record exists
-    mock_deleted_key = MagicMock()
-    mock_deleted_key.token = "deleted-key-hash-456"
-    mock_deleted_key.key_alias = "toto-test-2"
-    mock_deleted_key.team_id = "team-xyz"
-
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[mock_deleted_key])
-
-    result = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={"deleted-key-hash-456"},
-    )
-
-    assert "deleted-key-hash-456" in result
-    assert result["deleted-key-hash-456"]["key_alias"] == "toto-test-2"
-    assert result["deleted-key-hash-456"]["team_id"] == "team-xyz"
-
-    # Verify deleted table was queried with the missing key
-    mock_prisma.db.litellm_deletedverificationtoken.find_many.assert_called_once_with(
-        where={"token": {"in": ["deleted-key-hash-456"]}},
-    )
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_mixed_active_and_deleted_keys():
-    """Test that get_api_key_metadata should return metadata for both active and deleted keys."""
-    mock_prisma = MagicMock()
-
-    # One active key found
-    mock_active_key = MagicMock()
-    mock_active_key.token = "active-key-hash"
-    mock_active_key.key_alias = "active-alias"
-    mock_active_key.team_id = "team-active"
-
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[mock_active_key])
-
-    # One deleted key found
-    mock_deleted_key = MagicMock()
-    mock_deleted_key.token = "deleted-key-hash"
-    mock_deleted_key.key_alias = "deleted-alias"
-    mock_deleted_key.team_id = "team-deleted"
-
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[mock_deleted_key])
-
-    result = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={"active-key-hash", "deleted-key-hash"},
-    )
-
-    # Both keys should have metadata
-    assert len(result) == 2
-    assert result["active-key-hash"]["key_alias"] == "active-alias"
-    assert result["active-key-hash"]["team_id"] == "team-active"
-    assert result["deleted-key-hash"]["key_alias"] == "deleted-alias"
-    assert result["deleted-key-hash"]["team_id"] == "team-deleted"
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_deleted_table_not_queried_when_all_keys_found():
-    """Test that get_api_key_metadata should not query deleted table when all keys are active."""
-    mock_prisma = MagicMock()
-
-    mock_active_key = MagicMock()
-    mock_active_key.token = "key-hash-1"
-    mock_active_key.key_alias = "alias-1"
-    mock_active_key.team_id = "team-1"
-
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[mock_active_key])
-    mock_prisma.db.litellm_deletedverificationtoken = MagicMock()
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
-
-    result = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={"key-hash-1"},
-    )
-
-    assert len(result) == 1
-    assert result["key-hash-1"]["key_alias"] == "alias-1"
-    # Deleted table should NOT have been queried
-    mock_prisma.db.litellm_deletedverificationtoken.find_many.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_deleted_table_error_handled_gracefully():
-    """Test that get_api_key_metadata should handle errors from deleted table gracefully."""
-    mock_prisma = MagicMock()
-
-    # No active keys found
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-
-    # Deleted table raises an error (e.g., table doesn't exist in older schema)
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(side_effect=Exception("Table not found"))
-
-    result = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={"missing-key-hash"},
-    )
-
-    # Should return empty dict without raising
-    assert result == {}
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_regenerated_key_uses_most_recent_deleted_record():
-    """Test that get_api_key_metadata should use the most recent deleted record for regenerated keys."""
-    mock_prisma = MagicMock()
-
-    # No active keys found (old hash no longer in active table after regeneration)
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-
-    # Multiple deleted records for same token (e.g., regenerated multiple times)
-    mock_deleted_1 = MagicMock()
-    mock_deleted_1.token = "old-key-hash"
-    mock_deleted_1.key_alias = "latest-alias"
-    mock_deleted_1.team_id = "latest-team"
-    mock_deleted_1.deleted_at = datetime(2024, 1, 2)
-
-    mock_deleted_2 = MagicMock()
-    mock_deleted_2.token = "old-key-hash"
-    mock_deleted_2.key_alias = "older-alias"
-    mock_deleted_2.team_id = "older-team"
-    mock_deleted_2.deleted_at = datetime(2024, 1, 1)
-
-    # Ordered by deleted_at desc, so first record is the most recent
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[mock_deleted_1, mock_deleted_2])
-
-    result = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={"old-key-hash"},
-    )
-
-    # Should use the first (most recent) record
-    assert result["old-key-hash"]["key_alias"] == "latest-alias"
-    assert result["old-key-hash"]["team_id"] == "latest-team"
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_recovers_double_hashed_key_via_reverse_hash():
-    """
-    v1.99 spend logging re-hashed already-hashed api_key values when provenance was
-    missing. Usage joins DailyUserSpend.api_key to VerificationToken.token, so those
-    rows looked like key-hash-... with a null alias. Recovery asks Postgres for the
-    key whose hashed token matches the dirty value and maps it back to its alias.
-    """
-    from litellm.proxy.utils import hash_token
-
-    double_hashed = hash_token("a" * 64)
-    mock_prisma = MagicMock()
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
-        return_value=[SimpleNamespace(user_id="alice", user_email="alice@example.com")]
-    )
-    mock_prisma.db.query_raw = AsyncMock(
-        return_value=[{"digest": double_hashed, "key_alias": "batch-worker", "team_id": "team-1", "user_id": "alice"}]
-    )
-
-    result = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={double_hashed},
-    )
-
-    assert result[double_hashed]["key_alias"] == "batch-worker"
-    assert result[double_hashed]["team_id"] == "team-1"
-    assert result[double_hashed]["user_email"] == "alice@example.com"
-    ((digest_sql, digests),) = [call.args for call in mock_prisma.db.query_raw.call_args_list]
-    assert '"LiteLLM_VerificationToken"' in digest_sql
-    assert digests == [double_hashed]
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_permanent_miss_never_pages_tokens_or_reads_spend_logs():
-    """Without a spend-log window a dirty key no table can explain costs two digest lookups and never a token page walk."""
-    from litellm.proxy.utils import hash_token
-
-    double_hashed = hash_token("b" * 64)
-    mock_prisma = MagicMock()
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_usertable.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.query_raw = AsyncMock(return_value=[])
-    recovery_query_raw = _recovery_transaction(mock_prisma)
-
-    result = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={double_hashed},
-    )
-
-    assert double_hashed not in result
-    assert mock_prisma.db.query_raw.await_count == 2
-    ((owner_sql, owner_keys),) = [call.args for call in recovery_query_raw.call_args_list]
-    assert _DAILY_USER_SPEND in owner_sql
-    assert owner_keys == [double_hashed]
-    token_lookups = (
-        mock_prisma.db.litellm_verificationtoken.find_many.call_args_list
-        + mock_prisma.db.litellm_deletedverificationtoken.find_many.call_args_list
-    )
-    assert all("take" not in call.kwargs and "skip" not in call.kwargs for call in token_lookups)
 
 
 _DAILY_USER_SPEND: Final = '"LiteLLM_DailyUserSpend"'
@@ -812,28 +944,6 @@ def _spend_log_row(digest: str, key_alias: str, user_id: str) -> dict[str, str |
     }
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_permanent_miss_with_a_window_reads_spend_logs_once_within_it():
-    from litellm.proxy.utils import hash_token
-
-    double_hashed = hash_token("permanent-miss-with-window-6852")
-    window = (datetime(2024, 1, 1), datetime(2024, 1, 4))
-    mock_prisma = MagicMock()
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_usertable.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.query_raw = AsyncMock(return_value=[])
-    recovery_query_raw = _recovery_transaction(mock_prisma)
-
-    result = await get_api_key_metadata(prisma_client=mock_prisma, api_keys={double_hashed}, spend_logs_window=window)
-
-    assert double_hashed not in result
-    assert mock_prisma.db.query_raw.await_count == 2
-    ((_, digests, start, end),) = _calls_reading(recovery_query_raw, _SPEND_LOGS)
-    assert digests == [double_hashed]
-    assert (start, end) == window
-    ((_, owner_keys),) = _calls_reading(recovery_query_raw, _DAILY_USER_SPEND)
-    assert owner_keys == [double_hashed]
 
 
 @pytest.mark.asyncio
@@ -948,6 +1058,8 @@ def test_update_breakdown_metrics_includes_user_email():
         prompt_caching_savings_spend=0,
         gateway_injected_caching_savings_spend=0,
         autorouter_savings_spend=0,
+        guardrail_spend=0,
+        customer_margin_spend=0,
         total_response_time_ms=0,
         timed_requests=0,
         total_tokens=2,
@@ -1029,6 +1141,8 @@ async def test_tag_daily_activity_metadata_totals_not_zero():
     mock_record_1.prompt_caching_savings_spend = 0.0
     mock_record_1.gateway_injected_caching_savings_spend = 0.0
     mock_record_1.autorouter_savings_spend = 0.0
+    mock_record_1.guardrail_spend = 0.0
+    mock_record_1.customer_margin_spend = 0.0
     mock_record_1.total_response_time_ms = 18_000
     mock_record_1.timed_requests = 9
     mock_record_1.api_requests = 10
@@ -1055,6 +1169,8 @@ async def test_tag_daily_activity_metadata_totals_not_zero():
     mock_record_2.prompt_caching_savings_spend = 0.0
     mock_record_2.gateway_injected_caching_savings_spend = 0.0
     mock_record_2.autorouter_savings_spend = 0.0
+    mock_record_2.guardrail_spend = 0.0
+    mock_record_2.customer_margin_spend = 0.0
     mock_record_2.total_response_time_ms = 2_500
     mock_record_2.timed_requests = 5
     mock_record_2.api_requests = 5
@@ -1127,6 +1243,8 @@ async def test_aggregated_activity_preserves_metadata_for_deleted_keys():
         "prompt_caching_savings_spend": 0.0,
         "gateway_injected_caching_savings_spend": 0.0,
         "autorouter_savings_spend": 0.0,
+        "guardrail_spend": 0.0,
+        "customer_margin_spend": 0.0,
         "total_response_time_ms": 0,
         "timed_requests": 0,
         "failed_requests": 0,
@@ -1223,6 +1341,8 @@ async def test_aggregated_activity_flags_only_keys_that_key_info_can_still_resol
         "prompt_caching_savings_spend": 0.0,
         "gateway_injected_caching_savings_spend": 0.0,
         "autorouter_savings_spend": 0.0,
+        "guardrail_spend": 0.0,
+        "customer_margin_spend": 0.0,
         "total_response_time_ms": 0,
         "timed_requests": 0,
         "api_requests": 1,
@@ -1272,7 +1392,7 @@ async def test_aggregated_activity_flags_only_keys_that_key_info_can_still_resol
     assert key_breakdown["deleted-key"].metadata.key_alias == "deleted"
 
 
-def _daily_user_spend_record(*, user_id, api_key, spend, model="gpt-4", model_group="gpt-4"):
+def _daily_user_spend_record(*, user_id, api_key, spend, model="gpt-4", model_group="gpt-4", guardrail_spend=0.0):
     """A LiteLLM_DailyUserSpend row as the per-user breakdown reads it."""
     return SimpleNamespace(
         date="2024-01-01",
@@ -1293,12 +1413,46 @@ def _daily_user_spend_record(*, user_id, api_key, spend, model="gpt-4", model_gr
         prompt_caching_savings_spend=0.0,
         gateway_injected_caching_savings_spend=0.0,
         autorouter_savings_spend=0.0,
+        guardrail_spend=guardrail_spend,
+        customer_margin_spend=0,
         total_response_time_ms=0,
         timed_requests=0,
         api_requests=1,
         successful_requests=1,
         failed_requests=0,
     )
+
+
+@pytest.mark.asyncio
+async def test_paginated_activity_separates_guardrail_spend_per_model_and_key():
+    records = [
+        _daily_user_spend_record(user_id="u", api_key="key", spend=0.0076916, model="guarded", guardrail_spend=0.00015),
+        _daily_user_spend_record(user_id="u", api_key="key", spend=0.002, model="unguarded"),
+    ]
+    mock_prisma = MagicMock()
+    mock_prisma.db.litellm_dailyuserspend.count = AsyncMock(return_value=len(records))
+    mock_prisma.db.litellm_dailyuserspend.find_many = AsyncMock(return_value=records)
+    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+
+    result = await get_daily_activity(
+        prisma_client=mock_prisma,
+        table_name="litellm_dailyuserspend",
+        entity_id_field="user_id",
+        entity_id=None,
+        entity_metadata_field=None,
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        model=None,
+        api_key=None,
+        page=1,
+        page_size=1000,
+    )
+
+    models = result.results[0].breakdown.models
+    guarded = models["guarded"].api_key_breakdown["key"].metrics
+    assert guarded.spend - guarded.guardrail_spend == pytest.approx(0.0075416)
+    assert models["unguarded"].api_key_breakdown["key"].metrics.guardrail_spend == 0.0
+    assert result.results[0].metrics.guardrail_spend == pytest.approx(0.00015)
 
 
 @pytest.mark.asyncio
@@ -1442,6 +1596,8 @@ async def test_get_daily_activity_aggregated_empty_result_set():
             "prompt_caching_savings_spend": None,
             "gateway_injected_caching_savings_spend": None,
             "autorouter_savings_spend": None,
+            "guardrail_spend": None,
+            "customer_margin_spend": None,
             "total_response_time_ms": None,
             "timed_requests": None,
             "api_requests": None,
@@ -1477,19 +1633,29 @@ async def test_get_daily_activity_aggregated_empty_result_set():
     assert result.metadata.total_compression_saved_tokens == 0
 
 
-def _no_spend_record():
+def _no_spend_record(
+    *,
+    cache_read_input_tokens: int | None = None,
+    cache_creation_input_tokens: int | None = None,
+    cache_cost: float | None = None,
+    priced_cache_tokens: int | None = None,
+) -> SimpleNamespace:
     """A rollup row for a key with no spend, where SUM() returns NULL (None)."""
     return SimpleNamespace(
         spend=None,
         prompt_tokens=None,
         completion_tokens=None,
-        cache_read_input_tokens=None,
-        cache_creation_input_tokens=None,
+        cache_read_input_tokens=cache_read_input_tokens,
+        cache_creation_input_tokens=cache_creation_input_tokens,
+        cache_cost=cache_cost,
+        priced_cache_tokens=priced_cache_tokens,
         compression_saved_tokens=None,
         compression_savings_spend=None,
         prompt_caching_savings_spend=None,
         gateway_injected_caching_savings_spend=None,
         autorouter_savings_spend=None,
+        guardrail_spend=None,
+        customer_margin_spend=None,
         total_response_time_ms=None,
         timed_requests=None,
         api_requests=None,
@@ -1526,6 +1692,23 @@ def test_update_metrics_handles_none_values():
     assert metrics.cache_read_input_tokens == 0
     assert metrics.cache_creation_input_tokens == 0
     assert metrics.compression_saved_tokens == 0
+
+
+def test_update_metrics_preserves_cache_cost_and_coverage_across_daily_rows() -> None:
+    legacy: Final = _no_spend_record(cache_read_input_tokens=25)
+    priced: Final = _no_spend_record(
+        cache_read_input_tokens=60, cache_creation_input_tokens=40, cache_cost=0.025, priced_cache_tokens=100
+    )
+    free_cache_read: Final = _no_spend_record(cache_read_input_tokens=20, cache_cost=0.0, priced_cache_tokens=20)
+
+    metrics: Final = SpendMetrics()
+    for record in (priced, legacy, free_cache_read):
+        update_metrics(metrics, record)
+
+    assert metrics.cache_read_input_tokens == 105
+    assert metrics.cache_creation_input_tokens == 40
+    assert metrics.cache_cost == pytest.approx(0.025)
+    assert metrics.priced_cache_tokens == 120
 
 
 class TestEverySavingsDriverSurvivesTheReadPath:
@@ -1629,6 +1812,8 @@ def _spend_record(api_key, *, model="gpt-4o-mini-ptu", spend=0.0, ptu_flat_cost=
         prompt_caching_savings_spend=0,
         gateway_injected_caching_savings_spend=0,
         autorouter_savings_spend=0,
+        guardrail_spend=0,
+        customer_margin_spend=0,
         total_response_time_ms=0,
         timed_requests=0,
         total_tokens=0,
@@ -1675,6 +1860,8 @@ def _grouping_row(
     endpoint=None,
     spend=0.0,
     ptu_flat_cost=0.0,
+    guardrail_spend=None,
+    customer_margin_spend=None,
 ):
     return GroupingSetsRow(
         date="2024-01-01",
@@ -1697,6 +1884,8 @@ def _grouping_row(
         prompt_caching_savings_spend=0.0,
         gateway_injected_caching_savings_spend=0.0,
         autorouter_savings_spend=0.0,
+        guardrail_spend=guardrail_spend,
+        customer_margin_spend=customer_margin_spend,
         total_response_time_ms=0,
         timed_requests=0,
         api_requests=0,
@@ -1740,6 +1929,69 @@ def test_grouping_sets_dispatcher_excludes_ptu_sentinel_from_key_breakdowns(ptu_
     assert model_bucket.metrics.spend == 5.0
     assert PTU_SENTINEL_API_KEY not in model_bucket.api_key_breakdown
     assert "real-key" in model_bucket.api_key_breakdown
+
+
+def test_model_key_breakdown_separates_guardrail_spend_from_model_spend():
+    from litellm.proxy.management_endpoints.common_daily_activity import (
+        _GROUP_DATE_API_KEY,
+        _GROUP_DATE_MODEL,
+        _GROUP_DATE_MODEL_API_KEY,
+        _GROUP_GRAND_TOTAL,
+        _aggregate_grouping_sets_records_sync,
+    )
+
+    records = [
+        _grouping_row(_GROUP_DATE_MODEL, model="guarded", spend=0.0076916, guardrail_spend=0.00015),
+        _grouping_row(_GROUP_DATE_MODEL, model="unguarded", spend=0.002),
+        _grouping_row(
+            _GROUP_DATE_MODEL_API_KEY, model="guarded", api_key="key", spend=0.0076916, guardrail_spend=0.00015
+        ),
+        _grouping_row(_GROUP_DATE_MODEL_API_KEY, model="unguarded", api_key="key", spend=0.002),
+        _grouping_row(_GROUP_DATE_API_KEY, api_key="key", spend=0.0096916, guardrail_spend=0.00015),
+        _grouping_row(_GROUP_GRAND_TOTAL, spend=0.0096916, guardrail_spend=0.00015),
+    ]
+
+    aggregated = _aggregate_grouping_sets_records_sync(records=records, api_key_metadata={})
+    day = aggregated["results"][0]
+
+    guarded = day.breakdown.models["guarded"].api_key_breakdown["key"].metrics
+    unguarded = day.breakdown.models["unguarded"].api_key_breakdown["key"].metrics
+    assert guarded.spend - guarded.guardrail_spend == pytest.approx(0.0075416)
+    assert unguarded.guardrail_spend == 0.0
+    assert day.breakdown.models["guarded"].metrics.guardrail_spend == pytest.approx(0.00015)
+    assert day.breakdown.api_keys["key"].metrics.guardrail_spend == pytest.approx(0.00015)
+    assert aggregated["totals"].guardrail_spend == pytest.approx(0.00015)
+
+
+def test_grouped_daily_activity_reports_the_customer_surcharge_at_every_level():
+    from litellm.proxy.management_endpoints.common_daily_activity import (
+        _GROUP_DATE_API_KEY,
+        _GROUP_DATE_MODEL,
+        _GROUP_DATE_MODEL_API_KEY,
+        _GROUP_GRAND_TOTAL,
+        _aggregate_grouping_sets_records_sync,
+    )
+
+    records = [
+        _grouping_row(_GROUP_DATE_MODEL, model="surcharged", spend=1.02, customer_margin_spend=0.02),
+        _grouping_row(_GROUP_DATE_MODEL, model="internal", spend=2.0),
+        _grouping_row(
+            _GROUP_DATE_MODEL_API_KEY, model="surcharged", api_key="key", spend=1.02, customer_margin_spend=0.02
+        ),
+        _grouping_row(_GROUP_DATE_MODEL_API_KEY, model="internal", api_key="key", spend=2.0),
+        _grouping_row(_GROUP_DATE_API_KEY, api_key="key", spend=3.02, customer_margin_spend=0.02),
+        _grouping_row(_GROUP_GRAND_TOTAL, spend=3.02, customer_margin_spend=0.02),
+    ]
+
+    aggregated = _aggregate_grouping_sets_records_sync(records=records, api_key_metadata={})
+    day = aggregated["results"][0]
+
+    surcharged = day.breakdown.models["surcharged"].api_key_breakdown["key"].metrics
+    assert surcharged.spend - surcharged.customer_margin_spend == pytest.approx(1.0)
+    assert day.breakdown.models["internal"].api_key_breakdown["key"].metrics.customer_margin_spend == 0.0
+    assert day.breakdown.models["surcharged"].metrics.customer_margin_spend == pytest.approx(0.02)
+    assert day.breakdown.api_keys["key"].metrics.customer_margin_spend == pytest.approx(0.02)
+    assert aggregated["totals"].customer_margin_spend == pytest.approx(0.02)
 
 
 def test_grouping_sets_dispatcher_populates_every_breakdown_level(ptu_cost_attribution_enabled):
@@ -1859,6 +2111,8 @@ def test_update_breakdown_metrics_covers_mcp_endpoint_and_entity(ptu_cost_attrib
         prompt_caching_savings_spend=0,
         gateway_injected_caching_savings_spend=0,
         autorouter_savings_spend=0,
+        guardrail_spend=0,
+        customer_margin_spend=0,
         total_response_time_ms=0,
         timed_requests=0,
         total_tokens=0,
@@ -2214,6 +2468,8 @@ async def test_get_daily_activity_aggregated_with_entity_breakdown():
         "prompt_caching_savings_spend": 0.0,
         "gateway_injected_caching_savings_spend": 0.0,
         "autorouter_savings_spend": 0.0,
+        "guardrail_spend": 0.0,
+        "customer_margin_spend": 0.0,
         "total_response_time_ms": 0,
         "timed_requests": 0,
         "failed_requests": 0,
@@ -2335,35 +2591,6 @@ async def test_get_daily_activity_aggregated_with_entity_breakdown():
     assert daily.breakdown.api_keys["key-1"].metrics.spend == 12.0
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_resolves_session_key_via_spend_log_window():
-    from litellm.proxy.utils import hash_token
-
-    session_digest = hash_token("cli-session-user-42")
-    mock_prisma = MagicMock()
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
-        return_value=[SimpleNamespace(user_id="user-42", user_email="user42@example.com")]
-    )
-
-    mock_prisma.db.query_raw = AsyncMock(return_value=[])
-    spend_log_query_raw = _recovery_transaction(
-        mock_prisma, [_spend_log_row(session_digest, "cli-session-user-42", "user-42")]
-    )
-
-    result = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={session_digest},
-        spend_logs_window=(datetime(2026, 9, 7), datetime(2026, 9, 10)),
-    )
-
-    assert result[session_digest]["key_alias"] == "cli-session-user-42"
-    assert result[session_digest]["user_id"] == "user-42"
-    assert result[session_digest]["user_email"] == "user42@example.com"
-    ((_, digests, start, end),) = [call.args for call in spend_log_query_raw.call_args_list]
-    assert digests == [session_digest]
-    assert (start, end) == (datetime(2026, 9, 7), datetime(2026, 9, 10))
 
 
 def test_spend_logs_window_pads_min_minus_one_day_and_max_plus_two_days():
@@ -2380,108 +2607,12 @@ def test_spend_logs_window_is_none_when_no_date_parses():
     assert spend_logs_window({"garbage", ""}) is None
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_resolves_cli_session_keys_from_the_key_itself():
-    mock_prisma = MagicMock()
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.query_raw = AsyncMock(side_effect=AssertionError("no reverse-hash or spend-log scan expected"))
-    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
-        return_value=[SimpleNamespace(user_id="alice", user_email="alice@example.com", teams=["team-a"])]
-    )
-
-    result = await get_api_key_metadata(prisma_client=mock_prisma, api_keys={"cli-session-alice"})
-
-    assert result["cli-session-alice"]["key_alias"] == "cli-session-alice"
-    assert result["cli-session-alice"]["user_email"] == "alice@example.com"
-    assert result["cli-session-alice"]["team_id"] == "team-a"
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_recovers_legacy_hashed_jwt_owner_from_daily_spend():
-    api_key: Final = f"hashed-jwt-{hash_token('legacy-cli-session-daily-spend-owner')}"
-    user_id: Final = "legacy-owner"
-    mock_prisma: Final = MagicMock()
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
-        return_value=[SimpleNamespace(user_id=user_id, user_email="legacy-owner@example.com", teams=[])]
-    )
-    recovery_query_raw: Final = _recovery_transaction(
-        mock_prisma,
-        daily_spend_owner_rows=[{"api_key": api_key, "first_owner": user_id, "last_owner": user_id}],
-    )
-
-    result: Final = await get_api_key_metadata(
-        prisma_client=mock_prisma,
-        api_keys={api_key},
-        spend_logs_window=(datetime(2026, 9, 7), datetime(2026, 9, 10)),
-    )
-
-    assert result.get(api_key, {}).get("user_id") == user_id
-    assert result.get(api_key, {}).get("user_email") == "legacy-owner@example.com"
-    assert len(_calls_reading(recovery_query_raw, _SPEND_LOGS)) == 1
-    assert len(_calls_reading(recovery_query_raw, _DAILY_USER_SPEND)) == 1
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_preserves_deleted_key_metadata_when_recovering_daily_spend_owner():
-    api_key: Final = f"hashed-jwt-{hash_token('legacy-cli-session-daily-spend-metadata')}"
-    user_id: Final = "legacy-owner"
-    mock_prisma: Final = MagicMock()
-    deleted_key: Final = MagicMock()
-    deleted_key.token = api_key
-    deleted_key.key_alias = "legacy-cli-key"
-    deleted_key.team_id = "team-legacy"
-    deleted_key.user_id = None
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[deleted_key])
-    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
-        return_value=[SimpleNamespace(user_id=user_id, user_email="legacy-owner@example.com", teams=[])]
-    )
-    recovery_query_raw: Final = _recovery_transaction(
-        mock_prisma,
-        daily_spend_owner_rows=[{"api_key": api_key, "first_owner": user_id, "last_owner": user_id}],
-    )
-
-    result: Final = await get_api_key_metadata(prisma_client=mock_prisma, api_keys={api_key})
-
-    recovered_metadata: Final = result[api_key]
-    assert recovered_metadata.get("key_alias") == "legacy-cli-key"
-    assert recovered_metadata.get("team_id") == "team-legacy"
-    assert recovered_metadata.get("user_id") == user_id
-    assert recovered_metadata.get("user_email") == "legacy-owner@example.com"
-    recovery_query_raw.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_get_api_key_metadata_does_not_recover_daily_spend_owner_for_active_keys():
-    api_key: Final = "active-token-value"
-    mock_prisma: Final = MagicMock()
-    active_key: Final = MagicMock()
-    active_key.token = api_key
-    active_key.key_alias = "active-key-alias"
-    active_key.team_id = "active-team"
-    active_key.user_id = "active-owner"
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[active_key])
-    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
-        return_value=[SimpleNamespace(user_id="active-owner", user_email="active-owner@example.com", teams=[])]
-    )
-    recovery_query_raw: Final = _recovery_transaction(
-        mock_prisma,
-        daily_spend_owner_rows=[{"api_key": api_key, "first_owner": "other-owner", "last_owner": "other-owner"}],
-    )
-
-    result: Final = await get_api_key_metadata(prisma_client=mock_prisma, api_keys={api_key})
-
-    active_metadata: Final = result[api_key]
-    assert active_metadata.get("key_alias") == "active-key-alias"
-    assert active_metadata.get("team_id") == "active-team"
-    assert active_metadata.get("user_id") == "active-owner"
-    assert active_metadata.get("user_email") == "active-owner@example.com"
-    assert active_metadata.get("key_exists") is True
-    recovery_query_raw.assert_not_awaited()
 
 
 def test_raise_public_maps_invalid_date_range_to_400() -> None:
@@ -2551,3 +2682,242 @@ async def test_get_daily_activity_rejects_non_canonical_dates_before_querying(st
     assert error.value.detail == {"error": "start_date and end_date must be valid YYYY-MM-DD dates"}
     mock_table.count.assert_not_awaited()
     mock_table.find_many.assert_not_awaited()
+
+
+def _provider_record(provider: str, *, model: str, spend: float):
+    base = vars(_spend_record("real-key", model=model, spend=spend))
+    return SimpleNamespace(**{**base, "custom_llm_provider": provider, "api_requests": 1, "successful_requests": 1})
+
+
+def test_per_row_provider_bucket_marks_subscription_backed_providers_only():
+    from litellm.proxy.management_endpoints.common_daily_activity import update_breakdown_metrics
+    from litellm.types.proxy.management_endpoints.common_daily_activity import BreakdownMetrics
+
+    breakdown = BreakdownMetrics()
+    update_breakdown_metrics(breakdown, _provider_record("chatgpt", model="gpt-5.6-terra", spend=0.0), {}, {}, {})
+    update_breakdown_metrics(breakdown, _provider_record("openai", model="gpt-5.6", spend=0.0), {}, {}, {})
+    update_breakdown_metrics(breakdown, _provider_record("chatgpt", model="gpt-5.6-sol", spend=0.0), {}, {}, {})
+
+    assert breakdown.providers["chatgpt"].metadata == {"subscription_covered": True}
+    assert "subscription_covered" not in breakdown.providers["openai"].metadata
+    assert breakdown.providers["chatgpt"].metrics.api_requests == 2
+    assert "subscription_covered" not in breakdown.models["gpt-5.6-terra"].metadata
+
+
+def test_per_row_provider_marker_keeps_existing_provider_metadata():
+    from litellm.proxy.management_endpoints.common_daily_activity import update_breakdown_metrics
+    from litellm.types.proxy.management_endpoints.common_daily_activity import BreakdownMetrics
+
+    breakdown = BreakdownMetrics()
+    update_breakdown_metrics(
+        breakdown,
+        _provider_record("chatgpt", model="gpt-5.6-terra", spend=0.0),
+        {},
+        {"chatgpt": {"region": "us"}},
+        {},
+    )
+
+    assert breakdown.providers["chatgpt"].metadata == {"region": "us", "subscription_covered": True}
+
+
+@pytest.mark.parametrize("provider_row_first", [True, False])
+def test_grouping_sets_provider_bucket_marks_subscription_backed_providers_in_any_row_order(provider_row_first):
+    from litellm.proxy.management_endpoints.common_daily_activity import (
+        _GROUP_DATE_PROVIDER,
+        _GROUP_DATE_PROVIDER_API_KEY,
+        _GROUP_GRAND_TOTAL,
+        _aggregate_grouping_sets_records_sync,
+    )
+
+    provider_rows = [
+        _grouping_row(_GROUP_DATE_PROVIDER, custom_llm_provider="chatgpt", spend=0.0),
+        _grouping_row(_GROUP_DATE_PROVIDER_API_KEY, custom_llm_provider="chatgpt", api_key="real-key", spend=0.0),
+    ]
+    ordered_rows = provider_rows if provider_row_first else list(reversed(provider_rows))
+    records = [
+        *ordered_rows,
+        _grouping_row(_GROUP_DATE_PROVIDER, custom_llm_provider="openai", spend=0.0),
+        _grouping_row(_GROUP_DATE_PROVIDER_API_KEY, custom_llm_provider="openai", api_key="real-key", spend=0.0),
+        _grouping_row(_GROUP_GRAND_TOTAL, spend=0.0),
+    ]
+
+    aggregated = _aggregate_grouping_sets_records_sync(records=records, api_key_metadata={})
+
+    providers = aggregated["results"][0].breakdown.providers
+    assert providers["chatgpt"].metadata == {"subscription_covered": True}
+    assert "real-key" in providers["chatgpt"].api_key_breakdown
+    assert "subscription_covered" not in providers["openai"].metadata
+
+
+@pytest.mark.parametrize("missing", [None, ""])
+def test_missing_dimensions_preserve_all_paginated_metrics(missing: str | None) -> None:
+    records: Final = (
+        _daily_user_spend_record(user_id="user", api_key="", spend=-0.25, model=missing, model_group=missing),
+        _daily_user_spend_record(user_id="user", api_key="", spend=0.0, model=missing, model_group=missing),
+    )
+    result: Final = common_daily_activity_module._aggregate_spend_records_sync(
+        records=records, api_key_metadata={}, entity_id_field="user_id", entity_metadata_field=None
+    )
+    day: Final = result["results"][0]
+    assert day.metrics == result["totals"]
+    for bucket in (
+        day.breakdown.models["unknown-model"],
+        day.breakdown.model_groups["unknown-model-group"],
+        day.breakdown.providers["openai"],
+        day.breakdown.endpoints["/chat/completions"],
+        day.breakdown.entities["user"],
+    ):
+        assert bucket.metrics == day.metrics
+        assert bucket.api_key_breakdown == day.breakdown.api_keys
+    key: Final = day.breakdown.api_keys["unattributed"]
+    assert key.metrics == day.metrics
+    assert key.metadata.model_dump(exclude_none=True) == {"key_alias": "Unattributed", "key_exists": False}
+
+
+def test_normalized_rollups_add_colliding_model_metrics_and_keep_key_identities() -> None:
+    records: Final = (
+        _grouping_row(common_daily_activity_module._GROUP_DATE_MODEL, model=None, spend=1.0),
+        _grouping_row(common_daily_activity_module._GROUP_DATE_MODEL, model="", spend=2.0),
+        _grouping_row(common_daily_activity_module._GROUP_DATE_MODEL, model="unknown-model", spend=3.0),
+        _grouping_row(common_daily_activity_module._GROUP_DATE_MODEL_API_KEY, model=None, api_key="", spend=1.0),
+        _grouping_row(common_daily_activity_module._GROUP_DATE_MODEL_API_KEY, model="", api_key="", spend=2.0),
+        _grouping_row(
+            common_daily_activity_module._GROUP_DATE_MODEL_API_KEY,
+            model="unknown-model",
+            api_key="unattributed",
+            spend=3.0,
+        ),
+        _grouping_row(common_daily_activity_module._GROUP_DATE_API_KEY, api_key="", spend=3.0),
+        _grouping_row(common_daily_activity_module._GROUP_DATE_API_KEY, api_key="unattributed", spend=3.0),
+        _grouping_row(common_daily_activity_module._GROUP_DATE_API_KEY, api_key="raw:unattributed", spend=4.0),
+    )
+    result: Final = common_daily_activity_module._aggregate_grouping_sets_records_sync(
+        records=records, api_key_metadata={}
+    )
+    breakdown: Final = result["results"][0].breakdown
+    assert breakdown.models["unknown-model"].metrics.spend == 6.0
+    assert {key: value.metrics.spend for key, value in breakdown.models["unknown-model"].api_key_breakdown.items()} == {
+        "unattributed": 3.0,
+        "raw:unattributed": 3.0,
+    }
+    assert {key: value.metrics.spend for key, value in breakdown.api_keys.items()} == {
+        "unattributed": 3.0,
+        "raw:unattributed": 3.0,
+        "raw:raw:unattributed": 4.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "group", "expected_group"),
+    [
+        (None, None, "unknown-model-group"),
+        ("", "", "unknown-model-group"),
+        (None, "configured-group", "configured-group"),
+        ("provider-model", "", "provider-model"),
+        ("unknown-model", "", "unknown-model"),
+        (" ", "", " "),
+    ],
+)
+def test_model_group_uses_raw_model_before_unknown_group(
+    model: str | None, group: str | None, expected_group: str
+) -> None:
+    result: Final = common_daily_activity_module._aggregate_spend_records_sync(
+        records=(_daily_user_spend_record(user_id="user", api_key="key", spend=1.0, model=model, model_group=group),),
+        api_key_metadata={},
+        entity_id_field=None,
+        entity_metadata_field=None,
+    )
+    assert tuple(result["results"][0].breakdown.model_groups) == (expected_group,)
+
+
+@pytest.mark.parametrize(
+    ("raw_key", "bucket"),
+    [
+        ("", "unattributed"),
+        ("real-hash", "real-hash"),
+        ("unattributed", "raw:unattributed"),
+        ("raw:unattributed", "raw:raw:unattributed"),
+        ("raw:real-hash", "raw:raw:real-hash"),
+    ],
+)
+def test_reporting_key_filters_round_trip_without_losing_scope(raw_key: str, bucket: str) -> None:
+    from litellm.repositories.daily_activity_buckets import api_key_bucket
+
+    assert api_key_bucket(raw_key) == bucket
+    scope: Final = daily_activity_scope(
+        "litellm_dailyuserspend", "user_id", "user", None, bucket, "2024-01-01", "2024-01-01", None, None
+    )
+    assert scope.api_keys == (raw_key,)
+    assert scope.entity_ids == ("user",)
+
+
+@pytest.mark.parametrize(("raw_key", "bucket_key"), [("", "unattributed"), ("unattributed", "raw:unattributed")])
+def test_mcp_nested_key_metrics_use_reporting_identity(raw_key: str, bucket_key: str) -> None:
+    record: Final = SimpleNamespace(
+        **{
+            **vars(_daily_user_spend_record(user_id="user", api_key=raw_key, spend=0.25, model=None, model_group=None)),
+            "mcp_namespaced_tool_name": "deleted-server/tool",
+        }
+    )
+    result: Final = common_daily_activity_module._aggregate_spend_records_sync(
+        records=(record,), api_key_metadata={}, entity_id_field=None, entity_metadata_field=None
+    )
+    breakdown: Final = result["results"][0].breakdown
+    assert breakdown.mcp_servers["deleted-server/tool"].api_key_breakdown == breakdown.api_keys
+    assert breakdown.mcp_servers["deleted-server/tool"].api_key_breakdown[bucket_key].metrics.spend == 0.25
+
+
+def test_ptu_rows_do_not_create_endpoint_or_mcp_key_buckets(ptu_cost_attribution_enabled: None) -> None:
+    from litellm.constants import PTU_SENTINEL_API_KEY
+    from litellm.types.proxy.management_endpoints.common_daily_activity import BreakdownMetrics
+
+    record: Final = SimpleNamespace(
+        **{
+            **vars(_spend_record(PTU_SENTINEL_API_KEY, ptu_flat_cost=2.0)),
+            "mcp_namespaced_tool_name": "server/tool",
+            "endpoint": "/mcp",
+        }
+    )
+    breakdown: Final = common_daily_activity_module.update_breakdown_metrics(BreakdownMetrics(), record, {}, {}, {})
+    assert breakdown.api_keys == {}
+    assert breakdown.endpoints["/mcp"].api_key_breakdown == {}
+    assert breakdown.mcp_servers["server/tool"].api_key_breakdown == {}
+    assert breakdown.endpoints["/mcp"].metrics.flat_cost == 2.0
+    assert breakdown.mcp_servers["server/tool"].metrics.flat_cost == 2.0
+
+
+def test_metric_merges_preserve_every_additive_field() -> None:
+    metrics: Final = SpendMetrics.model_validate(dict.fromkeys(SpendMetrics.model_fields, 2))
+    merged: Final = common_daily_activity_module.sum_spend_metrics((SpendMetrics(), metrics, metrics))
+    assert merged.model_dump() == dict.fromkeys(SpendMetrics.model_fields, 4)
+
+
+@pytest.mark.parametrize("team_ids", (("team-a", "Unassigned"), ()))
+def test_customer_teams_preserve_metrics_and_unassigned_bucket(team_ids: tuple[str, ...]) -> None:
+    from litellm.types.proxy.management_endpoints.common_daily_activity import DailySpendData
+
+    rows: Final = tuple(
+        CustomerTeamRollupRow(
+            date="2026-01-01",
+            api_key=None,
+            team_id=team_id,
+            team_alias="Team A" if team_id == "team-a" else None,
+            **{
+                field.name: 2
+                for field in fields(CustomerTeamRollupRow)
+                if field.name not in ("date", "api_key", "team_id", "team_alias")
+            },
+        )
+        for team_id in team_ids
+    )
+    day: Final = DailySpendData(date=date(2026, 1, 1), metrics=SpendMetrics())
+    results: Final = common_daily_activity_module._with_customer_teams((day,), rows)
+    teams: Final = results[0].breakdown.teams
+    assert teams is not None
+    assert tuple(teams) == team_ids
+    for team_id in team_ids:
+        assert teams[team_id].metrics.spend == 2
+        assert teams[team_id].metrics.api_requests == 2
+        assert teams[team_id].metrics.total_tokens == 4
+        assert teams[team_id].metadata == {"team_alias": "Team A" if team_id == "team-a" else None}
+    assert "teams" not in day.breakdown.model_dump()

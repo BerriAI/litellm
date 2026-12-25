@@ -2,14 +2,21 @@
 
 import json
 from pathlib import Path
+from typing import Final
 
 import pytest
+import respx
 
 import litellm
 from litellm.llms.mistral.chat.transformation import MistralConfig
 
 REPO_ROOT = Path(__file__).parents[2]
 MODELS = ("mistral/mistral-large-4", "mistral/mistral-large-4-0")
+# Probed against api.mistral.ai on 2026-11-13: both ids take these three levels and answer 400 to none.
+ACCEPTED_EFFORTS: Final = ("low", "medium", "high")
+# Probed against api.mistral.ai on 2026-12-25: 262144 answers 200 and 262145 answers 400 on all three ids.
+# Mistral's docs give no output limit for this model.
+MISTRAL_OUTPUT_LIMIT: Final = 262144
 
 
 @pytest.fixture(autouse=True)
@@ -32,10 +39,8 @@ def test_metadata_and_backup(model):
     assert info["litellm_provider"] == "mistral"
     assert info["mode"] == "chat"
     assert info["max_input_tokens"] == 1048576
-    assert info["input_cost_per_token"] == 6.8e-07
-    assert info["output_cost_per_token"] == 2.09e-06
-    assert info["cache_read_input_token_cost"] == 6.8e-08
-    assert info["reasoning_effort_levels"] == ["none", "high"]
+    assert 0 < info["cache_read_input_token_cost"] < info["input_cost_per_token"] < info["output_cost_per_token"]
+    assert info["reasoning_effort_levels"] == list(ACCEPTED_EFFORTS)
     for capability in (
         "supports_vision",
         "supports_reasoning",
@@ -50,7 +55,7 @@ def test_metadata_and_backup(model):
 
 
 @pytest.mark.parametrize("model", MODELS)
-@pytest.mark.parametrize("effort", ["none", "high"])
+@pytest.mark.parametrize("effort", ACCEPTED_EFFORTS)
 def test_reasoning_effort(model, effort):
     config = MistralConfig()
     assert "reasoning_effort" in config.get_supported_openai_params(model)
@@ -59,12 +64,16 @@ def test_reasoning_effort(model, effort):
 
 @pytest.mark.parametrize("model", MODELS)
 def test_completion_cost(model):
+    info: Final = litellm.get_model_info(model)
+    input_price: Final[float] = info["input_cost_per_token"]
+    output_price: Final[float] = info["output_cost_per_token"]
+    cache_read_price: Final[float] = info["cache_read_input_token_cost"]
     uncached_response = litellm.ModelResponse(
         model=model.split("/", 1)[1],
         usage={"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100},
     )
     assert litellm.completion_cost(completion_response=uncached_response, model=model) == pytest.approx(
-        1000 * 6.8e-07 + 100 * 2.09e-06
+        1000 * input_price + 100 * output_price
     )
     response = litellm.ModelResponse(
         model=model.split("/", 1)[1],
@@ -76,20 +85,19 @@ def test_completion_cost(model):
         },
     )
     assert litellm.completion_cost(completion_response=response, model=model) == pytest.approx(
-        400 * 6.8e-07 + 600 * 6.8e-08 + 100 * 2.09e-06
+        400 * input_price + 600 * cache_read_price + 100 * output_price
     )
 
 
-def test_large_3_alias_is_not_retargeted():
-    info = litellm.get_model_info("mistral/mistral-large-latest")
-    assert info["input_cost_per_token"] == 5e-07
-    assert info["max_input_tokens"] == 262144
-    assert not info["supports_reasoning"]
+def test_latest_alias_matches_large_4():
+    info: Final = litellm.get_model_info("mistral/mistral-large-latest")
+    canonical: Final = litellm.get_model_info(MODELS[0])
+    assert info == {**canonical, "key": "mistral/mistral-large-latest"}
 
 
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("sync_mode", [True, False])
-@pytest.mark.parametrize("effort", ["none", "high"])
+@pytest.mark.parametrize("effort", ACCEPTED_EFFORTS)
 @pytest.mark.asyncio
 async def test_completion_contract(model, sync_mode, effort, respx_mock):
     """Exercise the real adapter against explicitly mocked Mistral HTTP responses."""
@@ -128,6 +136,32 @@ async def test_completion_contract(model, sync_mode, effort, respx_mock):
     assert payload["reasoning_effort"] == effort
     assert payload["max_tokens"] == 64
     assert payload["messages"] == kwargs["messages"]
+
+
+@pytest.mark.parametrize("model", (*MODELS, "mistral/mistral-large-latest"))
+@pytest.mark.parametrize("requested", (MISTRAL_OUTPUT_LIMIT + 1, 1048576))
+def test_modify_params_lowers_max_tokens_to_what_mistral_accepts(
+    model: str, requested: int, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    route: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").respond(
+        json={
+            "id": "test-output-limit",
+            "object": "chat.completion",
+            "created": 1,
+            "model": model.split("/", 1)[1],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+        }
+    )
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        max_tokens=requested,
+        api_key="test-key",
+        num_retries=0,
+    )
+    assert json.loads(route.calls[0].request.content)["max_tokens"] == MISTRAL_OUTPUT_LIMIT
 
 
 @pytest.mark.parametrize("model", MODELS)

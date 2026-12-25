@@ -1,7 +1,7 @@
 import json
 from typing import Final
-from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from litellm.llms.azure_ai.agents.transformation import AzureAIAgentsConfig
@@ -335,17 +335,6 @@ def test_azure_ai_agents_handler_url_builders():
     assert status_url == f"{api_base}/threads/{thread_id}/runs/{run_id}?api-version={api_version}"
 
 
-def test_azure_ai_agents_is_agents_route():
-    """
-    Test the is_azure_ai_agents_route detection method.
-    """
-    from litellm.llms.azure_ai.agents.transformation import AzureAIAgentsConfig
-
-    assert AzureAIAgentsConfig.is_azure_ai_agents_route("azure_ai/agents/asst_123") is True
-    assert AzureAIAgentsConfig.is_azure_ai_agents_route("agents/asst_123") is True
-
-    assert AzureAIAgentsConfig.is_azure_ai_agents_route("azure_ai/gpt-4") is False
-    assert AzureAIAgentsConfig.is_azure_ai_agents_route("gpt-4") is False
 
 
 def test_azure_ai_agents_provider_detection():
@@ -428,15 +417,10 @@ async def test_azure_ai_agents_streaming_accumulates_annotations_from_multiple_t
         "data: [DONE]",
     ]
 
-    async def mock_aiter_lines():
-        for line in sse_lines:
-            yield line
-
-    mock_response = MagicMock()
-    mock_response.aiter_lines = MagicMock(return_value=mock_aiter_lines())
+    sse_response = httpx.Response(200, stream=httpx.ByteStream("\n".join(sse_lines).encode()))
 
     chunks = []
-    async for chunk in handler._process_sse_stream(mock_response, "azure_ai/agents/asst_123"):
+    async for chunk in handler._process_sse_stream(sse_response, "azure_ai/agents/asst_123"):
         chunks.append(chunk)
 
     final_chunk = chunks[-1]
@@ -498,15 +482,10 @@ async def test_azure_ai_agents_streaming_annotations_from_completed_message():
         "data: [DONE]",
     ]
 
-    async def mock_aiter_lines():
-        for line in sse_lines:
-            yield line
-
-    mock_response = MagicMock()
-    mock_response.aiter_lines = MagicMock(return_value=mock_aiter_lines())
+    sse_response = httpx.Response(200, stream=httpx.ByteStream("\n".join(sse_lines).encode()))
 
     chunks = []
-    async for chunk in handler._process_sse_stream(mock_response, "azure_ai/agents/asst_123"):
+    async for chunk in handler._process_sse_stream(sse_response, "azure_ai/agents/asst_123"):
         chunks.append(chunk)
 
     assert len(chunks) >= 1

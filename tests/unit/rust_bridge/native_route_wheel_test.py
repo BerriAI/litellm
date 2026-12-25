@@ -87,11 +87,11 @@ def assert_native_request(
 def native_response(status: int) -> bytes:
     if status == 429:
         return b'{"error":"native-rate-limit"}'
-    return b'{"output":{"message":{"content":[{"text":"native-transcription"}]}}}'
+    return b'{"output":{"message":{"content":[{"text":"native-transcription"}]}},"usage":{"inputTokens":390,"outputTokens":60}}'
 
 
 def load_native(native_path: Path) -> object:
-    module_spec: Final = importlib.util.spec_from_file_location("litellm.rust_bridge._native", native_path)
+    module_spec: Final = importlib.util.spec_from_file_location("litellm.rust_bridge._rust", native_path)
     if module_spec is None or module_spec.loader is None:
         raise RuntimeError("cannot create native extension import specification")
     native_module: Final = importlib.util.module_from_spec(module_spec)
@@ -130,6 +130,9 @@ def assert_success(route: str, response: object) -> None:
         raise TypeError(f"{route} returned {type(response).__name__}, expected dict")
     if response["text"] != "native-transcription":
         raise AssertionError(f"{route} returned {response['text']!r}, expected 'native-transcription'")
+    expected_usage: Final = {"type": "tokens", "input_tokens": 390, "output_tokens": 60, "total_tokens": 450}
+    if response.get("usage") != expected_usage:
+        raise AssertionError(f"{route} returned usage {response.get('usage')!r}, expected {expected_usage!r}")
 
 
 def assert_rate_limit(route: str, error: BaseException) -> None:
@@ -234,7 +237,7 @@ def verify_wheel(wheel: Path) -> int:
         native_members: Final = tuple(
             member
             for member in archive.infolist()
-            if member.filename.startswith("litellm/rust_bridge/_native.") and member.filename.endswith(".so")
+            if member.filename.startswith("litellm/rust_bridge/_rust.") and member.filename.endswith(".so")
         )
         if len(native_members) != 1:
             raise AssertionError(f"expected one native extension, found {len(native_members)}")

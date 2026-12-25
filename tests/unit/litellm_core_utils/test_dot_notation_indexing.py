@@ -2,11 +2,15 @@
 Tests for litellm.litellm_core_utils.dot_notation_indexing module.
 """
 
+from types import MappingProxyType
+from typing import Final
+
 import pytest
 
 from litellm.litellm_core_utils.dot_notation_indexing import (
     get_nested_value,
     delete_nested_value,
+    delete_nested_values,
 )
 
 
@@ -125,3 +129,73 @@ class TestDeleteNestedValue:
         data = {"items": [{"a": 1, "b": 2}, {"a": 3, "b": 4}]}
         result = delete_nested_value(data, "items[0].b")
         assert result == {"items": [{"a": 1}, {"a": 3, "b": 4}]}
+
+    def test_delete_returns_a_fresh_dict_and_leaves_a_narrowly_typed_input_untouched(self):
+        payload: Final[dict[str, list[str]]] = {"tags": ["a", "b"], "secret": ["s"]}
+        result = delete_nested_value(payload, "secret")
+        assert result == {"tags": ["a", "b"]}
+        assert payload == {"tags": ["a", "b"], "secret": ["s"]}
+        assert result["tags"] is not payload["tags"]
+
+    def test_delete_accepts_a_read_only_mapping(self):
+        payload: Final = MappingProxyType({"tags": ["a"], "secret": ["s"]})
+        assert delete_nested_value(payload, "secret") == {"tags": ["a"]}
+
+    @pytest.mark.parametrize(
+        ("data", "path", "expected"),
+        [
+            pytest.param(
+                {"config.v1": {"optional": 1, "keep": 2}, "config": {"v1": {"optional": 3}}},
+                "config\\.v1.optional",
+                {"config.v1": {"keep": 2}, "config": {"v1": {"optional": 3}}},
+                id="nested_under_dotted_key",
+            ),
+            pytest.param({"a.b": 1, "a": {"b": 2}}, "a\\.b", {"a": {"b": 2}}, id="top_level_dotted_key"),
+            pytest.param(
+                {"k8s.io": {"pod.name": {"uid": 1, "keep": 2}}},
+                "k8s\\.io.pod\\.name.uid",
+                {"k8s.io": {"pod.name": {"keep": 2}}},
+                id="two_dotted_keys",
+            ),
+            pytest.param(
+                {"tools.v1": [{"name": "t1", "x.y": 1}, {"name": "t2", "x.y": 2}]},
+                "tools\\.v1[*].x\\.y",
+                {"tools.v1": [{"name": "t1"}, {"name": "t2"}]},
+                id="dotted_keys_around_wildcard",
+            ),
+            pytest.param(
+                {"tools.v1": [{"name": "t1", "drop": 1}, {"name": "t2", "drop": 2}]},
+                "tools\\.v1[1].drop",
+                {"tools.v1": [{"name": "t1", "drop": 1}, {"name": "t2"}]},
+                id="dotted_key_before_index",
+            ),
+        ],
+    )
+    def test_delete_honors_escaped_dots_in_keys(self, data: dict[str, object], path: str, expected: dict[str, object]):
+        assert delete_nested_value(data, path) == expected
+        assert delete_nested_values(data, [path]) == expected
+
+    def test_escaped_path_deletes_the_value_that_get_nested_value_reads(self):
+        payload: Final = {"config.v1": {"optional": 1, "keep": 2}, "plain": {"optional": 3, "keep": 4}}
+        path: Final = "config\\.v1.optional"
+        assert get_nested_value(payload, path) == 1
+        assert get_nested_value(delete_nested_value(payload, path), path) is None
+        expected: Final = {"config.v1": {"keep": 2}, "plain": {"keep": 4}}
+        assert delete_nested_values(payload, [path, "plain.optional"]) == expected
+        assert payload == {"config.v1": {"optional": 1, "keep": 2}, "plain": {"optional": 3, "keep": 4}}
+
+
+def test_delete_nested_values_removes_every_path_and_leaves_the_input_untouched():
+    payload: Final = MappingProxyType(
+        {
+            "tools": [{"name": "t1", "secret": "s1"}, {"name": "t2", "secret": "s2"}],
+            "meta": {"keep": 1, "drop": 2},
+            "top": "x",
+        }
+    )
+    result: Final = delete_nested_values(
+        payload, ("tools[*].secret", "meta.drop", "top", "top", "missing.path", "tools[9].name")
+    )
+    assert result == {"tools": [{"name": "t1"}, {"name": "t2"}], "meta": {"keep": 1}}
+    assert payload["tools"] == [{"name": "t1", "secret": "s1"}, {"name": "t2", "secret": "s2"}]
+    assert payload["meta"] == {"keep": 1, "drop": 2}

@@ -2,14 +2,12 @@
 Type definitions for RAG (Retrieval Augmented Generation) Ingest API.
 """
 
-from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import ConfigDict
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.utils import ModelResponse
 
 
 class RAGChunkingStrategy(TypedDict, total=False):
@@ -232,41 +230,6 @@ class RAGIngestRequest(LiteLLMBaseModel):
 
     file_url: str | None = None  # URL to fetch file from
     file_id: str | None = None  # Existing file ID
-    ingest_options: dict[str, Any]  # RAGIngestOptions as dict for flexibility
+    ingest_options: dict[str, object]  # RAGIngestOptions as dict for flexibility
 
     model_config = ConfigDict(extra="allow")  # Allow additional fields
-
-
-class RAGRetrievalConfig(TypedDict, total=False):
-    """Configuration for vector store retrieval."""
-
-    vector_store_id: ReadOnly[str]
-    custom_llm_provider: ReadOnly[str]
-    top_k: ReadOnly[int]
-    filters: ReadOnly[Mapping[str, object] | None]
-    retrieval_filter: ReadOnly[Mapping[str, object] | None]
-
-
-class RAGRerankConfig(TypedDict, total=False):
-    """Configuration for reranking results."""
-
-    enabled: bool
-    model: str
-    top_n: int  # final number of chunks after reranking
-    return_documents: bool | None
-
-
-class RAGQueryRequest(LiteLLMBaseModel):
-    """Request body for RAG query API."""
-
-    model: str
-    messages: list[Any]
-    retrieval_config: RAGRetrievalConfig
-    rerank: RAGRerankConfig | None = None
-    stream: bool | None = False
-
-    model_config = ConfigDict(extra="allow")
-
-
-class RAGQueryResponse(ModelResponse):
-    """Response from RAG query API."""

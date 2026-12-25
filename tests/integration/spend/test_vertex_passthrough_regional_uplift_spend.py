@@ -10,7 +10,6 @@ import httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment
-from integration._support.database import read_rows
 from integration._support.forward_proxy import ForwardProxy, tunnelling_forward_proxy
 from integration._support.process import graceful_stop_seconds, owned_proxy
 from integration._support.tls import server_context, write_self_signed_cert
@@ -58,6 +57,9 @@ _UNFINISHED_FRAME: Final = json.dumps(
     }
 )
 _CUSTOM_DEPLOYMENT: Final = "vertex-custom-priced"
+# Google ranks with this model when the request names none (checked 2026-12-10):
+# https://cloud.google.com/generative-ai-app-builder/docs/ranking
+_DEFAULT_RANKER: Final = "semantic-ranker-default@latest"
 _CUSTOM_INPUT_RATE: Final = 1e-06
 _CUSTOM_OUTPUT_RATE: Final = 2e-06
 
@@ -70,6 +72,8 @@ class _Rig:
 
 def _vertex(request: Request) -> Reply:
     assert f"/v1/projects/{_PROJECT}/locations/" in request.target, request.target
+    if request.target.endswith(":rank"):
+        return Reply(body=b'{"records":[{"id":"doc-0","score":0.9}]}')
     if _CUT_PROMPT.encode() in request.body:
         frame: Final = f"data: {_UNFINISHED_FRAME}\r\n\r\n".encode()
         return Reply(chunks=(frame, frame), content_type="text/event-stream", abort_after=1)
@@ -115,7 +119,7 @@ def _config_with_custom_priced_deployment(directory: Path, token_url: str) -> Pa
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     directory: Final = tmp_path_factory.mktemp("vertex-passthrough-uplift")
-    certificate: Final = write_self_signed_cert(directory, (_GLOBAL_HOST, _US_HOST))
+    certificate: Final = write_self_signed_cert(directory, (_GLOBAL_HOST, _US_HOST, "discoveryengine.googleapis.com"))
     with (
         wire_server(_vertex, tls=server_context(*certificate)) as vertex,
         tunnelling_forward_proxy(_port(vertex.url)) as tunnel,
@@ -150,12 +154,12 @@ def _spend(rig: _Rig, key: str, location: str, action: str, model: str = _MODEL)
         body: Final = response.read()
         assert response.status_code == 200, body
         call_id: Final = response.headers["x-litellm-call-id"]
-    return _logged_spend(call_id)
+    return _logged_spend(rig.proxy, call_id)
 
 
-def _logged_spend(call_id: str) -> float:
+def _logged_spend(gateway: Gateway, call_id: str) -> float:
     rows: Final = eventually(
-        lambda: read_rows('SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (call_id,)),
+        lambda: gateway.rows('SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (call_id,)),
         lambda found: len(found) == 1,
         seconds=70,
     )
@@ -165,6 +169,7 @@ def _logged_spend(call_id: str) -> float:
 
 
 def test_vertex_passthrough_spend_carries_the_regional_uplift_whether_or_not_the_call_streams(rig: _Rig) -> None:
+    rig.tunnel.drain()
     with rig.proxy.scenario() as scenario:
         key: Final = scenario.key()
         spend: Final = {cell: _spend(rig, key, *cell) for cell in itertools.product(_LOCATIONS, _ACTIONS)}
@@ -193,8 +198,50 @@ def test_custom_priced_vertex_passthrough_bills_the_deployment_price_even_when_t
             call_id: Final = response.headers["x-litellm-call-id"]
             with pytest.raises(httpx.RemoteProtocolError):
                 response.read()
-        cut_off: Final = _logged_spend(call_id)
+        cut_off: Final = _logged_spend(rig.proxy, call_id)
     custom_price: Final = _PROMPT_TOKENS * _CUSTOM_INPUT_RATE + _COMPLETION_TOKENS * _CUSTOM_OUTPUT_RATE
     assert {**finished, "cut off": cut_off} == pytest.approx(
         {_GENERATE: custom_price, _STREAM: custom_price, "cut off": custom_price}
     )
+
+
+@pytest.mark.parametrize(
+    ("requested_model", "model", "record_count", "units"),
+    (
+        ({"model": "semantic-ranker-default-004"}, "semantic-ranker-default-004", 100, 1),
+        ({"model": "semantic-ranker-default-004"}, "semantic-ranker-default-004", 101, 2),
+        ({}, _DEFAULT_RANKER, 100, 1),
+        ({}, _DEFAULT_RANKER, 101, 2),
+        ({"model": None}, _DEFAULT_RANKER, 1, 1),
+        ({"model": ""}, _DEFAULT_RANKER, 1, 1),
+    ),
+)
+def test_discovery_rank_spend_uses_submitted_records_and_the_default_ranker_when_none_is_named(
+    rig: _Rig, requested_model: dict[str, str | None], model: str, record_count: int, units: int
+) -> None:
+    config: Final = "projects/caller-project/locations/global/rankingConfigs/default_ranking_config"
+    records: Final = [{"id": f"doc-{index}", "content": f"document {index}"} for index in range(record_count)]
+    with rig.proxy.scenario() as scenario:
+        user: Final = scenario.user()
+        response: Final = rig.proxy.client.post(
+            f"/vertex_ai/discovery/v1/{config}:rank",
+            json={"query": "document", **requested_model, "records": records, "topN": 1},
+            headers=_headers(scenario.key(user_id=user)),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"records": [{"id": "doc-0", "score": 0.9}]}
+        rows: Final = eventually(
+            lambda: rig.proxy.rows(
+                'SELECT spend, model, "user", custom_llm_provider FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
+                (response.headers["x-litellm-call-id"],),
+            ),
+            lambda found: len(found) == 1,
+            seconds=70,
+        )
+        pricing: Final = _JSON_OBJECT.validate_python(
+            _JSON_OBJECT.validate_json(_COST_MAP.read_bytes())[f"vertex_ai/{model}"]
+        )
+        rate: Final = pricing["input_cost_per_query"]
+        assert isinstance(rate, float) and rate > 0
+        assert rows[0]["spend"] == pytest.approx(units * rate)
+        assert (rows[0]["model"], rows[0]["user"], rows[0]["custom_llm_provider"]) == (model, user, "vertex_ai")

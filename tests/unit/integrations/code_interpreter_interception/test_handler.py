@@ -5,28 +5,58 @@ All sandbox dependencies are injected: a FakeSandbox stands in for the real e2b
 config and records how it is called.
 """
 
+import asyncio
+import json
+import math
 import time
+import uuid
+from datetime import datetime, timezone
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
+import httpx
 import pytest
+from pydantic import TypeAdapter
+import respx
+from starlette.requests import Request
+
+import litellm
 
 from litellm.integrations.code_interpreter_interception.handler import (
     _INTERCEPTION_ACTIVE_KEY as _ACTIVE_KEY,
 )
 from litellm.integrations.code_interpreter_interception.handler import (
     _SANDBOX_KEY,
+    _SANDBOX_LOST_RESULT_OUTPUT,
+    _SANDBOX_UNAVAILABLE_OUTPUT,
+    _SESSION_IDENTITY_KEY,
     _SESSION_SCOPED_KEY,
     LITELLM_CODE_EXECUTION_TOOL_NAME,
     CodeInterpreterInterceptionLogger,
 )
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_choice_excludes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_billed_for_every_round
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
+from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.utils import hash_token
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import _ensure_litellm_metadata
+from litellm.proxy.proxy_server import ProxyConfig
+from litellm.responses.streaming_iterator import MockResponsesAPIStreamingIterator, drain_logging_tasks
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     CODE_INTERPRETER_STREAM_OPTIONS_KEY,
+    AgenticLoopPlan,
     NON_CODE_INTERPRETER_INTERCEPTION_INTERNAL_PREFIXES,
     is_interception_internal_key,
 )
-from litellm.types.utils import CallTypes
+from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.utils import CallTypes, StandardLoggingPayload
 
 
 class FakeHandle:
@@ -718,6 +748,45 @@ async def test_chat_completion_build_plan_runs_code_and_appends_tool_message():
 
 
 @pytest.mark.asyncio
+async def test_chat_completion_build_plan_keeps_an_allowed_tools_choice_without_forcing_another_call():
+    allowed: Final = [
+        {"type": "function", "function": {"name": LITELLM_CODE_EXECUTION_TOOL_NAME}},
+        {"type": "function", "function": {"name": "get_time"}},
+    ]
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox(stdout="42"))
+
+    plan: Final = await logger.async_build_agentic_loop_plan(
+        tools={
+            "tool_calls": [
+                {"id": "call_1", "name": LITELLM_CODE_EXECUTION_TOOL_NAME, "arguments": '{"code":"print(1)"}'}
+            ]
+        },
+        model="gpt-5",
+        messages=[{"role": "user", "content": "x"}],
+        response={"choices": [{"message": {"tool_calls": [_chat_function_call_item()]}}]},
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            "tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": allowed}},
+        },
+        logging_obj=FakeLogging(litellm_call_id="k1"),
+        stream=False,
+        kwargs={
+            "acompletion": True,
+            "litellm_call_id": "k1",
+            _ACTIVE_KEY: True,
+            _SANDBOX_KEY: "sbxkey1",
+            "_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE,
+        },
+    )
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params == {
+        "tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": allowed}}
+    }
+
+
+@pytest.mark.asyncio
 async def test_pre_call_strips_client_forged_marker_on_initial_request():
     """A client cannot pre-set the active marker on the original request: with no
     native code_interpreter tool, any client-supplied interception markers in
@@ -831,11 +900,7 @@ async def test_post_hook_delete_is_idempotent_across_loop_levels():
 
 
 @pytest.mark.asyncio
-async def test_build_plan_deletes_sandbox_when_execution_raises():
-    """If sandbox execution raises before a plan is built (e.g. E2B aborts
-    output over its cap), the cached sandbox must be deleted before re-raising,
-    otherwise a caller can leak paid containers until the prune TTL."""
-
+async def test_a_failed_code_run_still_deletes_its_sandbox_once_the_loop_ends():
     class RaisingSandbox(FakeSandbox):
         async def arun_code(self, *, container, code, **kwargs):
             raise ValueError("output exceeded cap")
@@ -843,13 +908,11 @@ async def test_build_plan_deletes_sandbox_when_execution_raises():
     sandbox = RaisingSandbox()
     logger = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
 
-    with pytest.raises(ValueError, match="exceeded cap"):
-        await _build_plan(logger, sandbox, call_id="k1")
+    plan = await _build_plan(logger, sandbox, call_id="k1")
+    await logger.async_agentic_loop_cleanup_hook(plan=plan, kwargs={})
 
-    assert len(sandbox.create_calls) == 1, "the sandbox must have been created"
-    assert len(sandbox.delete_calls) == 1, (
-        "a build failure must delete the cached sandbox so it does not keep running and billing"
-    )
+    assert len(sandbox.create_calls) == 1
+    assert len(sandbox.delete_calls) == 1
     assert "sbxkey1" not in logger._container_cache
 
 
@@ -1201,6 +1264,38 @@ async def test_extract_tool_calls_reads_object_attributes():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "tool_choice"),
+    [
+        (CallTypes.aresponses, {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "code_interpreter"}]}),
+        (
+            CallTypes.acompletion,
+            {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": [{"type": "code_interpreter"}]}},
+        ),
+    ],
+)
+async def test_pre_call_lets_an_allowed_tools_choice_listing_code_interpreter_allow_the_run(
+    call_type: CallTypes, tool_choice: dict[str, object]
+):
+    logger: Final = CodeInterpreterInterceptionLogger()
+
+    result: Final = TypeAdapter(dict[str, object]).validate_python(
+        await logger.async_pre_call_deployment_hook(
+            {
+                "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+                "tool_choice": tool_choice,
+                "custom_llm_provider": "openai",
+            },
+            call_type,
+        )
+    )
+
+    assert tool_calls_the_choice_excludes(result["tool_choice"], (LITELLM_CODE_EXECUTION_TOOL_NAME, "get_weather")) == (
+        "get_weather",
+    )
+
+
+@pytest.mark.asyncio
 async def test_pre_call_uses_session_id_from_metadata_as_sandbox_key():
     """When session_id is in request metadata, it becomes the sandbox key so the
     container is shared across requests in the same session."""
@@ -1375,54 +1470,648 @@ async def test_non_session_sandbox_still_deleted_after_loop():
     assert len(sandbox.delete_calls) == 1, "non-session sandbox must still be cleaned up after each request"
 
 
-@pytest.mark.asyncio
-async def test_sandbox_key_scoped_to_api_key_hash_isolates_users():
-    """Two callers supplying the same session_id but different API key hashes must
-    each get their own sandbox; sharing across tenants would let one read or mutate
-    the other's interpreter state."""
-    logger = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
-    session_id = "same-session-id"
-
-    result_a = await logger.async_pre_call_deployment_hook(
-        {
-            "tools": [{"type": "code_interpreter"}],
-            "custom_llm_provider": "openai",
-            "metadata": {"session_id": session_id},
-            "user_api_key_hash": "hash-for-tenant-a",
-        },
+_PROXY_ROUTES: Final = (
+    pytest.param(
+        "/v1/chat/completions",
+        {"messages": [{"role": "user", "content": "run it"}]},
         CallTypes.acompletion,
-    )
-    result_b = await logger.async_pre_call_deployment_hook(
+        id="chat_completions",
+    ),
+    pytest.param("/v1/responses", {"input": "run it"}, CallTypes.aresponses, id="responses"),
+)
+
+
+_KEY_A: Final = UserAPIKeyAuth(api_key="hash-key-a")
+_KEY_B: Final = UserAPIKeyAuth(api_key="hash-key-b")
+
+
+def _proxy_request(route: str, headers: tuple[tuple[bytes, bytes], ...] = ()) -> Request:
+    return Request(
         {
-            "tools": [{"type": "code_interpreter"}],
-            "custom_llm_provider": "openai",
-            "metadata": {"session_id": session_id},
-            "user_api_key_hash": "hash-for-tenant-b",
-        },
-        CallTypes.acompletion,
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "path": route,
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json"), *headers],
+            "client": ("127.0.0.1", 50000),
+            "server": ("localhost", 4000),
+        }
     )
 
-    assert result_a is not None and result_b is not None
-    assert result_a[_SANDBOX_KEY] != result_b[_SANDBOX_KEY], (
-        "same session_id from different API keys must yield different sandbox keys; "
-        "otherwise tenant A can read tenant B's sandbox state"
+
+async def _proxy_hooked_kwargs(
+    logger: CodeInterpreterInterceptionLogger,
+    route: str,
+    body: Mapping[str, object],
+    call_type: CallTypes,
+    caller: UserAPIKeyAuth,
+) -> dict[str, object]:
+    data: Final = await add_litellm_data_to_request(
+        data={
+            "model": "gpt-5",
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            "custom_llm_provider": "openai",
+            **body,
+        },
+        request=_proxy_request(route),
+        user_api_key_dict=caller,
+        proxy_config=ProxyConfig(),
+        general_settings={},
     )
-    assert "hash-for-tenant-a" in result_a[_SANDBOX_KEY]
-    assert "hash-for-tenant-b" in result_b[_SANDBOX_KEY]
+    hooked: Final = await logger.async_pre_call_deployment_hook(data, call_type)
+    assert hooked is not None
+    return hooked
 
 
 @pytest.mark.asyncio
-async def test_per_identity_cap_evicts_lru_session():
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_proxy_keys_sharing_a_session_id_get_separate_sandboxes(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+
+    key_a: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, _KEY_A)
+    key_a_again: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, _KEY_A)
+    key_b: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, _KEY_B)
+
+    assert key_a[_SESSION_SCOPED_KEY] is True and key_b[_SESSION_SCOPED_KEY] is True
+    assert key_a[_SANDBOX_KEY] == key_a_again[_SANDBOX_KEY]
+    assert key_a[_SANDBOX_KEY] != key_b[_SANDBOX_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_key_and_session_id_that_join_into_another_callers_pair_get_a_separate_sandbox(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+
+    async def sandbox_key(api_key: str, session_id: str) -> object:
+        session_body: Final = {**body, "metadata": {"session_id": session_id}}
+        caller: Final = UserAPIKeyAuth(api_key=api_key)
+        return (await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller))[_SANDBOX_KEY]
+
+    assert await sandbox_key("tenant:a", "notebook") != await sandbox_key("tenant", "a:notebook")
+
+
+@pytest.mark.asyncio
+async def test_direct_sdk_calls_passing_different_user_api_key_hashes_get_separate_session_sandboxes():
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+
+    async def sandbox_key(user_api_key_hash: str) -> object:
+        hooked: Final = await logger.async_pre_call_deployment_hook(
+            {
+                "tools": [{"type": "code_interpreter"}],
+                "custom_llm_provider": "openai",
+                "metadata": {"session_id": "same-session-id"},
+                "user_api_key_hash": user_api_key_hash,
+            },
+            CallTypes.acompletion,
+        )
+        assert hooked is not None
+        return hooked[_SANDBOX_KEY]
+
+    tenant_a: Final = await sandbox_key("hash-for-tenant-a")
+
+    assert await sandbox_key("hash-for-tenant-a") == tenant_a
+    assert await sandbox_key("hash-for-tenant-b") != tenant_a
+
+
+class _SandboxKeyRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sandbox_keys: list[object] = []
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        self.sandbox_keys.append(kwargs.get(_SANDBOX_KEY))
+        return None
+
+
+@pytest.mark.asyncio
+async def test_every_queued_call_gets_a_fresh_sandbox_whoever_sends_the_session_id(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from starlette.responses import Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import async_queue_request
+
+    recorder: Final = _SandboxKeyRecorder()
+    interception: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    monkeypatch.setattr(litellm, "callbacks", [interception, recorder])
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "queued-model",
+                    "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "unused", "mock_response": "ok"},
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    body: Final = json.dumps(
+        {
+            "model": "queued-model",
+            "messages": [{"role": "user", "content": "run it"}],
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            "metadata": {"session_id": "notebook"},
+            "priority": 0,
+        }
+    ).encode()
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def queue(caller: UserAPIKeyAuth) -> None:
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/queue/chat/completions",
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("testserver", 80),
+                "root_path": "",
+            },
+            receive,
+        )
+        await async_queue_request(request=request, fastapi_response=Response(), user_api_key_dict=caller)
+
+    def key(api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    def login(user_id: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(
+            token=f"session-of-{user_id}",
+            key_alias="one-alias-for-every-login",
+            is_session_token=True,
+            user_id=user_id,
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+
+    for caller in (key("hash-key-a"), key("hash-key-a"), key("hash-key-b"), login("admin-1"), login("admin-2")):
+        await queue(caller)
+
+    assert all(isinstance(sandbox_key, str) and sandbox_key != "notebook" for sandbox_key in recorder.sandbox_keys)
+    assert len(set(recorder.sandbox_keys)) == len(recorder.sandbox_keys) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_raw_bearer_token_stays_out_of_the_code_interpreter_request_metadata(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "notebook"}}
+    raw_token: Final = "raw-bearer-token-on-an-open-proxy"
+    caller: Final = UserAPIKeyAuth(api_key=raw_token)
+
+    hooked: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller)
+    stamped: Final = as_str_mapping(hooked["litellm_metadata"])
+
+    assert stamped is not None and stamped[_SESSION_SCOPED_KEY] is True
+    assert raw_token not in json.dumps([stamped[_SANDBOX_KEY], stamped[_SESSION_IDENTITY_KEY]])
+
+
+def _cli_login(user_id: str) -> UserAPIKeyAuth:
+    login: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(
+        ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+            LiteLLM_UserTable(user_id=user_id, user_email=user_id, user_role="internal_user")
+        )
+    )
+    assert login is not None
+    return login
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_two_cli_logins_of_one_user_sharing_a_session_id_get_separate_sandboxes(
+    route: str, body: Mapping[str, object], call_type: CallTypes, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LITELLM_SALT_KEY", "salt-for-cli-login-tests")
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+    first_login: Final = _cli_login("same-user")
+    second_login: Final = _cli_login("same-user")
+
+    first: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, first_login)
+    first_again: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, first_login)
+    second: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, second_login)
+
+    assert first_login.key_alias == second_login.key_alias
+    assert first[_SESSION_SCOPED_KEY] is True and second[_SESSION_SCOPED_KEY] is True
+    assert first[_SANDBOX_KEY] == first_again[_SANDBOX_KEY]
+    assert first[_SANDBOX_KEY] != second[_SANDBOX_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_jwt_callers_reuse_their_session_sandbox_per_user_and_team(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+
+    async def sandbox_key(user_id: str, team_id: str) -> object:
+        caller: Final = UserAPIKeyAuth(api_key=None, user_id=user_id, team_id=team_id)
+        return (await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller))[_SANDBOX_KEY]
+
+    first: Final = await sandbox_key("jwt-user-1", "team-x")
+
+    assert await sandbox_key("jwt-user-1", "team-x") == first
+    assert await sandbox_key("jwt-user-1", "team-y") != first
+    assert await sandbox_key("jwt-user-2", "team-x") != first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_mapped_user_header_does_not_move_a_jwt_caller_into_another_users_sandbox(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+
+    async def sandbox_key(user_id: str, attributed_user: str | None) -> object:
+        headers: Final = () if attributed_user is None else ((b"x-openwebui-user-id", attributed_user.encode()),)
+        data: Final = await add_litellm_data_to_request(
+            data={
+                "model": "gpt-5",
+                "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+                "custom_llm_provider": "openai",
+                **body,
+                "metadata": {"session_id": "shared-session"},
+            },
+            request=_proxy_request(route, headers),
+            user_api_key_dict=UserAPIKeyAuth(api_key=None, user_id=user_id, team_id="team-x"),
+            proxy_config=ProxyConfig(),
+            general_settings={
+                "user_header_mappings": [{"header_name": "X-OpenWebUI-User-Id", "litellm_user_role": "internal_user"}]
+            },
+        )
+        hooked: Final = await logger.async_pre_call_deployment_hook(data, call_type)
+        assert hooked is not None
+        return hooked[_SANDBOX_KEY]
+
+    first: Final = await sandbox_key("jwt-user-1", None)
+
+    assert await sandbox_key("jwt-user-2", "jwt-user-1") != first
+    assert await sandbox_key("jwt-user-1", "jwt-user-2") == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+@pytest.mark.parametrize("team_id", ("team-x", None))
+async def test_jwt_callers_without_a_mapped_user_get_a_sandbox_per_token_subject(
+    route: str, body: Mapping[str, object], call_type: CallTypes, team_id: str | None
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+
+    async def sandbox_key(issuer: str, subject: str) -> object:
+        caller: Final = UserAPIKeyAuth(api_key=None, team_id=team_id, jwt_claims={"iss": issuer, "sub": subject})
+        return (await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller))[_SANDBOX_KEY]
+
+    first: Final = await sandbox_key("https://idp-one.example", "person-1")
+
+    assert first is not None
+    assert await sandbox_key("https://idp-one.example", "person-1") == first
+    assert await sandbox_key("https://idp-one.example", "person-2") != first
+    assert await sandbox_key("https://idp-two.example", "person-1") != first
+
+
+def _oauth2_introspected(access_token: str, user_id: str | None, team_id: str | None) -> UserAPIKeyAuth:
+    auth: Final = UserAPIKeyAuth(api_key=hash_token(access_token), user_id=user_id, team_id=team_id)
+    auth.via_oauth2_introspection = True
+    return auth
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_an_oauth2_user_keeps_their_session_sandbox_across_access_token_refreshes(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+
+    async def sandbox_key(caller: UserAPIKeyAuth) -> object:
+        return (await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller))[_SANDBOX_KEY]
+
+    first: Final = await sandbox_key(_oauth2_introspected("access-token-1", "oauth-user-1", "team-x"))
+
+    assert await sandbox_key(_oauth2_introspected("access-token-2", "oauth-user-1", "team-x")) == first
+    assert await sandbox_key(_oauth2_introspected("access-token-3", "oauth-user-2", "team-x")) != first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_an_oauth2_token_with_no_mapped_user_or_team_keeps_a_sandbox_per_token(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+
+    async def sandbox_key(access_token: str) -> object:
+        caller: Final = _oauth2_introspected(access_token, None, None)
+        return (await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller))[_SANDBOX_KEY]
+
+    first: Final = await sandbox_key("access-token-1")
+
+    assert await sandbox_key("access-token-1") == first
+    assert await sandbox_key("access-token-2") != first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+@pytest.mark.parametrize("field", ("user_email", "org_id"))
+async def test_a_caller_known_only_by_email_or_org_keeps_a_session_sandbox_of_its_own(
+    route: str, body: Mapping[str, object], call_type: CallTypes, field: str
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+
+    async def sandbox_key(value: str) -> object:
+        caller: Final = UserAPIKeyAuth.model_validate({"api_key": None, field: value})
+        return (await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller))[_SANDBOX_KEY]
+
+    first: Final = await sandbox_key("first@example.com")
+
+    assert await sandbox_key("first@example.com") == first
+    assert await sandbox_key("second@example.com") != first
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_adding_litellm_metadata_keeps_a_keys_chat_session_sandbox():
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+
+    async def sandbox_key(caller: UserAPIKeyAuth, *, guarded: bool) -> object:
+        data: Final = await add_litellm_data_to_request(
+            data={
+                "model": "gpt-5",
+                "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+                "custom_llm_provider": "openai",
+                "messages": [{"role": "user", "content": "run it"}],
+                "metadata": {"session_id": "shared-session"},
+            },
+            request=_proxy_request("/v1/chat/completions"),
+            user_api_key_dict=caller,
+            proxy_config=ProxyConfig(),
+            general_settings={},
+        )
+        if guarded:
+            _ensure_litellm_metadata(data, caller)
+        hooked: Final = await logger.async_pre_call_deployment_hook(data, CallTypes.acompletion)
+        assert hooked is not None
+        return hooked[_SANDBOX_KEY]
+
+    unguarded: Final = await sandbox_key(_KEY_A, guarded=False)
+
+    assert await sandbox_key(_KEY_A, guarded=True) == unguarded
+    assert await sandbox_key(_KEY_B, guarded=True) != unguarded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_key_hash_in_the_request_body_does_not_pick_the_sandbox(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+    forged_body: Final = {
+        **body,
+        "user_api_key_hash": "hash-key-a",
+        "metadata": {
+            "session_id": "shared-session",
+            "user_api_key_hash": "hash-key-a",
+            "user_api_key_auth": {"api_key": "hash-key-a"},
+        },
+        "litellm_metadata": {"user_api_key_hash": "hash-key-a", "user_api_key_auth": {"api_key": "hash-key-a"}},
+    }
+
+    honest: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, _KEY_B)
+    forged: Final = await _proxy_hooked_kwargs(logger, route, forged_body, call_type, _KEY_B)
+
+    assert forged[_SANDBOX_KEY] == honest[_SANDBOX_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_proxy_call_without_a_key_identity_gets_a_fresh_sandbox(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    sandbox: Final = FakeSandbox()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+
+    first: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, UserAPIKeyAuth())
+    second: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, UserAPIKeyAuth())
+
+    assert first[_SANDBOX_KEY] != second[_SANDBOX_KEY]
+    plan: Final = await _build_plan_from_kwargs(logger, first)
+    await logger.async_post_agentic_loop_response_hook(
+        response=FakeResponse(output=[{"type": "message", "content": []}]), plan=plan, kwargs={}
+    )
+    assert len(sandbox.delete_calls) == 1
+
+
+class _NumberedSandbox(FakeSandbox):
+    async def acreate_sandbox(self, **kwargs: object):
+        self.create_calls.append(kwargs)
+        return FakeHandle(sandbox_id=f"sbx_{len(self.create_calls)}")
+
+
+async def _build_plan_from_kwargs(logger: CodeInterpreterInterceptionLogger, kwargs: dict[str, object]):
+    return await logger.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_function_call_item()]},
+        model="gpt-5",
+        messages=[{"role": "user", "content": "run it"}],
+        response=FakeResponse(output=[_function_call_item()]),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tools": []},
+        logging_obj=FakeLogging(litellm_call_id=uuid.uuid4().hex),
+        stream=False,
+        kwargs=kwargs,
+    )
+
+
+def _plan_container_id(plan: AgenticLoopPlan) -> object:
+    return plan.metadata["code_interpreter_calls"][0]["container_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_another_keys_session_churn_does_not_evict_a_keys_session_sandbox(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    from litellm.integrations.code_interpreter_interception.handler import _SESSION_SCOPED_PER_WORKER_CAP
+
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=_NumberedSandbox())
+    loop_surface: Final = (
+        {"_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE} if call_type == CallTypes.acompletion else {}
+    )
+
+    async def session_container(caller: UserAPIKeyAuth, session_id: str) -> object:
+        kwargs: Final = await _proxy_hooked_kwargs(
+            logger, route, {**body, "metadata": {"session_id": session_id}}, call_type, caller
+        )
+        return _plan_container_id(await _build_plan_from_kwargs(logger, {**kwargs, **loop_surface}))
+
+    first: Final = await session_container(_KEY_A, "a-session")
+    for index in range(_SESSION_SCOPED_PER_WORKER_CAP):
+        await session_container(_KEY_B, f"b-session-{index}")
+
+    assert await session_container(_KEY_A, "a-session") == first
+
+
+async def _responses_session_container(
+    logger: CodeInterpreterInterceptionLogger, caller: UserAPIKeyAuth, session_id: str
+) -> object:
+    kwargs: Final = await _proxy_hooked_kwargs(
+        logger,
+        "/v1/responses",
+        {"input": "run it", "metadata": {"session_id": session_id}},
+        CallTypes.aresponses,
+        caller,
+    )
+    return _plan_container_id(await _build_plan_from_kwargs(logger, kwargs))
+
+
+@pytest.mark.asyncio
+async def test_a_key_switching_sessions_on_a_full_worker_keeps_both_while_another_key_holds_the_most():
+    sandbox: Final = _NumberedSandbox()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+
+    a_oldest: Final = await _responses_session_container(logger, _KEY_A, "a-session-0")
+    for index in range(1, 9):
+        await _responses_session_container(logger, _KEY_A, f"a-session-{index}")
+    b_first: Final = await _responses_session_container(logger, _KEY_B, "b-session-1")
+    b_second: Final = await _responses_session_container(logger, _KEY_B, "b-session-2")
+
+    assert await _responses_session_container(logger, _KEY_B, "b-session-1") == b_first
+    assert await _responses_session_container(logger, _KEY_B, "b-session-2") == b_second
+    assert len(sandbox.create_calls) == 11
+    assert [call["container"].id for call in sandbox.delete_calls] == [a_oldest]
+
+
+@pytest.mark.asyncio
+async def test_a_key_at_an_even_share_of_a_full_worker_replaces_its_own_oldest_session():
+    sandbox: Final = _NumberedSandbox()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+
+    a_sessions: Final = tuple(
+        [await _responses_session_container(logger, _KEY_A, f"a-session-{index}") for index in range(5)]
+    )
+    b_oldest: Final = await _responses_session_container(logger, _KEY_B, "b-session-0")
+    for index in range(1, 6):
+        await _responses_session_container(logger, _KEY_B, f"b-session-{index}")
+
+    assert [call["container"].id for call in sandbox.delete_calls] == [b_oldest]
+    assert tuple(
+        [await _responses_session_container(logger, _KEY_A, f"a-session-{index}") for index in range(5)]
+    ) == a_sessions
+
+
+
+class _NumberedSandboxWithAHeldRun(_NumberedSandbox):
+    def __init__(self) -> None:
+        super().__init__()
+        self.held_container_id: str | None = None
+        self.held_run_started = asyncio.Event()
+        self.release_held_run = asyncio.Event()
+
+    async def arun_code(self, *, container: FakeHandle, code: str, **kwargs: object) -> CodeExecutionResult:
+        if container.id == self.held_container_id:
+            self.held_run_started.set()
+            await self.release_held_run.wait()
+        if any(call["container"] is container for call in self.delete_calls):
+            raise TimeoutError("sandbox was deleted")
+        return await super().arun_code(container=container, code=code)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_full_worker_evicts_an_idle_session_sandbox_before_one_still_running_code(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    sandbox: Final = _NumberedSandboxWithAHeldRun()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+    loop_surface: Final = (
+        {"_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE} if call_type == CallTypes.acompletion else {}
+    )
+
+    async def run_in_session(caller: UserAPIKeyAuth, session_id: str) -> AgenticLoopPlan:
+        kwargs: Final = await _proxy_hooked_kwargs(
+            logger, route, {**body, "metadata": {"session_id": session_id}}, call_type, caller
+        )
+        return await _build_plan_from_kwargs(logger, {**kwargs, **loop_surface})
+
+    a_sessions: Final = tuple(
+        [_plan_container_id(await run_in_session(_KEY_A, f"a-session-{index}")) for index in range(9)]
+    )
+    await run_in_session(_KEY_B, "b-session-1")
+    sandbox.held_container_id = a_sessions[0]
+    long_run: Final = asyncio.create_task(run_in_session(_KEY_A, "a-session-0"))
+    await sandbox.held_run_started.wait()
+    for index in range(1, 9):
+        await run_in_session(_KEY_A, f"a-session-{index}")
+    await run_in_session(_KEY_B, "b-session-2")
+    sandbox.release_held_run.set()
+    long_plan: Final = await long_run
+
+    assert [call["container"].id for call in sandbox.delete_calls] == [a_sessions[1]]
+    assert long_plan.metadata["code_interpreter_calls"][0]["status"] == "completed"
+
+    await run_in_session(_KEY_B, "b-session-3")
+
+    assert [call["container"].id for call in sandbox.delete_calls] == [a_sessions[1], a_sessions[0]]
+
+
+@pytest.mark.asyncio
+async def test_eleven_keys_on_one_worker_keep_at_most_ten_live_session_sandboxes():
+    worker_ceiling: Final = 10
+    sandbox: Final = _NumberedSandbox()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+
+    async def open_session(key_hash: str) -> object:
+        kwargs: Final = await _proxy_hooked_kwargs(
+            logger,
+            "/v1/responses",
+            {"input": "run it", "metadata": {"session_id": "session-0"}},
+            CallTypes.aresponses,
+            UserAPIKeyAuth(api_key=key_hash),
+        )
+        return _plan_container_id(await _build_plan_from_kwargs(logger, kwargs))
+
+    oldest: Final = await open_session("hash-key-0")
+    for key_index in range(1, worker_ceiling):
+        await open_session(f"hash-key-{key_index}")
+    assert sandbox.delete_calls == []
+
+    await open_session("hash-key-new")
+
+    assert len(sandbox.create_calls) == worker_ceiling + 1
+    assert len(sandbox.delete_calls) == 1
+    assert await open_session("hash-key-0") != oldest
+
+
+@pytest.mark.asyncio
+async def test_a_caller_at_the_worker_cap_evicts_its_own_lru_session():
     """When a single identity holds the cap limit of session sandboxes and opens a
     new one, the least-recently-used session is evicted so the allocation stays
     bounded.  Without this, rotating session IDs is an unbounded sandbox leak."""
-    from litellm.integrations.code_interpreter_interception.handler import _SESSION_SCOPED_PER_IDENTITY_CAP
+    from litellm.integrations.code_interpreter_interception.handler import _SESSION_SCOPED_PER_WORKER_CAP
 
     sandbox = FakeSandbox(stdout="ok")
     logger = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
     identity = "hash-for-identity-x"
 
-    for i in range(_SESSION_SCOPED_PER_IDENTITY_CAP):
+    for i in range(_SESSION_SCOPED_PER_WORKER_CAP):
         await logger._get_or_create_container(
             cache_key=f"{identity}:session-{i}",
             identity=identity,
@@ -1434,17 +2123,536 @@ async def test_per_identity_cap_evicts_lru_session():
             identity,
         )
 
-    assert len(logger._container_cache) == _SESSION_SCOPED_PER_IDENTITY_CAP
+    assert len(logger._container_cache) == _SESSION_SCOPED_PER_WORKER_CAP
 
     await logger._get_or_create_container(
         cache_key=f"{identity}:session-new",
         identity=identity,
     )
 
-    assert len(logger._container_cache) == _SESSION_SCOPED_PER_IDENTITY_CAP, (
+    assert len(logger._container_cache) == _SESSION_SCOPED_PER_WORKER_CAP, (
         "adding a new session beyond the cap must evict one entry so total stays bounded"
     )
     assert f"{identity}:session-0" not in logger._container_cache, (
         "the entry with the oldest last_accessed timestamp must be evicted first (LRU)"
     )
     assert len(sandbox.delete_calls) == 1, "evicted sandbox must be deleted, not just removed from cache"
+
+
+class _SandboxThatCannotStart(FakeSandbox):
+    async def acreate_sandbox(self, **kwargs):
+        raise ConnectionError("sandbox provider unreachable")
+
+
+class _SandboxThatCannotRunCode(FakeSandbox):
+    async def arun_code(self, *, container, code, **kwargs):
+        raise TimeoutError("sandbox run timed out")
+
+
+_SANDBOX_FAILURES: Final = (
+    pytest.param(None, _SANDBOX_UNAVAILABLE_OUTPUT, id="no_sandbox"),
+    pytest.param(_SandboxThatCannotStart(), _SANDBOX_UNAVAILABLE_OUTPUT, id="create_fails"),
+    pytest.param(_SandboxThatCannotRunCode(), _SANDBOX_LOST_RESULT_OUTPUT, id="run_fails"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sandbox", "expected_output"), _SANDBOX_FAILURES)
+async def test_a_sandbox_failure_answers_the_responses_tool_call_with_a_fixed_failure(sandbox, expected_output):
+    plan: Final = await _build_plan(CodeInterpreterInterceptionLogger(sandbox_config=sandbox), sandbox)
+
+    outputs: Final = [message for message in _iter_messages(plan) if message.get("type") == "function_call_output"]
+    assert plan.run_agentic_loop is True
+    assert [(output["call_id"], output["output"]) for output in outputs] == [("c1", expected_output)]
+    assert [call["status"] for call in plan.metadata["code_interpreter_calls"]] == ["failed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sandbox", "expected_output"), _SANDBOX_FAILURES)
+async def test_a_sandbox_failure_answers_the_chat_tool_call_with_a_fixed_failure(sandbox, expected_output):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+
+    plan: Final = await logger.async_build_agentic_loop_plan(
+        tools={
+            "tool_calls": [
+                {"id": "call_1", "name": LITELLM_CODE_EXECUTION_TOOL_NAME, "arguments": '{"code":"print(40 + 2)"}'}
+            ]
+        },
+        model="gpt-5",
+        messages=[{"role": "user", "content": "x"}],
+        response={"choices": [{"message": {"tool_calls": [_chat_function_call_item()]}}]},
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tools": []},
+        logging_obj=FakeLogging(litellm_call_id="k1"),
+        stream=False,
+        kwargs={
+            "litellm_call_id": "k1",
+            _ACTIVE_KEY: True,
+            _SANDBOX_KEY: "sbxkey1",
+            "_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE,
+        },
+    )
+
+    tool_messages: Final = [message for message in _iter_messages(plan) if message.get("role") == "tool"]
+    assert plan.run_agentic_loop is True
+    assert [(message["tool_call_id"], message["content"]) for message in tool_messages] == [
+        ("call_1", expected_output)
+    ]
+    assert [call["status"] for call in plan.metadata["code_interpreter_calls"]] == ["failed"]
+
+
+_SESSION_PLAN_SURFACES: Final = (
+    pytest.param({}, FakeResponse(output=[_function_call_item()]), id="responses"),
+    pytest.param(
+        {_ACTIVE_KEY: True, "_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE},
+        {"choices": [{"message": {"tool_calls": [_chat_function_call_item()]}}]},
+        id="chat",
+    ),
+)
+
+
+async def _build_session_plan(
+    logger: CodeInterpreterInterceptionLogger,
+    request_id: str,
+    surface_kwargs: Mapping[str, object] | None = None,
+    response: object | None = None,
+) -> AgenticLoopPlan:
+    return await logger.async_build_agentic_loop_plan(
+        tools={
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "call_id": "c1",
+                    "name": LITELLM_CODE_EXECUTION_TOOL_NAME,
+                    "arguments": '{"code":"print(1)"}',
+                }
+            ]
+        },
+        model="gpt-5",
+        messages=[{"role": "user", "content": "x"}],
+        response=response or FakeResponse(output=[_function_call_item()]),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tools": []},
+        logging_obj=FakeLogging(litellm_call_id=request_id),
+        stream=False,
+        kwargs={
+            "litellm_call_id": request_id,
+            _SANDBOX_KEY: "conv-1",
+            _SESSION_SCOPED_KEY: True,
+            **(surface_kwargs or {}),
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("surface_kwargs", "response"), _SESSION_PLAN_SURFACES)
+async def test_a_session_sandbox_whose_code_run_fails_is_not_reused_by_the_next_request(
+    surface_kwargs: Mapping[str, object], response: object
+) -> None:
+    sandbox: Final = _SandboxThatCannotRunCode()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+
+    await _build_session_plan(logger, "req1", surface_kwargs, response)
+    await _build_session_plan(logger, "req2", surface_kwargs, response)
+
+    assert len(sandbox.create_calls) == 2
+    assert len(sandbox.delete_calls) == 2
+
+
+class _SandboxWhoseFirstContainerDies(FakeSandbox):
+    def __init__(self) -> None:
+        super().__init__()
+        self.handles: list[FakeHandle] = []
+        self.first_run_started = asyncio.Event()
+        self.first_run_may_finish = asyncio.Event()
+
+    async def acreate_sandbox(self, **kwargs: object) -> FakeHandle:
+        self.create_calls.append(kwargs)
+        handle: Final = FakeHandle(sandbox_id=f"sbx_{len(self.handles)}")
+        self.handles.append(handle)
+        return handle
+
+    async def arun_code(self, *, container: FakeHandle, code: str, **kwargs: object) -> CodeExecutionResult:
+        self.run_calls.append({"container": container, "code": code})
+        if len(self.run_calls) == 1:
+            self.first_run_started.set()
+            await self.first_run_may_finish.wait()
+        if container is self.handles[0]:
+            raise TimeoutError("sandbox expired")
+        return CodeExecutionResult(stdout=self.stdout)
+
+
+@pytest.mark.asyncio
+async def test_a_late_failure_on_a_dead_session_sandbox_keeps_its_healthy_replacement() -> None:
+    sandbox: Final = _SandboxWhoseFirstContainerDies()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+
+    slow_request: Final = asyncio.create_task(_build_session_plan(logger, "req-slow"))
+    await sandbox.first_run_started.wait()
+    await _build_session_plan(logger, "req-fails-fast")
+    await _build_session_plan(logger, "req-gets-replacement")
+    sandbox.first_run_may_finish.set()
+    await slow_request
+    await _build_session_plan(logger, "req-after")
+
+    assert [call["container"] for call in sandbox.delete_calls] == [sandbox.handles[0]]
+    assert [call["container"] for call in sandbox.run_calls[-2:]] == [sandbox.handles[1], sandbox.handles[1]]
+
+
+def _anthropic_message(content: list[dict[str, object]], stop_reason: str) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_responses_request_bridged_to_claude_runs_the_code_and_ends_without_the_internal_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    sandbox: Final = FakeSandbox(stdout="42")
+    monkeypatch.setattr(litellm, "callbacks", [CodeInterpreterInterceptionLogger(sandbox_config=sandbox)])
+    provider: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=_anthropic_message(
+                    [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": LITELLM_CODE_EXECUTION_TOOL_NAME,
+                            "input": {"code": "print(40 + 2)"},
+                        }
+                    ],
+                    "tool_use",
+                ),
+            ),
+            httpx.Response(200, json=_anthropic_message([{"type": "text", "text": "The answer is 42."}], "end_turn")),
+        ]
+    )
+
+    response: Final = await litellm.aresponses(
+        model="anthropic/claude-sonnet-5-5",
+        input="compute 40 + 2",
+        api_key="sk-test",
+        tools=[{"type": "code_interpreter", "container": {"type": "auto"}}],
+    )
+
+    assert provider.call_count == 2
+    assert [run["code"] for run in sandbox.run_calls] == ["print(40 + 2)"]
+    assert not [item for item in response.output if getattr(item, "type", None) == "function_call"]
+
+
+_VLLM_API_BASE: Final = "https://fake-vllm.test/v1"
+_INPUT_COST_PER_TOKEN: Final = 0.001
+_OUTPUT_COST_PER_TOKEN: Final = 0.002
+_ROUND_USAGES: Final = ((111, 75), (254, 60), (300, 40))
+_CODE_INTERPRETER_TOOLS: Final = ({"type": "code_interpreter", "container": {"type": "auto"}},)
+
+
+def _usage_of_every_round(rounds: Sequence[tuple[int, int]]) -> tuple[int, int]:
+    return sum(served_input for served_input, _ in rounds), sum(served_output for _, served_output in rounds)
+
+
+def _price_of_every_round(rounds: Sequence[tuple[int, int]]) -> float:
+    return sum(
+        served_input * _INPUT_COST_PER_TOKEN + served_output * _OUTPUT_COST_PER_TOKEN
+        for served_input, served_output in rounds
+    )
+
+
+def _code_arguments(round_number: int) -> str:
+    return json.dumps({"code": f"print({round_number})"})
+
+
+def _chat_round(round_number: int, is_last: bool, usage: tuple[int, int]) -> httpx.Response:
+    tool_call: Final = {
+        "id": f"call_{round_number}",
+        "type": "function",
+        "function": {"name": LITELLM_CODE_EXECUTION_TOOL_NAME, "arguments": _code_arguments(round_number)},
+    }
+    message: Final = (
+        {"role": "assistant", "content": "done"}
+        if is_last
+        else {"role": "assistant", "content": None, "tool_calls": [tool_call]}
+    )
+    return httpx.Response(
+        200,
+        json={
+            "id": f"chatcmpl-{round_number}",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "served-model",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop" if is_last else "tool_calls"}],
+            "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1], "total_tokens": sum(usage)},
+        },
+    )
+
+
+def _responses_round(round_number: int, is_last: bool, usage: tuple[int, int]) -> httpx.Response:
+    answer: Final = {
+        "type": "message",
+        "id": f"msg_{round_number}",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "done", "annotations": []}],
+    }
+    code_call: Final = {
+        "type": "function_call",
+        "id": f"fc_{round_number}",
+        "call_id": f"call_{round_number}",
+        "name": LITELLM_CODE_EXECUTION_TOOL_NAME,
+        "arguments": _code_arguments(round_number),
+        "status": "completed",
+    }
+    return httpx.Response(
+        200,
+        json={
+            "id": f"resp_{round_number}",
+            "object": "response",
+            "created_at": 1,
+            "model": "served-model",
+            "status": "completed",
+            "output": [answer if is_last else code_call],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "usage": {"input_tokens": usage[0], "output_tokens": usage[1], "total_tokens": sum(usage)},
+        },
+    )
+
+
+def _provider_replies(
+    reply: Callable[[int, bool, tuple[int, int]], httpx.Response], rounds: Sequence[tuple[int, int]]
+) -> list[httpx.Response]:
+    return [reply(number, number == len(rounds) - 1, usage) for number, usage in enumerate(rounds)]
+
+
+def _output_item_type(item: object) -> object:
+    return item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+
+
+class _SuccessLogRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[tuple[object, StandardLoggingPayload], ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.logged = (*self.logged, (kwargs.get("litellm_call_id"), kwargs["standard_logging_object"]))
+
+    async def success_logs_of(self, litellm_call_id: str) -> tuple[StandardLoggingPayload, ...]:
+        await drain_logging_tasks(timeout=math.inf)
+        await GLOBAL_LOGGING_WORKER.flush()
+        return tuple(payload for logged_call_id, payload in self.logged if logged_call_id == litellm_call_id)
+
+
+def _intercepting_with_recorder(monkeypatch: pytest.MonkeyPatch) -> _SuccessLogRecorder:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SuccessLogRecorder()
+    monkeypatch.setattr(
+        litellm, "callbacks", [CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox()), recorder]
+    )
+    return recorder
+
+
+_ROUNDS_SERVED: Final = pytest.mark.parametrize(
+    "rounds", [_ROUND_USAGES[:2], _ROUND_USAGES], ids=["one_follow_up", "nested_follow_ups"]
+)
+
+
+@pytest.mark.asyncio
+@_ROUNDS_SERVED
+@pytest.mark.parametrize("metadata", [{"k": "v"}, None], ids=["with_metadata", "without_metadata"])
+async def test_a_chat_completion_logs_every_model_call_of_the_code_interpreter_loop_once(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    rounds: Sequence[tuple[int, int]],
+    metadata: Mapping[str, str] | None,
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/chat/completions").mock(
+        side_effect=_provider_replies(_chat_round, rounds)
+    )
+    litellm_call_id: Final = f"ci-chat-{len(rounds)}-{metadata is not None}"
+
+    response: Final = await litellm.acompletion(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        messages=[{"role": "user", "content": "compute"}],
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        litellm_call_id=litellm_call_id,
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+        num_retries=0,
+        max_retries=0,
+        **({} if metadata is None else {"metadata": dict(metadata)}),
+    )
+
+    assert provider.call_count == len(rounds)
+    assert response.choices[0].message.content == "done"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == _usage_of_every_round(rounds)
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+    assert response._hidden_params["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_chat_completion_reports_and_logs_every_model_call_of_the_code_interpreter_loop_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    rounds: Final = _ROUND_USAGES[:2]
+    respx_mock.post(f"{_VLLM_API_BASE}/chat/completions").mock(side_effect=_provider_replies(_chat_round, rounds))
+
+    stream: Final = await litellm.acompletion(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        messages=[{"role": "user", "content": "compute"}],
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        stream=True,
+        stream_options={"include_usage": True},
+        litellm_call_id="ci-chat-stream",
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+        num_retries=0,
+        max_retries=0,
+    )
+    chunks: Final = [chunk async for chunk in stream]
+
+    usage: Final = next(chunk.usage for chunk in reversed(chunks) if getattr(chunk, "usage", None))
+    assert (usage.prompt_tokens, usage.completion_tokens) == _usage_of_every_round(rounds)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "done"
+    (logged,) = await recorder.success_logs_of("ci-chat-stream")
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+@_ROUNDS_SERVED
+async def test_a_native_responses_request_logs_every_model_call_of_the_code_interpreter_loop_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rounds: Sequence[tuple[int, int]]
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
+        side_effect=_provider_replies(_responses_round, rounds)
+    )
+    litellm_call_id: Final = f"ci-responses-{len(rounds)}"
+
+    response: Final = await litellm.aresponses(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        litellm_call_id=litellm_call_id,
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+    )
+
+    assert provider.call_count == len(rounds)
+    output_types: Final = [_output_item_type(item) for item in response.output]
+    assert output_types.count("code_interpreter_call") == len(rounds) - 1
+    assert output_types[-1] == "message"
+    assert (response.usage.input_tokens, response.usage.output_tokens) == _usage_of_every_round(rounds)
+    assert response.usage.cost == pytest.approx(_price_of_every_round(rounds))
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rounds",
+    [((150_000, 10),), ((150_000, 10), (150_000, 10))],
+    ids=["no_code_run", "rounds_under_the_long_context_tier"],
+)
+async def test_a_streamed_native_responses_request_prices_each_model_call_of_the_code_interpreter_loop_at_its_own_tier(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rounds: Sequence[tuple[int, int]]
+):
+    litellm.register_model(
+        {
+            "hosted_vllm/tiered-model": {
+                "litellm_provider": "hosted_vllm",
+                "mode": "chat",
+                "input_cost_per_token": _INPUT_COST_PER_TOKEN,
+                "input_cost_per_token_above_200k_tokens": _INPUT_COST_PER_TOKEN * 10,
+                "output_cost_per_token": _OUTPUT_COST_PER_TOKEN,
+            }
+        }
+    )
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(side_effect=_provider_replies(_responses_round, rounds))
+    litellm_call_id: Final = f"ci-responses-stream-{len(rounds)}"
+
+    stream: Final = await litellm.aresponses(
+        model="hosted_vllm/tiered-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        stream=True,
+        litellm_call_id=litellm_call_id,
+    )
+    events: Final = [event async for event in stream]
+
+    completed: Final = next(event for event in events if getattr(event, "type", None) == "response.completed")
+    usage: Final = completed.response.usage
+    assert (usage.input_tokens, usage.output_tokens) == _usage_of_every_round(rounds)
+    assert usage.cost == pytest.approx(_price_of_every_round(rounds))
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+async def test_a_replay_of_every_round_whose_terminal_response_has_no_usage_is_handed_back_unbilled(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    _intercepting_with_recorder(monkeypatch)
+    respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
+        side_effect=_provider_replies(_responses_round, _ROUND_USAGES[:2])
+    )
+    billed: Final = await litellm.aresponses(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+    )
+    logging_obj: Final = Logging(
+        model="served-model",
+        messages=[{"role": "user", "content": "compute"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="ci-replay",
+        function_id="ci-replay",
+    )
+    reply: Final = _responses_round(1, True, (0, 0)).json()
+    reply_without_usage: Final = {key: value for key, value in reply.items() if key != "usage"}
+    replay: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=reply_without_usage),
+        model="served-model",
+        responses_api_provider_config=litellm.HostedVLLMResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="hosted_vllm",
+    )
+
+    assert replay_billed_for_every_round(replay, billed, logging_obj) is replay
+    terminal: Final = replay.completed_response.response
+    assert terminal.usage is None
+    assert "response_cost" not in terminal.hidden_params
+    assert logging_obj.cost_breakdown is None

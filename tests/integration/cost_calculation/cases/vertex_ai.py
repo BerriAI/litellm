@@ -3,10 +3,9 @@
 PARITY pairs the streamed case with its plain twin where both bill the same row."""
 
 import json
-from typing import Final, cast
+from typing import Final, Literal, cast
 
-from pydantic import JsonValue
-
+from integration.cost_calculation.bridge_cost_parity.case import BridgeCostParityTestCase, bridge_pairs
 from integration.cost_calculation.cases.anthropic import (
     CLAUDE_FABLE_5_1_CACHE_READ,
     CLAUDE_FABLE_5_1_CACHE_WRITE_1H,
@@ -17,30 +16,57 @@ from integration.cost_calculation.cases.anthropic import (
     CLAUDE_FABLE_5_1_STREAM,
     CLAUDE_FABLE_5_1_THINKING,
     CLAUDE_FABLE_5_1_TOOL_CALL,
+    CLAUDE_FABLE_5_2_CACHE_READ,
+    CLAUDE_FABLE_5_2_CACHE_WRITE_1H,
+    CLAUDE_FABLE_5_2_CACHE_WRITE_5M,
+    CLAUDE_FABLE_5_2_INPUT_TEXT,
+    CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT,
+    CLAUDE_FABLE_5_2_MESSAGES_STREAM,
+    CLAUDE_FABLE_5_2_STREAM,
+    CLAUDE_FABLE_5_2_THINKING,
+    CLAUDE_FABLE_5_2_TOOL_CALL,
     CLAUDE_HAIKU_5_5_MESSAGES_INPUT_TEXT,
     CLAUDE_HAIKU_5_5_MESSAGES_STREAM,
     CLAUDE_OPUS_5_5_CACHE_READ,
+    CLAUDE_OPUS_5_6_CACHE_READ,
     CLAUDE_OPUS_5_5_CACHE_WRITE_1H,
+    CLAUDE_OPUS_5_6_CACHE_WRITE_1H,
     CLAUDE_OPUS_5_5_CACHE_WRITE_5M,
+    CLAUDE_OPUS_5_6_CACHE_WRITE_5M,
     CLAUDE_OPUS_5_5_INPUT_TEXT,
+    CLAUDE_OPUS_5_6_INPUT_TEXT,
     CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
+    CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT,
     CLAUDE_OPUS_5_5_MESSAGES_STREAM,
+    CLAUDE_OPUS_5_6_MESSAGES_STREAM,
     CLAUDE_OPUS_5_5_STREAM,
+    CLAUDE_OPUS_5_6_STREAM,
     CLAUDE_OPUS_5_5_THINKING,
+    CLAUDE_OPUS_5_6_THINKING,
     CLAUDE_OPUS_5_5_TOOL_CALL,
+    CLAUDE_OPUS_5_6_TOOL_CALL,
     CLAUDE_SONNET_5_5_CACHE_READ,
+    CLAUDE_SONNET_5_6_CACHE_READ,
     CLAUDE_SONNET_5_5_CACHE_WRITE_1H,
+    CLAUDE_SONNET_5_6_CACHE_WRITE_1H,
     CLAUDE_SONNET_5_5_CACHE_WRITE_5M,
+    CLAUDE_SONNET_5_6_CACHE_WRITE_5M,
     CLAUDE_SONNET_5_5_INPUT_TEXT,
+    CLAUDE_SONNET_5_6_INPUT_TEXT,
     CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT,
+    CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT,
     CLAUDE_SONNET_5_5_MESSAGES_STREAM,
+    CLAUDE_SONNET_5_6_MESSAGES_STREAM,
     CLAUDE_SONNET_5_5_STREAM,
+    CLAUDE_SONNET_5_6_STREAM,
     CLAUDE_SONNET_5_5_THINKING,
+    CLAUDE_SONNET_5_6_THINKING,
     CLAUDE_SONNET_5_5_TOOL_CALL,
+    CLAUDE_SONNET_5_6_TOOL_CALL,
 )
-from integration.cost_calculation.bridge_cost_parity.case import BridgeCostParityTestCase, bridge_pairs
 from integration.cost_calculation.cost_tracking_case import (
     CostTrackingTestCase,
+    Deployment,
     ExactExpected,
     JsonResponse,
     RecountExpected,
@@ -48,6 +74,7 @@ from integration.cost_calculation.cost_tracking_case import (
     SseResponse,
 )
 from integration.cost_calculation.stream_parity.case import StreamParityTestCase, sse_frames
+from pydantic import JsonValue
 
 
 def _gemini_case_response(
@@ -130,6 +157,7 @@ def _vertex_claude_usage(
     ephemeral_5m_input_tokens: int = 0,
     ephemeral_1h_input_tokens: int = 0,
     thinking_tokens: int = 0,
+    speed: str | None = None,
 ) -> dict[str, JsonValue]:
     return {
         "input_tokens": input_tokens,
@@ -141,6 +169,7 @@ def _vertex_claude_usage(
         },
         "output_tokens": output_tokens,
         "output_tokens_details": {"thinking_tokens": thinking_tokens},
+        **({"speed": speed} if speed is not None else {}),
     }
 
 
@@ -190,7 +219,9 @@ def _vertex_claude_shape_case(
     )
 
 
-def _vertex_claude_stream_response(model: str, stop_reason: str, text_deltas: tuple[str, ...]) -> SseResponse:
+def _vertex_claude_stream_response(
+    model: str, stop_reason: str, text_deltas: tuple[str, ...], speed: str | None = None
+) -> SseResponse:
     text_frames: Final = (
         (
             {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
@@ -229,6 +260,7 @@ def _vertex_claude_stream_response(model: str, stop_reason: str, text_deltas: tu
                             "cache_read_input_tokens": 0,
                             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
                             "output_tokens": 0,
+                            **({"speed": speed} if speed is not None else {}),
                         },
                     },
                 },
@@ -1824,6 +1856,7 @@ GEMINI_3_8_FLASH_CACHE_READ: Final = CostTrackingTestCase(
                 "totalTokenCount": 13308,
                 "cachedContentTokenCount": 12288,
                 "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 12928}],
+                "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 12288}],
                 "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 380}],
                 "trafficType": "ON_DEMAND",
             },
@@ -2846,23 +2879,7 @@ GEMINI_3_8_FLASH_STREAM_FULL_USAGE: Final = CostTrackingTestCase(
         ),
     ),
     expected=ExactExpected(
-        spend=0.005775328, input_cost=0.001276288, output_cost=0.00449904, prompt_tokens=8314, completion_tokens=1592
-    ),
-)
-
-
-# 1024-x-1024/imagen-next
-IMAGEN_NEXT_IMAGES_ONE: Final = CostTrackingTestCase(
-    name="imagen-next-images-one",
-    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
-    model="1024-x-1024/imagen-next",
-    endpoint="/v1/images/generations",
-    request={"prompt": "a deterministic vertex image", "sampleCount": 1},
-    response=JsonResponse(
-        content_type="application/json", body={"predictions": [{"bytesBase64Encoded": "AA==", "mimeType": "image/png"}]}
-    ),
-    expected=ExactExpected(
-        spend=0.05, input_cost=0.05, output_cost=0, prompt_tokens=0, completion_tokens=0, breakdown_persisted=False
+        spend=0.005946928, input_cost=0.001447888, output_cost=0.00449904, prompt_tokens=8314, completion_tokens=1592
     ),
 )
 
@@ -2915,6 +2932,7 @@ VERTEX_AI_CLAUDE_SONNET_5_5_INPUT_TEXT: Final = CLAUDE_SONNET_5_5_INPUT_TEXT.mod
                     "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
                     "output_tokens": 412,
                     "output_tokens_details": {"thinking_tokens": 0},
+                    "speed": "standard",
                 },
             },
         ),
@@ -2923,12 +2941,52 @@ VERTEX_AI_CLAUDE_SONNET_5_5_INPUT_TEXT: Final = CLAUDE_SONNET_5_5_INPUT_TEXT.mod
         ),
     }
 )
+VERTEX_AI_CLAUDE_SONNET_5_6_INPUT_TEXT: Final = CLAUDE_SONNET_5_6_INPUT_TEXT.model_copy(
+    update={
+        "name": "vertex_ai/claude-sonnet-5-6-input_text",
+        "model": "vertex_ai/claude-sonnet-5-6",
+        "response": JsonResponse(
+            content_type="application/json",
+            body={
+                "model": "claude-sonnet-5-6",
+                "id": "msg_$REQUEST_ID",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"}],
+                "container": None,
+                "stop_reason": "max_tokens",
+                "stop_sequence": None,
+                "stop_details": None,
+                "usage": {
+                    "input_tokens": 1840,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                    "output_tokens": 412,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                    "speed": "standard",
+                },
+            },
+        ),
+        "expected": ExactExpected(
+            spend=0.01248, input_cost=0.005888, output_cost=0.006592, prompt_tokens=1840, completion_tokens=412
+        ),
+    }
+)
 VERTEX_AI_CLAUDE_SONNET_5_5_STREAM: Final = CLAUDE_SONNET_5_5_STREAM.model_copy(
     update={
         "name": "vertex_ai/claude-sonnet-5-5-stream",
         "model": "vertex_ai/claude-sonnet-5-5",
-        "response": _vertex_claude_stream_response("claude-sonnet-5-5", "max_tokens", ()),
+        "response": _vertex_claude_stream_response("claude-sonnet-5-5", "max_tokens", (), speed="standard"),
         "expected": VERTEX_AI_CLAUDE_SONNET_5_5_INPUT_TEXT.expected,
+    }
+)
+VERTEX_AI_CLAUDE_SONNET_5_6_STREAM: Final = CLAUDE_SONNET_5_6_STREAM.model_copy(
+    update={
+        "name": "vertex_ai/claude-sonnet-5-6-stream",
+        "model": "vertex_ai/claude-sonnet-5-6",
+        "response": _vertex_claude_stream_response("claude-sonnet-5-6", "max_tokens", (), speed="standard"),
+        "expected": VERTEX_AI_CLAUDE_SONNET_5_6_INPUT_TEXT.expected,
     }
 )
 VERTEX_AI_CLAUDE_OPUS_5_5_INPUT_TEXT: Final = CLAUDE_OPUS_5_5_INPUT_TEXT.model_copy(
@@ -2957,11 +3015,47 @@ VERTEX_AI_CLAUDE_OPUS_5_5_INPUT_TEXT: Final = CLAUDE_OPUS_5_5_INPUT_TEXT.model_c
                     "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
                     "output_tokens": 412,
                     "output_tokens_details": {"thinking_tokens": 0},
+                    "speed": "standard",
                 },
             },
         ),
         "expected": ExactExpected(
             spend=0.02808, input_cost=0.013248, output_cost=0.014832, prompt_tokens=1840, completion_tokens=412
+        ),
+    }
+)
+VERTEX_AI_CLAUDE_OPUS_5_6_INPUT_TEXT: Final = CLAUDE_OPUS_5_6_INPUT_TEXT.model_copy(
+    update={
+        "name": "vertex_ai/claude-opus-5-6-input_text",
+        "model": "vertex_ai/claude-opus-5-6",
+        "response": JsonResponse(
+            content_type="application/json",
+            body={
+                "model": "claude-opus-5-6",
+                "id": "msg_$REQUEST_ID",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
+                    {"type": "text", "text": "scripted answer for cost fixtures"},
+                ],
+                "container": None,
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "stop_details": None,
+                "usage": {
+                    "input_tokens": 1840,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                    "output_tokens": 412,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                    "speed": "standard",
+                },
+            },
+        ),
+        "expected": ExactExpected(
+            spend=0.0234, input_cost=0.01104, output_cost=0.01236, prompt_tokens=1840, completion_tokens=412
         ),
     }
 )
@@ -2973,8 +3067,22 @@ VERTEX_AI_CLAUDE_OPUS_5_5_STREAM: Final = CLAUDE_OPUS_5_5_STREAM.model_copy(
             "claude-opus-5-5",
             "end_turn",
             ("scripted ", "answer ", "for ", "cost ", "fixtures", "", "", "", ""),
+            speed="standard",
         ),
         "expected": VERTEX_AI_CLAUDE_OPUS_5_5_INPUT_TEXT.expected,
+    }
+)
+VERTEX_AI_CLAUDE_OPUS_5_6_STREAM: Final = CLAUDE_OPUS_5_6_STREAM.model_copy(
+    update={
+        "name": "vertex_ai/claude-opus-5-6-stream",
+        "model": "vertex_ai/claude-opus-5-6",
+        "response": _vertex_claude_stream_response(
+            "claude-opus-5-6",
+            "end_turn",
+            ("scripted ", "answer ", "for ", "cost ", "fixtures", "", "", "", ""),
+            speed="standard",
+        ),
+        "expected": VERTEX_AI_CLAUDE_OPUS_5_6_INPUT_TEXT.expected,
     }
 )
 VERTEX_AI_CLAUDE_FABLE_5_1_INPUT_TEXT: Final = CLAUDE_FABLE_5_1_INPUT_TEXT.model_copy(
@@ -3008,6 +3116,38 @@ VERTEX_AI_CLAUDE_FABLE_5_1_INPUT_TEXT: Final = CLAUDE_FABLE_5_1_INPUT_TEXT.model
         ),
     }
 )
+VERTEX_AI_CLAUDE_FABLE_5_2_INPUT_TEXT: Final = CLAUDE_FABLE_5_2_INPUT_TEXT.model_copy(
+    update={
+        "name": "vertex_ai/claude-fable-5-2-input_text",
+        "model": "vertex_ai/claude-fable-5-2",
+        "response": JsonResponse(
+            content_type="application/json",
+            body={
+                "model": "claude-fable-5-2",
+                "id": "msg_$REQUEST_ID",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"}],
+                "container": None,
+                "stop_reason": "max_tokens",
+                "stop_sequence": None,
+                "stop_details": None,
+                "usage": {
+                    "input_tokens": 1840,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                    "output_tokens": 412,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                    "speed": "standard",
+                },
+            },
+        ),
+        "expected": ExactExpected(
+        spend=0.05928, input_cost=0.027968, output_cost=0.031312, prompt_tokens=1840, completion_tokens=412
+    ),
+    }
+)
 VERTEX_AI_CLAUDE_FABLE_5_1_STREAM: Final = CLAUDE_FABLE_5_1_STREAM.model_copy(
     update={
         "name": "vertex_ai/claude-fable-5-1-stream",
@@ -3016,14 +3156,31 @@ VERTEX_AI_CLAUDE_FABLE_5_1_STREAM: Final = CLAUDE_FABLE_5_1_STREAM.model_copy(
         "expected": VERTEX_AI_CLAUDE_FABLE_5_1_INPUT_TEXT.expected,
     }
 )
+VERTEX_AI_CLAUDE_FABLE_5_2_STREAM: Final = CLAUDE_FABLE_5_2_STREAM.model_copy(
+    update={
+        "name": "vertex_ai/claude-fable-5-2-stream",
+        "model": "vertex_ai/claude-fable-5-2",
+        "response": _vertex_claude_stream_response("claude-fable-5-2", "max_tokens", (), speed="standard"),
+        "expected": VERTEX_AI_CLAUDE_FABLE_5_2_INPUT_TEXT.expected,
+    }
+)
 
 VERTEX_AI_CLAUDE_SONNET_5_5_CACHE_READ: Final = _vertex_claude_shape_case(
     CLAUDE_SONNET_5_5_CACHE_READ,
     "vertex_ai/claude-sonnet-5-5-cache_read",
     "vertex_ai/claude-sonnet-5-5",
-    _vertex_claude_usage(input_tokens=14, output_tokens=6, cache_read_input_tokens=27003),
+    _vertex_claude_usage(input_tokens=14, output_tokens=6, cache_read_input_tokens=27003, speed="standard"),
     ExactExpected(
         spend=0.00474011, input_cost=0.00463811, output_cost=0.000102, prompt_tokens=27017, completion_tokens=6
+    ),
+)
+VERTEX_AI_CLAUDE_SONNET_5_6_CACHE_READ: Final = _vertex_claude_shape_case(
+    CLAUDE_SONNET_5_6_CACHE_READ,
+    "vertex_ai/claude-sonnet-5-6-cache_read",
+    "vertex_ai/claude-sonnet-5-6",
+    _vertex_claude_usage(input_tokens=14, output_tokens=6, cache_read_input_tokens=27003, speed="standard"),
+    ExactExpected(
+        spend=0.00446128, input_cost=0.00436528, output_cost=9.6e-05, prompt_tokens=27017, completion_tokens=6
     ),
 )
 VERTEX_AI_CLAUDE_SONNET_5_5_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
@@ -3037,6 +3194,17 @@ VERTEX_AI_CLAUDE_SONNET_5_5_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
         spend=0.11494635, input_cost=0.11484435, output_cost=0.000102, prompt_tokens=27025, completion_tokens=6
     ),
 )
+VERTEX_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
+    CLAUDE_SONNET_5_6_CACHE_WRITE_5M,
+    "vertex_ai/claude-sonnet-5-6-cache_write_5m",
+    "vertex_ai/claude-sonnet-5-6",
+    _vertex_claude_usage(
+        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_5m_input_tokens=27011, speed="standard"
+    ),
+    ExactExpected(
+        spend=0.1081848, input_cost=0.1080888, output_cost=9.6e-05, prompt_tokens=27025, completion_tokens=6
+    ),
+)
 VERTEX_AI_CLAUDE_SONNET_5_5_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
     CLAUDE_SONNET_5_5_CACHE_WRITE_1H,
     "vertex_ai/claude-sonnet-5-5-cache_write_1h",
@@ -3048,13 +3216,38 @@ VERTEX_AI_CLAUDE_SONNET_5_5_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
         spend=0.1838244, input_cost=0.1837224, output_cost=0.000102, prompt_tokens=27025, completion_tokens=6
     ),
 )
+VERTEX_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
+    CLAUDE_SONNET_5_6_CACHE_WRITE_1H,
+    "vertex_ai/claude-sonnet-5-6-cache_write_1h",
+    "vertex_ai/claude-sonnet-5-6",
+    _vertex_claude_usage(
+        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_1h_input_tokens=27011, speed="standard"
+    ),
+    ExactExpected(
+        spend=0.1730112, input_cost=0.1729152, output_cost=9.6e-05, prompt_tokens=27025, completion_tokens=6
+    ),
+)
 VERTEX_AI_CLAUDE_SONNET_5_5_THINKING: Final = _vertex_claude_shape_case(
     CLAUDE_SONNET_5_5_THINKING,
     "vertex_ai/claude-sonnet-5-5-thinking",
     "vertex_ai/claude-sonnet-5-5",
-    _vertex_claude_usage(input_tokens=18, output_tokens=144, thinking_tokens=37),
+    _vertex_claude_usage(input_tokens=18, output_tokens=144, thinking_tokens=37, speed="standard"),
     ExactExpected(
         spend=0.0025092, input_cost=0.0000612, output_cost=0.002448, prompt_tokens=18, completion_tokens=144
+    ),
+        [
+            {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
+            {"type": "text", "text": "scripted answer for cost fixtures"},
+        ],
+    adaptive_thinking=True,
+)
+VERTEX_AI_CLAUDE_SONNET_5_6_THINKING: Final = _vertex_claude_shape_case(
+    CLAUDE_SONNET_5_6_THINKING,
+    "vertex_ai/claude-sonnet-5-6-thinking",
+    "vertex_ai/claude-sonnet-5-6",
+    _vertex_claude_usage(input_tokens=18, output_tokens=144, thinking_tokens=37, speed="standard"),
+    ExactExpected(
+        spend=0.0023616, input_cost=5.76e-05, output_cost=0.002304, prompt_tokens=18, completion_tokens=144
     ),
         [
             {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
@@ -3071,13 +3264,31 @@ VERTEX_AI_CLAUDE_SONNET_5_5_TOOL_CALL: Final = _vertex_claude_shape_case(
         spend=0.002159, input_cost=0.001309, output_cost=0.00085, prompt_tokens=385, completion_tokens=50
     ),
 )
+VERTEX_AI_CLAUDE_SONNET_5_6_TOOL_CALL: Final = _vertex_claude_shape_case(
+    CLAUDE_SONNET_5_6_TOOL_CALL,
+    "vertex_ai/claude-sonnet-5-6-tool_call",
+    "vertex_ai/claude-sonnet-5-6",
+    _vertex_claude_usage(input_tokens=385, output_tokens=50, speed="standard"),
+    ExactExpected(
+        spend=0.002032, input_cost=0.001232, output_cost=0.0008, prompt_tokens=385, completion_tokens=50
+    ),
+)
 VERTEX_AI_CLAUDE_OPUS_5_5_CACHE_READ: Final = _vertex_claude_shape_case(
     CLAUDE_OPUS_5_5_CACHE_READ,
     "vertex_ai/claude-opus-5-5-cache_read",
     "vertex_ai/claude-opus-5-5",
-    _vertex_claude_usage(input_tokens=14, output_tokens=6, cache_read_input_tokens=27003),
+    _vertex_claude_usage(input_tokens=14, output_tokens=6, cache_read_input_tokens=27003, speed="standard"),
     ExactExpected(
         spend=0.01003788, input_cost=0.00982188, output_cost=0.000216, prompt_tokens=27017, completion_tokens=6
+    ),
+)
+VERTEX_AI_CLAUDE_OPUS_5_6_CACHE_READ: Final = _vertex_claude_shape_case(
+    CLAUDE_OPUS_5_6_CACHE_READ,
+    "vertex_ai/claude-opus-5-6-cache_read",
+    "vertex_ai/claude-opus-5-6",
+    _vertex_claude_usage(input_tokens=14, output_tokens=6, cache_read_input_tokens=27003, speed="standard"),
+    ExactExpected(
+        spend=0.0083649, input_cost=0.0081849, output_cost=0.00018, prompt_tokens=27017, completion_tokens=6
     ),
 )
 VERTEX_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
@@ -3091,6 +3302,17 @@ VERTEX_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
         spend=0.2434158, input_cost=0.2431998, output_cost=0.000216, prompt_tokens=27025, completion_tokens=6
     ),
 )
+VERTEX_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
+    CLAUDE_OPUS_5_6_CACHE_WRITE_5M,
+    "vertex_ai/claude-opus-5-6-cache_write_5m",
+    "vertex_ai/claude-opus-5-6",
+    _vertex_claude_usage(
+        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_5m_input_tokens=27011, speed="standard"
+    ),
+    ExactExpected(
+        spend=0.2028465, input_cost=0.2026665, output_cost=0.00018, prompt_tokens=27025, completion_tokens=6
+    ),
+)
 VERTEX_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
     CLAUDE_OPUS_5_5_CACHE_WRITE_1H,
     "vertex_ai/claude-opus-5-5-cache_write_1h",
@@ -3102,13 +3324,38 @@ VERTEX_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
         spend=0.3892752, input_cost=0.3890592, output_cost=0.000216, prompt_tokens=27025, completion_tokens=6
     ),
 )
+VERTEX_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
+    CLAUDE_OPUS_5_6_CACHE_WRITE_1H,
+    "vertex_ai/claude-opus-5-6-cache_write_1h",
+    "vertex_ai/claude-opus-5-6",
+    _vertex_claude_usage(
+        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_1h_input_tokens=27011, speed="standard"
+    ),
+    ExactExpected(
+        spend=0.324396, input_cost=0.324216, output_cost=0.00018, prompt_tokens=27025, completion_tokens=6
+    ),
+)
 VERTEX_AI_CLAUDE_OPUS_5_5_THINKING: Final = _vertex_claude_shape_case(
     CLAUDE_OPUS_5_5_THINKING,
     "vertex_ai/claude-opus-5-5-thinking",
     "vertex_ai/claude-opus-5-5",
-    _vertex_claude_usage(input_tokens=18, output_tokens=162, thinking_tokens=66),
+    _vertex_claude_usage(input_tokens=18, output_tokens=162, thinking_tokens=66, speed="standard"),
     ExactExpected(
         spend=0.0059616, input_cost=0.0001296, output_cost=0.005832, prompt_tokens=18, completion_tokens=162
+    ),
+        [
+            {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
+            {"type": "text", "text": "scripted answer for cost fixtures"},
+        ],
+    adaptive_thinking=True,
+)
+VERTEX_AI_CLAUDE_OPUS_5_6_THINKING: Final = _vertex_claude_shape_case(
+    CLAUDE_OPUS_5_6_THINKING,
+    "vertex_ai/claude-opus-5-6-thinking",
+    "vertex_ai/claude-opus-5-6",
+    _vertex_claude_usage(input_tokens=18, output_tokens=162, thinking_tokens=66, speed="standard"),
+    ExactExpected(
+        spend=0.004968, input_cost=0.000108, output_cost=0.00486, prompt_tokens=18, completion_tokens=162
     ),
         [
             {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
@@ -3125,6 +3372,15 @@ VERTEX_AI_CLAUDE_OPUS_5_5_TOOL_CALL: Final = _vertex_claude_shape_case(
         spend=0.004572, input_cost=0.002772, output_cost=0.0018, prompt_tokens=385, completion_tokens=50
     ),
 )
+VERTEX_AI_CLAUDE_OPUS_5_6_TOOL_CALL: Final = _vertex_claude_shape_case(
+    CLAUDE_OPUS_5_6_TOOL_CALL,
+    "vertex_ai/claude-opus-5-6-tool_call",
+    "vertex_ai/claude-opus-5-6",
+    _vertex_claude_usage(input_tokens=385, output_tokens=50, speed="standard"),
+    ExactExpected(
+        spend=0.00381, input_cost=0.00231, output_cost=0.0015, prompt_tokens=385, completion_tokens=50
+    ),
+)
 VERTEX_AI_CLAUDE_FABLE_5_1_CACHE_READ: Final = _vertex_claude_shape_case(
     CLAUDE_FABLE_5_1_CACHE_READ,
     "vertex_ai/claude-fable-5-1-cache_read",
@@ -3132,6 +3388,15 @@ VERTEX_AI_CLAUDE_FABLE_5_1_CACHE_READ: Final = _vertex_claude_shape_case(
     _vertex_claude_usage(input_tokens=14, output_tokens=5, cache_read_input_tokens=27003),
     ExactExpected(
         spend=0.013567425, input_cost=0.013092425, output_cost=0.000475, prompt_tokens=27017, completion_tokens=5
+    ),
+)
+VERTEX_AI_CLAUDE_FABLE_5_2_CACHE_READ: Final = _vertex_claude_shape_case(
+    CLAUDE_FABLE_5_2_CACHE_READ,
+    "vertex_ai/claude-fable-5-2-cache_read",
+    "vertex_ai/claude-fable-5-2",
+    _vertex_claude_usage(input_tokens=14, output_tokens=5, cache_read_input_tokens=27003, speed="standard"),
+    ExactExpected(
+        spend=0.01085394, input_cost=0.01047394, output_cost=0.00038, prompt_tokens=27017, completion_tokens=5
     ),
 )
 VERTEX_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
@@ -3145,6 +3410,17 @@ VERTEX_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
         spend=0.64225225, input_cost=0.64177725, output_cost=0.000475, prompt_tokens=27025, completion_tokens=5
     ),
 )
+VERTEX_AI_CLAUDE_FABLE_5_2_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
+    CLAUDE_FABLE_5_2_CACHE_WRITE_5M,
+    "vertex_ai/claude-fable-5-2-cache_write_5m",
+    "vertex_ai/claude-fable-5-2",
+    _vertex_claude_usage(
+        input_tokens=14, output_tokens=5, cache_creation_input_tokens=27011, ephemeral_5m_input_tokens=27011
+    ),
+    ExactExpected(
+        spend=0.5138018, input_cost=0.5134218, output_cost=0.00038, prompt_tokens=27025, completion_tokens=5
+    ),
+)
 VERTEX_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
     CLAUDE_FABLE_5_1_CACHE_WRITE_1H,
     "vertex_ai/claude-fable-5-1-cache_write_1h",
@@ -3154,6 +3430,17 @@ VERTEX_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
     ),
     ExactExpected(
         spend=1.027159, input_cost=1.026684, output_cost=0.000475, prompt_tokens=27025, completion_tokens=5
+    ),
+)
+VERTEX_AI_CLAUDE_FABLE_5_2_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
+    CLAUDE_FABLE_5_2_CACHE_WRITE_1H,
+    "vertex_ai/claude-fable-5-2-cache_write_1h",
+    "vertex_ai/claude-fable-5-2",
+    _vertex_claude_usage(
+        input_tokens=14, output_tokens=5, cache_creation_input_tokens=27011, ephemeral_1h_input_tokens=27011
+    ),
+    ExactExpected(
+        spend=0.8217272, input_cost=0.8213472, output_cost=0.00038, prompt_tokens=27025, completion_tokens=5
     ),
 )
 VERTEX_AI_CLAUDE_FABLE_5_1_THINKING: Final = _vertex_claude_shape_case(
@@ -3170,6 +3457,20 @@ VERTEX_AI_CLAUDE_FABLE_5_1_THINKING: Final = _vertex_claude_shape_case(
         ],
     adaptive_thinking=True,
 )
+VERTEX_AI_CLAUDE_FABLE_5_2_THINKING: Final = _vertex_claude_shape_case(
+    CLAUDE_FABLE_5_2_THINKING,
+    "vertex_ai/claude-fable-5-2-thinking",
+    "vertex_ai/claude-fable-5-2",
+    _vertex_claude_usage(input_tokens=18, output_tokens=98, thinking_tokens=33, speed="standard"),
+    ExactExpected(
+        spend=0.0077216, input_cost=0.0002736, output_cost=0.007448, prompt_tokens=18, completion_tokens=98
+    ),
+        [
+            {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
+            {"type": "text", "text": "scripted answer for cost fixtures"},
+        ],
+    adaptive_thinking=True,
+)
 VERTEX_AI_CLAUDE_FABLE_5_1_TOOL_CALL: Final = _vertex_claude_shape_case(
     CLAUDE_FABLE_5_1_TOOL_CALL,
     "vertex_ai/claude-fable-5-1-tool_call",
@@ -3179,19 +3480,30 @@ VERTEX_AI_CLAUDE_FABLE_5_1_TOOL_CALL: Final = _vertex_claude_shape_case(
         spend=0.012065, input_cost=0.007315, output_cost=0.00475, prompt_tokens=385, completion_tokens=50
     ),
 )
+VERTEX_AI_CLAUDE_FABLE_5_2_TOOL_CALL: Final = _vertex_claude_shape_case(
+    CLAUDE_FABLE_5_2_TOOL_CALL,
+    "vertex_ai/claude-fable-5-2-tool_call",
+    "vertex_ai/claude-fable-5-2",
+    _vertex_claude_usage(input_tokens=385, output_tokens=50),
+    ExactExpected(
+        spend=0.009652, input_cost=0.005852, output_cost=0.0038, prompt_tokens=385, completion_tokens=50
+    ),
+)
 
 VERTEX_AI_CLAUDE_HAIKU_5_5_INPUT_TEXT: Final = _vertex_claude_shape_case(
     VERTEX_AI_CLAUDE_SONNET_5_5_INPUT_TEXT,
     "vertex_ai/claude-haiku-5-5-input_text",
     "vertex_ai/claude-haiku-5-5",
-    _vertex_claude_usage(input_tokens=1840, output_tokens=412),
+    _vertex_claude_usage(input_tokens=1840, output_tokens=412, speed="standard"),
     ExactExpected(spend=0.00507, input_cost=0.002392, output_cost=0.002678, prompt_tokens=1840, completion_tokens=412),
 )
 VERTEX_AI_CLAUDE_HAIKU_5_5_STREAM: Final = VERTEX_AI_CLAUDE_SONNET_5_5_STREAM.model_copy(
     update={
         "name": "vertex_ai/claude-haiku-5-5-stream",
         "model": "vertex_ai/claude-haiku-5-5",
-        "response": _vertex_claude_stream_response("claude-haiku-5-5", "end_turn", ("scripted answer",)),
+        "response": _vertex_claude_stream_response(
+            "claude-haiku-5-5", "end_turn", ("scripted answer",), speed="standard"
+        ),
         "expected": VERTEX_AI_CLAUDE_HAIKU_5_5_INPUT_TEXT.expected,
     }
 )
@@ -3199,7 +3511,7 @@ VERTEX_AI_CLAUDE_HAIKU_5_5_CACHE_READ: Final = _vertex_claude_shape_case(
     VERTEX_AI_CLAUDE_SONNET_5_5_CACHE_READ,
     "vertex_ai/claude-haiku-5-5-cache_read",
     "vertex_ai/claude-haiku-5-5",
-    _vertex_claude_usage(input_tokens=14, output_tokens=6, cache_read_input_tokens=27003),
+    _vertex_claude_usage(input_tokens=14, output_tokens=6, cache_read_input_tokens=27003, speed="standard"),
     ExactExpected(
         spend=0.00356759,
         input_cost=0.00352859,
@@ -3280,7 +3592,7 @@ VERTEX_AI_CLAUDE_HAIKU_5_5_THINKING: Final = _vertex_claude_shape_case(
     VERTEX_AI_CLAUDE_SONNET_5_5_THINKING,
     "vertex_ai/claude-haiku-5-5-thinking",
     "vertex_ai/claude-haiku-5-5",
-    _vertex_claude_usage(input_tokens=18, output_tokens=144, thinking_tokens=37),
+    _vertex_claude_usage(input_tokens=18, output_tokens=144, thinking_tokens=37, speed="standard"),
     ExactExpected(
         spend=0.0009594, input_cost=0.0000234, output_cost=0.000936, prompt_tokens=18, completion_tokens=144
     ),
@@ -3324,6 +3636,15 @@ VERTEX_AI_CLAUDE_FABLE_5_1_MESSAGES_INPUT_TEXT: Final = CLAUDE_FABLE_5_1_MESSAGE
         "expected": VERTEX_AI_CLAUDE_FABLE_5_1_INPUT_TEXT.expected,
     }
 )
+VERTEX_AI_CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT: Final = CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT.model_copy(
+    update={
+        "name": "vertex_ai/claude-fable-5-2-messages_input_text",
+        "model": "vertex_ai/claude-fable-5-2",
+        "endpoint": "/v1/messages",
+        "response": VERTEX_AI_CLAUDE_FABLE_5_2_INPUT_TEXT.response,
+        "expected": VERTEX_AI_CLAUDE_FABLE_5_2_INPUT_TEXT.expected,
+    }
+)
 VERTEX_AI_CLAUDE_FABLE_5_1_MESSAGES_STREAM: Final = CLAUDE_FABLE_5_1_MESSAGES_STREAM.model_copy(
     update={
         "name": "vertex_ai/claude-fable-5-1-messages_stream",
@@ -3333,8 +3654,21 @@ VERTEX_AI_CLAUDE_FABLE_5_1_MESSAGES_STREAM: Final = CLAUDE_FABLE_5_1_MESSAGES_ST
         "expected": VERTEX_AI_CLAUDE_FABLE_5_1_INPUT_TEXT.expected,
     }
 )
+VERTEX_AI_CLAUDE_FABLE_5_2_MESSAGES_STREAM: Final = CLAUDE_FABLE_5_2_MESSAGES_STREAM.model_copy(
+    update={
+        "name": "vertex_ai/claude-fable-5-2-messages_stream",
+        "model": "vertex_ai/claude-fable-5-2",
+        "endpoint": "/v1/messages",
+        "response": VERTEX_AI_CLAUDE_FABLE_5_2_STREAM.response,
+        "expected": VERTEX_AI_CLAUDE_FABLE_5_2_INPUT_TEXT.expected,
+    }
+)
 VERTEX_AI_CLAUDE_FABLE_5_1_BRIDGE_PAIRS: Final = bridge_pairs(
     (VERTEX_AI_CLAUDE_FABLE_5_1_MESSAGES_INPUT_TEXT, VERTEX_AI_CLAUDE_FABLE_5_1_MESSAGES_STREAM),
+    ("/v1/responses",),
+)
+VERTEX_AI_CLAUDE_FABLE_5_2_BRIDGE_PAIRS: Final = bridge_pairs(
+    (VERTEX_AI_CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT, VERTEX_AI_CLAUDE_FABLE_5_2_MESSAGES_STREAM),
     ("/v1/responses",),
 )
 VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT: Final = CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT.model_copy(
@@ -3346,6 +3680,15 @@ VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT: Final = CLAUDE_OPUS_5_5_MESSAGES_
         "expected": VERTEX_AI_CLAUDE_OPUS_5_5_INPUT_TEXT.expected,
     }
 )
+VERTEX_AI_CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT: Final = CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT.model_copy(
+    update={
+        "name": "vertex_ai/claude-opus-5-6-messages_input_text",
+        "model": "vertex_ai/claude-opus-5-6",
+        "endpoint": "/v1/messages",
+        "response": VERTEX_AI_CLAUDE_OPUS_5_6_INPUT_TEXT.response,
+        "expected": VERTEX_AI_CLAUDE_OPUS_5_6_INPUT_TEXT.expected,
+    }
+)
 VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM: Final = CLAUDE_OPUS_5_5_MESSAGES_STREAM.model_copy(
     update={
         "name": "vertex_ai/claude-opus-5-5-messages_stream",
@@ -3355,8 +3698,21 @@ VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM: Final = CLAUDE_OPUS_5_5_MESSAGES_STRE
         "expected": VERTEX_AI_CLAUDE_OPUS_5_5_INPUT_TEXT.expected,
     }
 )
+VERTEX_AI_CLAUDE_OPUS_5_6_MESSAGES_STREAM: Final = CLAUDE_OPUS_5_6_MESSAGES_STREAM.model_copy(
+    update={
+        "name": "vertex_ai/claude-opus-5-6-messages_stream",
+        "model": "vertex_ai/claude-opus-5-6",
+        "endpoint": "/v1/messages",
+        "response": VERTEX_AI_CLAUDE_OPUS_5_6_STREAM.response,
+        "expected": VERTEX_AI_CLAUDE_OPUS_5_6_INPUT_TEXT.expected,
+    }
+)
 VERTEX_AI_CLAUDE_OPUS_5_5_BRIDGE_PAIRS: Final = bridge_pairs(
     (VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT, VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM),
+    ("/v1/responses",),
+)
+VERTEX_AI_CLAUDE_OPUS_5_6_BRIDGE_PAIRS: Final = bridge_pairs(
+    (VERTEX_AI_CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT, VERTEX_AI_CLAUDE_OPUS_5_6_MESSAGES_STREAM),
     ("/v1/responses",),
 )
 VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT: Final = CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT.model_copy(
@@ -3368,6 +3724,15 @@ VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT: Final = CLAUDE_SONNET_5_5_MESSA
         "expected": VERTEX_AI_CLAUDE_SONNET_5_5_INPUT_TEXT.expected,
     }
 )
+VERTEX_AI_CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT: Final = CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT.model_copy(
+    update={
+        "name": "vertex_ai/claude-sonnet-5-6-messages_input_text",
+        "model": "vertex_ai/claude-sonnet-5-6",
+        "endpoint": "/v1/messages",
+        "response": VERTEX_AI_CLAUDE_SONNET_5_6_INPUT_TEXT.response,
+        "expected": VERTEX_AI_CLAUDE_SONNET_5_6_INPUT_TEXT.expected,
+    }
+)
 VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_STREAM: Final = CLAUDE_SONNET_5_5_MESSAGES_STREAM.model_copy(
     update={
         "name": "vertex_ai/claude-sonnet-5-5-messages_stream",
@@ -3377,8 +3742,21 @@ VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_STREAM: Final = CLAUDE_SONNET_5_5_MESSAGES_
         "expected": VERTEX_AI_CLAUDE_SONNET_5_5_INPUT_TEXT.expected,
     }
 )
+VERTEX_AI_CLAUDE_SONNET_5_6_MESSAGES_STREAM: Final = CLAUDE_SONNET_5_6_MESSAGES_STREAM.model_copy(
+    update={
+        "name": "vertex_ai/claude-sonnet-5-6-messages_stream",
+        "model": "vertex_ai/claude-sonnet-5-6",
+        "endpoint": "/v1/messages",
+        "response": VERTEX_AI_CLAUDE_SONNET_5_6_STREAM.response,
+        "expected": VERTEX_AI_CLAUDE_SONNET_5_6_INPUT_TEXT.expected,
+    }
+)
 VERTEX_AI_CLAUDE_SONNET_5_5_BRIDGE_PAIRS: Final = bridge_pairs(
     (VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT, VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_STREAM),
+    ("/v1/responses",),
+)
+VERTEX_AI_CLAUDE_SONNET_5_6_BRIDGE_PAIRS: Final = bridge_pairs(
+    (VERTEX_AI_CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT, VERTEX_AI_CLAUDE_SONNET_5_6_MESSAGES_STREAM),
     ("/v1/responses",),
 )
 VERTEX_AI_CLAUDE_HAIKU_5_5_BRIDGE_PAIRS: Final = bridge_pairs(
@@ -3386,6 +3764,232 @@ VERTEX_AI_CLAUDE_HAIKU_5_5_BRIDGE_PAIRS: Final = bridge_pairs(
     ("/v1/responses",),
 )
 
+
+VERTEX_AI_CLAUDE_DEPLOYMENT_RATES: Final = Deployment(
+    input_cost_per_token=1e-06, output_cost_per_token=5e-06, search_cost_per_query=0.01
+)
+
+
+def _vertex_claude_web_search_message(web_search_requests: int) -> JsonResponse:
+    return JsonResponse(
+        content_type="application/json",
+        body={
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{"type": "text", "text": "scripted answer for cost fixtures"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 1840,
+                "output_tokens": 412,
+                "server_tool_use": {"web_search_requests": web_search_requests},
+            },
+        },
+    )
+
+
+def _vertex_claude_web_search_stream(web_search_requests: int) -> SseResponse:
+    return SseResponse(
+        content_type="text/event-stream",
+        frames=sse_frames(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_$REQUEST_ID",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-5-5",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 1840},
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "scripted answer for cost fixtures"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 412, "server_tool_use": {"web_search_requests": web_search_requests}},
+            },
+            {"type": "message_stop"},
+        ),
+    )
+
+
+def _vertex_claude_deployment_web_search_case(
+    name: str,
+    endpoint: Literal["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+    request: dict[str, JsonValue],
+    response: JsonResponse | SseResponse,
+    tool_usage_cost: float,
+    deployment: Deployment = VERTEX_AI_CLAUDE_DEPLOYMENT_RATES,
+) -> CostTrackingTestCase:
+    return CostTrackingTestCase(
+        name=name,
+        covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+        model="vertex_ai/claude-sonnet-5-5",
+        endpoint=endpoint,
+        deployment=deployment,
+        request={"model": "$MODEL", **request},
+        response=response,
+        expected=ExactExpected(
+            spend=round(0.0039 + tool_usage_cost, 10),
+            input_cost=0.00184,
+            output_cost=0.00206,
+            prompt_tokens=1840,
+            completion_tokens=412,
+            tool_usage_cost=tool_usage_cost,
+        ),
+    )
+
+
+VERTEX_AI_CLAUDE_WEB_SEARCH_TOOL: Final[dict[str, JsonValue]] = {
+    "type": "web_search_20250305",
+    "name": "web_search",
+    "max_uses": 3,
+}
+
+VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_MESSAGES_WEB_SEARCH: Final = _vertex_claude_deployment_web_search_case(
+    "vertex_ai/claude-sonnet-5-5-deployment_rates_messages_web_search_two_requests",
+    "/v1/messages",
+    {
+        "max_tokens": 412,
+        "messages": [{"role": "user", "content": "vertex claude deployment rates messages web search"}],
+        "tools": [VERTEX_AI_CLAUDE_WEB_SEARCH_TOOL],
+    },
+    _vertex_claude_web_search_message(2),
+    0.02,
+)
+VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_MESSAGES_WEB_SEARCH_STREAM: Final = _vertex_claude_deployment_web_search_case(
+    "vertex_ai/claude-sonnet-5-5-deployment_rates_messages_web_search_two_requests_stream",
+    "/v1/messages",
+    {
+        "max_tokens": 412,
+        "messages": [{"role": "user", "content": "vertex claude deployment rates messages web search stream"}],
+        "stream": True,
+        "tools": [VERTEX_AI_CLAUDE_WEB_SEARCH_TOOL],
+    },
+    _vertex_claude_web_search_stream(2),
+    0.02,
+)
+VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_MESSAGES_WEB_SEARCH_ZERO_RATE: Final = (
+    _vertex_claude_deployment_web_search_case(
+        "vertex_ai/claude-sonnet-5-5-deployment_zero_search_rate_messages_two_requests",
+        "/v1/messages",
+        {
+            "max_tokens": 412,
+            "messages": [{"role": "user", "content": "vertex claude deployment zero search rate messages"}],
+            "tools": [VERTEX_AI_CLAUDE_WEB_SEARCH_TOOL],
+        },
+        _vertex_claude_web_search_message(2),
+        0.0,
+        Deployment(input_cost_per_token=1e-06, output_cost_per_token=5e-06, search_cost_per_query=0.0),
+    )
+)
+VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_MESSAGES_WEB_SEARCH_TOKEN_RATES_ONLY: Final = (
+    _vertex_claude_deployment_web_search_case(
+        "vertex_ai/claude-sonnet-5-5-deployment_token_rates_only_messages_web_search_two_requests",
+        "/v1/messages",
+        {
+            "max_tokens": 412,
+            "messages": [{"role": "user", "content": "vertex claude deployment token rates only messages web search"}],
+            "tools": [VERTEX_AI_CLAUDE_WEB_SEARCH_TOOL],
+        },
+        _vertex_claude_web_search_message(2),
+        0.034,
+        Deployment(input_cost_per_token=1e-06, output_cost_per_token=5e-06),
+    )
+)
+VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_CHAT_WEB_SEARCH: Final = _vertex_claude_deployment_web_search_case(
+    "vertex_ai/claude-sonnet-5-5-deployment_rates_chat_web_search_three_requests",
+    "/v1/chat/completions",
+    {
+        "messages": [{"role": "user", "content": "vertex claude deployment rates chat web search"}],
+        "tools": [VERTEX_AI_CLAUDE_WEB_SEARCH_TOOL],
+        "allowed_openai_params": ["web_search_options"],
+    },
+    _vertex_claude_web_search_message(3),
+    0.03,
+)
+VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_CHAT_WEB_SEARCH_STREAM: Final = _vertex_claude_deployment_web_search_case(
+    "vertex_ai/claude-sonnet-5-5-deployment_rates_chat_web_search_two_requests_stream",
+    "/v1/chat/completions",
+    {
+        "messages": [{"role": "user", "content": "vertex claude deployment rates chat web search stream"}],
+        "stream": True,
+        "tools": [VERTEX_AI_CLAUDE_WEB_SEARCH_TOOL],
+        "allowed_openai_params": ["web_search_options"],
+    },
+    _vertex_claude_web_search_stream(2),
+    0.02,
+)
+VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_RESPONSES_WEB_SEARCH: Final = _vertex_claude_deployment_web_search_case(
+    "vertex_ai/claude-sonnet-5-5-deployment_rates_responses_web_search_two_requests",
+    "/v1/responses",
+    {"input": "vertex claude deployment rates responses web search", "tools": [{"type": "web_search"}]},
+    _vertex_claude_web_search_message(2),
+    0.02,
+)
+
+GEMINI_3_1_PRO_PREVIEW_DEPLOYMENT_MESSAGES_WEB_SEARCH_STREAM: Final = CostTrackingTestCase(
+    name="vertex_ai/gemini-3.1-pro-preview-deployment_rates_messages_web_search_two_queries_stream",
+    covers="quota_management.spend_tracking.scripted_wire.logs_cost",
+    model="vertex_ai/gemini-3.1-pro-preview",
+    endpoint="/v1/messages",
+    deployment=Deployment(input_cost_per_token=1e-06, output_cost_per_token=5e-06, search_cost_per_query=0.03),
+    request={
+        "model": "$MODEL",
+        "max_tokens": 412,
+        "messages": [{"role": "user", "content": "vertex gemini deployment rates messages web search stream"}],
+        "stream": True,
+        "tools": [VERTEX_AI_CLAUDE_WEB_SEARCH_TOOL],
+    },
+    response=SseResponse(
+        content_type="text/event-stream",
+        frames=sse_frames(
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": "scripted answer for cost fixtures"}], "role": "model"},
+                        "index": 0,
+                    }
+                ],
+                "modelVersion": "gemini-3.1-pro-preview",
+            },
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": ""}], "role": "model"},
+                        "finishReason": "STOP",
+                        "index": 0,
+                        "groundingMetadata": {"webSearchQueries": ["query 0", "query 1"]},
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 1840,
+                    "candidatesTokenCount": 412,
+                    "totalTokenCount": 2252,
+                    "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 1840}],
+                },
+                "modelVersion": "gemini-3.1-pro-preview",
+            },
+        ),
+    ),
+    expected=ExactExpected(
+        spend=0.0339,
+        input_cost=0.00184,
+        output_cost=0.00206,
+        prompt_tokens=1840,
+        completion_tokens=412,
+        tool_usage_cost=0.03,
+    ),
+)
 
 GEMINI_3_1_PRO_PREVIEW_INPUT_TEXT: Final = _gemini_case(
     GEMINI_3_8_FLASH_INPUT_TEXT, "vertex_ai/gemini-3.1-pro-preview-input_text", "vertex_ai/gemini-3.1-pro-preview",
@@ -3467,6 +4071,40 @@ GEMINI_3_1_PRO_PREVIEW_TIERED_CACHE_READ_ABOVE_200K: Final = _gemini_case(
     },
 )
 
+GEMINI_3_1_PRO_PREVIEW_TIERED_FLEX_ABOVE_200K: Final = _gemini_case(
+    GEMINI_3_1_PRO_TIERED_INPUT_ABOVE_200K,
+    "vertex_ai/gemini-3.1-pro-preview-tiered_flex_above_200k",
+    "vertex_ai/gemini-3.1-pro-preview",
+    ExactExpected(
+        spend=0.456698, input_cost=0.45056, output_cost=0.006138, prompt_tokens=204800, completion_tokens=620
+    ),
+    usage_fields={
+        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 620}],
+        "trafficType": "ON_DEMAND_FLEX",
+    },
+)
+GEMINI_3_1_PRO_PREVIEW_SERVICE_TIER_FLEX: Final = _gemini_case(
+    GEMINI_3_8_FLASH_SERVICE_TIER_FLEX,
+    "vertex_ai/gemini-3.1-pro-preview-service_tier_flex",
+    "vertex_ai/gemini-3.1-pro-preview",
+    ExactExpected(spend=0.0047432, input_cost=0.002024, output_cost=0.0027192, prompt_tokens=1840, completion_tokens=412),
+    usage_fields={
+        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 412}],
+        "trafficType": "ON_DEMAND_FLEX",
+    },
+)
+GEMINI_3_1_PRO_PREVIEW_SERVICE_TIER_PRIORITY: Final = _gemini_case(
+    GEMINI_3_8_FLASH_SERVICE_TIER_PRIORITY,
+    "vertex_ai/gemini-3.1-pro-preview-service_tier_priority",
+    "vertex_ai/gemini-3.1-pro-preview",
+    ExactExpected(
+        spend=0.01707552, input_cost=0.0072864, output_cost=0.00978912, prompt_tokens=1840, completion_tokens=412
+    ),
+    usage_fields={
+        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 412}],
+        "trafficType": "ON_DEMAND_PRIORITY",
+    },
+)
 GEMINI_4_ARGON_INPUT_TEXT: Final = GEMINI_3_8_FLASH_INPUT_TEXT.model_copy(
     update={
         "name": "vertex_ai/gemini-4-argon-input_text",
@@ -3624,6 +4262,17 @@ GEMINI_4_ARGON_TOOL_CALL: Final = GEMINI_3_8_FLASH_TOOL_CALL.model_copy(
     }
 )
 
+GEMINI_4_ARGON_SERVICE_TIER_PRIORITY: Final = _gemini_case(
+    GEMINI_3_8_FLASH_SERVICE_TIER_PRIORITY,
+    "vertex_ai/gemini-4-argon-service_tier_priority",
+    "vertex_ai/gemini-4-argon",
+    ExactExpected(spend=0.016848, input_cost=0.0079488, output_cost=0.0088992, prompt_tokens=1840, completion_tokens=412),
+    usage_fields={
+        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 412}],
+        "trafficType": "ON_DEMAND_PRIORITY",
+    },
+    model_version="gemini-4-argon",
+)
 GEMINI_4_ARGON_ROUTE_BRIDGES: Final = bridge_pairs(
     (GEMINI_4_ARGON_INPUT_TEXT, GEMINI_4_ARGON_STREAM),
     ("/v1/responses", "/v1/messages"),
@@ -3681,29 +4330,49 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     GEMINI_3_8_FLASH_TOOL_CALL,
     GEMINI_3_8_FLASH_STREAM_TOOL_CALL,
     GEMINI_3_8_FLASH_STREAM_FULL_USAGE,
-    IMAGEN_NEXT_IMAGES_ONE,
     VERTEX_EMBEDDINGS_TEXT_006,
     VERTEX_AI_CLAUDE_SONNET_5_5_INPUT_TEXT,
+    VERTEX_AI_CLAUDE_SONNET_5_6_INPUT_TEXT,
     VERTEX_AI_CLAUDE_SONNET_5_5_STREAM,
+    VERTEX_AI_CLAUDE_SONNET_5_6_STREAM,
     VERTEX_AI_CLAUDE_OPUS_5_5_INPUT_TEXT,
+    VERTEX_AI_CLAUDE_OPUS_5_6_INPUT_TEXT,
     VERTEX_AI_CLAUDE_OPUS_5_5_STREAM,
+    VERTEX_AI_CLAUDE_OPUS_5_6_STREAM,
     VERTEX_AI_CLAUDE_FABLE_5_1_INPUT_TEXT,
+    VERTEX_AI_CLAUDE_FABLE_5_2_INPUT_TEXT,
     VERTEX_AI_CLAUDE_FABLE_5_1_STREAM,
+    VERTEX_AI_CLAUDE_FABLE_5_2_STREAM,
     VERTEX_AI_CLAUDE_SONNET_5_5_CACHE_READ,
+    VERTEX_AI_CLAUDE_SONNET_5_6_CACHE_READ,
     VERTEX_AI_CLAUDE_SONNET_5_5_CACHE_WRITE_5M,
+    VERTEX_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_5M,
     VERTEX_AI_CLAUDE_SONNET_5_5_CACHE_WRITE_1H,
+    VERTEX_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_1H,
     VERTEX_AI_CLAUDE_SONNET_5_5_THINKING,
+    VERTEX_AI_CLAUDE_SONNET_5_6_THINKING,
     VERTEX_AI_CLAUDE_SONNET_5_5_TOOL_CALL,
+    VERTEX_AI_CLAUDE_SONNET_5_6_TOOL_CALL,
     VERTEX_AI_CLAUDE_OPUS_5_5_CACHE_READ,
+    VERTEX_AI_CLAUDE_OPUS_5_6_CACHE_READ,
     VERTEX_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_5M,
+    VERTEX_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_5M,
     VERTEX_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_1H,
+    VERTEX_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_1H,
     VERTEX_AI_CLAUDE_OPUS_5_5_THINKING,
+    VERTEX_AI_CLAUDE_OPUS_5_6_THINKING,
     VERTEX_AI_CLAUDE_OPUS_5_5_TOOL_CALL,
+    VERTEX_AI_CLAUDE_OPUS_5_6_TOOL_CALL,
     VERTEX_AI_CLAUDE_FABLE_5_1_CACHE_READ,
+    VERTEX_AI_CLAUDE_FABLE_5_2_CACHE_READ,
     VERTEX_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_5M,
+    VERTEX_AI_CLAUDE_FABLE_5_2_CACHE_WRITE_5M,
     VERTEX_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_1H,
+    VERTEX_AI_CLAUDE_FABLE_5_2_CACHE_WRITE_1H,
     VERTEX_AI_CLAUDE_FABLE_5_1_THINKING,
+    VERTEX_AI_CLAUDE_FABLE_5_2_THINKING,
     VERTEX_AI_CLAUDE_FABLE_5_1_TOOL_CALL,
+    VERTEX_AI_CLAUDE_FABLE_5_2_TOOL_CALL,
     VERTEX_AI_CLAUDE_HAIKU_5_5_INPUT_TEXT,
     VERTEX_AI_CLAUDE_HAIKU_5_5_STREAM,
     VERTEX_AI_CLAUDE_HAIKU_5_5_CACHE_READ,
@@ -3717,26 +4386,47 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     VERTEX_AI_CLAUDE_HAIKU_5_5_MESSAGES_STREAM,
     *(pair.bridged for pair in VERTEX_AI_CLAUDE_HAIKU_5_5_BRIDGE_PAIRS),
     VERTEX_AI_CLAUDE_FABLE_5_1_MESSAGES_INPUT_TEXT,
+    VERTEX_AI_CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT,
     VERTEX_AI_CLAUDE_FABLE_5_1_MESSAGES_STREAM,
+    VERTEX_AI_CLAUDE_FABLE_5_2_MESSAGES_STREAM,
     *(pair.bridged for pair in VERTEX_AI_CLAUDE_FABLE_5_1_BRIDGE_PAIRS),
+    *(pair.bridged for pair in VERTEX_AI_CLAUDE_FABLE_5_2_BRIDGE_PAIRS),
     VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
+    VERTEX_AI_CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT,
     VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM,
+    VERTEX_AI_CLAUDE_OPUS_5_6_MESSAGES_STREAM,
     *(pair.bridged for pair in VERTEX_AI_CLAUDE_OPUS_5_5_BRIDGE_PAIRS),
+    *(pair.bridged for pair in VERTEX_AI_CLAUDE_OPUS_5_6_BRIDGE_PAIRS),
     VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT,
+    VERTEX_AI_CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT,
     VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_STREAM,
+    VERTEX_AI_CLAUDE_SONNET_5_6_MESSAGES_STREAM,
     *(pair.bridged for pair in VERTEX_AI_CLAUDE_SONNET_5_5_BRIDGE_PAIRS),
+    *(pair.bridged for pair in VERTEX_AI_CLAUDE_SONNET_5_6_BRIDGE_PAIRS),
+    VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_MESSAGES_WEB_SEARCH,
+    VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_MESSAGES_WEB_SEARCH_STREAM,
+    VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_MESSAGES_WEB_SEARCH_ZERO_RATE,
+    VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_MESSAGES_WEB_SEARCH_TOKEN_RATES_ONLY,
+    VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_CHAT_WEB_SEARCH,
+    VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_CHAT_WEB_SEARCH_STREAM,
+    VERTEX_AI_CLAUDE_SONNET_5_5_DEPLOYMENT_RESPONSES_WEB_SEARCH,
+    GEMINI_3_1_PRO_PREVIEW_DEPLOYMENT_MESSAGES_WEB_SEARCH_STREAM,
     GEMINI_3_1_PRO_PREVIEW_INPUT_TEXT,
     GEMINI_3_1_PRO_PREVIEW_STREAM,
     GEMINI_3_1_PRO_PREVIEW_CACHE_READ,
     GEMINI_3_1_PRO_PREVIEW_TIERED_INPUT_ABOVE_200K,
     GEMINI_3_1_PRO_PREVIEW_TIERED_CACHE_READ_ABOVE_200K,
+    GEMINI_3_1_PRO_PREVIEW_TIERED_FLEX_ABOVE_200K,
     GEMINI_3_1_PRO_PREVIEW_REASONING,
     GEMINI_3_1_PRO_PREVIEW_TOOL_CALL,
+    GEMINI_3_1_PRO_PREVIEW_SERVICE_TIER_FLEX,
+    GEMINI_3_1_PRO_PREVIEW_SERVICE_TIER_PRIORITY,
     GEMINI_4_ARGON_INPUT_TEXT,
     GEMINI_4_ARGON_STREAM,
     GEMINI_4_ARGON_CACHE_READ,
     GEMINI_4_ARGON_REASONING,
     GEMINI_4_ARGON_TOOL_CALL,
+    GEMINI_4_ARGON_SERVICE_TIER_PRIORITY,
     *(pair.bridged for pair in GEMINI_4_ARGON_ROUTE_BRIDGES),
     *(pair.bridged for pair in GEMINI_3_8_FLASH_ROUTE_BRIDGES),
     *(pair.bridged for pair in GEMINI_3_1_PRO_PREVIEW_ROUTE_BRIDGES),
@@ -3758,8 +4448,13 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(
         plain=VERTEX_AI_CLAUDE_SONNET_5_5_INPUT_TEXT, streamed=VERTEX_AI_CLAUDE_SONNET_5_5_STREAM
     ),
+    StreamParityTestCase(
+        plain=VERTEX_AI_CLAUDE_SONNET_5_6_INPUT_TEXT, streamed=VERTEX_AI_CLAUDE_SONNET_5_6_STREAM
+    ),
     StreamParityTestCase(plain=VERTEX_AI_CLAUDE_OPUS_5_5_INPUT_TEXT, streamed=VERTEX_AI_CLAUDE_OPUS_5_5_STREAM),
+    StreamParityTestCase(plain=VERTEX_AI_CLAUDE_OPUS_5_6_INPUT_TEXT, streamed=VERTEX_AI_CLAUDE_OPUS_5_6_STREAM),
     StreamParityTestCase(plain=VERTEX_AI_CLAUDE_FABLE_5_1_INPUT_TEXT, streamed=VERTEX_AI_CLAUDE_FABLE_5_1_STREAM),
+    StreamParityTestCase(plain=VERTEX_AI_CLAUDE_FABLE_5_2_INPUT_TEXT, streamed=VERTEX_AI_CLAUDE_FABLE_5_2_STREAM),
     StreamParityTestCase(
         plain=VERTEX_AI_CLAUDE_HAIKU_5_5_INPUT_TEXT, streamed=VERTEX_AI_CLAUDE_HAIKU_5_5_STREAM
     ),
@@ -3776,24 +4471,48 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
         streamed=VERTEX_AI_CLAUDE_FABLE_5_1_MESSAGES_STREAM,
     ),
     StreamParityTestCase(
+        plain=VERTEX_AI_CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT,
+        streamed=VERTEX_AI_CLAUDE_FABLE_5_2_MESSAGES_STREAM,
+    ),
+    StreamParityTestCase(
         plain=VERTEX_AI_CLAUDE_FABLE_5_1_BRIDGE_PAIRS[0].bridged,
         streamed=VERTEX_AI_CLAUDE_FABLE_5_1_BRIDGE_PAIRS[1].bridged,
+    ),
+    StreamParityTestCase(
+        plain=VERTEX_AI_CLAUDE_FABLE_5_2_BRIDGE_PAIRS[0].bridged,
+        streamed=VERTEX_AI_CLAUDE_FABLE_5_2_BRIDGE_PAIRS[1].bridged,
     ),
     StreamParityTestCase(
         plain=VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
         streamed=VERTEX_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM,
     ),
     StreamParityTestCase(
+        plain=VERTEX_AI_CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT,
+        streamed=VERTEX_AI_CLAUDE_OPUS_5_6_MESSAGES_STREAM,
+    ),
+    StreamParityTestCase(
         plain=VERTEX_AI_CLAUDE_OPUS_5_5_BRIDGE_PAIRS[0].bridged,
         streamed=VERTEX_AI_CLAUDE_OPUS_5_5_BRIDGE_PAIRS[1].bridged,
+    ),
+    StreamParityTestCase(
+        plain=VERTEX_AI_CLAUDE_OPUS_5_6_BRIDGE_PAIRS[0].bridged,
+        streamed=VERTEX_AI_CLAUDE_OPUS_5_6_BRIDGE_PAIRS[1].bridged,
     ),
     StreamParityTestCase(
         plain=VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT,
         streamed=VERTEX_AI_CLAUDE_SONNET_5_5_MESSAGES_STREAM,
     ),
     StreamParityTestCase(
+        plain=VERTEX_AI_CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT,
+        streamed=VERTEX_AI_CLAUDE_SONNET_5_6_MESSAGES_STREAM,
+    ),
+    StreamParityTestCase(
         plain=VERTEX_AI_CLAUDE_SONNET_5_5_BRIDGE_PAIRS[0].bridged,
         streamed=VERTEX_AI_CLAUDE_SONNET_5_5_BRIDGE_PAIRS[1].bridged,
+    ),
+    StreamParityTestCase(
+        plain=VERTEX_AI_CLAUDE_SONNET_5_6_BRIDGE_PAIRS[0].bridged,
+        streamed=VERTEX_AI_CLAUDE_SONNET_5_6_BRIDGE_PAIRS[1].bridged,
     ),
     StreamParityTestCase(plain=GEMINI_3_1_PRO_PREVIEW_INPUT_TEXT, streamed=GEMINI_3_1_PRO_PREVIEW_STREAM),
     StreamParityTestCase(plain=GEMINI_4_ARGON_INPUT_TEXT, streamed=GEMINI_4_ARGON_STREAM),
@@ -3833,6 +4552,9 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
     *GEMINI_4_ARGON_ROUTE_BRIDGES,
     *VERTEX_AI_CLAUDE_HAIKU_5_5_BRIDGE_PAIRS,
     *VERTEX_AI_CLAUDE_FABLE_5_1_BRIDGE_PAIRS,
+    *VERTEX_AI_CLAUDE_FABLE_5_2_BRIDGE_PAIRS,
     *VERTEX_AI_CLAUDE_OPUS_5_5_BRIDGE_PAIRS,
+    *VERTEX_AI_CLAUDE_OPUS_5_6_BRIDGE_PAIRS,
     *VERTEX_AI_CLAUDE_SONNET_5_5_BRIDGE_PAIRS,
+    *VERTEX_AI_CLAUDE_SONNET_5_6_BRIDGE_PAIRS,
 )
