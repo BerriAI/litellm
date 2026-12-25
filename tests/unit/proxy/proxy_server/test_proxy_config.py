@@ -43,7 +43,6 @@ import litellm
 from litellm._logging import turn_on_json
 from litellm.constants import DEFAULT_SSL_CIPHERS
 from litellm.integrations.custom_secret_manager import CustomSecretManager
-from litellm.integrations.lens.config import is_lens_tracing_enabled
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
@@ -907,18 +906,6 @@ async def test_a_malformed_model_list_edit_leaves_the_served_config_models_alone
         await proxy_config._delete_deployment(db_models=[])
 
     assert tuple(router.registry().names(kind="ids")) == served
-
-
-@pytest.mark.asyncio
-async def test_proxy_config_loads_lens_store_from_yaml(tmp_path, monkeypatch) -> None:
-    config_file: Final = tmp_path / "tracing.yaml"
-    config_file.write_text("model_list: []\ngeneral_settings:\n  tracing:\n    store:\n      type: lens\n")
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
-    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
-    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
-
-    _, _, settings = await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
-    assert is_lens_tracing_enabled(settings["tracing"], {}) is True
 
 
 @pytest.mark.asyncio

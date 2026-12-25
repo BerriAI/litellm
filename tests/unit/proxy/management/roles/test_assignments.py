@@ -94,11 +94,15 @@ def test_giving_needs_a_license_and_taking_away_does_not(
     assert database.assignments == {}
 
 
+NEW_ROLE: Final = {"name": "x", "permissions": ["guardrail.test"]}
 CALLS: Final = (
     ("GET", ROLES, None),
     ("GET", _held_by("ada"), None),
     ("PUT", f"{_held_by('ada')}/mcp-viewer", None),
     ("DELETE", f"{_held_by('ada')}/mcp-viewer", None),
+    ("POST", ROLES, NEW_ROLE),
+    ("PUT", f"{ROLES}/r", {**NEW_ROLE, "version": 1}),
+    ("DELETE", f"{ROLES}/r", None),
 )
 
 
@@ -161,7 +165,7 @@ def test_a_sign_in_that_makes_an_admin_now_manages_roles(
     assert list(database.assignments) == [("ada", "mcp-viewer")]
 
 
-@pytest.mark.parametrize("method, path, body", CALLS[1:])
+@pytest.mark.parametrize("method, path, body", CALLS)
 def test_a_database_failure_is_a_503_and_is_logged(
     client: TestClient,
     database: FakeDatabase,
@@ -209,6 +213,7 @@ def test_the_routes_do_not_exist_while_roles_are_off(
         ("GET", _held_by("a%00b")),
         ("PUT", f"{_held_by('a%00b')}/mcp-viewer"),
         ("DELETE", f"{_held_by('ada')}/a%00b"),
+        ("DELETE", f"{ROLES}/a%00b"),
     ],
 )
 def test_an_id_no_database_can_hold_is_refused_as_bad_input(client: TestClient, method: str, path: str) -> None:

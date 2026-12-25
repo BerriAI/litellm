@@ -88,6 +88,7 @@ from litellm.proxy.mcp_server.role_writes import (
     check_role_adds,
     check_role_decides,
     check_role_deletes,
+    check_role_deletes_accounts,
     prepare_role_edit,
     submission_changed,
 )
@@ -117,10 +118,6 @@ TEMPORARY_MCP_SERVER_TTL_SECONDS: Final = 300
 TEMPORARY_MCP_SERVER_REDIS_KEY_PREFIX: Final = "litellm:mcp:temporary_server"
 
 
-class _HasServerId(Protocol):
-    server_id: str
-
-
 class _TemporaryServerCacheWriter(Protocol):
     async def async_set_cache(self, *, key: str, value: str, ttl: int) -> object: ...
 
@@ -131,19 +128,6 @@ class _TemporaryServerCacheReader(Protocol):
 
 def _session_cookie_claims(claims: Mapping[str, object]) -> Mapping[str, object]:
     return claims
-
-
-def does_mcp_server_exist(mcp_server_records: Iterable[_HasServerId], mcp_server_id: str) -> bool:
-    """
-    Check if the mcp server with the given id exists in the iterable of mcp servers.
-
-    Defined at module level (outside ``if MCP_AVAILABLE``) so it can be imported
-    on Python < 3.10 where the ``mcp`` package is unavailable.
-    """
-    for mcp_server_record in mcp_server_records:
-        if mcp_server_record.server_id == mcp_server_id:
-            return True
-    return False
 
 
 DEFAULT_MCP_REGISTRY_VERSION: Final = "1.0.0"
@@ -3038,12 +3022,14 @@ if MCP_AVAILABLE:
                 tx, _identifiers_only_this_server_answers_to(deleted)
             )
 
+        by_role: Final = user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
         mcp_server_record_deleted: Final = await delete_mcp_server(
             prisma_client,
             server_id,
             drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
             audit=audit_mcp_server("deleted", user_api_key_dict, litellm_changed_by),
-            lock_first=user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN,
+            lock_first=by_role,
+            judge_locked=partial(check_role_deletes_accounts, server_id, user_api_key_dict) if by_role else None,
         )
         await invalidate_access_group_caches(touched_access_group_ids)
 

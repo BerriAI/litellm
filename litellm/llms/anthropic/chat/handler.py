@@ -123,6 +123,11 @@ _STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK: Final = (
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
+class _StreamedServerToolCall(ChatCompletionToolCallChunk):
+    tool_calls_before: ReadOnly[int]
+    """How many regular tool calls Claude wrote before this one, since a streamed reply keeps no shared index."""
+
+
 def _loads_stream_chunk(payload: str) -> dict[str, object] | None:
     if not payload.lstrip().startswith("{"):
         verbose_logger.debug("Skipping an Anthropic stream data line that is not a JSON object: %.100s", payload)
@@ -1148,7 +1153,7 @@ class ModelResponseIterator:
         self.tool_results: list[dict[str, object]] = []
         self._current_server_tool_id: str | None = None
         self._current_server_tool_name: str = ""
-        self._server_tool_calls: tuple[ChatCompletionToolCallChunk, ...] = ()
+        self._server_tool_calls: tuple[_StreamedServerToolCall, ...] = ()
         self._container_id: object = None
 
     @property
@@ -1585,7 +1590,7 @@ class ModelResponseIterator:
                             provider_specific_fields["web_search_calls"] = self._web_search_call_snapshot()
                         self._server_tool_calls = (
                             *self._server_tool_calls,
-                            ChatCompletionToolCallChunk(
+                            _StreamedServerToolCall(
                                 id=self._current_server_tool_id,
                                 type="function",
                                 function=ChatCompletionToolCallFunctionChunk(
@@ -1593,6 +1598,7 @@ class ModelResponseIterator:
                                     arguments=args or json.dumps(server_tool_input),
                                 ),
                                 index=len(self._server_tool_calls),
+                                tool_calls_before=self.tool_index + 1,
                             ),
                         )
                         provider_specific_fields["server_tool_calls"] = list(self._server_tool_calls)

@@ -3717,9 +3717,15 @@ def _metadata_logged_on(logged_on: LiteLLMLoggingObj) -> Mapping[str, object]:
     )
 
 
+def _declares_content(chunk: BaseModel) -> bool:
+    return "content" in type(chunk).model_fields or "content" in (chunk.model_extra or {})
+
+
 def _stream_chunk_text(proxy_logging_obj: ProxyLogging, chunk: object) -> str:
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):
         return litellm.get_response_string(response_obj=chunk)
+    if isinstance(chunk, BaseModel) and not _declares_content(chunk):
+        return ""
     if has_attributes(chunk, _DumpsStreamChunk, "model_dump"):
         try:
             dumped: Final = chunk.model_dump(mode="json", exclude_none=True)
@@ -3898,57 +3904,6 @@ class ProxyBaseLLMRequestProcessing:
         return {
             key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
         }
-
-    @staticmethod
-    async def build_litellm_proxy_success_headers_from_llm_response(
-        *,
-        response: object,
-        request_data: dict[str, object],
-        request: Request,
-        user_api_key_dict: UserAPIKeyAuth,
-        logging_obj: LiteLLMLoggingObj,
-        version: str | None,
-        proxy_logging_obj: ProxyLogging,
-    ) -> dict[str, str]:
-        """
-        Build LiteLLM proxy response headers for routes that call the LLM directly
-        (e.g. Google native :generateContent) instead of base_process_llm_request.
-        """
-        hidden_params: Final = get_hidden_params_dict(response)
-        model_id: Final = ProxyBaseLLMRequestProcessing._get_model_id_from_response(hidden_params, request_data)
-
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-        response_cost: Final = _response_cost_header_value(hidden_params)
-        fastest_response_batch_completion: Final = hidden_params.get("fastest_response_batch_completion", None)
-        additional_headers: Final = hidden_params.get("additional_headers", {}) or {}
-
-        custom_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
-            user_api_key_dict=user_api_key_dict,
-            call_id=logging_obj.litellm_call_id,
-            model_id=model_id,
-            cache_key=cache_key,
-            api_base=api_base,
-            version=version,
-            response_cost=response_cost,
-            model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-            fastest_response_batch_completion=fastest_response_batch_completion,
-            request_data=request_data,
-            hidden_params=hidden_params,
-            litellm_logging_obj=logging_obj,
-            **additional_headers,
-        )
-
-        callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
-            data=request_data,
-            user_api_key_dict=user_api_key_dict,
-            response=response,
-            request_headers=dict(request.headers),
-        )
-        if callback_headers:
-            custom_headers.update(callback_headers)
-
-        return custom_headers
 
     async def common_processing_pre_call_logic(
         self,

@@ -184,12 +184,17 @@ def test_a_bad_request_or_a_caller_who_is_no_admin_changes_nothing(
     held: Final = _roles_of(user_id)
     calls: Final = (
         ("GET", ROLES, None),
+        ("POST", ROLES, {"name": "x", "permissions": ["guardrail.test"]}),
+        ("PUT", f"{ROLES}/nothing", {"name": "x", "permissions": ["guardrail.test"], "version": 1}),
+        ("DELETE", f"{ROLES}/nothing", None),
         ("GET", held, None),
         ("PUT", f"{held}/mcp-viewer", None),
         ("DELETE", f"{held}/mcp-viewer", None),
     )
 
-    assert [first.request(method, path, body, key=key).status_code for method, path, body in calls] == [401] * 4
+    assert [first.request(method, path, body, key=key).status_code for method, path, body in calls] == [401] * 7
+    assert first.request("POST", ROLES, {"name": "x", "permissions": []}).status_code == 422
+    assert first.request("PUT", f"{ROLES}/nothing", {"name": "x"}).status_code == 422
     assert first.request("GET", _roles_of("a%00b")).status_code == 400
     assert _held(first, user_id) == []
 
