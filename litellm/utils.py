@@ -55,7 +55,7 @@ import litellm
 
 # audio_utils.utils is lazy-loaded - only imported when needed for transcription calls
 import litellm.litellm_core_utils.json_validation_rule
-from litellm._internal_context import inside_retrying_call, is_internal_call, is_resent_failure, retrying_call
+from litellm._internal_context import inside_retrying_call, is_resent_failure, logged_by_its_parent, retrying_call
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_message_has_media,
@@ -2181,6 +2181,11 @@ def _get_wrapper_num_retries(
     return num_retries, kwargs
 
 
+def _logged_by_its_parent_row(logging_obj: object) -> bool:
+    call_id: Final = getattr(logging_obj, "litellm_call_id", None)
+    return logged_by_its_parent(call_id if isinstance(call_id, str) else None)
+
+
 def _get_wrapper_timeout(kwargs: dict[str, object]) -> object:
     from litellm.litellm_core_utils.litellm_logging import Logging
 
@@ -2864,6 +2869,7 @@ def client(original_function):
                 checked_result, call_type, "stream" in kwargs and kwargs["stream"] is True
             )
             logged_by_fallback_attempt: Final = call_type == CallTypes.completion.value and uses_fallbacks(kwargs)
+            logged_by_parent: Final = _logged_by_its_parent_row(_OPAQUE_VALUE.validate_python(logging_obj))
             if unread_speech is not None and isinstance(unread_speech.stream, httpx.SyncByteStream):
                 unread_speech.stream = OnEndSyncByteStream(
                     unread_speech.stream,
@@ -2872,11 +2878,11 @@ def client(original_function):
                         logging_obj=logging_obj,
                         result=checked_result,
                         start_time=start_time,
-                        is_litellm_internal_call=is_internal_call.get(),
+                        is_litellm_internal_call=logged_by_parent,
                         executor=executor,
                     ),
                 )
-            elif not is_internal_call.get() and not logged_by_fallback_attempt:
+            elif not logged_by_parent and not logged_by_fallback_attempt:
                 _schedule_sync_success_logging(logging_obj, checked_result, start_time, end_time, executor)
             # RETURN RESULT
             return checked_result
@@ -2962,7 +2968,7 @@ def client(original_function):
         model: Final[str | None] = args[0] if len(args) > 0 else kwargs.get("model", None)
         is_completion_with_fallbacks: Final = bool(kwargs.get("fallbacks"))
         kwargs.pop("_is_litellm_internal_call", None)  # discard if injected
-        _is_litellm_internal_call: Final = is_internal_call.get()
+        _is_litellm_internal_call: Final = _logged_by_its_parent_row(_OPAQUE_VALUE.validate_python(logging_obj))
         _deployment_call_end_time: datetime.datetime | None = None
 
         try:
