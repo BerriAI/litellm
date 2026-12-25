@@ -797,6 +797,27 @@ async def test_a_run_still_queued_when_its_automation_is_deleted_is_waited_for_a
 
 
 @pytest.mark.asyncio
+async def test_a_run_the_list_has_not_shown_yet_when_its_automation_is_deleted_is_still_billed(
+    local_model_cost_map: None,
+):
+    proxy: Final = _proxy(
+        _AgentsApi(
+            {
+                **_new_session_run_replies(()),
+                INVOCATIONS_URL: (_page(), _page(_invocation("ainv_new_1", NEW_SESSION_ID))),
+            }
+        )
+    )
+    await _create_automation(proxy)
+
+    await proxy.sweep().bill_before_delete(AUTOMATION_ID)
+    billed: Final = await proxy.billed()
+
+    assert list(billed) == ["ainv_new_1"]
+    assert billed["ainv_new_1"]["spend"] == pytest.approx(_expected_cost(TURN_USAGE))
+
+
+@pytest.mark.asyncio
 async def test_an_automation_an_agent_creates_during_a_proxy_call_bills_its_runs_to_the_calling_key(
     local_model_cost_map: None,
 ):

@@ -19,6 +19,7 @@ from litellm.constants import (
     BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
     OPENAI_AGENTS_AUTOMATION_DELETE_WAITS_SECONDS,
     OPENAI_AGENTS_AUTOMATION_LEASE_SECONDS,
+    OPENAI_AGENTS_AUTOMATION_LIST_SETTLE_SECONDS,
     OPENAI_AGENTS_AUTOMATIONS_PER_SWEEP,
     OPENAI_AGENTS_LIST_PAGE_LIMIT,
 )
@@ -548,6 +549,7 @@ class OpenAIAgentsAutomationSweep:
     lease_seconds: float = OPENAI_AGENTS_AUTOMATION_LEASE_SECONDS
     automations_per_sweep: int = OPENAI_AGENTS_AUTOMATIONS_PER_SWEEP
     delete_waits_seconds: tuple[float, ...] = OPENAI_AGENTS_AUTOMATION_DELETE_WAITS_SECONDS
+    list_settle_seconds: float = OPENAI_AGENTS_AUTOMATION_LIST_SETTLE_SECONDS
 
     async def sweep(self) -> None:
         try:
@@ -560,17 +562,22 @@ class OpenAIAgentsAutomationSweep:
         leased: Final = await self.creators.find(automation_id)
         if leased is None or _origin(leased.creator.upstream_url) != _origin(self.api_base):
             return
-        await self._bill_delivered_runs(leased, self.delete_waits_seconds)
+        listed_so_far: Final = await self._bill_delivered_runs(leased, self.delete_waits_seconds)
+        await self.sleep(self.list_settle_seconds)
+        _ = await self._bill_delivered_runs(listed_so_far, self.delete_waits_seconds)
 
-    async def _bill_delivered_runs(self, leased: LeasedAgentsAutomation, waits: Sequence[float]) -> None:
+    async def _bill_delivered_runs(
+        self, leased: LeasedAgentsAutomation, waits: Sequence[float]
+    ) -> LeasedAgentsAutomation:
         walked: Final = await self._walk(leased.creator, leased.last_invocation_id)
         if isinstance(walked, _AutomationGone):
-            return
+            return leased
         await self._advance(leased, walked)
+        walked_to: Final = replace(leased, last_invocation_id=walked.last_invocation_id)
         if not walked.waiting or not waits:
-            return
+            return walked_to
         await self.sleep(waits[0])
-        await self._bill_delivered_runs(replace(leased, last_invocation_id=walked.last_invocation_id), waits[1:])
+        return await self._bill_delivered_runs(walked_to, waits[1:])
 
     async def _sweep(self) -> None:
         now: Final = self.now()
