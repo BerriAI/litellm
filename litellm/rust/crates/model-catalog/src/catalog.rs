@@ -10,9 +10,10 @@ use serde_json::Value;
 use crate::bundled::BUNDLED_REGISTRY;
 use crate::error::{Error, Loaded, Rejects, Repr, pointer_child, pointer_for_key};
 use crate::fallback::{CapabilityRules, FallbackGeneralizations, FallbackRule};
+use crate::lowered_rows::LoweredRows;
 use crate::model::Model;
 use crate::store::{Rows, Store};
-use crate::view::CatalogView;
+use crate::view::{CatalogView, LoweredRow};
 use crate::wire::{EntryWire, Fields};
 
 const SAMPLE_SPEC: &str = "sample_spec";
@@ -28,7 +29,7 @@ pub struct IntegrityLimits {
 
 #[derive(Clone, Debug)]
 pub struct ModelEntry {
-    fields: Fields,
+    fields: Arc<Fields>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +68,7 @@ pub struct Catalog {
     sections: Vec<Section>,
     fallback_generalizations: Option<FallbackGeneralizations>,
     capability_rules: CapabilityRules,
+    lowered: Arc<LoweredRows>,
 }
 
 /// Models and aliases, an alias served as its owner's row
@@ -224,6 +226,7 @@ impl Catalog {
             if let Some(aliases) = row.aliases {
                 alias_lists.push((name.clone(), aliases));
             }
+            let fields = Arc::new(fields);
             entries.insert(name, ModelEntry { fields });
         }
         if entries.is_empty() {
@@ -290,6 +293,7 @@ impl Catalog {
                 sections,
                 fallback_generalizations,
                 capability_rules,
+                lowered: Arc::default(),
             },
             errors: problems,
         })
@@ -529,7 +533,13 @@ impl CatalogView for Catalog {
     }
 
     fn fields(&self, key: &str) -> Option<Arc<Fields>> {
-        self.get(key).cloned().map(Arc::new)
+        let rows = self.rows();
+        Some(Arc::clone(&rows.entries.get(rows.owner(key))?.fields))
+    }
+
+    fn lower_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
+        let fields = CatalogView::fields(self, key)?;
+        Some(self.lowered.get_or_lower(key, provider, fields))
     }
 
     fn registered_fields(&self, _key: &str) -> BTreeSet<String> {
