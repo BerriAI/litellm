@@ -396,6 +396,12 @@ def _reset_aws_auth_caches() -> None:
     boto3.DEFAULT_SESSION = None
 
 
+def _reset_vertex_auth_caches() -> None:
+    vertex_module: Final = sys.modules.get("litellm.llms.vertex_ai.vertex_llm_base")
+    if vertex_module is not None:
+        vertex_module.VertexBase.clear_credentials_cache()
+
+
 def _flush_client_caches() -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
     image_handling_module.in_memory_cache.flush_cache()
@@ -405,6 +411,7 @@ def _flush_client_caches() -> None:
     PROFILES_REJECTING_BUDGET_THINKING.flush_cache()
     litellm._redis._FIRST_RESOLUTIONS.clear()
     _reset_aws_auth_caches()
+    _reset_vertex_auth_caches()
 
 
 _MACOS_LONGEST_SOCKET_PATH: Final = 103
