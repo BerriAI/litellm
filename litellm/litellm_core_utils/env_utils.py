@@ -3,6 +3,7 @@ Utility helpers for reading and parsing environment variables.
 """
 
 import logging
+import math
 import os
 from typing import Final, TypeVar
 
@@ -28,10 +29,14 @@ def _get_env_number_or_none(env_var: str, number_type: type[_NumberT]) -> _Numbe
     if raw is None or not raw.strip():
         return None
     try:
-        return number_type(raw.strip())
+        value: Final = number_type(raw.strip())
     except ValueError:
         _warn_unparsable_once(env_var, raw, number_type)
         return None
+    if isinstance(value, float) and not math.isfinite(value):
+        _warn_unparsable_once(env_var, raw, number_type)
+        return None
+    return value
 
 
 def get_env_int_or_none(env_var: str) -> int | None:

@@ -104,3 +104,18 @@ def test_float_in_range_keeps_values_inside_the_range_and_falls_back_otherwise(
     monkeypatch.setenv("ENV_UTILS_TEST_FRACTION", raw)
 
     assert get_env_float_in_range("ENV_UTILS_TEST_FRACTION", 0.25, 0.01, 1.0) == expected
+
+
+@pytest.mark.parametrize("raw", ["nan", "NaN", "inf", "-inf", "Infinity", "1e999", "-1e999"])
+def test_non_finite_float_env_value_falls_back_and_warns_once(
+    monkeypatch: pytest.MonkeyPatch, litellm_log: pytest.LogCaptureFixture, raw: str
+) -> None:
+    monkeypatch.setenv("ENV_UTILS_TEST_NON_FINITE", raw)
+
+    assert get_env_float("ENV_UTILS_TEST_NON_FINITE", 1.5) == 1.5
+    assert get_env_float_or_none("ENV_UTILS_TEST_NON_FINITE") is None
+    assert get_env_float_in_range("ENV_UTILS_TEST_NON_FINITE", 0.25, 0.01, 1.0) == 0.25
+
+    warnings = [message for message in _logged_messages(litellm_log) if raw in message]
+    assert len(warnings) == 1
+    assert "ENV_UTILS_TEST_NON_FINITE" in warnings[0]
