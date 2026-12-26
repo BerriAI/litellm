@@ -1319,6 +1319,7 @@ openai_compatible_providers: Final[list[str]] = [
     "lm_studio",
     "galadriel",
     "zerogpu",
+    "optiq_cloud",
     "github_copilot",  # GitHub Copilot Chat API
     "chatgpt",  # ChatGPT subscription API
     "novita",

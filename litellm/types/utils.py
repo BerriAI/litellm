@@ -5072,6 +5072,7 @@ class LlmProviders(str, Enum):
     CYSUO = "cysuo"
     HOSTINGER_ROUTER = "hostinger_router"
     ZEROGPU = "zerogpu"
+    OPTIQ_CLOUD = "optiq_cloud"
     DARKBLOOM = "darkbloom"
     META = "meta"
     SAIL = "sail"
