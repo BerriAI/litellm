@@ -261,6 +261,55 @@ async def test_speech_sse_asked_for_by_the_caller_is_passed_through_untouched():
 
     assert requests == [{"model": "gpt-4o-mini-tts", "voice": "alloy", "input": "hello", "stream_format": "sse"}]
     assert response.content == _SPEECH_SSE
+    assert response.usage is not None
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (6, 50)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame_size", [7, 64, 4096])
+async def test_streamed_speech_sse_asked_for_by_the_caller_reaches_them_as_events_and_is_billed(frame_size: int):
+    response: Final = await _token_priced_speech(
+        [], stream=True, frame_size=frame_size, optional_params={"stream_format": "sse"}
+    )
+    events: Final = b"".join([chunk async for chunk in await response.aiter_bytes()])
+
+    assert events == _SPEECH_SSE
+    assert (response.content_type or "").startswith("text/event-stream")
+    assert response.usage is not None
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (6, 50)
+
+
+@pytest.mark.asyncio
+async def test_speech_stream_format_from_the_caller_reaches_an_openai_compatible_provider_and_streams():
+    requests: Final[list[dict[str, object]]] = []
+    produced: Final[list[bytes]] = []
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            stream=_RecordingAudioStream([b"event-one\n\n", b"event-two\n\n"], produced),
+        )
+
+    response: Final = await litellm.aspeech(
+        model="openai/self-hosted-tts",
+        input="hello",
+        voice="alloy",
+        api_key="fake-key",
+        api_base="http://tts.invalid/v1",
+        client=AsyncOpenAI(
+            api_key="fake-key",
+            base_url="http://tts.invalid/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_respond)),
+        ),
+        stream_format="sse",
+    )
+    events: Final = await response.aiter_bytes()
+
+    assert requests == [{"model": "self-hosted-tts", "voice": "alloy", "input": "hello", "stream_format": "sse"}]
+    assert await anext(events) == b"event-one\n\n"
+    assert produced == [b"event-one\n\n"]
 
 
 @pytest.mark.asyncio

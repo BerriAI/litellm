@@ -8424,6 +8424,7 @@ def speech(
     base_url: str | None = None,
     *,
     stream: bool = False,
+    stream_format: Literal["audio", "sse"] | None = None,
     **kwargs,
 ) -> HttpxBinaryResponseContent | Coroutine[object, object, HttpxBinaryResponseContent]:
     user: Final = kwargs.get("user", None)
@@ -8586,9 +8587,11 @@ def speech(
             model=model,
             input=input,
             voice=voice,
-            optional_params={**optional_params, "extra_headers": request_headers}
-            if request_headers
-            else optional_params,
+            optional_params={
+                **optional_params,
+                **({"extra_headers": request_headers} if request_headers else {}),
+                **({"stream_format": stream_format} if stream_format is not None else {}),
+            },
             api_key=api_key,
             api_base=api_base,
             organization=organization,
@@ -8599,7 +8602,7 @@ def speech(
             client=client,  # pass AsyncOpenAI, OpenAI client
             aspeech=aspeech,
             shared_session=shared_session,
-            stream=stream_audio,
+            stream=stream_audio or stream_format == "sse",
             litellm_params=litellm_params_dict,
         )
     elif custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS:
