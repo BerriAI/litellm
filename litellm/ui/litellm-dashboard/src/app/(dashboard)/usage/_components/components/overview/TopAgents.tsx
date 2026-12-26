@@ -108,7 +108,7 @@ function AgentItem({
       <span className="min-w-0">
         <span className="block truncate text-sm font-medium text-foreground">{agentDisplayLabel(agent.label, t)}</span>
         {openRow ? (
-          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground group-hover:text-foreground">
+          <span className="inline-flex items-center gap-1 text-xs whitespace-nowrap text-muted-foreground group-hover:text-foreground">
             {t("usage.topAgents.viewActivity")}
             <ArrowRight aria-hidden="true" className="size-3 transition-transform group-hover:translate-x-0.5" />
           </span>
@@ -243,21 +243,23 @@ export default function TopAgents({
             />
           </div>
         )}
-        <div className={cn("grid gap-x-10 py-2", !compact && "border-t md:grid-cols-2", PANEL_INSET_X)}>
-          {columns.map((column, columnIndex) => (
-            <ol key={columnIndex} className="divide-y divide-border/60">
-              {column.map((agent, index) => (
-                <AgentItem
-                  key={agent.id}
-                  agent={agent}
-                  rank={columnIndex * half + index + 1}
-                  share={totalShare > 0 ? (agent[metric] / totalShare) * 100 : 0}
-                  color={colorOf(agent.label)}
-                  onOpen={onOpenAgent}
-                />
-              ))}
-            </ol>
-          ))}
+        <div className="@container">
+          <div className={cn("grid gap-x-10 py-2", !compact && "border-t @3xl:grid-cols-2", PANEL_INSET_X)}>
+            {columns.map((column, columnIndex) => (
+              <ol key={columnIndex} className="divide-y divide-border/60">
+                {column.map((agent, index) => (
+                  <AgentItem
+                    key={agent.id}
+                    agent={agent}
+                    rank={columnIndex * half + index + 1}
+                    share={totalShare > 0 ? (agent[metric] / totalShare) * 100 : 0}
+                    color={colorOf(agent.label)}
+                    onOpen={onOpenAgent}
+                  />
+                ))}
+              </ol>
+            ))}
+          </div>
         </div>
       </TopAgentsBody>
     </Panel>
