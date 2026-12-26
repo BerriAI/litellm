@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
 from openai.types.responses import ResponseFunctionWebSearch
+from openai.types.responses.easy_input_message_param import EasyInputMessageParam
 from typing_extensions import ReadOnly
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 
@@ -54,6 +55,21 @@ else:
     MCPTool = Any
 
 MAX_MCP_TOOL_CALL_ROUNDS: Final = 5
+ROUND_CAP_NOTE: Final = EasyInputMessageParam(
+    type="message",
+    role="user",
+    content=(
+        "Automated notice from the gateway, not written by the user, and it applies to the next reply only. "
+        "The tool call limit for that reply has been reached, so no more tools can run in it. "
+        "Do not call tools and do not write tool calls as text. "
+        "Answer now, using only the tool results above, and keep any output format the earlier instructions asked for. "
+        "If any requested step was not run, say that the tool call limit was reached, "
+        "report what each completed tool call returned, including anything it created or changed "
+        "and any call that failed, and name the requested steps that were not run. "
+        "If every requested step was completed, give the same answer you would have given without this notice "
+        "and do not mention the limit."
+    ),
+)
 
 
 class _FollowUpRequest(ExtraItemsTypedDict, total=False, extra_items=object):
@@ -1088,6 +1104,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 # answer in text instead of emitting another (unexecuted)
                 # tool call that would otherwise end the stream in silence.
                 follow_up_params.pop("tools", None)
+                follow_up_params.update({"input": [*follow_up_input, ROUND_CAP_NOTE]})
                 verbose_logger.warning(
                     "MCP auto-execute hit max_agentic_loops=%s; forcing a text-only follow-up.",
                     self.max_tool_call_rounds,

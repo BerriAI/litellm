@@ -4,6 +4,7 @@ import sys
 import types
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
+from itertools import chain
 from types import SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -25,6 +26,7 @@ from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator impor
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.responses.mcp.mcp_streaming_iterator import (
+    ROUND_CAP_NOTE,
     MCPEnhancedStreamingIterator,
     create_mcp_list_tools_events,
 )
@@ -242,7 +244,9 @@ async def test_tool_call_rounds_are_capped(monkeypatch, max_agentic_loops, expec
     A model that keeps calling tools every round must not loop forever —
     auto-execution stops at the configured round cap, and the follow-up made
     at the cap drops "tools" from the request so the model is forced to
-    answer in text instead of the stream just hanging.
+    answer in text instead of the stream just hanging. That follow-up also
+    ends with a note that the cap was hit, so the model reports what its tool
+    calls did instead of writing more tool calls as text.
     """
     call_tool = _mock_mcp_environment(monkeypatch)
 
@@ -269,7 +273,17 @@ async def test_tool_call_rounds_are_capped(monkeypatch, max_agentic_loops, expec
     # Every follow-up before the cap still offered tools; only the capped one drops them.
     for call in aresponses_mock.call_args_list[:-1]:
         assert "tools" in call.kwargs
+        assert ROUND_CAP_NOTE not in call.kwargs["input"], "the cap note was sent before the cap was hit"
     assert "tools" not in aresponses_mock.call_args_list[-1].kwargs
+
+    capped_input: Final = aresponses_mock.call_args_list[-1].kwargs["input"]
+    assert capped_input[-1] == ROUND_CAP_NOTE, capped_input[-1]
+    assert capped_input.count(ROUND_CAP_NOTE) == 1, capped_input
+    assert _follow_up_tool_history(capped_input) == tuple(
+        chain.from_iterable(
+            (("function_call", f"call_{i}"), ("function_call_output", f"call_{i}")) for i in range(1, expected_cap + 1)
+        )
+    )
 
 
 @pytest.mark.parametrize(("max_agentic_loops", "expected_error"), ((0, ValueError), ("three", TypeError)))
