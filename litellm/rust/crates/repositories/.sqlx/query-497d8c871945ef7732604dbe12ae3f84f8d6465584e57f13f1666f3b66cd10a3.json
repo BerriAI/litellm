@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_EndUserTable\" (user_id, spend, blocked)\nVALUES ($1, $2, false)\nON CONFLICT (user_id) DO UPDATE SET spend = \"LiteLLM_EndUserTable\".spend + EXCLUDED.spend\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "497d8c871945ef7732604dbe12ae3f84f8d6465584e57f13f1666f3b66cd10a3"
+}

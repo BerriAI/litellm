@@ -199,6 +199,7 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         spend_log_write_batch_max_rows: _,
         redis_transaction_buffer_max_len: _,
         redis_transaction_buffer_ttl_seconds: _,
+        spend_rollup_lock_timeout_ms: _,
         anthropic_messages_detached_stream_drain_timeout_seconds: _,
         anthropic_messages_max_detached_stream_drains: _,
         legacy_multi_instance_rate_limiting,
@@ -354,7 +355,7 @@ fn general(
         additional_fields,
         database_url: _,
     } = &config.general_settings;
-    // `false` reads as unset: the gateway settles what it serves from deliveries either way.
+    // `false` reads as unset: the gateway applies what it serves itself either way.
     let ledger_written_off = use_spend_logs_ledger
         .as_ref()
         .is_some_and(|written| written.valid() == Some(&false));

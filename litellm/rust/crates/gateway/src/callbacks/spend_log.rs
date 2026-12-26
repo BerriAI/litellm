@@ -5,9 +5,11 @@
 //! The Python proxy's spend log monitor decides when the writer flushes, so the gateway runs its
 //! own: a pass every batch write interval and its jitter, or at once when a row asks for
 //! it, and a last drain at shutdown. A pass that fails keeps its rows at the head of the queue for
-//! the next one, unless `Delivery` parks it in the Redis transaction buffer as Python does.
+//! the next one, unless `Delivery` parks its deliveries in the Redis transaction buffer as Python
+//! does.
 
 use std::{
+    collections::BTreeSet,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -17,11 +19,16 @@ use litellm_callbacks_budgets::{Budgets, SpendReader};
 use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
 use litellm_config::{AccountingMode, Environment, SpendSettings};
 use litellm_redaction::TokenRedactor;
-use litellm_redis_store::{Remote, auth_cache::AuthCache, spend_counters::SpendCounters};
-use litellm_repositories::{Database, SpendLogRepository};
+use litellm_redis_store::{
+    Remote,
+    auth_cache::{AuthCache, AuthObject},
+    spend_counters::SpendCounters,
+};
+use litellm_repositories::{Database, SpendLogRepository, SpendLogWrite};
+use litellm_spend_log_row::ChargedTable;
 use litellm_spend_log_writer::{
     SpendLogWriter, WriterSettings,
-    ledger::{LedgerStore, PgLedgerStore, SpendLogFlusher},
+    ledger::{CHARGE_LOCK_TIMEOUT, Charges, LedgerStore, PgLedgerStore, SpendLogFlusher},
 };
 use rand::Rng;
 use tokio::sync::Notify;
@@ -67,57 +74,136 @@ fn settings(environment: &Environment) -> WriterSettings {
     }
 }
 
-/// Where a pass of queued rows goes, fixed when the writer starts: the row and its delivery go to
-/// Postgres, and a failed pass is parked in `park` for a Python pod to write, or stays queued
-/// without one.
+/// A store, then what Python's accounting worker does once the charges it applied commit
+/// (`invalidate_accounting_entities`): the cached project and team membership reservation rows
+/// a charge changed are dropped, from this process and from the Redis every pod shares. A
+/// delivery is not applied yet, so the pod that applies it drops them.
+pub struct Evicting<S> {
+    store: S,
+    charges: Charges,
+    auth_cache: Arc<AuthCache>,
+}
+
+impl<S: LedgerStore> LedgerStore for Evicting<S> {
+    async fn insert(&self, writes: &[SpendLogWrite]) -> Result<usize, litellm_db::Error> {
+        let written = self.store.insert(writes).await?;
+        let keys = match self.charges {
+            Charges::Applied => charged_cache_keys(writes),
+            Charges::Delivered => Vec::new(),
+        };
+        if !keys.is_empty()
+            && let Err(error) = self.auth_cache.delete(&keys).await
+        {
+            tracing::warn!(
+                error = %litellm_error::Report::new(&error),
+                "Spend tracking - the cached rows of charged projects and team members were not dropped"
+            );
+        }
+        Ok(written)
+    }
+}
+
+/// The auth cache keys of the projects and team memberships `writes` charge.
+fn charged_cache_keys(writes: &[SpendLogWrite]) -> Vec<String> {
+    let keys: BTreeSet<String> = writes
+        .iter()
+        .filter_map(|write| write.delivery.as_ref())
+        .flat_map(|delivery| {
+            litellm_spend_log_row::project(&serde_json::Value::Object(
+                delivery.accounting_payload.clone(),
+            ))
+        })
+        .filter_map(|charge| match charge.table {
+            ChargedTable::Project => {
+                Some(AuthObject::Project(charge.key("project_id")?.to_owned()))
+            }
+            ChargedTable::TeamMembership => Some(AuthObject::TeamMembershipReservation {
+                user_id: charge.key("user_id")?.to_owned(),
+                team_id: charge.key("team_id")?.to_owned(),
+            }),
+            _ => None,
+        })
+        .map(|object| object.key())
+        .collect();
+    keys.into_iter().collect()
+}
+
+/// `SPEND_ROLLUP_LOCK_TIMEOUT_MS` as Python reads it: at least one millisecond, and five seconds
+/// when it is unset or no integer.
+fn charge_lock_timeout(environment: &Environment) -> Duration {
+    environment
+        .spend_rollup_lock_timeout_ms
+        .map_or(CHARGE_LOCK_TIMEOUT, |ms| {
+            Duration::from_millis(u64::try_from(ms).unwrap_or(0).max(1))
+        })
+}
+
+/// Where a pass of queued rows goes, fixed when the writer starts. Each row goes to Postgres
+/// with its charge, which is applied in the same transaction or, on the ledger, stored as a
+/// delivery. A failed ledger pass is parked in `buffer` for a Python pod to write. Any other
+/// failed pass stays queued, since only the gateway applies the charges it holds.
 struct Delivery {
-    park: Option<TransactionBuffer>,
+    charges: Charges,
+    buffer: Option<TransactionBuffer>,
     keep_logs: bool,
 }
 
 impl Default for Delivery {
     fn default() -> Self {
         Self {
-            park: None,
+            charges: Charges::Applied,
+            buffer: None,
             keep_logs: true,
         }
     }
 }
 
 impl Delivery {
-    /// The delivery that serves `asked`, or the default when the gateway has none for it:
-    /// legacy accounting, which only Python carries out, buffered settings with no Redis
-    /// `buffer`, and unbuffered ones that turn the logs off. [`Delivery::settings`] then differs
-    /// from `asked`, which `admit` reads.
+    /// The delivery that serves `asked`, or the unbuffered one that keeps the logs when the
+    /// gateway has none for it: buffered settings with no Redis `buffer`, and unbuffered ones
+    /// that turn the logs off. [`Delivery::settings`] then differs from `asked`, which `admit`
+    /// reads.
     fn serving(asked: SpendSettings, buffer: Option<TransactionBuffer>) -> Self {
-        match (asked, buffer) {
-            (
-                SpendSettings {
-                    accounting: AccountingMode::Ledger,
-                    buffered: true,
-                    keep_logs,
-                },
-                Some(buffer),
-            ) => Self {
-                park: Some(buffer),
-                keep_logs,
+        let charges = match asked.accounting {
+            AccountingMode::Ledger => Charges::Delivered,
+            AccountingMode::Direct => Charges::Applied,
+        };
+        match (asked.buffered, buffer) {
+            (true, Some(buffer)) => Self {
+                charges,
+                buffer: Some(buffer),
+                keep_logs: asked.keep_logs,
             },
-            _ => Self::default(),
+            _ => Self {
+                charges,
+                ..Self::default()
+            },
         }
     }
 
     /// The spend settings this delivery carries out.
     fn settings(&self) -> SpendSettings {
         SpendSettings {
-            accounting: AccountingMode::Ledger,
-            buffered: self.park.is_some(),
+            accounting: match self.charges {
+                Charges::Delivered => AccountingMode::Ledger,
+                Charges::Applied => AccountingMode::Direct,
+            },
+            buffered: self.buffer.is_some(),
             keep_logs: self.keep_logs,
         }
+    }
+
+    /// Where a failed pass is parked: the Redis buffer, when the charges are deliveries a Python
+    /// pod can write.
+    fn park(&self) -> Option<&TransactionBuffer> {
+        self.buffer
+            .as_ref()
+            .filter(|_| self.charges == Charges::Delivered)
     }
 }
 
 /// The spend log writer the callback queues to, and what wakes its flush loop.
-pub struct SpendLogs<S: LedgerStore = PgLedgerStore> {
+pub struct SpendLogs<S: LedgerStore = Evicting<PgLedgerStore>> {
     writer: Arc<SpendLogWriter<S>>,
     wake: Arc<Notify>,
     interval: Duration,
@@ -151,10 +237,6 @@ impl SpendLog {
         asked: SpendSettings,
     ) -> Self {
         let settings = settings(environment);
-        let store = PgLedgerStore::new(
-            SpendLogRepository::new(database.clone()),
-            settings.transaction_timeout,
-        );
         let delivery = Delivery::serving(
             asked,
             redis.transaction_buffer.clone().map(|client| {
@@ -172,6 +254,17 @@ impl SpendLog {
                 )
             }),
         );
+        let store = PgLedgerStore::new(
+            SpendLogRepository::new(database.clone()),
+            settings.transaction_timeout,
+        )
+        .with_charges(delivery.charges)
+        .with_charge_lock_timeout(charge_lock_timeout(environment));
+        let store = Evicting {
+            store,
+            charges: delivery.charges,
+            auth_cache: auth_cache.clone(),
+        };
         let logs = SpendLogs::flushed(store, settings, batch_write_at, delivery);
         let counters = SpendCounters::new(redis.coordination.clone().map(|client| Remote {
             client,
@@ -206,7 +299,7 @@ impl SpendLog {
 
     /// The Redis lists a buffered delivery appends to, which the request counters share.
     pub(crate) fn buffered(&self) -> Option<TransactionBuffer> {
-        self.logs.delivery.park.clone()
+        self.logs.delivery.buffer.clone()
     }
 
     /// The spend counters the callback charges, which a spend reset another pod announces is
@@ -262,7 +355,7 @@ impl<S: LedgerStore + 'static> SpendLogs<S> {
     /// Delivers what is queued until the queue is empty or a delivery fails. A failed ledger
     /// batch is parked in Redis, or stays queued without a buffer to park it in.
     async fn flush(&self) {
-        let Delivery { park, keep_logs } = &self.delivery;
+        let (park, keep_logs) = (self.delivery.park(), &self.delivery.keep_logs);
         while !self.writer.is_empty() {
             let Err(failure) =
                 Box::pin(
@@ -364,6 +457,113 @@ mod tests {
             self.0.written.fetch_add(writes.len(), Ordering::SeqCst);
             Ok(writes.len())
         }
+    }
+
+    fn charged_member_of_a_project() -> SpendLogWrite {
+        let payload = json!({
+            "request_id": "r",
+            "call_type": "acompletion",
+            "api_key": "hashed",
+            "startTime": "2026-11-02T12:00:00+00:00",
+            "model": "claude",
+            "spend": 0.25,
+            "metadata": {
+                "accounting_entities": {
+                    "api_key": "hashed",
+                    "user": "u1",
+                    "team_id": "t1",
+                    "project_id": "p1",
+                },
+            },
+        });
+        let serde_json::Value::Object(accounting_payload) = payload else {
+            unreachable!("the payload is an object")
+        };
+        SpendLogWrite {
+            log: None,
+            delivery: Some(litellm_repositories::SpendLogDelivery {
+                delivery_id: "d".to_owned(),
+                request_id: "r".to_owned(),
+                accounting_payload,
+                is_batch: false,
+            }),
+        }
+    }
+
+    fn cached(objects: &[AuthObject]) -> Arc<AuthCache> {
+        let cache = AuthCache::new(None, Default::default());
+        objects.iter().for_each(|object| {
+            cache
+                .set_local(object, litellm_python_compat::Value::from(1_i64), None)
+                .unwrap();
+        });
+        Arc::new(cache)
+    }
+
+    #[rstest]
+    #[case::the_project(Charges::Applied, AuthObject::Project("p1".to_owned()), false)]
+    #[case::the_members_reservation(
+        Charges::Applied,
+        AuthObject::TeamMembershipReservation { user_id: "u1".to_owned(), team_id: "t1".to_owned() },
+        false
+    )]
+    #[case::another_project(Charges::Applied, AuthObject::Project("p2".to_owned()), true)]
+    #[case::the_team_itself(Charges::Applied, AuthObject::Team("t1".to_owned()), true)]
+    #[case::a_delivery_not_applied_yet(Charges::Delivered, AuthObject::Project("p1".to_owned()), true)]
+    #[tokio::test]
+    async fn an_applied_charge_drops_the_cached_rows_python_drops(
+        #[case] charges: Charges,
+        #[case] object: AuthObject,
+        #[case] kept: bool,
+    ) {
+        let auth_cache = cached(std::slice::from_ref(&object));
+        let store = Evicting {
+            store: Shared(Arc::default()),
+            charges,
+            auth_cache: auth_cache.clone(),
+        };
+        assert_eq!(
+            store
+                .insert(&[charged_member_of_a_project()])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(auth_cache.get_local(&object).unwrap().is_some(), kept);
+    }
+
+    fn unbuffered(accounting: AccountingMode, keep_logs: bool) -> SpendSettings {
+        SpendSettings {
+            accounting,
+            buffered: false,
+            keep_logs,
+        }
+    }
+
+    #[rstest]
+    #[case::direct(
+        unbuffered(AccountingMode::Direct, true),
+        unbuffered(AccountingMode::Direct, true)
+    )]
+    #[case::ledger(
+        unbuffered(AccountingMode::Ledger, true),
+        unbuffered(AccountingMode::Ledger, true)
+    )]
+    #[case::logs_turned_off(
+        unbuffered(AccountingMode::Direct, false),
+        unbuffered(AccountingMode::Direct, true)
+    )]
+    #[case::buffered_with_no_redis(
+        SpendSettings { buffered: true, ..unbuffered(AccountingMode::Ledger, false) },
+        unbuffered(AccountingMode::Ledger, true)
+    )]
+    fn an_unbuffered_delivery_charges_as_asked_and_keeps_the_logs(
+        #[case] asked: SpendSettings,
+        #[case] carried_out: SpendSettings,
+    ) {
+        let delivery = Delivery::serving(asked, None);
+        assert_eq!(delivery.settings(), carried_out);
+        assert!(delivery.park().is_none());
     }
 
     fn row(request_id: &str) -> QueuedSpendLog {
