@@ -6366,10 +6366,6 @@ def _clear_db_settings_beside_pass_through_endpoints(section: Section, store: Se
     )
 
 
-def _pass_through_list_fingerprint(db_endpoints: Sequence[SettingsJsonValue]) -> str:
-    return json.dumps(list(db_endpoints), sort_keys=True, default=str)
-
-
 def _general_settings_row_is_readable(row: _ConfigParamValueRow | None) -> bool:
     return row is None or row.param_value is None or isinstance(row.param_value, Mapping)
 
@@ -6665,7 +6661,6 @@ class ProxyConfig:
         self._warned_shadowed_keys: frozenset[tuple[Section, str]] = frozenset()
         self._warned_unmanaged_keys: frozenset[str] = frozenset()
         self._warned_unreadable_db_general_settings: bool = False
-        self._served_db_pass_through_endpoints: str | None = None
         # Held by the periodic pass-through reload from its row read through its serve, and by every other serve, so
         # a reload that read the row before an admin save landed cannot serve the old list after the save's.
         self.pass_through_serve_lock: Final = asyncio.Lock()
@@ -9333,16 +9328,6 @@ class ProxyConfig:
         self._publish_pass_through_endpoints(
             _with_auth_kept_where_served_with_auth(db_endpoints, frozenset(failure.path for failure in failures))
         )
-        self._served_db_pass_through_endpoints = None if failures else _pass_through_list_fingerprint(db_endpoints)
-
-    def _serves_db_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> bool:
-        endpoints: Final = (as_str_mapping(endpoint) or {} for endpoint in db_endpoints)
-        endpoint_ids: Final = frozenset(
-            endpoint_id for endpoint in endpoints if isinstance(endpoint_id := endpoint.get("id"), str)
-        )
-        return self._served_db_pass_through_endpoints == _pass_through_list_fingerprint(
-            db_endpoints
-        ) and InitPassThroughEndpointHelpers.serves_endpoints(endpoint_ids)
 
     _serve_pass_through_endpoints = serve_pass_through_endpoints
 
@@ -11372,8 +11357,7 @@ class ProxyConfig:
                     None if row is None or row.param_value is None else row.param_value.get("pass_through_endpoints")
                 )
                 db_endpoints: Final = stored if isinstance(stored, list) else []
-                if self._serves_db_pass_through_endpoints(db_endpoints):
-                    return
+                self.settings.apply_db_value("general_settings", "pass_through_endpoints", db_endpoints)
                 await self.serve_pass_through_endpoints(db_endpoints)
 
     @staticmethod

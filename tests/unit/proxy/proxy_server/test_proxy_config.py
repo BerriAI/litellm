@@ -5212,6 +5212,77 @@ async def test_ProxyConfig_reload_search_tools_from_db_honors_supported_db_objec
     mock_init.assert_not_awaited()
 
 
+@pytest.fixture
+def worker_serving_a_saved_open_pass_through(monkeypatch, tmp_path):
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _registered_pass_through_routes
+
+    stored = SimpleNamespace(
+        param_name="general_settings",
+        param_value={
+            "pass_through_endpoints": [
+                {"id": "team-open", "path": "/team-open/decide", "target": "https://team-open.example", "auth": False}
+            ]
+        },
+    )
+    prisma = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(return_value=stored)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("general_settings: {}\n")
+    saved_registry = dict(_registered_pass_through_routes)
+    yield ProxyConfig(), str(config_file)
+    _registered_pass_through_routes.clear()
+    _registered_pass_through_routes.update(saved_registry)
+
+
+def _open_to_a_caller_with_no_key(proxy_config: ProxyConfig, route: str) -> bool:
+    from fastapi import Request
+
+    from litellm.proxy.auth.auth_utils import pass_through_request_is_open
+
+    endpoints = proxy_config.settings.get("pass_through_endpoints")
+    request = Request({"type": "http", "method": "GET", "path": route, "headers": []})
+    return pass_through_request_is_open(
+        endpoints if isinstance(endpoints, list) else [], route, request, default_auth=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_saved_open_pass_through_stays_open_after_an_admin_read_back_on_a_reloaded_worker(
+    worker_serving_a_saved_open_pass_through,
+):
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    before_read_back = _open_to_a_caller_with_no_key(proxy_config, "/team-open/decide")
+    await proxy_config.get_config(config_file_path=config_file)
+    after_read_back = _open_to_a_caller_with_no_key(proxy_config, "/team-open/decide")
+
+    assert (before_read_back, after_read_back) == (True, True)
+
+
+@pytest.mark.asyncio
+async def test_a_reload_with_the_saved_list_unchanged_restores_the_auth_view_a_settings_write_replaced(
+    worker_serving_a_saved_open_pass_through,
+):
+    proxy_config, _ = worker_serving_a_saved_open_pass_through
+
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    proxy_config.settings["pass_through_endpoints"] = []
+    replaced = _open_to_a_caller_with_no_key(proxy_config, "/team-open/decide")
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    after_the_next_reload = _open_to_a_caller_with_no_key(proxy_config, "/team-open/decide")
+
+    assert (replaced, after_the_next_reload) == (False, True)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("supported_db_objects", "served"), [(["models"], False), (["pass_through_endpoints"], True)])
 async def test_ProxyConfig_reload_pass_through_endpoints_from_db_honors_supported_db_objects(
