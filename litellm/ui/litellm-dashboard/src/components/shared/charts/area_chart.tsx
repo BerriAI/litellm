@@ -15,7 +15,7 @@ export type AreaChartProps<TDatum extends Record<string, unknown>> = {
   categoryLabels?: Readonly<Record<string, string>>;
   colors?: readonly ChartColor[];
   valueFormatter?: (value: number) => string;
-  yAxisWidth?: number;
+  yAxisWidth?: number | "auto";
   showLegend?: boolean;
   showGridLines?: boolean;
   showTooltip?: boolean;
