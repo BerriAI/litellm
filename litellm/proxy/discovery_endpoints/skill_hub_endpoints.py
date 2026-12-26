@@ -60,6 +60,7 @@ from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep, SkillSubmissionRepositoryDep
 from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     SkillArchive,
+    agent_skill_archive_error,
     build_agent_skill_archive,
     pack_skill_archive,
     read_skill_archive_members,
@@ -432,7 +433,8 @@ async def upload_skill(
     if archive is None:
         if metadata is not None:
             return await _publish_legacy_upload(request, store, submissions, caller, content, metadata, version)
-        raise HTTPException(422, "Upload a valid Agent Skill with name and description in SKILL.md")
+        detail: Final = await asyncio.to_thread(agent_skill_archive_error, content)
+        raise HTTPException(422, detail or "Upload a valid Agent Skill with name and description in SKILL.md")
     return await _publish(request, store, submissions, caller, archive, version, None, metadata)
 
 
@@ -880,7 +882,15 @@ async def prepare_skill_replacement(
         if has_agent_skill_metadata(existing.manifest)
         else None
     )
-    if declared is not None and (archive is None or archive.declared_name != declared.name):
+    if declared is not None and archive is None:
+        detail: Final = await asyncio.to_thread(agent_skill_archive_error, content)
+        raise HTTPException(
+            422,
+            f"Replacement {detail}"
+            if detail is not None
+            else "Replacement SKILL.md must declare the existing skill name and a description",
+        )
+    if declared is not None and archive is not None and archive.declared_name != declared.name:
         raise HTTPException(422, "Replacement SKILL.md must declare the existing skill name and a description")
     if archive is not None:
         return await _prepare_agent_skill_replacement(
