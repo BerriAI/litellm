@@ -77,7 +77,9 @@ from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck
 from litellm.proxy.common_request_processing import (
     ANTHROPIC_LATE_SSE_FRAMING,
+    ANTHROPIC_PASSTHROUGH_LATE_SSE_FRAMING,
     OPENAI_FIRST_CHUNK_FRAMING,
+    LateSseFraming,
     RESPONSES_FIRST_CHUNK_FRAMING,
     RESPONSES_LATE_SSE_FRAMING,
     CostBreakdownHeaderValues,
@@ -16156,6 +16158,146 @@ def test_ttft_keepalive_ends_a_late_responses_failure_with_an_error_event_and_no
     finally:
         loop.run_until_complete(loop.shutdown_asyncgens())
         loop.close()
+
+
+@pytest.mark.parametrize(
+    "error_response,expected_type,expected_message,expected_fields",
+    [
+        (
+            JSONResponse(
+                status_code=529,
+                content={"type": "error", "error": {"type": "overloaded_error", "message": "upstream is busy"}},
+            ),
+            "overloaded_error",
+            "upstream is busy",
+            None,
+        ),
+        (
+            Response(status_code=500, content="upstream hung up before its first byte", media_type="text/plain"),
+            "api_error",
+            "upstream hung up before its first byte",
+            None,
+        ),
+        (
+            StreamingResponse(
+                iter(
+                    [
+                        b'data: {"error": {"message": "Violated content policy", "type": "invalid_request_error",'
+                        b' "code": "400", "provider_specific_fields": {"guardrail_name": "fruit-filter"}}}\n\n',
+                        b"data: [DONE]\n\n",
+                    ]
+                ),
+                status_code=400,
+                media_type="text/event-stream",
+            ),
+            "invalid_request_error",
+            "Violated content policy",
+            {"guardrail_name": "fruit-filter"},
+        ),
+        (
+            Response(status_code=502, content=b"<html>Bad gateway \xe9</html>", media_type="text/html"),
+            "api_error",
+            "<html>Bad gateway \ufffd</html>",
+            None,
+        ),
+    ],
+    ids=["anthropic_error_body", "plain_text_body", "guardrail_refusal_error_stream", "latin1_error_page"],
+)
+def test_ttft_keepalive_ends_a_late_anthropic_error_body_with_an_error_event_and_no_done(
+    error_response: Response, expected_type: str, expected_message: str, expected_fields: Mapping[str, str] | None
+) -> None:
+    async def slow_error_body() -> Response:
+        await asyncio.sleep(0.2)
+        return error_response
+
+    async def collect_and_check() -> None:
+        response: Final = await open_sse_before_first_byte(
+            slow_error_body(), ping_interval_seconds=0.05, late_framing=ANTHROPIC_LATE_SSE_FRAMING
+        )
+        collected: Final = await _drain(response)
+
+        assert collected[0] == TTFT_PING
+        assert b"data: [DONE]\n\n" not in collected
+        event_line, data_line = collected[-1].decode().strip().split("\n")
+        event: Final = json.loads(data_line.removeprefix("data: "))
+        assert event_line == "event: error"
+        assert event["type"] == "error"
+        assert (event["error"]["type"], event["error"]["message"]) == (expected_type, expected_message)
+        assert event["error"].get("provider_specific_fields") == expected_fields
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        loop.run_until_complete(collect_and_check())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
+_FUTURE_ANTHROPIC_ERROR: Final = MappingProxyType(
+    {
+        "type": "error",
+        "error": {"type": "some_future_error", "message": "upstream says no", "extra_field": "kept upstream"},
+        "request_id": "req_probe_1",
+    }
+)
+_VERTEX_RATE_LIMIT_ERROR: Final = MappingProxyType(
+    {
+        "error": {
+            "code": 429,
+            "message": "Quota exceeded",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "7s"}],
+        }
+    }
+)
+
+
+def _late_error_event_after_a_ping(error_response: Response, late_framing: LateSseFraming) -> Mapping[str, object]:
+    async def slow_error_body() -> Response:
+        await asyncio.sleep(0.2)
+        return error_response
+
+    async def collect() -> list[bytes]:
+        response: Final = await open_sse_before_first_byte(
+            slow_error_body(), ping_interval_seconds=0.05, late_framing=late_framing
+        )
+        return await _drain(response)
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        collected: Final = loop.run_until_complete(collect())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+    assert collected[0] == TTFT_PING
+    assert b"data: [DONE]\n\n" not in collected
+    event_line, data_line = collected[-1].decode().strip().split("\n")
+    assert event_line == "event: error"
+    return json.loads(data_line.removeprefix("data: "))
+
+
+@pytest.mark.parametrize("late_framing", [ANTHROPIC_LATE_SSE_FRAMING, ANTHROPIC_PASSTHROUGH_LATE_SSE_FRAMING])
+def test_ttft_keepalive_keeps_every_field_of_a_late_anthropic_error_body(late_framing: LateSseFraming) -> None:
+    error_response: Final = JSONResponse(status_code=400, content=dict(_FUTURE_ANTHROPIC_ERROR))
+
+    assert _late_error_event_after_a_ping(error_response, late_framing) == _FUTURE_ANTHROPIC_ERROR
+
+
+def test_ttft_keepalive_relays_a_late_provider_error_body_unchanged_on_an_anthropic_passthrough() -> None:
+    error_response: Final = JSONResponse(status_code=429, content=dict(_VERTEX_RATE_LIMIT_ERROR))
+
+    event: Final = _late_error_event_after_a_ping(error_response, ANTHROPIC_PASSTHROUGH_LATE_SSE_FRAMING)
+
+    assert event == _VERTEX_RATE_LIMIT_ERROR
+
+
+def test_ttft_keepalive_rebuilds_a_late_non_json_page_on_an_anthropic_passthrough() -> None:
+    error_response: Final = Response(status_code=502, content=b"<html>Bad gateway \xe9</html>", media_type="text/html")
+
+    event: Final = _late_error_event_after_a_ping(error_response, ANTHROPIC_PASSTHROUGH_LATE_SSE_FRAMING)
+
+    assert event == {"type": "error", "error": {"type": "api_error", "message": "<html>Bad gateway \ufffd</html>"}}
 
 
 async def _slow_passthrough_block() -> Response:

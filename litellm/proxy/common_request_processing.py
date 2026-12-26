@@ -2198,6 +2198,42 @@ def _anthropic_late_failure_frames(exc: Exception) -> tuple[str, ...]:
     )
 
 
+def _late_error_payload(body: bytes) -> str:
+    text: Final = body.decode(errors="replace")
+    return _responses_event_data_payload(text.split("\n\n", 1)[0]) or text
+
+
+def _late_error_json(payload: str) -> Mapping[str, object] | None:
+    try:
+        return object_mapping(_DECODED_JSON.validate_json(payload))
+    except ValidationError:
+        return None
+
+
+def _anthropic_late_error_frame(status_code: int, body: bytes, keeps_provider_errors: bool) -> str:
+    payload: Final = _late_error_payload(body)
+    error_body: Final = _late_error_json(payload)
+    if error_body is not None and (keeps_provider_errors or error_body.get("type") == "error"):
+        return f"event: error\ndata: {json.dumps(error_body)}\n\n"
+    error_object: Final = sse_error_object(payload)
+    message: Final = None if error_object is None else error_object.get("message")
+    return anthropic_error_sse_frame(
+        status_code=status_code,
+        raw_message=message if isinstance(message, str) else payload,
+        provider_specific_fields=None
+        if error_object is None
+        else object_mapping(error_object.get("provider_specific_fields")),
+    )
+
+
+def _anthropic_late_body_frames(produced: object, keeps_provider_errors: bool) -> tuple[bytes, ...]:
+    status_code: Final = require_attributes(produced, _CarriesStatusCode, "status_code").status_code
+    if status_code < HTTPStatus.BAD_REQUEST:
+        return _openai_late_body_frames(produced)
+    body: Final = bytes(require_attributes(produced, _RenderedBody, "body").body)
+    return (_anthropic_late_error_frame(status_code, body, keeps_provider_errors).encode(),)
+
+
 def _stream_failure_frame(
     failure: Exception,
     serialize_error: StreamErrorSerializer,
@@ -2295,7 +2331,14 @@ def _google_late_body_frames(produced: object) -> tuple[bytes, ...]:
 
 OPENAI_LATE_SSE_FRAMING: Final = LateSseFraming(failure=_openai_late_failure_frames, body=_openai_late_body_frames)
 ANTHROPIC_LATE_SSE_FRAMING: Final = LateSseFraming(
-    failure=_anthropic_late_failure_frames, body=_openai_late_body_frames
+    failure=_anthropic_late_failure_frames,
+    body=partial(_anthropic_late_body_frames, keeps_provider_errors=False),
+    frames_error_status_streams=True,
+)
+ANTHROPIC_PASSTHROUGH_LATE_SSE_FRAMING: Final = LateSseFraming(
+    failure=_anthropic_late_failure_frames,
+    body=partial(_anthropic_late_body_frames, keeps_provider_errors=True),
+    frames_error_status_streams=True,
 )
 RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_responses_late_failure_frames, body=_responses_late_body_frames

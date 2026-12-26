@@ -140,8 +140,10 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy modul
     user_api_key_auth_websocket_for_model,
 )
 from litellm.proxy.common_request_processing import (
+    ANTHROPIC_PASSTHROUGH_LATE_SSE_FRAMING,
     GOOGLE_LATE_SSE_FRAMING,
     OPENAI_LATE_SSE_FRAMING,
+    LateSseFraming,
     ProxyBaseLLMRequestProcessing,
     model_deployments_support_stream_options,
     open_sse_before_first_byte,
@@ -1638,6 +1640,7 @@ async def anthropic_proxy_route(
         target=str(updated_url),
         custom_headers=await _upstream_headers_for_anthropic_route(request, user_api_key_dict, auth_header),
         is_streaming_request=is_streaming_request,
+        late_sse_framing=ANTHROPIC_PASSTHROUGH_LATE_SSE_FRAMING,
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
         request,
@@ -3405,6 +3408,14 @@ async def get_vertex_ai_allowed_incoming_headers(request: Request) -> Mapping[st
     return await filter_iap_provider_headers(request, headers, _proxy_general_settings())
 
 
+def _vertex_late_sse_framing(endpoint: str) -> LateSseFraming:
+    if "streamGenerateContent" in endpoint:
+        return GOOGLE_LATE_SSE_FRAMING
+    if "publishers/anthropic/" in endpoint:
+        return ANTHROPIC_PASSTHROUGH_LATE_SSE_FRAMING
+    return OPENAI_LATE_SSE_FRAMING
+
+
 def _is_vertex_anthropic_count_tokens_route(endpoint: str) -> bool:
     return endpoint.rsplit("/", 1)[-1].split(":", 1)[0] == "count-tokens"
 
@@ -4030,7 +4041,7 @@ async def _relay_vertex_call(
         upstream_request_filter=partial(
             _with_vertex_request_labels, _vertex_label_placement(request.method, updated_url.path)
         ),
-        late_sse_framing=(GOOGLE_LATE_SSE_FRAMING if "streamGenerateContent" in endpoint else OPENAI_LATE_SSE_FRAMING),
+        late_sse_framing=_vertex_late_sse_framing(endpoint),
     )  # dynamically construct pass-through endpoint based on incoming path
 
     try:
