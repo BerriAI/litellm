@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import reduce
 from itertools import accumulate, chain, count, groupby, pairwise
+from operator import itemgetter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
 
@@ -75,8 +76,10 @@ from litellm.llms.anthropic.messages.stream_assembly import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
+    message_slot_texts,
     message_speech_styles,
     stream_item_field,
+    stream_item_items,
     with_speech_style,
 )
 from litellm.proxy._types import UserAPIKeyAuth
@@ -573,17 +576,130 @@ async def _anonymized_parts(
     return tuple(anonymized.split(separator))
 
 
+def _tool_call_arguments(tool_call: ChatCompletionToolCallChunk | ChatCompletionMessageToolCall) -> str | None:
+    arguments: Final = stream_item_field(stream_item_field(tool_call, "function"), "arguments")
+    return arguments if isinstance(arguments, str) else None
+
+
+def _with_tool_call_arguments(
+    tool_call: ChatCompletionToolCallChunk | ChatCompletionMessageToolCall, arguments: str
+) -> ChatCompletionToolCallChunk | ChatCompletionMessageToolCall:
+    if isinstance(tool_call, dict):
+        return {**tool_call, "function": {**tool_call["function"], "arguments": arguments}}
+    return tool_call.model_copy(update={"function": tool_call.function.model_copy(update={"arguments": arguments})})
+
+
 async def _processed_tool_call(
     tool_call: ChatCompletionToolCallChunk | ChatCompletionMessageToolCall,
     process_arguments: Callable[[str], Awaitable[str]],
 ) -> ChatCompletionToolCallChunk | ChatCompletionMessageToolCall:
-    arguments: Final = stream_item_field(stream_item_field(tool_call, "function"), "arguments")
-    if not isinstance(arguments, str):
+    arguments: Final = _tool_call_arguments(tool_call)
+    if arguments is None or not arguments:
         return tool_call
-    processed: Final = await process_arguments(arguments)
-    if isinstance(tool_call, dict):
-        return {**tool_call, "function": {**tool_call["function"], "arguments": processed}}
-    return tool_call.model_copy(update={"function": tool_call.function.model_copy(update={"arguments": processed})})
+    return _with_tool_call_arguments(tool_call, await process_arguments(arguments))
+
+
+_LITERAL_TOKEN: Final = re.compile(r"<[^<>\s]+_\d+>")
+
+
+@dataclass(frozen=True, slots=True)
+class _TextSlot:
+    index: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolCallSlot:
+    index: int
+
+
+def _literal_tokens(text: str) -> frozenset[str]:
+    return frozenset(text[match.start() : match.end()] for match in _LITERAL_TOKEN.finditer(text))
+
+
+def _segment_literal_tokens(segment: tuple[_TextSlot | _ToolCallSlot, str]) -> frozenset[str]:
+    slot, source = segment
+    if isinstance(slot, _TextSlot):
+        return _literal_tokens(source)
+    tokens: Final = _json_tokens(source)
+    if not tokens or not _is_json_or_cut_json(source, tokens):
+        return _literal_tokens(source)
+    return frozenset(chain.from_iterable(_literal_tokens(token.value) for token in tokens))
+
+
+def _texts_only_the_model_wrote(messages: Sequence[Mapping[str, object]]) -> frozenset[object]:
+    written_by_model: Final = chain.from_iterable(
+        (*message_slot_texts(message), message.get("reasoning_content"))
+        for message in messages
+        if message.get("role") == "assistant"
+    )
+    written_by_others: Final = chain.from_iterable(
+        message_slot_texts(message) for message in messages if message.get("role") != "assistant"
+    )
+    return frozenset(written_by_model) - frozenset(written_by_others)
+
+
+def _free_token(entity_type: str, numbers: Iterator[int], held: Mapping[str, str], reserved: frozenset[str]) -> str:
+    candidates: Final = (f"<{entity_type}_{number}>" for number in numbers)
+    return next(token for token in candidates if token not in held and token not in reserved)
+
+
+def _conversation_segments(
+    texts: Sequence[str], arguments: Sequence[str | None], tool_call_text_offsets: Sequence[int]
+) -> Iterator[tuple[_TextSlot | _ToolCallSlot, str]]:
+    """Every text and tool call argument string in the order the conversation holds them."""
+    offsets: Final = (
+        tool_call_text_offsets if len(tool_call_text_offsets) == len(arguments) else (len(texts),) * len(arguments)
+    )
+    keyed: Final = sorted(
+        chain(
+            (((index, 1, 0), _TextSlot(index), text) for index, text in enumerate(texts)),
+            (
+                ((offset, 0, index), _ToolCallSlot(index), source)
+                for index, (offset, source) in enumerate(zip(offsets, arguments, strict=True))
+                if source
+            ),
+        ),
+        key=itemgetter(0),
+    )
+    return ((slot, source) for _, slot, source in keyed)
+
+
+def _unmask_exact_pii_text(text: str, pii_tokens: Mapping[str, str]) -> str:
+    return reduce(lambda current, item: current.replace(item[0], item[1]), pii_tokens.items(), text)
+
+
+def _unmask_exact_pii_json(text: str, pii_tokens: Mapping[str, str]) -> str:
+    tokens: Final = _json_tokens(text)
+    if not tokens or not _is_json_or_cut_json(text, tokens):
+        return _unmask_exact_pii_text(text, pii_tokens)
+    values: Final = tuple(_unmask_exact_pii_text(token.value, pii_tokens) for token in tokens)
+    return _with_json_values(text, tokens, values)
+
+
+def _write_item_field(item: object, field: str, value: str) -> None:
+    if isinstance(item, dict):
+        item[field] = value  # rebind-ok: in-place write-back on response item
+    else:
+        setattr(item, field, value)
+
+
+def _is_responses_stream_item(chunk: object) -> bool:
+    event_type: Final = stream_item_field(chunk, "type")
+    return isinstance(event_type, str) and event_type.startswith("response.")
+
+
+def _metadata_pii_tokens(metadata: object) -> Mapping[str, str]:
+    return _string_pii_tokens(stream_item_field(metadata, "pii_tokens"))
+
+
+def _exact_unmask_processor(pii_tokens: Mapping[str, str]) -> _PiiProcessor:
+    async def unmasked_text(text: str) -> str:
+        return _unmask_exact_pii_text(text, pii_tokens)
+
+    async def unmasked_parts(parts: Sequence[_TextPart]) -> tuple[str, ...]:
+        return tuple(_unmask_exact_pii_text(part.text, pii_tokens) for part in parts)
+
+    return _PiiProcessor(unmasked_text, unmasked_parts)
 
 
 async def _coalesce_first_sse_frame(
@@ -741,7 +857,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.output_parse_pii = output_parse_pii or False
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
-        self._callback_role = _callback_role
+        self.callback_role: Final = _callback_role
+        if self.output_parse_pii and not self.apply_to_output:
+            self.streaming_transform_mode: Final = "buffered_rewrite"
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
         # also run on post_call to unmask/mask the response.  Expand the event_hook
@@ -1312,6 +1430,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         analyze_results: Sequence[PresidioAnalyzeResponseItem] | _PresidioAnonymizeResponse,
         request_data: dict | None,
         masked_entity_count: dict[str, int],
+        reserved_tokens: frozenset[str] = frozenset(),
     ) -> str:
         # output_parse_pii is True — we need sequentially numbered
         # tokens and a pii_tokens mapping for later unmasking.
@@ -1332,14 +1451,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         pii_tokens: Final = cast("dict[str, str]", request_data["metadata"]["pii_tokens"])  # cast-ok: this hook's map
 
         runs: Final = _resolve_overlapping_spans(_analyze_items(analyze_results))
-        # Every message and content part numbers its runs from 1 into this one map. A value
-        # already in the map keeps its token, whatever its position here, and a token the
-        # map holds for a different value takes a spare number that no token holds yet.
         spare_numbers: Final = count(max(len(pii_tokens), len(runs)) + 1)
         holders: Final = {
             (match[1], value): token
             for token, value in reversed(tuple(_string_pii_tokens(pii_tokens).items()))
-            if (match := _NUMBERED_TOKEN.fullmatch(token))
+            if token not in reserved_tokens and (match := _NUMBERED_TOKEN.fullmatch(token))
         }
         metadata: Final = cast("Mapping[str, object]", request_data["metadata"])  # cast-ok: hook metadata above
         reused: Final = dict(_reused_pii_tokens(metadata))
@@ -1354,12 +1470,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             numbered = f"<{run.entity_type}_{seq}>"
             token = (
                 numbered
-                if numbered not in pii_tokens
-                else next(
-                    spare
-                    for spare in (f"<{run.entity_type}_{number}>" for number in spare_numbers)
-                    if spare not in pii_tokens
-                )
+                if numbered not in pii_tokens and numbered not in reserved_tokens
+                else _free_token(run.entity_type, spare_numbers, pii_tokens, reserved_tokens)
             )
             pii_tokens[token] = original
             holders[run.entity_type, original] = token
@@ -1377,6 +1489,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         output_parse_pii: bool,
         masked_entity_count: dict[str, int],
         request_data: dict[str, object] | None = None,
+        reserved_tokens: frozenset[str] = frozenset(),
     ) -> str:
         """
         Send analysis results to the Presidio anonymizer endpoint to get redacted text
@@ -1396,7 +1509,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 return self._finalize_presidio_anonymize_simple(redacted_text, masked_entity_count)
 
             return self._finalize_presidio_anonymize_numbered_tokens(
-                text, analyze_results, request_data, masked_entity_count
+                text, analyze_results, request_data, masked_entity_count, reserved_tokens
             )
         except Exception as e:
             # Sanitize exception to avoid leaking the original text (which may
@@ -1477,11 +1590,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         output_parse_pii: bool,
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],
+        reserved_tokens: frozenset[str] = frozenset(),
     ) -> str:
         """
         Calls Presidio Analyze + Anonymize endpoints for PII Analysis + Masking
         """
-        (checked,) = await self._check_pii_parts((_TextPart(text),), output_parse_pii, presidio_config, request_data)
+        (checked,) = await self._check_pii_parts(
+            (_TextPart(text),), output_parse_pii, presidio_config, request_data, reserved_tokens
+        )
         return checked
 
     async def _check_pii_parts(
@@ -1490,6 +1606,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         output_parse_pii: bool,
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: the guardrail trace is recorded on the request dict
+        reserved_tokens: frozenset[str] = frozenset(),
     ) -> tuple[str, ...]:
         async def anonymized(text: str, results: _Detections) -> str:
             return await self.anonymize_text(
@@ -1498,6 +1615,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 output_parse_pii=output_parse_pii,
                 masked_entity_count=masked_entity_count,
                 request_data=request_data,
+                reserved_tokens=reserved_tokens,
             )
 
         async def detections(text: str) -> _Detections:
@@ -1520,7 +1638,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             else:
                 # First get analysis results
                 analyze_results = await _with_cut_keys_detected(
-                    parts, await detections("".join(part.before + part.text for part in parts)), detections
+                    parts,
+                    await detections("".join(part.before.replace('"', " ") + part.text for part in parts)),
+                    detections,
                 )
 
                 # Then anonymize the text using the analysis results
@@ -1677,7 +1797,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """
         Masks the input and output before logging to langfuse, datadog, etc.
         """
-        masks_response_only: Final = self._callback_role is not None and self.apply_to_output
+        masks_response_only: Final = self.callback_role is not None and self.apply_to_output
         if call_type in ("completion", "acompletion") and not masks_response_only:  # /chat/completions requests
             messages: Final[list | None] = kwargs.get("messages", None)
             if messages is None:
@@ -1827,8 +1947,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         output_parse_pii: bool,
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: check_pii records its guardrail trace on the request dict
+        reserved_tokens: frozenset[str] = frozenset(),
     ) -> _PiiProcessor:
         async def masked_text(text: str) -> str:
+            if reserved_tokens:
+                return await self.check_pii(
+                    text=text,
+                    output_parse_pii=output_parse_pii,
+                    presidio_config=presidio_config,
+                    request_data=request_data,
+                    reserved_tokens=reserved_tokens,
+                )
             return await self.check_pii(
                 text=text,
                 output_parse_pii=output_parse_pii,
@@ -1837,7 +1966,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             )
 
         async def masked_parts(parts: Sequence[_TextPart]) -> tuple[str, ...]:
-            return await self._check_pii_parts(parts, output_parse_pii, presidio_config, request_data)
+            return await self._check_pii_parts(
+                parts, output_parse_pii, presidio_config, request_data, reserved_tokens=reserved_tokens
+            )
 
         return _PiiProcessor(masked_text, masked_parts)
 
@@ -1878,7 +2009,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """
         processor: Final = self._pii_processor(request_data, mode)
         pii_processed_text: Final = processor.text
-        pii_processed_arguments: Final = processor.json
+        pii_processed_arguments: Final = (
+            _exact_unmask_processor(_metadata_pii_tokens(request_data.get("metadata"))).json
+            if mode == "unmask"
+            else processor.json
+        )
         for choice in response.choices:
             message: Message | None = getattr(choice, "message", None)
             if message is None:
@@ -2028,11 +2163,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 yield masked_chunk
 
         except Exception as e:
-            if not all_chunks or isinstance(e, BlockedPiiEntityError):
-                raise
-            verbose_proxy_logger.error("Error masking streaming PII output: %s", e)
-            for chunk in all_chunks:
-                yield chunk
+            if all_chunks and not isinstance(e, BlockedPiiEntityError):
+                verbose_proxy_logger.error("Error masking streaming PII output: %s", e)
+            raise
 
     def _whole_stream_masking(
         self,
@@ -2108,7 +2241,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         return anthropic_sse_chunks_rewritten(chunks, blocks, masked_blocks, masked_error_data)
 
     @staticmethod
-    def _unmask_sse_bytes_chunk(chunk: bytes, pii_tokens: dict[str, str]) -> bytes:
+    def _unmask_sse_bytes_chunk(chunk: bytes, pii_tokens: Mapping[str, str]) -> bytes:
         try:
             text: Final = chunk.decode("utf-8")
         except UnicodeDecodeError:
@@ -2145,24 +2278,128 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """
         Unmask PII tokens in-place for a ``response.completed`` / ``response.incomplete`` Responses API event.
 
-        The chunk carries a ``response`` attribute (ResponsesAPIResponse) whose
-        ``output`` list holds message items.  Each item has a ``content`` list of
-        blocks; text blocks expose a ``.text`` string attribute.  We walk the tree
-        and replace every PII token with its original value.
+        Walks message ``content`` blocks and tool call payloads (``arguments`` / ``input``) and
+        replaces every PII token with its original value.
         """
-        response_obj: Final[object] = getattr(chunk, "response", None)
+        response_obj: Final[object] = stream_item_field(chunk, "response")
         if response_obj is None:
             return
 
-        output: Final = getattr(response_obj, "output", None) or []
-        for output_item in output:
-            content = getattr(output_item, "content", None) or []
-            for content_block in content:
-                if isinstance(content_block, dict):
-                    if isinstance(content_block.get("text"), str):
-                        content_block["text"] = self._unmask_pii_text(content_block["text"], pii_tokens, reused)
-                elif hasattr(content_block, "text") and isinstance(content_block.text, str):
-                    content_block.text = self._unmask_pii_text(content_block.text, pii_tokens, reused)
+        for output_item in stream_item_items(response_obj, "output"):
+            for content_block in stream_item_items(output_item, "content"):
+                block_text = stream_item_field(content_block, "text")
+                if isinstance(block_text, str):
+                    _write_item_field(content_block, "text", self._unmask_pii_text(block_text, pii_tokens, reused))
+            if stream_item_field(output_item, "type") == "custom_tool_call":
+                tool_input = stream_item_field(output_item, "input")
+                if isinstance(tool_input, str) and tool_input:
+                    _write_item_field(output_item, "input", _unmask_exact_pii_json(tool_input, pii_tokens))
+                continue
+            arguments = stream_item_field(output_item, "arguments")
+            if isinstance(arguments, str) and arguments:
+                _write_item_field(output_item, "arguments", _unmask_exact_pii_json(arguments, pii_tokens))
+
+    def _unmask_standalone_responses_event(
+        self, event: object, pii_tokens: Mapping[str, str], reused: _TokenCounts
+    ) -> None:
+        event_type: Final = stream_item_field(event, "type")
+        if event_type in ("response.completed", "response.incomplete"):
+            self._unmask_responses_api_completed_chunk(event, pii_tokens, reused)
+        elif event_type == "response.function_call_arguments.delta":
+            delta: Final = stream_item_field(event, "delta")
+            if isinstance(delta, str):
+                try:
+                    json.loads(delta)
+                except (ValueError, RecursionError):
+                    return
+                _write_item_field(event, "delta", _unmask_exact_pii_json(delta, pii_tokens))
+
+    async def _restore_chat_in_mixed_stream(
+        self,
+        chunks: Sequence[object],
+        request_data: dict[str, object],  # mutable-ok: guardrail handlers share the per-request state dict
+        held_text: Mapping[int, str],
+        streamed_tokens: Mapping[int, _TokenCounts],
+        pii_tokens: Mapping[str, str],
+        reused: _TokenCounts,
+    ) -> tuple[object, ...]:
+        from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+        source: Final = [chunk for chunk in chunks if isinstance(chunk, ModelResponseStream) and chunk.choices]
+        if not source:
+            return tuple(chunks)
+
+        chat_chunks: Final = copy.deepcopy(source)
+        if not all(map(_streams_only_text, chat_chunks)):
+            handler: Final = OpenAIChatCompletionsHandler()
+            ended: Final = handler.released_stream_as_ended(chat_chunks)
+            await handler.process_output_streaming_response(
+                responses_so_far=[chunk for chunk in ended if isinstance(chunk, ModelResponseStream)],
+                guardrail_to_apply=self,
+                request_data=request_data,
+                deliver_ended_stream_rewrites=True,
+            )
+        starts: Final = _placeholder_starts(pii_tokens)
+        pending, counts = held_text, streamed_tokens
+        for original, target in zip(source, chat_chunks, strict=True):
+            text_chunk, pending, counts = self._unmasked_text_chunk(
+                original, pending, counts, pii_tokens, starts, reused
+            )
+            for src, dst in zip(text_chunk.choices, target.choices, strict=True):
+                dst.delta.content = src.delta.content
+        last: Final = {choice.index: choice.delta for choice in chain.from_iterable(c.choices for c in chat_chunks)}
+        for index, suffix in pending.items():
+            if suffix and index in last:
+                tail = self._unmask_pii_text(suffix, pii_tokens, reused, counts.get(index, _NO_COUNTS))
+                last[index].content = (last[index].content or "") + tail
+        restored: Final = iter(chat_chunks)
+        return tuple(
+            next(restored) if isinstance(chunk, ModelResponseStream) and chunk.choices else chunk for chunk in chunks
+        )
+
+    async def _unmask_responses_stream(
+        self,
+        chat_prefix: Sequence[ModelResponseStream],
+        first_event: object,
+        rest: AsyncIterator[object],
+        request_data: dict[str, object],  # mutable-ok: guardrail handlers share the per-request state dict
+        pii_tokens: Mapping[str, str],
+        held_text: Mapping[int, str],
+        streamed_tokens: Mapping[int, _TokenCounts],
+        reused: _TokenCounts,
+    ) -> tuple[object, ...]:
+        from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+        from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
+
+        tail: Final = [
+            self._unmask_sse_bytes_chunk(chunk, pii_tokens) if isinstance(chunk, bytes) else chunk
+            async for chunk in _prepended(first_event, rest)
+        ]
+        chunks: Final = await self._restore_chat_in_mixed_stream(
+            (*chat_prefix, *tail), request_data, held_text, streamed_tokens, pii_tokens, reused
+        )
+        events: Final = [chunk for chunk in chunks if _is_responses_stream_item(chunk)]
+        if len(events) == 1 and stream_item_field(events[0], "type") in (
+            "response.completed",
+            "response.incomplete",
+            "response.function_call_arguments.delta",
+        ):
+            self._unmask_standalone_responses_event(events[0], pii_tokens, reused)
+            return chunks
+        rewritten: Final = copy.deepcopy(events)
+        try:
+            await OpenAIResponsesHandler().process_output_streaming_response(
+                responses_so_far=rewritten,
+                guardrail_to_apply=self,
+                request_data=request_data,
+                deliver_ended_stream_rewrites=True,
+            )
+        except UndeliverableStreamRewrite:
+            for event in events:
+                self._unmask_standalone_responses_event(event, pii_tokens, reused)
+            return chunks
+        restored: Final = iter(rewritten)
+        return tuple(next(restored) if _is_responses_stream_item(chunk) else chunk for chunk in chunks)
 
     def _unmasked_text_chunk(
         self,
@@ -2278,6 +2515,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         pii_tokens: Final = _string_pii_tokens(metadata.get("pii_tokens"))
 
         remaining_chunks: list[ModelResponseStream] = []
+        events: tuple[object, ...] = ()  # rebind-ok: a Responses event switches the remaining stream to buffered replay
         starts: Final = _placeholder_starts(pii_tokens)
         reused: Final = _reused_pii_tokens(metadata)
         held_text: Mapping[int, str] = {}  # rebind-ok: each text chunk hands its unfinished placeholder to the next
@@ -2285,7 +2523,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         last_text_chunk: ModelResponseStream | None = None  # rebind-ok: the latest text chunk shapes a flush chunk
         saw_non_chat_chunk = False
         try:
-            async for chunk in response:
+            stream: Final = response.__aiter__()
+            async for chunk in stream:
                 if isinstance(chunk, ModelResponseStream):
                     if saw_non_chat_chunk:
                         yield chunk
@@ -2298,35 +2537,43 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         )
                         yield unmasked_chunk
                 elif isinstance(chunk, bytes):
-                    if pii_tokens:
-                        yield self._unmask_sse_bytes_chunk(chunk, dict(pii_tokens))
-                    else:
-                        yield chunk
-                    continue
+                    yield self._unmask_sse_bytes_chunk(chunk, pii_tokens) if pii_tokens else chunk
+                elif not remaining_chunks and stream_item_field(chunk, "type") in (
+                    "response.created",
+                    "response.queued",
+                    "response.in_progress",
+                ):
+                    yield chunk
+                elif _is_responses_stream_item(chunk):
+                    events = await self._unmask_responses_stream(
+                        remaining_chunks, chunk, stream, request_data, pii_tokens, held_text, streamed_tokens, reused
+                    )
+                    chat = (event for event in events if isinstance(event, ModelResponseStream))
+                    resumed = frozenset(choice.index for choice in chain.from_iterable(item.choices for item in chat))
+                    held_text = {index: text for index, text in held_text.items() if index not in resumed}
+                    remaining_chunks = []
+                    break
                 else:
                     if not saw_non_chat_chunk:
                         for buffered_chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
                             yield buffered_chunk
                         remaining_chunks = []
                         held_text = {}
-                    chunk_type = getattr(chunk, "type", None)
-                    if chunk_type in ("response.completed", "response.incomplete") and pii_tokens:
-                        self._unmask_responses_api_completed_chunk(chunk, pii_tokens, reused)
                     saw_non_chat_chunk = True
                     yield chunk
-
-            if saw_non_chat_chunk:
-                return
 
             async for unmasked_chunk in self._unmasked_buffered_chunks(
                 remaining_chunks, held_text, streamed_tokens, last_text_chunk, request_data, pii_tokens, reused
             ):
                 yield unmasked_chunk
+            for event in events:
+                yield event
 
         except Exception as e:
             verbose_proxy_logger.error("Error in PII streaming processing: %s", e)
             for chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
                 yield chunk
+            raise
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -2381,6 +2628,24 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         return None
 
+    async def apply_exact_unmask(
+        self, inputs: "GenericGuardrailAPIInputs", exact_tokens: Mapping[str, str], reused: _TokenCounts
+    ) -> "GenericGuardrailAPIInputs":
+        texts: Final = inputs.get("texts", [])
+        tool_calls: Final = inputs.get("tool_calls") or ()
+        unmasked_texts: Final = [self._unmask_pii_text(text, exact_tokens, reused) for text in texts]
+        if not tool_calls or not exact_tokens:
+            return {**inputs, "texts": unmasked_texts}
+        tool_unmasker: Final = _exact_unmask_processor(exact_tokens)
+        unmasked_tool_calls: Final = [await _processed_tool_call(call, tool_unmasker.json) for call in tool_calls]
+        return {
+            **inputs,
+            "texts": unmasked_texts,
+            "tool_calls": cast(  # cast-ok: each call keeps the type it came in as
+                list[ChatCompletionToolCallChunk], unmasked_tool_calls
+            ),
+        }
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -2395,6 +2660,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             2. When Testing the guardrail with some text, this function will be called with the input text and returns a text after applying the guardrail
         """
         texts: Final = inputs.get("texts", [])
+        tool_calls: Final = inputs.get("tool_calls") or ()
 
         metadata: Final = cast(  # cast-ok: guardrail request metadata is untyped
             "Mapping[str, object]", (request_data.get("metadata") or {}) if request_data else {}
@@ -2402,19 +2668,55 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         pii_tokens: Final = _string_pii_tokens(metadata.get("pii_tokens"))
 
         if input_type == "response" and (
-            self._callback_role == "restore"
-            or (self._callback_role is None and not self.apply_to_output and pii_tokens)
+            self.callback_role == "restore" or (self.callback_role is None and not self.apply_to_output and pii_tokens)
         ):
-            reused: Final = _reused_pii_tokens(metadata)
-            return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
+            return await self.apply_exact_unmask(inputs, pii_tokens, _reused_pii_tokens(metadata))
 
-        masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
-        scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
-        tool_calls: Final = inputs.get("tool_calls")
-        masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
-        if not masks_tool_calls or not tool_calls:
+        scans_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
+        scanned_arguments: Final = (
+            tuple(map(_tool_call_arguments, tool_calls)) if scans_tool_calls and tool_calls else ()
+        )
+        segments: Final = tuple(
+            _conversation_segments(texts, scanned_arguments, inputs.get("tool_call_text_offsets", ()))
+        )
+        model_texts: Final = _texts_only_the_model_wrote(inputs.get("structured_messages") or ())
+        from_model: Final = tuple(isinstance(slot, _ToolCallSlot) or source in model_texts for slot, source in segments)
+        literals: Final = tuple(map(_segment_literal_tokens, segments))
+        reserved: Final = frozenset(
+            chain.from_iterable(tokens for tokens, by_model in zip(literals, from_model, strict=True) if not by_model)
+        )
+        replayed: Final = accumulate(
+            (tokens if by_model else frozenset() for tokens, by_model in zip(literals, from_model, strict=True)),
+            frozenset.union,
+        )
+
+        async def masked_segment(slot: _TextSlot | _ToolCallSlot, source: str, replayed_so_far: frozenset[str]) -> str:
+            # A token the model wrote after this request handed it out still stands for that value
+            foreign: Final = replayed_so_far - _metadata_pii_tokens(request_data.get("metadata")).keys()
+            masker: Final = self._pii_masker(
+                self.output_parse_pii, None, request_data, reserved_tokens=reserved | foreign
+            )
+            return await (masker.json(source) if isinstance(slot, _ToolCallSlot) else masker.text(source))
+
+        rewritten: Final = tuple(
+            [
+                await masked_segment(slot, source, replayed_so_far)
+                for (slot, source), replayed_so_far in zip(segments, replayed, strict=True)
+            ]
+        )
+        by_slot: Final[Mapping[_TextSlot | _ToolCallSlot, str]] = MappingProxyType(
+            dict(zip((slot for slot, _ in segments), rewritten, strict=True))
+        )
+        scanned: Final[GenericGuardrailAPIInputs] = {
+            **inputs,
+            "texts": [by_slot[_TextSlot(index)] for index in range(len(texts))],
+        }
+        if not scans_tool_calls or not tool_calls:
             return scanned
-        scanned_tool_calls: Final = [await _processed_tool_call(call, masker.json) for call in tool_calls]
+        scanned_tool_calls: Final = [
+            _with_tool_call_arguments(call, by_slot[_ToolCallSlot(index)]) if _ToolCallSlot(index) in by_slot else call
+            for index, call in enumerate(tool_calls)
+        ]
         return {
             **scanned,
             "tool_calls": cast(  # cast-ok: each call keeps the type it came in as

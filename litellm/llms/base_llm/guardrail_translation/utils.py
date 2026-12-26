@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import (
@@ -164,6 +165,13 @@ def stream_item_field(item: object, field: str) -> object | None:
 
 
 MessageTextSlot: TypeAlias = tuple[int, int | None] | tuple[int, int, Literal["style"]]
+
+
+def tool_call_text_offsets(
+    text_slots: Sequence[MessageTextSlot], tool_rows: Iterable[int], *, leading_texts: int = 0
+) -> tuple[int, ...]:
+    text_rows: Final = tuple(slot[0] for slot in text_slots)
+    return tuple(leading_texts + bisect_right(text_rows, row) for row in tool_rows)
 
 
 def _content_items(message: object) -> Sequence[object]:
