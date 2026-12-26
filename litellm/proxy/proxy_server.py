@@ -5884,6 +5884,16 @@ def _config_entries(config: Mapping[str, object], section: str) -> tuple[Mapping
     return tuple(entry for entry in entries if entry is not None)
 
 
+def _environment_variables_unset_in_process(section: Mapping[object, object]) -> Mapping[object, object]:
+    return MappingProxyType(
+        {
+            key: value
+            for key, value in section.items()
+            if isinstance(key, str) and key not in os.environ and value is not None
+        }
+    )
+
+
 def _environment_keys(config: Mapping[str, object]) -> frozenset[str]:
     section: Final = _ENVIRONMENT_SECTION.validate_python(config.get("environment_variables") or {})
     return frozenset(key for key in section if isinstance(key, str))
@@ -7288,7 +7298,8 @@ class ProxyConfig:
 
         Args:
             config_file_path (str): path to the config file
-            environment_first (bool): set the bucket file's environment_variables before resolving os.environ/ refs
+            environment_first (bool): set the config's environment_variables before resolving its os.environ/ refs,
+                only those the process lacks unless bucket reload is on
         Returns:
             dict: config
 
@@ -7353,12 +7364,17 @@ class ProxyConfig:
             compute_sigv4_hmac_in_fips_provider(True)
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
-        if environment_first:
+        if environment_first and ProxyStartupEvent.bucket_config_reload_enabled():
             self._reload_bucket_environment(self._bucket_config_read)
+        environment_set: Final = (
+            self._with_unset_environment_variables_set(config)
+            if environment_first and not ProxyStartupEvent.bucket_config_reload_enabled()
+            else config
+        )
 
         config = dict(
             keeping_refreshed_redis_passwords(
-                resolved=self._check_for_os_environ_vars(config=config), raw=_str_keyed(config) or {}
+                resolved=self._check_for_os_environ_vars(config=environment_set), raw=_str_keyed(config) or {}
             )
         )
         self._apply_resolved_runtime_settings(config)
@@ -7464,10 +7480,10 @@ class ProxyConfig:
         "no_proxy",
     }
 
-    def _load_environment_variables(self, config: dict):
+    def _load_environment_variables(self, config: Mapping[str, object]) -> None:
         _ = self._captured_environment_before_config()
         ## ENVIRONMENT VARIABLES
-        environment_variables: Final = config.get("environment_variables", None)
+        environment_variables: Final = _ENVIRONMENT_SECTION.validate_python(config.get("environment_variables") or {})
         if environment_variables:
             for key, value in environment_variables.items():
                 if not isinstance(key, str):
@@ -7507,6 +7523,22 @@ class ProxyConfig:
             if "LITELLM_LICENSE" in environment_variables:
                 _license_check.license_str = os.getenv("LITELLM_LICENSE", None)
                 _set_premium_user(_license_check.is_premium())
+
+    def _with_unset_environment_variables_set(self, config: Mapping[str, object]) -> dict[str, object]:
+        if not config.get("environment_variables"):
+            return dict(config)
+        resolved: Final = _ENVIRONMENT_SECTION.validate_python(
+            self._resolved_config_value(
+                key="environment_variables",
+                value=dict(_ENVIRONMENT_SECTION.validate_python(config.get("environment_variables") or {})),
+                depth=0,
+                max_depth=DEFAULT_MAX_RECURSE_DEPTH,
+            )
+        )
+        self._load_environment_variables(
+            config={"environment_variables": _environment_variables_unset_in_process(resolved)}
+        )
+        return {**config, "environment_variables": resolved}
 
     def _set_config_environment_variable(self, key: str, value: str) -> None:
         if key in os.environ and os.environ[key] != value:
@@ -7570,7 +7602,7 @@ class ProxyConfig:
 
         config: Final[dict] = await self.get_config(
             config_file_path=config_file_path,
-            environment_first=not self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled(),
+            environment_first=not self._bucket_config_accepted,
         )
         self._bucket_config_unresolved = _unresolved_secret_names(self._bucket_config_read, config)
 
