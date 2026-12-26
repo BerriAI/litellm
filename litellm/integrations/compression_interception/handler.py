@@ -268,7 +268,8 @@ class CompressionInterceptionLogger(CustomLogger):
 
         # The local count never reads above the provider's, so a request it puts past the window is one the provider
         # rejects. That request is compressed as before #61439, dropping left-out tool exchanges: one on a route
-        # left whole below that size, and one whose kept tool calls alone still overflow the window.
+        # left whole below that size, and one whose kept tool calls alone still overflow the window. A route left
+        # whole cannot answer a read-back, so its request is never offered the retrieval tool.
         first_pass: Final = await compress_request(
             drops_left_out_tool_exchanges=not reads_back or left_whole_until_overflow,
             trigger=max(self.compression_trigger, context_window)
@@ -303,7 +304,7 @@ class CompressionInterceptionLogger(CustomLogger):
         )
         if rewrites_request:
             kwargs["messages"] = compressed["messages"]
-            if compressed_tools:
+            if compressed_tools and not left_whole_until_overflow:
                 kwargs["tools"] = self._merge_tools(
                     existing_tools=cast(list[dict[str, object]] | None, kwargs.get("tools")),
                     compressed_tools=compressed_tools,
@@ -316,7 +317,7 @@ class CompressionInterceptionLogger(CustomLogger):
             if not call_id:
                 call_id = str(uuid.uuid4())
                 kwargs["litellm_call_id"] = call_id
-            self._compression_cache_by_call_id[call_id] = (cache, time.time())
+            self._compression_cache_by_call_id[call_id] = ({} if left_whole_until_overflow else cache, time.time())
             savings: Final = _compression_savings_from_counts(
                 original_tokens=compressed.get("original_tokens"),
                 compressed_tokens=compressed.get("compressed_tokens"),

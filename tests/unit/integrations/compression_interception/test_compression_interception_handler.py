@@ -1147,6 +1147,38 @@ async def test_a_route_left_whole_is_still_compressed_once_its_request_overflows
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"model": "openai/gpt-5.5"},
+        {"model": "anthropic/claude-haiku-4-5", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+    ],
+)
+async def test_a_route_left_whole_is_not_offered_the_retrieval_tool_when_its_overflowing_request_is_compressed(
+    deployment: dict[str, object],
+) -> None:
+    session: Final = [
+        _notes("gardening", "Tomatoes need six hours of sun and deep watering twice a week. "),
+        {"role": "assistant", "content": "Noted the gardening notes."},
+        _notes("medieval history", "The Hanseatic League tied Baltic trading towns together. "),
+        {"role": "assistant", "content": "Noted the history notes."},
+        _notes("astronomy", "Jupiter's Great Red Spot is a storm wider than Earth. "),
+        {"role": "assistant", "content": "Noted the astronomy notes."},
+        {"role": "user", "content": "Which month should I book the plumber for?"},
+    ]
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**deployment, "model_info": {"max_input_tokens": 1500}, "messages": list(session)},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    assert token_counter(model="gpt-4o", messages=_MESSAGES.validate_python(sent["messages"])) < 1000
+    assert "tools" not in sent
+
+
+@pytest.mark.asyncio
 async def test_kept_tool_calls_that_alone_overflow_the_window_are_dropped_as_before() -> None:
     edit_call: Final = {
         "role": "assistant",
