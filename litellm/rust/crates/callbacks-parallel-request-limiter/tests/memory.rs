@@ -17,7 +17,7 @@ use litellm_redis_client::{
     Credentials, Namespace, RedisClient, RedisConfig, RedisUrl, Script, Target, Timeouts, commands,
 };
 use litellm_redis_store::{
-    Number, Remote,
+    Number, Remote, RequestRedis,
     rate_limits::{Counter, Entry, Increment, Kind, Local, RateLimits, Scope},
 };
 use litellm_redis_testing::RedisServer;
@@ -218,10 +218,7 @@ async fn a_reservation_is_settled_to_actual_usage_and_refunded_on_failure() {
             None,
         )
         .await;
-    assert_eq!(
-        count(&store, "api_key", "k", Kind::Tokens),
-        Some(Local::Number(Number::Int(120)))
-    );
+    assert_eq!(tokens(&store, "api_key", "k"), Some(120.0));
 
     let failed = LimiterState::default();
     assert_eq!(
@@ -231,10 +228,7 @@ async fn a_reservation_is_settled_to_actual_usage_and_refunded_on_failure() {
     limiter
         .post_call_failure(&failed, PostCallFailureFacts::default())
         .await;
-    assert_eq!(
-        count(&store, "api_key", "k", Kind::Tokens),
-        Some(Local::Number(Number::Int(120)))
-    );
+    assert_eq!(tokens(&store, "api_key", "k"), Some(120.0));
 }
 
 fn key_usage(tokens: i64) -> SuccessFacts {
@@ -293,10 +287,8 @@ async fn every_billed_refusal_of_a_fallback_chain_counts_toward_key_tpm(
     limiter.settle_success(&state, key_usage(1000), None).await;
 
     assert_eq!(
-        count(&store, "api_key", "k", Kind::Tokens),
-        Some(Local::Number(Number::Int(
-            counted_at_admission + first_hop_charged + 900 + 1000
-        )))
+        tokens(&store, "api_key", "k"),
+        Some((counted_at_admission + first_hop_charged + 900 + 1000) as f64)
     );
 }
 
@@ -357,10 +349,7 @@ async fn a_refused_fallback_hop_counts_toward_its_own_model_limit_on_the_key() {
         count(&store, "model_per_key", "k:hop", Kind::Tokens),
         Some(Local::Number(Number::Int(900)))
     );
-    assert_eq!(
-        count(&store, "model_per_key", "k:gpt", Kind::Tokens),
-        Some(Local::Number(Number::Int(0)))
-    );
+    assert_eq!(tokens(&store, "model_per_key", "k:gpt"), Some(0.0));
 }
 
 fn billed_refusal(prompt_tokens: i64) -> LoggedCall {
@@ -448,10 +437,7 @@ async fn nested_tool_calls_are_checked_against_tpm_and_leave_the_requests_reserv
             refused
         );
     }
-    assert_eq!(
-        count(&store, "api_key", "k", Kind::Tokens),
-        Some(Local::Number(Number::Int(600)))
-    );
+    assert_eq!(tokens(&store, "api_key", "k"), Some(600.0));
     limiter
         .settle_success(
             &state,
@@ -467,10 +453,7 @@ async fn nested_tool_calls_are_checked_against_tpm_and_leave_the_requests_reserv
             None,
         )
         .await;
-    assert_eq!(
-        count(&store, "api_key", "k", Kind::Tokens),
-        Some(Local::Number(Number::Int(15)))
-    );
+    assert_eq!(tokens(&store, "api_key", "k"), Some(15.0));
 }
 
 #[rstest]
@@ -734,13 +717,10 @@ async fn a_team_model_limit_counts_cached_tokens_only_when_the_team_asks(
             None,
         )
         .await;
+    assert_eq!(tokens(&store, "team", "t"), Some(120.0));
     assert_eq!(
-        count(&store, "team", "t", Kind::Tokens),
-        Some(Local::Number(Number::Int(120)))
-    );
-    assert_eq!(
-        count(&store, "model_per_team", "t:gpt", Kind::Tokens),
-        Some(Local::Number(Number::Int(team_model_tokens)))
+        tokens(&store, "model_per_team", "t:gpt"),
+        Some(team_model_tokens as f64)
     );
 }
 
@@ -794,10 +774,7 @@ async fn a_fallback_sharing_the_reserved_team_model_scope_settles_cached_tokens_
             None,
         )
         .await;
-    assert_eq!(
-        count(&store, "model_per_team", "t:gpt", Kind::Tokens),
-        Some(Local::Number(Number::Int(920)))
-    );
+    assert_eq!(tokens(&store, "model_per_team", "t:gpt"), Some(920.0));
 }
 
 #[rstest]
@@ -1015,6 +992,111 @@ async fn a_socket_refund_after_its_window_rolled_over_leaves_the_next_window_alo
     assert_eq!(key_tokens(&store), before);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum LateSettle {
+    Success(i64),
+    Failure(i64),
+    RejectedAfterAdmission(i64),
+}
+
+async fn settle_late(limiter: &ParallelRequestLimiter, state: &LimiterState, settle: LateSettle) {
+    match settle {
+        LateSettle::Success(tokens) => limiter.settle_success(state, key_usage(tokens), None).await,
+        LateSettle::Failure(tokens) => {
+            limiter
+                .settle_failure(
+                    state,
+                    FailureFacts {
+                        call_id: Some("call".into()),
+                        tpm_actual: tokens,
+                        ..FailureFacts::default()
+                    },
+                    None,
+                )
+                .await;
+        }
+        LateSettle::RejectedAfterAdmission(tokens) => {
+            limiter
+                .post_call_failure(
+                    state,
+                    PostCallFailureFacts {
+                        tpm_actual: tokens,
+                        ..PostCallFailureFacts::default()
+                    },
+                )
+                .await;
+        }
+    }
+}
+
+#[rstest]
+#[case::success_under_its_reservation(LateSettle::Success(120), 100.0)]
+#[case::success_over_its_reservation(LateSettle::Success(500), 300.0)]
+#[case::failure(LateSettle::Failure(0), 100.0)]
+#[case::failure_over_its_reservation(LateSettle::Failure(500), 300.0)]
+#[case::rejected_after_admission(LateSettle::RejectedAfterAdmission(120), 100.0)]
+#[tokio::test]
+async fn a_request_settled_after_its_window_rolled_over_charges_the_next_window_only_past_its_reservation(
+    #[case] settle: LateSettle,
+    #[case] next_window_tokens: f64,
+) {
+    let (limiter, store, clock) = limiter(true);
+    let tpm = descriptors(
+        json!([{"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 1000}}]),
+    );
+    let late = LimiterState::default();
+    assert_eq!(
+        limiter
+            .pre_call(&late, facts(tpm.clone(), Some(300)), None)
+            .await,
+        None
+    );
+    clock
+        .0
+        .store((1_700_000_061.0_f64).to_bits(), Ordering::SeqCst);
+    assert_eq!(
+        limiter
+            .pre_call(&LimiterState::default(), facts(tpm, Some(100)), None)
+            .await,
+        None
+    );
+
+    settle_late(&limiter, &late, settle).await;
+
+    assert_eq!(key_tokens(&store), Some(next_window_tokens));
+}
+
+#[rstest]
+#[case::success(LateSettle::Success(120))]
+#[case::failure(LateSettle::Failure(0))]
+#[case::rejected_after_admission(LateSettle::RejectedAfterAdmission(0))]
+#[tokio::test]
+async fn a_request_settled_inside_its_window_gives_back_what_it_did_not_use(
+    #[case] settle: LateSettle,
+) {
+    let (limiter, store, clock) = limiter(true);
+    let tpm = descriptors(
+        json!([{"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 1000}}]),
+    );
+    let state = LimiterState::default();
+    assert_eq!(
+        limiter.pre_call(&state, facts(tpm, Some(300)), None).await,
+        None
+    );
+    clock
+        .0
+        .store((1_700_000_059.0_f64).to_bits(), Ordering::SeqCst);
+
+    settle_late(&limiter, &state, settle).await;
+
+    let used = match settle {
+        LateSettle::Success(tokens)
+        | LateSettle::Failure(tokens)
+        | LateSettle::RejectedAfterAdmission(tokens) => tokens as f64,
+    };
+    assert_eq!(key_tokens(&store), Some(used));
+}
+
 fn client_of(server: &RedisServer) -> RedisClient {
     RedisClient::new(RedisConfig {
         target: Target::Url(RedisUrl {
@@ -1102,5 +1184,50 @@ async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_ag
             .await
             .unwrap(),
         Some("100".to_owned())
+    );
+}
+
+#[rstest]
+#[case::inside_its_window(false, "120")]
+#[case::after_its_window_rolled_over(true, "100")]
+#[tokio::test]
+async fn a_success_settled_on_its_post_call_batch_gives_back_only_into_its_own_window(
+    #[case] rolled_over: bool,
+    #[case] key_tokens_in_redis: &str,
+) {
+    let server = RedisServer::start().await.unwrap();
+    let client = client_of(&server);
+    let sixty = Duration::from_secs(60);
+    let remote = Remote {
+        client: client.clone(),
+        default_ttl: sixty,
+    };
+    let (limiter, _, _) = limiter_over(true, |_| RateLimits::new(Some(remote), None));
+    let tpm = descriptors(
+        json!([{"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 1000}}]),
+    );
+    let state = LimiterState::default();
+    assert_eq!(
+        limiter.pre_call(&state, facts(tpm, Some(300)), None).await,
+        None
+    );
+    if rolled_over {
+        for (key, value) in [("{api_key:k}:window", "1"), ("{api_key:k}:tokens", "100")] {
+            client.send(commands::set(key, value, sixty)).await.unwrap();
+        }
+    }
+
+    let request = RequestRedis::new(tokio::runtime::Handle::current(), sixty);
+    limiter
+        .settle_success(&state, key_usage(120), Some(&request))
+        .await;
+    request.flush_post().await;
+
+    assert_eq!(
+        client
+            .send(commands::get::<String>("{api_key:k}:tokens"))
+            .await
+            .unwrap(),
+        Some(key_tokens_in_redis.to_owned())
     );
 }
