@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use futures_util::future::join_all;
 use litellm_python_compat::{
@@ -137,6 +141,12 @@ pub struct Engine {
     settings: Settings,
     now: Now,
     relabel: Option<Relabel>,
+    /// Slots this worker itself holds, by gauge, whether Redis or memory admitted them. A worker
+    /// holding the whole limit refuses without Redis, which may have lost or never seen them.
+    held_slots: Mutex<HashMap<Scope, Vec<(String, f64)>>>,
+    /// Slots whose `parallel_acquire` failed and whose caller was then refused. Redis may still
+    /// execute the timed-out acquire, so release them once Redis answers again.
+    orphaned_slots: Mutex<Vec<(SlotAcquisition, f64)>>,
 }
 
 fn limit_kind(kind: Kind) -> LimitKind {
@@ -226,6 +236,8 @@ impl Engine {
             settings,
             now,
             relabel: None,
+            held_slots: Mutex::default(),
+            orphaned_slots: Mutex::default(),
         }
     }
 
@@ -822,16 +834,14 @@ impl Engine {
                 windows: None,
             });
         }
-        for (gauge, in_flight) in gauges.iter().zip(self.local_gauge_counts(&scopes)) {
-            if in_flight >= gauge.limit {
-                return Ok(Response::over(gauge_status(
-                    gauge,
-                    in_flight,
-                    Code::OverLimit,
-                )));
+        for gauge in gauges {
+            let held = self.slots_held(&gauge.scope);
+            if held >= gauge.limit {
+                return Ok(Response::over(gauge_status(gauge, held, Code::OverLimit)));
             }
         }
         if self.store.has_redis() {
+            self.flush_orphaned_slots().await;
             let specs: Vec<Gauge> = gauges
                 .iter()
                 .map(|gauge| Gauge {
@@ -851,13 +861,32 @@ impl Engine {
             };
             return match reply {
                 Err(error) => {
-                    self.unverifiable(ctx.policy, "parallel_acquire_script", &error)?;
+                    for (gauge, in_flight) in gauges.iter().zip(self.local_gauge_counts(&scopes)) {
+                        if in_flight >= gauge.limit {
+                            self.record_orphaned_slot(&scopes, slot_id);
+                            return Ok(Response::over(gauge_status(
+                                gauge,
+                                in_flight,
+                                Code::OverLimit,
+                            )));
+                        }
+                    }
+                    if let Err(unverifiable) =
+                        self.unverifiable(ctx.policy, "parallel_acquire_script", &error)
+                    {
+                        self.record_orphaned_slot(&scopes, slot_id);
+                        return Err(unverifiable);
+                    }
                     tracing::warn!(
                         "parallel_acquire_script failed, falling back to in-memory gauge: {error}"
                     );
                     let now = self.now();
                     let _guard = self.store.memory_guard();
-                    Ok(self.acquire_in_memory(gauges, slot_id, now))
+                    let response = self.acquire_in_memory(gauges, slot_id, now);
+                    if response.is_over() {
+                        self.record_orphaned_slot(&scopes, slot_id);
+                    }
+                    Ok(response)
                 }
                 Ok(AcquireReply::OverLimit {
                     index, in_flight, ..
@@ -867,6 +896,7 @@ impl Engine {
                     Code::OverLimit,
                 ))),
                 Ok(AcquireReply::Acquired(counts)) => {
+                    self.hold_slot(gauges, slot_id);
                     let statuses = gauges
                         .iter()
                         .zip(counts)
@@ -926,13 +956,123 @@ impl Engine {
                 gauge_status(gauge, in_flight + 1, Code::Ok)
             })
             .collect();
+        if self.store.has_redis() {
+            self.hold_slot(gauges, slot_id);
+        }
         Response::ok(statuses)
+    }
+
+    fn hold_slot(&self, gauges: &[GaugeSpec], slot_id: &str) {
+        let now = self.now();
+        let cutoff = now - SLOT_TTL_SECONDS as f64;
+        let mut held = self
+            .held_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for gauge in gauges {
+            let slots = held.entry(gauge.scope.clone()).or_default();
+            slots.retain(|(id, at)| id != slot_id && *at >= cutoff);
+            slots.push((slot_id.to_owned(), now));
+        }
+    }
+
+    fn slots_held(&self, scope: &Scope) -> i64 {
+        let cutoff = self.now() - SLOT_TTL_SECONDS as f64;
+        self.held_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(scope)
+            .map_or(0, |slots| {
+                slots.iter().filter(|(_, at)| *at >= cutoff).count() as i64
+            })
+    }
+
+    fn release_held_slots(&self, acquisition: &SlotAcquisition) {
+        let mut held = self
+            .held_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for scope in &acquisition.gauges {
+            if let Some(slots) = held.get_mut(scope) {
+                slots.retain(|(id, _)| *id != acquisition.slot_id);
+                if slots.is_empty() {
+                    held.remove(scope);
+                }
+            }
+        }
+    }
+
+    fn record_orphaned_slot(&self, scopes: &[Scope], slot_id: &str) {
+        if scopes.is_empty() || slot_id.is_empty() {
+            return;
+        }
+        let now = self.now();
+        let cutoff = now - SLOT_TTL_SECONDS as f64;
+        let mut orphaned = self
+            .orphaned_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        orphaned.retain(|(entry, at)| *at >= cutoff && entry.slot_id != slot_id);
+        orphaned.push((
+            SlotAcquisition {
+                slot_id: slot_id.to_owned(),
+                gauges: scopes.to_vec(),
+            },
+            now,
+        ));
+    }
+
+    async fn flush_orphaned_slots(&self) {
+        let cutoff = self.now() - SLOT_TTL_SECONDS as f64;
+        let pending = {
+            let mut orphaned = self
+                .orphaned_slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            orphaned.retain(|(_, at)| *at >= cutoff);
+            if orphaned.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *orphaned)
+        };
+        let mut remaining = Vec::new();
+        let mut iter = pending.into_iter();
+        while let Some((acquisition, at)) = iter.next() {
+            let reply = match self.store.parallel_release(
+                RedisSend::Now,
+                &acquisition.gauges,
+                &acquisition.slot_id,
+            ) {
+                Some(pending) => self
+                    .run_with_call_tag("parallel_release_script", pending)
+                    .await
+                    .map_err(Failure::from),
+                None => Err(Failure::no_redis()),
+            };
+            if let Err(error) = reply {
+                tracing::warn!(
+                    "parallel_release_script failed while reaping orphaned slot, will retry: {error}"
+                );
+                remaining.push((acquisition, at));
+                remaining.extend(iter);
+                break;
+            }
+        }
+        if !remaining.is_empty() {
+            let mut orphaned = self
+                .orphaned_slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            remaining.extend(orphaned.drain(..));
+            *orphaned = remaining;
+        }
     }
 
     pub async fn release_slots(&self, acquisition: &SlotAcquisition) {
         if acquisition.gauges.is_empty() || acquisition.slot_id.is_empty() {
             return;
         }
+        self.release_held_slots(acquisition);
         if self.store.has_redis() {
             let reply = match self.store.parallel_release(
                 RedisSend::Now,
@@ -980,6 +1120,7 @@ impl Engine {
     }
 
     async fn release_in_memory(&self, acquisition: &SlotAcquisition) {
+        self.release_held_slots(acquisition);
         let _guard = self.store.memory_guard();
         let ttl = Some(Duration::from_secs(SLOT_TTL_SECONDS as u64));
         for scope in &acquisition.gauges {
