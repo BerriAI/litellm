@@ -90,6 +90,7 @@ from litellm.proxy.health_check import (  # noqa: F401  # legacy module exports
     deployments_targeted_by_name,
     health_check_filter_kwargs_from_general_settings,
     perform_health_check,
+    probe_with_default_voice_retry,
     resolve_health_check_mode,
     run_with_timeout,
     update_litellm_params_for_health_check,
@@ -2836,14 +2837,19 @@ async def test_model_connection(
             "secret_fields": SecretFields(raw_headers=RedactedDict(raw_headers)),
         }
 
-        result: Final = await run_with_timeout(
-            litellm.ahealth_check(
-                model_params=health_check_params,
-                mode=probe_mode,
-                prompt="test from litellm",
-                input=["test from litellm"],
+        result: Final = await probe_with_default_voice_retry(
+            lambda params: run_with_timeout(
+                litellm.ahealth_check(
+                    model_params=dict(params),
+                    mode=probe_mode,
+                    prompt="test from litellm",
+                    input=["test from litellm"],
+                ),
+                HEALTH_CHECK_TIMEOUT_SECONDS,
             ),
-            HEALTH_CHECK_TIMEOUT_SECONDS,
+            health_check_params,
+            probe_model_info,
+            probe_mode,
         )
 
         # Clean the result for display

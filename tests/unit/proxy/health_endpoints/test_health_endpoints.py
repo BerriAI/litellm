@@ -787,6 +787,77 @@ async def test_test_model_connection_sends_the_token_behind_an_admin_oidc_api_ke
     assert sent == "Bearer mistral-sa-token"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_params", "model_info", "expected_status", "expected_voices"),
+    [
+        pytest.param({}, {}, "success", ["Puck", "alloy"], id="deployment-voice-falls-back-to-alloy"),
+        pytest.param(
+            {}, {"health_check_voice": "Puck"}, "error", ["Puck"], id="health-check-voice-reports-the-rejection"
+        ),
+        pytest.param(
+            {"model": "openai/gpt-4o-mini-tts", "voice": "Cherry"},
+            {},
+            "success",
+            ["Cherry"],
+            id="request-voice-follows-a-swapped-model",
+        ),
+    ],
+)
+async def test_test_model_connection_retries_a_rejected_deployment_voice_with_alloy(
+    monkeypatch: pytest.MonkeyPatch,
+    request_params: Mapping[str, str],
+    model_info: Mapping[str, str],
+    expected_status: str,
+    expected_voices: list[str],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "speech",
+                "litellm_params": {
+                    "model": "openai/tts-1",
+                    "api_base": "https://tts.test/v1",
+                    "api_key": "test-key",
+                    "voice": "Puck",
+                },
+                "model_info": {"id": "speech-id", "mode": "audio_speech", **model_info},
+            }
+        ]
+    )
+
+    def speech(request: httpx.Request) -> httpx.Response:
+        voice: Final = json.loads(request.content)["voice"]
+        if voice in ("alloy", "Cherry"):
+            return httpx.Response(200, content=b"audio")
+        return httpx.Response(
+            400, json={"error": {"message": f"Invalid voice: {voice}", "type": "invalid_request_error"}}
+        )
+
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.proxy_server.llm_router", router),
+            patch("litellm.proxy.proxy_server.premium_user", False),
+            respx.mock(assert_all_called=True) as upstream,
+        ):
+            route: Final = upstream.post("https://tts.test/v1/audio/speech").mock(side_effect=speech)
+            result: Final = await health_test_model_connection(
+                request=MagicMock(),
+                mode=None,
+                litellm_params=dict(request_params),
+                model_info={"id": "speech-id"},
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, token="admin-token"),
+            )
+            sent_voices: Final = [json.loads(call.request.content)["voice"] for call in route.calls]
+    finally:
+        router.retire()
+
+    assert result["status"] == expected_status, result
+    assert sent_voices == expected_voices
+
+
 MANTLE_CLAUDE_DEPLOYMENT: Final = MappingProxyType(
     {
         "model_name": "claude-haiku-4-5",

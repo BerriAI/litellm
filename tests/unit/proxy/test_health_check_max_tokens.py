@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import logging
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +18,7 @@ from litellm.proxy import health_check as hc_module
 from litellm.proxy.health_check import (
     _is_strategy_router_deployment,
     _resolve_health_check_max_tokens,
+    probe_with_default_voice_retry,
     resolve_health_check_mode,
     update_litellm_params_for_health_check,
 )
@@ -834,6 +836,215 @@ def test_health_check_params_lose_to_the_audio_speech_voice_knob():
 
     assert updated["voice"] == "shimmer"
     assert updated["response_format"] == "wav"
+
+
+@pytest.mark.parametrize(
+    ("model_info", "litellm_params", "expected_voice"),
+    [
+        pytest.param({}, {"voice": "Puck"}, "Puck", id="deployment-voice"),
+        pytest.param({"health_check_params": {"voice": "Cherry"}}, {}, "Cherry", id="health-check-params-voice"),
+        pytest.param(
+            {"health_check_params": {"voice": "Cherry"}}, {"voice": "Puck"}, "Cherry", id="params-beat-deployment"
+        ),
+        pytest.param({"health_check_voice": "Kore"}, {"voice": "Puck"}, "Kore", id="knob-beats-deployment"),
+        pytest.param({}, {"voice": {"id": "voice_custom"}}, {"id": "voice_custom"}, id="custom-voice-object"),
+        pytest.param({}, {}, "alloy", id="no-voice-anywhere"),
+        pytest.param({"health_check_voice": ""}, {"voice": ""}, "alloy", id="empty-voices"),
+        pytest.param(
+            {"health_check_params": {"voice": ""}}, {"voice": "Puck"}, "Puck", id="empty-params-voice-keeps-deployment"
+        ),
+        pytest.param(
+            {"health_check_params": {"voice": None}}, {"voice": "Puck"}, "Puck", id="null-params-voice-keeps-deployment"
+        ),
+        pytest.param(
+            {"health_check_model": "dashscope/qwen-tts"},
+            {"voice": "Puck"},
+            "Puck",
+            id="voice-follows-health-check-model",
+        ),
+    ],
+)
+def test_audio_speech_probe_keeps_the_configured_voice(
+    model_info: dict[str, object], litellm_params: dict[str, object], expected_voice: str | dict[str, str]
+) -> None:
+    updated: Final = update_litellm_params_for_health_check(
+        {"mode": "audio_speech", **model_info},
+        {"model": "dashscope/qwen3-tts-flash", **litellm_params},
+    )
+
+    assert updated["voice"] == expected_voice
+
+
+def _voice_rejection(voice: str) -> httpx.Response:
+    return httpx.Response(400, json={"error": {"message": f"Invalid voice: {voice}", "type": "invalid_request_error"}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "deployment_voice", "responses", "expected_voices", "expected_error"),
+    [
+        pytest.param({}, "Puck", [_voice_rejection("Puck")], ["Puck", "alloy"], None, id="rejected-deployment-voice"),
+        pytest.param(
+            {},
+            "Puck",
+            [_voice_rejection("Puck"), _voice_rejection("alloy")],
+            ["Puck", "alloy"],
+            "Invalid voice: Puck",
+            id="both-voices-rejected",
+        ),
+        pytest.param({}, "Puck", [], ["Puck"], None, id="accepted-deployment-voice"),
+        pytest.param(
+            {},
+            "Puck",
+            [_voice_rejection("Puck"), httpx.Response(404, json={"detail": {"message": "voice_not_found"}})],
+            ["Puck", "alloy"],
+            "Invalid voice: Puck",
+            id="rejected-again-with-a-404",
+        ),
+        pytest.param(
+            {},
+            "Puck",
+            [httpx.Response(429, json={"error": {"message": "Rate limit reached", "type": "requests"}})],
+            ["Puck"],
+            "Rate limit reached",
+            id="rate-limited-voice-is-not-retried",
+        ),
+        pytest.param(
+            {},
+            "Puck",
+            [httpx.Response(500, json={"error": {"message": "Upstream failed", "type": "server_error"}})],
+            ["Puck", "alloy"],
+            None,
+            id="server-error-on-the-voice",
+        ),
+        pytest.param(
+            {},
+            "Puck",
+            [httpx.Response(403, json={"error": {"message": "No access to voice", "type": "permission"}})],
+            ["Puck", "alloy"],
+            None,
+            id="voice-the-account-cannot-use",
+        ),
+        pytest.param(
+            {},
+            "Puck",
+            [httpx.Response(503, json={"error": {"message": "Overloaded", "type": "server_error"}})],
+            ["Puck"],
+            "Overloaded",
+            id="overloaded-provider-is-not-retried",
+        ),
+        pytest.param(
+            {},
+            "Puck",
+            [httpx.Response(401, json={"error": {"message": "Incorrect API key", "type": "invalid_api_key"}})],
+            ["Puck"],
+            "Incorrect API key",
+            id="bad-credentials-are-not-retried",
+        ),
+        pytest.param(
+            {}, "alloy", [_voice_rejection("alloy")], ["alloy"], "Invalid voice: alloy", id="deployment-alloy"
+        ),
+        pytest.param(
+            {"health_check_voice": "Kore"},
+            "Puck",
+            [_voice_rejection("Kore")],
+            ["Kore"],
+            "Invalid voice: Kore",
+            id="health-check-voice-is-not-retried",
+        ),
+        pytest.param(
+            {"health_check_params": {"voice": "Cherry"}},
+            "Puck",
+            [_voice_rejection("Cherry")],
+            ["Cherry", "alloy"],
+            None,
+            id="rejected-health-check-params-voice",
+        ),
+    ],
+)
+async def test_run_model_health_check_retries_a_rejected_configured_voice_with_alloy(
+    monkeypatch: pytest.MonkeyPatch,
+    model_info: dict[str, object],
+    deployment_voice: str,
+    responses: list[httpx.Response],
+    expected_voices: list[str],
+    expected_error: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    queued: Final = list(responses)
+
+    def speech(request: httpx.Request) -> httpx.Response:
+        return queued.pop(0) if queued else httpx.Response(200, content=b"audio")
+
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("https://tts.test/v1/audio/speech").mock(side_effect=speech)
+        result: Final = await hc_module._run_model_health_check(
+            {
+                "litellm_params": {
+                    "model": "openai/tts-1",
+                    "api_base": "https://tts.test/v1",
+                    "api_key": "test-key",
+                    "max_retries": 0,
+                    "voice": deployment_voice,
+                },
+                "model_info": {"mode": "audio_speech", **model_info},
+            }
+        )
+        sent_voices: Final = [json.loads(call.request.content)["voice"] for call in route.calls]
+
+    assert sent_voices == expected_voices
+    assert ("error" in result) == (expected_error is not None), result
+    assert expected_error is None or expected_error in str(result["error"])
+
+
+@pytest.mark.asyncio
+async def test_probe_with_default_voice_retry_retries_a_422_mapped_as_unprocessable_entity() -> None:
+    sent: Final[list[Mapping[str, object]]] = []
+    rejection: Final = {
+        "error": "Input validation failed: voice",
+        "exception": litellm.UnprocessableEntityError(
+            "Input validation failed: voice",
+            "replicate/kokoro",
+            "replicate",
+            response=httpx.Response(422, request=httpx.Request("POST", "https://api.replicate.com/v1/predictions")),
+        ),
+    }
+
+    async def probe(params: Mapping[str, object]) -> Mapping[str, object]:
+        sent.append(params)
+        return rejection if params["voice"] == "Puck" else {}
+
+    reported: Final = await probe_with_default_voice_retry(
+        probe, {"model": "replicate/kokoro", "voice": "Puck"}, {}, "audio_speech"
+    )
+
+    assert [params["voice"] for params in sent] == ["Puck", "alloy"]
+    assert reported == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "first"),
+    [
+        pytest.param(
+            "audio_speech", {"error": "Timeout exceeded", "exception": litellm.Timeout("slow", "m", "p")}, id="timeout"
+        ),
+        pytest.param("chat", {"error": "Invalid voice: Puck"}, id="not-speech"),
+    ],
+)
+async def test_probe_with_default_voice_retry_skips_timeouts_and_other_modes(
+    mode: str, first: dict[str, object]
+) -> None:
+    sent: Final[list[Mapping[str, object]]] = []
+
+    async def probe(params: Mapping[str, object]) -> Mapping[str, object]:
+        sent.append(params)
+        return first
+
+    reported: Final = await probe_with_default_voice_retry(probe, {"model": "openai/tts-1", "voice": "Puck"}, {}, mode)
+
+    assert [params["voice"] for params in sent] == ["Puck"]
+    assert reported == first
 
 
 @pytest.mark.parametrize(

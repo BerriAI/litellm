@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from itertools import chain
 from types import MappingProxyType
@@ -311,6 +311,39 @@ async def run_with_timeout(
             llm_provider="",
         )
         return {"error": "Timeout exceeded", "exception": timeout_exception}
+
+
+_FAILURES_NO_VOICE_CAUSES: Final = (
+    litellm.Timeout,
+    litellm.RateLimitError,
+    litellm.ServiceUnavailableError,
+    litellm.AuthenticationError,
+)
+
+
+def _default_voice_retry_params(
+    model_info: Mapping[str, object], probe_params: Mapping[str, object], mode: str | None
+) -> Mapping[str, object] | None:
+    if mode != "audio_speech" or model_info.get("health_check_voice") or probe_params.get("voice") in (None, "alloy"):
+        return None
+    return {**probe_params, "voice": "alloy"}
+
+
+async def probe_with_default_voice_retry(
+    probe: Callable[[Mapping[str, object]], Awaitable[Mapping[str, object]]],
+    probe_params: Mapping[str, object],
+    model_info: Mapping[str, object],
+    mode: str | None,
+) -> Mapping[str, object]:
+    """A probe that sent a voice other than `health_check_voice` and failed falls back to an "alloy" probe, so the
+    voice cannot fail a check that passed before. A timeout, rate limit, overload, or credential error gets no
+    fallback, since no voice causes it."""
+    first: Final = await probe(probe_params)
+    retry_params: Final = _default_voice_retry_params(model_info, probe_params, mode)
+    if retry_params is None or "error" not in first or isinstance(first.get("exception"), _FAILURES_NO_VOICE_CAUSES):
+        return first
+    retried: Final = await probe(retry_params)
+    return first if "error" in retried else retried
 
 
 def _skips_health_checks(deployment: Mapping[str, object]) -> bool:
@@ -705,14 +738,19 @@ async def _run_model_health_check(model: dict):
         {**litellm_params, "model_info": {"mode": model_info["mode"]}} if "mode" in model_info else litellm_params
     )
 
-    return await run_with_timeout(
-        litellm.ahealth_check(
-            probe_params,
-            mode=mode,
-            prompt=DEFAULT_HEALTH_CHECK_PROMPT,
-            input=["test from litellm"],
+    return await probe_with_default_voice_retry(
+        lambda params: run_with_timeout(
+            litellm.ahealth_check(
+                dict(params),
+                mode=mode,
+                prompt=DEFAULT_HEALTH_CHECK_PROMPT,
+                input=["test from litellm"],
+            ),
+            timeout,
         ),
-        timeout,
+        _PROBE_PARAMS_ADAPTER.validate_python(probe_params),
+        _MODEL_INFO_ADAPTER.validate_python(model_info),
+        mode,
     )
 
 
@@ -969,7 +1007,11 @@ def update_litellm_params_for_health_check(
       (image, embedding, audio_*, rerank, video, ocr, search, moderation, ...)
       reject unknown fields with 400 "Unknown parameter: 'max_tokens'".
     - updates the `model` param with the `health_check_model` if it exists Doc: https://docs.litellm.ai/docs/proxy/health#wildcard-routes
-    - updates the `voice` param with the `health_check_voice` for `audio_speech` mode if it exists Doc: https://docs.litellm.ai/docs/proxy/health#text-to-speech-models
+    - sets the `voice` param for `audio_speech` mode to `health_check_voice`, else the `voice` already in the probe
+      (a `health_check_params` voice, then the deployment's own), else "alloy". `probe_with_default_voice_retry`
+      probes again with "alloy" when a probe with a voice other than `health_check_voice` fails for a reason a voice
+      can cause
+      Doc: https://docs.litellm.ai/docs/proxy/health#text-to-speech-models
     - for Bedrock models with region routing (bedrock/region/model), strips the litellm routing prefix but preserves the model ID, and pins `custom_llm_provider` to `bedrock` (only when the deployment hasn't already set one, so an explicit `bedrock_converse` survives) so the bare model id still resolves to the provider (e.g. cross-region ids like `us.cohere.embed-v4:0`)
     - asks OpenAI and Azure chat models that support audio output for `modalities` text + audio and a wav
       `audio` in the `health_check_voice` (default "alloy"), since those models reject text-only requests.
@@ -981,6 +1023,7 @@ def update_litellm_params_for_health_check(
       deployment sets none, so legacy `sagemaker/` probes reach that component the way routed requests do
     """
     incoming_model: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("model")
+    deployment_voice: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("voice")
     base_model_owner: Final = deployment_model or (incoming_model if isinstance(incoming_model, str) else None)
     mode: Final = resolve_health_check_mode(
         model_info,
@@ -1015,7 +1058,12 @@ def update_litellm_params_for_health_check(
     if _health_check_model is not None:
         litellm_params["model"] = _health_check_model
     if mode == "audio_speech":
-        litellm_params["voice"] = model_info.get("health_check_voice", "alloy")
+        litellm_params["voice"] = (
+            _MODEL_INFO_ADAPTER.validate_python(model_info).get("health_check_voice")
+            or _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("voice")
+            or deployment_voice
+            or "alloy"
+        )
 
     logging_model_info: Final = _MODEL_INFO_ADAPTER.validate_python(
         _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("model_info") or {}
