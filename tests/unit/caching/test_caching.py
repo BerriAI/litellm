@@ -597,7 +597,7 @@ def test_a_preset_key_litellm_hashed_from_the_same_request_still_derives_the_key
 
 
 _SKY_QUESTION: Final = [{"role": "user", "content": "What color is the sky?"}]
-_SKY_QUESTION_UNSCOPED_KEY: Final = "0cccdb277bfd0d1637a4a033621e2d60a57e0188ce818e263771cb80bd3ff9a9"
+_SKY_QUESTION_UNSCOPED_KEY: Final = "41df9a38c46e9e3a3a12f86589da339ceeca68d420c8da61133d5aee14867537"
 _TEAM_A_PARTITION: Final = "e7ca10db5f804c755b85896a23adb4d3d79a0cf2f96f47f698019dee5b926264"
 _TEAM_A_SKY_KEY: Final = f"{_SKY_QUESTION_UNSCOPED_KEY}:{_TEAM_A_PARTITION}"
 
@@ -758,6 +758,32 @@ def test_exact_cache_key_still_includes_prompt():
     key_a = cache.get_cache_key(model="gpt-4o-mini", messages=[{"role": "user", "content": "a"}])
     key_b = cache.get_cache_key(model="gpt-4o-mini", messages=[{"role": "user", "content": "b"}])
     assert key_a != key_b
+
+
+def test_exact_cache_key_keeps_field_boundaries():
+    cache = Cache(type=LiteLLMCacheType.LOCAL)
+    with_temperature = cache.get_cache_key(
+        model="gpt-4o-mini", prompt="Tell me the refund policy", temperature=0.7
+    )
+    temperature_in_prompt = cache.get_cache_key(
+        model="gpt-4o-mini", prompt="Tell me the refund policytemperature: 0.7"
+    )
+    assert with_temperature != temperature_in_prompt
+    assert with_temperature == cache.get_cache_key(
+        model="gpt-4o-mini", prompt="Tell me the refund policy", temperature=0.7
+    )
+
+
+def test_exact_cache_key_keeps_user_and_temperature_boundaries():
+    cache = Cache(type=LiteLLMCacheType.LOCAL)
+    messages = [{"role": "user", "content": "hi"}]
+    with_temperature = cache.get_cache_key(
+        model="gpt-4o-mini", messages=messages, user="alice", temperature=0.7
+    )
+    temperature_in_user = cache.get_cache_key(
+        model="gpt-4o-mini", messages=messages, user="alicetemperature: 0.7"
+    )
+    assert with_temperature != temperature_in_user
 
 
 @pytest.mark.parametrize(
@@ -1191,7 +1217,7 @@ def test_extra_body_cache_key_keeps_its_preimage(
     monkeypatch: pytest.MonkeyPatch, provider_specific_params_keyed: bool, extra_body: object, extra_body_preimage: str
 ) -> None:
     monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", provider_specific_params_keyed)
-    expected: Final = hashlib.sha256(f"model: mmessages: hi{extra_body_preimage}".encode()).hexdigest()
+    expected: Final = hashlib.sha256(f"model: 'm'messages: 'hi'{extra_body_preimage}".encode()).hexdigest()
 
     assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages="hi", extra_body=extra_body) == expected
 
@@ -1619,7 +1645,7 @@ def test_get_cache_key():
                 "litellm_logging_obj": {},
             }
         )
-        cache_key_str = "model: gpt-3.5-turbomessages: [{'role': 'user', 'content': 'write a one sentence poem about: 7510'}]max_tokens: 40temperature: 0.2stream: True"
+        cache_key_str = "model: 'gpt-3.5-turbo'messages: [{'role': 'user', 'content': 'write a one sentence poem about: 7510'}]max_tokens: 40temperature: 0.2stream: True"
         hash_object = hashlib.sha256(cache_key_str.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
@@ -1644,12 +1670,12 @@ def test_get_cache_key():
 
         print(embedding_cache_key)
 
-        embedding_cache_key_str = "model: azure/text-embedding-ada-002input: ['hi who is ishaan']"
+        embedding_cache_key_str = "model: 'azure/text-embedding-ada-002'input: ['hi who is ishaan']"
         hash_object = hashlib.sha256(embedding_cache_key_str.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
         assert embedding_cache_key == hash_hex, (
-            f"{embedding_cache_key} != 'model: azure/text-embedding-ada-002input: ['hi who is ishaan']'. The same kwargs should have the same cache key across runs"
+            f"{embedding_cache_key} != 'model: \'azure/text-embedding-ada-002\'input: [\'hi who is ishaan\']'. The same kwargs should have the same cache key across runs"
         )
 
         # Proxy - embedding cache, test if embedding key, gets model_group and not model
@@ -1703,7 +1729,7 @@ def test_get_cache_key():
         )
 
         print(embedding_cache_key_2)
-        embedding_cache_key_str_2 = "model: EMBEDDING_MODEL_GROUPinput: ['hi who is ishaan']"
+        embedding_cache_key_str_2 = "model: 'EMBEDDING_MODEL_GROUP'input: ['hi who is ishaan']"
         hash_object = hashlib.sha256(embedding_cache_key_str_2.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
@@ -3040,7 +3066,7 @@ _KEY_PREIMAGE_CASES: Final = MappingProxyType(
 
 @pytest.mark.parametrize("case", _KEY_PREIMAGE_CASES.values(), ids=_KEY_PREIMAGE_CASES.keys())
 def test_cache_key_stays_the_sha256_of_the_formatted_request(case: object) -> None:
-    expected: Final = hashlib.sha256(f"model: mmessages: {case}stream: True".encode()).hexdigest()
+    expected: Final = hashlib.sha256(f"model: 'm'messages: {case}stream: True".encode()).hexdigest()
 
     assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages=case, stream=True) == expected
 
@@ -3052,7 +3078,7 @@ def test_extra_body_cache_key_formats_any_accepted_value_like_the_request(
 ) -> None:
     monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", provider_specific_params_keyed)
     extra_body: Final = {"payload": case}
-    expected: Final = hashlib.sha256(f"model: mmessages: hiextra_body: {extra_body}".encode()).hexdigest()
+    expected: Final = hashlib.sha256(f"model: 'm'messages: 'hi'extra_body: {extra_body}".encode()).hexdigest()
 
     assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages="hi", extra_body=extra_body) == expected
 

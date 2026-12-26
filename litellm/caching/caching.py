@@ -295,6 +295,10 @@ def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], d
 
 
 def _format_fragments(value: object) -> Iterator[str]:
+    if type(value) is str:
+        value.encode()  # keep lone surrogates raising, as the plain formatting did when hashed
+        yield repr(value)
+        return
     if type(value) not in _WALKED_TYPES:
         yield f"{value}"
         return
