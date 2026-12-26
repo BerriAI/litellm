@@ -1990,9 +1990,14 @@ async def test_cohere_pass_through_sends_the_callers_request_with_the_proxys_key
 
 
 def test_cohere_streams_a_path_that_says_so() -> None:
+    from litellm.proxy.pass_through_endpoints.provider_pass_through import BuiltRequest, IncomingRequest
     from litellm.proxy.pass_through_endpoints.providers.cohere import COHERE
 
-    assert (COHERE.build("v1/chat-stream", None).stream, COHERE.build("v1/chat", None).stream) == (True, False)
+    def streams(endpoint: str) -> bool:
+        built: Final = COHERE.build(IncomingRequest(endpoint=endpoint, api_key=None, body={}))
+        return isinstance(built, BuiltRequest) and built.stream
+
+    assert (streams("v1/chat-stream"), streams("v1/chat")) == (True, False)
 
 
 async def test_cohere_logs_an_unlisted_model_that_a_hook_put_in_the_request(

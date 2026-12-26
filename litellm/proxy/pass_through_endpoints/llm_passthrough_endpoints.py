@@ -55,12 +55,6 @@ from litellm.constants import (
     PASS_THROUGH_HEADER_PREFIX,
     REDACTED_HEADER_VALUE,
 )
-from litellm.cost.image.providers.fal_ai import (
-    fal_ai_job_endpoint,
-    fal_ai_passthrough_bills_from_result,
-    fal_ai_passthrough_cost,
-    fal_ai_queue_base,
-)
 from litellm.exceptions import (
     AuthenticationError,
     BlockedPiiEntityError,
@@ -257,6 +251,7 @@ from litellm.vector_stores.fallbacks import native_store_id
 from .passthrough_endpoint_router import PassthroughEndpointRouter
 from .provider_pass_through import check_and_send
 from .providers.cohere import COHERE
+from .providers.fal_ai import FAL_AI, fal_ai_key_headers
 
 if TYPE_CHECKING:
     from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
@@ -855,22 +850,6 @@ async def cohere_proxy_route(
     )
 
 
-def _fal_target(endpoint: str) -> httpx.URL:
-    base_target_url: Final = fal_ai_queue_base()
-    endpoint_path: Final = httpx.URL("/" + endpoint.lstrip("/")).path
-    base_url: Final = httpx.URL(base_target_url)
-    return base_url.copy_with(
-        path=HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, endpoint_path),
-    )
-
-
-def _fal_upstream_endpoint(target: httpx.URL) -> str:
-    base_url: Final = httpx.URL(fal_ai_queue_base())
-    base_path: Final = base_url.copy_with(path=base_url.path).raw_path.partition(b"?")[0].decode("ascii").strip("/")
-    upstream_path: Final = target.raw_path.partition(b"?")[0].decode("ascii").lstrip("/")
-    return upstream_path.removeprefix(f"{base_path}/") if base_path else upstream_path
-
-
 @router.api_route(
     "/fal_ai/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -882,34 +861,9 @@ async def fal_ai_proxy_route(
     fastapi_response: Response,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ):
-    updated_url: Final = _fal_target(endpoint)
-    fal_ai_api_key: Final = passthrough_endpoint_router.get_credentials(
-        custom_llm_provider="fal_ai",
-        region_name=None,
+    return await check_and_send(
+        FAL_AI, endpoint, passthrough_endpoint_router, request, fastapi_response, user_api_key_dict
     )
-    if fal_ai_api_key is None:
-        raise HTTPException(
-            status_code=401,
-            detail="FAL_AI_API_KEY is not set and no fal_ai pass-through deployment credentials are configured",
-        )
-    upstream_endpoint: Final = _fal_upstream_endpoint(updated_url)
-    if (
-        fal_ai_job_endpoint(upstream_endpoint) is None
-        and not fal_ai_passthrough_bills_from_result(upstream_endpoint)
-        and fal_ai_passthrough_cost(upstream_endpoint, await read_request_body(request)) is None
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=f"fal_ai/{upstream_endpoint} has no pricing entry for this request; only priced Fal requests can be submitted through /fal_ai",
-        )
-    endpoint_func: Final = create_pass_through_route(
-        endpoint=endpoint,
-        target=str(updated_url),
-        custom_headers={"Authorization": f"Key {fal_ai_api_key}"},
-        custom_llm_provider="fal_ai",
-        is_streaming_request=False,
-    )
-    return await endpoint_func(request, fastapi_response, user_api_key_dict)
 
 
 @router.api_route(
@@ -4085,7 +4039,7 @@ async def openai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, 
 
 async def fal_ai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, str] | None:
     api_key: Final = passthrough_endpoint_router.get_credentials(custom_llm_provider="fal_ai", region_name=None)
-    return None if api_key is None else {"Authorization": f"Key {api_key}"}
+    return None if api_key is None else fal_ai_key_headers(api_key)
 
 
 _VERTEX_INTERACTIONS_TARGET: Final = re.compile(

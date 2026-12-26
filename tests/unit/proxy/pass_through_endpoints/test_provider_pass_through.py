@@ -20,7 +20,9 @@ from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import Pas
 from litellm.proxy.pass_through_endpoints.provider_pass_through import (
     BuiltRequest,
     InBody,
+    IncomingRequest,
     ProviderPassThrough,
+    Refused,
     check_and_send,
     url_under,
 )
@@ -29,8 +31,10 @@ from litellm.types.utils import LlmProviders
 _UPSTREAM: Final = "https://provider.example.com/base"
 
 
-def _build(endpoint: str, api_key: str | None) -> BuiltRequest:
-    return BuiltRequest(url=url_under(_UPSTREAM, endpoint), headers={"x-provider-key": f"{api_key}"}, stream=False)
+def _build(incoming: IncomingRequest) -> BuiltRequest:
+    return BuiltRequest(
+        url=url_under(_UPSTREAM, incoming.endpoint), headers={"x-provider-key": f"{incoming.api_key}"}, stream=False
+    )
 
 
 _ENTRY: Final = ProviderPassThrough(
@@ -202,7 +206,7 @@ async def test_a_stream_is_relayed_without_waiting_for_its_length(
     monkeypatch: pytest.MonkeyPatch, httpx_transport: None, respx_mock: respx.MockRouter, stream: bool
 ) -> None:
     respx_mock.post(f"{_UPSTREAM}/v1/chat").respond(json={})
-    entry: Final = replace(_ENTRY, build=lambda endpoint, key: replace(_build(endpoint, key), stream=stream))
+    entry: Final = replace(_ENTRY, build=lambda incoming: replace(_build(incoming), stream=stream))
 
     response: Final = await _send(monkeypatch, {"model": "listed"}, _Rewrites({}), entry)
 
@@ -228,8 +232,26 @@ async def test_logs_name_the_entrys_provider(
     assert await asyncio.wait_for(names.get(), timeout=20) == "mistral"
 
 
-def test_a_built_request_does_not_print_the_providers_key() -> None:
-    assert "<API_KEY>" not in repr(_build("v1/chat", "<API_KEY>"))
+def test_neither_request_prints_the_providers_key() -> None:
+    incoming: Final = IncomingRequest(endpoint="v1/chat", api_key="<API_KEY>", body={})
+
+    assert "<API_KEY>" not in repr((incoming, _build(incoming)))
+
+
+async def test_a_provider_can_refuse_a_request_for_what_its_body_says(
+    monkeypatch: pytest.MonkeyPatch, httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(f"{_UPSTREAM}/v1/chat").respond(json={})
+    entry: Final = replace(
+        _ENTRY,
+        build=lambda incoming: Refused(422, "too many") if incoming.body.get("n") == 2 else _build(incoming),
+    )
+
+    sent: Final = await _send(monkeypatch, {"model": "listed", "n": 1}, _Rewrites({}), entry)
+    refused: Final = await _send(monkeypatch, {"model": "listed", "n": 2}, _Rewrites({}), entry)
+
+    assert (sent.status_code, refused.status_code, refused.json()) == (200, 422, {"detail": "too many"})
+    assert upstream.call_count == 1
 
 
 @pytest.mark.parametrize(
