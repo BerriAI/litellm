@@ -20249,6 +20249,28 @@
             "/v1/images/generations"
         ]
     },
+    "cedance-org/bullet": {
+        "input_cost_per_token": 2e-08,
+        "litellm_provider": "cedance-org",
+        "max_input_tokens": 4096,
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://key.cedance.org/v1/models",
+        "supported_endpoints": [
+            "/v1/systemone"
+        ]
+    },
+    "cedance-org/bullet:free": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "cedance-org",
+        "max_input_tokens": 4096,
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://key.cedance.org/v1/models",
+        "supported_endpoints": [
+            "/v1/systemone"
+        ]
+    },
     "cerebras/llama-3.1-70b": {
         "input_cost_per_token": 6e-07,
         "litellm_provider": "cerebras",
