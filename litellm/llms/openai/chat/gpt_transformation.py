@@ -245,7 +245,7 @@ def _litellm_params_mapping(litellm_params: Mapping[str, object] | None, key: st
         return None
 
 
-def _litellm_params_ssl_verify(litellm_params: Mapping[str, object] | None) -> bool | str | None:
+def litellm_params_ssl_verify(litellm_params: Mapping[str, object] | None) -> bool | str | None:
     value: Final = litellm_params.get("ssl_verify") if litellm_params is not None else None
     return value if isinstance(value, (bool, str)) else None
 
@@ -1163,7 +1163,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         api_base: Final = _litellm_params_str(litellm_params, "api_base")
         resolved_api_base: Final = self.get_api_base(api_base)
         extra_headers: Final = _deployment_headers(litellm_params)
-        ssl_verify: Final = _litellm_params_ssl_verify(litellm_params)
+        ssl_verify: Final = litellm_params_ssl_verify(litellm_params)
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
         )

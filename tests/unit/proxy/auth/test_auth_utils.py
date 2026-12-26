@@ -4784,6 +4784,29 @@ class TestIsRequestBodySafeBlocksRivaUseSsl:
         )
 
 
+@pytest.mark.parametrize("ssl_verify", [False, "false", "/tmp/caller-ca.pem"])
+def test_ssl_verify_in_request_body_is_rejected(ssl_verify: bool | str) -> None:
+    with pytest.raises(ValueError, match="ssl_verify"):
+        is_request_body_safe(
+            request_body={"model": "gpt-4o", "ssl_verify": ssl_verify},
+            general_settings={},
+            llm_router=None,
+            model="gpt-4o",
+        )
+
+
+def test_ssl_verify_in_request_body_is_allowed_when_the_admin_opted_in_proxy_wide() -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "gpt-4o", "ssl_verify": False},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="gpt-4o",
+        )
+        is True
+    )
+
+
 class TestIsRequestBodySafeBlocksBedrockTags:
     """``bedrock_tags`` lands as AWS resource tags on Bedrock batch jobs
     created with the proxy's AWS identity, so a caller-supplied value can

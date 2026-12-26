@@ -51,6 +51,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.openai_like.common_utils import accepts_openai_key
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.custom_http import VerifyTypes
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
 
 
@@ -670,6 +671,7 @@ class BaseOpenAILLM:
             "api_base",
             "keepalive_timeout",
             "workload_identity_config",
+            "ssl_verify",
         )
         openai_client_fields: Final = (
             BaseOpenAILLM.get_openai_client_initialization_param_fields(client_type=client_type)
@@ -696,6 +698,7 @@ class BaseOpenAILLM:
     def _get_async_http_client(
         shared_session: Optional["ClientSession"] = None,
         keepalive_timeout: float | None = None,
+        ssl_verify: VerifyTypes | None = None,
     ) -> httpx.AsyncClient | DefaultAsyncHttpxClient | None:
         if litellm.aclient_session is not None:
             return litellm.aclient_session
@@ -706,7 +709,7 @@ class BaseOpenAILLM:
             return httpx.AsyncClient(transport=MockOpenAITransport())
 
         # Get unified SSL configuration
-        ssl_config: Final = get_ssl_configuration()
+        ssl_config: Final = get_ssl_configuration(ssl_verify)
         use_http2: Final = http2_enabled()
         replaces_aiohttp: Final = use_http2 and AsyncHTTPHandler.should_use_aiohttp_transport()
         normalized_keepalive: Final = normalize_keepalive_timeout(keepalive_timeout)
@@ -741,7 +744,7 @@ class BaseOpenAILLM:
         return cls._get_async_http_client(shared_session, keepalive_timeout)
 
     @staticmethod
-    def _get_sync_http_client() -> httpx.Client | DefaultHttpxClient | None:
+    def _get_sync_http_client(ssl_verify: VerifyTypes | None = None) -> httpx.Client | DefaultHttpxClient | None:
         if litellm.client_session is not None:
             return litellm.client_session
 
@@ -751,7 +754,7 @@ class BaseOpenAILLM:
             return httpx.Client(transport=MockOpenAITransport())
 
         # Get unified SSL configuration
-        ssl_config: Final = get_ssl_configuration()
+        ssl_config: Final = get_ssl_configuration(ssl_verify)
         use_http2: Final = http2_enabled()
         if use_http2:
             drain_http2_connections_on_graceful_goaway()

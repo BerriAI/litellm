@@ -91,6 +91,7 @@ from .chat.gpt_reasoning_transformation import (
 from .chat.gpt_transformation import (
     OpenAIGPTConfig,
     OpenAIUnknownModelConfig,
+    litellm_params_ssl_verify,
     translate_developer_role_for_openai_compatible_endpoint,
 )
 from .chat.o_series_transformation import OpenAIOSeriesConfig
@@ -591,6 +592,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         keepalive_timeout: Final = (
             normalize_keepalive_timeout(litellm_params.get("keepalive_timeout")) if litellm_params is not None else None
         )
+        ssl_verify: Final = litellm_params_ssl_verify(litellm_params)
         client_initialization_params: Final[dict[str, object]] = locals()
         if client is None:
             if not isinstance(max_retries, int):
@@ -610,6 +612,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
                     shared_session=shared_session,
                     keepalive_timeout=keepalive_timeout,
+                    ssl_verify=ssl_verify,
                 )
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
                 _new_client: OpenAI | AsyncOpenAI = (
@@ -632,7 +635,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     )
                 )
             else:
-                sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client()
+                sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client(ssl_verify=ssl_verify)
                 http_client = sync_http_client
                 _new_client = (
                     OpenAI(
