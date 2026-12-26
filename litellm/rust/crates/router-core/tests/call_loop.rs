@@ -4062,6 +4062,16 @@ fn a_stream_can_be_taken_over_on_a_context_window_error_only_by_a_fallback_the_w
     json!({"group": "primary", "depth": 1, "level": 1, "attempted_targets": ["primary", {"model": "primary", "max_tokens": 16}]}),
     false
 )]
+#[case::a_dict_target_for_the_group_the_hop_ran_that_the_call_has_not_tried(
+    json!({"fallbacks": [{"primary": ["backup", {"model": "backup", "max_tokens": 16}]}]}),
+    json!({
+        "group": "backup",
+        "depth": 1,
+        "level": 1,
+        "attempted_targets": ["primary", "backup"],
+    }),
+    true
+)]
 #[case::a_dict_target_for_another_group(
     json!({"context_window_fallbacks": [{"primary": [{"model": "backup", "max_tokens": 16}]}]}),
     json!({"group": "primary", "depth": 1, "level": 1}),
@@ -4091,6 +4101,23 @@ fn a_fallback_hop_stream_is_taken_over_only_by_a_target_its_chain_has_not_tried(
     let router = router(config, settings, Arc::new(ScriptedHost::default()));
     let policy = router.stream_policy(&request(), &origin(hop), None);
     assert_eq!(policy.context_window_takeover, context_window_takeover);
+}
+
+#[rstest]
+fn a_stream_on_the_last_group_of_a_chain_can_fall_back_to_the_dict_target_the_walk_starts_over_from(
+    config: RouterConfig,
+) {
+    let settings =
+        json!({"fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}, "backup"]}]});
+    let router = router(config, settings, Arc::new(ScriptedHost::default()));
+    let hop = json!({
+        "group": "backup",
+        "depth": 2,
+        "level": 2,
+        "attempted_targets": ["primary", {"model": "primary", "max_tokens": 16}, "backup"],
+    });
+    let policy = router.stream_policy(&request(), &origin(hop), None);
+    assert!(policy.can_fall_back);
 }
 
 #[rstest]
@@ -4202,6 +4229,10 @@ async fn stream_after(
     "fallbacks": [{"primary": ["backup", "other"]}],
 }))]
 #[case::groups_chained(json!({"fallbacks": [{"primary": ["backup"]}, {"backup": ["other"]}]}))]
+#[case::dict_targets(json!({"fallbacks": [{"primary": [
+    {"model": "backup", "max_tokens": 24},
+    {"model": "other", "max_tokens": 24},
+]}]}))]
 #[tokio::test]
 async fn a_fallback_whose_stream_broke_with_a_server_error_is_tried_again_after_an_overflow(
     config: RouterConfig,
@@ -4219,6 +4250,35 @@ async fn a_fallback_whose_stream_broke_with_a_server_error_is_tried_again_after_
         Some("other")
     );
     assert_eq!(host.selected(), ["b1", "o1", "b1", "o1"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_dict_fallback_whose_stream_broke_is_tried_again_after_the_one_ahead_of_it_overflows_before_a_stream(
+    config: RouterConfig,
+) {
+    let targets =
+        json!([{"model": "backup", "max_tokens": 24}, {"model": "other", "max_tokens": 24}]);
+    let overflows = vec![context_window()];
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", overflows.clone()),
+        ("backup", [overflows.clone(), overflows].concat()),
+    ]));
+    let hosted = router(
+        with_other_group(config),
+        json!({"num_retries": 0, "fallbacks": [{"primary": targets}]}),
+        host.clone(),
+    );
+    let other = hosted
+        .call(Op::from("aresponses"), request())
+        .await
+        .unwrap();
+    let other = stream_after(&hosted, &host, other.origin, server_error()).await;
+    assert_eq!(
+        other.map(|response| response.name).as_deref(),
+        Some("other")
+    );
+    assert_eq!(host.selected(), ["a1", "b1", "o1", "b1", "o1"]);
 }
 
 #[rstest]
@@ -4574,6 +4634,105 @@ async fn a_response_says_where_its_stream_came_from() {
         origin(
             json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1", "attempted_targets": ["primary", "backup"]})
         )
+    );
+}
+
+/// The deployments that answer when every stream a call of `primary` opens fails before content
+/// with `failure`: the call's own stream, then the stream of each fallback that takes over.
+async fn served_while_every_stream_fails(
+    config: RouterConfig,
+    fallbacks: Value,
+    failure: AttemptError,
+) -> Vec<String> {
+    let host = Arc::new(ScriptedHost::default());
+    let router = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": fallbacks}),
+        host.clone(),
+    );
+    let mut stream = router.call(Op::from("acompletion"), request()).await.ok();
+    let mut served = Vec::new();
+    while let Some(response) = stream {
+        served.push(response.output.response);
+        stream = router
+            .router
+            .fallback_stream(
+                &*host,
+                Op::from("acompletion"),
+                request(),
+                response.origin,
+                failure.clone(),
+            )
+            .await
+            .ok();
+    }
+    served
+}
+
+#[rstest]
+#[case::a_dict_target_of_another_group_that_overflows_too(
+    json!([{"primary": [{"model": "backup", "max_tokens": 24}, "context"]}]),
+    &["p1", "b1", "c1"]
+)]
+#[case::a_chain_of_a_fallback_that_leads_back_to_the_first_group_ahead_of_another(
+    json!([
+        {"primary": ["backup"]},
+        {"backup": [{"model": "primary", "max_tokens": 5}, "context"]},
+    ]),
+    &["p1", "b1", "p1", "c1"]
+)]
+#[case::a_dict_target_without_a_model_left_in_the_chain_above_runs_on_that_chains_group(
+    json!([{"primary": ["backup"]}, {"backup": ["context", {"temperature": 0.5}]}]),
+    &["p1", "b1", "c1", "b1"]
+)]
+#[case::a_dict_target_without_a_model_left_in_the_chain_above_does_not_displace_the_failed_groups_own(
+    json!([
+        {"primary": ["backup"]},
+        {"backup": ["context", {"temperature": 0.5}]},
+        {"context": [{"temperature": 0.5}]},
+    ]),
+    &["p1", "b1", "c1", "c1"]
+)]
+#[case::a_dict_target_of_the_failed_groups_own_chain_that_equals_one_left_above_once_bound(
+    json!([
+        {"primary": [{"temperature": 0.5}, "backup"]},
+        {"backup": ["context", {"temperature": 0.5}]},
+        {"context": [{"model": "backup", "temperature": 0.5}]},
+    ]),
+    &["p1", "p1", "b1", "c1", "b1"]
+)]
+#[case::a_fallback_with_a_chain_of_its_own_ahead_of_another_group(
+    json!([{"primary": ["backup", "context"]}, {"backup": ["primary"]}]),
+    &["p1", "b1", "c1"]
+)]
+#[tokio::test]
+async fn a_fallback_whose_stream_fails_is_taken_over_by_the_next_target_the_call_has_not_tried(
+    #[case] fallbacks: Value,
+    #[case] served: &[&str],
+) {
+    assert_eq!(
+        served_while_every_stream_fails(tiers(false), fallbacks, context_window()).await,
+        served
+    );
+}
+
+#[rstest]
+#[case::a_dict_target_of_the_failed_group_ahead_of_another_group(
+    json!([{"primary": [{"model": "primary", "max_tokens": 24}, "backup"]}]),
+    &["p1", "p1", "b1", "p1", "b1", "p1"]
+)]
+#[case::a_dict_target_of_another_group_ahead_of_a_third(
+    json!([{"primary": [{"model": "backup", "max_tokens": 24}, "context"]}]),
+    &["p1", "b1", "c1", "b1", "c1", "b1"]
+)]
+#[tokio::test]
+async fn a_dict_target_whose_stream_fails_on_a_server_error_is_taken_over_by_the_next_target(
+    #[case] fallbacks: Value,
+    #[case] served: &[&str],
+) {
+    assert_eq!(
+        served_while_every_stream_fails(tiers(false), fallbacks, server_error()).await,
+        served
     );
 }
 

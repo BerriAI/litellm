@@ -1820,7 +1820,9 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             provider_refused_window,
             failover_excluded,
             attempted_targets,
+            pending,
         } => {
+            dict.set_item("pending", to_py(py, &pending)?)?;
             dict.set_item("shape", AttemptShape::from(shape))?;
             dict.set_item("refused_ids", PyList::new(py, refused_ids)?)?;
             dict.set_item("provider_refused_window", provider_refused_window)?;

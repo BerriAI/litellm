@@ -492,6 +492,114 @@ async def test_a_mid_stream_context_window_error_before_content_uses_the_context
     assert host.deployments_called() == ["a", "b"]
 
 
+async def test_a_group_reached_after_a_dict_fallbacks_stream_broke_keeps_the_params_the_dict_merged(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", breaks, breaks)
+    host.answer("openai/b", chat_stream("B"))
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    assert await collect_texts(await open_stream(core)) == "B"
+    assert [(call.kwargs["model"], call.kwargs.get("max_tokens")) for call in host.calls] == [
+        ("openai/a", None),
+        ("openai/a", 24),
+        ("openai/b", 24),
+    ]
+
+
+async def test_a_dict_fallbacks_chain_starts_over_after_its_last_groups_stream_broke(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", breaks, breaks, chat_stream("A"))
+    host.answer("openai/b", breaks)
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    assert await collect_texts(await open_stream(core)) == "A"
+    assert [(call.kwargs["model"], call.kwargs.get("max_tokens")) for call in host.calls] == [
+        ("openai/a", None),
+        ("openai/a", 24),
+        ("openai/b", 24),
+        ("openai/a", 24),
+    ]
+
+
+async def test_a_dict_fallback_whose_stream_broke_with_a_server_error_is_tried_again_after_an_overflow(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    overflows: Final = chat_stream(error=context_window(), leading_role_chunk=True)
+    host.answer("openai/a", overflows)
+    host.answer("openai/b", overflows, overflows)
+    host.answer("openai/c", chat_stream(error=server_error(), leading_role_chunk=True), chat_stream("C"))
+    core = build(
+        make_core,
+        fallbacks=[{"a": [{"model": "b", "max_tokens": 24}, {"model": "c", "max_tokens": 24}]}],
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+    )
+    assert await collect_texts(await open_stream(core)) == "C"
+    assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/b", "openai/c", "openai/b", "openai/c"]
+
+
+async def test_a_dict_fallback_of_another_group_whose_stream_broke_is_taken_over_by_the_next_target(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", breaks)
+    host.answer("openai/b", breaks)
+    host.answer("openai/c", chat_stream("C"))
+    core = build(
+        make_core,
+        fallbacks=[{"a": [{"model": "b", "max_tokens": 24}, "c"]}],
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+    )
+    assert await collect_texts(await open_stream(core)) == "C"
+    assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/b", "openai/c"]
+
+
+async def test_a_dict_fallback_whose_stream_broke_is_tried_again_once_the_next_target_fails_before_a_stream(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", breaks, breaks, chat_stream("A"))
+    host.answer("openai/b", server_error())
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    assert await collect_texts(await open_stream(core)) == "A"
+    assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/a", "openai/b", "openai/a"]
+
+
+async def test_a_dict_fallback_whose_stream_keeps_breaking_stops_at_max_fallbacks(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", *[breaks] * 8)
+    host.answer("openai/b", *[server_error()] * 8)
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    with pytest.raises(litellm.InternalServerError):
+        _ = await collect_texts(await open_stream(core))
+    assert [call.kwargs["model"] for call in host.calls] == [
+        "openai/a",
+        "openai/a",
+        "openai/b",
+        "openai/a",
+        "openai/b",
+        "openai/a",
+    ]
+
+
+async def test_a_dict_fallback_whose_stream_broke_is_tried_again_after_an_overflow_before_a_stream(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", context_window())
+    host.answer("openai/b", context_window(), context_window())
+    host.answer("openai/c", chat_stream(error=server_error(), leading_role_chunk=True), chat_stream("C"))
+    core = build(
+        make_core,
+        fallbacks=[{"a": [{"model": "b", "max_tokens": 24}, {"model": "c", "max_tokens": 24}]}],
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+    )
+    assert await collect_texts(await open_stream(core)) == "C"
+    assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/b", "openai/c", "openai/b", "openai/c"]
+
+
 async def test_a_mid_stream_context_window_error_after_content_is_raised(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
@@ -725,6 +833,30 @@ async def test_continuation_declines_a_fallback_target_that_overrides_request_pa
     with pytest.raises(litellm.RateLimitError, match="override"):
         await collect_texts(stream)
     assert host.deployments_called() == ["a"]
+
+
+async def test_continuation_runs_the_streams_own_chain_when_a_dict_target_is_left_in_the_chain_above(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    before_content: Final = chat_stream(error=rate_limit(), leading_role_chunk=True)
+    host.answer("openai/a", before_content)
+    host.answer("openai/b", before_content)
+    host.answer("openai/c", chat_stream("he", "llo", error=rate_limit()))
+    host.answer(PREFILL_MODEL, chat_stream(" world"))
+    core = build(
+        make_core,
+        model_list=[
+            deployment("a", "a"),
+            deployment("b", "b"),
+            deployment("c", "c"),
+            deployment("d", "d"),
+            deployment("e", "e", model=PREFILL_MODEL),
+        ],
+        enable_mid_stream_fallback_continuation=True,
+        fallbacks=[{"a": ["b"]}, {"b": ["c", {"model": "d", "max_tokens": 50}]}, {"c": ["e"]}],
+    )
+    assert await collect_texts(await open_stream(core)) == "hello world"
+    assert host.deployments_called() == ["a", "b", "c", "e"]
 
 
 async def test_continuation_reads_the_request_fallbacks_over_the_routers(

@@ -6,6 +6,7 @@
 
 use std::{borrow::Cow, collections::BTreeSet, future::Future, pin::Pin, sync::Arc};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use tracing::warn;
@@ -102,6 +103,10 @@ struct FallbackHop {
 #[derive(Debug, Default)]
 struct FallbackChain {
     attempted: Vec<Tried>,
+    /// The targets the chains above the running level have left, nearest chain first.
+    pending: Vec<Pending>,
+    /// The pending targets a stream take-over starts with, which its level runs after its own.
+    resumed: Vec<Pending>,
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
@@ -115,8 +120,8 @@ struct FallbackChain {
     /// The order tier the chain's latest hop serves, of whichever group walked it, unset when
     /// that hop is a fallback group.
     last_hop_tier: Option<(String, i64)>,
-    /// The target a stream failed on for a reason that may have cleared: the walk does not fall
-    /// back to it, and a stream the walk opens may.
+    /// The target a stream failed on for a reason that may have cleared: the walk falls back to
+    /// a group's bare name never and to a dict target last, and a stream the walk opens may.
     may_have_cleared: Option<FallbackTarget>,
 }
 
@@ -136,14 +141,36 @@ impl FallbackChain {
         );
     }
 
+    /// `targets` with the dict target a stream just failed as moved behind the others: the walk
+    /// tries it again only once nothing else answered.
+    fn after_the_rest(&self, targets: Vec<Next>) -> Vec<Next> {
+        let failed = self
+            .may_have_cleared
+            .as_ref()
+            .filter(|target| matches!(target, FallbackTarget::Params(_)));
+        let (last, first): (Vec<Next>, Vec<Next>) = targets
+            .into_iter()
+            .partition(|next| matches!(next, Next::Fallback(target, ..) if Some(target) == failed));
+        first.into_iter().chain(last).collect()
+    }
+
+    /// The targets the chain tried, without the one that may have cleared unless it is the
+    /// newest: a stream that fails on it again names it as the target it ran as.
     fn attempted_targets(&self) -> Vec<FallbackTarget> {
-        self.attempted
+        let targets: Vec<FallbackTarget> = self
+            .attempted
             .iter()
             .filter_map(|tried| match tried {
                 Tried::Target(target) => Some(target.clone()),
                 Tried::Order(..) | Tried::Failover(..) => None,
             })
-            .filter(|target| self.may_have_cleared.as_ref() != Some(target))
+            .collect();
+        let newest = targets.len().saturating_sub(1);
+        targets
+            .into_iter()
+            .enumerate()
+            .filter(|(at, target)| *at == newest || self.may_have_cleared.as_ref() != Some(target))
+            .map(|(_, target)| target)
             .collect()
     }
 }
@@ -213,12 +240,27 @@ struct PassedTiers {
 enum Next {
     /// A configured target, with the order level a dict target of the router's own lists pins
     /// through `_target_order`. A list the request passed never pins one.
-    Fallback(FallbackTarget, Option<i64>),
+    Fallback(FallbackTarget, Option<i64>, Written),
     Order(String, i64),
     /// An order level the level's first pick already passed, without the deployments that failed.
     OrderPeers(String, i64, Arc<[String]>),
     /// A weighted failover hop: the same group without the deployments already excluded.
     Failover(String, Arc<[String]>),
+}
+
+/// The entry a chain above wrote for a target a stream take-over resumes, when it named no group:
+/// the attempt that chain counts.
+type Written = Option<FallbackTarget>;
+
+/// A fallback target a chain has not reached yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pending {
+    /// The target, naming the group whose chain holds it when the entry names none.
+    pub target: FallbackTarget,
+    /// The order level the target pins.
+    pub order: Option<i64>,
+    /// The entry as its chain wrote it, when it named no group: the attempt the chain counts.
+    pub written: Written,
 }
 
 /// An attempt the chain already made (`fallback_attempt_key`).
@@ -664,6 +706,20 @@ impl<H: RouterHost> Call<'_, H> {
             &error,
             passed.as_ref(),
         );
+        let resumed = std::mem::take(&mut level.chain.resumed);
+        let targets = match resumed.is_empty() {
+            true => targets,
+            false => Some(
+                targets
+                    .into_iter()
+                    .flatten()
+                    .chain(resumed.into_iter().map(|pending| {
+                        Next::Fallback(pending.target, pending.order, pending.written)
+                    }))
+                    .collect(),
+            ),
+        };
+        let targets = targets.map(|targets| level.chain.after_the_rest(targets));
         if !order_path {
             self.host.observe(&RouterEvent::FallingBack {
                 level: at.level,
@@ -842,6 +898,22 @@ impl<H: RouterHost> Call<'_, H> {
         targets: Vec<Next>,
     ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
         Box::pin(async move {
+            let enclosing = level.chain.pending.clone();
+            let result = self.walk_fallbacks(level, targets, &enclosing).await;
+            level.chain.pending = enclosing;
+            result
+        })
+    }
+
+    /// [`Self::run_fallbacks`] with the chain's pending targets set for each hop: the rest of
+    /// `targets`, then `enclosing`.
+    fn walk_fallbacks<'a>(
+        &'a self,
+        level: &'a mut Level<'_>,
+        targets: Vec<Next>,
+        enclosing: &'a [Pending],
+    ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
+        Box::pin(async move {
             let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
             let (target, chain) = (&level.target, &mut *level.chain);
             let max_fallbacks = request
@@ -864,7 +936,7 @@ impl<H: RouterHost> Call<'_, H> {
             let dicts: Vec<Map<String, Value>> = targets
                 .iter()
                 .filter_map(|next| match next {
-                    Next::Fallback(FallbackTarget::Params(dict), _) => Some(dict.clone()),
+                    Next::Fallback(FallbackTarget::Params(dict), ..) => Some(dict.clone()),
                     _ => None,
                 })
                 .collect();
@@ -878,7 +950,8 @@ impl<H: RouterHost> Call<'_, H> {
             // `kwargs["model"]` as a dict target's non-string `model` left it: later targets
             // without a `model` keep it.
             let mut unroutable: Option<Value> = None;
-            for next in targets {
+            let mut rest = targets.into_iter();
+            while let Some(next) = rest.next() {
                 let (tried, group, order) = match &next {
                     Next::Order(group, order) | Next::OrderPeers(group, order, _) => {
                         // An order level of the group a pre-routing hook selected passes the
@@ -903,20 +976,20 @@ impl<H: RouterHost> Call<'_, H> {
                     }
                     // The group that just failed: the pre-routing selection when there was one, so
                     // a subagent bound to another tier can fall back to the model it asked for.
-                    Next::Fallback(FallbackTarget::Name(name), _)
+                    Next::Fallback(FallbackTarget::Name(name), ..)
                         if *name == target.routed.as_deref().unwrap_or(&target.group) =>
                     {
                         continue;
                     }
                     // A provider-scoped request never leaves its group; a dict target with no
                     // `model` names no group, so it is skipped too.
-                    Next::Fallback(fallback, _)
+                    Next::Fallback(fallback, ..)
                         if request.same_group_fallbacks_only
                             && fallback.model() != Some(target.group.as_str()) =>
                     {
                         continue;
                     }
-                    Next::Fallback(fallback, order) => {
+                    Next::Fallback(fallback, order, written) => {
                         if let Some(model) = fallback.model()
                             && model != target.group
                         {
@@ -929,14 +1002,31 @@ impl<H: RouterHost> Call<'_, H> {
                             }
                         }
                         let group = fallback.model().unwrap_or(&target.group).to_owned();
-                        (Tried::Target(fallback.identity()), group, *order)
+                        let written = written.as_ref().unwrap_or(fallback);
+                        (Tried::Target(written.identity()), group, *order)
                     }
                 };
                 if chain.attempted.contains(&tried) {
                     continue;
                 }
                 chain.attempted.push(tried);
-                if let Next::Fallback(fallback, _) = &next
+                chain.pending = rest
+                    .as_slice()
+                    .iter()
+                    .filter_map(|later| match later {
+                        Next::Fallback(later, order, None) => {
+                            let bound = later.bound_to(&target.group);
+                            Some(Pending {
+                                written: (bound != *later).then(|| later.clone()),
+                                target: bound,
+                                order: *order,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .chain(enclosing.iter().cloned())
+                    .collect();
+                if let Next::Fallback(fallback, ..) = &next
                     && let Some(merged) = fallback.params()
                 {
                     let mut combined = params.as_deref().cloned().unwrap_or_default();
@@ -944,7 +1034,7 @@ impl<H: RouterHost> Call<'_, H> {
                     params = Some(Arc::new(combined));
                 }
                 match &next {
-                    Next::Fallback(fallback, _) if fallback.model().is_none() => {
+                    Next::Fallback(fallback, ..) if fallback.model().is_none() => {
                         if let Some(model) = fallback.unroutable_model() {
                             unroutable = Some(model.clone());
                         }
@@ -1230,7 +1320,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .into_iter()
                 .map(|target| {
                     let order = target.target_order().filter(|_| router_owned);
-                    Next::Fallback(target, order)
+                    Next::Fallback(target, order, None)
                 })
                 .collect::<Vec<_>>()
         };
@@ -1799,6 +1889,7 @@ impl<H: RouterHost> Call<'_, H> {
                 routed_name(target, &candidates).as_deref(),
             ),
             attempted_targets: level.chain.attempted_targets(),
+            pending: level.chain.pending.clone(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
         // request's `OutcomeCallbacks` reach, except a deferred stream's: its request counts now
@@ -2086,6 +2177,7 @@ impl<H: RouterHost> Call<'_, H> {
             provider_refused_window: level.chain.provider_refused_window,
             failover_excluded: target.failover_excluded.clone(),
             attempted_targets: level.chain.attempted_targets(),
+            pending: level.chain.pending.clone(),
         };
         match self.host.attempt(&attempt).await {
             Ok(output) => Ok(RouterResponse {

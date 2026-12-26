@@ -185,6 +185,8 @@ class StreamAttempt:
     failover_excluded: tuple[str, ...] = ()
     # The fallback targets tried on the way to this stream. A dict target can carry an api key.
     attempted_targets: tuple[object, ...] = dataclasses.field(default=(), repr=False)
+    # The targets the fallback chains above this stream had left. A dict target can carry an api key.
+    pending: Sequence[object] = dataclasses.field(default=(), repr=False)
     # The params the dict targets on the way to this stream merged into the request.
     params: Mapping[str, object] | None = dataclasses.field(default=None, repr=False)
     slot: contextlib.ExitStack | None = None
@@ -251,8 +253,13 @@ class StreamAttempt:
             "provider_refused_window": self.provider_refused_window,
             "failover_excluded": list(self.failover_excluded),
             "attempted_targets": list(self.attempted_targets),
+            "pending": list(self.pending),
             "params": self.params,
         }
+
+    def _continuation_origin(self) -> Mapping[str, object]:
+        """The origin for a continuation after text, which runs only the chain of the stream that broke."""
+        return {**self.origin(), "pending": []}
 
     def policy(self, trigger: BaseException | None = None) -> Mapping[str, object]:
         return self.core.stream_policy(self.request, self.origin(), trigger)
@@ -281,7 +288,10 @@ class StreamAttempt:
             "fallback",
             self.op,
             request or self.request,
-            {**self.origin(), "resumes_output": request is not None},
+            {
+                **(self.origin() if request is None else self._continuation_origin()),
+                "resumes_output": request is not None,
+            },
             trigger,
             caller_key_origin=self.caller_key_origin,
         )
