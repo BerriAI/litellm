@@ -268,12 +268,6 @@ async def _query_raw_or_none(
     return await _query_raw(prisma_client, sql_query, *args)
 
 
-async def _query_spend_logs(prisma_client: PrismaClient, sql_query: str, *args: object) -> Sequence[_RowT]:
-    return cast(  # cast-ok: callers declare the row shape their SELECT list produces
-        "Sequence[_RowT]", await query_raw_within_statement_timeout(prisma_client, sql_query, *args)
-    )
-
-
 _SpendLogIdColumn: TypeAlias = Literal["request_id", "litellm_call_id"]
 
 
@@ -287,11 +281,11 @@ _UNBOUNDED_SPEND_LOG_WINDOW: Final = _SpendLogWindow()
 
 
 def _spend_log_id_filter(
-    id_column: _SpendLogIdColumn, lookup_id: str, window: _SpendLogWindow
+    id_column: _SpendLogIdColumn, lookup_id: str, window: _SpendLogWindow, first_param: int = 1
 ) -> tuple[str, tuple[object, ...]]:
     match id_column:
         case "request_id":
-            return "request_id = $1", (lookup_id,)
+            return f"request_id = ${first_param}", (lookup_id,)
         case "litellm_call_id":
             bounds: Final = tuple(
                 (operator, bound.isoformat())
@@ -300,9 +294,9 @@ def _spend_log_id_filter(
             )
             bound_sql: Final = "".join(
                 f""" AND "startTime" {operator} (${index}::timestamptz AT TIME ZONE 'UTC')"""
-                for index, (operator, _) in enumerate(bounds, start=2)
+                for index, (operator, _) in enumerate(bounds, start=first_param + 1)
             )
-            return f"litellm_call_id = $1{bound_sql}", (lookup_id, *(bound for _, bound in bounds))
+            return f"litellm_call_id = ${first_param}{bound_sql}", (lookup_id, *(bound for _, bound in bounds))
 
 
 def _spend_log_lookup_timeout_hint(id_column: _SpendLogIdColumn) -> str:
@@ -326,6 +320,17 @@ async def _query_spend_logs_by_id(
         what=f"Spend log lookup by {id_column}",
         hint=_spend_log_lookup_timeout_hint(id_column),
     )
+
+
+async def _query_spend_logs(
+    prisma_client: PrismaClient, sql_query: str, *args: object, id_column: _SpendLogIdColumn | None = None
+) -> Sequence[_RowT]:
+    rows: Final = (
+        await query_raw_within_statement_timeout(prisma_client, sql_query, *args)
+        if id_column is None
+        else await _query_spend_logs_by_id(prisma_client, id_column, sql_query, *args)
+    )
+    return cast("Sequence[_RowT]", rows)  # cast-ok: callers declare the row shape their SELECT list produces
 
 
 @dataclass(frozen=True, slots=True)
@@ -2570,6 +2575,136 @@ def _build_spend_log_search_condition(
     return _SpendLogSearchCondition(sql=sql, params=(search, start_date, end_date))
 
 
+@dataclass(frozen=True, slots=True)
+class _SpendLogIdMatch:
+    id_column: _SpendLogIdColumn
+    lookup_id: str
+    window: _SpendLogWindow
+
+
+@dataclass(frozen=True, slots=True)
+class _SpendLogIdLookup:
+    lookup_id: str
+    call_id_window: _SpendLogWindow
+
+    @property
+    def matches(self) -> tuple[_SpendLogIdMatch, ...]:
+        """request_id first, then litellm_call_id inside the window, which the startTime index serves without
+        the call id index, then litellm_call_id across all time, so a call id older than the window resolves."""
+        all_time_call_id: Final = (
+            ()
+            if self.call_id_window == _UNBOUNDED_SPEND_LOG_WINDOW
+            else (_SpendLogIdMatch("litellm_call_id", self.lookup_id, _UNBOUNDED_SPEND_LOG_WINDOW),)
+        )
+        return (
+            _SpendLogIdMatch("request_id", self.lookup_id, _UNBOUNDED_SPEND_LOG_WINDOW),
+            _SpendLogIdMatch("litellm_call_id", self.lookup_id, self.call_id_window),
+            *all_time_call_id,
+        )
+
+
+def _spend_log_ui_date_or_none(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _SpendLogListFilter:
+    where: str
+    params: tuple[object, ...]
+    id_column: _SpendLogIdColumn | None
+
+
+def _spend_log_list_filter(
+    conditions: Sequence[str],
+    params: Sequence[object],
+    session_status: str | None,
+    id_match: _SpendLogIdMatch | None,
+) -> _SpendLogListFilter:
+    id_column: Final = None if id_match is None else id_match.id_column
+    id_sql, id_params = (
+        (None, ())
+        if id_match is None
+        else _spend_log_id_filter(id_match.id_column, id_match.lookup_id, id_match.window, len(params) + 1)
+    )
+    matched_conditions: Final = tuple(conditions) if id_sql is None else (*conditions, id_sql)
+    matched_params: Final = (*params, *id_params)
+    if session_status is None:
+        return _SpendLogListFilter(" AND ".join(matched_conditions), matched_params, id_column)
+    session_outcome: Final = f"""({_SESSION_GROUP_KEY_SQL}) IN (
+        SELECT session_key, api_key FROM (
+            SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
+                {SESSION_KEY_EXPR} AS session_key, api_key, status
+            FROM "LiteLLM_SpendLogs"
+            WHERE {" AND ".join(matched_conditions) or "TRUE"}
+            ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
+        ) AS session_outcomes
+        WHERE COALESCE(status, 'success') = ${len(matched_params) + 1}
+    )"""
+    return _SpendLogListFilter(
+        " AND ".join((*matched_conditions, session_outcome)), (*matched_params, session_status), id_column
+    )
+
+
+async def _count_spend_log_list_matches(
+    prisma_client: PrismaClient, list_filter: _SpendLogListFilter, group_clause: str
+) -> int:
+    count_rows: Final[Sequence[_SpendLogsCountRow]] = await _query_spend_logs(
+        prisma_client,
+        f"""
+            SELECT COUNT(*) AS total_count
+            FROM (
+                SELECT 1
+                FROM "LiteLLM_SpendLogs"
+                WHERE {list_filter.where}
+                {group_clause}
+                LIMIT ${len(list_filter.params) + 1}
+            ) AS bounded_matches
+        """,
+        *list_filter.params,
+        SPEND_LOGS_PAGINATION_COUNT_CAP + 1,
+        id_column=list_filter.id_column,
+    )
+    return int(count_rows[0]["total_count"]) if count_rows else 0
+
+
+async def _count_spend_log_list(
+    prisma_client: PrismaClient,
+    conditions: Sequence[str],
+    params: Sequence[object],
+    session_status: str | None,
+    group_clause: str,
+    id_lookup: _SpendLogIdLookup | None,
+) -> tuple[_SpendLogListFilter, int]:
+    """An id lookup lists the first of its matches that keeps a row under the other filters, so finding a
+    request never waits on a read of litellm_call_id, whose index can be missing."""
+    if id_lookup is None:
+        unmatched: Final = _spend_log_list_filter(conditions, params, session_status, None)
+        return unmatched, await _count_spend_log_list_matches(prisma_client, unmatched, group_clause)
+    filters: Final = tuple(
+        _spend_log_list_filter(conditions, params, session_status, id_match) for id_match in id_lookup.matches
+    )
+    for list_filter in filters[:-1]:
+        if (total := await _count_spend_log_list_matches(prisma_client, list_filter, group_clause)) > 0:
+            return list_filter, total
+    return filters[-1], await _count_spend_log_list_matches(prisma_client, filters[-1], group_clause)
+
+
+async def _assert_user_can_view_id_lookup(
+    prisma_client: PrismaClient, user_api_key_dict: UserAPIKeyAuth, id_lookup: _SpendLogIdLookup
+) -> None:
+    for id_match in id_lookup.matches:
+        if await _user_can_view_spend_log_by_id(
+            prisma_client, user_api_key_dict, id_match.id_column, id_match.lookup_id, id_match.window
+        ):
+            return
+    raise _spend_log_forbidden(id_lookup.lookup_id)
+
+
 @router.get(
     "/spend/logs/v2",
     tags=["Budget & Spend Tracking"],
@@ -2808,6 +2943,12 @@ async def ui_view_spend_logs(
             start_date_obj = parse_date(start_date)
             end_date_obj = parse_date(end_date)
 
+        call_id_window: Final = (
+            _SpendLogWindow(start=start_date_obj, end=end_date_obj)
+            if start_date_obj is not None
+            else _SpendLogWindow(start=_spend_log_ui_date_or_none(start_date), end=_spend_log_ui_date_or_none(end_date))
+        )
+
         # Build where conditions
         where_conditions: Final[dict[str, object]] = {}
         if start_date_obj is not None and end_date_obj is not None:
@@ -2878,10 +3019,8 @@ async def ui_view_spend_logs(
         # caller their own row. Scoped to the UI route so the public v2 contract is
         # unchanged.
         if request_id is not None and enforce_request_id_ownership:
-            await _assert_user_can_view_request_id(
-                prisma_client=prisma_client,
-                user_api_key_dict=user_api_key_dict,
-                request_id=request_id,
+            await _assert_user_can_view_id_lookup(
+                prisma_client, user_api_key_dict, _SpendLogIdLookup(request_id, call_id_window)
             )
         user_scope_applies: Final = (
             not is_admin_view
@@ -2977,8 +3116,10 @@ async def ui_view_spend_logs(
                 p += 1
 
         request_id_filter: Final = where_conditions.get("request_id")
-        exact_request_id_first: Final = f"(request_id = ${p}) DESC, " if isinstance(request_id_filter, str) else ""
-        if isinstance(request_id_filter, str):
+        lookup_id: Final = request_id_filter if is_request_id_lookup and isinstance(request_id_filter, str) else None
+        matches_either_id: Final = isinstance(request_id_filter, str) and lookup_id is None
+        exact_request_id_first: Final = f"(request_id = ${p}) DESC, " if matches_either_id else ""
+        if matches_either_id:
             sql_conditions.append(f"(request_id = ${p} OR litellm_call_id = ${p})")
             sql_params.append(request_id_filter)
             p += 1
@@ -3089,22 +3230,9 @@ async def ui_view_spend_logs(
                 organization_ids=organization_ids,
             )
 
-        if status_filter is not None and group_by_session is True and not is_search_lookup:
-            session_filter_conditions: Final = " AND ".join(sql_conditions) or "TRUE"
-            sql_conditions.append(
-                f"""({_SESSION_GROUP_KEY_SQL}) IN (
-                    SELECT session_key, api_key FROM (
-                        SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
-                            {SESSION_KEY_EXPR} AS session_key, api_key, status
-                        FROM "LiteLLM_SpendLogs"
-                        WHERE {session_filter_conditions}
-                        ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
-                    ) AS session_outcomes
-                    WHERE COALESCE(status, 'success') = ${p}
-                )"""
-            )
-            sql_params.append(status_filter)
-            p += 1
+        session_status: Final = (
+            status_filter if status_filter is not None and group_by_session is True and not is_search_lookup else None
+        )
 
         # Build the ORDER BY expression. ttft_ms is computed from
         # completionStartTime - startTime; non-streaming rows (where
@@ -3127,23 +3255,17 @@ async def ui_view_spend_logs(
         else:
             _order_expr = order_column
 
-        joined_conditions: Final = " AND ".join(sql_conditions)
         session_grouping: Final = group_by_session is True and not is_search_lookup
         count_group_clause: Final = f"GROUP BY {_SESSION_GROUP_KEY_SQL}" if session_grouping else ""
-        count_query: Final = f"""
-            SELECT COUNT(*) AS total_count
-            FROM (
-                SELECT 1
-                FROM "LiteLLM_SpendLogs"
-                WHERE {joined_conditions}
-                {count_group_clause}
-                LIMIT ${p}
-            ) AS bounded_matches
-        """
-        count_rows: Final[Sequence[_SpendLogsCountRow]] = await _query_spend_logs(
-            prisma_client, count_query, *sql_params, SPEND_LOGS_PAGINATION_COUNT_CAP + 1
+        list_filter, raw_total = await _count_spend_log_list(
+            prisma_client,
+            conditions=sql_conditions,
+            params=sql_params,
+            session_status=session_status,
+            group_clause=count_group_clause,
+            id_lookup=None if lookup_id is None else _SpendLogIdLookup(lookup_id, call_id_window),
         )
-        raw_total: Final = int(count_rows[0]["total_count"]) if count_rows else 0
+        page_param: Final = len(list_filter.params) + 1
         total_is_capped: Final = raw_total > SPEND_LOGS_PAGINATION_COUNT_CAP
         total_records: Final = SPEND_LOGS_PAGINATION_COUNT_CAP if total_is_capped else raw_total
 
@@ -3169,25 +3291,26 @@ async def ui_view_spend_logs(
                     SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
                         {_SPEND_LOG_LIST_COLUMNS}
                     FROM "LiteLLM_SpendLogs"
-                    WHERE {joined_conditions}
+                    WHERE {list_filter.where}
                     ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
                 ) AS session_representatives{session_total_join}
                 ORDER BY {exact_request_id_first}{session_order_expr} {_sql_dir}{_nulls_clause}, request_id
-                LIMIT ${p} OFFSET ${p + 1}
+                LIMIT ${page_param} OFFSET ${page_param + 1}
             """
             if session_grouping
             else f"""
             SELECT
                 {_SPEND_LOG_LIST_COLUMNS}
             FROM "LiteLLM_SpendLogs"
-            WHERE {joined_conditions}
+            WHERE {list_filter.where}
             ORDER BY {exact_request_id_first}{_order_expr} {_sql_dir}{_nulls_clause}
-            LIMIT ${p} OFFSET ${p + 1}
+            LIMIT ${page_param} OFFSET ${page_param + 1}
         """
         )
-        sql_params.extend([page_size, skip])
 
-        data: Final[Sequence[Mapping[str, object]]] = await _query_spend_logs(prisma_client, sql_query, *sql_params)
+        data: Final[Sequence[Mapping[str, object]]] = await _query_spend_logs(
+            prisma_client, sql_query, *list_filter.params, page_size, skip, id_column=list_filter.id_column
+        )
 
         if request_id is not None and enforce_request_id_ownership:
             await _assert_user_owns_fetched_spend_rows(
@@ -3434,15 +3557,13 @@ async def _resolve_request_response_payload(
 
 
 def _parse_spend_log_ui_date(value: str | None) -> datetime | None:
-    if value is None:
-        return None
-    try:
-        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-    except ValueError as error:
+    parsed: Final = _spend_log_ui_date_or_none(value)
+    if value is not None and parsed is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": f"Invalid date {value!r}, expected YYYY-MM-DD HH:MM:SS in UTC"},
-        ) from error
+        )
+    return parsed
 
 
 @router.get(

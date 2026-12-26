@@ -99,6 +99,16 @@ def _matches_spend_log_search(log, search):
     return any(log.get(col) == search["value"] for col in columns)
 
 
+def _matches_id_lookup(row, where):
+    """Mirror the id clause the query sent: v2's request_id OR litellm_call_id, or the UI's one column."""
+    either = where.get("request_id_or_call_id")
+    if either is not None:
+        return either in (row["request_id"], row.get("litellm_call_id"))
+    if where.get("litellm_call_id") is not None:
+        return row.get("litellm_call_id") == where["litellm_call_id"]
+    return where.get("request_id") is None or row["request_id"] == where["request_id"]
+
+
 def _reconstruct_ui_where_from_sql(sql_query, params):
     """
     Rebuild the Prisma-style ``where`` dict the filter_fns below expect from the
@@ -107,11 +117,11 @@ def _reconstruct_ui_where_from_sql(sql_query, params):
     ``ui_view_spend_logs`` computes the total with a bounded
     ``SELECT COUNT(*) FROM (SELECT 1 ... LIMIT $cap+1)`` query and fetches the
     page with a separate ``ORDER BY ... LIMIT/OFFSET`` query. Both carry the
-    same WHERE clause, so the terminator can be ``ORDER BY`` (page query) or
-    ``LIMIT`` (bounded count query).
+    same WHERE clause, so the terminator can be ``ORDER BY`` (page query),
+    ``GROUP BY`` (session-grouped count query), or ``LIMIT`` (bounded count query).
     """
     where: dict = {}
-    clause = re.search(r"WHERE (.*?)\s+(?:ORDER BY|LIMIT)", sql_query, re.DOTALL)
+    clause = re.search(r"WHERE (.*?)\s+(?:GROUP BY|ORDER BY|LIMIT)", sql_query, re.DOTALL)
     if clause is None:
         return where
 
@@ -153,8 +163,11 @@ def _reconstruct_ui_where_from_sql(sql_query, params):
         api_key_any = re.fullmatch(r"api_key = ANY\(\$(\d+)::text\[\]\)", cond)
         organization_any = re.fullmatch(r'"?organization_id"? = ANY\(\$(\d+)::text\[\]\)', cond)
         req_or_call = re.fullmatch(r"\(request_id = \$(\d+) OR litellm_call_id = \$\1\)", cond)
+        call_id = re.fullmatch(r"litellm_call_id = \$(\d+)", cond)
         if req_or_call:
             where["request_id_or_call_id"] = params[int(req_or_call.group(1)) - 1]
+        elif call_id:
+            where["litellm_call_id"] = params[int(call_id.group(1)) - 1]
         elif gte:
             date_bounds["gte"] = _iso(params[int(gte.group(1)) - 1])
         elif lte:
@@ -575,9 +588,15 @@ def _emulate_spend_log_owner_lookup(rows, sql_query, params):
     non-distinct query produces the truncated result it would in Postgres."""
     lookup_id = params[0]
     id_columns = [column for column in ("request_id", "litellm_call_id") if f"{column} = $1" in sql_query]
+    bounds = {
+        operator: params[int(index) - 1]
+        for operator, index in re.findall(r'"startTime" (>=|<=) \(\$(\d+)', sql_query)
+    }
+    window = {"startTime": {key: bounds[operator] for key, operator in (("gte", ">="), ("lte", "<=")) if operator in bounds}}
+    in_window = _filter_logs_by_date_range(rows, window) if bounds else rows
     matches = [
         {"user": row.get("user"), "team_id": row.get("team_id")}
-        for row in rows
+        for row in in_window
         if any(row.get(column) == lookup_id for column in id_columns)
     ]
     if "DISTINCT" in sql_query:
@@ -2711,13 +2730,7 @@ async def test_ui_view_spend_logs_request_id_lookup_ignores_date_window(client, 
 
     def filter_fn(where):
         captured["where"] = where
-        rows = _filter_logs_by_date_range(mock_spend_logs, where)
-        rid_either = where.get("request_id_or_call_id")
-        if rid_either:
-            rows = [r for r in rows if rid_either in (r["request_id"], r.get("litellm_call_id"))]
-        elif where.get("request_id"):
-            rows = [r for r in rows if r["request_id"] == where["request_id"]]
-        return rows
+        return [r for r in _filter_logs_by_date_range(mock_spend_logs, where) if _matches_id_lookup(r, where)]
 
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client",
@@ -2745,7 +2758,7 @@ async def test_ui_view_spend_logs_request_id_lookup_ignores_date_window(client, 
         assert data["data"][0]["request_id"] == "req-old"
         # Query dropped the time window and scoped solely by the id lookup.
         assert "startTime" not in captured["where"]
-        assert captured["where"]["request_id_or_call_id"] == "req-old"
+        assert captured["where"]["request_id"] == "req-old"
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -2784,12 +2797,7 @@ async def test_ui_view_spend_logs_request_id_lookup_matches_litellm_call_id(clie
     ]
 
     def filter_fn(where):
-        rid_either = where.get("request_id_or_call_id")
-        if rid_either:
-            return [r for r in mock_spend_logs if rid_either in (r["request_id"], r.get("litellm_call_id"))]
-        if where.get("request_id"):
-            return [r for r in mock_spend_logs if r["request_id"] == where["request_id"]]
-        return list(mock_spend_logs)
+        return [r for r in mock_spend_logs if _matches_id_lookup(r, where)]
 
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client",
@@ -2912,8 +2920,7 @@ async def test_ui_view_spend_logs_request_id_collision_serves_only_callers_rows(
     ]
 
     def filter_fn(where):
-        rid_either = where.get("request_id_or_call_id")
-        rows = [r for r in corpus if rid_either in (r["request_id"], r["litellm_call_id"])]
+        rows = [r for r in corpus if _matches_id_lookup(r, where)]
         return [r for r in rows if where.get("user") is None or r["user"] == where["user"]]
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", make_ui_spend_logs_mock_prisma(corpus, filter_fn))
@@ -2974,8 +2981,7 @@ async def test_ui_view_spend_logs_id_lookup_scopes_every_non_admin_role(client, 
     ]
 
     def filter_fn(where):
-        rid_either = where.get("request_id_or_call_id")
-        rows = [r for r in corpus if rid_either in (r["request_id"], r["litellm_call_id"])]
+        rows = [r for r in corpus if _matches_id_lookup(r, where)]
         owned = [r for r in rows if where.get("user") is None or r["user"] == where["user"]]
         return [
             r for r in owned if r["organization_id"] in where.get("organization_id", {}).get("in", ("org-a", "org-b"))
@@ -3215,11 +3221,11 @@ async def test_ui_view_request_response_custom_logger_is_keyed_by_callers_own_re
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("group_by_session", [False, True])
-async def test_ui_view_spend_logs_id_lookup_lists_exact_request_id_row_first(client, monkeypatch, group_by_session):
+async def test_ui_view_spend_logs_id_lookup_lists_only_the_exact_request_id_row(client, monkeypatch, group_by_session):
     """The dashboard's deep link fetches a single row for ``?log_id=``. When a newer
-    row carries that id as its client-set litellm_call_id, the row whose request_id
-    is the id still comes first, so the link opens the request it names. The
-    session-grouped page orders its representatives the same way."""
+    row carries that id as its client-set litellm_call_id, the lookup answers only the
+    row whose request_id is the id, so the link opens the request it names, grouped by
+    session or not."""
     today = datetime.datetime.now(timezone.utc)
     corpus = [
         {
@@ -3247,11 +3253,7 @@ async def test_ui_view_spend_logs_id_lookup_lists_exact_request_id_row_first(cli
     ]
 
     def filter_fn(where):
-        rows = _filter_logs_by_date_range(corpus, where)
-        rid_either = where.get("request_id_or_call_id")
-        if rid_either:
-            return [r for r in rows if rid_either in (r["request_id"], r["litellm_call_id"])]
-        return rows
+        return [r for r in _filter_logs_by_date_range(corpus, where) if _matches_id_lookup(r, where)]
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", make_ui_spend_logs_mock_prisma(corpus, filter_fn))
     app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
@@ -3265,8 +3267,163 @@ async def test_ui_view_spend_logs_id_lookup_lists_exact_request_id_row_first(cli
         )
         assert response.status_code == 200, response.text
         data = response.json()
-        assert data["total"] == 2
+        assert data["total"] == 1
         assert [row["request_id"] for row in data["data"]] == ["victim-req"]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+_CALL_ID_ROW_STARTED: Final = datetime.datetime(2026, 11, 9, 12, tzinfo=timezone.utc)
+
+
+def _cancel_call_id_reads_without_a_window(sql_query: str, params: tuple[object, ...]) -> None:
+    """A spend-log table missing LiteLLM_SpendLogs_litellm_call_id_idx: a read matching litellm_call_id scans
+    the whole table unless "startTime" bounds it, so Postgres cancels it at the read statement timeout."""
+    where: Final = sql_query.split("WHERE", 1)[-1]
+    if "litellm_call_id" in where and '"startTime" >=' not in where:
+        raise statement_timeout_error()
+
+
+def _cancel_every_call_id_read(sql_query: str, params: tuple[object, ...]) -> None:
+    if "litellm_call_id" in sql_query.split("WHERE", 1)[-1]:
+        raise statement_timeout_error()
+
+
+def _call_id_lookup_prisma(query_observer: Callable[[str, tuple[object, ...]], None]) -> object:
+    corpus: Final = [
+        {
+            "request_id": "chatcmpl-provider-id",
+            "litellm_call_id": "call-1",
+            "api_key": "sk-test-key",
+            "user": "user_a",
+            "team_id": None,
+            "spend": 0.05,
+            "startTime": _CALL_ID_ROW_STARTED.isoformat(),
+            "model": "gpt-4",
+        },
+    ]
+
+    def filter_fn(where: Mapping[str, object]) -> list[dict[str, object]]:
+        return [
+            row
+            for row in _filter_logs_by_date_range(corpus, where)
+            if _matches_id_lookup(row, where) and where.get("user") in (None, row["user"])
+        ]
+
+    return make_ui_spend_logs_mock_prisma(corpus, filter_fn, query_observer=query_observer)
+
+
+@pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+def test_ui_view_spend_logs_request_id_lookup_without_call_id_index(client, monkeypatch, user_role):
+    """
+    Regression: the Logs page opens a shared ?log_id= link through /spend/logs/ui?request_id=. Matching
+    litellm_call_id in the same read made Postgres scan the whole table when that index was missing, so the
+    lookup ran into the statement timeout instead of answering the row its request_id names.
+    """
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", _call_id_lookup_prisma(_cancel_call_id_reads_without_a_window)
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=user_role, user_id="user_a")
+    try:
+        response = client.get(
+            "/spend/logs/ui",
+            params={
+                "request_id": "chatcmpl-provider-id",
+                "start_date": "2026-12-23 00:00:00",
+                "end_date": "2026-12-24 00:00:00",
+                "page_size": 1,
+            },
+            headers={"Authorization": "Bearer sk-test"},
+        )
+        assert response.status_code == 200, response.text
+        assert [row["request_id"] for row in response.json()["data"]] == ["chatcmpl-provider-id"]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+@pytest.mark.parametrize(
+    ("start_date", "expected_status"),
+    [("2026-11-09 11:59:59", 200), ("2026-11-09 12:00:01", 503)],
+)
+def test_ui_view_spend_logs_call_id_lookup_without_call_id_index(
+    client, monkeypatch, user_role, start_date, expected_status
+):
+    """An id no row has as its request_id is read as a litellm_call_id inside the window the page sends first,
+    which the startTime index serves, so a call inside the window opens without the call id index. One older
+    than the window needs the whole table, which Postgres cancels, so the caller gets a 503 naming the index."""
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", _call_id_lookup_prisma(_cancel_call_id_reads_without_a_window)
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=user_role, user_id="user_a")
+    try:
+        response = client.get(
+            "/spend/logs/ui",
+            params={"request_id": "call-1", "start_date": start_date, "end_date": "2026-11-10 00:00:00"},
+            headers={"Authorization": "Bearer sk-test"},
+        )
+        assert response.status_code == expected_status, response.text
+        if expected_status == 200:
+            assert [row["request_id"] for row in response.json()["data"]] == ["chatcmpl-provider-id"]
+        else:
+            assert "LiteLLM_SpendLogs_litellm_call_id_idx" in response.text
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+def test_ui_view_spend_logs_call_id_link_older_than_the_window_still_opens(client, monkeypatch, user_role):
+    """Regression: the docs tell users to open /ui/logs?log_id=<call id>. With the call id index in place, a
+    call older than the page's window must still open for its owner, as it did before the window was read."""
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _call_id_lookup_prisma(lambda *_: None))
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=user_role, user_id="user_a")
+    try:
+        response = client.get(
+            "/spend/logs/ui",
+            params={"request_id": "call-1", "start_date": "2026-12-23 00:00:00", "end_date": "2026-12-24 00:00:00"},
+            headers={"Authorization": "Bearer sk-test"},
+        )
+        assert response.status_code == 200, response.text
+        assert [row["request_id"] for row in response.json()["data"]] == ["chatcmpl-provider-id"]
+        assert response.json()["total"] == 1
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize("start_date", ["2026-12-23", "2026-12-23T00:00:00", "", " 2026-12-23 00:00:00 "])
+def test_ui_view_spend_logs_id_lookup_ignores_dates_it_cannot_read(client, monkeypatch, start_date):
+    """A request_id lookup answers across all time, so a date it cannot read never turns it into a 400."""
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _call_id_lookup_prisma(lambda *_: None))
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"
+    )
+    try:
+        response = client.get(
+            "/spend/logs/ui",
+            params={"request_id": "call-1", "start_date": start_date, "end_date": "2026-12-24 00:00:00"},
+            headers={"Authorization": "Bearer sk-test"},
+        )
+        assert response.status_code == 200, response.text
+        assert [row["request_id"] for row in response.json()["data"]] == ["chatcmpl-provider-id"]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+def test_ui_view_spend_logs_call_id_lookup_timeout_names_the_call_id_index(client, monkeypatch):
+    """A call id lookup Postgres cancels answers a 503 that names the index to check, since the date range
+    the generic hint suggests narrowing is not what an id lookup reads by."""
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _call_id_lookup_prisma(_cancel_every_call_id_read))
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"
+    )
+    try:
+        response = client.get(
+            "/spend/logs/ui",
+            params={"request_id": "call-1", "start_date": "2026-11-09 00:00:00", "end_date": "2026-11-10 00:00:00"},
+            headers={"Authorization": "Bearer sk-test"},
+        )
+        assert response.status_code == 503, response.text
+        assert "LiteLLM_SpendLogs_litellm_call_id_idx" in response.text
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -3294,13 +3451,7 @@ async def test_ui_view_spend_logs_request_id_owner_lookup_drops_window_keeps_sco
 
     def filter_fn(where):
         captured["where"] = where
-        rows = _filter_logs_by_date_range(mock_spend_logs, where)
-        rid_either = where.get("request_id_or_call_id")
-        if rid_either:
-            rows = [r for r in rows if rid_either in (r["request_id"], r.get("litellm_call_id"))]
-        elif where.get("request_id"):
-            rows = [r for r in rows if r["request_id"] == where["request_id"]]
-        return rows
+        return [r for r in _filter_logs_by_date_range(mock_spend_logs, where) if _matches_id_lookup(r, where)]
 
     mock_prisma = make_ui_spend_logs_mock_prisma(mock_spend_logs, filter_fn)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -3327,7 +3478,7 @@ async def test_ui_view_spend_logs_request_id_owner_lookup_drops_window_keeps_sco
         assert data["total"] == 1
         assert data["data"][0]["request_id"] == "req-old"
         assert "startTime" not in captured["where"]
-        assert captured["where"]["request_id_or_call_id"] == "req-old"
+        assert captured["where"]["request_id"] == "req-old"
         assert captured["where"]["user"] == "user_1"
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
@@ -6498,10 +6649,12 @@ def test_org_admin_spend_logs_select_stored_organizations(
         own_org: Final = tuple(row for row in rows if row["organization_id"] in allowed)
         own_user: Final = tuple(row for row in own_org if where.get("user", row["user"]) == row["user"])
         legacy_filters: Final = TypeAdapter(tuple[dict[str, str], ...]).validate_python(where.get("OR", ()))
-        request_filter: Final = where.get("request_id_or_call_id") or next(
-            (clause["request_id"] for clause in legacy_filters if "request_id" in clause), None
-        )
-        return [row for row in own_user if request_filter is None or row["request_id"] == request_filter]
+        request_filter: Final = next((clause["request_id"] for clause in legacy_filters if "request_id" in clause), None)
+        return [
+            row
+            for row in own_user
+            if _matches_id_lookup(row, where) and (request_filter is None or row["request_id"] == request_filter)
+        ]
 
     memberships: Final = (
         SimpleNamespace(organization_id="org-a", user_role="org_admin" if administers_org else "internal_user"),
