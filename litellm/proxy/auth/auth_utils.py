@@ -55,6 +55,7 @@ from litellm.litellm_core_utils.url_utils import (
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.proxy._types import *
+from litellm.proxy.auth.general_allowlists import configured_allowlist
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
@@ -285,7 +286,7 @@ def enforce_request_key_ip_allowlist(allowed_ips: Sequence[str] | None, request:
 
 
 def _check_valid_ip(
-    allowed_ips: list[str] | None,
+    allowed_ips: Sequence[str] | None,
     request: Request,
     use_x_forwarded_for: bool | None = False,
 ) -> tuple[bool, str | None]:
@@ -307,6 +308,10 @@ def _check_valid_ip(
     except ValueError:
         return False, client_ip
     return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
+
+
+def _configured_allowed_ips(configured: object) -> tuple[str, ...] | None:
+    return None if configured is None else configured_allowlist("allowed_ips", configured)
 
 
 def check_complete_credentials(request_body: dict) -> bool:
@@ -1509,7 +1514,7 @@ async def pre_db_read_auth_checks(
 
     # Check 3. Check if IP address is allowed
     is_valid_ip, passed_in_ip = _check_valid_ip(
-        allowed_ips=general_settings.get("allowed_ips", None),
+        allowed_ips=_configured_allowed_ips(general_settings.get("allowed_ips")),
         use_x_forwarded_for=general_settings.get("use_x_forwarded_for", False),
         request=request,
     )

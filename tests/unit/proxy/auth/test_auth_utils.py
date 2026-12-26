@@ -150,6 +150,55 @@ def test_general_allowed_ips_matches_addresses_and_ranges(
     assert _check_valid_ip(allowlist, request, use_xff)[0] is permitted
 
 
+async def _client_ip_denial(general_settings: dict[str, object], client_ip: str) -> int | None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [],
+            "query_string": b"",
+            "client": (client_ip, 8000),
+        }
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", general_settings):
+        try:
+            await pre_db_read_auth_checks(request=request, request_data={}, route="/v1/chat/completions")
+        except HTTPException as denial:
+            return denial.status_code
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "allowed_ips,client_ip,denial",
+    [
+        ("192.0.2.17", "192.0.2.17", 403),
+        ("192.0.2.17", "192.0.2.1", 403),
+        ("192.0.2.17", "2.0.2.1", 403),
+        (["192.0.2.17", 5], "192.0.2.17", 403),
+        ({"192.0.2.17": True}, "192.0.2.17", 403),
+        (["192.0.2.17"], "192.0.2.17", None),
+        (["192.0.2.17"], "192.0.2.1", 403),
+        (None, "198.51.100.1", None),
+    ],
+    ids=[
+        "string_names_the_client",
+        "string_holds_the_client_as_a_prefix",
+        "string_holds_the_client_as_a_substring",
+        "list_with_non_string_entry",
+        "mapping",
+        "list_names_the_client",
+        "list_holds_the_client_as_a_prefix",
+        "no_value",
+    ],
+)
+async def test_general_allowed_ips_that_is_not_a_list_of_strings_admits_no_client(
+    allowed_ips: object, client_ip: str, denial: int | None
+) -> None:
+    assert await _client_ip_denial({"allowed_ips": allowed_ips}, client_ip) == denial
+
+
 @pytest.mark.parametrize(
     "field",
     [
