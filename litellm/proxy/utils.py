@@ -11279,6 +11279,8 @@ async def _keep_charges_of_dropped_logs(repo: SpendLogsRepository, rows: Sequenc
             or isinstance(e, (UnicodeEncodeError, RejectedSpendLogRow))
         ):
             raise
+        if PrismaDBExceptionHandler.is_database_service_unavailable_error(e):
+            raise
         spend_log_error(
             "Spend tracking - could not keep the charges of %d dropped spend log rows. error=%s",
             len(charged),

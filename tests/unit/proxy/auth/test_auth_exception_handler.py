@@ -324,6 +324,7 @@ async def test_handle_authentication_error_data_layer_errors_do_not_fall_back(
         OSError("network is unreachable"),
         native_database_failure("unreachable"),
         native_database_failure("capacity"),
+        native_database_failure("other"),
         HTTPClientClosedError(),
         PrismaError("can't reach database server"),
         RawQueryError(

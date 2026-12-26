@@ -23,6 +23,7 @@ from prisma.errors import (
 import litellm
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent, db_write_refused
+from litellm.rust_bridge._rust import RustDatabaseFailure
 
 
 # Test is_database_connection_error method
@@ -1114,6 +1115,53 @@ def test_db_write_never_sent_only_for_failures_before_any_statement_ran(error: E
     or a timeout may have committed before the failure, so only the former lets a non-idempotent
     write be replayed."""
     assert db_write_never_sent(error) is never_sent
+
+
+def _coded_refusal(code: str, message: str) -> DataError:
+    return DataError(data={"user_facing_error": {"error_code": code, "message": message, "meta": {}}})
+
+
+_REFUSED_SESSIONS: Final = (
+    _coded_refusal("P1000", "Authentication failed against database server at `db`"),
+    _coded_refusal("P1003", "Database `litellm` does not exist on the database server at `db:5432`."),
+    _coded_refusal("P1010", "User `litellm` was denied access on the database `litellm.public`"),
+    _connector_error("no more connections allowed (max_client_conn)"),
+    _connector_error("server login has been failing, try again later (server_login_retry)"),
+    _connector_error('database "litellm" is not currently accepting connections'),
+)
+
+
+@pytest.mark.parametrize("error", _REFUSED_SESSIONS, ids=str)
+def test_a_refused_session_is_an_outage_that_never_opens_the_unverified_fallback(error: Exception) -> None:
+    assert {
+        "service_unavailable": PrismaDBExceptionHandler.is_database_service_unavailable_error(error),
+        "connection_error": PrismaDBExceptionHandler.is_database_connection_error(error),
+    } == {"service_unavailable": True, "connection_error": False}
+
+
+@pytest.mark.parametrize(
+    ("kind", "service_unavailable"),
+    [("unreachable", True), ("capacity", True), ("other", True), ("data_rejected", False)],
+)
+def test_a_native_read_is_an_outage_unless_postgres_rejected_the_data(kind: str, service_unavailable: bool) -> None:
+    failure: Final = RustDatabaseFailure("database query failed")
+    failure.kind = kind
+    failure.unavailable = kind in ("unreachable", "capacity")
+    assert PrismaDBExceptionHandler.is_database_service_unavailable_error(failure) is service_unavailable
+    assert PrismaDBExceptionHandler.is_database_connection_error(failure) is failure.unavailable
+
+
+def test_a_rejected_row_whose_text_quotes_a_refusal_is_still_a_rejected_row() -> None:
+    error: Final = DataError(
+        data={
+            "user_facing_error": {
+                "message": "Error in connector: Error querying the database: ERROR: invalid input syntax for type json: "
+                "FATAL: no more connections allowed (max_client_conn)"
+            }
+        }
+    )
+    assert PrismaDBExceptionHandler.is_rejected_row_error(error) is True
+    assert PrismaDBExceptionHandler.is_database_service_unavailable_error(error) is False
 
 
 @pytest.mark.parametrize(

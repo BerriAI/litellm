@@ -499,6 +499,36 @@ async def test_systemic_raw_insert_failure_is_retried_not_dropped(sqlstate):
     assert repo.written == []
 
 
+def _refused_login() -> Exception:
+    from prisma.errors import DataError
+
+    return DataError(
+        data={
+            "user_facing_error": {
+                "message": "Error in connector: Error querying the database: FATAL: "
+                "no more connections allowed (max_client_conn)"
+            }
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_login_is_retried_not_dropped():
+    from prisma.errors import DataError
+
+    from litellm.proxy.utils import _create_spend_logs_with_poison_isolation
+
+    repo = MagicMock()
+    repo.insert_with_deliveries = AsyncMock(side_effect=_refused_login())
+
+    with pytest.raises(DataError, match="no more connections allowed"):
+        await _create_spend_logs_with_poison_isolation(
+            repo, [{"request_id": "good-1"}, {"request_id": "good-2"}], failure_budget=10
+        )
+
+    assert repo.insert_with_deliveries.await_count == 1
+
+
 class _RescueFailsRepository:
     def __init__(self, rescue_error: Exception):
         self.rescue_error = rescue_error
@@ -511,10 +541,10 @@ class _RescueFailsRepository:
 
 
 @pytest.mark.asyncio
-async def test_a_transient_failure_while_keeping_a_dropped_rows_charge_is_retried_not_lost():
+@pytest.mark.parametrize("outage", [_raw_query_error("40P01"), _refused_login()], ids=["deadlock", "refused_login"])
+async def test_a_transient_failure_while_keeping_a_dropped_rows_charge_is_retried_not_lost(outage):
     from litellm.proxy.utils import _create_spend_logs_with_poison_isolation
 
-    outage = _raw_query_error("40P01")
     repo = _RescueFailsRepository(outage)
     rows = [{"request_id": "rejected", "accounting_payload": {"spend": 1.0}}]
 

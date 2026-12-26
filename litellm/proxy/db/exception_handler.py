@@ -56,6 +56,8 @@ _SERVER_TERMINATED_PHRASES: Final = (
 )
 _UNREACHABLE_PRISMA_CODE: Final = "P1001"
 _UNREACHABLE_PHRASES: Final = ("can't reach database server", "cannot reach database server")
+_REFUSED_SESSION_PRISMA_CODES: Final = frozenset({"P1000", "P1003", "P1010"})
+_FATAL_CONNECTOR_ERROR_PREFIX: Final = "Error in connector: Error querying the database: FATAL: "
 _PRISMA_POOL_TIMEOUT_CODE: Final = "P2024"
 _LOCK_TIMEOUT_SQLSTATE: Final = "55P03"
 _LOCK_TIMEOUT_PHRASE: Final = "canceling statement due to lock timeout"
@@ -439,6 +441,26 @@ class PrismaDBExceptionHandler:
         return any(phrase in error_message for phrase in _SERVER_TERMINATED_PHRASES)
 
     @staticmethod
+    def is_database_session_refused_error(e: Exception) -> bool:
+        """True iff Postgres or a pooler in front of it refused or ended the session instead of answering the
+        statement: a failed login (P1000), a missing database (P1003), a denied one (P1010), or any other FATAL
+        reply, such as PgBouncer's ``no more connections allowed``. The statement and its rows are not at fault.
+
+        The FATAL marker counts only at the start of the message, because a rejected row's own text can appear
+        later in it. Never a reason for ``allow_requests_on_db_unavailable`` to serve unverified callers: a wrong
+        password does not clear on its own."""
+        try:
+            import prisma
+        except ImportError:
+            return False
+
+        if not isinstance(e, _exception_types(prisma.errors.DataError)):
+            return False
+        return _prisma_error_code(e) in _REFUSED_SESSION_PRISMA_CODES or str(e).startswith(
+            _FATAL_CONNECTOR_ERROR_PREFIX
+        )
+
+    @staticmethod
     def is_lock_timeout_error(e: Exception) -> bool:
         """True iff Postgres cancelled a statement for exceeding ``lock_timeout``
         (SQLSTATE 55P03). The statement never acquired its lock, so it never
@@ -572,9 +594,15 @@ class PrismaDBExceptionHandler:
         the ``AttributeError`` from ``handle_response_errors`` when the engine
         returns a malformed error payload mid-tear-down) is also treated as
         unavailable; see ``is_prisma_engine_internal_error``.
+
+        A native read that failed for any reason but rejected data never got an
+        answer about the key, so it counts too. That includes a refused login,
+        which ``is_database_connection_error`` leaves out on purpose.
         """
         import asyncio
 
+        if isinstance(e, RustDatabaseFailure):
+            return e.unavailable or e.kind != "data_rejected"
         if PrismaDBExceptionHandler.is_database_infrastructure_error(e):
             return True
         if PrismaDBExceptionHandler.is_database_transport_error(e):
@@ -582,6 +610,8 @@ class PrismaDBExceptionHandler:
         if PrismaDBExceptionHandler.is_database_capacity_error(e):
             return True
         if PrismaDBExceptionHandler.is_database_lifecycle_error(e):
+            return True
+        if PrismaDBExceptionHandler.is_database_session_refused_error(e):
             return True
         if PrismaDBExceptionHandler.is_prisma_engine_internal_error(e):
             return True
