@@ -24,7 +24,7 @@ The two wire shapes:
   ``Task`` result is a bare object without ``kind``.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final, Literal
 
 from pydantic import BaseModel
@@ -99,6 +99,80 @@ def normalize_request_params(params: JsonDict, served: A2AVersion, *, method: st
         params,
         label=f"request params ({method})",
     )
+
+
+def forward_request_params(params: JsonDict, *, served: A2AVersion, backend: A2AVersion, method: str) -> JsonDict:
+    """Convert forwarded request ``params`` from the served version to the backend agent's version.
+
+    ``normalize_request_params`` assumes a 0.3 backend. An agent pinned to A2A 1.0 (for example kagent 1.0)
+    rejects 0.3 params and method names, so for such a backend 0.3 params are raised to 1.0 instead.
+    """
+    if served == backend:
+        return params
+    if backend == "0.3":
+        return normalize_request_params(params, served, method=method)
+    return _best_effort(
+        lambda: _raise_request_params(params, method=method),
+        params,
+        label=f"request params ({method})",
+    )
+
+
+def _raise_request_params(params: JsonDict, *, method: str) -> JsonDict:
+    """0.3 task request params as their 1.0 equivalent; ``tasks/list`` has the same shape in both."""
+    from a2a.compat.v0_3.conversions import (
+        MessageToDict,
+        to_core_cancel_task_request,
+        to_core_create_task_push_notification_config_request,
+        to_core_delete_task_push_notification_config_request,
+        to_core_get_task_push_notification_config_request,
+        to_core_get_task_request,
+        to_core_list_task_push_notification_config_request,
+        to_core_subscribe_to_task_request,
+        types_v03,
+    )
+
+    envelope: Final[JsonDict] = {"jsonrpc": "2.0", "id": "", "method": method, "params": params}
+    raisings: Final[Mapping[str, Callable[[], JsonDict]]] = {
+        "tasks/get": lambda: MessageToDict(
+            to_core_get_task_request(types_v03.GetTaskRequest.model_validate(envelope)),
+            preserving_proto_field_name=False,
+        ),
+        "tasks/cancel": lambda: MessageToDict(
+            to_core_cancel_task_request(types_v03.CancelTaskRequest.model_validate(envelope)),
+            preserving_proto_field_name=False,
+        ),
+        "tasks/resubscribe": lambda: MessageToDict(
+            to_core_subscribe_to_task_request(types_v03.TaskResubscriptionRequest.model_validate(envelope)),
+            preserving_proto_field_name=False,
+        ),
+        "tasks/pushNotificationConfig/set": lambda: MessageToDict(
+            to_core_create_task_push_notification_config_request(
+                types_v03.SetTaskPushNotificationConfigRequest.model_validate(envelope)
+            ),
+            preserving_proto_field_name=False,
+        ),
+        "tasks/pushNotificationConfig/get": lambda: MessageToDict(
+            to_core_get_task_push_notification_config_request(
+                types_v03.GetTaskPushNotificationConfigRequest.model_validate(envelope)
+            ),
+            preserving_proto_field_name=False,
+        ),
+        "tasks/pushNotificationConfig/list": lambda: MessageToDict(
+            to_core_list_task_push_notification_config_request(
+                types_v03.ListTaskPushNotificationConfigRequest.model_validate(envelope)
+            ),
+            preserving_proto_field_name=False,
+        ),
+        "tasks/pushNotificationConfig/delete": lambda: MessageToDict(
+            to_core_delete_task_push_notification_config_request(
+                types_v03.DeleteTaskPushNotificationConfigRequest.model_validate(envelope)
+            ),
+            preserving_proto_field_name=False,
+        ),
+    }
+    raise_params: Final = raisings.get(method)
+    return params if raise_params is None else raise_params()
 
 
 def _detect_card_version(card: JsonDict) -> A2AVersion:
