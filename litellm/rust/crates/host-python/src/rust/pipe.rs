@@ -110,9 +110,8 @@ where
             previous.abort();
         }
         let awaitable = run_async_value(py, async move {
-            Abortable::new(future, registration)
-                .await
-                .map_err(|_| Error::RustExecutionClosed)?
+            // The driver abandons the pump on abort, so nobody will retrieve an exception.
+            Abortable::new(future, registration).await.unwrap_or(Ok(()))
         })?;
         Ok((awaitable.unbind(), output))
     }

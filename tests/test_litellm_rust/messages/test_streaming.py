@@ -106,6 +106,37 @@ async def test_stream_cancelled_while_waiting_on_the_provider_logs_success_for_w
     assert "log_failure_event" not in recorder.names
 
 
+@pytest.mark.asyncio
+async def test_cancel_after_message_stop_before_eof_leaves_no_unretrieved_exception(server: RecordingServer) -> None:
+    response: Final = dataclasses.replace(_FINAL_USAGE_IN_LAST_DELTA, chunked=True)
+    server.enqueue(response)
+    recorder: Final = RecordingLogger()
+    stream: Final = await call(server, stream=True, callbacks=[recorder])
+    assert isinstance(stream, AsyncIterator)
+    read: Final = bytearray()
+    while b"event: message_stop" not in read:
+        read.extend(await anext(stream))
+    assert read == b"".join(response.payloads())
+
+    loop: Final = asyncio.get_running_loop()
+    previous: Final = loop.get_exception_handler()
+    errors: Final[list[dict[str, object]]] = []
+    loop.set_exception_handler(lambda _, context: errors.append(context))
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(anext(stream), timeout=0.02)
+        success: Final = await recorder.wait_for_async("async_log_success_event")
+        gc.collect()
+        await drain_logging()
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert_served_natively(server)
+    assert len(success) == 1
+    assert success[0].response.usage.completion_tokens == 4
+    assert not errors
+
+
 async def _read_through_message_stop_and_drop(server: RecordingServer, recorder: RecordingLogger) -> None:
     stream: Final = await call(server, stream=True, callbacks=[recorder])
     assert isinstance(stream, AsyncIterator)
