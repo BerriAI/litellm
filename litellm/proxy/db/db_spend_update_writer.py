@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mappi
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from functools import reduce
+from functools import cache, reduce
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 from urllib.parse import quote, unquote
@@ -142,6 +142,7 @@ else:
 RESPONSES_SESSION_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
 _SPEND_METADATA_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _CALL_KWARG_VALUE: Final = TypeAdapter(object)
+_DailyBase: TypeAlias = Callable[[], BaseDailySpendTransaction | None]
 _JsonPayload: TypeAlias = Mapping[str, object] | Sequence[object] | str | int | float | bool | None
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[_JsonPayload]] = TypeAdapter(
     _JsonPayload, config=ConfigDict(strict=True, hide_input_in_errors=True)
@@ -626,6 +627,15 @@ def _parse_spend_log_metadata(payload: Mapping[str, object]) -> SpendLogsMetadat
 def _is_billed_retry_attempt(metadata: SpendLogsMetadata) -> bool:
     """An earlier billed retry attempt's own spend row, not a request the caller sent."""
     return BILLED_RETRY_ATTEMPT_METADATA_KEY in metadata and metadata[BILLED_RETRY_ATTEMPT_METADATA_KEY] is True
+
+
+def _daily_spend_date(start: object) -> str | None:
+    if isinstance(start, datetime):
+        return start.isoformat().split("T")[0]
+    if isinstance(start, str):
+        return start.split("T")[0]
+    verbose_proxy_logger.debug("Invalid start time: %s, skipping from daily_user_spend_transactions", start)
+    return None
 
 
 def _timed_request_duration_ms(
@@ -1724,41 +1734,54 @@ class DBSpendUpdateWriter:
             ),
             payload=payload_copy,
         )
+
+        @cache
+        def daily_base() -> BaseDailySpendTransaction | None:
+            if prisma_client is None:
+                return None
+            return self._build_daily_spend_row(payload_copy, prisma_client)
+
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_user_transaction",
-            self.add_spend_log_transaction_to_daily_user_transaction(payload=payload_copy, prisma_client=prisma_client),
+            self.add_spend_log_transaction_to_daily_user_transaction(
+                payload=payload_copy, prisma_client=prisma_client, daily_base=daily_base
+            ),
             payload=payload_copy,
         )
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_end_user_transaction",
             self.add_spend_log_transaction_to_daily_end_user_transaction(
-                payload=payload_copy, prisma_client=prisma_client
+                payload=payload_copy, prisma_client=prisma_client, daily_base=daily_base
             ),
             payload=payload_copy,
         )
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_agent_transaction",
             self.add_spend_log_transaction_to_daily_agent_transaction(
-                payload=payload_copy, prisma_client=prisma_client
+                payload=payload_copy, prisma_client=prisma_client, daily_base=daily_base
             ),
             payload=payload_copy,
         )
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_team_transaction",
-            self.add_spend_log_transaction_to_daily_team_transaction(payload=payload_copy, prisma_client=prisma_client),
+            self.add_spend_log_transaction_to_daily_team_transaction(
+                payload=payload_copy, prisma_client=prisma_client, daily_base=daily_base
+            ),
             payload=payload_copy,
         )
         self._record_request_error_safely(payload=payload_copy, prisma_client=prisma_client)
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_org_transaction",
             self.add_spend_log_transaction_to_daily_org_transaction(
-                payload=payload_copy, org_id=org_id, prisma_client=prisma_client
+                payload=payload_copy, org_id=org_id, prisma_client=prisma_client, daily_base=daily_base
             ),
             payload=payload_copy,
         )
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_tag_transaction",
-            self.add_spend_log_transaction_to_daily_tag_transaction(payload=payload_copy, prisma_client=prisma_client),
+            self.add_spend_log_transaction_to_daily_tag_transaction(
+                payload=payload_copy, prisma_client=prisma_client, daily_base=daily_base
+            ),
             payload=payload_copy,
         )
         await self._enqueue_model_usage_transaction(payload=payload_copy, prisma_client=prisma_client)
@@ -3643,6 +3666,8 @@ class DBSpendUpdateWriter:
         payload: dict | SpendLogsPayload,
         prisma_client: PrismaClient,
         type: Literal["user", "team", "org", "request_tags", "end_user", "agent", "customer_member"] = "user",
+        *,
+        daily_base: _DailyBase | None = None,
     ) -> BaseDailySpendTransaction | None:
         entity: Final = "tag" if type == "request_tags" else type
         identity_payload: Final = (
@@ -3650,6 +3675,17 @@ class DBSpendUpdateWriter:
         )
         if not daily_spend_entity_ids(identity_payload, entity):
             return None
+        if daily_base is not None:
+            return daily_base()
+        return self._build_daily_spend_row(payload, prisma_client, customer_member=type == "customer_member")
+
+    @staticmethod
+    def _build_daily_spend_row(
+        payload: SpendLogsPayload,
+        prisma_client: PrismaClient,
+        *,
+        customer_member: bool = False,
+    ) -> BaseDailySpendTransaction | None:
         expected_keys: Final = ("startTime", "api_key")
         if not all(key in payload for key in expected_keys):
             verbose_proxy_logger.debug(
@@ -3682,15 +3718,8 @@ class DBSpendUpdateWriter:
         verbose_proxy_logger.debug("Logged request status: %s", request_status)
         _metadata: Final = _parse_spend_log_metadata(payload)
         usage_obj: Final = _metadata.get("usage_object", {}) or {}
-        if isinstance(payload["startTime"], datetime):
-            start_time: Final = payload["startTime"].isoformat()
-            date = start_time.split("T")[0]
-        elif isinstance(payload["startTime"], str):
-            date = payload["startTime"].split("T")[0]
-        else:
-            verbose_proxy_logger.debug(
-                "Invalid start time: %s, skipping from daily_user_spend_transactions", payload["startTime"]
-            )
+        date: Final = _daily_spend_date(payload["startTime"])
+        if date is None:
             return None
         try:
             call_type: Final = payload.get("call_type", None)
@@ -3745,16 +3774,16 @@ class DBSpendUpdateWriter:
                 autorouter_savings_spend=0.0 if is_internal_call else savings_spend.autorouter,
                 guardrail_spend=guardrail_share_of_spend(
                     _metadata,
-                    payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
+                    payload["spend"],
                 ),
                 customer_margin_spend=customer_margin_share_of_spend(
                     _metadata,
-                    payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
+                    payload["spend"],
                 ),
                 total_response_time_ms=timed_duration_ms or 0,
                 timed_requests=0 if timed_duration_ms is None else 1,
             )
-            if type != "customer_member":
+            if not customer_member:
                 return daily_transaction
             cache_cost, priced_cache_tokens = recorded_customer_cache_cost(
                 cost_breakdown,
@@ -3769,6 +3798,8 @@ class DBSpendUpdateWriter:
         self,
         payload: dict | SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        *,
+        daily_base: _DailyBase | None = None,
     ):
         """
         Add a spend log transaction to the `daily_spend_update_queue`
@@ -3782,7 +3813,7 @@ class DBSpendUpdateWriter:
             return
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload, prisma_client, "user"
+            payload, prisma_client, "user", daily_base=daily_base
         )
         if base_daily_transaction is None:
             return
@@ -3796,13 +3827,15 @@ class DBSpendUpdateWriter:
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        *,
+        daily_base: _DailyBase | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload, prisma_client, "team"
+            payload, prisma_client, "team", daily_base=daily_base
         )
         if base_daily_transaction is None:
             return
@@ -3830,6 +3863,8 @@ class DBSpendUpdateWriter:
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
         org_id: str | None = None,
+        *,
+        daily_base: _DailyBase | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
@@ -3848,7 +3883,7 @@ class DBSpendUpdateWriter:
         )
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload_with_org, prisma_client, "org"
+            payload_with_org, prisma_client, "org", daily_base=daily_base
         )
         if base_daily_transaction is None:
             return
@@ -3861,6 +3896,8 @@ class DBSpendUpdateWriter:
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        *,
+        daily_base: _DailyBase | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
@@ -3880,7 +3917,7 @@ class DBSpendUpdateWriter:
         )
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload_with_end_user_id, prisma_client, "end_user"
+            payload_with_end_user_id, prisma_client, "end_user", daily_base=daily_base
         )
         if base_daily_transaction is None:
             return
@@ -3929,6 +3966,8 @@ class DBSpendUpdateWriter:
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        *,
+        daily_base: _DailyBase | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
@@ -3943,7 +3982,7 @@ class DBSpendUpdateWriter:
             },
         )
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload_with_agent_id, prisma_client, "agent"
+            payload_with_agent_id, prisma_client, "agent", daily_base=daily_base
         )
         if base_daily_transaction is None:
             return
@@ -3955,13 +3994,15 @@ class DBSpendUpdateWriter:
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        *,
+        daily_base: _DailyBase | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload, prisma_client, "request_tags"
+            payload, prisma_client, "request_tags", daily_base=daily_base
         )
         if base_daily_transaction is None:
             return

@@ -2633,6 +2633,50 @@ async def test_commit_spend_updates_to_db_increments_key_total_spend_alongside_s
 
 
 @pytest.mark.asyncio
+async def test_daily_rollups_price_each_request_once_across_entities() -> None:
+    writer: Final = DBSpendUpdateWriter()
+    prisma: Final = _tool_usage_prisma()
+    prisma.get_request_status.return_value = "success"
+    router: Final = MagicMock()
+    pricing: Final = router.registry.return_value.deployment_model_info
+    pricing.side_effect = ({"input_cost_per_token": rate} for rate in (0.01, 0.02, 0.03, 0.04, 0.05, 0.06))
+
+    with patch("litellm.proxy.proxy_server.llm_router", router):
+        for request_id in ("first", "second"):
+            payload = {
+                **_minimal_spend_payload(),
+                "request_id": request_id,
+                "call_type": "acompletion",
+                "api_key": "test-key",
+                "user": "test-user",
+                "team_id": "test-team",
+                "agent_id": None,
+                "request_tags": '["test-tag"]',
+                "model": "local-model",
+                "model_id": "local-deployment",
+                "model_group": "chat",
+                "custom_llm_provider": "openai",
+                "prompt_tokens": 32,
+                "completion_tokens": 10,
+                "metadata": '{"compression_savings":{"tokens_saved":100}}',
+            }
+            await _update_database_with(writer, prisma, payload)
+            await drain_logging_tasks()
+
+    for queue in (
+        writer.daily_spend_update_queue,
+        writer.daily_team_spend_update_queue,
+        writer.daily_tag_spend_update_queue,
+    ):
+        daily = await queue.flush_and_get_aggregated_daily_spend_update_transactions()
+        assert daily is not None
+        (row,) = daily.values()
+        assert row["api_requests"] == 2
+        assert row["compression_savings_spend"] == pytest.approx(3.0)
+    assert pricing.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_shutdown_drain_finishes_the_rollups_update_database_started():
     """
     Regression for LIT-6027. The key, team and daily rollups ran in an unreferenced asyncio task,
