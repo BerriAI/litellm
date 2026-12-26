@@ -8506,6 +8506,31 @@ def test_a_sync_stream_whose_response_builder_fails_calls_a_success_callback_fun
     assert calls == ["ModelResponseStream"]
 
 
+def test_stream_end_success_handler_sends_a_chunk_to_a_string_callback_integration_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    integration: Final = _SyncStringCallbackIntegrationRecorder()
+    monkeypatch.setattr(litellm_logging, "promptLayerLogger", integration, raising=False)
+    monkeypatch.setattr("litellm.utils.callback_list", ["promptlayer"])
+    monkeypatch.setattr(litellm, "success_callback", ["promptlayer"])
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=dt_object(2026, 1, 1),
+        litellm_call_id="stream-end",
+        function_id="stream-end",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o", user=None, optional_params={}, litellm_params={"litellm_call_id": "stream-end"}
+    )
+
+    logging_obj.stream_end_success_handler(ModelResponseStream(), None)
+
+    assert integration.logged_responses == ["ModelResponseStream"]
+
+
 @pytest.mark.parametrize(
     ("callback", "integration_global"),
     [

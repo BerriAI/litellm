@@ -5335,6 +5335,9 @@ class Logging(LiteLLMLoggingBaseClass):
         finally:
             self._restore_correlation_context()
 
+    def stream_end_success_handler(self, result: object, cache_hit: bool | None) -> None:
+        self.success_handler(result, cache_hit=cache_hit, ends_stream=True)
+
     def _litellm_metadata_flag_is_set(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata")
         return isinstance(litellm_metadata, Mapping) and litellm_metadata.get(key, False) is True
