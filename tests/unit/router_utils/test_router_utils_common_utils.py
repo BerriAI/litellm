@@ -3,7 +3,7 @@ from itertools import chain
 from types import SimpleNamespace
 from collections.abc import Mapping
 from typing import Dict, Final, List, Optional, Union
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -750,6 +750,35 @@ async def test_a_model_refused_by_model_limits_still_falls_back() -> None:
     )
 
     assert response._hidden_params["model_id"] == "solo"
+
+
+@pytest.mark.asyncio
+async def test_a_container_create_the_model_limits_refuse_never_reaches_the_provider() -> None:
+    auth: Final = _auth_held_to(("G",), key_models=["H"])
+
+    with patch("litellm.containers.acreate_container", new_callable=AsyncMock) as create:
+        with pytest.raises(litellm.PermissionDeniedError) as refused:
+            await _disjoint_groups_router(retry_policy={"DefaultRetries": 2}).acreate_container(
+                model="inter", name="sandbox", metadata={"user_api_key_auth": auth}
+            )
+
+    assert refused.value.status_code == 403
+    assert "model limits" in refused.value.message
+    create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_container_create_for_a_name_no_deployment_serves_still_passes_through() -> None:
+    auth: Final = _auth_held_to(("G",), key_models=["H"])
+
+    with patch("litellm.containers.acreate_container", new_callable=AsyncMock) as create:
+        create.return_value = {"id": "cntr_upstream"}
+        served: Final = await _disjoint_groups_router().acreate_container(
+            model="not-a-group", name="sandbox", metadata={"user_api_key_auth": auth}
+        )
+
+    assert served["id"] == "cntr_upstream"
+    assert (create.call_args.kwargs["model"], "api_key" in create.call_args.kwargs) == ("not-a-group", False)
 
 
 class TestAddModelFileIdMappings:

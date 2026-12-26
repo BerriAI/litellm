@@ -123,7 +123,8 @@ pub struct RouterRequest {
     pub unrouted: bool,
     /// `passthrough_on_no_deployment`: a pick that fails hands the attempt to the host under the
     /// requested name, inside the level's retries and fallbacks, with no outcome recorded for a
-    /// deployment (`_ageneric_api_call_with_fallbacks_helper`).
+    /// deployment (`_ageneric_api_call_with_fallbacks_helper`). A pick the caller's model limits
+    /// refused ([`Error::NoPermittedDeployments`]) stays the level's failure.
     pub passthrough_on_no_deployment: bool,
     /// With `passthrough_on_no_deployment`, a callback filter's refusal is the level's failure
     /// instead of a pick that failed: the group has deployments, so the caller gets the filter's

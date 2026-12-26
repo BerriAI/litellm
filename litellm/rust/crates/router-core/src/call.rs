@@ -1717,6 +1717,7 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(picked) => picked,
             Err(failed)
                 if request.passthrough_on_no_deployment
+                    && !matches!(&*failed.error, Error::NoPermittedDeployments { .. })
                     && !(request.keep_callback_filter_refusal
                         && failed.error.is_callback_filter_refusal()) =>
             {

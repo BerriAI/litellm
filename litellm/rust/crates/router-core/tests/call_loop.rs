@@ -5681,6 +5681,43 @@ async fn a_pass_through_that_keeps_refusals_hands_the_host_only_a_name_no_callba
 }
 
 #[rstest]
+#[case::a_name_no_deployment_serves("unlisted", (true, false, 1))]
+#[case::a_group_the_callers_model_limits_leave_no_deployment("inter", (false, true, 0))]
+#[tokio::test]
+async fn a_pass_through_raises_the_model_limits_refusal_instead_of_handing_the_host_the_name(
+    #[case] model: &str,
+    #[case] served_refused_and_attempts: (bool, bool, usize),
+) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "inter", "litellm_params": {"model": "openai/g"}, "model_info": {"id": "g-only", "access_groups": ["G"]}},
+            {"model_name": "inter", "litellm_params": {"model": "openai/h"}, "model_info": {"id": "h-only", "access_groups": ["H"]}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::default());
+    let request = RouterRequest {
+        model: model.to_owned(),
+        key_models: vec!["G".to_owned()],
+        allowed_models: vec!["G".to_owned()],
+        scope_models: vec![vec!["H".to_owned()]],
+        passthrough_on_no_deployment: true,
+        ..RouterRequest::default()
+    };
+    let outcome = router(config, json!({"num_retries": 2}), host.clone())
+        .call(Op::from("acreate_container"), request)
+        .await;
+    assert_eq!(
+        (
+            outcome.is_ok(),
+            matches!(outcome, Err(Error::NoPermittedDeployments { .. })),
+            host.params_sent.lock().len()
+        ),
+        served_refused_and_attempts
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_failed_pick_retries_like_a_failed_attempt(config: RouterConfig) {
     let host = Arc::new(ScriptedHost {
