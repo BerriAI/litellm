@@ -397,36 +397,41 @@ async def _with_outputs_a_reachable_route_returns(
     if outputs is None or llm_router is None or not isinstance(model, str):
         return tuple(reachable_bodies)
     from litellm.proxy.hooks.parallel_request_limiter_v3 import resolve_returned_outputs
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target
     from litellm.proxy.proxy_server import proxy_config
 
     router_settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
-    served_model: Final = _served_model(model, valid_token, llm_router, router_settings)
+    served_models: Final = tuple(
+        _served_model(prepared, valid_token, router_settings)
+        for prepared in (model, caller_alias_target(model, valid_token, llm_router))
+    )
     routed: Final = (
         request_body if router_settings is None else {**request_body, "router_settings_override": router_settings}
     )
-    if not isinstance(served_model, str) or resolve_returned_outputs(
-        llm_router, served_model, routed, valid_token.team_id, outputs
+    if any(
+        not isinstance(served, str)
+        or resolve_returned_outputs(llm_router, served, routed, valid_token.team_id, outputs)
+        for served in served_models
     ):
         return tuple(reachable_bodies)
     return tuple(_with_one_output(body, outputs) for body in reachable_bodies)
 
 
 def _served_model(
-    model: str, valid_token: UserAPIKeyAuth, llm_router: Router | None, router_settings: Mapping[str, object] | None
+    prepared_model: str, valid_token: UserAPIKeyAuth, router_settings: Mapping[str, object] | None
 ) -> object:
     from litellm.proxy.common_utils.http_parsing_utils import resolve_inference_model
-    from litellm.proxy.litellm_pre_call_utils import caller_alias_target, pre_call_served_model
+    from litellm.proxy.litellm_pre_call_utils import pre_call_served_model
     from litellm.proxy.proxy_server import general_settings_view, user_model_view
 
-    prepared: Final = resolve_inference_model(
-        caller_alias_target(model, valid_token, llm_router), general_settings_view(), user_model_view()
-    )
-    if not isinstance(prepared, str):
-        return prepared
-    return pre_call_served_model(
-        prepared, valid_token, router_settings.get("model_group_alias") if router_settings is not None else None
+    inference_model: Final = resolve_inference_model(prepared_model, general_settings_view(), user_model_view())
+    model_group_alias: Final = router_settings.get("model_group_alias") if router_settings is not None else None
+    return (
+        pre_call_served_model(inference_model, valid_token, model_group_alias)
+        if isinstance(inference_model, str)
+        else inference_model
     )
 
 
@@ -530,7 +535,7 @@ async def _forwards_subscription_oauth(
     if route.startswith("/antigravity/code-assist/v1internal:"):
         return True
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
-    from litellm.proxy.litellm_pre_call_utils import forwarded_request_anthropic_oauth_token
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target, forwarded_request_anthropic_oauth_token
 
     if not any(is_anthropic_oauth_key(request.headers.get(name)) for name in ("authorization", "x-api-key")):
         return False
@@ -572,7 +577,9 @@ async def _forwards_subscription_oauth(
     general_settings: Final = general_settings_view()
     if await forwarded_request_anthropic_oauth_token(request, general_settings) is None:
         return False
-    served_model: Final = _served_model(model, valid_token, llm_router, hierarchical_settings)
+    served_model: Final = _served_model(
+        caller_alias_target(model, valid_token, llm_router), valid_token, hierarchical_settings
+    )
     if not isinstance(served_model, str):
         return False
     if llm_router is not None:

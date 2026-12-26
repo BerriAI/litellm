@@ -1095,16 +1095,39 @@ async def test_a_budget_hold_counts_only_the_outputs_a_reachable_route_returns(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["generate_content", "chat"])
 @pytest.mark.parametrize(
-    ("target", "returned_outputs"),
-    [pytest.param("claude-group", 1, id="alias-to-claude"), pytest.param("gemini-group", 3, id="alias-to-gemini")],
+    ("shape", "aliases", "sent_model", "returned_outputs"),
+    [
+        pytest.param("chat", {"aliases": {"gpt-4o": "claude-group"}}, "gpt-4o", 1, id="key-alias-to-claude-chat"),
+        pytest.param(
+            "generate_content", {"aliases": {"gpt-4o": "claude-group"}}, "gpt-4o", 1, id="key-alias-to-claude-genai"
+        ),
+        pytest.param("chat", {"aliases": {"gpt-4o": "gemini-group"}}, "gpt-4o", 3, id="key-alias-to-gemini-chat"),
+        pytest.param(
+            "generate_content", {"aliases": {"gpt-4o": "gemini-group"}}, "gpt-4o", 3, id="key-alias-to-gemini-genai"
+        ),
+        pytest.param(
+            "chat",
+            {"team_model_aliases": {"gemini-group": "claude-group"}},
+            "gemini-group",
+            3,
+            id="team-alias-keeps-the-source-group-count-chat",
+        ),
+        pytest.param(
+            "generate_content",
+            {"team_model_aliases": {"gemini-group": "claude-group"}},
+            "gemini-group",
+            3,
+            id="team-alias-keeps-the-source-group-count-genai",
+        ),
+    ],
 )
-async def test_a_budget_hold_judges_the_group_a_key_alias_sends_the_request_to(
+async def test_a_budget_hold_judges_every_group_an_alias_can_send_the_request_to(
     spend_counter_store: SpendCounterStore,
     monkeypatch: pytest.MonkeyPatch,
     shape: str,
-    target: str,
+    aliases: Mapping[str, object],
+    sent_model: str,
     returned_outputs: int,
 ) -> None:
     prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
@@ -1118,12 +1141,14 @@ async def test_a_budget_hold_judges_the_group_a_key_alias_sends_the_request_to(
         ],
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
-    token: Final = _budgeted_token().model_copy(update={"aliases": {"gpt-4o": target}})
-    route: Final = "/v1beta/models/gpt-4o:generateContent" if shape == "generate_content" else "/v1/chat/completions"
+    token: Final = _budgeted_token().model_copy(update=aliases)
+    route: Final = (
+        f"/v1beta/models/{sent_model}:generateContent" if shape == "generate_content" else "/v1/chat/completions"
+    )
 
     async def reserved(count: int) -> float:
         result: Final = await reserve_budget_for_request(
-            request_body=_many_outputs_body("gpt-4o", route, count),
+            request_body=_many_outputs_body(sent_model, route, count),
             route=route,
             llm_router=router,
             valid_token=token,
