@@ -3034,6 +3034,21 @@ def test_a_json_schema_row_keeps_its_whole_generation_config() -> None:
     }
 
 
+def test_a_json_schema_row_gets_no_branch_copy_its_sibling_rows_would_inherit_as_nulls() -> None:
+    item: Final = {
+        "type": ["object", "null"],
+        "anyOf": [{"properties": {"name": {"enum": ["People"]}}}, {"properties": {"name": {"enum": ["Email"]}}}],
+        "required": ["name"],
+    }
+    schema: Final = {"type": "object", "properties": {"item": item}, "required": ["item"]}
+    knobs: Final = {"response_format": {"type": "json_schema", "json_schema": {"name": "pick", "schema": schema}}}
+
+    (row,) = _wrap_entries([_chat_entry("gemini-2.5-flash", knobs)])
+    config: Final = TypeAdapter(dict[str, object]).validate_python(_request_of(row)["generation_config"])
+
+    assert config["response_json_schema"] == schema
+
+
 def test_a_responses_row_with_a_json_schema_uses_the_same_column_as_a_chat_row() -> None:
     (responses_row, chat_row) = _wrap_entries(
         [

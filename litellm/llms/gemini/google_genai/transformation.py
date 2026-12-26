@@ -15,11 +15,11 @@ from litellm.llms.base_llm.google_genai.transformation import (
     BaseGoogleGenAIGenerateContentConfig,
 )
 from litellm.llms.vertex_ai.common_utils import (
-    build_json_schema,
     build_vertex_schema,
     gemini_row_flag,
     has_const,
     supports_response_json_schema,
+    with_branch_required_names_declared,
     with_enums_that_fit,
 )
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
@@ -339,9 +339,8 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
                 return
             generate_content_config_dict.pop(schema_key)
             new_json_schema_key = "response_json_schema" if schema_key == "response_schema" else "responseJsonSchema"
-            generate_content_config_dict[new_json_schema_key] = build_json_schema(
-                cast(Mapping[str, JsonValue], value),  # cast-ok: a generateContent config is a JSON request body
-                pin_consts=False,
+            generate_content_config_dict[new_json_schema_key] = with_branch_required_names_declared(
+                cast(Mapping[str, JsonValue], value)  # cast-ok: a generateContent config is a JSON request body
             )
         else:
             if json_schema_key is not None:

@@ -855,7 +855,7 @@ def _nested_subschemas(schema: Mapping[str, JsonValue]) -> tuple[Mapping[str, Js
     return tuple(chain.from_iterable(levels))
 
 
-def _has_hoist_candidate(schema: Mapping[str, JsonValue]) -> bool:
+def has_branch_only_required_names(schema: Mapping[str, JsonValue]) -> bool:
     nested: Final = _nested_subschemas(schema)
     if not all(_JSON_SCHEMA_IDENTIFIER_KEYWORDS.isdisjoint(subschema) for subschema in nested):
         return False
@@ -954,14 +954,14 @@ def declare_branch_required_names(
     size, a node it declines still spending the bytes it merged.
     """
     schema: Final = dict(parameters)
-    if not _has_hoist_candidate(schema):
+    if not has_branch_only_required_names(schema):
         return schema
     budget: Final = _HoistBudget(
         _JSON_SCHEMA_SEARCH_BUDGET,
         _JSON_SCHEMA_HOIST_BUDGET + len(json.dumps(schema, default=str)),
         _JSON_SCHEMA_READ_BUDGET,
     )
-    definitions_to_check: Final = any(map(_has_hoist_candidate, _definitions_of(schema)))
+    definitions_to_check: Final = any(map(has_branch_only_required_names, _definitions_of(schema)))
     rewrite: Final = _JsonSchemaRewrite(
         schema,
         _referenced_definitions(schema) if definitions_to_check else frozenset(),

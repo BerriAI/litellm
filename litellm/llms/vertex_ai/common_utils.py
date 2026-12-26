@@ -33,7 +33,10 @@ from litellm.llms.gemini.common_utils import (
     GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO,
     map_openai_size_to_gemini_image_config,
 )
-from litellm.llms.vertex_ai.json_schema_branch_copies import declare_branch_required_names
+from litellm.llms.vertex_ai.json_schema_branch_copies import (
+    declare_branch_required_names,
+    has_branch_only_required_names,
+)
 from litellm.llms.vertex_ai.request_labels import (
     VERTEX_REQUEST_LABELS_MAX,
     resolve_vertex_request_labels,
@@ -1582,7 +1585,12 @@ def build_json_schema(
     # JSON Schema by adding conflicting fields to $ref nodes.
     # See: https://blog.google/technology/developers/gemini-api-structured-outputs/
     schema: Final = _with_pinned_consts(parameters) if pin_consts else deepcopy(dict(parameters))
-    if not copy_branch_names:
+    return with_branch_required_names_declared(schema) if copy_branch_names else schema
+
+
+def with_branch_required_names_declared(parameters: Mapping[str, JsonValue]) -> JsonValue:
+    schema: Final = dict(parameters)
+    if not has_branch_only_required_names(schema):
         return schema
     declared: Final = declare_branch_required_names(schema, _pinned_copy)
     return declared if enums_fit(declared) or not _adds_enum_values(schema, declared) else schema

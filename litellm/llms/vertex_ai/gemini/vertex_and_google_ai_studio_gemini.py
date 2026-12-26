@@ -2496,6 +2496,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         *,
         allowed_openai_params: Sequence[str] = (),
         allow_unsupported_n: bool = False,
+        copy_branch_names: bool = True,
     ) -> dict:
         request_params: Final = tool_params_without_hosted_mcp(
             non_default_params,
@@ -2581,6 +2582,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     model=model,
                     allow_integer_enums=allow_integer_enums,
                     pin_consts=pins_fit,
+                    copy_branch_names=copy_branch_names,
                 )
             elif param == "frequency_penalty":
                 if self._supports_penalty_parameters(model):
