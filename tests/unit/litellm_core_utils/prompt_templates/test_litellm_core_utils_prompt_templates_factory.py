@@ -2198,6 +2198,42 @@ def test_bedrock_get_document_format_mimetypes_success():
     assert result == "docx", f"Expected 'docx', got '{result}'"
 
 
+def test_bedrock_get_document_format_unsupported_mime_is_a_bad_request():
+    """A document type Bedrock cannot read is a mistake in the request, reported as a 400."""
+    with pytest.raises(
+        litellm.BadRequestError, match="No supported extensions for MIME type: application/octet-stream"
+    ) as error:
+        BedrockImageProcessor._get_document_format(
+            mime_type="application/octet-stream", supported_doc_formats=["pdf", "docx", "xlsx"]
+        )
+    assert error.value.status_code == 400
+
+
+def test_bedrock_converse_unsupported_document_mime_is_not_a_connection_error():
+    """The request fails before anything is sent, so the caller gets the 400 (which it can act on
+    by dropping the document) rather than `APIConnectionError`, which reads as a network fault and
+    is retried."""
+    data = base64.b64encode(b"PK\x03\x04 a file Bedrock does not read").decode()
+    with pytest.raises(litellm.BadRequestError) as error:
+        litellm.completion(
+            model="bedrock/converse/anthropic.claude-3-5-sonnet-20240620-v1:0",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What does this file say?"},
+                        {"type": "file", "file": {"file_data": f"data:application/octet-stream;base64,{data}"}},
+                    ],
+                }
+            ],
+            aws_access_key_id="fake",
+            aws_secret_access_key="fake",
+            aws_region_name="us-east-1",
+        )
+    assert not isinstance(error.value, litellm.APIConnectionError)
+    assert error.value.status_code == 400
+
+
 # def test_ollama_pt_consecutive_system_messages():
 #     """Test handling consecutive system messages"""
 #     messages = [
