@@ -324,6 +324,11 @@ class RouteChecks:
                         ):
                             return True
 
+                        if RouteChecks._is_method_scoped_route(
+                            route, request, _METHOD_SCOPED_ROUTE_GROUPS["skill_hub_catalog_routes"]
+                        ):
+                            return True
+
                         # Agent registry CRUD moved from llm_api_routes into
                         # management_routes so DISABLE_LLM_API_ENDPOINTS stops
                         # blocking it. Keys configured with
