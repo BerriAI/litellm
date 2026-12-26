@@ -16,12 +16,15 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from integration._support.async_server import LoopbackServer, close_writer
 from integration._support.client import Gateway, object_value, string_value
 from integration._support.database import read_rows, scratch_database
 from integration._support.ports import allocate_port
 from integration._support.process import owned_proxy_process, refused_boot_log
+from litellm_proxy_extras.migration_lock import PRISMA_ADVISORY_LOCK_KEY, prisma_migration_lock
+from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
 from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
 from litellm.repositories.database import Database
@@ -87,7 +90,9 @@ def _authority(directory: Path, label: str) -> Authority:
     return Authority(certificate, key, path)
 
 
-def _server_context(directory: Path, authority: Authority, dns_name: str, ciphers: Ciphers) -> ssl.SSLContext:
+def _server_context(
+    directory: Path, authority: Authority, dns_name: str, ciphers: Ciphers, client_authority: Authority | None = None
+) -> ssl.SSLContext:
     key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     certificate: Final = _signed(
         "integration database",
@@ -107,6 +112,9 @@ def _server_context(directory: Path, authority: Authority, dns_name: str, cipher
     if ciphers == "legacy":
         context.maximum_version = ssl.TLSVersion.TLSv1_2
         context.set_ciphers("AES256-SHA256")
+    if client_authority is not None:
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.load_verify_locations(client_authority.path)
     return context
 
 
@@ -314,3 +322,54 @@ def test_proxy_serves_a_stored_key_on_a_trailing_dot_certificate_under_verify_ca
         )
 
     assert connected == [{"application_name": "litellm-native"}, {"application_name": "litellm-prisma"}]
+
+
+def test_the_migration_lock_presents_prismas_sslidentity_to_a_database_that_requires_a_client_certificate(
+    tmp_path: Path,
+) -> None:
+    authority: Final = _authority(tmp_path, "trusted-authority")
+    client_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    client_certificate: Final = _signed(
+        "llm",
+        client_key,
+        authority.certificate.subject,
+        authority.key,
+        x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]),
+    )
+    identity: Final = tmp_path / "client.p12"
+    identity.write_bytes(
+        pkcs12.serialize_key_and_certificates(
+            b"llm",
+            client_key,
+            client_certificate,
+            [authority.certificate],
+            serialization.BestAvailableEncryption(b"p12-pass"),
+        )
+    )
+    with scratch_database("tls") as database_url:
+        plain: Final = urlsplit(database_url)
+        assert plain.hostname is not None and plain.port is not None
+        front: Final = TlsDatabaseFront(
+            (plain.hostname, plain.port),
+            _server_context(tmp_path, authority, "localhost", "modern", client_authority=authority),
+        )
+        front.start()
+        try:
+            query: Final = urlencode(
+                {"sslmode": "require", "sslidentity": str(identity), "sslpassword": "p12-pass", "connect_timeout": "10"}
+            )
+            prisma_url: Final = urlunsplit(
+                plain._replace(netloc=f"{plain.netloc.rsplit('@', 1)[0]}@localhost:{front.port}", query=query)
+            )
+            with prisma_migration_lock(ProxyExtrasDBManager._strip_prisma_query_params(prisma_url)):
+                held: Final = read_rows(
+                    "SELECT (classid::bigint << 32) | objid::bigint AS key FROM pg_locks"
+                    " WHERE locktype = 'advisory' AND granted AND database ="
+                    " (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    (),
+                    database_url=database_url,
+                )
+        finally:
+            front.stop()
+
+    assert {"key": PRISMA_ADVISORY_LOCK_KEY} in held
