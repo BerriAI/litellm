@@ -49,6 +49,9 @@ pub struct AgentSessionLog {
     pub call_type: String,
     pub model: Option<String>,
     pub mcp_namespaced_tool_name: Option<String>,
+    pub service: Option<String>,
+    pub service_request: Option<String>,
+    pub service_outcome: Option<String>,
     pub status: Option<String>,
     pub error_code: Option<String>,
     pub spend: f64,
@@ -439,7 +442,7 @@ mod tests {
                 (request_id, call_type, api_key, spend, "startTime", "endTime", model, model_group, status,
                  metadata)
             VALUES ('as-log-1', 'acompletion', $1, 0.5, '2026-12-01 10:00', '2026-12-01 10:01', 'm', 'alias', 'success',
-                    '{}'),
+                    '{"service_call": {"service": "stripe", "request": "GET /v1/charges", "outcome": "200"}}'),
                    ('as-log-2', 'acompletion', $1, 0, '2026-12-01 11:00', '2026-12-01 11:01', 'm', '', 'failure',
                     '{"error_information": {"error_code": "403"}}'),
                    ('as-log-3', 'acompletion', $1, 0, '2026-12-01 09:00', '2026-12-01 09:01', '', '', NULL, NULL),
@@ -458,12 +461,31 @@ mod tests {
                     log.model.as_deref(),
                     log.status.as_deref(),
                     log.error_code.as_deref(),
+                    log.service.as_deref(),
+                    log.service_request.as_deref(),
+                    log.service_outcome.as_deref(),
                     log.spend
                 ))
                 .collect::<Vec<_>>(),
             [
-                (Some("m"), Some("failure"), Some("403"), 0.0),
-                (Some("alias"), Some("success"), None, 0.5)
+                (
+                    Some("m"),
+                    Some("failure"),
+                    Some("403"),
+                    None,
+                    None,
+                    None,
+                    0.0
+                ),
+                (
+                    Some("alias"),
+                    Some("success"),
+                    None,
+                    Some("stripe"),
+                    Some("GET /v1/charges"),
+                    Some("200"),
+                    0.5
+                )
             ]
         );
         Ok(())

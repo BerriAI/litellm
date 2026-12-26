@@ -48,6 +48,9 @@ class AgentSessionLog(BaseModel):
     call_type: str
     model: str | None
     mcp_namespaced_tool_name: str | None
+    service: str | None
+    service_request: str | None
+    service_outcome: str | None
     status: str | None
     error_code: str | None
     spend: float
