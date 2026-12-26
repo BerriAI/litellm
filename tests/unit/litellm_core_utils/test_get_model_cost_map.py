@@ -1262,6 +1262,26 @@ def test_refreshing_one_model_in_a_full_cache_sends_no_caller_back_to_the_server
     assert ([cached(model) for model in models], asked_by_the_lister) == (models, models)
 
 
+def test_a_refreshed_model_in_a_full_cache_keeps_its_refreshed_answer_when_another_model_is_added(
+    clock: _Clock,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import VersionCached
+
+    served: Final = {"size": 4096}
+    cached: Final = VersionCached(lambda model: (model, served["size"]), maxsize=4, refreshed_every=60)
+    models: Final = [f"model-{number}" for number in range(4)]
+    assert [cached(model) for model in models] == [(model, 4096) for model in models]
+    served["size"] = 8192
+    clock.now += 60
+    assert cached(models[0]) == (models[0], 4096)
+    _wait_for_model_info_refreshes()
+    assert cached(models[0]) == (models[0], 8192)
+
+    assert cached("one-more-model") == ("one-more-model", 8192)
+
+    assert cached(models[0]) == (models[0], 8192)
+
+
 def test_a_second_listing_of_more_server_described_models_than_the_default_lru_cache_asks_the_server_nothing(
     monkeypatch: pytest.MonkeyPatch, clock: _Clock
 ) -> None:

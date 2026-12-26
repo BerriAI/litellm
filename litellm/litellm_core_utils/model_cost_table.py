@@ -13,7 +13,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, count
 from typing import Final, Generic, ParamSpec, TypeVar
 
 from pydantic import TypeAdapter
@@ -364,6 +364,7 @@ _REFRESH_POOL: Final = _LateAnswerThreads(RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUN
 
 @dataclass(slots=True)
 class _Build(Generic[R]):
+    number: int
     built_at: float
     replacing: bool = False
     replacement: tuple[R] | None = None
@@ -372,21 +373,27 @@ class _Build(Generic[R]):
 class _Builds(Generic[R]):
     """Answers each key with the result ``kept`` returns until that is ``refreshed_every`` seconds old. From then
     it keeps answering with what it has while one ``_REFRESH_POOL`` thread runs ``fresh``, whose result answers the
-    key once it returns. A ``fresh`` that raises, or that the pool refuses, leaves the key's answer as it was."""
+    key once it returns. A ``fresh`` that raises, or that the pool refuses, leaves the key's answer as it was.
+    ``kept`` is called with a number no other key or earlier state of this key was given, so a key this dropped as
+    the least recently used of ``maxsize`` is answered from the server again, never by a result ``kept`` cached
+    before the key was refreshed."""
 
-    __slots__ = ("_builds", "_lock", "_maxsize", "_refreshed_every")
+    __slots__ = ("_builds", "_lock", "_maxsize", "_numbers", "_refreshed_every")
 
     def __init__(self, refreshed_every: float | None, maxsize: int) -> None:
         self._refreshed_every: Final = refreshed_every
         self._maxsize: Final = maxsize
         self._builds: Final = OrderedDict[Hashable, _Build[R]]()
+        self._numbers: Final = count(1)
         self._lock: Final = threading.Lock()
 
-    def answer(self, key: Hashable, kept: Callable[[], R], fresh: Callable[[], R]) -> R:
+    def answer(self, key: Hashable, kept: Callable[[int], R], fresh: Callable[[], R]) -> R:
         if not self._refreshed_every:
-            return kept()
+            return kept(0)
         with self._lock:
-            build: Final = self._builds.setdefault(key, _Build(time.monotonic()))
+            build: Final = self._builds.get(key) or _Build(next(self._numbers), time.monotonic())
+            self._builds[key] = build
+            self._builds.move_to_end(key)
             if len(self._builds) > self._maxsize:
                 _ = self._builds.popitem(last=False)
             replacement: Final = build.replacement
@@ -410,7 +417,7 @@ class _Builds(Generic[R]):
             except RuntimeError:
                 with self._lock:
                     build.replacing = False
-        return kept() if replacement is None else replacement[0]
+        return kept(build.number) if replacement is None else replacement[0]
 
     def forget(self, key: Hashable) -> None:
         with self._lock:
@@ -449,6 +456,7 @@ class VersionCached(Generic[P, R]):
 
         def at(
             _generation: int,
+            _build: int,
             _version: ModelCostVersion,
             *args: P.args,
             **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
@@ -484,8 +492,8 @@ class VersionCached(Generic[P, R]):
             ) -> tuple[R, tuple[str, int] | None]:
                 return builds.answer(
                     at_key,
-                    lambda: lasting(at_key[0], version, *args, **kwargs),
-                    lambda: at(at_key[0], version, *args, **kwargs),
+                    lambda build: lasting(at_key[0], build, version, *args, **kwargs),
+                    lambda: at(at_key[0], 0, version, *args, **kwargs),
                 )
 
             try:
