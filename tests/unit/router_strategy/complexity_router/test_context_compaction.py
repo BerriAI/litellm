@@ -642,6 +642,149 @@ async def test_retry_reuses_summary_or_terminal_cancellation(outcome: Literal["s
         compaction_executor.reset(token)
 
 
+async def test_unmapped_wildcard_model_skips_default_compaction_instead_of_raising_model_not_mapped(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    config: Final = {
+        "tiers": {"SIMPLE": "openai/unmapped-q4", "MEDIUM": "large", "COMPLEX": "large", "REASONING": "large"},
+        "keyword_tier_rules": [{"keywords": ["hello"], "tier": "SIMPLE"}],
+        "enable_context_window_escalation": False,
+        "max_tokens_from_tier_model": False,
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "auto",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": config,
+                },
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_base": "https://answer.test/v1",
+                    "api_key": "answer-test",
+                    "max_retries": 0,
+                },
+            },
+            {
+                "model_name": "large",
+                "litellm_params": {
+                    "model": "anthropic/summary-fixture",
+                    "api_base": "https://compact.test",
+                    "api_key": "compact-test",
+                },
+                "model_info": {"id": "native-compactor", "max_input_tokens": 32000, "max_output_tokens": 4096},
+            },
+        ]
+    )
+    assert "openai/unmapped-q4" not in litellm.model_cost
+    compactor, answer = wire
+
+    response: Final = await router.acompletion(model="auto", messages=[{"role": "user", "content": "hello"}])
+
+    assert "MAPLE-47" in str(response)
+    assert answer.call_count == 1
+    assert compactor.call_count == 0
+
+
+async def test_unmapped_wildcard_model_with_explicit_compactor_raises_context_window_error(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    config: Final = {
+        "tiers": {"SIMPLE": "openai/unmapped-q4", "MEDIUM": "large", "COMPLEX": "large", "REASONING": "large"},
+        "keyword_tier_rules": [{"keywords": ["hello"], "tier": "SIMPLE"}],
+        "enable_context_window_escalation": False,
+        "max_tokens_from_tier_model": False,
+        "context_compaction": {"model": "large", "max_tokens": 512},
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "auto",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": config,
+                },
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_base": "https://answer.test/v1",
+                    "api_key": "answer-test",
+                    "max_retries": 0,
+                },
+            },
+            {
+                "model_name": "large",
+                "litellm_params": {
+                    "model": "anthropic/summary-fixture",
+                    "api_base": "https://compact.test",
+                    "api_key": "compact-test",
+                },
+                "model_info": {"id": "native-compactor", "max_input_tokens": 32000, "max_output_tokens": 4096},
+            },
+        ]
+    )
+    assert "openai/unmapped-q4" not in litellm.model_cost
+
+    with pytest.raises(litellm.ContextWindowExceededError, match="known input window"):
+        await router.acompletion(model="auto", messages=[{"role": "user", "content": "hello"}])
+    assert all(route.call_count == 0 for route in wire)
+
+
+async def test_unmapped_wildcard_model_uses_declared_model_info_limits_for_compaction(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    config: Final = {
+        "tiers": {"SIMPLE": "openai/unmapped-q4", "MEDIUM": "large", "COMPLEX": "large", "REASONING": "large"},
+        "keyword_tier_rules": [{"keywords": ["answer", "tail result"], "tier": "SIMPLE"}],
+        "enable_context_window_escalation": False,
+        "max_tokens_from_tier_model": False,
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "auto",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": config,
+                },
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_base": "https://answer.test/v1",
+                    "api_key": "answer-test",
+                    "max_retries": 0,
+                },
+                "model_info": {"id": "wildcard-q4", "max_input_tokens": 512, "max_output_tokens": 64},
+            },
+            {
+                "model_name": "large",
+                "litellm_params": {
+                    "model": "anthropic/summary-fixture",
+                    "api_base": "https://compact.test",
+                    "api_key": "compact-test",
+                },
+                "model_info": {"id": "native-compactor", "max_input_tokens": 32000, "max_output_tokens": 4096},
+            },
+        ]
+    )
+    assert "openai/unmapped-q4" not in litellm.model_cost
+    compactor, answer = wire
+
+    response: Final = await router.acompletion(model="auto", max_tokens=64, **history("chat"))
+
+    assert "MAPLE-47" in str(response)
+    assert compactor.call_count == 1
+    assert answer.call_count == 1
+
+
 @pytest.fixture(autouse=True)
 def _python_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.rust_bridge import catalog

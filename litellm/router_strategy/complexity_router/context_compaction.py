@@ -11,7 +11,7 @@ from itertools import takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeAlias
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     inherit_message_logging_privacy,
@@ -254,13 +254,25 @@ async def _count(ctx: RoutingContext, payload: Mapping[str, object]) -> int:
     )
 
 
+def _deployment_model_info(ctx: RoutingContext, deployment: Mapping[str, object], model: str) -> Mapping[str, object]:
+    from litellm.exceptions import ModelNotMappedError
+
+    try:
+        return _MAPPING.validate_python(
+            ctx.registry().router_model_info(deployment=_DICT.validate_python(deployment), received_model_name=model)
+        )
+    except ModelNotMappedError:
+        raw: Final = deployment.get("model_info")
+        if isinstance(raw, BaseModel):
+            return _MAPPING.validate_python(raw.model_dump(exclude_none=True))
+        return _MAPPING.validate_python(raw) if isinstance(raw, Mapping) else _EMPTY
+
+
 def _budget(
     ctx: RoutingContext, deployment: Mapping[str, object], payload: Mapping[str, object], ratio: float
 ) -> InputBudget:
     model: Final = str(payload.get("model", ""))
-    info: Final = _MAPPING.validate_python(
-        ctx.registry().router_model_info(deployment=_DICT.validate_python(deployment), received_model_name=model)
-    )
+    info: Final = _deployment_model_info(ctx, deployment, model)
     raw_window: Final = info.get("max_input_tokens")
     window: Final = raw_window if isinstance(raw_window, int) and not isinstance(raw_window, bool) else None
     output: Final = next(
