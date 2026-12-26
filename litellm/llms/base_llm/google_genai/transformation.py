@@ -98,6 +98,8 @@ class BaseGoogleGenAIGenerateContentConfig(ABC):
         self,
         generate_content_config_dict: GenerateContentConfigDict,
         model: str,
+        *,
+        drop_params: bool = False,
     ) -> dict[str, object]:
         """
         Map Google GenAI parameters to provider-specific format.

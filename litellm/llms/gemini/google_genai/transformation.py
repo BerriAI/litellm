@@ -2,6 +2,7 @@
 Transformation for Calling Google models in their native format.
 """
 
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
@@ -9,6 +10,8 @@ import httpx
 from pydantic import JsonValue
 
 import litellm
+from litellm._logging import verbose_logger
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.google_genai.transformation import (
     BaseGoogleGenAIGenerateContentConfig,
@@ -20,7 +23,15 @@ from litellm.llms.vertex_ai.common_utils import (
     supports_response_json_schema,
     with_enums_that_fit,
 )
-from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
+from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+    DropParam,
+    VertexLLM,
+    gemini_candidate_count,
+    gemini_image_output,
+    native_candidate_request,
+    native_response_modalities,
+    without_image_modality,
+)
 from litellm.types.router import GenericLiteLLMParams
 
 if TYPE_CHECKING:
@@ -113,6 +124,8 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         self,
         generate_content_config_dict: GenerateContentConfigDict,
         model: str,
+        *,
+        drop_params: bool = False,
     ) -> dict[str, object]:
         """
         Map Google GenAI parameters to provider-specific format.
@@ -136,7 +149,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         supported_params_set.update(snake_to_camel(p) for p in supported_google_genai_params)
         supported_params_set.update(camel_to_snake(p) for p in supported_google_genai_params if "_" not in p)
 
-        for param, value in generate_content_config_dict.items():
+        for param, value in self.with_supported_output(generate_content_config_dict, model, drop_params).items():
             # Google GenAI API expects camelCase, so we'll always output in camelCase
             # Check if param (or its variants) is supported
             param_snake = camel_to_snake(param)
@@ -154,6 +167,46 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
                 output_key = param_camel if param != param_camel else param
                 _generate_content_config_dict[output_key] = value
         return _generate_content_config_dict
+
+    def with_supported_output(
+        self, generation_config: Mapping[str, object], model: str, drop_params: bool
+    ) -> Mapping[str, object]:
+        image_output: Final = gemini_image_output(
+            model,
+            "responseModalities",
+            native_candidate_request(generation_config).asks_for_image,
+            drop_params,
+            self.custom_llm_provider,
+        )
+        if isinstance(image_output, UnsupportedParamsError):
+            raise image_output
+        config: Final = (
+            generation_config
+            if image_output == "forward"
+            else self._without_image_output(generation_config, model, image_output)
+        )
+        request: Final = native_candidate_request(config)
+        candidate_count: Final = gemini_candidate_count(model, request, drop_params, False, self.custom_llm_provider)
+        if isinstance(candidate_count, UnsupportedParamsError):
+            raise candidate_count
+        if candidate_count == "forward":
+            return config
+        verbose_logger.warning(
+            "Dropping %s=%s for %s. %s", request.param, config[request.param], model, candidate_count.reason
+        )
+        return {key: value for key, value in config.items() if key != request.param}
+
+    @staticmethod
+    def _without_image_output(
+        generation_config: Mapping[str, object], model: str, drop: DropParam
+    ) -> Mapping[str, object]:
+        verbose_logger.warning("Dropping image from responseModalities for %s. %s", model, drop.reason)
+        kept: Final = without_image_modality(native_response_modalities(generation_config) or ())
+        return {
+            key: kept if key in ("responseModalities", "response_modalities") else value
+            for key, value in generation_config.items()
+            if kept or key not in ("responseModalities", "response_modalities")
+        }
 
     def validate_environment(
         self,

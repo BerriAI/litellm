@@ -179,15 +179,40 @@ def _name_takes_response_json_schema(model: str) -> bool:
     return "gemini-" in model_lower and re.search(r"gemini-(?:1(?:\.\d+)?|exp|pro|flash)(?:-|$)", model_lower) is None
 
 
-def gemini_row_flag(model: str, key: GeminiRowFlag, *, custom_llm_provider: str | None = None) -> bool:
+def _gemini_row_provider(custom_llm_provider: str | None) -> str | None:
     # A route that wraps the Google AI Studio API, like opencode_go, reads the same rows AI Studio does.
-    provider: Final = (
+    return (
         custom_llm_provider
         if custom_llm_provider in (None, "gemini", "vertex_ai")
         else "vertex_ai"
         if custom_llm_provider == "vertex_ai_beta"
         else "gemini"
     )
+
+
+@dataclass(frozen=True, slots=True)
+class GeminiOutputSupport:
+    several_candidates: bool
+    several_candidates_only_without_modalities: bool
+    outputs_images: bool | None
+
+
+def gemini_output_support(model: str, custom_llm_provider: str | None) -> GeminiOutputSupport:
+    rows: Final = tuple(
+        with_row_configs(row, registered=row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset())
+        for _, row in _gemini_catalog_rows(model, _gemini_row_provider(custom_llm_provider))
+    )
+    several: Final = (row.get("supports_multiple_candidates") for row in rows)
+    output_modalities: Final = (row.get("supported_output_modalities") for row in rows)
+    return GeminiOutputSupport(
+        several_candidates=next((flag for flag in several if isinstance(flag, bool)), True),
+        several_candidates_only_without_modalities=bool(rows) and rows[0].get("mode") == "image_generation",
+        outputs_images=next(("image" in value for value in output_modalities if isinstance(value, list)), None),
+    )
+
+
+def gemini_row_flag(model: str, key: GeminiRowFlag, *, custom_llm_provider: str | None = None) -> bool:
+    provider: Final = _gemini_row_provider(custom_llm_provider)
     flag: Final = _gemini_catalog_flag(model, key, provider)
     if flag is not None:
         return flag

@@ -255,6 +255,7 @@ class GenerateContentHelper:
         generate_content_config_dict: Final = generate_content_provider_config.map_generate_content_optional_params(
             generate_content_config_dict=request_config or {},
             model=model,
+            drop_params=drops_unsupported_params(litellm_params.drop_params),
         )
         # Extract systemInstruction from kwargs to pass to transform
         system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")

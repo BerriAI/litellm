@@ -12,6 +12,7 @@ class VertexAIProviderCostMapConfig(BaseProviderCostMapConfig):
     audio_api: Literal["lyria_predict", "lyria_interactions"] | None = None
     supported_audio_formats: tuple[Literal["mp3", "wav"], ...] | None = None
     supports_logprobs: StrictBool | None = None
+    supports_multiple_candidates: StrictBool | None = None
     supports_search_tools_with_functions: StrictBool | None = None
     supports_speaker_labels_with_custom_vocabulary: StrictBool | None = None
     supports_speech_metadata: StrictBool | None = None

@@ -125,12 +125,14 @@ from litellm.utils import (
 from ....utils import remove_additional_properties, remove_strict_from_schema
 from ..common_utils import (
     AnyOfMergeBudget,
+    GeminiOutputSupport,
     VertexAIError,
     build_json_schema,
     build_vertex_schema,
     build_vertex_schema_within,
     enums_fit,
     gemini_media_capability,
+    gemini_output_support,
     gemini_row_flag,
     has_bare_root_union,
     has_const,
@@ -802,32 +804,144 @@ def unsupported_gemini_tts_audio_format(
     )
 
 
-def gemini_image_candidate_count(
-    model: str,
-    request_params: Mapping[str, object],
-    drop_params: bool,
-    allowed_openai_params: Sequence[str],
-    llm_provider: str,
-) -> Literal["forward", "drop"] | UnsupportedParamsError:
-    n: Final = request_params.get("n")
-    modalities: Final = request_params.get("modalities")
-    asks_for_several_candidates: Final = isinstance(n, int) and n > 1
-    asks_for_image_output: Final = isinstance(modalities, list) and "image" in modalities
-    if not (asks_for_several_candidates and asks_for_image_output):
-        return "forward"
-    if "n" in allowed_openai_params:
+_ITEMS: Final = TypeAdapter(tuple[object, ...])
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateRequest:
+    param: str
+    modalities_param: str
+    count: int | None
+    sets_modalities: bool
+    asks_for_image: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DropParam:
+    reason: str
+
+
+def _candidate_count(value: object) -> int | None:
+    match value:
+        case int():
+            return value
+        case float() if value.is_integer():
+            return int(value)
+        case str() if value.isdecimal():
+            return int(value)
+        case _:
+            return None
+
+
+def gemini_image_output(
+    model: str, modalities_param: str, asks_for_image: bool, drop_params: bool, llm_provider: str
+) -> Literal["forward"] | DropParam | UnsupportedParamsError:
+    if not asks_for_image or gemini_output_support(model, llm_provider).outputs_images is not False:
         return "forward"
     if drops_unsupported_params(drop_params):
-        return "drop"
+        return DropParam("The model does not output images")
     return UnsupportedParamsError(
         message=(
-            f"n={n} with image output in modalities is not supported for {model}. Gemini returns one candidate "
-            "per request when modalities asks for image output, so send n=1 or separate requests, or set "
-            "drop_params to drop n."
+            f"{model} does not output images, so {modalities_param} cannot ask for image output. Remove image from "
+            f"{modalities_param}, or set drop_params to drop it."
         ),
         model=model,
         llm_provider=llm_provider,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _OneCandidate:
+    asked: str
+    reason: str
+    remedy: str
+
+
+def _one_candidate(request: CandidateRequest, support: GeminiOutputSupport) -> _OneCandidate | None:
+    param: Final = request.param
+    modalities_param: Final = request.modalities_param
+    sent: Final = f"{param}={request.count}"
+    if not support.several_candidates:
+        return _OneCandidate(
+            sent, "The model returns one candidate per request", f"send {param}=1 or separate requests"
+        )
+    if support.several_candidates_only_without_modalities and request.sets_modalities:
+        return _OneCandidate(
+            f"{sent} with {modalities_param} set",
+            f"The model returns several candidates only when {modalities_param} is left out",
+            f"leave {modalities_param} out, send {param}=1",
+        )
+    if request.asks_for_image:
+        return _OneCandidate(
+            f"{sent} with image output in {modalities_param}",
+            f"Gemini returns one candidate per request when {modalities_param} asks for image output",
+            f"send {param}=1 or separate requests",
+        )
+    return None
+
+
+def gemini_candidate_count(
+    model: str,
+    request: CandidateRequest,
+    drop_params: bool,
+    forwards_as_sent: bool,
+    llm_provider: str,
+) -> Literal["forward"] | DropParam | UnsupportedParamsError:
+    if request.count is None or request.count <= 1 or forwards_as_sent:
+        return "forward"
+    one: Final = _one_candidate(request, gemini_output_support(model, llm_provider))
+    if one is None:
+        return "forward"
+    if drops_unsupported_params(drop_params):
+        return DropParam(one.reason)
+    return UnsupportedParamsError(
+        message=(
+            f"{one.asked} is not supported for {model}. {one.reason}, so {one.remedy}, or set drop_params to drop "
+            f"{request.param}."
+        ),
+        model=model,
+        llm_provider=llm_provider,
+    )
+
+
+def chat_candidate_request(n: object, modalities: Sequence[object] | None) -> CandidateRequest:
+    return CandidateRequest(
+        param="n",
+        modalities_param="modalities",
+        count=_candidate_count(n),
+        sets_modalities=modalities is not None,
+        asks_for_image=modalities is not None and "image" in modalities,
+    )
+
+
+def _is_image_modality(value: object) -> bool:
+    return isinstance(value, str) and value.lower() == "image"
+
+
+def native_candidate_request(generation_config: Mapping[str, object]) -> CandidateRequest:
+    count_param: Final = next(
+        (key for key in ("candidateCount", "candidate_count") if key in generation_config), "candidateCount"
+    )
+    modalities: Final = native_response_modalities(generation_config)
+    return CandidateRequest(
+        param=count_param,
+        modalities_param="responseModalities",
+        count=_candidate_count(generation_config.get(count_param)),
+        sets_modalities=modalities is not None,
+        asks_for_image=modalities is not None and any(_is_image_modality(item) for item in modalities),
+    )
+
+
+def native_response_modalities(generation_config: Mapping[str, object]) -> tuple[object, ...] | None:
+    modalities: Final = next(
+        (generation_config[key] for key in ("responseModalities", "response_modalities") if key in generation_config),
+        None,
+    )
+    return _ITEMS.validate_python(modalities) if isinstance(modalities, list) else None
+
+
+def without_image_modality(modalities: Sequence[object]) -> tuple[object, ...]:
+    return tuple(item for item in modalities if not _is_image_modality(item))
 
 
 def normalize_gemini_speech_config(
@@ -2470,7 +2584,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         allow_parameters_json_schema: bool = True,
         *,
         allowed_openai_params: Sequence[str] = (),
-        allow_unsupported_n: bool = False,
+        forwards_unsupported_output: bool = False,
     ) -> dict:
         request_params: Final = tool_params_without_hosted_mcp(
             non_default_params,
@@ -2489,11 +2603,40 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         drops_logprobs: Final = self._drops_logprobs(model, drop_params, allowed_openai_params)
         typed_request_params: Final = _REQUEST_PARAMS.validate_python(request_params)
         candidate_params: Final = _CANDIDATE_COUNT_PARAMS.validate_python(typed_request_params)
-        candidate_count: Final = gemini_image_candidate_count(
-            model, candidate_params, drop_params, allowed_openai_params, self._route
+        requested_modalities: Final = candidate_params.get("modalities")
+        modalities: Final = (
+            _ITEMS.validate_python(requested_modalities) if isinstance(requested_modalities, list) else None
         )
-        if isinstance(candidate_count, UnsupportedParamsError) and not allow_unsupported_n:
+        image_output: Final = gemini_image_output(
+            model,
+            "modalities",
+            modalities is not None and "image" in modalities and "modalities" not in allowed_openai_params,
+            drop_params,
+            self._route,
+        )
+        if isinstance(image_output, UnsupportedParamsError) and not forwards_unsupported_output:
+            raise image_output
+        sent_modalities: Final = (
+            without_image_modality(modalities)
+            if modalities is not None and isinstance(image_output, DropParam)
+            else modalities
+        )
+        candidate_count: Final = gemini_candidate_count(
+            model,
+            chat_candidate_request(candidate_params.get("n"), sent_modalities),
+            drop_params,
+            "n" in allowed_openai_params,
+            self._route,
+        )
+        if isinstance(candidate_count, UnsupportedParamsError) and not forwards_unsupported_output:
             raise candidate_count
+        if isinstance(image_output, DropParam):
+            verbose_logger.warning("Dropping image from modalities for %s. %s", model, image_output.reason)
+        response_modalities: Final = (
+            None
+            if sent_modalities is None or (isinstance(image_output, DropParam) and not sent_modalities)
+            else self.map_response_modalities(sent_modalities)
+        )
         pins_fit: Final = self._schema_pins_fit(
             typed_request_params,
             model,
@@ -2527,13 +2670,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 param == "stream" and value is True
             ):  # sending stream = False, can cause it to get passed unchecked and raise issues
                 optional_params["stream"] = value
-            elif param == "n" and candidate_count == "drop":
-                verbose_logger.warning(
-                    "Dropping n=%s for %s because Gemini returns one candidate per request when modalities asks "
-                    "for image output",
-                    candidate_params.get("n"),
-                    model,
-                )
+            elif param == "n" and isinstance(candidate_count, DropParam):
+                verbose_logger.warning("Dropping n=%s for %s. %s", value, model, candidate_count.reason)
             elif param == "n":
                 optional_params["candidate_count"] = value
             elif param == "audio" and isinstance(value, dict):
@@ -2640,8 +2778,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     model=model,
                     custom_llm_provider=self._route,
                 )
-            elif param == "modalities" and isinstance(value, list):
-                response_modalities = self.map_response_modalities(value)
+            elif param == "modalities" and response_modalities is not None:
                 optional_params["responseModalities"] = response_modalities
             elif param == "web_search_options" and isinstance(value, dict):
                 _tools = self._map_web_search_options(value)

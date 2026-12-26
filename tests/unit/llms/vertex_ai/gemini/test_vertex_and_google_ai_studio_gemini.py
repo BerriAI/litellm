@@ -3061,34 +3061,176 @@ def test_drop_params_drops_n_above_one_with_image_modalities_and_warns_once(
     assert len([record for record in caplog.records if "n=2" in record.getMessage()]) == 1
 
 
+ONE_CANDIDATE_MODEL: Final = "gemini-litellm-test-one-candidate"
+IMAGE_OUTPUT_MODEL: Final = "gemini-litellm-test-image-output"
+TEXT_OUTPUT_MODEL: Final = "gemini-litellm-test-text-output"
+SEVERAL_CANDIDATES_MODEL: Final = "gemini-litellm-test-several-candidates"
+
+
+@pytest.fixture
+def candidate_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    for route, provider, config_key in (
+        ("gemini", "gemini", "gemini_provider_config"),
+        ("vertex_ai", "vertex_ai-language-models", "vertex_ai_provider_config"),
+    ):
+        rows: Mapping[str, Mapping[str, object]] = {
+            ONE_CANDIDATE_MODEL: {"mode": "chat", config_key: {"supports_multiple_candidates": False}},
+            IMAGE_OUTPUT_MODEL: {"mode": "image_generation", "supported_output_modalities": ["text", "image"]},
+            TEXT_OUTPUT_MODEL: {"mode": "chat", "supported_output_modalities": ["text"]},
+            SEVERAL_CANDIDATES_MODEL: {"mode": "chat", config_key: {"supports_multiple_candidates": True}},
+        }
+        for model, row in rows.items():
+            monkeypatch.setitem(litellm.model_cost, f"{route}/{model}", {"litellm_provider": provider, **row})
+
+
+@pytest.mark.usefixtures("candidate_rows")
 @pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
 @pytest.mark.parametrize(
-    ("n", "modalities", "drop_params", "allowed_openai_params", "candidate_count"),
+    ("model", "n", "modalities", "names"),
     [
-        pytest.param(2, ["image", "text"], True, None, None, id="drop_params_drops_n"),
-        pytest.param(2, ["image", "text"], False, ["n"], 2, id="allowed_openai_params_forwards_n"),
-        pytest.param(2, ["image", "text"], True, ["n"], 2, id="allowed_openai_params_wins_over_drop_params"),
-        pytest.param(2, None, False, None, 2, id="no_modalities"),
-        pytest.param(2, ["text"], False, None, 2, id="text_modalities"),
-        pytest.param(2, ["audio"], False, None, 2, id="audio_modalities"),
-        pytest.param(1, ["image", "text"], False, None, 1, id="one_image_candidate"),
+        pytest.param(ONE_CANDIDATE_MODEL, 2, None, "one candidate per request", id="one_candidate_model"),
+        pytest.param(ONE_CANDIDATE_MODEL, 2, ["audio"], "one candidate per request", id="one_candidate_audio"),
+        pytest.param(IMAGE_OUTPUT_MODEL, 2, ["text"], "only when modalities is left out", id="image_model_text"),
+        pytest.param(IMAGE_OUTPUT_MODEL, "2", ["image"], "only when modalities is left out", id="n_as_string"),
+        pytest.param(IMAGE_OUTPUT_MODEL, 2.0, ["image"], "only when modalities is left out", id="n_as_float"),
+        pytest.param(SEVERAL_CANDIDATES_MODEL, 2, ["text", "image"], "asks for image output", id="image_modality"),
     ],
 )
-def test_n_reaches_gemini_as_candidate_count_unless_it_asks_for_several_image_candidates(
+def test_n_above_one_the_model_cannot_return_answers_a_400_saying_how_to_fix_it(
+    custom_llm_provider: Literal["vertex_ai", "gemini"], model: str, n: object, modalities: list[str] | None, names: str
+) -> None:
+    from litellm.utils import get_optional_params
+
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        get_optional_params(model=model, custom_llm_provider=custom_llm_provider, n=n, modalities=modalities)
+
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.llm_provider == custom_llm_provider
+    assert "n=2 " in excinfo.value.message
+    assert names in excinfo.value.message
+    assert "set drop_params to drop n" in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize("n", [1, 2])
+def test_image_modalities_on_a_model_without_image_output_answers_a_400_naming_the_image_output(
+    custom_llm_provider: Literal["vertex_ai", "gemini"], n: int
+) -> None:
+    from litellm.utils import get_optional_params
+
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        get_optional_params(
+            model=TEXT_OUTPUT_MODEL, custom_llm_provider=custom_llm_provider, n=n, modalities=["text", "image"]
+        )
+
+    assert excinfo.value.status_code == 400
+    assert "does not output images" in excinfo.value.message
+    assert "n=" not in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize(
+    ("modalities", "response_modalities"),
+    [
+        pytest.param(["text", "image"], ["TEXT"], id="keeps_text"),
+        pytest.param(["image"], None, id="leaves_modalities_out"),
+    ],
+)
+def test_drop_params_drops_image_output_a_model_cannot_give_and_keeps_its_candidates(
     custom_llm_provider: Literal["vertex_ai", "gemini"],
+    modalities: list[str],
+    response_modalities: list[str] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.utils import get_optional_params
+
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        optional_params: Final = get_optional_params(
+            model=TEXT_OUTPUT_MODEL,
+            custom_llm_provider=custom_llm_provider,
+            n=2,
+            modalities=modalities,
+            drop_params=True,
+        )
+
+    assert optional_params.get("responseModalities") == response_modalities
+    assert optional_params["candidate_count"] == 2
+    assert len([record for record in caplog.records if "Dropping image" in record.getMessage()]) == 1
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_allowed_openai_params_forwards_image_modalities_as_sent() -> None:
+    from litellm.utils import get_optional_params
+
+    optional_params: Final = get_optional_params(
+        model=TEXT_OUTPUT_MODEL,
+        custom_llm_provider="vertex_ai",
+        modalities=["text", "image"],
+        allowed_openai_params=["modalities"],
+    )
+
+    assert optional_params["responseModalities"] == ["TEXT", "IMAGE"]
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize(
+    ("model", "modalities"),
+    [
+        pytest.param(ONE_CANDIDATE_MODEL, None, id="one_candidate_model"),
+        pytest.param(IMAGE_OUTPUT_MODEL, ["text"], id="image_model_with_modalities"),
+        pytest.param(SEVERAL_CANDIDATES_MODEL, ["image", "text"], id="image_modality"),
+    ],
+)
+def test_drop_params_drops_n_the_model_cannot_return_and_warns_once(
+    custom_llm_provider: Literal["vertex_ai", "gemini"],
+    model: str,
+    modalities: list[str] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.utils import get_optional_params
+
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        optional_params: Final = get_optional_params(
+            model=model, custom_llm_provider=custom_llm_provider, n=2, modalities=modalities, drop_params=True
+        )
+
+    assert "candidate_count" not in optional_params
+    assert len([record for record in caplog.records if "Dropping n=2" in record.getMessage()]) == 1
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize(
+    ("model", "n", "modalities", "drop_params", "allowed_openai_params", "candidate_count"),
+    [
+        pytest.param(IMAGE_OUTPUT_MODEL, 2, None, False, None, 2, id="image_model_without_modalities"),
+        pytest.param(SEVERAL_CANDIDATES_MODEL, 2, None, False, None, 2, id="several_candidates_model"),
+        pytest.param(SEVERAL_CANDIDATES_MODEL, 2, ["text"], False, None, 2, id="text_modalities"),
+        pytest.param(SEVERAL_CANDIDATES_MODEL, 2, ["audio"], False, None, 2, id="audio_modalities"),
+        pytest.param(TEXT_OUTPUT_MODEL, 2, ["text"], False, None, 2, id="text_model"),
+        pytest.param(ONE_CANDIDATE_MODEL, 1, None, False, None, 1, id="one_candidate"),
+        pytest.param(ONE_CANDIDATE_MODEL, 2, None, False, ["n"], 2, id="allowed_openai_params_forwards_n"),
+        pytest.param(ONE_CANDIDATE_MODEL, 2, None, True, ["n"], 2, id="allowed_openai_params_wins_over_drop_params"),
+        pytest.param(IMAGE_OUTPUT_MODEL, 1, ["image", "text"], False, None, 1, id="one_image_candidate"),
+    ],
+)
+def test_n_reaches_gemini_as_candidate_count_when_the_model_can_return_it(
+    custom_llm_provider: Literal["vertex_ai", "gemini"],
+    model: str,
     n: int,
     modalities: list[str] | None,
     drop_params: bool,
     allowed_openai_params: list[str] | None,
-    candidate_count: int | None,
-    monkeypatch: pytest.MonkeyPatch,
+    candidate_count: int,
 ) -> None:
     from litellm.utils import get_optional_params
 
-    monkeypatch.setattr(litellm, "drop_params", False)
-
     optional_params: Final = get_optional_params(
-        model=GEMINI_IMAGE_MODEL,
+        model=model,
         custom_llm_provider=custom_llm_provider,
         n=n,
         modalities=modalities,
@@ -3099,53 +3241,35 @@ def test_n_reaches_gemini_as_candidate_count_unless_it_asks_for_several_image_ca
     assert optional_params.get("candidate_count") == candidate_count
 
 
-@pytest.mark.respx(assert_all_called=False)
-def test_completion_with_n_above_one_and_image_modalities_answers_a_400_before_calling_gemini(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    respx_mock.route().mock(return_value=httpx.Response(200, json=GEMINI_IMAGE_RESPONSE))
-
-    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
-        completion(
-            model=f"gemini/{GEMINI_IMAGE_MODEL}",
-            messages=[{"role": "user", "content": "Draw a red square"}],
-            modalities=["image", "text"],
-            n=2,
-            api_key="test-api-key",
-            client=HTTPHandler(),
-        )
-
-    assert excinfo.value.status_code == 400
-    assert "n=2" in excinfo.value.message
-    assert not respx_mock.calls
-
-
+@pytest.mark.usefixtures("candidate_rows")
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
-    ("modalities", "drop_params", "generation_config"),
+    ("model", "modalities", "drop_params", "generation_config"),
     [
-        pytest.param(["image", "text"], True, {"responseModalities": ["IMAGE", "TEXT"]}, id="drop_params_drops_n"),
-        pytest.param(None, False, {"candidate_count": 2}, id="no_modalities_keeps_n"),
+        pytest.param(
+            IMAGE_OUTPUT_MODEL,
+            ["image", "text"],
+            True,
+            {"responseModalities": ["IMAGE", "TEXT"]},
+            id="drop_params_drops_n",
+        ),
+        pytest.param(ONE_CANDIDATE_MODEL, None, True, None, id="drop_params_drops_n_on_a_one_candidate_model"),
+        pytest.param(IMAGE_OUTPUT_MODEL, None, False, {"candidate_count": 2}, id="no_modalities_keeps_n"),
     ],
 )
-def test_completion_sends_n_above_one_to_gemini_only_without_image_modalities(
+def test_completion_sends_n_above_one_to_gemini_only_when_the_model_can_return_it(
+    model: str,
     modalities: list[str] | None,
     drop_params: bool,
-    generation_config: dict[str, object],
+    generation_config: dict[str, object] | None,
     respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
     route: Final = respx_mock.post(
-        url__regex=(
-            rf"https://generativelanguage\.googleapis\.com/v1\w+/models/{re.escape(GEMINI_IMAGE_MODEL)}"
-            r":generateContent"
-        )
+        url__regex=rf"https://generativelanguage\.googleapis\.com/v1\w+/models/{re.escape(model)}:generateContent"
     ).mock(return_value=httpx.Response(200, json=GEMINI_IMAGE_RESPONSE))
 
     response: Final = completion(
-        model=f"gemini/{GEMINI_IMAGE_MODEL}",
+        model=f"gemini/{model}",
         messages=[{"role": "user", "content": "Draw a red square"}],
         modalities=modalities,
         n=2,
@@ -3154,8 +3278,29 @@ def test_completion_sends_n_above_one_to_gemini_only_without_image_modalities(
         client=HTTPHandler(),
     )
 
-    assert json.loads(route.calls.last.request.content)["generationConfig"] == generation_config
+    assert json.loads(route.calls.last.request.content).get("generationConfig") == generation_config
     assert response.choices[0].message.images[0]["image_url"]["url"] == "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.respx(assert_all_called=False)
+def test_completion_with_n_above_one_on_a_one_candidate_model_answers_a_400_before_calling_gemini(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.route().mock(return_value=httpx.Response(200, json=GEMINI_IMAGE_RESPONSE))
+
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        completion(
+            model=f"gemini/{ONE_CANDIDATE_MODEL}",
+            messages=[{"role": "user", "content": "Say hello"}],
+            n=2,
+            api_key="test-api-key",
+            client=HTTPHandler(),
+        )
+
+    assert excinfo.value.status_code == 400
+    assert "one candidate per request" in excinfo.value.message
+    assert not respx_mock.calls
 
 
 def _gemini_tts_audio_event(audio_base64: str) -> dict[str, object]:

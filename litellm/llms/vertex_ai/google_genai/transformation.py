@@ -61,6 +61,8 @@ class VertexAIGoogleGenAIConfig(GoogleGenAIConfig):
         self,
         generate_content_config_dict: Mapping[str, object],
         model: str,
+        *,
+        drop_params: bool = False,
     ) -> dict[str, object]:
         """
         Map Google GenAI parameters to provider-specific format.
@@ -75,7 +77,7 @@ class VertexAIGoogleGenAIConfig(GoogleGenAIConfig):
 
         _generate_content_config_dict: Final[dict[str, object]] = {}
 
-        for param, value in generate_content_config_dict.items():
+        for param, value in self.with_supported_output(generate_content_config_dict, model, drop_params).items():
             camel_case_key = self._camel_to_snake(param)
             _generate_content_config_dict[camel_case_key] = value
         return _generate_content_config_dict
