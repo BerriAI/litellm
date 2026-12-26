@@ -1150,7 +1150,9 @@ class TestThinkingOffOnXai:
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("model", ["xai/grok-4.7", "xai/grok-4.7-latest", "xai/grok-4.5"])
+    @pytest.mark.parametrize(
+        "model", ["xai/grok-4.7", "xai/grok-4.7-latest", "xai/grok-latest", "xai/grok-build-latest", "xai/grok-4.5"]
+    )
     @pytest.mark.parametrize("drop_params", [False, True], ids=["no-drop_params", "drop_params"])
     async def test_disabled_sends_the_lowest_level_the_model_accepts(
         self, respx_mock: respx.MockRouter, local_model_cost_map: None, model: str, drop_params: bool
@@ -1168,14 +1170,16 @@ class TestThinkingOffOnXai:
         assert sent["reasoning_effort"] == "low"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("model", ["xai/grok-4.3", "xai/grok-latest", "xai/grok-code-fast-1"])
-    async def test_disabled_sends_none_to_a_grok_older_than_4_5_or_an_unversioned_name(
-        self, respx_mock: respx.MockRouter, local_model_cost_map: None, model: str
+    @pytest.mark.parametrize(
+        "model, model_info", [("xai/grok-4.3", {}), ("xai/grok-4-latest", {"supports_reasoning": True})]
+    )
+    async def test_disabled_sends_none_to_a_grok_older_than_4_5(
+        self, respx_mock: respx.MockRouter, local_model_cost_map: None, model: str, model_info: dict[str, object]
     ) -> None:
         sent: Final = await _body_sent_upstream(
             respx_mock,
             {"model": model, "api_key": "fake-key"},
-            {},
+            model_info,
             _XAI_CHAT_COMPLETIONS,
             _CHAT_COMPLETION,
             thinking={"type": "disabled"},

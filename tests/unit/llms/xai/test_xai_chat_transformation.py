@@ -635,8 +635,6 @@ def test_xai_tools_are_rewritten_without_touching_the_callers_tool() -> None:
         ("grok-4.7", "xhigh", True, True),
         ("grok-4.7", {"summary": "auto"}, True, True),
         ("grok-4.3", "none", True, True),
-        ("grok-code-fast-1", "none", True, True),
-        ("grok-5", "none", True, False),
     ],
 )
 def test_drop_params_drops_only_a_reasoning_effort_xai_refuses(

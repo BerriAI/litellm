@@ -7,7 +7,7 @@ import respx
 from pydantic import ValidationError
 
 import litellm
-from litellm.llms.xai.common_utils import XAIModelInfo
+from litellm.llms.xai.common_utils import XAIModelInfo, xai_takes_reasoning_effort_none
 
 MODELS_URL = "https://api.x.ai/v1/models"
 MANY_MODELS = [{"id": f"grok-{index}"} for index in range(500)]
@@ -133,3 +133,37 @@ def test_get_valid_models_lists_xai_models_and_falls_back_to_empty_on_a_malforme
         models = litellm.get_valid_models(check_provider_endpoint=True, custom_llm_provider="xai", api_key=api_key)
 
     assert models == expected
+
+
+@pytest.mark.parametrize(
+    "model, takes_none",
+    [
+        ("grok-4.3", True),
+        ("xai/grok-4.3-latest", True),
+        ("grok-4-latest", True),
+        ("grok-3-mini", True),
+        ("grok-4.5", False),
+        ("xai/grok-4.7", False),
+        ("grok-4.20-0309-reasoning", False),
+        ("grok-5", False),
+        ("grok-latest", False),
+        ("grok-build-latest", False),
+    ],
+)
+def test_grok_4_5_and_later_and_unversioned_names_refuse_reasoning_effort_none(model: str, takes_none: bool) -> None:
+    assert xai_takes_reasoning_effort_none(model) is takes_none
+
+
+@pytest.mark.parametrize(
+    "model, deployment_model_info, takes_none",
+    [
+        ("grok-4.7", {"supports_none_reasoning_effort": True}, True),
+        ("grok-4.7", {"reasoning_effort_levels": ["none", "low"]}, True),
+        ("grok-4.3", {"supports_none_reasoning_effort": False}, False),
+        ("grok-4.3", {"reasoning_effort_levels": ["low", "high"]}, False),
+    ],
+)
+def test_a_deployments_own_declaration_beats_the_version(
+    model: str, deployment_model_info: dict[str, object], takes_none: bool
+) -> None:
+    assert xai_takes_reasoning_effort_none(model, deployment_model_info) is takes_none
