@@ -345,6 +345,7 @@ _JSON_NUMBER: Final = re.compile(r"-?[0-9]*(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?")
 _JSON_LITERALS: Final = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
 _JSON_ESCAPE: Final = re.compile(r'\\(?:u(?P<code>[0-9a-fA-F]{4})|(?P<char>["\\/bfnrt]))')
 _JSON_ESCAPED_CHARS: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"})
+_WHITESPACE_ESCAPE: Final = re.compile(r"\\[ntr]")
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
 
 
@@ -668,6 +669,10 @@ def _analyze_items(
     return analyze_results
 
 
+def _detection_key(item: PresidioAnalyzeResponseItem) -> tuple[object, ...]:
+    return (item.get("entity_type"), item.get("start"), item.get("end"), item.get("score"))
+
+
 def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> tuple[_Detection, ...]:
     """
     Collapse each run of overlapping detections into one detection covering the whole run.
@@ -920,6 +925,12 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         are remapped onto the original text. Presidio analyzer deployments
         commonly cap the /analyze request body size (e.g. at 1 MB), and analyzer
         latency grows with payload size.
+
+        Presidio skips a phone number that follows a letter, so it misses one
+        right after a literal ``\\n``, ``\\t`` or ``\\r`` escape. A text holding
+        such an escape is also analyzed with each one as two spaces, and the
+        detections of both readings are returned together, so a value is masked
+        as widely as either reading found it.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -936,16 +947,30 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 presidio_config=presidio_config,
                 request_data=request_data,
             )
+        # Skip empty or whitespace-only text to avoid Presidio errors
+        # Common in tool/function calling where assistant content is empty
+        if not text or len(text.strip()) == 0:
+            verbose_proxy_logger.debug("Skipping Presidio analysis for empty/whitespace-only text")
+            return []
+
+        if self.mock_redacted_text is not None:
+            return self.mock_redacted_text
+
+        spaced: Final = _WHITESPACE_ESCAPE.sub("  ", text)
+        if spaced == text or not spaced.strip():
+            return await self._analyze_text_once(text, presidio_config, request_data)
+        found: Final = await self._analyze_text_once(text, presidio_config, request_data)
+        found_as_spaced: Final = await self._analyze_text_once(spaced, presidio_config, request_data)
+        already_found: Final = frozenset(map(_detection_key, found))
+        return [*found, *(item for item in found_as_spaced if _detection_key(item) not in already_found)]
+
+    async def _analyze_text_once(
+        self,
+        text: str,
+        presidio_config: PresidioPerRequestConfig | None,
+        request_data: dict[str, object],  # mutable-ok: shared per-request state dict, matching analyze_text's parameter
+    ) -> list[PresidioAnalyzeResponseItem]:  # mutable-ok: analyze_text's declared return type requires list
         try:
-            # Skip empty or whitespace-only text to avoid Presidio errors
-            # Common in tool/function calling where assistant content is empty
-            if not text or len(text.strip()) == 0:
-                verbose_proxy_logger.debug("Skipping Presidio analysis for empty/whitespace-only text")
-                return []
-
-            if self.mock_redacted_text is not None:
-                return self.mock_redacted_text
-
             # Use shared session to prevent memory leak (issue #14540)
             async with self._get_session_iterator() as session:
                 # Make the request to /analyze

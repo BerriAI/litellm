@@ -12,7 +12,7 @@ import tracemalloc
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from itertools import chain
+from itertools import accumulate, chain, pairwise
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
@@ -2701,9 +2701,10 @@ def _block_stop_sse(index: int) -> bytes:
     return _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": index})
 
 
-def _regex_presidio_app(entity_type: PiiEntityType, pattern: re.Pattern[str]) -> web.Application:
+def _regex_presidio_app(entity_type: PiiEntityType, *patterns: re.Pattern[str]) -> web.Application:
     async def analyze(request: web.Request) -> web.Response:
         text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
+        matches: Final = chain.from_iterable(pattern.finditer(text) for pattern in patterns)
         return web.json_response(
             [
                 PresidioAnalyzeResponseItem(
@@ -2713,15 +2714,20 @@ def _regex_presidio_app(entity_type: PiiEntityType, pattern: re.Pattern[str]) ->
                     score=0.75,
                     analysis_explanation=None,
                 )
-                for match in pattern.finditer(text)
+                for match in matches
             ]
         )
 
     async def anonymize(request: web.Request) -> web.Response:
         body: Final = _ANONYMIZE_REQUEST.validate_json(await request.read())
         spans: Final = sorted((item["start"], item["end"]) for item in body.get("analyzer_results", ()))
-        starts: Final = (start for start, _ in (*spans, (None, None)))
-        ends: Final = (0, *(end for _, end in spans))
+        run_ends: Final = tuple(accumulate((end for _, end in spans), max))
+        run_firsts: Final = (0, *(index for index in range(1, len(spans)) if spans[index][0] >= run_ends[index - 1]))
+        runs: Final = tuple(
+            (spans[first][0], run_ends[last - 1]) for first, last in pairwise((*run_firsts, len(spans))) if first < last
+        )
+        starts: Final = (start for start, _ in (*runs, (None, None)))
+        ends: Final = (0, *(end for _, end in runs))
         kept: Final = (body["text"][end:start] for end, start in zip(ends, starts, strict=True))
         return web.json_response(_PresidioAnonymizeReply(text=f"<{entity_type.value}>".join(kept), items=()))
 
@@ -3853,6 +3859,97 @@ async def test_pii_after_a_line_break_in_a_tool_call_is_blocked(endpoint: str):
     ) as guardrail:
         with pytest.raises(BlockedPiiEntityError):
             await _TOOL_INPUTS[endpoint](guardrail, {"content": f"Contact\n{_PHONE}"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _TOOL_INPUTS)
+@pytest.mark.parametrize("escape", ["\\n", "\\t", "\\r", "\\r\\n"])
+async def test_a_phone_right_after_a_literal_escape_in_a_tool_call_is_masked(endpoint: str, escape: str):
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PHONE_NUMBER, _WHOLE_WORD_PHONE_PATTERN, PiiAction.MASK
+    ) as guardrail:
+        sent: Final = await _TOOL_INPUTS[endpoint](
+            guardrail, {"command": f"printf 'Phone:{escape}{_PHONE}{escape}' > contact.txt"}
+        )
+
+    assert sent == {"command": f"printf 'Phone:{escape}<PHONE_NUMBER>{escape}' > contact.txt"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _TOOL_INPUTS)
+async def test_a_phone_right_after_a_literal_escape_in_a_tool_call_is_blocked(endpoint: str):
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PHONE_NUMBER, _WHOLE_WORD_PHONE_PATTERN, PiiAction.BLOCK
+    ) as guardrail:
+        with pytest.raises(BlockedPiiEntityError):
+            await _TOOL_INPUTS[endpoint](guardrail, {"body": f'{{"note": "Phone:\\n{_PHONE}"}}'})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("output_parse_pii", "token"), [(False, "<PHONE_NUMBER>"), (True, "<PHONE_NUMBER_1>")])
+async def test_a_prompt_with_a_phone_right_after_a_literal_escape_is_masked(output_parse_pii: bool, token: str):
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PHONE_NUMBER, _WHOLE_WORD_PHONE_PATTERN, PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text=f"Save this: Phone:\\n{_PHONE}\\n",
+            output_parse_pii=output_parse_pii,
+            presidio_config=None,
+            request_data={},
+        )
+
+    assert masked == f"Save this: Phone:\\n{token}\\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("output_parse_pii", "token"), [(False, "<EMAIL_ADDRESS>"), (True, "<EMAIL_ADDRESS_1>")])
+async def test_a_value_both_readings_find_is_masked_whole_when_it_starts_with_an_escape_letter(
+    output_parse_pii: bool, token: str
+):
+    async with _guardrail_over_regex_presidio(PiiEntityType.EMAIL_ADDRESS, _EMAIL_PATTERN, PiiAction.MASK) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text="Login: CORP\\tom.jones@example.com",
+            output_parse_pii=output_parse_pii,
+            presidio_config=None,
+            request_data={},
+        )
+
+    assert masked == f"Login: CORP\\{token}"
+
+
+@pytest.mark.asyncio
+async def test_a_value_both_readings_find_is_reported_once():
+    async with _guardrail_over_regex_presidio(PiiEntityType.EMAIL_ADDRESS, _EMAIL_PATTERN, PiiAction.MASK) as guardrail:
+        found: Final = await guardrail.analyze_text(
+            text="To: jane@example.com\\n", presidio_config=None, request_data={}
+        )
+
+    assert [(item.get("start"), item.get("end")) for item in found] == [(4, 20)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_parse_pii", [False, True])
+async def test_partly_overlapping_names_in_a_text_with_a_literal_escape_are_both_masked(output_parse_pii: bool):
+    async with TestServer(
+        _regex_presidio_app(PiiEntityType.PERSON, re.compile("Jane Doe"), re.compile("Doe Smithers"))
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK},
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="Name: Jane Doe Smithers\\n",
+                output_parse_pii=output_parse_pii,
+                presidio_config=None,
+                request_data={},
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert "Jane" not in masked
+    assert "Smithers" not in masked
 
 
 _TOOL_INPUTS_STRICT_JSON_READERS_REFUSE: Final = {
