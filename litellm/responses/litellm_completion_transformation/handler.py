@@ -133,6 +133,10 @@ def _replays_a_claude_code_step(completion_kwargs: Mapping[str, object]) -> bool
     return any(is_claude_code_execution_use(call.id, call.function.name or "") for call in server_calls)
 
 
+def _changes_the_request(completion_kwargs: Mapping[str, object], resent: Mapping[str, object]) -> bool:
+    return resent.get("messages") != completion_kwargs.get("messages")
+
+
 def _recorded_resend_without_code_steps(
     completion_kwargs: Mapping[str, object], error: Exception, resent: Mapping[str, object]
 ) -> AbstractContextManager[None]:
@@ -164,13 +168,15 @@ def _completion_resent_without_code_steps(
 ) -> ModelResponse | litellm.CustomStreamWrapper:
     if without_code_steps is None or not _replays_a_claude_code_step(completion_kwargs):
         return _sync_chat_result(litellm.completion(**completion_kwargs))
+    resent: Final = {**completion_kwargs, **with_computer_calls_as_declared(without_code_steps())}
+    if not _changes_the_request(completion_kwargs, resent):
+        return _sync_chat_result(litellm.completion(**completion_kwargs))
     try:
         with resent_on(_rejects_a_thinking_signature):
             return _sync_chat_result(litellm.completion(**completion_kwargs))
     except litellm.BadRequestError as error:
         if not _rejects_a_thinking_signature(error):
             raise
-        resent: Final = {**completion_kwargs, **with_computer_calls_as_declared(without_code_steps())}
         with _recorded_resend_without_code_steps(completion_kwargs, error, resent):
             return _sync_chat_result(litellm.completion(**resent))
 
@@ -187,13 +193,15 @@ async def _acompletion_resent_without_code_steps(
 ) -> ModelResponse | litellm.CustomStreamWrapper:
     if kwargs_without_code_steps is None or not _replays_a_claude_code_step(completion_kwargs):
         return await litellm.acompletion(**completion_kwargs)
+    resent: Final = await kwargs_without_code_steps()
+    if not _changes_the_request(completion_kwargs, resent):
+        return await litellm.acompletion(**completion_kwargs)
     try:
         with resent_on(_rejects_a_thinking_signature):
             return await litellm.acompletion(**completion_kwargs)
     except litellm.BadRequestError as error:
         if not _rejects_a_thinking_signature(error):
             raise
-        resent: Final = await kwargs_without_code_steps()
         with _recorded_resend_without_code_steps(completion_kwargs, error, resent):
             return await litellm.acompletion(**resent)
 

@@ -4912,6 +4912,54 @@ class _FailureLog(CustomLogger):
         self.failures = (*self.failures, str(kwargs.get("exception")))
 
 
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_whose_resend_would_match_it_answers_a_thinking_signature_400_after_one_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored_turn: Final = _stored_claude_turn(
+        respx_mock,
+        [_CODE_INTERPRETER],
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Running it. "},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+        ),
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "messages.1.content.4: Invalid `signature` in `thinking` block",
+                },
+            },
+        )
+    )
+    calls_before: Final = route.call_count
+    failure_log: Final = _FailureLog()
+    monkeypatch.setattr(litellm, "callbacks", [failure_log])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        with pytest.raises(litellm.BadRequestError):
+            await litellm.aresponses(
+                model=_MODEL,
+                previous_response_id="chatcmpl-search-turn",
+                input=[{"role": "user", "content": "Finish in two sentences."}],
+                tools=[_CODE_INTERPRETER],
+                reasoning={"effort": "high"},
+                api_key="mock_api_key",
+            )
+
+    sent: Final = [json.loads(call.request.content)["messages"] for call in route.calls[calls_before:]]
+    assert [_server_tool_use_count(messages) for messages in sent] == [1], "an identical resend cannot change the 400"
+    assert len(failure_log.failures) == 1
+
+
 def test_a_client_field_named_like_the_bridges_own_argument_reaches_claude_without_a_500(
     respx_mock: respx.MockRouter,
 ) -> None:
