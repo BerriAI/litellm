@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+from mcp.types import Icon, ToolAnnotations
 from mcp.types import Tool as MCPTool
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -40,6 +41,10 @@ if TYPE_CHECKING:
 class _ServedCatalogEntry(TypedDict, total=False):
     description: ReadOnly[str | None]
     input_schema: ReadOnly[Mapping[str, object]]
+    title: ReadOnly[str | None]
+    annotations: ReadOnly[ToolAnnotations | None]
+    output_schema: ReadOnly[Mapping[str, object] | None]
+    icons: ReadOnly[list[Icon] | None]
 
 
 class _ScanRequest(TypedDict):
@@ -153,16 +158,48 @@ def pin_tool_catalog(
     return served, drift
 
 
+_DEFINITION_FIELDS: Final = frozenset({"title", "annotations", "output_schema", "icons"})
+
+
+def pinned_tool_from(tool: MCPTool) -> PinnedMCPTool:
+    return PinnedMCPTool(
+        description=tool.description or "",
+        input_schema=tool.input_schema,
+        title=tool.title,
+        annotations=tool.annotations.model_dump(by_alias=True, exclude_none=True) if tool.annotations else None,
+        output_schema=tool.output_schema,
+        icons=[icon.model_dump(by_alias=True, exclude_none=True) for icon in tool.icons] if tool.icons else None,
+    )
+
+
+def _pinned_definition_fields(pinned: PinnedMCPTool) -> frozenset[str]:
+    return _DEFINITION_FIELDS & pinned.model_fields_set
+
+
 def _drifted(tool: MCPTool, pinned: PinnedMCPTool) -> bool:
-    return (tool.description or "") != pinned.description or tool.input_schema != pinned.input_schema
+    compared: Final = {"description", "input_schema"} | _pinned_definition_fields(pinned)
+    return pinned_tool_from(tool).model_dump(include=compared) != pinned.model_dump(include=compared)
 
 
 def _pinned_tool(tool: MCPTool, pinned: PinnedMCPTool) -> MCPTool:
+    pinned_fields: Final = _pinned_definition_fields(pinned)
     entry: Final[_ServedCatalogEntry] = {
         "description": pinned.description or None,
         "input_schema": pinned.input_schema,
+        "title": pinned.title if "title" in pinned_fields else tool.title,
+        "annotations": _served_annotations(pinned) if "annotations" in pinned_fields else tool.annotations,
+        "output_schema": pinned.output_schema if "output_schema" in pinned_fields else tool.output_schema,
+        "icons": _served_icons(pinned) if "icons" in pinned_fields else tool.icons,
     }
     return _with_served_entry(tool, entry)
+
+
+def _served_annotations(pinned: PinnedMCPTool) -> ToolAnnotations | None:
+    return ToolAnnotations.model_validate(pinned.annotations) if pinned.annotations else None
+
+
+def _served_icons(pinned: PinnedMCPTool) -> list[Icon] | None:
+    return [Icon.model_validate(icon) for icon in pinned.icons] if pinned.icons else None
 
 
 _LOCAL_REGISTRY_CALL_EVENTS: Final = MCP_TOOL_CALL_EVENTS - {GuardrailEventHooks.during_mcp_call}

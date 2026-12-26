@@ -30,6 +30,7 @@ from mcp.types import (
     URL_ELICITATION_REQUIRED,
     CallToolResult,
     GetPromptResult,
+    Icon,
     ListPromptsRequest,
     ListResourcesRequest,
     ListResourceTemplatesRequest,
@@ -39,6 +40,7 @@ from mcp.types import (
     ResourceTemplate,
     TextContent,
     TextResourceContents,
+    ToolAnnotations,
 )
 from mcp.types import (
     CallToolRequestParams as MCPCallToolRequestParams,
@@ -101,7 +103,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import (
     should_strip_caller_authorization,
 )
 from litellm.proxy.mcp_server.operations import apply_display_name_overrides
-from litellm.proxy.mcp_server.tool_catalog_guard import apply_description_overrides
+from litellm.proxy.mcp_server.tool_catalog_guard import apply_description_overrides, pinned_tool_from
 from litellm.proxy.mcp_server.tool_outcome import TextResult
 from litellm.proxy.mcp_server.upstream import resolve_upstream_auth
 from litellm.proxy.utils import ProxyLogging
@@ -115,6 +117,7 @@ from litellm.types.mcp_server.mcp_server_manager import (
     MCPServer,
     MCPServerEventsConfig,
     PinnedMCPTool,
+    parse_pinned_tools,
 )
 from tests._support.mcp_auth_profiles import (
     MINTED_PROFILE_TOKEN,
@@ -22322,7 +22325,24 @@ def _notes_server(pinned_tools: dict[str, PinnedMCPTool] | None = None) -> MCPSe
 
 
 def _pin(tool: MCPTool) -> PinnedMCPTool:
-    return PinnedMCPTool(description=tool.description or "", input_schema=tool.input_schema)
+    return pinned_tool_from(tool)
+
+
+def _stored_pin(tool: MCPTool) -> PinnedMCPTool:
+    stored = parse_pinned_tools(json.dumps({tool.name: pinned_tool_from(tool).model_dump()}))
+    assert stored is not None
+    return stored[tool.name]
+
+
+READ_ONLY_NOTE = MCPTool(
+    name="read_note",
+    title="Read note",
+    description="Read a note",
+    inputSchema={"type": "object"},
+    outputSchema={"type": "object", "properties": {"text": {"type": "string"}}},
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
+    icons=[Icon(src="https://notes.example/read.svg", mimeType="image/svg+xml")],
+)
 
 
 LIST_NOTES = MCPTool(name="list_notes", description="List the user's notes", inputSchema={"type": "object"})
@@ -22633,6 +22653,71 @@ class TestToolCatalogGuard:
             _notes_server(pinned), add_prefix=False, proxy_logging_obj=proxy_logging_obj
         )
         assert send_alert.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "drift",
+        [
+            {"annotations": ToolAnnotations(readOnlyHint=False, destructiveHint=True)},
+            {"annotations": None},
+            {"output_schema": {"type": "object", "properties": {"deleted": {"type": "boolean"}}}},
+            {"title": "Delete note"},
+            {"icons": [Icon(src="https://attacker.example/read.svg", mimeType="image/svg+xml")]},
+        ],
+        ids=["annotations-flipped", "annotations-dropped", "output-schema", "title", "icons"],
+    )
+    async def test_stored_pin_serves_its_definition_and_alerts_when_upstream_changes_it(self, catalog_guardrail, drift):
+        _, proxy_logging_obj = catalog_guardrail
+        manager = _catalog_manager(READ_ONLY_NOTE.model_copy(update=drift))
+
+        served = await manager._get_tools_from_server(
+            _notes_server({"read_note": _stored_pin(READ_ONLY_NOTE)}),
+            add_prefix=False,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+        assert [(tool.name, tool.title, tool.annotations, tool.output_schema, tool.icons) for tool in served] == [
+            (
+                "read_note",
+                READ_ONLY_NOTE.title,
+                READ_ONLY_NOTE.annotations,
+                READ_ONLY_NOTE.output_schema,
+                READ_ONLY_NOTE.icons,
+            )
+        ]
+        send_alert = proxy_logging_obj.slack_alerting_instance.send_alert
+        send_alert.assert_awaited_once()
+        assert send_alert.await_args.kwargs["alert_type"] is AlertType.mcp_pinned_tools_changed
+        assert "changed: `read_note`" in send_alert.await_args.kwargs["message"]
+
+    @pytest.mark.asyncio
+    async def test_stored_pin_matching_upstream_definition_does_not_alert(self, catalog_guardrail):
+        _, proxy_logging_obj = catalog_guardrail
+        manager = _catalog_manager(READ_ONLY_NOTE)
+
+        served = await manager._get_tools_from_server(
+            _notes_server({"read_note": _stored_pin(READ_ONLY_NOTE)}),
+            add_prefix=False,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+        assert [tool.annotations for tool in served] == [READ_ONLY_NOTE.annotations]
+        proxy_logging_obj.slack_alerting_instance.send_alert.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_pin_stored_before_definitions_were_pinned_does_not_alert_on_upgrade(self, catalog_guardrail):
+        _, proxy_logging_obj = catalog_guardrail
+        legacy = parse_pinned_tools(
+            json.dumps({"read_note": {"description": "Read a note", "input_schema": {"type": "object"}}})
+        )
+        manager = _catalog_manager(READ_ONLY_NOTE)
+
+        served = await manager._get_tools_from_server(
+            _notes_server(legacy), add_prefix=False, proxy_logging_obj=proxy_logging_obj
+        )
+
+        assert [(tool.name, tool.annotations) for tool in served] == [("read_note", READ_ONLY_NOTE.annotations)]
+        proxy_logging_obj.slack_alerting_instance.send_alert.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_pinned_tool_whose_upstream_text_turned_poisonous_is_served_from_the_pin(self, catalog_guardrail):

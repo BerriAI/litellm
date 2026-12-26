@@ -189,12 +189,20 @@ class MCPServerEventsConfig(LiteLLMBaseModel):
 
 
 class PinnedMCPTool(LiteLLMBaseModel):
-    """One tool of an admin-pinned catalog: the description and input schema tools/list keeps serving."""
+    """One tool of an admin-pinned catalog: the definition tools/list keeps serving.
+
+    A pin stored before title, annotations, output_schema, and icons were pinned leaves them out of ``model_fields_set``,
+    and those fields are then neither compared nor served until an admin re-pins the server.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     description: str = ""
     input_schema: dict[str, object] = Field(default_factory=dict)
+    title: str | None = None
+    annotations: dict[str, object] | None = None
+    output_schema: dict[str, object] | None = None
+    icons: list[dict[str, object]] | None = None
 
 
 _PINNED_TOOLS: Final[TypeAdapter[dict[str, PinnedMCPTool] | None]] = TypeAdapter(dict[str, PinnedMCPTool] | None)

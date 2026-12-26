@@ -292,6 +292,7 @@ if MCP_AVAILABLE:
     )
     from litellm.proxy.mcp_server.tool_catalog_guard import (
         apply_description_overrides,
+        pinned_tool_from,
         scan_tool_descriptions,
     )
     from litellm.types.mcp_server.mcp_server_manager import PinnedMCPTool
@@ -982,11 +983,7 @@ if MCP_AVAILABLE:
             raw_headers,
         )
         pinnable: Final = frozenset(tool.name for tool in scan.served)
-        return {
-            tool.name: PinnedMCPTool(description=tool.description or "", input_schema=tool.input_schema)
-            for tool in upstream
-            if tool.name in pinnable
-        }
+        return {tool.name: pinned_tool_from(tool) for tool in upstream if tool.name in pinnable}
 
     async def _list_tools_for_single_server(
         server_id: str,
