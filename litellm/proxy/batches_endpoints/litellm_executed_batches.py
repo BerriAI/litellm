@@ -18,9 +18,15 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
-from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, LITELLM_EXECUTED_BATCH_CONCURRENCY
+from litellm.constants import (
+    EXACT_CACHE_PARTITION_METADATA_KEY,
+    LITELLM_EXECUTED_BATCH_CONCURRENCY,
+    LITELLM_TRACE_CONTROL_METADATA_FIELDS,
+    LOGGING_INTEGRATION_ID_METADATA_KEYS,
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
+)
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -28,7 +34,12 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.litellm_pre_call_utils import (
+    LiteLLMProxyRequestSetup,
+    metadata_variable_name_for_route,
+    normalized_metadata_object,
+)
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
@@ -50,6 +61,11 @@ BatchStatus: TypeAlias = Literal[
 TERMINAL_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled", "expired"})
 _STOP_STATUSES: Final[frozenset[str]] = TERMINAL_BATCH_STATUSES | frozenset({"cancelling"})
 _BATCH_ENDPOINT_ADAPTER: Final[TypeAdapter[BatchEndpoint]] = TypeAdapter(BatchEndpoint)
+_ROW_LITELLM_METADATA_FIELDS: Final = (
+    LITELLM_TRACE_CONTROL_METADATA_FIELDS
+    | LOGGING_INTEGRATION_ID_METADATA_KEYS
+    | frozenset({"generation_name", "spend_logs_metadata"})
+)
 _CANCEL_POLL_SECONDS: Final = 1.0
 _HEARTBEAT_SECONDS: Final = 30.0
 _STALE_AFTER_SECONDS: Final = 180.0
@@ -80,8 +96,8 @@ _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 class _ErrorDetail(TypedDict):
     message: ReadOnly[str]
     type: ReadOnly[str]
-    param: ReadOnly[None]
-    code: ReadOnly[None]
+    param: ReadOnly[str | None]
+    code: ReadOnly[str | None]
 
 
 class _ErrorBody(TypedDict):
@@ -120,6 +136,42 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     if claimed is None:
         return body
     return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+
+
+def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:
+    return {} if value is None else normalized_metadata_object(slot, value)
+
+
+def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
+    tags: Final = as_object_list(fields.get("tags")) or ()
+    return tuple(tag for tag in tags if isinstance(tag, str) and not is_system_tag(tag))
+
+
+def _provider_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    if body.get("metadata") is None:
+        return {}
+    return {"metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+
+
+def _requester_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    if body.get("metadata") is None:
+        return {}
+    return {"requester_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+
+
+def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    kept: Final = {key: value for key, value in caller.items() if key in _ROW_LITELLM_METADATA_FIELDS}
+    promoted: Final = {
+        key: value for key, value in own.items() if key in LITELLM_TRACE_CONTROL_METADATA_FIELDS and key not in kept
+    }
+    return {**promoted, **kept}
+
+
+def _session_of(trace_fields: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
+    session_id: Final = trace_fields.get("session_id")
+    if not isinstance(session_id, str) or not session_id or "litellm_session_id" in body:
+        return {}
+    return {"litellm_session_id": session_id}
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,11 +400,18 @@ def _validate_endpoint(endpoint: object) -> BatchEndpoint:
 
 
 def _status_code_of(error: Exception) -> int:
+    if isinstance(error, ProxyException) and error.code.isdigit():
+        return int(error.code)
     status_code: Final[object] = getattr(error, "status_code", None)
     return status_code if isinstance(status_code, int) else 500
 
 
 def _error_body(error: Exception) -> _ErrorBody:
+    if isinstance(error, ProxyException):
+        proxy_body: Final[_ErrorBody] = {
+            "error": {"message": error.message, "type": error.type, "param": error.param, "code": error.code}
+        }
+        return proxy_body
     body: Final[_ErrorBody] = {
         "error": {"message": str(error), "type": type(error).__name__, "param": None, "code": None}
     }
@@ -660,11 +719,30 @@ class LiteLLMExecutedBatchRunner:
             {
                 **_without_proxy_owned_metadata(line.body),
                 "model": run.model,
-                "metadata": self._row_metadata(run),
+                **self._proxy_metadata(run, line.body),
                 "disable_fallbacks": True,
             }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
+
+    def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
+        if metadata_variable_name_for_route(run.endpoint) == "metadata":
+            return {"metadata": self._row_metadata(run)}
+        caller: Final = _row_metadata_object("litellm_metadata", body.get("litellm_metadata"))
+        own: Final = _row_metadata_object("metadata", body.get("metadata"))
+        caller_fields: Final = _row_caller_fields(caller, own)
+        row_tags: Final = _caller_tags(caller)
+        routing_tags: Final = {ROUTING_REQUEST_TAGS_METADATA_KEY: list(row_tags)} if row_tags else {}
+        return {
+            **_provider_metadata(body, own),
+            "litellm_metadata": {
+                **caller_fields,
+                **_requester_metadata(body, own),
+                **self._row_metadata(run),
+                **routing_tags,
+            },
+            **_session_of(caller_fields, body),
+        }
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:
         method: Final[object] = getattr(self.llm_router, _ROUTER_METHODS[endpoint], None)
