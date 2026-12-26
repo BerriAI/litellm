@@ -75,6 +75,7 @@ _PAYLOADLESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
         "arealtime_calls",
         "acreate_realtime_translation_client_secret",
         "arealtime_translation_calls",
+        "avideo_content",
     )
 )
 
