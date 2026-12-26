@@ -337,3 +337,58 @@ def test_the_max_token_check_looks_up_a_mapped_model_at_the_call_api_base(
         cached_get_model_info_helper.cache_clear()
 
     assert {call.request.url.host for call in respx_mock.calls} == {"lemonade.test"}
+
+from litellm.llms.lemonade.chat.transformation import LemonadeChatConfig
+from litellm.types.utils import Choices, CompletionTokensDetailsWrapper, Message, ModelResponse, Usage
+
+
+class _FakeEncoding:
+    """Minimal stand-in for the tokenizer the request was built with."""
+
+    def __init__(self, count: int) -> None:
+        self._count = count
+
+    def encode(self, text: str) -> list:
+        return list(range(self._count))
+
+
+def _response_with_reasoning(reasoning: str = "because rayleigh scattering", completion_tokens: int = 40):
+    message = Message(role="assistant", content="the sky scatters blue light")
+    setattr(message, "reasoning_content", reasoning)
+    choice = Choices(index=0, message=message, finish_reason="stop")
+    usage = Usage(prompt_tokens=10, completion_tokens=completion_tokens, total_tokens=completion_tokens + 10)
+    return ModelResponse(choices=[choice], usage=usage, model="lemonade/user.qwen")
+
+
+def test_lemonade_fills_reasoning_tokens_from_reasoning_content():
+    """llama.cpp reports only prompt/completion/total - the split is computed from the reasoning text."""
+    response = _response_with_reasoning()
+    LemonadeChatConfig()._fill_reasoning_tokens(response, _FakeEncoding(7))
+    assert response.usage.completion_tokens_details is not None
+    assert response.usage.completion_tokens_details.reasoning_tokens == 7
+
+
+def test_lemonade_never_overrides_a_reported_reasoning_count():
+    response = _response_with_reasoning()
+    response.usage.completion_tokens_details = CompletionTokensDetailsWrapper(reasoning_tokens=11)
+    LemonadeChatConfig()._fill_reasoning_tokens(response, _FakeEncoding(7))
+    assert response.usage.completion_tokens_details.reasoning_tokens == 11
+
+
+def test_lemonade_ignores_a_count_above_completion_tokens():
+    response = _response_with_reasoning(completion_tokens=5)
+    LemonadeChatConfig()._fill_reasoning_tokens(response, _FakeEncoding(999))
+    details = response.usage.completion_tokens_details
+    assert details is None or not details.reasoning_tokens
+
+
+def test_lemonade_leaves_usage_alone_without_reasoning_text():
+    message = Message(role="assistant", content="no thinking here")
+    response = ModelResponse(
+        choices=[Choices(index=0, message=message, finish_reason="stop")],
+        usage=Usage(prompt_tokens=3, completion_tokens=4, total_tokens=7),
+        model="lemonade/user.qwen",
+    )
+    LemonadeChatConfig()._fill_reasoning_tokens(response, _FakeEncoding(7))
+    details = response.usage.completion_tokens_details
+    assert details is None or not details.reasoning_tokens
