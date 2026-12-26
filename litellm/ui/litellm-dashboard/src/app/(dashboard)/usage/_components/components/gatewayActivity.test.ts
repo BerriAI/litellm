@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   GATEWAY_TOP_ROUTES,
   fetchedRangeKey,
+  hasGatewayRequests,
   selectForRange,
   selectGatewayActivity,
   topGatewayRoutes,
@@ -70,6 +71,25 @@ describe("selectGatewayActivity", () => {
 
   it("returns null before anything has been fetched", () => {
     expect(selectGatewayActivity(true, null, JANUARY)).toBeNull();
+  });
+
+  it("withholds zero-count gateway responses so callers fall back to spend metadata", () => {
+    const emptyGateway: GatewayActivity = {
+      total_successful_requests: 0,
+      total_failed_requests: 0,
+      by_date: [],
+      by_route: [],
+    };
+    const failedOnlyGateway: GatewayActivity = {
+      total_successful_requests: 0,
+      total_failed_requests: 3,
+      by_date: [],
+      by_route: [],
+    };
+    expect(selectGatewayActivity(true, { rangeKey: JANUARY, value: emptyGateway }, JANUARY)).toBeNull();
+    expect(hasGatewayRequests(null)).toBe(false);
+    expect(hasGatewayRequests(emptyGateway)).toBe(false);
+    expect(hasGatewayRequests(failedOnlyGateway)).toBe(true);
   });
 });
 

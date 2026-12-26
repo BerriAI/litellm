@@ -8,7 +8,10 @@ import type { DailyData } from "@/components/UsagePage/types";
 import { all_admin_roles } from "@/utils/roles";
 import { useAggregatedDailyActivity } from "@/app/(dashboard)/usage/_components/hooks/useAggregatedDailyActivity";
 import { ENTITY_API } from "@/app/(dashboard)/usage/_components/components/EntityUsage/entityFetchFns";
-import type { GatewayActivity } from "@/app/(dashboard)/usage/_components/components/gatewayActivity";
+import {
+  hasGatewayRequests,
+  type GatewayActivity,
+} from "@/app/(dashboard)/usage/_components/components/gatewayActivity";
 import { EMPTY_DAILY_ACTIVITY_METADATA, type DailyActivityRequest } from "@/components/UsagePage/dailyActivityApi";
 import {
   overviewTotals,
@@ -59,8 +62,7 @@ export function useHomeUsage(): HomeUsage {
     let cancelled = false;
     gatewayDailyActivityCall(accessToken, range.startTime, range.endTime)
       .then((activity: GatewayActivity) => {
-        const recorded = activity.total_successful_requests + activity.total_failed_requests > 0;
-        if (!cancelled) setGateway(recorded ? activity : null);
+        if (!cancelled) setGateway(hasGatewayRequests(activity) ? activity : null);
       })
       .catch(() => {
         if (!cancelled) setGateway(null);
