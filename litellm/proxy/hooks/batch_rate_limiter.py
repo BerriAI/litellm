@@ -39,6 +39,7 @@ from litellm.files.types import FileContentStreamingResult
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.file_id_codec import decode_model_from_file_id
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.managed_resources.isolation import can_access_resource
 from litellm.models.managed_files import BatchInputFileSummary, LiteLLM_ManagedFileTable
 from litellm.proxy._types import (
     ProxyErrorTypes,
@@ -226,6 +227,24 @@ def _canonical_file_id(file_id: str) -> str:
 
     model: Final = decode_model_from_file_id(file_id)
     return file_id if model is None else encode_file_id_with_model(get_original_file_id(file_id), model)
+
+
+def _file_access_denied(file_id: str, user_api_key_dict: UserAPIKeyAuth) -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail=f"User {user_api_key_dict.user_id} does not have access to the file {file_id}",
+    )
+
+
+def _ensure_recorded_owner(
+    row: LiteLLM_ManagedFileTable | None, file_id: str, user_api_key_dict: UserAPIKeyAuth | None
+) -> None:
+    if row is None or user_api_key_dict is None:
+        return
+    if not can_access_resource(
+        user_api_key_dict=user_api_key_dict, created_by=row.created_by, resource_team_id=row.team_id
+    ):
+        raise _file_access_denied(file_id, user_api_key_dict)
 
 
 def _estimated_when_unread(readabilities: Sequence[UploadReadability]) -> bool:
@@ -1382,6 +1401,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 _canonical_file_id(file_id), user_api_key_dict.parent_otel_span if user_api_key_dict else None
             )
         )
+        _ensure_recorded_owner(row, file_id, user_api_key_dict)
         if row is not None and row.batch_input_summary is not None:
             return row.batch_input_summary
         if readability != "never_served":
@@ -1515,10 +1535,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         if not isinstance(managed_files_obj, ManagedResourceAccessChecker):
             raise HTTPException(status_code=500, detail="Managed resource ownership validation is unavailable.")
         if not await managed_files_obj.can_user_call_unified_file_id(file_id, user_api_key_dict):
-            raise HTTPException(
-                status_code=403,
-                detail=f"User {user_api_key_dict.user_id} does not have access to the file {file_id}",
-            )
+            raise _file_access_denied(file_id, user_api_key_dict)
 
     async def _managed_file_summary(
         self,

@@ -1266,6 +1266,33 @@ async def test_a_counted_gemini_file_sent_under_an_equivalent_spelling_of_its_id
     assert not refused_download.called
 
 
+@pytest.mark.asyncio
+async def test_another_callers_counted_gemini_file_is_denied_before_its_count_is_charged(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    file_id: Final = encode_file_id_with_model(_GEMINI_PROVIDER_FILE, "gemini-batch")
+    await _install_gemini_managed_file(openai_files, monkeypatch, file_id, _uploaded_gemini_summary())
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as denied:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key=hash_token("sk-outsider"),
+                user_id="outsider",
+                team_id="team-other",
+                metadata={"batch_enqueued_token_limit": 5},
+            ),
+            cache=DualCache(),
+            data={"input_file_id": file_id, "model": "gemini-batch"},
+            call_type="acreate_batch",
+        )
+
+    assert denied.value.status_code == 403
+    assert "tokens" not in str(denied.value.detail)
+
+
 def _rows_jsonl(rows: Sequence[_BatchLine]) -> bytes:
     return "\n".join(json.dumps(row) for row in rows).encode()
 
