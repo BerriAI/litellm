@@ -1,7 +1,10 @@
 use std::{borrow::Cow, io};
 
 use serde::Serialize;
-use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
+use serde_json::{
+    Value,
+    ser::{CharEscape, CompactFormatter, Formatter},
+};
 
 const MARK: char = '\u{F8FF}';
 const PREFIX: &str = "\u{F8FF}litellm-raw-json:";
@@ -23,6 +26,35 @@ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<Vec<u8>> {
     let mut serializer = serde_json::Serializer::with_formatter(&mut out, RawLeaves::default());
     value.serialize(&mut serializer)?;
     Ok(out)
+}
+
+/// Whether parsing what [`to_vec`] writes for `value` gives `value` back. A leaf written raw
+/// reads back as something else, and `serde_json` refuses to parse past its nesting limit.
+/// Floats read back exactly because the workspace enables `serde_json`'s `float_roundtrip`.
+pub fn is_round_trip_exact(value: &Value) -> bool {
+    is_round_trip_exact_within(value, PARSED_DEPTH)
+}
+
+/// Under the 128 levels `serde_json` parses.
+const PARSED_DEPTH: usize = 100;
+
+fn is_round_trip_exact_within(value: &Value, depth: usize) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(text) => !text.starts_with(MARK),
+        Value::Array(items) => {
+            depth > 0
+                && items
+                    .iter()
+                    .all(|item| is_round_trip_exact_within(item, depth - 1))
+        }
+        Value::Object(fields) => {
+            depth > 0
+                && fields.iter().all(|(name, item)| {
+                    !name.starts_with(MARK) && is_round_trip_exact_within(item, depth - 1)
+                })
+        }
+    }
 }
 
 pub fn mark_wide_numbers(text: &str) -> Cow<'_, str> {
@@ -269,7 +301,7 @@ impl Formatter for RawLeaves {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
 
     use super::*;
 
@@ -358,5 +390,31 @@ mod tests {
     #[case::control(json!(["\u{1}\t"]))]
     fn unmarked_documents_serialize_as_serde_json_does(#[case] body: Value) {
         assert_eq!(to_vec(&body).unwrap(), serde_json::to_vec(&body).unwrap());
+    }
+
+    fn nested(depth: usize) -> Value {
+        (0..depth).fold(json!(1), |inner, _| json!([inner]))
+    }
+
+    #[rstest]
+    #[case::plain(
+        json!({"model": "m", "temperature": 0.7, "max_tokens": 8, "messages": [{"role": "user", "content": "hi \u{e9}\n\"q\""}]}),
+        true
+    )]
+    #[case::a_float_with_17_significant_digits(json!({"top_p": 0.30000000000000004, "x": 1.2345678901234567e-300}), true)]
+    #[case::a_raw_leaf(json!({"wide": encode("18446744073709551616")}), false)]
+    #[case::a_raw_key(Value::Object(Map::from_iter([(encode("1"), json!(1))])), false)]
+    #[case::at_the_parsed_depth(nested(PARSED_DEPTH), true)]
+    #[case::past_the_parsed_depth(nested(PARSED_DEPTH + 1), false)]
+    fn a_body_round_trips_unless_a_leaf_is_raw_or_it_nests_too_deep(
+        #[case] body: Value,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_round_trip_exact(&body), expected);
+        if expected {
+            let written = to_vec(&body).unwrap();
+            let read: Value = serde_json::from_slice(&written).unwrap();
+            assert_eq!((to_vec(&read).unwrap(), read), (written, body));
+        }
     }
 }
