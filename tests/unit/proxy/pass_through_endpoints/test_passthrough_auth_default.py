@@ -521,3 +521,76 @@ def test_the_route_grant_check_reads_lowercase_methods(monkeypatch: pytest.Monke
     )
 
     assert RouteChecks.is_auth_enforced_pass_through_route(route=_SPLIT_ROUTE, method="POST") is True
+
+
+_PARENT_ROUTE: Final = "/private-parent"
+_CHILD_ROUTE: Final = f"{_PARENT_ROUTE}/open"
+_PARENT_UPSTREAM: Final = "http://127.0.0.1:9/private-target"
+_CHILD_UPSTREAM: Final = "http://127.0.0.1:9/public-target"
+_OPEN_CHILD: Final = {"id": "open-child", "path": _CHILD_ROUTE, "target": _CHILD_UPSTREAM, "auth": False}
+
+
+@pytest.fixture
+def parent_child_cleanup() -> Iterator[None]:
+    yield
+    for endpoint_id in ("subpath-parent", "open-child"):
+        InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=endpoint_id)
+
+
+def _subpath_parent(**overrides: object) -> dict[str, object]:
+    return {
+        "id": "subpath-parent",
+        "path": _PARENT_ROUTE,
+        "target": _PARENT_UPSTREAM,
+        "include_subpath": True,
+        **overrides,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parent", "parent_first", "answered_by"),
+    [
+        (_subpath_parent(auth=True), True, None),
+        (_subpath_parent(), True, None),
+        (_subpath_parent(auth=True), False, "public"),
+        (_subpath_parent(auth=False), True, "private"),
+        (_subpath_parent(auth=True, methods=["GET"]), True, "public"),
+    ],
+    ids=["private-parent", "parent-without-auth-value", "child-first", "public-parent", "parent-other-method"],
+)
+async def test_a_keyless_call_to_a_public_child_never_reaches_a_private_parent(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    parent_child_cleanup: None,
+    parent: dict[str, object],
+    parent_first: bool,
+    answered_by: str | None,
+) -> None:
+    entries: Final = [parent, _OPEN_CHILD] if parent_first else [_OPEN_CHILD, parent]
+    app: Final = FastAPI(exception_handlers={ProxyException: openai_exception_handler})
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _MASTER_KEY_STUB)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": entries})
+    for entry in entries:
+        await _register_pass_through_endpoint(endpoint=entry, app=app, premium_user=False, visited_endpoints=set())
+    respx_mock.route(url__startswith=_PARENT_UPSTREAM).respond(json={"from": "private"})
+    respx_mock.route(url__startswith=_CHILD_UPSTREAM).respond(json={"from": "public"})
+
+    with TestClient(app) as client:
+        response: Final = client.post(_CHILD_ROUTE, json={})
+
+    assert response.status_code == (401 if answered_by is None else 200), response.text
+    assert response.json().get("from") == answered_by
+
+
+@pytest.mark.asyncio
+async def test_a_head_call_to_a_public_child_reads_the_private_parent_serving_get(parent_child_cleanup: None) -> None:
+    entries: Final = [_subpath_parent(auth=True, methods=["GET"]), _OPEN_CHILD | {"methods": ["GET"]}]
+    for entry in entries:
+        await _register_pass_through_endpoint(
+            endpoint=entry, app=FastAPI(), premium_user=False, visited_endpoints=set()
+        )
+    head: Final = Request(scope={"type": "http", "method": "HEAD", "path": _CHILD_ROUTE, "headers": []})
+
+    assert not pass_through_request_is_open(entries, _CHILD_ROUTE, head, default_auth=True)
