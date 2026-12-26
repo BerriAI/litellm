@@ -33,12 +33,15 @@ pub enum ServiceKind {
     Http,
 }
 
-/// Which secret manager holds the key.
+/// Where the key is.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum KeySource {
+    /// One everyone shares, in the proxy's own secret manager.
     #[default]
     Default,
+    /// Each person connects theirs.
+    User,
 }
 
 /// Requests a session may send. `*` stands for one path segment, or for everything below when it
@@ -62,7 +65,8 @@ pub enum ServiceMethod {
     Options,
 }
 
-/// Where a key goes in a request. `ref` names the secret that holds it.
+/// Where a key goes in a request. `ref` names the secret that holds it, and is left out when each
+/// person connects their own.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "in", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Placement {
@@ -70,16 +74,16 @@ pub enum Placement {
         name: String,
         /// Written before the key with a space, like `Bearer`.
         prefix: Option<String>,
-        r#ref: String,
+        r#ref: Option<String>,
     },
     /// Without a `username` the secret is `user:password`, or a user name with no password.
     Basic {
         username: Option<String>,
-        r#ref: String,
+        r#ref: Option<String>,
     },
     Query {
         name: String,
-        r#ref: String,
+        r#ref: Option<String>,
     },
 }
 
@@ -142,7 +146,7 @@ mod tests {
             [Placement::Header {
                 name: "Authorization".to_owned(),
                 prefix: Some("Bearer".to_owned()),
-                r#ref: "agent/stripe".to_owned(),
+                r#ref: Some("agent/stripe".to_owned()),
             }]
         );
     }
@@ -168,18 +172,34 @@ mod tests {
     #[rstest]
     #[case::basic(
         "{in: basic, username: api, ref: agent/key}",
-        Placement::Basic { username: Some("api".to_owned()), r#ref: "agent/key".to_owned() }
+        Placement::Basic { username: Some("api".to_owned()), r#ref: Some("agent/key".to_owned()) }
     )]
     #[case::basic_with_the_name_in_the_secret(
         "{in: basic, ref: agent/key}",
-        Placement::Basic { username: None, r#ref: "agent/key".to_owned() }
+        Placement::Basic { username: None, r#ref: Some("agent/key".to_owned()) }
     )]
     #[case::query(
         "{in: query, name: api_key, ref: agent/key}",
-        Placement::Query { name: "api_key".to_owned(), r#ref: "agent/key".to_owned() }
+        Placement::Query { name: "api_key".to_owned(), r#ref: Some("agent/key".to_owned()) }
     )]
     fn a_key_goes_where_the_config_says(#[case] written: &str, #[case] expected: Placement) {
         assert_eq!(*placed(written).unwrap(), [expected]);
+    }
+
+    #[rstest]
+    fn a_key_each_person_connects_names_no_secret() {
+        let yaml = "services: [{name: a, url: 'https://a.example.com', source: user, \
+                    auth: [{in: header, name: X-Key}]}]";
+        let service = Config::from_yaml(yaml).unwrap().services[0].clone();
+        assert_eq!(service.source, KeySource::User);
+        assert_eq!(
+            *service.auth,
+            [Placement::Header {
+                name: "X-Key".to_owned(),
+                prefix: None,
+                r#ref: None,
+            }]
+        );
     }
 
     #[rstest]
@@ -203,8 +223,7 @@ mod tests {
     #[rstest]
     #[case::an_unknown_place("{in: cookie, name: a, ref: b}")]
     #[case::a_header_without_a_name("{in: header, ref: b}")]
-    #[case::no_secret("{in: query, name: a}")]
-    fn a_key_without_a_known_place_or_secret_is_refused(#[case] written: &str) {
+    fn a_key_without_a_known_place_is_refused(#[case] written: &str) {
         assert!(placed(written).is_err());
     }
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_UserProviderCredentials\" (id, user_id, credential_name, provider, credential_b64)\n               VALUES ('conn-other', 'conn-alice', 'service:c', 'github_copilot', 'theirs')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "64f42cf89c6cb53e1950a3aeace42f324efc00d1c47449ab423f090f1c53832f"
+}

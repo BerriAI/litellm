@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH person AS (\n    SELECT COALESCE(\n               (\n                   SELECT u.metadata ->> 'scim_active' IS DISTINCT FROM 'false'\n                       AND u.user_role IS DISTINCT FROM 'proxy_admin'\n                       AND u.user_role IS DISTINCT FROM 'proxy_admin_viewer'\n                   FROM \"LiteLLM_UserTable\" AS u\n                   WHERE u.user_id = $1\n               ),\n               FALSE\n           ) AS usable,\n           COALESCE(\n               (\n                   SELECT p.services\n                   FROM \"LiteLLM_UserTable\" AS u\n                   JOIN \"LiteLLM_ObjectPermissionTable\" AS p ON p.object_permission_id = u.object_permission_id\n                   WHERE u.user_id = $1\n               ),\n               '{}'\n           ) AS person_services,\n           ARRAY(\n               SELECT DISTINCT unnest(\n                   COALESCE(p.services, '{}') || ARRAY(\n                       SELECT unnest(g.access_service_names)\n                       FROM \"LiteLLM_AccessGroupTable\" AS g\n                       WHERE g.access_group_id = ANY(t.access_group_ids)\n                   )\n               )\n               FROM \"LiteLLM_TeamTable\" AS t\n               LEFT JOIN \"LiteLLM_ObjectPermissionTable\" AS p ON p.object_permission_id = t.object_permission_id\n               WHERE NOT t.blocked\n                 AND jsonb_typeof(t.members_with_roles) = 'array'\n                 AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))\n           ) AS team_services\n)\nSELECT usable AS \"usable!\",\n       person_services AS \"person_services!\",\n       team_services AS \"team_services!\",\n       COALESCE(\n           (\n               SELECT jsonb_agg(\n                   jsonb_build_object(\n                       'service_id', v.service_id,\n                       'name', v.name,\n                       'type', v.type,\n                       'settings', v.settings,\n                       'source', v.source,\n                       'auth', v.auth,\n                       'how_to_use', v.how_to_use,\n                       'enabled', v.enabled\n                   )\n               )\n               FROM \"LiteLLM_ServiceTable\" AS v\n               WHERE v.name = ANY(team_services)\n           ),\n           '[]'\n       ) AS \"stored_services!: RawJson\"\nFROM person\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "usable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "person_services!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_services!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "stored_services!: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "87e7d37b52cd483559e448469343bd4eb5ab0ecc71d64f43498d22125a9e612e"
+}

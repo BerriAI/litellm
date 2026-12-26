@@ -39,6 +39,7 @@ from litellm.rust_bridge._rust import (
     RustObjectPermissionRepository,
     RustOrganizationRepository,
     RustProjectRepository,
+    RustServiceConnectionRepository,
     RustServiceRepository,
     RustSpendLogRepository,
     RustTagRepository,
@@ -866,9 +867,11 @@ class FakeAgentSessionStore:
 
 @dataclass
 class FakeServiceStore:
-    """Service rows by name, as the Rust repository answers them."""
+    """Service rows by name, as the Rust repository answers them. ``people`` says what each person's teams are given,
+    and holds only the people an agent may act for."""
 
     rows: dict[str, Mapping[str, object]] = field(default_factory=dict)
+    people: dict[str, Sequence[str]] = field(default_factory=dict)
 
     async def insert(self, service_id: str, service: Mapping[str, object], created_by: str | None) -> bool:
         if service["name"] in self.rows:
@@ -889,6 +892,37 @@ class FakeServiceStore:
     async def find(self, names: Sequence[str] | None) -> list[str]:
         return [json.dumps(row) for name, row in self.rows.items() if names is None or name in names]
 
+    async def find_for_person(self, user_id: str) -> str:
+        given: Final = self.people.get(user_id)
+        stored: Final = [row for name, row in self.rows.items() if name in (given or ())]
+        person: Final = {"usable": given is not None, "person_services": [], "team_services": list(given or ())}
+        return json.dumps({**person, "stored_services": stored})
+
+
+@dataclass
+class FakeServiceConnectionStore:
+    """Encrypted keys by person and service, as the Rust repository answers them."""
+
+    rows: dict[tuple[str, str], str] = field(default_factory=dict)
+    failure: Exception | None = None
+
+    async def upsert(self, id: str, user_id: str, credential_name: str, credential_b64: str) -> None:
+        self.rows[(user_id, credential_name)] = credential_b64
+
+    async def delete(self, credential_name: str, user_id: str | None) -> None:
+        for person, name in tuple(self.rows):
+            if name == credential_name and user_id in (None, person):
+                del self.rows[(person, name)]
+
+    async def find(self, user_id: str, credential_names: Sequence[str]) -> list[str]:
+        if self.failure is not None:
+            raise self.failure
+        return [
+            json.dumps({"credential_name": name, "credential_b64": self.rows[(user_id, name)]})
+            for name in credential_names
+            if (user_id, name) in self.rows
+        ]
+
 
 def _service_row(service_id: str, service: Mapping[str, object]) -> Mapping[str, object]:
     return {
@@ -902,6 +936,7 @@ def _service_row(service_id: str, service: Mapping[str, object]) -> Mapping[str,
 @dataclass
 class RustAuthStores:
     service: FakeServiceStore = field(default_factory=FakeServiceStore)
+    service_connection: FakeServiceConnectionStore = field(default_factory=FakeServiceConnectionStore)
     agent_session: FakeAgentSessionStore = field(default_factory=FakeAgentSessionStore)
     key: FakeKeyStore = field(default_factory=FakeKeyStore)
     key_owners: FakeKeyOwnersStore = field(default_factory=FakeKeyOwnersStore)
@@ -929,6 +964,7 @@ class RustAuthStores:
             RustAgentIdentityRepository: self.agent_identity,
             RustAgentSessionRepository: self.agent_session,
             RustServiceRepository: self.service,
+            RustServiceConnectionRepository: self.service_connection,
             RustAuditLogRepository: self.audit_log,
             RustModelAccessGroupRepository: self.model_access_group,
             RustBudgetRepository: self.budget,

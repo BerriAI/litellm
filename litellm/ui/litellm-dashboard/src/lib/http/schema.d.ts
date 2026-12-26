@@ -25454,7 +25454,8 @@ export interface paths {
          * @description What the caller can use and how to call it, never a key.
          *
          *     A session token gets the services it can call now. An agent key with `team_id`, and one of `user_id`,
-         *     `sso_user_id`, or `email` for a person, gets what a session for them could ask for. A proxy admin gets every service.
+         *     `sso_user_id`, or `email` for a person, gets what a session for them could ask for. A person gets what their teams
+         *     give them, and a proxy admin gets every service.
          */
         get: operations["list_services_v1_services_get"];
         put?: never;
@@ -25482,11 +25483,55 @@ export interface paths {
         /**
          * Update Service
          * @description Replace a service's settings. A service from the config file is changed there.
+         *
+         *     Changing the address or where the key goes disconnects everyone who connected their own key.
          */
         put: operations["update_service_v1_services__name__put"];
         post?: never;
         /** Delete Service */
         delete: operations["delete_service_v1_services__name__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/services/{name}/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Show Connect Page */
+        get: operations["show_connect_page_v1_services__name__connect_get"];
+        put?: never;
+        /** Submit Connect Page */
+        post: operations["submit_connect_page_v1_services__name__connect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/services/{name}/connection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Connect Service
+         * @description Give LiteLLM your own key for a service, or replace the one you gave. It is never returned by any route.
+         */
+        put: operations["connect_service_v1_services__name__connection_put"];
+        post?: never;
+        /**
+         * Disconnect Service
+         * @description Remove your own key for a service. The next call an agent makes for you is refused.
+         */
+        delete: operations["disconnect_service_v1_services__name__connection_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -31726,8 +31771,11 @@ export interface components {
              * @enum {string}
              */
             in: "basic";
-            /** Ref */
-            ref: string;
+            /**
+             * Ref
+             * @description The name of the secret that holds the key. Left out when each person connects their own
+             */
+            ref?: string | null;
             /** Username */
             username?: string | null;
         };
@@ -39313,8 +39361,11 @@ export interface components {
              * @description Written before the key with a space, like Bearer
              */
             prefix?: string | null;
-            /** Ref */
-            ref: string;
+            /**
+             * Ref
+             * @description The name of the secret that holds the key. Left out when each person connects their own
+             */
+            ref?: string | null;
         };
         /** HttpxBlobType */
         HttpxBlobType: {
@@ -49582,8 +49633,11 @@ export interface components {
             in: "query";
             /** Name */
             name: string;
-            /** Ref */
-            ref: string;
+            /**
+             * Ref
+             * @description The name of the secret that holds the key. Left out when each person connects their own
+             */
+            ref?: string | null;
         };
         /**
          * RankingOptions
@@ -53028,13 +53082,18 @@ export interface components {
         ServiceAccess: {
             /** Base Url */
             base_url: string;
+            /**
+             * Connect Url
+             * @description Where the person connects their own key, for a service that is `not_connected`
+             */
+            connect_url?: string | null;
             /** Name */
             name: string;
             /**
              * Status
              * @enum {string}
              */
-            status: "ready" | "not_allowed";
+            status: "ready" | "not_connected" | "not_allowed";
         };
         /** ServiceConnection */
         ServiceConnection: {
@@ -53058,6 +53117,13 @@ export interface components {
             status: components["schemas"]["ServiceStatus"];
             /** Url */
             url: string;
+        };
+        /** ServiceConnectionResponse */
+        ServiceConnectionResponse: {
+            /** Connected */
+            connected: boolean;
+            /** Name */
+            name: string;
         };
         /** ServiceDefinition */
         ServiceDefinition: {
@@ -53098,11 +53164,11 @@ export interface components {
             name: string;
             /**
              * Source
-             * @description The secret manager that holds the key
+             * @description `default` for a key everyone shares, in the secret manager. `user` when each person connects theirs
              * @default default
-             * @constant
+             * @enum {string}
              */
-            source: "default";
+            source: "default" | "user";
             /**
              * Type
              * @default http
@@ -53118,6 +53184,11 @@ export interface components {
             allow: components["schemas"]["ServiceRule"][];
             /** Base Url */
             base_url: string;
+            /**
+             * Connect Url
+             * @description Where the person connects their own key, for a service that is `not_connected`
+             */
+            connect_url?: string | null;
             /** Extra Hosts */
             extra_hosts: string[];
             /** How To Use */
@@ -53128,7 +53199,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "ready" | "not_allowed";
+            status: "ready" | "not_connected" | "not_allowed";
             /** Url */
             url: string;
         };
@@ -99226,6 +99297,140 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeleteServiceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    show_connect_page_v1_services__name__connect_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_connect_page_v1_services__name__connect_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    connect_service_v1_services__name__connection_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Key
+                     * Format: password
+                     */
+                    key: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceConnectionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    disconnect_service_v1_services__name__connection_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceConnectionResponse"];
                 };
             };
             /** @description Validation Error */

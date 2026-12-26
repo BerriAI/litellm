@@ -1,7 +1,7 @@
 """Decides, in order, whether a session's request to a service may go out, and logs what became of it."""
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Final
 
@@ -14,7 +14,8 @@ from litellm.proxy.agent_sessions.errors import SessionRefusal, refusal_status
 from litellm.proxy.agent_sessions.gate import AdmittedSession
 from litellm.proxy.services.call_log import ServiceCall
 from litellm.proxy.services.catalog import Service, usable_services
-from litellm.proxy.services.keys import SharedKeys
+from litellm.proxy.services.connections import connect_url
+from litellm.proxy.services.keys import ServiceKeys
 from litellm.proxy.services.outgoing import outgoing_call, requested_path
 from litellm.proxy.services.paths import ServicePath
 from litellm.proxy.services.placement import hide_session_tokens
@@ -25,7 +26,7 @@ _NOT_GIVEN: Final = SessionRefusal("service_not_in_session", "Not given to this 
 
 @dataclass(frozen=True, slots=True)
 class ServiceRelay:
-    keys: SharedKeys
+    keys: ServiceKeys
     configured: Callable[[], Mapping[str, Service]]
     client: Callable[[], httpx.AsyncClient]
     log: Callable[[UserAPIKeyAuth, ServiceCall], Awaitable[None]]
@@ -59,7 +60,7 @@ class ServiceRelay:
         key_header: str | None,
     ) -> Response | SessionRefusal:
         grant: Final = session.grant
-        service: Final = usable_services(session.standing, self.configured(), grant.services).get(name)
+        service: Final = usable_services(session.standing, self.configured(), grant.user_id, grant.services).get(name)
         if service is None:
             return _NOT_GIVEN
         if isinstance(path, SessionRefusal):
@@ -67,7 +68,8 @@ class ServiceRelay:
         call: Final = await outgoing_call(request, service, path, key_header)
         if isinstance(call, SessionRefusal):
             return call
-        keys: Final = await self.keys.place(service.definition)
+        keys: Final = await self.keys.place(service, grant.user_id)
         if isinstance(keys, SessionRefusal):
-            return keys
+            connects: Final = keys.code == "credential_not_connected"
+            return replace(keys, connect_url=connect_url(request, name)) if connects else keys
         return await send_call(self.client(), call, keys)

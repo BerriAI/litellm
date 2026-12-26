@@ -2,6 +2,7 @@
 
 import uuid
 from collections.abc import Collection
+from functools import partial
 from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -17,12 +18,14 @@ from litellm.proxy.agent_sessions.request_auth import admitted_session
 from litellm.proxy.agent_sessions.settings import require_agent_sessions
 from litellm.proxy.services.catalog import (
     Service,
+    reachable_services,
     read_stored_service,
     service_listing,
     usable_services,
 )
 from litellm.proxy.services.configured import configured_services, find_service
-from litellm.proxy.services.dependencies import AdminOnly, Stored
+from litellm.proxy.services.connections import connect_url, given_for
+from litellm.proxy.services.dependencies import AdminOnly, Keys, Stored
 from litellm.proxy.services.keys import ref_allowed
 from litellm.proxy.services.runtime import SECRET_PREFIXES_SETTING, secret_prefixes
 from litellm.repositories.service_repository import ServiceRepository
@@ -58,16 +61,20 @@ async def list_services(
     caller: Caller,
     sessions: Sessions,
     stored: Stored,
+    keys: Keys,
     on_behalf_of: Annotated[OnBehalfOf | None, Depends(_person_asked_for)],
     team_id: str | None = None,
 ) -> ServicesResponse:
     """What the caller can use and how to call it, never a key.
 
     A session token gets the services it can call now. An agent key with `team_id`, and one of `user_id`,
-    `sso_user_id`, or `email` for a person, gets what a session for them could ask for. A proxy admin gets every service.
+    `sso_user_id`, or `email` for a person, gets what a session for them could ask for. A person gets what their teams
+    give them, and a proxy admin gets every service.
     """
-    visible: Final = await _visible(request, caller, sessions, stored, team_id, on_behalf_of)
-    return ServicesResponse(services=tuple(map(service_listing, visible)))
+    usable, user_id = await _visible(request, caller, sessions, stored, team_id, on_behalf_of)
+    connected: Final = await keys.connected(user_id, usable)
+    link: Final = partial(connect_url, request)
+    return ServicesResponse(services=tuple(service_listing(service, connected, link) for service in usable))
 
 
 async def _visible(
@@ -77,22 +84,32 @@ async def _visible(
     stored: ServiceRepository,
     team_id: str | None,
     on_behalf_of: OnBehalfOf | None,
-) -> Collection[Service]:
+) -> tuple[Collection[Service], str | None]:
+    """The services this caller can see, and the person whose own keys they would use."""
     kind: Final = caller_kind(caller)
     if team_id is not None and not isinstance(kind, SessionToken):
         acting: Final = unless_refused(await sessions.acting_for(caller, team_id, on_behalf_of, None))
-        return usable_services(acting.standing, configured_services()).values()
+        return usable_services(acting.standing, configured_services(), acting.user_id).values(), acting.user_id
     match kind:
         case SessionToken():
             session: Final = admitted_session(request, caller)
             if session is None:
                 raise session_exception(_NOT_ADMITTED)
-            return usable_services(session.standing, configured_services(), session.grant.services).values()
+            grant: Final = session.grant
+            usable: Final = usable_services(session.standing, configured_services(), grant.user_id, grant.services)
+            return usable.values(), grant.user_id
         case Admin():
             rows: Final = tuple(map(read_stored_service, await stored.find()))
-            return (*configured_services().values(), *filter(None, rows))
-        case Person() | Platform() | NoOne():
-            raise HTTPException(status.HTTP_403_FORBIDDEN, {"error": "Only a proxy admin can manage services"})
+            return (*configured_services().values(), *filter(None, rows)), None
+        case Person(user_id=user_id):
+            person: Final = await stored.find_for_person(user_id)
+            if not person.usable:
+                return (), user_id
+            return reachable_services(person, configured_services()).values(), user_id
+        case Platform() | NoOne():
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, {"error": "An agent key has to say which team, with team_id"}
+            )
         case _:
             assert_never(kind)
 
@@ -119,22 +136,33 @@ async def get_service(name: str, _: AdminOnly, stored: Stored) -> ServiceDefinit
 
 
 @router.put("/{name}")
-async def update_service(name: str, service: ServiceDefinition, admin: AdminOnly, stored: Stored) -> ServiceDefinition:
-    """Replace a service's settings. A service from the config file is changed there."""
+async def update_service(
+    name: str, service: ServiceDefinition, admin: AdminOnly, stored: Stored, keys: Keys
+) -> ServiceDefinition:
+    """Replace a service's settings. A service from the config file is changed there.
+
+    Changing the address or where the key goes disconnects everyone who connected their own key.
+    """
     if service.name != name:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, {"error": "A service can't be renamed"})
     _refuse_configured(name)
     _check_refs(service)
-    if not await stored.update(service, admin.user_id):
+    before: Final = next(iter(await stored.find((name,))), None)
+    if before is None or not await stored.update(service, admin.user_id):
         raise _no_such_service(name)
+    known: Final = read_stored_service(before)
+    if known is None or _keys_go_elsewhere(known.definition, service):
+        await keys.disconnect_everyone(before.service_id)
     return service
 
 
 @router.delete("/{name}")
-async def delete_service(name: str, _: AdminOnly, stored: Stored) -> DeleteServiceResponse:
+async def delete_service(name: str, _: AdminOnly, stored: Stored, keys: Keys) -> DeleteServiceResponse:
     _refuse_configured(name)
-    if not await stored.delete(name):
+    before: Final = next(iter(await stored.find((name,))), None)
+    if before is None or not await stored.delete(name):
         raise _no_such_service(name)
+    await keys.disconnect_everyone(before.service_id)
     return DeleteServiceResponse(name=name)
 
 
@@ -147,8 +175,13 @@ def _refuse_configured(name: str) -> None:
         raise HTTPException(status.HTTP_409_CONFLICT, {"error": f"{name} is set in the config file, change it there"})
 
 
+def _keys_go_elsewhere(before: ServiceDefinition, after: ServiceDefinition) -> bool:
+    return before.source != after.source or given_for(before) != given_for(after)
+
+
 def _check_refs(service: ServiceDefinition) -> None:
-    if not all(ref_allowed(placement.ref, secret_prefixes()) for placement in service.auth):
+    refs: Final = tuple(placement.ref for placement in service.auth if placement.ref is not None)
+    if not all(ref_allowed(ref, secret_prefixes()) for ref in refs):
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             {"error": f"Every ref has to start with one of general_settings.{SECRET_PREFIXES_SETTING}"},

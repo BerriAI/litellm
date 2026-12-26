@@ -5,6 +5,8 @@ from typing import Final, Literal, TypeAlias, TypeVar
 
 from litellm.proxy._types import ProxyException
 
+AnswerT = TypeVar("AnswerT")
+
 SESSION_ERROR_HEADER: Final = "x-litellm-error"
 ANSWERED_BY_HEADER: Final = "x-litellm-answered-by"
 
@@ -20,6 +22,7 @@ SessionErrorCode: TypeAlias = Literal[
     "service_not_in_session",
     "invalid_path",
     "body_too_large",
+    "credential_not_connected",
     "credential_unavailable",
     "api_unreachable",
     "api_timeout",
@@ -38,6 +41,7 @@ _STATUS: Final[Mapping[SessionErrorCode, int]] = MappingProxyType(
         "service_not_in_session": 403,
         "invalid_path": 400,
         "body_too_large": 413,
+        "credential_not_connected": 412,
         "credential_unavailable": 503,
         "api_unreachable": 502,
         "api_timeout": 504,
@@ -49,6 +53,25 @@ _STATUS: Final[Mapping[SessionErrorCode, int]] = MappingProxyType(
 class SessionRefusal:
     code: SessionErrorCode
     message: str
+    connect_url: str | None = None
+
+
+class _SessionException(ProxyException):
+    """An error body that also says what to do next, for the refusals a person can clear."""
+
+    def __init__(self, refusal: SessionRefusal) -> None:
+        super().__init__(
+            message=refusal.message,
+            type=refusal.code,
+            param=None,
+            code=refusal_status(refusal),
+            headers={SESSION_ERROR_HEADER: refusal.code, ANSWERED_BY_HEADER: "litellm"},
+            keep_status=True,
+        )
+        self.next_step: Final = {"connect_url": refusal.connect_url} if refusal.connect_url else {}
+
+    def to_dict(self) -> dict[str, object]:  # mutable-ok: the base class hands out a dict
+        return {**super().to_dict(), **self.next_step}  # pyright: ignore[reportUnknownMemberType]  # untyped in the base
 
 
 def refusal_status(refusal: SessionRefusal) -> int:
@@ -56,21 +79,10 @@ def refusal_status(refusal: SessionRefusal) -> int:
 
 
 def session_exception(refusal: SessionRefusal) -> ProxyException:
-    return ProxyException(
-        message=refusal.message,
-        type=refusal.code,
-        param=None,
-        code=refusal_status(refusal),
-        headers={SESSION_ERROR_HEADER: refusal.code, ANSWERED_BY_HEADER: "litellm"},
-        keep_status=True,
-    )
-
-
-AnswerT = TypeVar("AnswerT")
+    return _SessionException(refusal)
 
 
 def unless_refused(answer: AnswerT | SessionRefusal) -> AnswerT:
-    """The answer to send, or the refusal raised as the error a caller gets."""
     if isinstance(answer, SessionRefusal):
         raise session_exception(answer)
     return answer

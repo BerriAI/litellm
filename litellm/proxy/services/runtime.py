@@ -1,6 +1,7 @@
 """Joins services to the running proxy: its secret manager, settings, HTTP client, and spend logs."""
 
 from collections.abc import Sequence
+from functools import partial
 from typing import Final
 
 import httpx
@@ -12,8 +13,10 @@ from litellm.proxy.agent_sessions.lifecycle import ActingFor
 from litellm.proxy.services.call_log import log_service_call
 from litellm.proxy.services.catalog import service_access, usable_services
 from litellm.proxy.services.configured import configured_services
-from litellm.proxy.services.keys import SharedKeys
+from litellm.proxy.services.connections import PersonalKeys, connect_url
+from litellm.proxy.services.keys import ServiceKeys, SharedKeys
 from litellm.proxy.services.relay import ServiceRelay
+from litellm.repositories.service_connection_repository import ServiceConnectionRepository
 from litellm.repositories.service_repository import ServiceRepository
 from litellm.secret_managers.main import async_read_secret_without_env_fallback
 from litellm.types.llms.custom_http import httpxSpecialProvider
@@ -23,6 +26,7 @@ SECRET_PREFIXES_SETTING: Final = "service_secret_prefixes"
 _PREFIXES: Final = TypeAdapter(tuple[str, ...])
 
 SERVICES: Final = ServiceRepository()
+PERSONAL_KEYS: Final = PersonalKeys(ServiceConnectionRepository())
 
 
 def secret_prefixes() -> tuple[str, ...]:
@@ -36,13 +40,18 @@ def _client() -> httpx.AsyncClient:
 
 
 RELAY: Final = ServiceRelay(
-    keys=SharedKeys(async_read_secret_without_env_fallback, secret_prefixes),
+    keys=ServiceKeys(SharedKeys(async_read_secret_without_env_fallback, secret_prefixes), PERSONAL_KEYS.find),
     configured=configured_services,
     client=_client,
     log=log_service_call,
 )
 
 
-async def describe_session_services(_: Request, acting: ActingFor, names: Sequence[str]) -> tuple[ServiceAccess, ...]:
-    """How a new session reaches each service it asked for."""
-    return service_access(names, usable_services(acting.standing, configured_services(), names))
+async def describe_session_services(
+    request: Request, acting: ActingFor, names: Sequence[str]
+) -> tuple[ServiceAccess, ...]:
+    """How a new session reaches each service it asked for, or what its person still has to do first."""
+    services: Final = usable_services(acting.standing, configured_services(), acting.user_id, names)
+    connected: Final = await PERSONAL_KEYS.connected(acting.user_id, tuple(services.values()))
+    link: Final = partial(connect_url, request)
+    return tuple(service_access(name, services.get(name), connected, link) for name in dict.fromkeys(names))

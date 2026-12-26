@@ -994,6 +994,7 @@ class LiteLLMRoutes(enum.Enum):
         # Lists what a session or a marked agent key can use, and takes a proxy admin for everything else
         "/v1/services",
         "/v1/services/{name}",
+        "/v1/services/{name}/connection",
         # Every handler scopes artifacts to the caller: listing and opening return only what they may view, and
         # sharing or deleting needs the owner or a proxy admin.
         "/artifact/list",

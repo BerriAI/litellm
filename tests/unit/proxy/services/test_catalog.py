@@ -46,12 +46,12 @@ def standing(*rows: Mapping[str, object]) -> SessionStanding:
 
 def test_services_come_from_the_config_file_and_the_database() -> None:
     configured = parse_config_services([definition(name="github")])
-    assert list(usable_services(standing(stored()), configured)) == ["github", "stripe"]
+    assert list(usable_services(standing(stored()), configured, "alice")) == ["github", "stripe"]
 
 
 def test_a_name_in_both_places_is_used_from_neither() -> None:
     configured = parse_config_services([definition(url="https://other.example.com")])
-    assert not usable_services(standing(stored()), configured)
+    assert not usable_services(standing(stored()), configured, "alice")
 
 
 @pytest.mark.parametrize(
@@ -65,7 +65,7 @@ def test_a_name_in_both_places_is_used_from_neither() -> None:
 )
 def test_a_stored_service_with_wrong_settings_is_left_out_and_the_rest_work(broken: Mapping[str, object]) -> None:
     rows = (stored(**broken), stored(name="github", service_id="s2"))
-    assert list(usable_services(standing(*rows), {})) == ["github"]
+    assert list(usable_services(standing(*rows), {}, "alice")) == ["github"]
 
 
 def test_two_config_services_with_one_name_stop_the_proxy() -> None:
@@ -100,6 +100,10 @@ def test_two_config_services_with_one_name_stop_the_proxy() -> None:
         {"auth": [KEY_PLACE, {**KEY_PLACE, "name": "AUTHORIZATION"}]},
         {"auth": [{**KEY_PLACE, "key": "x"}]},
         {"typo": True},
+        {"auth": [{"in": "header", "name": "Authorization"}]},
+        {"source": "user"},
+        {"source": "user", "auth": [{"in": "query", "name": "key"}, {"in": "basic"}]},
+        {"source": "user", "auth": []},
     ],
     ids=str,
 )
