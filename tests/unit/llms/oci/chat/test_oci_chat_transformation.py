@@ -2208,10 +2208,18 @@ class TestReasoningEffortGating:
         assert "oci/meta.llama-9-future-instruct" not in litellm.model_cost
         assert "reasoning_effort" in OCIChatConfig().get_supported_openai_params("meta.llama-9-future-instruct")
 
-    def test_gate_is_catalog_driven(self, local_model_cost_map, monkeypatch):
-        entry = {**litellm.model_cost["oci/meta.llama-3.3-70b-instruct"], "reasoning_effort_levels": []}
-        monkeypatch.setitem(litellm.model_cost, "oci/meta.llama-3.3-70b-instruct", entry)
-        assert "reasoning_effort" not in OCIChatConfig().get_supported_openai_params("meta.llama-3.3-70b-instruct")
+    def test_gate_is_catalog_driven(self, local_model_cost_map):
+        litellm.register_model(
+            {
+                "oci/meta.llama-9-gated-instruct": {
+                    "litellm_provider": "oci",
+                    "mode": "chat",
+                    "reasoning_effort_levels": [],
+                }
+            }
+        )
+        assert "reasoning_effort" not in OCIChatConfig().get_supported_openai_params("meta.llama-9-gated-instruct")
+        assert "reasoning_effort" in OCIChatConfig().get_supported_openai_params("meta.llama-3.3-70b-instruct")
 
     @pytest.mark.parametrize("model", SERVED_GROK_4_20_MODELS)
     def test_reasoning_effort_dropped_under_drop_params_with_one_warning(self, local_model_cost_map, model, caplog):
@@ -2511,6 +2519,34 @@ def _oci_cost(model: str, prompt_tokens: int, completion_tokens: int, cached_tok
         + cached_tokens * row.get("cache_read_input_token_cost", 0.0)
         + completion_tokens * row["output_cost_per_token"]
     )
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_sibling_deployments_declared_levels_leave_the_oci_request_alone():
+    deployment: Final = {
+        "model": "oci/xai.grok-4.3",
+        "oci_signer": _AcceptingOCISigner(),
+        "oci_compartment_id": TEST_COMPARTMENT_ID,
+        "oci_region": "us-chicago-1",
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "declared", "litellm_params": deployment, "model_info": {"reasoning_effort_levels": ["low"]}},
+            {"model_name": "sibling", "litellm_params": deployment},
+        ]
+    )
+    sent: Final[list[dict]] = []
+    for model_name in ("sibling", "declared"):
+        router.completion(
+            model=model_name,
+            messages=[{"role": "user", "content": "Reply with ok."}],
+            reasoning_effort="high",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_answer_from_fake_oci((), sent)))),
+        )
+
+    sibling_request, declared_request = sent
+    assert sibling_request["reasoningEffort"] == "HIGH"
+    assert declared_request["reasoningEffort"] == "LOW"
 
 
 @pytest.mark.parametrize("include_usage", [None, False, True])

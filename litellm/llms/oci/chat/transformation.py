@@ -30,7 +30,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     configured_reasoning_effort_rounding,
-    declared_reasoning_efforts_for_model,
+    declared_reasoning_efforts_for_map_key,
 )
 from litellm.litellm_core_utils.reasoning_effort_strength import (
     DEFAULT_REASONING_EFFORT,
@@ -332,7 +332,7 @@ def _normalize_response_format(selected_params: dict[str, object], vendor: OCIVe
 
 def _declared_reasoning_efforts(model: str) -> tuple[str, ...] | None:
     name: Final = model[4:] if model.lower().startswith("oci/") else model
-    return declared_reasoning_efforts_for_model(name, "oci")
+    return declared_reasoning_efforts_for_map_key(f"oci/{name}")
 
 
 def _model_supports_reasoning_effort(model: str) -> bool:
