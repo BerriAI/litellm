@@ -16690,6 +16690,7 @@ _AZURE_DEPLOYMENT: Final = MappingProxyType(
 _OPENAI_DEPLOYMENT: Final = MappingProxyType({"api_key": "configured-key", "organization": "org-configured"})
 _CALLER_BEARER: Final = " ".join(("Bearer", "caller-token"))
 _CONFIGURED_BEARER: Final = " ".join(("Bearer", "configured-key"))
+_ACCOUNT_REJECTED: Final = "OpenAIException - the caller's organization was refused: mismatched_organization"
 _CALLER_ORGANIZATION_HEADER: Final = MappingProxyType({"OpenAI-Organization": "org-caller"})
 
 _CallerFailure: TypeAlias = type[litellm.AuthenticationError | litellm.NotFoundError | litellm.RateLimitError]
@@ -16719,7 +16720,7 @@ async def _shared_deployments_cooled_after(
         await router.acompletion(
             model="shared-model",
             messages=[{"role": "user", "content": "hi"}],
-            mock_response=failure(message="The provider refused the request.", llm_provider="openai", model="m"),
+            mock_response=failure(message=_ACCOUNT_REJECTED, llm_provider="openai", model="m"),
             **caller_fields,
         )
     return bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None))
@@ -17192,8 +17193,15 @@ async def test_router_messages_failure_under_a_caller_x_api_key_leaves_the_anthr
         pytest.param({"extra_headers": {"Authorization": _CALLER_BEARER}}, False, id="caller_key_header"),
     ],
 )
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        pytest.param("OpenAIException - Incorrect API key provided: qa-dead*****key.", id="openai_key_rejection"),
+        pytest.param("OpenAIException - Invalid API Key", id="compatible_upstream_key_rejection"),
+    ],
+)
 async def test_router_rejected_api_key_is_blamed_on_whoever_sent_the_key_not_on_the_caller_account(
-    caller_fields: Mapping[str, object], cooled: bool
+    caller_fields: Mapping[str, object], cooled: bool, rejection: str
 ) -> None:
     router: Final = _shared_pair_router({"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT})
 
@@ -17201,11 +17209,7 @@ async def test_router_rejected_api_key_is_blamed_on_whoever_sent_the_key_not_on_
         await router.acompletion(
             model="shared-model",
             messages=[{"role": "user", "content": "hi"}],
-            mock_response=litellm.AuthenticationError(
-                message="OpenAIException - Incorrect API key provided: qa-dead*****key.",
-                llm_provider="openai",
-                model="m",
-            ),
+            mock_response=litellm.AuthenticationError(message=rejection, llm_provider="openai", model="m"),
             **caller_fields,
         )
 

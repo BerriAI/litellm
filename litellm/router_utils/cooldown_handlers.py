@@ -125,8 +125,7 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
 )
 _ACCOUNT_HEADERS: Final = frozenset({"openai-organization", "openai-project"})
 _OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization"}) | _ACCOUNT_HEADERS
-_KEY_REJECTED_CODE: Final = "invalid_api_key"
-_KEY_REJECTED_MESSAGE: Final = "Incorrect API key provided"
+_ACCOUNT_REJECTION_CODES: Final = frozenset({"mismatched_organization", "invalid_project"})
 _NATIVE_MESSAGES_CALL_TYPES: Final = frozenset({"anthropic_messages", "aanthropic_messages"})
 _CHAT_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
 _RESPONSES_CALL_TYPES: Final = frozenset({"responses", "aresponses"})
@@ -1047,13 +1046,13 @@ def is_caller_credential_failure(
     )
     status: Final = cast_exception_status_to_int(exception_status)
     call_params: Final = _call_credential_values(model_call_details)
-    key_rejected: Final = _rejected_the_key(exception)
+    account_rejected: Final = _rejected_the_account(exception)
     sent: Final = tuple(
         field
         for field in _CALLER_FIELDS_BY_PROVIDER.get(provider or "", ())
         if _blamed(field.blamed_for, status)
         and call_params.get(field.name)
-        and not (field.selects_account and key_rejected)
+        and (account_rejected or not field.selects_account)
     )
     call_type: Final = model_call_details.get("call_type")
     sent_headers: Final = tuple(
@@ -1063,7 +1062,7 @@ def is_caller_credential_failure(
             if _blamed(_AUTH_REJECTED, status)
             else ()
         )
-        if not (key_rejected and header[0] in _ACCOUNT_HEADERS)
+        if account_rejected or header[0] not in _ACCOUNT_HEADERS
     )
     if not sent and not sent_headers:
         return False
@@ -1156,9 +1155,13 @@ def _credential_headers(headers: object) -> Mapping[str, str]:
     )
 
 
-def _rejected_the_key(exception: object) -> bool:
-    """The provider rejected the API key itself, so an organization or project the caller picked did not cause it."""
-    return getattr(exception, "code", None) == _KEY_REJECTED_CODE or _KEY_REJECTED_MESSAGE in str(exception)
+def _rejected_the_account(exception: object) -> bool:
+    """The provider named the organization or project as what it rejected, so the account the caller picked caused
+    it: OpenAI's error ``code``, or the error body litellm kept in the message on routes that drop the code."""
+    code: Final = getattr(exception, "code", None)
+    return (isinstance(code, str) and code in _ACCOUNT_REJECTION_CODES) or any(
+        rejected in str(exception) for rejected in _ACCOUNT_REJECTION_CODES
+    )
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:

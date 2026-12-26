@@ -3506,6 +3506,14 @@ def test_is_response_lookup_not_found(status_code: int, call_type: str, expected
     assert is_response_lookup_not_found(error, {"call_type": call_type}) is expected
 
 
+
+_ORGANIZATION_REJECTED: Final = litellm.AuthenticationError(
+    message="OpenAI-Organization header should match organization for API key",
+    llm_provider="openai",
+    model="gpt-6.2-sol",
+    body={"code": "mismatched_organization"},
+)
+
 @pytest.mark.parametrize(
     ("sent", "caller_failure"),
     [
@@ -3544,10 +3552,9 @@ def test_caller_credential_headers_of_any_shape_are_read_without_raising(
         model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
     )
 
-    assert (
-        is_caller_credential_failure(deployment, {}, {"litellm_params": sent, "call_type": "acompletion"}, 401)
-        is caller_failure
-    )
+    details: Final = {"litellm_params": sent, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
 
 
 @pytest.mark.parametrize(
@@ -3573,10 +3580,9 @@ def test_a_provider_specific_header_counts_only_on_routes_that_send_it(
         }
     }
 
-    assert (
-        is_caller_credential_failure(deployment, {}, {"litellm_params": sent, "call_type": call_type}, 401)
-        is caller_failure
-    )
+    details: Final = {"litellm_params": sent, "call_type": call_type}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
 
 
 @pytest.mark.parametrize(
@@ -3603,5 +3609,35 @@ def test_a_caller_credential_header_counts_only_on_routes_that_send_it(
     )
     details: Final = {"litellm_params": {"extra_headers": {header: "caller-value"}}, "call_type": call_type}
 
-    assert is_caller_credential_failure(deployment, {}, details, 401) is caller_failure
+    assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    ("rejection", "caller_failure"),
+    [
+        pytest.param(_ORGANIZATION_REJECTED, True, id="organization_code"),
+        pytest.param(
+            litellm.AuthenticationError(
+                message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
+            ),
+            True,
+            id="project_code_kept_only_in_the_message",
+        ),
+        pytest.param(
+            litellm.AuthenticationError(message="Incorrect API key provided", llm_provider="openai", model="m"),
+            False,
+            id="key_rejection",
+        ),
+        pytest.param(None, False, id="no_exception"),
+    ],
+)
+def test_a_caller_organization_counts_only_when_the_provider_rejected_the_account(
+    rejection: object, caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
+    )
+    details: Final = {"litellm_params": {"organization": "org-caller"}, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, rejection) is caller_failure
 
