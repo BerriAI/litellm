@@ -9,11 +9,11 @@ import json
 import os
 import re
 import tracemalloc
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from itertools import chain
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 from unittest.mock import MagicMock, patch
 
 import aiohttp
@@ -7837,3 +7837,398 @@ async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_spe
         )
 
     assert logged["messages"] == _SPEECH_STYLE_MASKED_MESSAGES
+
+
+_CARD_NUMBER: Final = "4111 1111 1111 1111"
+_ENTITY_PATTERNS: Final = ((PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN), (PiiEntityType.CREDIT_CARD, _CARD_PATTERN))
+_TextGate: TypeAlias = Callable[[str], Awaitable[None]]
+
+
+async def _no_gate(text: str) -> None:
+    return None
+
+
+def _phone_and_card_findings(text: str) -> list[PresidioAnalyzeResponseItem]:
+    return [
+        PresidioAnalyzeResponseItem(
+            entity_type=entity_type.value,
+            start=match.start(),
+            end=match.end(),
+            score=0.75,
+            analysis_explanation=None,
+        )
+        for entity_type, pattern in _ENTITY_PATTERNS
+        for match in pattern.finditer(text)
+    ]
+
+
+def _phones_masked(text: str) -> _PresidioAnonymizeReply:
+    return _PresidioAnonymizeReply(text=_PHONE_PATTERN.sub("<PHONE_NUMBER>", text), items=())
+
+
+@asynccontextmanager
+async def _guardrail_over_gated_presidio(
+    action: PiiAction,
+    *,
+    before_analyze_reply: _TextGate = _no_gate,
+    before_anonymize_reply: _TextGate = _no_gate,
+    output_parse_pii: bool = False,
+) -> AsyncIterator[OPTIONAL_PresidioPIIMasking]:
+    """A guardrail over a local Presidio that finds phone numbers and cards, and awaits a gate before each reply."""
+
+    async def analyze(request: web.Request) -> web.Response:
+        text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
+        await before_analyze_reply(text)
+        return web.json_response(_phone_and_card_findings(text))
+
+    async def anonymize(request: web.Request) -> web.Response:
+        text: Final = _ANONYMIZE_REQUEST.validate_json(await request.read())["text"]
+        await before_anonymize_reply(text)
+        return web.json_response(_phones_masked(text))
+
+    app: Final = web.Application()
+    app.router.add_post("/analyze", analyze)
+    app.router.add_post("/anonymize", anonymize)
+    async with TestServer(app) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            output_parse_pii=output_parse_pii,
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: action, PiiEntityType.CREDIT_CARD: action},
+        )
+        try:
+            yield guardrail
+        finally:
+            await guardrail._close_http_session()
+
+
+def _meeting_of(expected: int) -> tuple[_TextGate, Callable[[], int]]:
+    """A gate that holds each call until `expected` calls are inside it at once, and the most it ever held."""
+    inside: Final[list[str]] = []
+    peaks: Final[list[int]] = [0]
+    met: Final = asyncio.Event()
+
+    async def gate(text: str) -> None:
+        inside.append(text)
+        peaks.append(len(inside))
+        if len(inside) >= expected:
+            met.set()
+        try:
+            await asyncio.wait_for(met.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            met.set()
+        finally:
+            inside.remove(text)
+
+    return gate, lambda: max(peaks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gated", ["analyzer", "anonymizer"])
+async def test_the_messages_of_one_request_are_in_presidio_together(
+    gated: str, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    gate, peak = _meeting_of(3)
+    gates: Final = {"before_analyze_reply": gate} if gated == "analyzer" else {"before_anonymize_reply": gate}
+    texts: Final = tuple(f"message {index}: call {_PHONE}" for index in range(3))
+    async with _guardrail_over_gated_presidio(PiiAction.MASK, **gates) as guardrail:
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key,
+            cache=mock_cache,
+            data={"messages": [{"role": "user", "content": text} for text in texts]},
+            call_type="completion",
+        )
+
+    assert [message["content"] for message in result["messages"]] == [
+        f"message {index}: call <PHONE_NUMBER>" for index in range(3)
+    ]
+    assert peak() == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("output_parse_pii", "token"), [(False, "<PHONE_NUMBER>"), (True, "<PHONE_NUMBER_1>")])
+async def test_two_requests_on_one_guardrail_are_in_the_analyzer_together(
+    output_parse_pii: bool, token: str, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    gate, peak = _meeting_of(2)
+    async with _guardrail_over_gated_presidio(
+        PiiAction.MASK, before_analyze_reply=gate, output_parse_pii=output_parse_pii
+    ) as guardrail:
+        results: Final = await asyncio.gather(
+            *(
+                guardrail.async_pre_call_hook(
+                    user_api_key_dict=mock_user_api_key,
+                    cache=mock_cache,
+                    data={"messages": [{"role": "user", "content": f"request {index}: call {_PHONE}"}]},
+                    call_type="completion",
+                )
+                for index in range(2)
+            )
+        )
+
+    assert [result["messages"][0]["content"] for result in results] == [
+        f"request {index}: call {token}" for index in range(2)
+    ]
+    assert peak() == 2
+
+
+@pytest.mark.asyncio
+async def test_numbered_tokens_follow_message_order_when_presidio_would_answer_a_later_message_first(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    later_message_arrived: Final = asyncio.Event()
+
+    async def hold_the_first_message(text: str) -> None:
+        if text.startswith("second"):
+            later_message_arrived.set()
+            return
+        try:
+            await asyncio.wait_for(later_message_arrived.wait(), timeout=0.3)
+        except asyncio.TimeoutError:
+            return
+        await asyncio.sleep(0.05)
+
+    async with _guardrail_over_gated_presidio(
+        PiiAction.MASK, before_anonymize_reply=hold_the_first_message, output_parse_pii=True
+    ) as guardrail:
+        data: Final = {
+            "messages": [
+                {"role": "user", "content": "first: call 212-555-0147"},
+                {"role": "user", "content": "second: call 212-555-0148"},
+            ]
+        }
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key, cache=mock_cache, data=data, call_type="completion"
+        )
+
+    assert [message["content"] for message in result["messages"]] == [
+        "first: call <PHONE_NUMBER_1>",
+        "second: call <PHONE_NUMBER_2>",
+    ]
+    assert result["metadata"]["pii_tokens"] == {
+        "<PHONE_NUMBER_1>": "212-555-0147",
+        "<PHONE_NUMBER_2>": "212-555-0148",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_request_is_blocked_on_its_earliest_blocked_message_when_a_later_one_is_found_first(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    later_message_arrived: Final = asyncio.Event()
+
+    async def hold_the_first_message(text: str) -> None:
+        if text.startswith("second"):
+            later_message_arrived.set()
+            return
+        await asyncio.wait_for(later_message_arrived.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+
+    async with _guardrail_over_gated_presidio(
+        PiiAction.BLOCK, before_analyze_reply=hold_the_first_message
+    ) as guardrail:
+        with pytest.raises(BlockedPiiEntityError) as blocked:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=mock_user_api_key,
+                cache=mock_cache,
+                data={
+                    "messages": [
+                        {"role": "user", "content": f"first: card {_CARD_NUMBER}"},
+                        {"role": "user", "content": f"second: call {_PHONE}"},
+                    ]
+                },
+                call_type="completion",
+            )
+
+    assert blocked.value.entity_type == PiiEntityType.CREDIT_CARD.value
+
+
+@pytest.mark.asyncio
+async def test_a_request_is_blocked_while_presidio_still_holds_its_later_messages(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    release: Final = asyncio.Event()
+    answered: Final[list[str]] = []
+
+    async def hold_the_second_message(text: str) -> None:
+        try:
+            if text.startswith("second"):
+                await asyncio.wait_for(release.wait(), timeout=2)
+        finally:
+            answered.append(text)
+
+    async with _guardrail_over_gated_presidio(
+        PiiAction.BLOCK, before_analyze_reply=hold_the_second_message
+    ) as guardrail:
+        with pytest.raises(BlockedPiiEntityError) as blocked:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=mock_user_api_key,
+                cache=mock_cache,
+                data={
+                    "messages": [
+                        {"role": "user", "content": f"first: card {_CARD_NUMBER}"},
+                        {"role": "user", "content": f"second: call {_PHONE}"},
+                    ]
+                },
+                call_type="completion",
+            )
+        answered_when_blocked: Final = tuple(answered)
+        release.set()
+
+    assert blocked.value.entity_type == PiiEntityType.CREDIT_CARD.value
+    assert answered_when_blocked == (f"first: card {_CARD_NUMBER}",)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_numbered_scan_that_waits_its_turn_leaves_the_scan_ahead_of_it_intact() -> None:
+    first_is_in_presidio: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def hold_the_first_message(text: str) -> None:
+        if text.startswith("first"):
+            first_is_in_presidio.set()
+            await asyncio.wait_for(release.wait(), timeout=2)
+
+    request_data: Final[dict[str, object]] = {}
+    async with _guardrail_over_gated_presidio(
+        PiiAction.MASK, before_anonymize_reply=hold_the_first_message, output_parse_pii=True
+    ) as guardrail:
+        first: Final = asyncio.ensure_future(
+            guardrail.check_pii(
+                text="first: call 212-555-0147", output_parse_pii=True, presidio_config=None, request_data=request_data
+            )
+        )
+        await first_is_in_presidio.wait()
+        waiting: Final = asyncio.ensure_future(
+            guardrail.check_pii(
+                text="second: call 212-555-0148", output_parse_pii=True, presidio_config=None, request_data=request_data
+            )
+        )
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        third: Final = asyncio.ensure_future(
+            guardrail.check_pii(
+                text="third: call 212-555-0149", output_parse_pii=True, presidio_config=None, request_data=request_data
+            )
+        )
+        await asyncio.sleep(0)
+        release.set()
+        masked: Final = (await first, await third)
+
+    assert masked == ("first: call <PHONE_NUMBER_1>", "third: call <PHONE_NUMBER_2>")
+
+
+class _DroppingPresidioTransport(asyncio.Transport):
+    """One in-memory keep-alive connection to a Presidio that finds phone numbers. The first time a path arrives
+    on a connection that already answered, it drops the connection without answering, closed or reset."""
+
+    def __init__(self, protocol: ResponseHandler, dropped: list[str], resets: bool) -> None:
+        super().__init__()
+        self._protocol: Final = protocol
+        self._dropped: Final = dropped
+        self._resets: Final = resets
+        self._received = b""
+        self._answered = False
+        self._closing = False
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        self._received += bytes(data)
+        head, separator, body = self._received.partition(b"\r\n\r\n")
+        if not separator:
+            return
+        request_line, *header_lines = head.decode().split("\r\n")
+        headers: Final = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in header_lines)}
+        if len(body) < int(headers.get("content-length", "0")):
+            return
+        self._received = b""
+        path: Final = request_line.split(" ")[1]
+        if self._answered and path not in self._dropped:
+            self._dropped.append(path)
+            self._closing = True
+            lost: Final = ConnectionResetError("Connection reset by peer") if self._resets else None
+            asyncio.get_running_loop().call_soon(self._protocol.connection_lost, lost)
+            return
+        text: Final = json.loads(body)["text"]
+        reply: Final = json.dumps(
+            _phone_and_card_findings(text) if path == "/analyze" else _phones_masked(text)
+        ).encode()
+        self._answered = True
+        asyncio.get_running_loop().call_soon(
+            self._protocol.data_received,
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(reply)}\r\n\r\n".encode()
+            + reply,
+        )
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+    def close(self) -> None:
+        if not self._closing:
+            self._closing = True
+            asyncio.get_running_loop().call_soon(self._protocol.connection_lost, None)
+
+    def abort(self) -> None:
+        self.close()
+
+    def get_extra_info(self, name: str, default: object = None) -> object:
+        return default
+
+    def can_write_eof(self) -> bool:
+        return False
+
+    def get_write_buffer_size(self) -> int:
+        return 0
+
+    def pause_reading(self) -> None:
+        return None
+
+    def resume_reading(self) -> None:
+        return None
+
+
+class _DroppingPresidioConnector(aiohttp.BaseConnector):
+    def __init__(self, dropped: list[str], resets: bool) -> None:
+        super().__init__()
+        self._dropped: Final = dropped
+        self._resets: Final = resets
+
+    async def _create_connection(  # pyright: ignore[reportImplicitOverride]  # aiohttp's connector extension point
+        self, req: aiohttp.ClientRequest, traces: Sequence[object], timeout: aiohttp.ClientTimeout
+    ) -> ResponseHandler:
+        protocol: Final = ResponseHandler(asyncio.get_running_loop())
+        protocol.connection_made(_DroppingPresidioTransport(protocol, self._dropped, self._resets))
+        return protocol
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resets", [False, True], ids=["closed", "reset"])
+async def test_a_scan_is_sent_once_more_when_presidio_drops_its_pooled_connection(
+    resets: bool, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    dropped: Final[list[str]] = []
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://presidio.test/",
+        presidio_anonymizer_api_base="http://presidio.test/",
+        pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+    )
+    guardrail._http_session = aiohttp.ClientSession(connector=_DroppingPresidioConnector(dropped, resets))
+
+    async def masked(text: str) -> str:
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key,
+            cache=mock_cache,
+            data={"messages": [{"role": "user", "content": text}]},
+            call_type="completion",
+        )
+        return result["messages"][0]["content"]
+
+    try:
+        scanned: Final = (await masked(f"first {_PHONE}"), await masked(f"second {_PHONE}"))
+    finally:
+        await guardrail._close_http_session()
+
+    assert scanned == ("first <PHONE_NUMBER>", "second <PHONE_NUMBER>")
+    assert sorted(dropped) == ["/analyze", "/anonymize"], "both calls should have gone out on a dropped connection"
