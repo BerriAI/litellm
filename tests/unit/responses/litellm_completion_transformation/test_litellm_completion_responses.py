@@ -1,7 +1,9 @@
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
+from functools import reduce
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -18,7 +20,7 @@ from openai.types.responses.response_function_web_search import (
     ActionSearchSource,
     ResponseFunctionWebSearch,
 )
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, PREVIOUS_RESPONSE_IDS_METADATA_KEY
@@ -6214,26 +6216,405 @@ class TestHostedWebSearchReplay:
         assert json.loads(content[content.index("{") :]) == input_item
 
     @pytest.mark.parametrize(
-        "fields",
+        "item",
         (
-            {"status": "completed"},
-            {"id": "ws_invalid"},
-            {"id": 42, "status": "completed"},
-            {"id": "ws_invalid", "status": "invalid"},
-            {"id": "ws_invalid", "status": "completed", "action": None},
-            {"id": "ws_invalid", "status": "completed", "action": 42},
-            {"id": "ws_invalid", "status": "completed", "action": {"type": "invalid"}},
-            {"id": "ws_invalid", "status": "completed", "action": {"type": "find_in_page"}},
+            {"type": "web_search_call", "action": {"type": "search", "query": "litellm release", "queries": ["a"]}},
+            {"type": "web_search_call", "status": "completed"},
+            {"type": "web_search_call", "id": "ws_no_status"},
+            {"type": "web_search_call", "status": "in_progress", "action": {"type": "search", "query": "pending"}},
+            {"type": "web_search_call", "id": "ws_1", "status": "open", "action": {"type": "search", "query": "q"}},
+            {"type": "web_search_call"},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search"}},
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "status": "completed",
+                "action": {"type": "search", "queries": ["a"]},
+            },
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "status": "completed",
+                "action": {"type": "find_in_page", "pattern": "x"},
+            },
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "status": "completed",
+                "action": {"type": "find_in_page", "url": "u"},
+            },
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "find_in_page"}},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "open_page"}},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "other"}},
+            {"type": "web_search_call", "action": {"type": "other"}, "encrypted_content": "opaque"},
         ),
         ids=(
-            "missing-id",
-            "missing-status",
+            "no-id-or-status",
+            "no-id-or-action",
+            "no-status-or-action",
+            "pending-without-id",
+            "status-outside-openais-four",
+            "type-only",
+            "search-without-query",
+            "search-with-only-queries",
+            "find-without-url",
+            "find-without-pattern",
+            "find-without-url-or-pattern",
+            "open-page-without-url",
+            "other-action",
+            "other-action-without-id-or-status",
+        ),
+    )
+    def test_replays_a_search_with_the_fields_codex_leaves_out(self, item: Mapping[str, object]) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                dict(item),
+                {"role": "assistant", "content": "Found it"},
+                {"role": "user", "content": "Which query did you use?"},
+            ],
+            responses_api_request={},
+        )
+
+        assert [message["role"] for message in messages] == ["user", "assistant", "assistant", "user"]
+        assert set(messages[1]) == {"role", "content"}
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert content.startswith("Hosted web search: ")
+        assert json.loads(content.removeprefix("Hosted web search: ")) == item
+
+    def test_a_partial_search_replays_in_the_field_order_of_a_complete_one(self) -> None:
+        complete: Final = {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {"type": "search", "query": "litellm release"},
+        }
+        partial: Final = {"type": "web_search_call", "id": "ws_1", "status": "completed"}
+
+        complete_text, partial_text = (
+            LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
+                input_item=item
+            )[0]["content"]
+            for item in (complete, partial)
+        )
+
+        assert isinstance(complete_text, str) and isinstance(partial_text, str)
+        complete_fields: Final = json.loads(complete_text.removeprefix("Hosted web search: "))
+        assert partial_text == "Hosted web search: " + json.dumps(
+            {key: value for key, value in complete_fields.items() if key != "action"}, separators=(",", ":")
+        )
+
+    def test_replays_a_partial_search_holding_sdk_objects_and_nulls(self) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "action": {
+                        "type": "search",
+                        "query": "litellm release",
+                        "queries": None,
+                        "sources": [ActionSearchSource(type="url", url="https://example.com/release")],
+                    },
+                },
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: ")) == {
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "litellm release",
+                "sources": [{"type": "url", "url": "https://example.com/release"}],
+            },
+        }
+
+    def test_keeps_a_pending_search_without_id_beside_a_finished_one_without_id(self) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Find the ferry timetable"},
+                {"type": "web_search_call", "status": "completed", "action": {"type": "search", "query": "ferry"}},
+                {
+                    "type": "web_search_call",
+                    "status": "in_progress",
+                    "action": {"type": "find_in_page", "pattern": "Saturday departures"},
+                },
+                {"role": "user", "content": "Which pattern did you look for?"},
+            ],
+            responses_api_request={},
+        )
+
+        assistant_parts: Final = chain.from_iterable(
+            message["content"] for message in messages if message["role"] == "assistant"
+        )
+        replayed: Final = [json.loads(part["text"].removeprefix("Hosted web search: ")) for part in assistant_parts]
+        assert [search.get("action") for search in replayed] == [
+            {"type": "search", "query": "ferry"},
+            {"type": "find_in_page", "pattern": "Saturday departures"},
+        ]
+
+    @pytest.mark.parametrize("search_id", (["ws_1"], {"id": "ws_1"}), ids=("list-id", "dict-id"))
+    def test_rejects_a_pending_search_whose_id_is_not_a_string(self, search_id: object) -> None:
+        with pytest.raises(
+            litellm.BadRequestError, match=re.escape("input[1].id: Input should be a valid string")
+        ) as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", "id": search_id, "status": "in_progress"},
+                    {"role": "user", "content": "Which query did you use?"},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.param == "input[1].id"
+
+    @pytest.mark.parametrize("iterates_to", (None, ("abc",)), ids=("not-iterable", "iterates-to-non-pairs"))
+    def test_rejects_a_partial_search_whose_action_nothing_can_serialize(
+        self, iterates_to: tuple[str, ...] | None
+    ) -> None:
+        class Unserializable:
+            def __iter__(self) -> Iterator[str]:
+                if iterates_to is None:
+                    raise TypeError("not iterable")
+                return iter(iterates_to)
+
+        with pytest.raises(litellm.BadRequestError, match="Invalid web_search_call input item") as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", "status": "completed", "action": Unserializable()},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.status_code == 400
+
+    @pytest.mark.parametrize(
+        ("search", "param"),
+        (
+            ({"status": "completed", "note": object()}, "input[1].note"),
+            ({"action": {"type": "search", "query": "litellm release", "note": object()}}, "input[1].action.note"),
+            (
+                {"status": "completed", "found": ActionSearch(type="search", query="litellm"), "note": object()},
+                "input[1].note",
+            ),
+        ),
+        ids=("item-key", "action-key", "beside-an-sdk-object"),
+    )
+    def test_names_the_extra_key_of_a_partial_search_holding_a_value_nothing_can_serialize(
+        self, search: Mapping[str, object], param: str
+    ) -> None:
+        with pytest.raises(
+            litellm.BadRequestError, match=re.escape(f"{param}: Input should be JSON serializable")
+        ) as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", **search},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.param == param
+
+    def test_replays_a_partial_search_holding_an_sdk_object_whose_class_was_never_built_in_an_extra_key(self) -> None:
+        class DeferredNote(BaseModel):
+            model_config = ConfigDict(defer_build=True, frozen=True)
+            text: str
+
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "note": {"found": [DeferredNote.model_construct(text="release notes")]},
+                },
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: "))["note"] == {"found": [{"text": "release notes"}]}
+
+    @pytest.mark.parametrize("shape", ("cycle", "deep-object", "deep-json"))
+    def test_rejects_a_partial_search_holding_a_cyclic_or_deeply_nested_value_that_cannot_be_serialized(
+        self, shape: str
+    ) -> None:
+        cycle: Final[dict[str, object]] = {}  # mutable-ok: a cycle needs a container that refers to itself
+        cycle["self"] = [cycle]
+        leaf: Final = {"leaf": object()} if shape == "deep-object" else {"leaf": "ok"}
+        deep: Final = reduce(lambda inner, _: {"next": inner}, range(200), cast(object, leaf))
+
+        note: Final = cycle if shape == "cycle" else deep
+
+        with pytest.raises(litellm.BadRequestError, match="Input should be JSON serializable") as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", "status": "completed", "note": note},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.status_code == 400
+        assert str(error.value.param).startswith("input[1].note")
+
+    def test_replays_a_partial_search_whose_action_is_an_sdk_object(self) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "action": ActionSearch.model_construct(type="search", queries=["litellm release"]),
+                },
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: ")) == {
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "queries": ["litellm release"]},
+        }
+
+    @pytest.mark.parametrize("nesting", ("action", "source"))
+    def test_replays_a_partial_search_holding_sdk_objects_whose_class_was_never_built(self, nesting: str) -> None:
+        class DeferredSearchSource(BaseModel):
+            model_config = ConfigDict(defer_build=True, frozen=True)
+            type: Literal["url"]
+            url: str
+
+        class DeferredSearchAction(BaseModel):
+            model_config = ConfigDict(defer_build=True, frozen=True)
+            type: Literal["search"]
+            query: str | None = None
+            sources: tuple[DeferredSearchSource, ...] | None = None
+
+        source: Final = DeferredSearchSource.model_construct(type="url", url="https://example.com/release")
+        action: Final = (
+            DeferredSearchAction.model_construct(type="search", query="litellm release", sources=(source,))
+            if nesting == "action"
+            else {"type": "search", "query": "litellm release", "sources": [source]}
+        )
+
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {"type": "web_search_call", "status": "completed", "action": action},
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: ")) == {
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "litellm release",
+                "sources": [{"type": "url", "url": "https://example.com/release"}],
+            },
+        }
+
+    def test_names_the_invalid_search_after_a_valid_one_holding_an_sdk_action(self) -> None:
+        with pytest.raises(
+            litellm.BadRequestError, match=re.escape("input[2].id: Input should be a valid string")
+        ) as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {
+                        "type": "web_search_call",
+                        "id": "ws_ok",
+                        "status": "completed",
+                        "action": ActionSearch(type="search", query="litellm release"),
+                    },
+                    {"type": "web_search_call", "id": 42},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.param == "input[2].id"
+
+    @pytest.mark.parametrize(
+        ("with_nulls", "left_out"),
+        (
+            ({"id": None, "status": "completed"}, {"status": "completed"}),
+            ({"id": "ws_1", "status": None}, {"id": "ws_1"}),
+            ({"id": "ws_1", "action": None}, {"id": "ws_1"}),
+            (
+                {"action": {"type": "search", "query": None, "queries": ["litellm release"]}},
+                {"action": {"type": "search", "queries": ["litellm release"]}},
+            ),
+            (
+                {"action": {"type": "find_in_page", "url": None, "pattern": "Released"}},
+                {"action": {"type": "find_in_page", "pattern": "Released"}},
+            ),
+        ),
+        ids=("null-id", "null-status", "null-action", "null-query", "null-find-url"),
+    )
+    def test_replays_a_null_field_the_same_as_a_left_out_one(
+        self, with_nulls: Mapping[str, object], left_out: Mapping[str, object]
+    ) -> None:
+        replays: Final = [
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[{"role": "user", "content": "Search"}, {"type": "web_search_call", **fields}],
+                responses_api_request={},
+            )[1]
+            for fields in (with_nulls, left_out)
+        ]
+
+        assert replays[0] == replays[1]
+
+    def test_replays_a_search_source_of_a_type_other_than_url(self) -> None:
+        item: Final = {
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "query": "weather", "sources": [{"type": "api", "name": "oai-weather"}]},
+        }
+
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[{"role": "user", "content": "Search"}, item], responses_api_request={}
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: ")) == item
+
+    @pytest.mark.parametrize(
+        "fields",
+        (
+            {"id": 42, "status": "completed"},
+            {"id": "ws_invalid", "status": "completed", "action": 42},
+            {"id": "ws_invalid", "status": "completed", "action": {"type": "invalid"}},
+            {"status": 42},
+            {"action": {"type": "search", "query": 42}},
+            {"action": {"type": "search", "queries": "litellm"}},
+            {"action": {"type": "find_in_page", "url": 7}},
+            {"action": {}},
+        ),
+        ids=(
             "invalid-id",
-            "invalid-status",
-            "null-action",
             "invalid-action-type",
             "unknown-action",
-            "incomplete-action",
+            "non-string-status-without-id",
+            "non-string-query-without-id",
+            "string-queries-without-id",
+            "non-string-url-without-id",
+            "action-without-type",
         ),
     )
     def test_rejects_search_with_other_invalid_fields(self, fields: Mapping[str, object]) -> None:
@@ -6244,21 +6625,35 @@ class TestHostedWebSearchReplay:
 
         assert error.value.status_code == 400
 
-    def test_names_the_missing_search_id_in_the_error(self) -> None:
-        with pytest.raises(litellm.BadRequestError, match=r"input\[1\]\.id: Field required") as error:
+    @pytest.mark.parametrize(
+        ("search", "param", "message"),
+        (
+            ({"id": 42}, "input[1].id", "input[1].id: Input should be a valid string"),
+            (
+                {"action": {"type": "find_in_page", "url": 7}},
+                "input[1].action.url",
+                "input[1].action.url: Input should be a valid string",
+            ),
+            (
+                {"action": {"type": "search", "query": "q", "sources": [{"type": "url", "url": 7}]}},
+                "input[1].action.sources[0].url",
+                "input[1].action.sources[0].url: Input should be a valid string",
+            ),
+            ({"action": {"type": "invalid"}}, "input[1].action.type", "input[1].action.type: Input tag 'invalid'"),
+            ({"action": {}}, "input[1].action.type", "input[1].action.type: Unable to extract tag"),
+        ),
+        ids=("id", "nested-action-field", "source-in-a-list", "unknown-action-type", "action-without-type"),
+    )
+    def test_names_the_invalid_search_field_in_the_error(
+        self, search: Mapping[str, object], param: str, message: str
+    ) -> None:
+        with pytest.raises(litellm.BadRequestError, match=re.escape(message)) as error:
             LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-                input=[
-                    {"role": "user", "content": "Open example.com"},
-                    {
-                        "type": "web_search_call",
-                        "status": "completed",
-                        "action": {"type": "open_page", "url": "https://example.com/"},
-                    }
-                ],
+                input=[{"role": "user", "content": "Open example.com"}, {"type": "web_search_call", **search}],
                 responses_api_request={},
             )
 
-        assert error.value.param == "input[1].id"
+        assert error.value.param == param
 
     @pytest.mark.parametrize("order", ((0, 1, 2, 3), (1, 0, 3, 2), (1, 3, 0, 2)))
     @pytest.mark.parametrize("modify_params", (False, True))

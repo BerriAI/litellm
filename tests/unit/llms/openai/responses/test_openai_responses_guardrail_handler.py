@@ -4668,14 +4668,49 @@ class TestStructuredMessagesWriteBack:
         ]
 
     @pytest.mark.asyncio
-    async def test_web_search_call_item_preserved_verbatim(self):
+    @pytest.mark.parametrize(
+        "web_search_item",
+        (
+            {
+                "id": "ws_123",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "codename memo"},
+            },
+            {"type": "web_search_call", "action": {"type": "search", "query": "codename memo"}},
+            {"type": "web_search_call"},
+            {
+                "id": "ws_123",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "queries": ["memo"]},
+            },
+            {
+                "id": "ws_123",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "find_in_page", "pattern": "memo"},
+            },
+            {"type": "web_search_call", "action": {"type": "other"}},
+            {
+                "id": None,
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "memo"},
+            },
+        ),
+        ids=(
+            "complete",
+            "no-id-or-status",
+            "type-only",
+            "search-with-only-queries",
+            "find-without-url",
+            "other-action",
+            "null-id",
+        ),
+    )
+    async def test_web_search_call_item_preserved_verbatim(self, web_search_item: dict[str, object]):
         handler = OpenAIResponsesHandler()
-        web_search_item = {
-            "id": "ws_123",
-            "type": "web_search_call",
-            "status": "completed",
-            "action": {"type": "search", "query": "codename memo"},
-        }
         data = {
             "model": "gpt-5.6",
             "input": [

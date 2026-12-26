@@ -1,7 +1,7 @@
 import builtins
 import json
 from collections.abc import Mapping, Sequence
-from typing import Final, Literal, Optional, Union
+from typing import Annotated, Final, Literal, Optional, Union
 
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 from openai.types.responses.response_function_web_search import (
@@ -12,8 +12,8 @@ from openai.types.responses.response_function_web_search import (
     ResponseFunctionWebSearch,
 )
 from openai.types.responses.response_output_refusal import ResponseOutputRefusal
-from pydantic import ConfigDict, PrivateAttr, TypeAdapter, ValidationError
-from typing_extensions import TypedDict
+from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject
 
@@ -195,6 +195,52 @@ def with_hosted_web_tool_arguments(action: Action, arguments: str) -> Action:
             return action.model_copy(update={"url": None})
         case _:
             return action
+
+
+class _ReplayedSearchSource(TypedDict):
+    type: ReadOnly[str]
+    url: NotRequired[ReadOnly[str | None]]
+    name: NotRequired[ReadOnly[str | None]]
+
+
+class _ReplayedSearchAction(TypedDict):
+    type: ReadOnly[Literal["search"]]
+    query: NotRequired[ReadOnly[str | None]]
+    queries: NotRequired[ReadOnly[tuple[str, ...] | None]]
+    sources: NotRequired[ReadOnly[tuple[_ReplayedSearchSource, ...] | None]]
+
+
+class _ReplayedOpenPageAction(TypedDict):
+    type: ReadOnly[Literal["open_page"]]
+    url: NotRequired[ReadOnly[str | None]]
+
+
+class _ReplayedFindAction(TypedDict):
+    type: ReadOnly[Literal["find_in_page"]]
+    url: NotRequired[ReadOnly[str | None]]
+    pattern: NotRequired[ReadOnly[str | None]]
+
+
+class _ReplayedOtherAction(TypedDict):
+    type: ReadOnly[Literal["other"]]
+
+
+class _ReplayedWebSearchCall(TypedDict):
+    type: ReadOnly[Literal["web_search_call"]]
+    id: NotRequired[ReadOnly[str | None]]
+    status: NotRequired[ReadOnly[str | None]]
+    action: NotRequired[
+        ReadOnly[
+            Annotated[
+                _ReplayedSearchAction | _ReplayedOpenPageAction | _ReplayedFindAction | _ReplayedOtherAction,
+                Field(discriminator="type"),
+            ]
+            | None
+        ]
+    ]
+
+
+REPLAYED_WEB_SEARCH_CALL: Final = TypeAdapter(_ReplayedWebSearchCall)
 
 
 class OutputImageGenerationCall(BaseLiteLLMOpenAIResponseObject):

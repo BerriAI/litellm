@@ -29,7 +29,8 @@ from openai.types.responses.response_create_params import ResponseInputParam
 from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomParam
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic_core import ErrorDetails, PydanticSerializationError, to_jsonable_python
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -167,6 +168,7 @@ from litellm.types.llms.openai import (
     ValidChatCompletionMessageContentTypesLiteral,
 )
 from litellm.types.responses.main import (
+    REPLAYED_WEB_SEARCH_CALL,
     WEB_SEARCH_CALL_ID_PREFIX,
     CustomToolCallOutputItem,
     GenericResponseOutputItem,
@@ -747,28 +749,131 @@ class _InvalidWebSearchCall(BadRequestError):
     pass
 
 
-def _invalid_web_search_call(exc: ValidationError, item_path: str = "") -> _InvalidWebSearchCall | None:
-    errors: Final = exc.errors(include_url=False, include_input=False)
-    if len(errors) == 1 and errors[0]["type"] == "missing" and errors[0]["loc"] == ("action",):
+_INPUT_ITEM_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+def _without_sdk_model(value: object) -> object:
+    return value.model_dump(mode="json", exclude_none=True) if isinstance(value, BaseModel) else value
+
+
+@dataclass(frozen=True, slots=True)
+class _UnserializableSearch:
+    fields: Mapping[str, object]
+    path: tuple[str | int, ...]
+
+
+_MAX_REPLAY_DEPTH: Final = 64
+_SERIALIZATION_ERRORS: Final = (PydanticSerializationError, TypeError, ValueError, RecursionError)
+_JSON_VALUE: Final = TypeAdapter(object)
+
+
+def _json_leaf(value: object, path: tuple[str | int, ...]) -> tuple[object, tuple[str | int, ...] | None]:
+    try:
+        return _JSON_VALUE.validate_python(to_jsonable_python(value)), None
+    except _SERIALIZATION_ERRORS:
+        return value, path
+
+
+def _json_entries(
+    entries: Iterable[tuple[str | int, object]], path: tuple[str | int, ...], ancestors: frozenset[int]
+) -> tuple[tuple[tuple[str | int, object], ...], tuple[str | int, ...] | None]:
+    converted: Final = tuple((key, _json_safe(entry, (*path, key), ancestors)) for key, entry in entries)
+    first_bad: Final = next((bad for _, (_, bad) in converted if bad is not None), None)
+    return tuple((key, safe) for key, (safe, _) in converted), first_bad
+
+
+def _json_safe(
+    value: object, path: tuple[str | int, ...] = (), ancestors: frozenset[int] = frozenset()
+) -> tuple[object, tuple[str | int, ...] | None]:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value, None
+    if id(value) in ancestors:
+        return value, path
+    try:
+        plain: Final = _without_sdk_model(value)
+    except _SERIALIZATION_ERRORS:
+        return value, path
+    if len(path) >= _MAX_REPLAY_DEPTH:
+        return plain, path
+    inner: Final = ancestors | frozenset((id(value),))
+    try:
+        fields: Final = _INPUT_ITEM_FIELDS.validate_python(plain)
+    except ValidationError:
+        parts: Final = () if isinstance(plain, (bytes, bytearray)) else parts_of(plain)
+        if not parts:
+            return _json_leaf(plain, path)
+        converted_parts, parts_bad = _json_entries(enumerate(parts), path, inner)
+        return tuple(part for _, part in converted_parts), parts_bad
+    entries, entries_bad = _json_entries(fields.items(), path, inner)
+    return MappingProxyType(dict(entries)), entries_bad
+
+
+def _plain_web_search_call(item: object) -> Mapping[str, object] | _UnserializableSearch | None:
+    try:
+        fields: Final = _INPUT_ITEM_FIELDS.validate_python(_without_sdk_model(item))
+    except ValidationError:
         return None
-    paths: Final = [".".join(filter(None, (item_path, *map(str, error["loc"])))) for error in errors]
-    fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
+    safe, bad_path = _json_safe(fields)
+    if bad_path is not None:
+        return _UnserializableSearch(_INPUT_ITEM_FIELDS.validate_python(safe), bad_path)
+    return _INPUT_ITEM_FIELDS.validate_python(to_jsonable_python(safe, exclude_none=True, fallback=dict))
+
+
+def _validated_fields(item: object, plain: Mapping[str, object] | _UnserializableSearch | None) -> object:
+    match plain:
+        case None:
+            return item
+        case _UnserializableSearch(fields=fields):
+            return fields
+        case _:
+            return plain
+
+
+_UNION_TAG_ERRORS: Final = frozenset({"union_tag_invalid", "union_tag_not_found"})
+
+
+def _path_text(item_path: str, loc: Sequence[str | int]) -> str:
+    segments: Final = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in loc)
+    return (item_path + segments).lstrip(".")
+
+
+def _request_path(item_path: str, error: ErrorDetails) -> str:
+    loc: Final = error["loc"]
+    member_loc: Final = loc[:1] + loc[2:] if loc[:1] == ("action",) and len(loc) > 1 else loc
+    request_loc: Final = (*member_loc, "type") if error["type"] in _UNION_TAG_ERRORS else member_loc
+    return _path_text(item_path, request_loc)
+
+
+def _invalid_search(param: str, detail: str) -> _InvalidWebSearchCall:
     return _InvalidWebSearchCall(
-        message=f"Invalid web_search_call input item. {'; '.join(fields)}",
+        message=f"Invalid web_search_call input item. {detail}",
         model="",
         llm_provider="",
-        body={"param": paths[0]},
+        body={"param": param},
     )
+
+
+def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSearchCall | None:
+    plain: Final = _plain_web_search_call(item)
+    try:
+        REPLAYED_WEB_SEARCH_CALL.validate_python(_validated_fields(item, plain))
+    except ValidationError as exc:
+        errors: Final = exc.errors(include_url=False, include_input=False)
+        paths: Final = [_request_path(item_path, error) for error in errors]
+        fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
+        return _invalid_search(paths[0], "; ".join(fields))
+    match plain:
+        case _UnserializableSearch(path=path):
+            param: Final = _path_text(item_path, path)
+            return _invalid_search(param, f"{param}: Input should be JSON serializable")
+        case _:
+            return None
 
 
 def _invalid_web_search_call_at(index: int, item: object) -> _InvalidWebSearchCall | None:
     if message_field(item, "type") != "web_search_call" or is_gemini_web_search_call(item):
         return None
-    try:
-        ResponseFunctionWebSearch.model_validate(item)
-    except ValidationError as exc:
-        return _invalid_web_search_call(exc, f"input[{index}]")
-    return None
+    return _invalid_web_search_call(item, f"input[{index}]")
 
 
 def _first_invalid_web_search_call(
@@ -938,15 +1043,23 @@ def _without_superseded_hosted_searches(
     result, which Anthropic rejects, unless the client also resent that result.
     """
     finished_ids: Final = frozenset(
-        item.get("id")
+        search_id
         for item in input_items
-        if item.get("type") == "web_search_call" and item.get("status") != "in_progress"
+        if item.get("type") == "web_search_call"
+        and item.get("status") != "in_progress"
+        and isinstance(search_id := item.get("id"), str)
     )
     superseded_ids: Final = frozenset(
         search_id for search_id in finished_ids if search_id not in resent_result_search_ids
     )
     return tuple(
-        item for item in input_items if not (_is_unrun_hosted_search(item) and item.get("id") in superseded_ids)
+        item
+        for item in input_items
+        if not (
+            _is_unrun_hosted_search(item)
+            and isinstance(pending_id := item.get("id"), str)
+            and pending_id in superseded_ids
+        )
     )
 
 
@@ -3353,14 +3466,18 @@ class LiteLLMCompletionResponsesConfig:
             try:
                 search: Final = ResponseFunctionWebSearch.model_validate(input_item)
             except ValidationError as exc:
-                invalid_search: Final = _invalid_web_search_call(exc)
+                invalid_search: Final = _invalid_web_search_call(input_item)
                 if invalid_search is not None:
                     raise invalid_search from exc
-                replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
+                plain_search: Final = _plain_web_search_call(input_item)
+                replay: Final = ResponseFunctionWebSearch.model_construct(
+                    None, **(plain_search if isinstance(plain_search, Mapping) else input_item)
+                )
                 return [
                     GenericChatCompletionMessage(
                         role="assistant",
-                        content=_HOSTED_WEB_SEARCH_TEXT_PREFIX + replay.model_dump_json(exclude_none=True),
+                        content=_HOSTED_WEB_SEARCH_TEXT_PREFIX
+                        + replay.model_dump_json(exclude_none=True, warnings=False),
                     )
                 ]
             hosted_search_text: Final = _HOSTED_WEB_SEARCH_TEXT_PREFIX + search.model_dump_json(exclude_none=True)
