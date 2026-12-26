@@ -168,8 +168,12 @@ class FleetKeys:
         return ManagedFleetKey(fleet_key_id=adopted.fleet_id, key_alias=adopted.name, revision=adopted.revision)
 
     async def put(self, key_id: str, data: FleetKeyPut, principal: Principal) -> ManagedFleetKey:
-        desired: Final = FleetKeyLimits.model_validate(data.model_dump(exclude={"dataplanes"}, exclude_unset=True))
-        async with self.service.revise(key_id, data.dataplanes, principal) as revising:
+        desired: Final = FleetKeyLimits.model_validate(
+            data.model_dump(exclude={"dataplanes", "expected_revision"}, exclude_unset=True)
+        )
+        async with self.service.revise(
+            key_id, data.dataplanes, principal, expected_revision=data.expected_revision
+        ) as revising:
             adopted: Final = {target.dataplane_id: target for target in revising.linked}
             self.service.reject(
                 Conflict(target_id, "No key was adopted for this dataplane.")

@@ -928,6 +928,11 @@ export interface components {
         FleetKeyPut: {
             /** Dataplanes */
             dataplanes: string[];
+            /**
+             * Expected Revision
+             * @description Reject the update if the fleet revision changed.
+             */
+            expected_revision?: string | null;
             /** Max Budget */
             max_budget?: number | null;
             /**
@@ -1044,6 +1049,11 @@ export interface components {
         FleetModelPut: {
             /** Dataplanes */
             dataplanes: string[];
+            /**
+             * Expected Revision
+             * @description Reject the update if the fleet revision changed.
+             */
+            expected_revision?: string | null;
             /** Litellm Params */
             litellm_params: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -1423,6 +1433,22 @@ export interface components {
             subject: string;
             /** Token Kind */
             token_kind: string;
+        };
+        /**
+         * ProblemDetail
+         * @description RFC 9457 problem details, served as `application/problem+json`.
+         */
+        ProblemDetail: {
+            /** Allowed */
+            allowed?: string[] | null;
+            /** Detail */
+            detail: string;
+            /** Status */
+            status: number;
+            /** Title */
+            title: string;
+            /** Type */
+            type: string;
         };
         /** RoleListResponse */
         RoleListResponse: {
@@ -2303,7 +2329,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["KeyAdoptionProblem"];
+                    "application/json": components["schemas"]["KeyAdoptionProblem"] | components["schemas"]["ProblemDetail"];
                 };
             };
             /** @description Validation Error */
@@ -2541,7 +2567,10 @@ export interface operations {
     };
     put_model_api_v1_fleet_models__fleet_model_id__put: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Reject an existing fleet model ID without updating it. */
+                create_only?: boolean;
+            };
             header?: never;
             path: {
                 fleet_model_id: string;
@@ -2569,7 +2598,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ModelAdoptionProblem"];
+                    "application/json": components["schemas"]["ModelAdoptionProblem"] | components["schemas"]["ProblemDetail"];
                 };
             };
             /** @description Validation Error */

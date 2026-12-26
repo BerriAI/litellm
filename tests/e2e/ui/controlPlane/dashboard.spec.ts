@@ -48,19 +48,22 @@ test("one session switches live dataplanes through the control plane", async ({ 
   await expect(picker).toHaveValue("");
   const navigation = page.getByRole("complementary");
   const modelsLink = navigation.getByRole("link", { name: "Models", exact: true });
-  await expect(modelsLink).toHaveAttribute("data-active", "");
-  await expect(navigation.getByText("Virtual Keys", { exact: true })).toHaveCount(0);
+  const keysLink = navigation.getByRole("link", { name: "Virtual Keys", exact: true });
+  await expect(keysLink).toHaveAttribute("href", /\/control-plane\/fleet-keys\/?$/);
+  await expect(keysLink).toHaveAttribute("data-active", "");
   expect(requests.some((url) => url.pathname.includes("/proxy/"))).toBe(false);
   await expect(options.last()).not.toHaveText(/checking health/i);
   await proof(page, "control-plane-picker");
   const ids = await options.evaluateAll((elements) => elements.map((element) => (element as HTMLOptionElement).value).filter(Boolean));
   const waitForKeys = (id: string) => page.waitForResponse((response) => new URL(response.url()).pathname === `${prefix}/dataplanes/${id}/proxy/key/list`);
   const waitForModels = (id: string) => page.waitForResponse((response) => new URL(response.url()).pathname === `${prefix}/dataplanes/${id}/proxy/v2/model/info`);
+  await modelsLink.click();
+  await expect(modelsLink).toHaveAttribute("data-active", "");
   const [eastModels] = await Promise.all([waitForModels(ids[0]), picker.selectOption(ids[0])]);
   expect(eastModels.ok()).toBe(true);
   await expect(modelsLink).toHaveAttribute("data-active", "");
   await expect(navigation.getByRole("link", { name: "Dataplanes", exact: true })).toHaveCount(0);
-  const [first] = await Promise.all([waitForKeys(ids[0]), navigation.getByRole("link", { name: "Virtual Keys", exact: true }).click()]);
+  const [first] = await Promise.all([waitForKeys(ids[0]), keysLink.click()]);
   expect(first.ok()).toBe(true);
   await expect(page.getByRole("heading", { name: "Virtual Keys", exact: true }).last()).toBeVisible();
   await proof(page, "control-plane-keys");
@@ -78,7 +81,7 @@ test("one session switches live dataplanes through the control plane", async ({ 
   expect(requests.filter((url) => url.pathname === `${prefix}/auth/login`)).toHaveLength(1);
 
   await picker.selectOption("");
-  await expect(navigation.getByText("Virtual Keys", { exact: true })).toHaveCount(0);
+  await expect(keysLink).toHaveAttribute("href", /\/control-plane\/fleet-keys\/?$/);
   await expect(modelsLink).toHaveAttribute("data-active", "");
   for (const [label, route, file] of [
     ["Teams", "/fleet/teams", "fleet-teams"],
@@ -87,6 +90,7 @@ test("one session switches live dataplanes through the control plane", async ({ 
     ["Roles", "/roles", "roles"],
     ["Audit Log", "/audit", "audit-log"],
     ["Models", "/fleet/models", "fleet-models"],
+    ["Virtual Keys", "/fleet/keys", "fleet-keys"],
   ]) {
     const click = () => navigation.getByRole("link", { name: label, exact: true }).click();
     if (route === "/dataplanes") await click();
