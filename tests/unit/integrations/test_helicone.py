@@ -1,4 +1,4 @@
-import asyncio, datetime, httpx, importlib, litellm, logging, os, pytest, sys, threading
+import asyncio, concurrent.futures, datetime, httpx, importlib, litellm, logging, os, pytest, sys, threading
 import types
 
 
@@ -248,7 +248,8 @@ class _HeldHeliconeApi:
         self.timeline: Final[list[str]] = []  # mutable-ok: appended by the logging threads and the test
 
     def answer(self, request: httpx.Request) -> httpx.Response:
-        self.timeline.append("released log" if self.release.wait(timeout=5) else "log never released")
+        self.release.wait()
+        self.timeline.append("released log")
         self.received.release()
         return httpx.Response(200, request=request)
 
@@ -260,12 +261,18 @@ def test_helicone_logging_async(helicone_global_state: Path, monkeypatch: pytest
     monkeypatch.setattr(
         litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(helicone.answer)))
     )
-    monkeypatch.setenv("HELICONE_API_KEY", "sk-helicone-test")
+    monkeypatch.setenv("HELICONE_API_KEY", "<API_KEY>")
     litellm.success_callback = ["helicone"]
 
-    responses: Final = asyncio.run(make_async_calls())
-    helicone.timeline.append("completions returned")
-    helicone.release.set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as completions_thread:
+        completions: Final = completions_thread.submit(lambda: asyncio.run(make_async_calls()))
+        try:
+            responses: Final = completions.result(timeout=30)
+            helicone.timeline.append("completions returned")
+        except concurrent.futures.TimeoutError:
+            pytest.fail("completions did not return while Helicone held its replies")
+        finally:
+            helicone.release.set()
     logs_received: Final = [helicone.received.acquire(timeout=30) for _ in responses]
 
     assert [response.choices[0].message.content for response in responses] == [
