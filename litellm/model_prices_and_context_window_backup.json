@@ -104853,7 +104853,7 @@
         "alias_of": "github_copilot/gpt-6.1-terra"
     },
     "tensorx/deepseek/deepseek-v4-flash-0731": {
-        "cache_read_input_token_cost": 6e-08,
+        "cache_read_input_token_cost": 6.25e-08,
         "input_cost_per_token": 2.5e-07,
         "litellm_provider": "tensorx",
         "mode": "chat",
@@ -104862,7 +104862,7 @@
         "supports_prompt_caching": true
     },
     "tensorx/deepseek/deepseek-v4.1-flash-1017": {
-        "cache_read_input_token_cost": 1.3e-07,
+        "cache_read_input_token_cost": 1.25e-07,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "tensorx",
         "mode": "chat",
@@ -104871,7 +104871,7 @@
         "supports_prompt_caching": true
     },
     "tensorx/deepseek/deepseek-v4.1-flash-1214": {
-        "cache_read_input_token_cost": 7e-08,
+        "cache_read_input_token_cost": 6.6e-08,
         "input_cost_per_token": 3.3e-07,
         "litellm_provider": "tensorx",
         "mode": "chat",
@@ -104898,7 +104898,7 @@
         "supports_prompt_caching": true
     },
     "tensorx/z-ai/glm-5.3": {
-        "cache_read_input_token_cost": 4.4e-07,
+        "cache_read_input_token_cost": 4.375e-07,
         "input_cost_per_token": 1.75e-06,
         "litellm_provider": "tensorx",
         "mode": "chat",
