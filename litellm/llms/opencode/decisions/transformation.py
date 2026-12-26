@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import ClassVar, Final
@@ -6,6 +7,7 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import TypeAdapter
 
+from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.llms.openai.decisions.transformation import OpenAIDecisionsConfig
 from litellm.llms.opencode.common_utils import (
     OPENCODE_GO_PROVIDER,
@@ -16,6 +18,10 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.decisions import DecisionsIRRequest, DecisionsIRResponse
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_STRING_HEADERS: Final = TypeAdapter(dict[str, str])
+_OPENCODE_FAMILY_PATH: Final = re.compile(
+    r"(?P<service>/inference(?:/(?:go|us))?)(?:/(?:openai|anthropic|google))?(?:/v1|/v1beta)?"
+)
 
 
 class OpenCodeDecisionsConfig(OpenAIDecisionsConfig):
@@ -33,9 +39,12 @@ class OpenCodeDecisionsConfig(OpenAIDecisionsConfig):
             "/inference/go/openai" if self.llm_provider == OPENCODE_GO_PROVIDER else "/inference/openai"
         )
         origin: Final = f"{parsed.scheme or 'https'}://{parsed.netloc}"
-        if (parsed.hostname or "").lower() == "opencode.ai" or not path:
+        if not path:
             return f"{origin}{family_path}"
-        return f"{origin}{path}"
+        opencode_path: Final = (
+            _OPENCODE_FAMILY_PATH.fullmatch(path) if (parsed.hostname or "").lower() == "opencode.ai" else None
+        )
+        return f"{origin}{opencode_path['service']}/openai" if opencode_path else f"{origin}{path}"
 
     def resolve_api_base(self, api_base: str | None) -> str | None:
         resolved: Final = api_base or get_secret_str("OPENCODE_API_BASE") or self.get_default_api_base()
@@ -51,6 +60,21 @@ class OpenCodeDecisionsConfig(OpenAIDecisionsConfig):
 
     def get_complete_url(self, api_base: str, model: str) -> str:
         return super().get_complete_url(self._family_base(api_base), model)
+
+    def validate_environment(
+        self,
+        headers: Mapping[str, str],
+        model: str,
+        api_key: str | None,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, str]:
+        return _STRING_HEADERS.validate_python(
+            add_provider_affinity_header(
+                super().validate_environment(headers, model, api_key, litellm_params),
+                litellm_params,
+                "x-opencode-session",
+            )
+        )
 
     def transform_decisions_response(
         self,

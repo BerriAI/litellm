@@ -9,7 +9,6 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, set_response
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.llms.base_llm.audio_transcription.transformation import AudioTranscriptionRequestData
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.openai.transcriptions.gpt_transformation import OpenAIGPTTranscribeAudioTranscriptionConfig
 from litellm.llms.openai.transcriptions.whisper_transformation import OpenAIWhisperAudioTranscriptionConfig
 from litellm.llms.opencode.common_utils import (
     OPENCODE_PROVIDER,
@@ -60,9 +59,16 @@ class OpenCodeAudioTranscriptionConfig(OpenAIWhisperAudioTranscriptionConfig):
     ) -> list[  # mutable-ok: BaseAudioTranscriptionConfig contract returns a list
         OpenAIAudioTranscriptionOptionalParams
     ]:
-        if "gpt-transcribe" in model:
-            return OpenAIGPTTranscribeAudioTranscriptionConfig().get_supported_openai_params(model)
-        return super().get_supported_openai_params(model)
+        return [
+            "language",
+            "languages",
+            "prompt",
+            "keywords",
+            "response_format",
+            "temperature",
+            "timestamp_granularities",
+            "include",
+        ]
 
     def validate_environment(
         self,

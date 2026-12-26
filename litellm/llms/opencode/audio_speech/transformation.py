@@ -1,9 +1,11 @@
+import base64
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, ClassVar, Final
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.core_helpers import set_response_cost_in_hidden_params
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -16,13 +18,91 @@ from litellm.llms.opencode.common_utils import (
     OpenCodeError,
     opencode_api_base,
     opencode_api_key,
+    opencode_model_info,
+    opencode_reported_cost,
 )
+from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.llms.openai import HttpxBinaryResponseContent
 
 _STRING_HEADERS: Final = TypeAdapter(dict[str, str])
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_SSE_MEDIA_TYPE: Final = "text/event-stream"
+_STREAM_FORMAT_KEY: Final = "stream_format"
+_AUDIO_MEDIA_TYPES: Final[Mapping[str, str]] = {
+    "mp3": "audio/mpeg",
+    "opus": "audio/opus",
+    "aac": "audio/aac",
+    "flac": "audio/flac",
+    "wav": "audio/wav",
+    "pcm": "audio/pcm",
+}
+_UNKNOWN_WAV_SIZE: Final = b"\xff\xff\xff\xff"
+_WAV_HEADER_BYTES: Final = 44
+
+
+class _SpeechEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    audio: str | None = None
+    usage: dict[str, object] | None = None  # mutable-ok: pydantic parses the event's JSON object
+
+
+def _speech_events(body: bytes) -> tuple[_SpeechEvent, ...]:
+    def parsed(line: bytes) -> _SpeechEvent | None:
+        try:
+            return _SpeechEvent.model_validate_json(line.removeprefix(b"data:").strip())
+        except ValidationError:
+            return None
+
+    return tuple(
+        event for line in body.split(b"\n") if line.startswith(b"data:") and (event := parsed(line)) is not None
+    )
+
+
+def _with_wav_sizes(audio: bytes) -> bytes:
+    """A streamed WAV leaves its two size fields unknown. The whole file is here, so write the real sizes."""
+    streamed: Final = (
+        len(audio) >= _WAV_HEADER_BYTES
+        and audio[:4] == b"RIFF"
+        and audio[36:40] == b"data"
+        and audio[40:44] == _UNKNOWN_WAV_SIZE
+    )
+    if not streamed:
+        return audio
+    return b"".join(
+        (
+            audio[:4],
+            (len(audio) - 8).to_bytes(4, "little"),
+            audio[8:40],
+            (len(audio) - _WAV_HEADER_BYTES).to_bytes(4, "little"),
+            audio[_WAV_HEADER_BYTES:],
+        )
+    )
+
+
+def _token_usage(usage: Mapping[str, object]) -> Usage | None:
+    input_tokens: Final = usage.get("input_tokens")
+    output_tokens: Final = usage.get("output_tokens")
+    if not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
+        return None
+    return Usage(
+        prompt_tokens=input_tokens,
+        completion_tokens=output_tokens,
+        total_tokens=input_tokens + output_tokens,
+        completion_tokens_details=CompletionTokensDetailsWrapper(audio_tokens=output_tokens),
+    )
+
+
+def _requested_format(request: httpx.Request) -> str | None:
+    try:
+        response_format: Final = _JSON_OBJECT.validate_json(request.content).get("response_format")
+    except ValidationError:
+        return None
+    return response_format if isinstance(response_format, str) else None
 
 
 class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
@@ -96,11 +176,15 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
                 "x-opencode-session",
             )
         )
+        bills_audio_tokens: Final = (
+            opencode_model_info(model, self.llm_provider).get("output_cost_per_audio_token") is not None
+        )
         return TextToSpeechRequestData(
             dict_body={
                 "model": model.removeprefix(f"{self.llm_provider}/"),
                 "input": input,
                 **({"voice": voice} if voice else {}),
+                **({_STREAM_FORMAT_KEY: "sse"} if bills_audio_tokens else {}),
                 **optional_params,
             },
             headers=request_headers,
@@ -114,7 +198,28 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
     ) -> "HttpxBinaryResponseContent":
         from litellm.types.llms.openai import HttpxBinaryResponseContent
 
-        return HttpxBinaryResponseContent(raw_response)
+        if not raw_response.headers.get("content-type", "").startswith(_SSE_MEDIA_TYPE):  # pyright: ignore[reportAny]  # httpx Headers.get is untyped
+            return HttpxBinaryResponseContent(raw_response)
+        events: Final = _speech_events(raw_response.content)
+        usage: Final = next((event.usage for event in reversed(events) if event.usage is not None), None)
+        audio: Final = _with_wav_sizes(b"".join(base64.b64decode(event.audio) for event in events if event.audio))
+        media_type: Final = _AUDIO_MEDIA_TYPES.get(_requested_format(raw_response.request) or "", "audio/wav")
+        kept_headers: Final = tuple(
+            (name, value)
+            for name, value in raw_response.headers.multi_items()
+            if name.lower() not in ("content-type", "content-length", "content-encoding", "transfer-encoding")
+        )
+        speech_response: Final = HttpxBinaryResponseContent(
+            httpx.Response(
+                status_code=raw_response.status_code,
+                headers=httpx.Headers((*kept_headers, ("content-type", media_type))),
+                content=audio,
+                request=raw_response.request,
+            ),
+            usage=None if usage is None else _token_usage(usage),
+        )
+        set_response_cost_in_hidden_params(speech_response, opencode_reported_cost(usage, self.llm_provider))
+        return speech_response
 
     def get_error_class(
         self,

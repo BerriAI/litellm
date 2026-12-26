@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 from collections.abc import Mapping
 from datetime import datetime
@@ -968,3 +969,103 @@ async def test_console_api_base_does_not_move_go_calls(opencode_catalog: None, m
         assert OpenCodeGoChatConfig().get_models(api_key="shared-key") == ["opencode_go/fixture-chat"]
     assert (go_chat.call_count, console_chat.call_count, go_models.call_count) == (1, 1, 1)
     assert OpenCodeGoDecisionsConfig().resolve_api_base(None) == "https://opencode.ai/inference/go/openai"
+
+
+def test_token_priced_speech_reports_audio_usage_and_cost(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "opencode/fixture-token-speech",
+        {
+            "litellm_provider": "opencode",
+            "mode": "audio_speech",
+            "supported_endpoints": ["/v1/audio/speech"],
+            "input_cost_per_token": 5e-07,
+            "output_cost_per_audio_token": 9e-06,
+        },
+    )
+    samples: Final = b"\x01\x02\x03\x04"
+    streamed_wav: Final = b"RIFF\xff\xff\xff\xffWAVEfmt " + bytes(20) + b"data\xff\xff\xff\xff"
+    events: Final = (
+        {"type": "speech.audio.delta", "audio": base64.b64encode(streamed_wav).decode()},
+        {"type": "speech.audio.delta", "audio": base64.b64encode(samples).decode()},
+        {"type": "speech.audio.done", "usage": {"input_tokens": 12, "output_tokens": 82, "cost": 0.000744}},
+    )
+    body: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post("https://opencode.ai/inference/openai/v1/audio/speech").mock(
+            return_value=httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        )
+        response: Final = litellm.speech(
+            model="opencode/fixture-token-speech",
+            input="hello",
+            voice="Kore",
+            api_key="console-key",
+            response_format="wav",
+        )
+    assert json.loads(route.calls.last.request.content)["stream_format"] == "sse"
+    assert response.content[44:] == samples
+    assert int.from_bytes(response.content[4:8], "little") == len(response.content) - 8
+    assert int.from_bytes(response.content[40:44], "little") == len(samples)
+    assert response.response.headers["content-type"] == "audio/wav"
+    assert response.usage is not None
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (12, 82)
+    assert response.hidden_params["additional_headers"][RESPONSE_COST_HEADER] == pytest.approx(0.000744)
+
+
+def test_character_priced_speech_does_not_ask_for_events(opencode_catalog: None) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post("https://opencode.ai/inference/openai/v1/audio/speech").mock(
+            return_value=httpx.Response(200, content=b"audio-bytes", headers={"content-type": "audio/mpeg"})
+        )
+        litellm.speech(model="opencode/fixture-speech", input="hello", voice="eve", api_key="console-key")
+    assert "stream_format" not in json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.parametrize(
+    ("config", "api_base", "expected"),
+    [
+        (
+            OpenCodeDecisionsConfig(),
+            "https://opencode.ai/inference/us/openai/v1",
+            "https://opencode.ai/inference/us/openai/v1/decisions",
+        ),
+        (
+            OpenCodeDecisionsConfig(),
+            "https://opencode.ai/inference/us/anthropic/v1",
+            "https://opencode.ai/inference/us/openai/v1/decisions",
+        ),
+        (OpenCodeDecisionsConfig(), "https://opencode.ai/custom/v1", "https://opencode.ai/custom/v1/decisions"),
+        (
+            OpenCodeGoDecisionsConfig(),
+            "https://opencode.ai/inference/go/anthropic/v1",
+            "https://opencode.ai/inference/go/openai/v1/decisions",
+        ),
+    ],
+)
+def test_decisions_keeps_the_configured_opencode_path(
+    config: OpenCodeDecisionsConfig, api_base: str, expected: str
+) -> None:
+    assert config.get_complete_url(api_base, "m") == expected
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "expected"),
+    [
+        ({"litellm_session_id": "conversation-1"}, "conversation-1"),
+        ({"proxy_server_request": {"headers": {"x-opencode-session": "client-own"}}}, "client-own"),
+        ({}, None),
+    ],
+)
+def test_decisions_forwards_the_caller_session(litellm_params: Mapping[str, object], expected: str | None) -> None:
+    headers: Final = OpenCodeDecisionsConfig().validate_environment({}, "jev-fixture", "console-key", litellm_params)
+    assert headers.get("x-opencode-session") == expected
+
+
+def test_transcription_does_not_offer_streaming_it_cannot_deliver() -> None:
+    config: Final = OpenCodeAudioTranscriptionConfig()
+    supported: Final = config.get_supported_openai_params("gpt-transcribe")
+    assert "stream" not in supported
+    assert {"keywords", "languages", "language", "timestamp_granularities"} <= set(supported)
+    assert supported == config.get_supported_openai_params("whisper-large-v3")
