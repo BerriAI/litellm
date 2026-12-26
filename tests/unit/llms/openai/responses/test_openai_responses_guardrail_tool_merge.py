@@ -556,6 +556,117 @@ def test_text_appended_after_the_grammar_block_lands_on_the_member_without_the_b
     assert reflattened[0]["function"]["description"] == "Shell\n\nRun a command [checked]\n\nFormat:\n```lark\nstart: X\n```"
 
 
+_GRAMMAR: Final = {"type": "grammar", "syntax": "lark", "definition": "start: X"}
+
+
+def _with_function_fields(tool: Mapping[str, object], fields: Mapping[str, object]) -> dict[str, object]:
+    return {**tool, "function": {**tool["function"], **fields}}
+
+
+def _with_description_edit(tool: Mapping[str, object], old: str, new: str) -> dict[str, object]:
+    return _with_function_fields(tool, {"description": tool["function"]["description"].replace(old, new)})
+
+
+@pytest.mark.parametrize(
+    "fields",
+    (
+        pytest.param({}, id="no-format"),
+        pytest.param({"format": {"type": "text"}}, id="text-format"),
+        pytest.param({"format": _GRAMMAR}, id="grammar"),
+        pytest.param({"format": _GRAMMAR, "defer_loading": True, "allowed_callers": ["direct"]}, id="flags"),
+    ),
+)
+def test_top_level_custom_tool_stays_custom_when_the_guardrail_edits_its_description(fields: Mapping[str, object]) -> None:
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", **fields}
+    original: Final = [_function("read", "Read"), custom, _function("write", "Write")]
+    groups: Final = _groups(original)
+    read, flattened, write = _flat(groups)
+    edited: Final = [read, _with_description_edit(flattened, "shell", "SHELL"), write]
+
+    merged: Final = merge_guardrailed_tools(original, groups, edited)
+
+    assert list(merged) == [original[0], {**custom, "description": "Run a SHELL command"}, original[2]]
+
+
+@pytest.mark.parametrize(
+    "schema_edit",
+    ({"strict": True}, {"parameters": {"type": "object", "properties": {"content": {"type": "string", "maxLength": 10}}}}),
+    ids=("strict", "parameters"),
+)
+def test_a_guardrail_edit_to_a_custom_tools_generated_schema_still_reaches_the_provider(
+    schema_edit: Mapping[str, object],
+) -> None:
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
+    groups: Final = _groups([custom])
+    edited: Final = [_with_function_fields(_flat(groups)[0], schema_edit)]
+
+    merged: Final = merge_guardrailed_tools([custom], groups, edited)
+
+    assert merged[0]["type"] == "function"
+    assert schema_edit.items() <= merged[0].items()
+
+
+@pytest.mark.parametrize(
+    "added",
+    ({"cache_control": {"type": "ephemeral"}}, {"input_examples": [{"content": "echo hi"}]}, {"eager_input_streaming": True}),
+    ids=("cache_control", "input_examples", "eager_input_streaming"),
+)
+def test_a_field_only_a_function_tool_carries_still_reaches_the_provider_when_the_guardrail_adds_it(
+    added: Mapping[str, object],
+) -> None:
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
+    groups: Final = _groups([custom])
+
+    merged: Final = merge_guardrailed_tools([custom], groups, [{**_flat(groups)[0], **added}])
+    sent, _ = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(list(merged))
+
+    assert added.items() <= sent[0].items()
+
+
+def test_fields_the_provider_does_not_know_are_not_copied_from_the_guardrail_onto_a_custom_tool() -> None:
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
+    groups: Final = _groups([custom])
+    note: Final = {"guardrail_note": "checked"}
+    edited: Final = [{**_with_function_fields(_flat(groups)[0], note), **note}]
+
+    merged: Final = merge_guardrailed_tools([custom], groups, edited)
+
+    assert list(merged) == [custom]
+
+
+@pytest.mark.parametrize("cleared", ({}, {"description": None}, {"description": ""}), ids=("missing", "null", "empty"))
+def test_fields_the_guardrail_clears_on_a_custom_tool_are_not_sent(cleared: Mapping[str, object]) -> None:
+    custom: Final = {
+        "type": "custom",
+        "name": "exec",
+        "description": "token hunter2",
+        "defer_loading": True,
+        "allowed_callers": ["direct"],
+    }
+    groups: Final = _groups([custom])
+    returned: Final = {"type": "function", "function": {"name": "exec", **cleared}, "allowed_callers": None}
+
+    merged: Final = merge_guardrailed_tools([custom], groups, [returned])
+
+    assert list(merged) == [{"type": "custom", "name": "exec", "description": ""}]
+
+
+@pytest.mark.parametrize(
+    "description",
+    ("Safe tool", "", 'Run a command\n\nFormat:\n```lark\nstart: "****"\n```', 'Run a command Format: ```lark start: "****" ```'),
+    ids=("replaced", "emptied", "masked", "masked-and-reflowed"),
+)
+def test_grammar_text_the_guardrail_changed_or_removed_is_not_sent_in_the_custom_tools_format(description: str) -> None:
+    grammar: Final = {"type": "grammar", "syntax": "lark", "definition": 'start: "hunter2"'}
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a command", "format": grammar}
+    groups: Final = _groups([custom])
+    edited: Final = [_with_function_fields(_flat(groups)[0], {"description": description})]
+
+    merged: Final = merge_guardrailed_tools([custom], groups, edited)
+
+    assert list(merged) == [{"type": "custom", "name": "exec", "description": description}]
+
+
 def test_member_extras_edited_by_the_guardrail_land_on_that_member():
     original = [{"type": "namespace", "name": "ns", "tools": [_function("read")]}]
     groups = _groups(original)
