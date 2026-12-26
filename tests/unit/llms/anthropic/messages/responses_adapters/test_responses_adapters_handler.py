@@ -4702,3 +4702,25 @@ def test_recovered_replay_snapshot_and_logging_tolerate_uncopyable_pydantic_mess
     assert model_call_details["additional_args"]["complete_input_dict"] == original_body
     assert "headers" not in model_call_details["additional_args"]
     assert model_call_details["api_key"] is None
+
+
+def test_additional_drop_params_dropping_tools_sends_a_web_fetch_request_without_a_400() -> None:
+    kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model="openai/gpt-6.2-sol",
+        tools=[{"type": "web_fetch_20250910", "name": "web_fetch"}, {"type": "bash_20250124", "name": "bash"}],
+        extra_kwargs={"custom_llm_provider": "openai", "additional_drop_params": ["tools"]},
+    )
+    assert [tool["name"] for tool in kwargs["tools"]] == ["bash"]
+
+
+def test_a_web_fetch_request_answers_400_when_no_drop_covers_it() -> None:
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _build_responses_kwargs(
+            max_tokens=1024,
+            messages=MESSAGES,
+            model="openai/gpt-6.2-sol",
+            tools=[{"type": "web_fetch_20250910", "name": "web_fetch"}],
+            extra_kwargs={"custom_llm_provider": "openai", "additional_drop_params": ["tool_choice"]},
+        )

@@ -93,6 +93,15 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 
+from ..typed_tools import (
+    SchemaTool,
+    has_openai_equivalent,
+    sends_tool_choice,
+    typed_tool,
+    unsupported_typed_tools,
+    without_openai_equivalent,
+)
+
 REASONING_SUMMARY_PART_SEPARATOR: Final = "\n\n"
 RESPONSES_INCLUDE_ENCRYPTED_REASONING: Final = "reasoning.encrypted_content"
 RESPONSES_INCLUDE_WEB_SEARCH_SOURCES: Final = "web_search_call.action.sources"
@@ -258,6 +267,10 @@ def _mcp_server_tools(
 
 def _is_mcp_toolset(tool: Mapping[str, object]) -> bool:
     return tool.get("type") == _MCP_TOOLSET_TYPE
+
+
+def _becomes_a_responses_tool(tool: Mapping[str, object]) -> bool:
+    return not _is_mcp_toolset(tool) and has_openai_equivalent(tool)
 
 
 def _requested_mcp_servers(request: AnthropicMessagesRequest) -> Sequence[object]:
@@ -1113,6 +1126,9 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             return _web_search_tool(tool_dict)
         if is_hosted_clock_tool(tool_dict):
             return {"type": "clock"}
+        typed: Final = typed_tool(tool_dict)
+        if isinstance(typed, SchemaTool):
+            return with_prompt_cache_breakpoint(typed.responses_function(), tool_dict.get("prompt_cache_breakpoint"))
         tool_name: Final = tool_dict.get("name", "")
         # Responses turns strict mode on when `strict` is omitted, silently rewriting
         # `required` to every property. Anthropic tools are non-strict unless asked.
@@ -1158,13 +1174,14 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         forced_tool_name: str | None = None,
     ) -> list[dict[str, object]]:
         """Convert Anthropic tool definitions to Responses API tools. An ``mcp_toolset`` entry configures its MCP
-        server's tool, so it never becomes a tool of its own."""
+        server's tool, so it never becomes a tool of its own, and a tool the Responses API has no equivalent for is
+        left out for ``_translate_tools`` to report."""
         tool_search_name: Final = client_tool_search_name(tools) if deferred_tools == "native" else None
         keeps_deferral: Final = deferred_tools == "passthrough" or tool_search_name is not None
         return [
             self._translate_tool_with_deferral(tool, keeps_deferral, tool_search_name, forced_tool_name)
             for tool in tools
-            if not _is_mcp_toolset(tool)
+            if _becomes_a_responses_tool(tool)
         ]
 
     def _translate_tools(
@@ -1172,6 +1189,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         anthropic_request: AnthropicMessagesRequest,
         tools: list[AllAnthropicToolsValues],
         deferred_tools: DeferredToolsMode,
+        drops_tools: bool = False,
     ) -> _Translation:
         requested_servers: Final = _requested_mcp_servers(anthropic_request)
         mcp_servers: Final = tuple(_mcp_server_translation(server, tools) for server in requested_servers)
@@ -1184,6 +1202,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return _Translation(
             fields={**({"tools": list(responses_tools)} if responses_tools else {}), **max_tool_calls.fields},
             unsupported=(
+                *(() if drops_tools else unsupported_typed_tools(tools)),
                 *chain.from_iterable(_allowed_callers_unsupported(tool) for tool in tools),
                 *chain.from_iterable(server.unsupported for server in mcp_servers),
                 *_toolsets_naming_no_server(tools, requested_servers),
@@ -1200,7 +1219,9 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         forced_tool_name: str | None,
     ) -> ToolSearchReplay:
         searches: Final = (block for block in _assistant_tool_uses(messages) if block.get("name") == tool_search_name)
-        loadable: Final = (tool for tool in tools if tool.get("name") != tool_search_name)
+        loadable: Final = (
+            tool for tool in filter(_becomes_a_responses_tool, tools) if tool.get("name") != tool_search_name
+        )
         call_ids: Final = frozenset(
             call_id for call_id in (block.get("id") for block in searches) if isinstance(call_id, str)
         )
@@ -1406,6 +1427,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         deferred_tools: DeferredToolsMode = "drop",
         default_effort: str | None = None,
         unset_effort: str = ANTHROPIC_DEFAULT_EFFORT,
+        drops_tools: bool = False,
     ) -> dict[str, object]:
         """
         Translate a full Anthropic /v1/messages request dict to
@@ -1495,16 +1517,19 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         if "top_p" in anthropic_request:
             responses_kwargs["top_p"] = anthropic_request["top_p"]
 
+        tool_translation: Final = self._translate_tools(anthropic_request, request_tools, deferred_tools, drops_tools)
         tool_choice: Final = anthropic_request.get("tool_choice")
         if tool_choice:
-            responses_kwargs["tool_choice"] = self.translate_tool_choice_to_responses_api(
-                cast(AnthropicMessagesToolChoice, tool_choice), request_tools
-            )
+            requested_choice: Final = cast(AnthropicMessagesToolChoice, tool_choice)
+            responses_tool_choice: Final = self.translate_tool_choice_to_responses_api(requested_choice, request_tools)
+            if sends_tool_choice(
+                requested_choice,
+                without_openai_equivalent(request_tools),
+                sends_tools="tools" in tool_translation.fields,
+            ):
+                responses_kwargs["tool_choice"] = responses_tool_choice
 
-        translations: Final = (
-            self._translate_tools(anthropic_request, request_tools, deferred_tools),
-            *_field_translations(anthropic_request),
-        )
+        translations: Final = (tool_translation, *_field_translations(anthropic_request))
         unsupported: Final = tuple(chain.from_iterable(translation.unsupported for translation in translations))
         if unsupported and not drop_params:
             raise _unsupported_params_error(model, unsupported)
