@@ -620,6 +620,33 @@ async def test_message_history_skips_the_turns_the_provider_rejected():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_json_text", [False, True])
+async def test_message_history_skips_the_silent_model_copy_logged_under_the_same_session(stored_as_json_text: bool):
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    answered_request_id: Final = "resp_1111"
+    silent_metadata: Final = {"is_silent_experiment": True}
+    answered_turn: Final = {
+        **_spend_log(answered_request_id, session_id, "Pick a number", "5287403"),
+        "metadata": {},
+    }
+    silent_copy: Final = {
+        **_spend_log("resp_2222", session_id, "Pick a number", "5938741"),
+        "metadata": json.dumps(silent_metadata) if stored_as_json_text else silent_metadata,
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy, answered_turn, silent_copy]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            answered_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5287403"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_session_lookup_stops_retrying_once_the_budget_is_spent(
     instant_session_lookup_retries: None,
 ):

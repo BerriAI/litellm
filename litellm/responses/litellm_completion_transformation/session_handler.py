@@ -210,8 +210,26 @@ def _is_a_failed_turn(spend_log: Mapping[str, object]) -> bool:
     return "status" in spend_log and spend_log["status"] == _FAILED_TURN_STATUS
 
 
+def _is_a_silent_model_copy(spend_log: Mapping[str, object]) -> bool:
+    """A silent_model copy is logged under the caller's session, but the caller never saw its answer."""
+    metadata: Final = spend_log.get("metadata")
+    try:
+        parsed: Final[object] = json.loads(metadata) if isinstance(metadata, str) and metadata else metadata
+    except json.JSONDecodeError:
+        return False
+    match parsed:
+        case {"is_silent_experiment": True}:
+            return True
+        case _:
+            return False
+
+
 def _is_a_conversation_turn(spend_log: Mapping[str, object]) -> bool:
-    return spend_log.get("call_type") not in _MCP_TOOL_CALL_TYPES and not _is_a_failed_turn(spend_log)
+    return (
+        spend_log.get("call_type") not in _MCP_TOOL_CALL_TYPES
+        and not _is_a_failed_turn(spend_log)
+        and not _is_a_silent_model_copy(spend_log)
+    )
 
 
 _RESPONSE_READ_CALL_TYPES: Final = frozenset(("aget_responses", "acancel_responses"))
