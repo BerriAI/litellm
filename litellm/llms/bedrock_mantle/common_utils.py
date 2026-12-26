@@ -23,7 +23,10 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
-from litellm.litellm_core_utils.prompt_templates.json_schema_utils import drop_schema_keywords
+from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
+    cap_schema_keyword_max,
+    drop_schema_keywords,
+)
 from litellm.llms.base_llm.chat.transformation import ChatCallTarget, with_class_defaults
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, SignsRequestsWithAWS
 from litellm.llms.bedrock.common_utils import AmazonBedrockGlobalConfig
