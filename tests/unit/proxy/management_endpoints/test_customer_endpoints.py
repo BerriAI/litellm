@@ -1071,6 +1071,7 @@ _EXPECTED_CUSTOMER = {
         "mcp_tool_search_embedding_model": None,
         "skills": None,
         "apps": None,
+        "services": None,
     },
 }
 

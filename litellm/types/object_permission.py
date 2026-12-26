@@ -31,3 +31,4 @@ class ObjectPermissionDict(TypedDict, total=False):
     mcp_tool_search_embedding_model: ReadOnly[str | None]
     skills: ReadOnly[list[str] | None]
     apps: ReadOnly[Sequence[str] | None]
+    services: ReadOnly[Sequence[str] | None]

@@ -1,0 +1,90 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH parties AS (\n    SELECT a.agent_id IS NOT NULL AND a.enabled AND NOT a.identity_managed AS agent_usable,\n           COALESCE(ap.models, '{}') AS agent_models,\n           t.team_id IS NOT NULL AND NOT t.blocked AS team_usable,\n           u.user_id IS NOT NULL\n               AND u.metadata ->> 'scim_active' IS DISTINCT FROM 'false'\n               AND u.user_role IS DISTINCT FROM 'proxy_admin'\n               AND u.user_role IS DISTINCT FROM 'proxy_admin_viewer' AS person_usable,\n           COALESCE(\n               jsonb_typeof(t.members_with_roles) = 'array'\n                   AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $3::text)),\n               FALSE\n           ) AS person_in_team,\n           COALESCE(ap.services, '{}') || ARRAY(\n               SELECT unnest(g.access_service_names)\n               FROM \"LiteLLM_AccessGroupTable\" AS g\n               WHERE g.access_group_id = ANY(a.access_group_ids)\n           ) AS agent_services,\n           COALESCE(tp.services, '{}') || ARRAY(\n               SELECT unnest(g.access_service_names)\n               FROM \"LiteLLM_AccessGroupTable\" AS g\n               WHERE g.access_group_id = ANY(t.access_group_ids)\n           ) AS team_services,\n           COALESCE(up.services, '{}') AS person_services\n    FROM (SELECT 1) AS one\n    LEFT JOIN \"LiteLLM_AgentsTable\" AS a ON a.agent_id = $1\n    LEFT JOIN \"LiteLLM_ObjectPermissionTable\" AS ap ON ap.object_permission_id = a.object_permission_id\n    LEFT JOIN \"LiteLLM_TeamTable\" AS t ON t.team_id = $2\n    LEFT JOIN \"LiteLLM_ObjectPermissionTable\" AS tp ON tp.object_permission_id = t.object_permission_id\n    LEFT JOIN \"LiteLLM_UserTable\" AS u ON u.user_id = $3\n    LEFT JOIN \"LiteLLM_ObjectPermissionTable\" AS up ON up.object_permission_id = u.object_permission_id\n)\nSELECT agent_usable AS \"agent_usable!\",\n       agent_models AS \"agent_models!\",\n       team_usable AS \"team_usable!\",\n       person_usable AS \"person_usable!\",\n       person_in_team AS \"person_in_team!\",\n       EXISTS (\n           SELECT 1\n           FROM \"LiteLLM_AgentSession\" AS s\n           WHERE s.id = $4\n             AND s.ended_at IS NULL\n             AND s.expires_at > NOW() AT TIME ZONE 'UTC'\n       ) AS \"session_live!\",\n       agent_services AS \"agent_services!\",\n       team_services AS \"team_services!\",\n       person_services AS \"person_services!\",\n       COALESCE(\n           (\n               SELECT jsonb_agg(\n                   jsonb_build_object(\n                       'service_id', v.service_id,\n                       'name', v.name,\n                       'type', v.type,\n                       'settings', v.settings,\n                       'source', v.source,\n                       'auth', v.auth,\n                       'how_to_use', v.how_to_use,\n                       'enabled', v.enabled\n                   )\n               )\n               FROM \"LiteLLM_ServiceTable\" AS v\n               WHERE v.name = ANY(agent_services)\n                 AND v.name = ANY(team_services)\n                 AND ($5::text[] IS NULL OR v.name = ANY($5))\n           ),\n           '[]'\n       ) AS \"stored_services!: RawJson\"\nFROM parties\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "agent_usable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "agent_models!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_usable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "person_usable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "person_in_team!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "session_live!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "agent_services!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "team_services!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "person_services!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "stored_services!: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "3025f2b766a610db236b0c6d0746ba07964eae973606902991aba1ba42464913"
+}

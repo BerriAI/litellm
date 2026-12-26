@@ -21828,7 +21828,7 @@ export interface paths {
          * Start Agent Session
          * @description Start a session for one run. The key needs `start_agent_sessions` in its `permissions`, set by a proxy admin.
          *
-         *     Models and MCP servers left out of the request are not given. The token is only ever shown in this reply.
+         *     Models, MCP servers, and services left out of the request are not given. The token is only ever shown in this reply.
          */
         post: operations["start_agent_session_v1_agent_sessions_post"];
         delete?: never;
@@ -25346,6 +25346,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/services": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Services
+         * @description What the caller can use and how to call it, never a key.
+         *
+         *     A session token gets the services it can call now. An agent key with `team_id`, and one of `user_id`,
+         *     `sso_user_id`, or `email` for a person, gets what a session for them could ask for. A proxy admin gets every service.
+         */
+        get: operations["list_services_v1_services_get"];
+        put?: never;
+        /**
+         * Create Service
+         * @description Add an API that agent sessions can be given. Grant it with `services` in the `object_permission` of an agent
+         *     and a team, or with `access_service_names` in an access group.
+         */
+        post: operations["create_service_v1_services_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/services/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Service */
+        get: operations["get_service_v1_services__name__get"];
+        /**
+         * Update Service
+         * @description Replace a service's settings. A service from the config file is changed there.
+         */
+        put: operations["update_service_v1_services__name__put"];
+        post?: never;
+        /** Delete Service */
+        delete: operations["delete_service_v1_services__name__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/skills": {
         parameters: {
             query?: never;
@@ -28357,6 +28407,8 @@ export interface components {
             access_mcp_server_ids?: string[] | null;
             /** Access Model Names */
             access_model_names?: string[] | null;
+            /** Access Service Names */
+            access_service_names?: string[] | null;
             /** Access Skill Names */
             access_skill_names?: string[] | null;
             /** Access Vector Store Ids */
@@ -28410,6 +28462,11 @@ export interface components {
             access_mcp_servers: components["schemas"]["AccessGroupResource"][];
             /** Access Model Names */
             access_model_names: string[];
+            /**
+             * Access Service Names
+             * @default []
+             */
+            access_service_names: string[];
             /**
              * Access Skill Names
              * @default []
@@ -28472,6 +28529,8 @@ export interface components {
             access_mcp_server_ids?: string[] | null;
             /** Access Model Names */
             access_model_names?: string[] | null;
+            /** Access Service Names */
+            access_service_names?: string[] | null;
             /** Access Skill Names */
             access_skill_names?: string[] | null;
             /** Access Vector Store Ids */
@@ -29391,6 +29450,8 @@ export interface components {
             mcp_toolsets?: string[] | null;
             /** Models */
             models?: string[] | null;
+            /** Services */
+            services?: string[] | null;
         };
         /**
          * AgentProvider
@@ -31559,6 +31620,21 @@ export interface components {
         };
         /** BaseModel */
         BaseModel: Record<string, never>;
+        /**
+         * BasicPlacement
+         * @description HTTP basic auth. Without a ``username`` the secret is ``user:password``, or a user name with no password.
+         */
+        BasicPlacement: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            in: "basic";
+            /** Ref */
+            ref: string;
+            /** Username */
+            username?: string | null;
+        };
         /**
          * BedrockChecksConfigModel
          * @description Inline `checks` config for the resource-less Bedrock InvokeGuardrailChecks API.
@@ -35347,6 +35423,12 @@ export interface components {
              */
             self_serve_budget_policy?: ("disabled" | "lower_only" | "ceiling") | null;
             /**
+             * Service Secret Prefixes
+             * @description Where the keys of services may be stored, like `agent-services/`. A service can only name a secret that starts with one of these, so it can never send LiteLLM's own keys to an API. Empty means none.
+             * @default []
+             */
+            service_secret_prefixes: string[];
+            /**
              * Skill Hub Refresh Tokens
              * @description Read-only access tokens the scheduled Skills Hub refresh uses, one per Git host, e.g. {'gitlab.example.com': 'os.environ/GITLAB_SKILLS_TOKEN'}. A host on a port other than 443 is written as 'host:port'. A token is sent only to its own host. Can only be set in the YAML config file.
              */
@@ -35555,6 +35637,11 @@ export interface components {
             model_list?: components["schemas"]["ModelParams"][] | null;
             /** @description litellm router object settings. See router.py __init__ for all, example router.num_retries=5, router.timeout=5, router.max_retries=5, router.retry_after=5 */
             router_settings?: components["schemas"]["UpdateRouterConfig"] | null;
+            /**
+             * Services
+             * @description APIs that agent sessions can call at /apis/{name}, with a key that LiteLLM adds on the way
+             */
+            services?: components["schemas"]["ServiceDefinition"][] | null;
             /**
              * Worker Registry
              * @description Global Control Plane: the independent proxy instances this instance's admin UI manages. Setting it makes this a control plane, which serves the UI and does not route LLM requests. Enterprise-only
@@ -37054,6 +37141,17 @@ export interface components {
             object: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** DeleteServiceResponse */
+        DeleteServiceResponse: {
+            /**
+             * Deleted
+             * @default true
+             * @constant
+             */
+            deleted: true;
+            /** Name */
+            name: string;
         };
         /**
          * DeleteSkillResponse
@@ -39105,6 +39203,23 @@ export interface components {
              */
             vault_token?: string | null;
         };
+        /** HeaderPlacement */
+        HeaderPlacement: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            in: "header";
+            /** Name */
+            name: string;
+            /**
+             * Prefix
+             * @description Written before the key with a space, like Bearer
+             */
+            prefix?: string | null;
+            /** Ref */
+            ref: string;
+        };
         /** HttpxBlobType */
         HttpxBlobType: {
             /** Data */
@@ -41077,6 +41192,8 @@ export interface components {
             models?: string[] | null;
             /** Search Tools */
             search_tools?: string[] | null;
+            /** Services */
+            services?: string[] | null;
             /** Skills */
             skills?: string[] | null;
             /** Vector Stores */
@@ -41142,6 +41259,8 @@ export interface components {
              * @default []
              */
             search_tools: string[] | null;
+            /** Services */
+            services?: string[] | null;
             /** Skills */
             skills?: string[] | null;
             /**
@@ -45603,6 +45722,8 @@ export interface components {
             models?: string[] | null;
             /** Search Tools */
             search_tools?: string[] | null;
+            /** Services */
+            services?: string[] | null;
             /** Skills */
             skills?: string[] | null;
             /** Vector Stores */
@@ -49356,6 +49477,18 @@ export interface components {
                 };
             } | null;
         };
+        /** QueryPlacement */
+        QueryPlacement: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            in: "query";
+            /** Name */
+            name: string;
+            /** Ref */
+            ref: string;
+        };
         /**
          * RankingOptions
          * @description Ranking options for search.
@@ -52792,6 +52925,21 @@ export interface components {
             /** Timeout */
             timeout?: number | null;
         };
+        /**
+         * ServiceAccess
+         * @description One service a session asked for, and whether it can be called right now.
+         */
+        ServiceAccess: {
+            /** Base Url */
+            base_url: string;
+            /** Name */
+            name: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ready" | "not_allowed";
+        };
         /** ServiceConnection */
         ServiceConnection: {
             /**
@@ -52814,6 +52962,89 @@ export interface components {
             status: components["schemas"]["ServiceStatus"];
             /** Url */
             url: string;
+        };
+        /** ServiceDefinition */
+        ServiceDefinition: {
+            /**
+             * Allow
+             * @default [
+             *       {
+             *         "methods": [
+             *           "GET",
+             *           "HEAD"
+             *         ],
+             *         "paths": [
+             *           "/*"
+             *         ]
+             *       }
+             *     ]
+             */
+            allow: components["schemas"]["ServiceRule"][];
+            /** Auth */
+            auth: (components["schemas"]["HeaderPlacement"] | components["schemas"]["BasicPlacement"] | components["schemas"]["QueryPlacement"])[];
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Extra Hosts
+             * @description Other hosts of the same API. A request picks one with the x-litellm-service-host header
+             * @default []
+             */
+            extra_hosts: string[];
+            /**
+             * How To Use
+             * @default
+             */
+            how_to_use: string;
+            /** Name */
+            name: string;
+            /**
+             * Source
+             * @description The secret manager that holds the key
+             * @default default
+             * @constant
+             */
+            source: "default";
+            /**
+             * Type
+             * @default http
+             * @constant
+             */
+            type: "http";
+            /** Url */
+            url: string;
+        };
+        /** ServiceListing */
+        ServiceListing: {
+            /** Allow */
+            allow: components["schemas"]["ServiceRule"][];
+            /** Base Url */
+            base_url: string;
+            /** Extra Hosts */
+            extra_hosts: string[];
+            /** How To Use */
+            how_to_use: string;
+            /** Name */
+            name: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ready" | "not_allowed";
+            /** Url */
+            url: string;
+        };
+        /**
+         * ServiceRule
+         * @description Requests a session may send. ``*`` stands for one path segment, or for everything below when it comes last.
+         */
+        ServiceRule: {
+            /** Methods */
+            methods: ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS")[];
+            /** Paths */
+            paths: string[];
         };
         /** ServiceStatus */
         ServiceStatus: {
@@ -52842,6 +53073,11 @@ export interface components {
              * @default false
              */
             storage_ready: boolean;
+        };
+        /** ServicesResponse */
+        ServicesResponse: {
+            /** Services */
+            services: components["schemas"]["ServiceListing"][];
         };
         /** SessionLogEntry */
         SessionLogEntry: {
@@ -54515,6 +54751,11 @@ export interface components {
              */
             models: string[];
             on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+            /**
+             * Services
+             * @default []
+             */
+            services: string[];
             /** Team Id */
             team_id: string;
             /**
@@ -54537,6 +54778,11 @@ export interface components {
              * Format: date-time
              */
             max_expires_at: string;
+            /**
+             * Services
+             * @default []
+             */
+            services: components["schemas"]["ServiceAccess"][];
             /** Token */
             token: string;
         };
@@ -98224,6 +98470,170 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_services_v1_services_get: {
+        parameters: {
+            query?: {
+                team_id?: string | null;
+                user_id?: string | null;
+                sso_user_id?: string | null;
+                email?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServicesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_service_v1_services_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServiceDefinition"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceDefinition"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_service_v1_services__name__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceDefinition"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_service_v1_services__name__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServiceDefinition"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceDefinition"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_service_v1_services__name__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteServiceResponse"];
                 };
             };
             /** @description Validation Error */

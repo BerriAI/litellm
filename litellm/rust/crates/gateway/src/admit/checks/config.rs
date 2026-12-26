@@ -648,6 +648,7 @@ fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<s
         worker_registry,
         agents,
         agent_list,
+        services,
         policies,
         policy_attachments,
         additional_fields,
@@ -669,6 +670,7 @@ fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<s
             worker_registry,
             agents,
             agent_list,
+            services,
             policies,
             policy_attachments,
         ]
@@ -956,6 +958,10 @@ mod tests {
     #[case::end_user_cost_tracking_turned_off(
         "litellm_settings:\n  disable_end_user_cost_tracking: true\n",
         "litellm_settings.disable_end_user_cost_tracking"
+    )]
+    #[case::a_service_of_agent_sessions(
+        "services: [{name: a, url: 'https://a.example.com', auth: [{in: basic, ref: b}]}]\n",
+        "services"
     )]
     #[case::a_section_the_config_types_do_not_name("future_section: {}\n", "future_section")]
     #[case::a_callback_beside_the_dynamic_rate_limiter(

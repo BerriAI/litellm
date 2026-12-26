@@ -87,6 +87,7 @@ pub struct NewAgentSession<'a> {
     pub user_id: Option<&'a str>,
     pub models: &'a [String],
     pub mcp_servers: &'a [String],
+    pub services: &'a [String],
     pub metadata: &'a RawValue,
     pub lifetime: Duration,
     pub max_lifetime: Duration,
@@ -171,17 +172,18 @@ impl AgentSessionRepository {
     }
 
     /// Whether the parties may still act and `session_id` is still live, read from the writer so a revocation holds
-    /// on every host from its commit on.
+    /// on every host from its commit on. `services` limits the stored services that come with it to those names.
     pub async fn find_standing(
         &self,
         parties: SessionParties<'_>,
         session_id: Option<&str>,
+        services: Option<&[String]>,
     ) -> Result<SessionStanding, litellm_db::Error> {
         self.database
             .run(SESSION_STANDING, || {
                 self.database
                     .query(Side::Writer, DefaultSchema::Public, async |db| {
-                        queries::find_session_standing(db, parties, session_id).await
+                        queries::find_session_standing(db, parties, session_id, services).await
                     })
             })
             .await

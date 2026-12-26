@@ -59,6 +59,7 @@ GATEWAY_PATH_PREFIXES: tuple[str, ...] = (
     "/v1/decisions",
     "/decisions",
     "/v1/systemone",
+    "/v1/services",
     "/systemone",
     "/v1/extraction",
     "/extraction",

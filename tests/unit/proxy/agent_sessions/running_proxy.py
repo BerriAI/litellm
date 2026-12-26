@@ -17,11 +17,12 @@ from litellm.proxy._types import (
     hash_token,
 )
 from litellm.proxy.agent_sessions import request_auth
-from litellm.proxy.agent_sessions.endpoints import router
+from litellm.proxy.agent_sessions.endpoints import agent_sessions_router
 from litellm.proxy.agent_sessions.gate import RecentStandings, SessionGate
 from litellm.proxy.agent_sessions.lifecycle import AgentSessions
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.services.runtime import describe_session_services
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.agent_session_repository import AgentSessionRepository
 from litellm.types.proxy.agent_sessions import AGENT_SESSION_TOKEN_PREFIX, AgentSessionGrant
@@ -54,7 +55,7 @@ class Proxy:
         self.cache: Final = cache
         self.clock: Final = clock
         self.app: Final = FastAPI()
-        self.app.include_router(router)
+        self.app.include_router(agent_sessions_router(describe_session_services))
         self.app.add_exception_handler(ProxyException, server.openai_exception_handler)
         self.app.get("/v1/models")(server.model_list)
 

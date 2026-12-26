@@ -2,7 +2,8 @@
 //! misses, the spend log sums it reseeds cold budget window counters from, and the config, model, credential, UI
 //! settings and stored object rows the gateway loads its DB config from. The spend log repository also writes the
 //! spend logs and their ledger deliveries, and the gateway request repository adds the daily gateway request counts. The agent session
-//! repository owns the sessions agent platforms open and the lifetime of each session's key.
+//! repository owns the sessions agent platforms open and the lifetime of each session's key, and the service
+//! repository holds the APIs those sessions may reach.
 //!
 //! Each repository is a folder that owns its queries, the shaping of their rows into what their callers consume,
 //! and any memory tier private to that object. Queries are private to their folder, so every read goes through a
@@ -35,6 +36,7 @@ mod organization;
 mod project;
 mod proxy_model;
 mod raw_json;
+mod service;
 mod spend_log;
 mod stored_objects;
 mod tag;
@@ -70,6 +72,7 @@ pub use organization::{Organization, OrganizationRepository};
 pub use project::{Project, ProjectRepository};
 pub use proxy_model::{ProxyModel, ProxyModelRepository};
 pub use raw_json::RawJson;
+pub use service::{Service, ServiceDefinition, ServiceRepository};
 pub use spend_log::{
     JsonText, SpendLogDelivery, SpendLogOwner, SpendLogRecord, SpendLogRepository, SpendLogWrite,
 };

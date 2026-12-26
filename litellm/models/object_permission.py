@@ -53,6 +53,7 @@ class LiteLLM_ObjectPermissionTable(LiteLLMPydanticObjectBase):
     mcp_tool_search_embedding_model: str | None = None
     skills: list[str] | None = None
     apps: Sequence[str] | None = None
+    services: Sequence[str] | None = None
     mcp_auth_profiles: Mapping[str, str] | StoredProfileGrantError | None = Field(default=None, exclude_if=_no_grants)
 
     @field_validator("mcp_auth_profiles", mode="before")

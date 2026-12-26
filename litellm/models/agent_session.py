@@ -2,6 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
 
+from litellm.models.service import StoredService
+
 
 class SessionPeriod(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -33,6 +35,10 @@ class SessionStanding(BaseModel):
     person_usable: bool
     person_in_team: bool
     session_live: bool
+    agent_services: tuple[str, ...]
+    team_services: tuple[str, ...]
+    person_services: tuple[str, ...]
+    stored_services: tuple[StoredService, ...]
 
 
 class AgentSessionLog(BaseModel):

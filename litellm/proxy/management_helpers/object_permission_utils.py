@@ -116,7 +116,7 @@ async def prepare_object_permission_upsert(
         if existing_object_permission is not None
         else {}
     )
-    reject_app_grant_change(new_object_permission.get("apps"), existing_fields.get("apps"), can_grant_apps)
+    reject_admin_only_grant_change(new_object_permission, existing_fields, can_grant_apps)
     await reject_ambiguous_mcp_tool_permission_keys(
         new_mcp_tool_permissions=new_object_permission.get("mcp_tool_permissions"),
         existing_mcp_tool_permissions=existing_fields.get("mcp_tool_permissions"),
@@ -129,7 +129,7 @@ async def prepare_object_permission_upsert(
             *new_object_permission.items(),
             ("object_permission_id", object_permission_id),
         )
-        if can_grant_apps or key != "apps"
+        if can_grant_apps or key not in _ADMIN_ONLY_GRANTS
     }
     record: Final[dict[str, object]] = {
         **merged,
@@ -251,7 +251,7 @@ async def set_object_permission(
         k: v for k, v in permission_data.items() if v is not None and k != "object_permission_id"
     }
 
-    reject_app_grant_change(clean_data.get("apps"), None, can_grant_apps)
+    reject_admin_only_grant_change(clean_data, {}, can_grant_apps)
     await reject_ambiguous_mcp_tool_permission_keys(
         new_mcp_tool_permissions=clean_data.get("mcp_tool_permissions"),
         existing_mcp_tool_permissions=None,
@@ -534,22 +534,28 @@ async def _existing_object_permission_mcp_servers(
     return existing.mcp_servers or []
 
 
-_APP_IDS: Final = TypeAdapter(frozenset[str])
+_GRANTED_NAMES: Final = TypeAdapter(frozenset[str])
+_ADMIN_ONLY_GRANTS: Final = MappingProxyType({"apps": "customer management apps", "services": "services"})
 
 
-def _app_grant_denied() -> HTTPException:
+def _grant_denied(field: str) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
-        detail={"error": "Only a proxy admin can change access to customer management apps."},
+        detail={"error": f"Only a proxy admin can change access to {_ADMIN_ONLY_GRANTS[field]}."},
     )
 
 
-def reject_app_grant_change(requested_apps: object, stored_apps: object, can_grant_apps: bool) -> None:
-    """Only a proxy admin may change which customer management apps an object permission grants."""
-    if can_grant_apps or requested_apps is None:
+def reject_admin_only_grant_change(
+    requested: Mapping[str, object], stored: Mapping[str, object], is_proxy_admin: bool
+) -> None:
+    """Only a proxy admin may change which customer management apps and services an object permission grants."""
+    if is_proxy_admin:
         return
-    if _APP_IDS.validate_python(requested_apps) != _APP_IDS.validate_python(stored_apps or ()):
-        raise _app_grant_denied()
+    for field in _ADMIN_ONLY_GRANTS:
+        asked = requested.get(field)
+        granted = stored.get(field) or ()
+        if asked is not None and _GRANTED_NAMES.validate_python(asked) != _GRANTED_NAMES.validate_python(granted):
+            raise _grant_denied(field)
 
 
 async def reject_clearing_app_grants(
@@ -557,14 +563,16 @@ async def reject_clearing_app_grants(
     can_grant_apps: bool,
     prisma_client: PrismaClient | None,
 ) -> None:
-    """Unlinking an object permission that grants customer management apps is a grant change too."""
+    """Unlinking an object permission that grants customer management apps or services is a grant change too."""
     if can_grant_apps or not existing_object_permission_id or prisma_client is None:
         return
     existing: Final = await ObjectPermissionRepository(prisma_client).table.find_unique(
         where={"object_permission_id": existing_object_permission_id},
     )
     if existing is not None and existing.apps:
-        raise _app_grant_denied()
+        raise _grant_denied("apps")
+    if existing is not None and existing.services:
+        raise _grant_denied("services")
 
 
 async def enforce_all_proxy_mcp_servers_grant_is_admin_only(
