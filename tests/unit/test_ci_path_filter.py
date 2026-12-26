@@ -187,6 +187,25 @@ def test_dashboard_build_path_filter(changed: str, expected: str) -> None:
     assert classify("dashboard-build", [changed]) == expected
 
 
+@pytest.mark.parametrize(
+    ("changed", "expected"),
+    (
+        ("model_prices_and_context_window.json", "run"),
+        ("litellm/rust/crates/model-catalog/src/schema.rs", "run"),
+        ("litellm/rust/crates/cost/src/money.rs", "run"),
+        ("litellm/rust/Cargo.lock", "run"),
+        (".github/workflows/test-unit.yml", "run"),
+        ("litellm/model_prices_and_context_window_backup.json", "skip"),
+        ("litellm/rust_bridge/src/lib.rs", "skip"),
+        ("litellm/proxy/proxy_server.py", "skip"),
+        ("litellm/ui/litellm-dashboard/src/App.tsx", "skip"),
+        ("docs/my-website/cost_map.md", "skip"),
+    ),
+)
+def test_model_catalog_schema_path_filter(changed: str, expected: str) -> None:
+    assert classify("model-catalog-schema", [changed]) == expected
+
+
 def test_markdown_under_ui_counts_as_client_not_docs() -> None:
     assert classify("client", ["litellm/ui/litellm-dashboard/README.md"]) == "run"
     assert classify("backend", ["litellm/ui/litellm-dashboard/README.md"]) == "skip"
@@ -202,6 +221,7 @@ def test_ci_config_changes_reach_every_category() -> None:
     assert classify("client", CI) == "run"
     assert classify("helm", CI) == "run"
     assert classify("dashboard-build", CI) == "run"
+    assert classify("model-catalog-schema", CI) == "run"
 
 
 def test_markdown_under_dot_github_is_still_docs() -> None:

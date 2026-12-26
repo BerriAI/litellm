@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
+use fancy_regex::Regex;
 use litellm_cost::money::UnitPrice;
 use litellm_cost::price::ServiceTier;
 use litellm_cost::schedule::{UtcWindow, Weekday};
@@ -67,14 +69,45 @@ pub struct SearchContextCostPerQuery {
     pub search_context_size_high: Option<UnitPrice>,
 }
 
-/// One `scheduled_pricing` entry as written. The JSON schema checks its date and price keys, and the Python host
-/// applies it to the row once its time has passed.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct ScheduledChange {
-    pub effective_at: String,
-    pub source: Option<String>,
-    #[serde(flatten)]
-    pub prices: BTreeMap<String, Value>,
+/// A leap day in a year that has none still matches, so the reader also parses the time.
+pub(crate) const EFFECTIVE_AT_PATTERN: &str = concat!(
+    r"^(000[1-9]|00[1-9]\d|0[1-9]\d\d|[1-9]\d{3})",
+    r"-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|[12]\d))",
+    r"T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$",
+);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EffectiveAt(pub(crate) String);
+
+impl<'de> Deserialize<'de> for EffectiveAt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(EFFECTIVE_AT_PATTERN).expect("effective_at pattern compiles")
+        });
+        let written = String::deserialize(deserializer)?;
+        let is_a_time = PATTERN.is_match(&written).unwrap_or(false)
+            && written.parse::<jiff::Timestamp>().is_ok();
+        if !is_a_time {
+            return Err(serde::de::Error::custom(format!(
+                "effective_at {written:?} is not a timestamp to the second with Z or a UTC offset, \
+                 like 2026-12-01T00:00:00Z"
+            )));
+        }
+        Ok(Self(written))
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Dated {
+    pub(crate) effective_at: EffectiveAt,
+    #[serde(default, deserialize_with = "written_text")]
+    pub(crate) source: Option<String>,
+}
+
+fn written_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 impl UtcHours {
@@ -113,7 +146,11 @@ impl Reader<'_> {
         })
     }
 
-    fn object<'v>(&mut self, path: &str, value: &'v Value) -> Option<&'v Map<String, Value>> {
+    pub(crate) fn object<'v>(
+        &mut self,
+        path: &str,
+        value: &'v Value,
+    ) -> Option<&'v Map<String, Value>> {
         match value {
             Value::Object(fields) => Some(fields),
             other => self
@@ -136,8 +173,7 @@ impl Reader<'_> {
         self.price(key, path, flat, value)
     }
 
-    pub(crate) fn tier_rows(&mut self, value: &Value) -> Option<Vec<TierRow>> {
-        let path = pointer_for_key("tiered_pricing");
+    pub(crate) fn tier_rows(&mut self, path: String, value: &Value) -> Option<Vec<TierRow>> {
         let rows: Vec<Value> = self.value(path.clone(), value)?;
         Some(
             rows.iter()

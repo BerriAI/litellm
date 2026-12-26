@@ -98,6 +98,12 @@ jobs:
         uses: ./.github/actions/detect-changes
         with:
           category: helm
+      - name: Detect model catalog changes
+        id: model-catalog-schema
+        timeout-minutes: 2
+        uses: ./.github/actions/detect-changes
+        with:
+          category: model-catalog-schema
       - name: Skip the jobs this change cannot affect
         id: plan
         env:
@@ -108,6 +114,7 @@ jobs:
           REDIS_COMPAT: ${{ steps.redis-compat.outputs.decision }}
           PYTHON_310: ${{ steps.python-310.outputs.decision }}
           HELM: ${{ steps.helm.outputs.decision }}
+          MODEL_CATALOG_SCHEMA: ${{ steps.model-catalog-schema.outputs.decision }}
         run: |
           release_base=false
           case "${BASE_REF}" in
@@ -120,6 +127,7 @@ jobs:
           [ "${REDIS_COMPAT}" != skip ] || skipped+=(redis-compat)
           [ "${PYTHON_310}" != skip ] || skipped+=(unit-python-310)
           [ "${HELM}" != skip ] || skipped+=(helm)
+          [ "${MODEL_CATALOG_SCHEMA}" != skip ] || skipped+=(model-catalog-schema)
           printf 'skipped=%s\nrelease-base=%s\n' "$(jq -cn '$ARGS.positional' --args "${skipped[@]}")" "${release_base}" | tee -a "$GITHUB_OUTPUT"
   unit:
     name: ${{ matrix.shard }}
@@ -1541,6 +1549,34 @@ jobs:
             exit 1
           fi
           echo "$chart: all $declared declared test suites ran"
+  model-catalog-schema:
+    name: model-catalog-schema
+    needs: plan
+    if: ${{ !cancelled() && !contains(fromJSON(needs.plan.outputs.skipped || '[]'), 'model-catalog-schema') }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        working-directory: litellm/rust
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: litellm/rust
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo test -p litellm-model-catalog --locked --features schema
+
   openai-sdk-compat:
     name: OpenAI SDK compatibility
     needs: [rust-bridge, plan]
@@ -1688,7 +1724,7 @@ jobs:
   unit-passed:
     name: unit passed
     permissions: {}
-    needs: [rust-bridge, plan, unit, unit-python-310, lint-runtime, ui-unit, dashboard-build, helm, openai-sdk-compat, redis-compat]
+    needs: [rust-bridge, plan, unit, unit-python-310, lint-runtime, ui-unit, dashboard-build, helm, model-catalog-schema, openai-sdk-compat, redis-compat]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
