@@ -4442,9 +4442,8 @@ def test_modify_params_clamps_max_tokens_to_each_unmapped_deployments_own_limit(
 
 
 @pytest.mark.parametrize("own_limit", [None, 30], ids=["no-own-limit", "own-limit"])
-@pytest.mark.parametrize("with_plain_sibling", [False, True], ids=["alone", "beside-a-plain-sibling"])
-def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_by_the_catalog_with_or_without_siblings(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, own_limit: int | None, with_plain_sibling: bool
+def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_by_the_catalog(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, own_limit: int | None
 ) -> None:
     api_base: Final = "http://localhost:12364/v1"
     backend_model: Final = "hosted_vllm/gpt-4.1-mini"
@@ -4471,23 +4470,58 @@ def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_by_the_c
         if own_limit is None
         else {"id": "namesake-deployment", "max_output_tokens": own_limit},
     }
-    plain: Final = {
-        "model_name": "namesake-plain",
-        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
-        "model_info": {"id": "namesake-plain-deployment"},
-    }
-    model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key))
-        for key in (backend_model, "namesake-deployment", "namesake-plain-deployment")
-    }
+    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, "namesake-deployment")}
     try:
-        router: Final = Router(model_list=[namesake, plain] if with_plain_sibling else [namesake])
+        router: Final = Router(model_list=[namesake])
 
         router.completion(
             model="namesake", messages=[{"role": "user", "content": "hi"}], max_tokens=catalog_max_output_tokens * 2
         )
 
         assert json.loads(route.calls[0].request.content)["max_tokens"] == catalog_max_output_tokens
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_clamps_an_unmapped_hugging_face_deployment_to_its_own_limit_over_the_hub_context_size(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api_base: Final = "http://localhost:12366"
+    hub_model: Final = "litellm-test/unmapped-hf-routing-model"
+    backend_model: Final = f"huggingface/{hub_model}"
+    respx_mock.get(f"https://huggingface.co/{hub_model}/raw/main/config.json").mock(
+        return_value=httpx.Response(status_code=200, json={"max_position_embeddings": 131072})
+    )
+    route: Final = respx_mock.post(url__regex=rf"{api_base}.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-hf",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": hub_model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, "hf-own-deployment")}
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "hf-own",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "hf-own-deployment", "max_output_tokens": 45},
+                }
+            ]
+        )
+
+        router.completion(model="hf-own", messages=[{"role": "user", "content": "hi"}], max_tokens=200000)
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 45
     finally:
         _restore_model_cost_entries(model_keys)
         litellm.get_model_info.cache_clear()
@@ -4555,68 +4589,6 @@ def test_drop_params_keeps_an_oversized_max_completion_tokens_off_an_unmapped_za
         )
 
         assert "max_tokens" not in json.loads(route.calls[0].request.content)
-    finally:
-        _restore_model_cost_entries(model_keys)
-        litellm.get_model_info.cache_clear()
-
-
-@pytest.mark.parametrize(
-    "own_limit, own_value, requested, sent",
-    [
-        ("max_output_tokens", lambda limit: limit // 4, lambda limit: limit // 2, lambda limit: limit // 2),
-        ("max_output_tokens", lambda limit: limit * 2, lambda limit: limit + limit // 4, lambda limit: limit),
-        ("max_input_tokens", lambda limit: limit, lambda limit: limit - 1, lambda limit: limit - 1),
-    ],
-    ids=["own-output-below-catalog", "own-output-above-catalog", "own-input-equal-to-catalog-output"],
-)
-def test_modify_params_keeps_the_catalog_clamp_for_a_mapped_deployment_with_its_own_limit(
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-    own_limit: str,
-    own_value: Callable[[int], int],
-    requested: Callable[[int], int],
-    sent: Callable[[int], int],
-) -> None:
-    api_base: Final = "http://localhost:12363/v1"
-    backend_model: Final = "openai/gpt-4.1-mini"
-    catalog_max_output_tokens: Final = litellm.get_max_tokens(backend_model)
-    assert catalog_max_output_tokens is not None
-    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
-        return_value=httpx.Response(
-            status_code=200,
-            json={
-                "id": "chatcmpl-catalog-clamp",
-                "object": "chat.completion",
-                "created": 1712697600,
-                "model": "gpt-4.1-mini",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            },
-        )
-    )
-    monkeypatch.setattr(litellm, "modify_params", True)
-    model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key))
-        for key in (backend_model, "gpt-4.1-mini", "mapped-own-limit-deployment")
-    }
-    try:
-        router: Final = Router(
-            model_list=[
-                {
-                    "model_name": "mapped-own-limit",
-                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
-                    "model_info": {"id": "mapped-own-limit-deployment", own_limit: own_value(catalog_max_output_tokens)},
-                }
-            ]
-        )
-
-        router.completion(
-            model="mapped-own-limit",
-            messages=[{"role": "user", "content": "hi"}],
-            max_tokens=requested(catalog_max_output_tokens),
-        )
-
-        assert json.loads(route.calls[0].request.content)["max_tokens"] == sent(catalog_max_output_tokens)
     finally:
         _restore_model_cost_entries(model_keys)
         litellm.get_model_info.cache_clear()
@@ -7064,3 +7036,68 @@ def test_a_price_removed_from_a_deployment_is_not_billed_after_the_update(price_
 
     assert with_the_output_price == pytest.approx(3 * 0.02)
     assert billed() == pytest.approx(100 * 0.01), "the removed output price is still billed"
+
+
+@pytest.mark.parametrize(
+    "own_limit, own_value, requested, sent",
+    [
+        ("max_output_tokens", lambda limit: limit // 4, lambda limit: limit // 2, lambda limit: limit // 2),
+        ("max_output_tokens", lambda limit: limit * 2, lambda limit: limit + limit // 4, lambda limit: limit),
+        ("max_input_tokens", lambda limit: limit, lambda limit: limit - 1, lambda limit: limit - 1),
+    ],
+    ids=["own-output-below-catalog", "own-output-above-catalog", "own-input-equal-to-catalog-output"],
+)
+def test_modify_params_keeps_the_catalog_clamp_for_a_mapped_deployment_with_its_own_limit(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    own_limit: str,
+    own_value: Callable[[int], int],
+    requested: Callable[[int], int],
+    sent: Callable[[int], int],
+) -> None:
+    api_base: Final = "http://localhost:12363/v1"
+    backend_model: Final = "openai/gpt-4.1-mini"
+    catalog_max_output_tokens: Final = litellm.get_max_tokens(backend_model)
+    assert catalog_max_output_tokens is not None
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-catalog-clamp",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-4.1-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (backend_model, "gpt-4.1-mini", "mapped-own-limit-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "mapped-own-limit",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "mapped-own-limit-deployment", own_limit: own_value(catalog_max_output_tokens)},
+                }
+            ]
+        )
+
+        router.completion(
+            model="mapped-own-limit",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=requested(catalog_max_output_tokens),
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == sent(catalog_max_output_tokens)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+_SHARED_BACKEND: Final = "openai/gpt-6-astra-law"

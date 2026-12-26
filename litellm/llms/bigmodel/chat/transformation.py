@@ -45,6 +45,7 @@ class BigModelChatConfig(ZAIChatConfig):
         drop_params: bool,
         reasoning_effort_rounding: ReasoningEffortRounding | None = None,
         declared_reasoning_efforts: Sequence[str] | None = None,
+        own_max_output_tokens: int | None = None,
     ) -> dict[str, object]:  # mutable-ok: request pipeline adds parameters to the returned body
         mapped: Final = {
             **optional_params,

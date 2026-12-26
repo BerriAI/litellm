@@ -101,22 +101,18 @@ class UnsupportedContentTypeError(ValueError):
     pass
 
 
-def _own_token_limit(deployment_model_info: Mapping[str, object] | None, field: str) -> int | None:
+def _deployment_token_limit(
+    model: str, custom_llm_provider: str | None, deployment_model_info: Mapping[str, object] | None, field: str
+) -> int | None:
+    from litellm.router_rust.surface.registry import catalog_sets_token_limit
     from litellm.utils import numeric_limits
 
-    limit: Final = (
+    own: Final = (
         None if deployment_model_info is None else coerce_token_limit(numeric_limits(deployment_model_info).get(field))
     )
-    return limit if limit is not None and limit > 0 else None
-
-
-def _catalog_max_output_tokens(base_model: str) -> int | None:
-    from litellm.utils import catalog_with_runtime_registrations
-
-    try:
-        return litellm.get_max_tokens(model=base_model, model_cost=catalog_with_runtime_registrations())
-    except Exception:  # noqa: BLE001  # an unmapped model has no catalog limit, so only the deployment's own one applies
+    if own is None or own <= 0 or catalog_sets_token_limit(model, custom_llm_provider, field):
         return None
+    return own
 
 
 def get_modified_max_tokens(
@@ -129,6 +125,7 @@ def get_modified_max_tokens(
     api_base: str | None = None,
     api_key: str | None = None,
     deployment_model_info: Mapping[str, object] | None = None,
+    custom_llm_provider: str | None = None,
 ) -> int | None:
     """
     Params:
@@ -137,7 +134,7 @@ def get_modified_max_tokens(
     - the size of input - for models where input + output can't exceed X
     - model max output tokens - for models where there is a separate output token limit
 
-    A limit the deployment's own ``model_info`` sets applies only where the cost map has none.
+    A limit the deployment's own ``model_info`` sets counts where the catalog sets none for its model.
     """
     try:
         if user_max_tokens is None:
@@ -145,17 +142,16 @@ def get_modified_max_tokens(
 
         from litellm.utils import get_model_info_for_call
 
-        max_output_tokens: Final = _catalog_max_output_tokens(base_model) or _own_token_limit(
-            deployment_model_info, "max_output_tokens"
+        own_max_output_tokens: Final = _deployment_token_limit(
+            model, custom_llm_provider, deployment_model_info, "max_output_tokens"
+        )
+        max_output_tokens: Final = (
+            own_max_output_tokens if own_max_output_tokens is not None else litellm.get_max_tokens(model=base_model)
         )
 
         ## UNKNOWN MAX OUTPUT TOKENS - return user defined amount
         if max_output_tokens is None:
             return user_max_tokens
-
-        max_input_tokens: Final = coerce_token_limit(
-            get_model_info_for_call(model, None, api_base, api_key).get("max_input_tokens")
-        ) or _own_token_limit(deployment_model_info, "max_input_tokens")
 
         input_tokens = litellm.token_counter(model=base_model, messages=messages)
 
@@ -171,6 +167,14 @@ def get_modified_max_tokens(
         input_tokens += int(token_buffer)
         verbose_logger.debug("max_output_tokens: %s, user_max_tokens: %s", max_output_tokens, user_max_tokens)
         ## CASE 1: model input + output can't exceed X - happens when max input = max output, e.g. gpt-3.5-turbo
+        own_max_input_tokens: Final = _deployment_token_limit(
+            model, custom_llm_provider, deployment_model_info, "max_input_tokens"
+        )
+        max_input_tokens: Final = (
+            own_max_input_tokens
+            if own_max_input_tokens is not None
+            else get_model_info_for_call(model, None, api_base, api_key)["max_input_tokens"]
+        )
         if max_input_tokens == max_output_tokens:
             verbose_logger.debug("input_tokens: %s, max_output_tokens: %s", input_tokens, max_output_tokens)
             if input_tokens > max_output_tokens:

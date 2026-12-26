@@ -776,6 +776,16 @@ def _catalog_backend_keys(
     return (*backend_keys, *potential_model_names_in_lookup_order(model, catalog_provider))
 
 
+def catalog_sets_token_limit(model: str, custom_llm_provider: str | None, field: str) -> bool:
+    """Whether the catalog, without what routers register, sets ``field`` under a name it may list ``model``
+    under. Where it does not, a deployment's own limit is the only one its model has."""
+    catalog: Final = catalog_with_runtime_registrations()
+    return any(
+        (catalog.get(key) or {}).get(field) is not None
+        for key in _catalog_backend_keys(model, custom_llm_provider, _backend_cost_map_keys(model, custom_llm_provider))
+    )
+
+
 def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
     """Replace a deployment's row with the one its current registration alone writes, so a price it no longer sets
     is not billed. ``register_model`` only adds to the row it finds.
