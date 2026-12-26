@@ -202,6 +202,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     "FireworksAIDecisionsConfig",
                 ),
                 "CloudflareDecisionsConfig": (".llms.cloudflare.decisions.transformation", "CloudflareDecisionsConfig"),
+                "SnowflakeDecisionsConfig": (".llms.snowflake.decisions.transformation", "SnowflakeDecisionsConfig"),
                 "CloudflareExtractionConfig": (
                     ".llms.cloudflare.extraction.transformation",
                     "CloudflareExtractionConfig",
