@@ -410,6 +410,33 @@ def build_entity_rollup_sql(
     return SqlQuery(sql=sql, params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit, *(page_dates or ())))
 
 
+_REPORT_GROUPS_KIND: Final = "groups"
+_REPORT_ENTITIES_KIND: Final = "entities"
+
+
+def build_report_rollups_sql(
+    scope: DailyActivityScope, *, api_key_limit: int, include_entity_breakdown: bool
+) -> SqlQuery:
+    """Totals and entity breakdown as one statement, so both read the same snapshot under READ COMMITTED."""
+    totals: Final = build_aggregated_sql(scope, api_key_limit=api_key_limit)
+    if not include_entity_breakdown:
+        return totals
+    entities: Final = build_entity_rollup_sql(scope, api_key_limit=api_key_limit)
+    if totals.params != entities.params:
+        raise ValueError("aggregated and entity rollup queries must share their parameters")
+    sql: Final = f"""
+        (SELECT '{_REPORT_GROUPS_KIND}' AS kind, r.date, r.api_key, NULL::text AS entity_id,
+                row_to_json(r)::text AS payload
+         FROM ({totals.sql}) r)
+        UNION ALL
+        (SELECT '{_REPORT_ENTITIES_KIND}' AS kind, r.date, r.api_key, r.entity_id,
+                row_to_json(r)::text AS payload
+         FROM ({entities.sql}) r)
+        ORDER BY date DESC NULLS FIRST
+    """
+    return SqlQuery(sql=sql, params=totals.params)
+
+
 def build_guardrail_spend_sql(scope: DailyActivityScope) -> SqlQuery:
     pg_table: Final = PRISMA_TO_PG_TABLE[scope.table]
     where_clause, where_params = build_where_clause(scope)

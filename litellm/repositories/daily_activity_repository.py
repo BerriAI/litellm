@@ -21,6 +21,8 @@ from litellm.repositories.daily_activity_sql import (
     EXPORT_METADATA_DROPPED_KEYS,
     ExportCursor,
     SqlQuery,
+    _REPORT_ENTITIES_KIND,
+    _REPORT_GROUPS_KIND,
     adjust_dates_for_timezone,
     build_aggregated_sql,
     build_cache_leakage_keys_sql,
@@ -32,6 +34,7 @@ from litellm.repositories.daily_activity_sql import (
     build_key_page_sql,
     build_key_search_sql,
     build_model_top_keys_sql,
+    build_report_rollups_sql,
     build_user_page_sql,
 )
 from litellm.repositories.prisma_protocols import TableActions
@@ -294,16 +297,25 @@ class _CursorRow:
     payload: str
 
 
+@dataclass(frozen=True, slots=True)
+class _TaggedCursorRow(_CursorRow):
+    kind: str
+
+
 _CURSOR_ROWS: Final = TypeAdapter(tuple[_CursorRow, ...])
+_TAGGED_CURSOR_ROWS: Final = TypeAdapter(tuple[_TaggedCursorRow, ...])
 _REPORT_PAGE_SIZE: Final = 256
 _REPORT_TRANSACTION_SNAPSHOT: Final = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 _REPORT_TRANSACTION_READ_ONLY: Final = "SET TRANSACTION READ ONLY"
 
 
-def _report_transaction_statement() -> str:
+def _report_uses_pooled_connection() -> bool:
     from litellm.proxy.db.pgbouncer import prisma_database_uses_pgbouncer
 
-    pooled: Final = prisma_database_uses_pgbouncer("DATABASE_URL", "DATABASE_URL_READ_REPLICA")
+    return prisma_database_uses_pgbouncer("DATABASE_URL", "DATABASE_URL_READ_REPLICA")
+
+
+def _report_transaction_statement(pooled: bool) -> str:
     return _REPORT_TRANSACTION_READ_ONLY if pooled else _REPORT_TRANSACTION_SNAPSHOT
 
 
@@ -391,6 +403,49 @@ async def _pack_rollups(
     )
 
 
+async def _pack_tagged_rollups(
+    transaction: _ReadTransaction, query: SqlQuery
+) -> tuple[PackedDailyRollups[GroupingSetsRow], PackedDailyRollups[EntityRollupRow]]:
+    from litellm.proxy.db.db_span import db_span
+    from litellm.proxy.db.prisma_query_span import sql_relation
+
+    pages: Final[dict[str, dict[str | None, list[bytes]]]] = {_REPORT_GROUPS_KIND: {}, _REPORT_ENTITIES_KIND: {}}
+    api_keys: Final[dict[str, set[str]]] = {_REPORT_GROUPS_KIND: set(), _REPORT_ENTITIES_KIND: set()}
+    entity_ids: Final[dict[str, set[str]]] = {_REPORT_GROUPS_KIND: set(), _REPORT_ENTITIES_KIND: set()}
+    async with db_span("daily_activity_query", sql_relation(query.sql)):
+        await transaction.execute_raw(f"DECLARE daily_activity NO SCROLL CURSOR FOR {query.sql}", *query.params)
+        while batch := _TAGGED_CURSOR_ROWS.validate_python(
+            await transaction.query_raw(f"FETCH FORWARD {_REPORT_PAGE_SIZE} FROM daily_activity") or ()
+        ):
+            for day, day_group in groupby(batch, key=lambda row: row.date):
+                day_rows: Final = tuple(day_group)
+                for kind in (_REPORT_GROUPS_KIND, _REPORT_ENTITIES_KIND):
+                    rows: Final = tuple(row for row in day_rows if row.kind == kind)
+                    if not rows:
+                        continue
+                    page: Final = _pack_page(day, rows)
+                    pages[kind].setdefault(day, []).append(page.payload)
+                    api_keys[kind].update(page.api_keys)
+                    entity_ids[kind].update(page.entity_ids)
+            if len(batch) < _REPORT_PAGE_SIZE:
+                break
+        await transaction.execute_raw("CLOSE daily_activity")
+    return (
+        PackedDailyRollups(
+            MappingProxyType({day: tuple(day_pages) for day, day_pages in pages[_REPORT_GROUPS_KIND].items()}),
+            frozenset(api_keys[_REPORT_GROUPS_KIND]),
+            frozenset(entity_ids[_REPORT_GROUPS_KIND]),
+            _GROUPING_ADAPTER,
+        ),
+        PackedDailyRollups(
+            MappingProxyType({day: tuple(day_pages) for day, day_pages in pages[_REPORT_ENTITIES_KIND].items()}),
+            frozenset(api_keys[_REPORT_ENTITIES_KIND]),
+            frozenset(entity_ids[_REPORT_ENTITIES_KIND]),
+            _ENTITY_ADAPTER,
+        ),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class DailyReportSnapshot:
     groups: PackedDailyRollups[GroupingSetsRow]
@@ -429,21 +484,28 @@ class DailyActivityRepository:
             max_wait=timedelta(seconds=constants.SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS),
             timeout=timedelta(minutes=5),
         ) as transaction:
+            pooled: Final = _report_uses_pooled_connection()
             async with db_span("daily_activity_transaction", None):
-                await transaction.execute_raw(_report_transaction_statement())
-            groups: Final = await _pack_rollups(
-                transaction, build_aggregated_sql(scope, api_key_limit=api_key_limit), _GROUPING_ADAPTER
-            )
-            entities: Final = (
-                await _pack_rollups(
+                await transaction.execute_raw(_report_transaction_statement(pooled))
+            if pooled and include_entity_breakdown:
+                groups, entities = await _pack_tagged_rollups(
                     transaction,
-                    build_entity_rollup_sql(scope, api_key_limit=api_key_limit),
-                    _ENTITY_ADAPTER,
-                    with_entity_ids=True,
+                    build_report_rollups_sql(scope, api_key_limit=api_key_limit, include_entity_breakdown=True),
                 )
-                if include_entity_breakdown
-                else None
-            )
+            else:
+                groups = await _pack_rollups(
+                    transaction, build_aggregated_sql(scope, api_key_limit=api_key_limit), _GROUPING_ADAPTER
+                )
+                entities = (
+                    await _pack_rollups(
+                        transaction,
+                        build_entity_rollup_sql(scope, api_key_limit=api_key_limit),
+                        _ENTITY_ADAPTER,
+                        with_entity_ids=True,
+                    )
+                    if include_entity_breakdown
+                    else None
+                )
             if not include_guardrails or scope.model:
                 return DailyReportSnapshot(groups, entities, None)
             async with db_span("daily_activity_transaction", None):
