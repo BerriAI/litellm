@@ -356,7 +356,7 @@ impl Success<'_> {
     }
 
     fn rate_limits(&self, values: &LabelValues) -> Result<(), CallbackError> {
-        const DESCRIPTORS: [(&str, &str, &str, &str, &str); 8] = [
+        const DESCRIPTORS: [(&str, &str, &str, &str, &str); 12] = [
             (
                 "api_key",
                 "requests",
@@ -384,6 +384,34 @@ impl Success<'_> {
                 "tokens",
                 "litellm_team_rate_limit_allowed_metric",
                 "litellm_team_rate_limit_used_metric",
+            ),
+            (
+                "model_per_team",
+                "requests",
+                "requests",
+                "litellm_team_model_rate_limit_allowed_metric",
+                "litellm_team_model_rate_limit_used_metric",
+            ),
+            (
+                "model_per_team",
+                "tokens",
+                "tokens",
+                "litellm_team_model_rate_limit_allowed_metric",
+                "litellm_team_model_rate_limit_used_metric",
+            ),
+            (
+                "model_per_team_itpm",
+                "tokens",
+                "input_tokens",
+                "litellm_team_model_rate_limit_allowed_metric",
+                "litellm_team_model_rate_limit_used_metric",
+            ),
+            (
+                "model_per_team_otpm",
+                "tokens",
+                "output_tokens",
+                "litellm_team_model_rate_limit_allowed_metric",
+                "litellm_team_model_rate_limit_used_metric",
             ),
             (
                 "model_per_project",

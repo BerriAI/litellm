@@ -1212,6 +1212,24 @@ class PrometheusLogger(CustomLogger):
                 labelnames=self.get_labels_for_metric("litellm_team_rate_limit_used_metric"),
             )
 
+            self.litellm_team_model_rate_limit_allowed_metric = self._gauge_factory(
+                "litellm_team_model_rate_limit_allowed_metric",
+                (
+                    "Configured rate limit for the Team on the requested model in the current window "
+                    "(model_rpm_limit / model_tpm_limit / model_itpm_limit / model_otpm_limit), by rate_limit_type"
+                ),
+                labelnames=self.get_labels_for_metric("litellm_team_model_rate_limit_allowed_metric"),
+            )
+
+            self.litellm_team_model_rate_limit_used_metric = self._gauge_factory(
+                "litellm_team_model_rate_limit_used_metric",
+                (
+                    "Requests or tokens the Team has consumed on the requested model in the current rate limit "
+                    "window, by rate_limit_type"
+                ),
+                labelnames=self.get_labels_for_metric("litellm_team_model_rate_limit_used_metric"),
+            )
+
             self.litellm_project_model_rate_limit_allowed_metric = self._gauge_factory(
                 "litellm_project_model_rate_limit_allowed_metric",
                 (
@@ -3003,6 +3021,9 @@ class PrometheusLogger(CustomLogger):
                     Literal[
                         "api_key",
                         "team",
+                        "model_per_team",
+                        "model_per_team_itpm",
+                        "model_per_team_otpm",
                         "model_per_project",
                         "model_per_project_itpm",
                         "model_per_project_otpm",
@@ -3047,6 +3068,38 @@ class PrometheusLogger(CustomLogger):
                 "litellm_team_rate_limit_allowed_metric",
                 self.litellm_team_rate_limit_allowed_metric,
                 self.litellm_team_rate_limit_used_metric,
+            ),
+            (
+                "model_per_team",
+                "requests",
+                "requests",
+                "litellm_team_model_rate_limit_allowed_metric",
+                self.litellm_team_model_rate_limit_allowed_metric,
+                self.litellm_team_model_rate_limit_used_metric,
+            ),
+            (
+                "model_per_team",
+                "tokens",
+                "tokens",
+                "litellm_team_model_rate_limit_allowed_metric",
+                self.litellm_team_model_rate_limit_allowed_metric,
+                self.litellm_team_model_rate_limit_used_metric,
+            ),
+            (
+                "model_per_team_itpm",
+                "tokens",
+                "input_tokens",
+                "litellm_team_model_rate_limit_allowed_metric",
+                self.litellm_team_model_rate_limit_allowed_metric,
+                self.litellm_team_model_rate_limit_used_metric,
+            ),
+            (
+                "model_per_team_otpm",
+                "tokens",
+                "output_tokens",
+                "litellm_team_model_rate_limit_allowed_metric",
+                self.litellm_team_model_rate_limit_allowed_metric,
+                self.litellm_team_model_rate_limit_used_metric,
             ),
             (
                 "model_per_project",
@@ -3107,6 +3160,9 @@ class PrometheusLogger(CustomLogger):
         descriptor_key: Literal[
             "api_key",
             "team",
+            "model_per_team",
+            "model_per_team_itpm",
+            "model_per_team_otpm",
             "model_per_project",
             "model_per_project_itpm",
             "model_per_project_otpm",
