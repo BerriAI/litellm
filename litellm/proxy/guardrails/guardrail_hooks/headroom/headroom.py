@@ -22,6 +22,10 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.allowed_tools_tool_choice import (
+    allowed_tools_tool_choice_with_function,
+    required_allowed_tools_tool_choice_without_function,
+)
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     get_attribute_or_key,
@@ -1141,6 +1145,10 @@ class HeadroomGuardrail(CustomGuardrail):
         else:
             merged_tools = list(existing_tools) if isinstance(existing_tools, list) else [retrieve_tool]
 
+        if "tool_choice" in request_data:
+            request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
+                request_data["tool_choice"], HEADROOM_RETRIEVE_TOOL_NAME
+            )
         return {**inputs, "structured_messages": compressed, "tools": merged_tools}  # pyright: ignore[reportReturnType]
 
     async def async_pre_call_deployment_hook(
@@ -1260,7 +1268,13 @@ class HeadroomGuardrail(CustomGuardrail):
             "max_tokens"
         )
         optional_params_without_max_tokens: Final = {
-            k: v for k, v in anthropic_messages_optional_request_params.items() if k != "max_tokens"
+            k: required_allowed_tools_tool_choice_without_function(
+                _DECODED_JSON.validate_python(v), HEADROOM_RETRIEVE_TOOL_NAME
+            )
+            if k == "tool_choice"
+            else v
+            for k, v in anthropic_messages_optional_request_params.items()
+            if k != "max_tokens"
         }
 
         full_model_name = model
