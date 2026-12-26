@@ -171,6 +171,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     reasoning_content_from_thinking_blocks,
     thinking_blocks_with_encrypted_reasoning,
+    unsigned_thinking_text,
 )
 from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
     parse_tool_call_arguments,
@@ -1878,7 +1879,9 @@ class LiteLLMAnthropicMessagesAdapter:
                 new_content.append(
                     AnthropicResponseContentBlockThinking(
                         type="thinking",
-                        thinking=str(choice.message.reasoning_content),
+                        thinking=unsigned_thinking_text(
+                            getattr(choice.message, "reasoning_items", None), choice.message.reasoning_content
+                        ),
                         signature="",
                     ).model_dump()
                 )

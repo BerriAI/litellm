@@ -153,6 +153,7 @@ def warn_resending_without_rejected_reasoning(
 
 
 REASONING_SUMMARY_SEPARATOR: Final = "\n\n"
+MESSAGES_THINKING_SEPARATOR_FIELD: Final = "messages_thinking_separator"
 
 
 _OBJECT_TUPLE: Final = TypeAdapter(tuple[object, ...])
@@ -207,6 +208,13 @@ def thinking_block_from_reasoning_item(
     if not text:
         return ChatCompletionRedactedThinkingBlock(type="redacted_thinking", data=signature)
     return ChatCompletionThinkingBlock(type="thinking", thinking=text, signature=signature)
+
+
+def unsigned_thinking_text(reasoning_items: object, reasoning_content: object) -> str:
+    """Thinking text for an Anthropic client when no reasoning item is encrypted, one blank line per summary part."""
+    summaries: Final = tuple(_reasoning_parts_text(item.get("summary")) for item in _iter_mappings(reasoning_items))
+    joined_summaries: Final = REASONING_SUMMARY_SEPARATOR.join(text for text in summaries if text)
+    return joined_summaries or (reasoning_content if isinstance(reasoning_content, str) else "")
 
 
 def thinking_blocks_from_reasoning_items(

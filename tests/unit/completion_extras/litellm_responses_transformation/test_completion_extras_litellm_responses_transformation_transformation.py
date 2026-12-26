@@ -9417,3 +9417,96 @@ def test_bounded_call_id_fields_gives_a_long_id_repeated_across_items_one_replac
 
     assert len(set(sent_ids)) == 1 and sent_ids[0] != long_id, sent_ids
     assert isinstance(sent_ids[0], str) and len(sent_ids[0]) <= 64, sent_ids
+
+
+def _logged_streamed_reasoning(items: Sequence[Mapping[str, object]]) -> str:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    parser: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=None, sync_stream=True, streams_reasoning_signatures=True
+    )
+    events: Final = itertools.chain.from_iterable(_summary_join_stream_events(i, item) for i, item in enumerate(items))
+    chunks: Final = (
+        *(parser.chunk_parser(event) for event in events),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+    )
+    chat_stream: Final = CustomStreamWrapper(
+        completion_stream=iter(chunks),
+        model=_SUMMARY_JOIN_MODEL,
+        custom_llm_provider="chatgpt",
+        logging_obj=MagicMock(),
+    )
+    return "".join(
+        getattr(chunk.choices[0].delta, "reasoning_content", None) or "" for chunk in chat_stream if chunk.choices
+    )
+
+
+@pytest.mark.parametrize("encrypted", [True, False], ids=["signed", "unsigned"])
+def test_messages_bridge_logs_one_space_between_summary_parts_while_the_client_gets_a_blank_line(encrypted: bool):
+    items: Final = (_summary_join_output_item(0, "reasoning", encrypted), _summary_join_output_item(1, "message", True))
+    summary_parts: Final = tuple(part["text"] for part in items[0]["summary"])
+
+    assert _logged_streamed_reasoning(items) == " ".join(summary_parts)
+    assert _streamed_thinking_blocks(items, "stop") == ("\n\n".join(summary_parts),)
+
+
+def test_non_streamed_messages_bridge_logs_one_space_between_unsigned_summary_parts():
+    from litellm.types.utils import CallTypes, Usage
+
+    item: Final = _summary_join_output_item(0, "reasoning", encrypted=False)
+    summary_parts: Final = tuple(part["text"] for part in item["summary"])
+    raw: Final = ResponsesAPIResponse.model_construct(
+        id="resp_summary_join",
+        created_at=1,
+        error=None,
+        incomplete_details=None,
+        model=_SUMMARY_JOIN_MODEL,
+        output=[
+            _summary_join_response_item(item),
+            _summary_join_response_item(_summary_join_output_item(1, "message", True)),
+        ],
+        status="completed",
+        usage=None,
+    )
+
+    logged: Final = LiteLLMResponsesTransformationHandler().transform_response(
+        model=_SUMMARY_JOIN_MODEL,
+        raw_response=raw,
+        model_response=ModelResponse(choices=[], usage=Usage(completion_tokens=0, prompt_tokens=0, total_tokens=0)),
+        logging_obj=Mock(call_type=CallTypes.anthropic_messages.value),
+        request_data={"model": _SUMMARY_JOIN_MODEL},
+        messages=[{"role": "user", "content": "Which cases hold?"}],
+        optional_params={},
+        litellm_params={},
+        encoding=Mock(),
+    )
+
+    assert logged.choices[0].message.reasoning_content == " ".join(summary_parts)
+    assert _non_streamed_thinking_blocks((item, _summary_join_output_item(1, "message", True)), False) == (
+        "\n\n".join(summary_parts),
+    )
+
+
+def test_the_previous_summary_separator_names_still_work():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.llms.anthropic.messages.responses_adapters.transformation import REASONING_SUMMARY_PART_SEPARATOR
+
+    part_added: Final = {"type": "response.reasoning_summary_part.added", "output_index": 0, "summary_index": 1}
+
+    opened_after_summary_text: Final = (
+        OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
+            part_added, reasoning_summary_streamed=True
+        )
+    )
+    opened_first: Final = OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
+        part_added, reasoning_summary_streamed=False
+    )
+
+    assert REASONING_SUMMARY_PART_SEPARATOR == "\n\n"
+    assert opened_after_summary_text.choices[0].delta.reasoning_content == " "
+    assert getattr(opened_first.choices[0].delta, "reasoning_content", None) is None

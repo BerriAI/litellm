@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.core_helpers import (
     joined,
 )
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import MESSAGES_THINKING_SEPARATOR_FIELD
 from litellm.llms.anthropic.messages.safeguards import StreamedSafeguardResults
 from litellm.llms.anthropic.messages.utils import anthropic_sse_frame
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -56,7 +57,13 @@ from litellm.types.llms.openai import (
     ChatCompletionThinkingBlock,
     ChatCompletionToolParam,
 )
-from litellm.types.utils import AdapterCompletionStreamWrapper, ChatCompletionDeltaToolCall, Delta, Function
+from litellm.types.utils import (
+    AdapterCompletionStreamWrapper,
+    ChatCompletionDeltaToolCall,
+    Delta,
+    Function,
+    StreamingChoices,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -568,7 +575,23 @@ class _CombinedChunkSplitter:
             and _is_blank_delta(chunk)
         )
 
-    def _expand(self, chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
+    @staticmethod
+    def _with_messages_thinking_separator(chunk: "ModelResponseStream") -> "ModelResponseStream":
+        choices: Final = _optional_attr_sequence(chunk, "choices")
+        fields: Final = (
+            as_str_mapping(_optional_attr(_optional_attr(choices[0], "delta"), "provider_specific_fields"))
+            if len(choices) == 1
+            else None
+        )
+        separator: Final = (fields or {}).get(MESSAGES_THINKING_SEPARATOR_FIELD)
+        if not isinstance(separator, str):
+            return chunk
+        return chunk.model_copy(
+            update={"choices": [StreamingChoices(index=0, delta=Delta(reasoning_content=separator or None))]}
+        )
+
+    def _expand(self, served_chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
+        chunk: Final = self._with_messages_thinking_separator(served_chunk)
         if self._carries_only_unrenderable_reasoning_details(chunk):
             return ()
         split_chunks: Final = tuple(
