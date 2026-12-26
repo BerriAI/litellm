@@ -7237,6 +7237,8 @@ def get_optional_params(
             model=model,
             drop_params=bool(drop_params),
             reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
+            declared_reasoning_efforts=_deployment_reasoning_effort_levels(model_info),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
     elif custom_llm_provider == "azure":
         _azure_detection_model: Final = base_model or model
