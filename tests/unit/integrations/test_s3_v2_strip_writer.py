@@ -185,26 +185,26 @@ def _recorded(bucket: ScriptedBucket, case: str) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_strip_on_success_patches_readers_before_and_after_s3_and_uploads_the_recorded_object(
+async def test_strip_on_success_leaves_other_readers_messages_and_uploads_the_recorded_object(
     bucket: ScriptedBucket,
 ) -> None:
     before: Final = _Reader("before")
     after: Final = _Reader("after")
     s3: Final = _s3(bucket)
     callbacks: Final = _registered(before, s3, after)
-    assert callbacks == [before, s3.v2_companion, s3, after]
+    assert callbacks == [before, s3, after]
     kwargs: Final[dict[str, object]] = {"standard_logging_object": _payload("stripped"), "litellm_params": {}}
 
     await _run_line(callbacks, kwargs)
     await _flushed(s3)
 
-    assert before.seen == after.seen == [STRIPPED_MESSAGES]
+    assert before.seen == after.seen == [_messages()]
     body: Final = _recorded(bucket, "stripped")
     assert json.loads(body)["messages"] == STRIPPED_MESSAGES
 
 
 @pytest.mark.asyncio
-async def test_the_object_matches_the_attempt_ended_strip_alone(bucket: ScriptedBucket) -> None:
+async def test_registered_and_standalone_s3_upload_the_same_stripped_object(bucket: ScriptedBucket) -> None:
     patched: Final = _s3(bucket)
     await _run_line(_registered(patched), {"standard_logging_object": _payload("same"), "litellm_params": {}})
     await _flushed(patched)
@@ -228,7 +228,7 @@ async def test_strip_on_with_excluded_fields_uploads_the_recorded_object(
     await _run_line(_registered(s3, after), kwargs)
     await _flushed(s3)
 
-    assert after.seen == [STRIPPED_MESSAGES]
+    assert after.seen == [_messages()]
     body: Final = json.loads(_recorded(bucket, "excluded"))
     assert "response" not in body
     assert body["messages"] == STRIPPED_MESSAGES
@@ -297,8 +297,7 @@ async def test_a_request_s3_skips_gets_no_patch_and_nothing_is_uploaded(
 @pytest.mark.asyncio
 async def test_the_writer_patches_nothing_on_the_sync_line(bucket: ScriptedBucket) -> None:
     s3: Final = _s3(bucket)
-    writer: Final = s3.v2_companion
-    assert isinstance(writer, S3StripBase64Files)
+    writer: Final = S3StripBase64Files("test-s3-logger")
     payload: Final = _payload("sync")
     kwargs: Final = {"standard_logging_object": payload, "litellm_params": {}}
 
@@ -315,7 +314,7 @@ async def test_the_writer_patches_nothing_on_the_sync_line(bucket: ScriptedBucke
 
 
 @pytest.mark.asyncio
-async def test_an_acompletion_shows_every_reader_the_messages_s3_stores(
+async def test_an_acompletion_leaves_every_reader_the_messages_and_s3_stores_the_stripped_copy(
     bucket: ScriptedBucket, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     before: Final = _Reader("before")
@@ -342,10 +341,19 @@ async def test_an_acompletion_shows_every_reader_the_messages_s3_stores(
         await asyncio.sleep(0.02)
     await _flushed(s3)
 
-    assert litellm._async_success_callback == [before, s3.v2_companion, s3, after]
-    expected: Final = [{"role": "user", "content": [{"type": "text", "text": "see [BASE64_REDACTED]"}]}]
-    assert before.seen == after.seen == [expected]
-    assert json.loads(bucket.puts()[0].body)["messages"] == expected
+    assert litellm._async_success_callback == [before, s3, after]
+    original: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "see data:image/png;base64,AAAA== inline"},
+                {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBER"}},
+            ],
+        }
+    ]
+    stripped: Final = [{"role": "user", "content": [{"type": "text", "text": "see [BASE64_REDACTED]"}]}]
+    assert before.seen == after.seen == [original]
+    assert json.loads(bucket.puts()[0].body)["messages"] == stripped
 
 
 def test_a_sync_success_leaves_the_messages_for_readers_on_the_sync_line(bucket: ScriptedBucket) -> None:
@@ -369,23 +377,23 @@ def test_a_sync_success_leaves_the_messages_for_readers_on_the_sync_line(bucket:
 
     logging_obj.success_handler(result=ModelResponse(id="served"), start_time=START, end_time=START)
 
-    assert litellm.success_callback == [before, s3.v2_companion, s3]
+    assert litellm.success_callback == [before, s3]
     assert before.seen == [[{"role": "user", "content": "see data:image/png;base64,AAAA== inline"}]]
     assert bucket.puts() == []
 
 
 @pytest.mark.asyncio
-async def test_registering_s3_again_adds_no_second_writer(bucket: ScriptedBucket) -> None:
+async def test_registering_s3_again_keeps_one_logger(bucket: ScriptedBucket) -> None:
     s3: Final = _s3(bucket)
     _ = _registered(s3, s3)
     litellm.logging_callback_manager.add_litellm_success_callback(s3)
     litellm.logging_callback_manager.add_litellm_success_callback(s3)
 
-    assert litellm._async_success_callback == litellm.success_callback == [s3.v2_companion, s3]
+    assert litellm._async_success_callback == litellm.success_callback == [s3]
 
 
 @pytest.mark.asyncio
-async def test_reinitialising_proxy_callbacks_keeps_one_writer_right_before_s3(
+async def test_reinitialising_proxy_callbacks_keeps_one_s3_logger(
     bucket: ScriptedBucket, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy.utils import ProxyLogging
@@ -409,17 +417,17 @@ async def test_reinitialising_proxy_callbacks_keeps_one_writer_right_before_s3(
         litellm._async_failure_callback,
     )
     assert [[entry for entry in listed if entry is not proxy_logging.service_logging_obj] for listed in lists] == [
-        [reader, s3.v2_companion, s3]
+        [reader, s3]
     ] * len(lists)
 
 
 @pytest.mark.asyncio
-async def test_removing_s3_removes_its_writer(bucket: ScriptedBucket) -> None:
+async def test_removing_s3_removes_the_logger(bucket: ScriptedBucket) -> None:
     dropped: Final = _s3(bucket)
     removed: Final = _s3(bucket, region="eu-west-1")
     reader: Final = _Reader("reader")
     registered: Final = _registered(dropped, reader, removed)
-    assert registered == [dropped.v2_companion, dropped, reader, removed.v2_companion, removed]
+    assert registered == [dropped, reader, removed]
 
     _ = litellm.logging_callback_manager.drop_callbacks((dropped,))
     litellm.logging_callback_manager.remove_callback_from_all_lists(removed)
@@ -430,8 +438,7 @@ async def test_removing_s3_removes_its_writer(bucket: ScriptedBucket) -> None:
 @pytest.mark.asyncio
 async def test_the_writer_manifest_builds_as_a_blocking_log_prepare_writer(bucket: ScriptedBucket) -> None:
     s3: Final = _s3(bucket)
-    writer: Final = s3.v2_companion
-    assert isinstance(writer, S3StripBase64Files)
+    writer: Final = S3StripBase64Files("test-s3-logger")
 
     manifest: Final = build_manifest(writer)
     subscription: Final = manifest.subscriptions[Hook.log_prepare]

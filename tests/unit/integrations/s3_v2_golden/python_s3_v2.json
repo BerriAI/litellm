@@ -5981,7 +5981,7 @@
   "hidden": true,
   "str-names-s3-logger": true
  },
- "test_stripping_base64_rewrites_the_shared_payload_the_same_way::payload": {
+ "test_stripping_base64_uploads_the_stripped_copy_and_keeps_the_shared_payload::payload": {
   "call_type": "acompletion",
   "endTime": 1794560708.250042,
   "id": "with-file",
@@ -6013,7 +6013,7 @@
   "response_cost": 0.000123,
   "startTime": 1794560707.000042
  },
- "test_stripping_base64_rewrites_the_shared_payload_the_same_way::puts": [
+ "test_stripping_base64_uploads_the_stripped_copy_and_keeps_the_shared_payload::puts": [
   {
    "body": "{\"id\": \"with-file\", \"call_type\": \"acompletion\", \"startTime\": 1794560707.000042, \"endTime\": 1794560708.250042, \"response_cost\": 0.000123, \"metadata\": {\"user_api_key_team_alias\": \"team-\\u03b1\", \"user_api_key_alias\": \"key/one\", \"user_api_key_hash\": \"88dc28\"}, \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"see [BASE64_REDACTED]\"}]}], \"response\": {\"choices\": [{\"message\": {\"content\": \"hi\"}}]}}",
    "headers": {
