@@ -1340,6 +1340,94 @@ async def test_refused_connection_maps_to_httpx_connect_error(
     assert (cause.host, cause.port) == ("127.0.0.1", port)
 
 
+class _MovingHostResolver(aiohttp.abc.AbstractResolver):
+    """Answers each lookup with the next port in ``ports`` on 127.0.0.1, like a host whose address changes."""
+
+    def __init__(self, ports: tuple[int, ...]):
+        self._ports: Final = iter(ports)
+        self.lookups = 0
+
+    async def resolve(
+        self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET
+    ) -> list[aiohttp.abc.ResolveResult]:
+        self.lookups += 1
+        return [
+            {
+                "hostname": host,
+                "host": "127.0.0.1",
+                "port": next(self._ports),
+                "family": socket.AF_INET,
+                "proto": 0,
+                "flags": 0,
+            }
+        ]
+
+    async def close(self) -> None:
+        return None
+
+
+async def _answer_ok(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    await reader.readuntil(b"\r\n\r\n")
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    await writer.drain()
+    writer.close()
+
+
+@asynccontextmanager
+async def _transport_resolving_through(resolver: aiohttp.abc.AbstractResolver):
+    session: Final = aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=resolver, ttl_dns_cache=300))
+    transport: Final = LiteLLMAiohttpTransport(client=session)
+    try:
+        yield transport
+    finally:
+        await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_connect_makes_the_next_request_resolve_the_host_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "backend.test")
+    monkeypatch.setenv("no_proxy", "backend.test")
+    server: Final = await asyncio.start_server(_answer_ok, "127.0.0.1", 0)
+    live_port: Final[int] = server.sockets[0].getsockname()[1]
+    resolver: Final = _MovingHostResolver((_closed_local_port(), live_port))
+    try:
+        async with _transport_resolving_through(resolver) as transport:
+            with pytest.raises(httpx.ConnectError):
+                await transport.handle_async_request(httpx.Request("GET", "http://backend.test/"))
+            response: Final = await transport.handle_async_request(httpx.Request("GET", "http://backend.test/"))
+            await response.aread()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert response.status_code == 200
+    assert resolver.lookups == 2
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_answers_keeps_its_cached_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "backend.test")
+    monkeypatch.setenv("no_proxy", "backend.test")
+    server: Final = await asyncio.start_server(_answer_ok, "127.0.0.1", 0)
+    resolver: Final = _MovingHostResolver((server.sockets[0].getsockname()[1],))
+    try:
+        async with _transport_resolving_through(resolver) as transport:
+            statuses: Final = tuple(
+                [
+                    (await transport.handle_async_request(httpx.Request("GET", "http://backend.test/"))).status_code
+                    for _ in range(2)
+                ]
+            )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert statuses == (200, 200)
+    assert resolver.lookups == 1
+
+
 @pytest.mark.asyncio
 async def test_reset_after_request_is_not_replayed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")

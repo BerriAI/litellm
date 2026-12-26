@@ -18,6 +18,7 @@ from aiohttp.client import ClientResponse, ClientSession
 from aiohttp.client_proto import ResponseHandler
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, Self, TypedDict
+from yarl import URL
 
 import litellm
 from litellm._logging import verbose_logger
@@ -78,6 +79,19 @@ try:
     AIOHTTP_EXC_MAP[aiohttp.client_exceptions.ClientPayloadError] = httpx.ReadError
 except ImportError:
     pass
+
+
+_CONNECT_FAILURES: Final = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
+
+
+def _forget_resolved_address(session: ClientSession, url: URL) -> None:
+    """A failed connect may have used a cached address the host no longer has, such as a stopped container's IP, so the
+    next request resolves the host again instead of retrying the same address until the cache entry expires."""
+    connector: Final[object] = getattr(session, "connector", None)
+    host: Final = url.raw_host
+    port: Final = url.port
+    if isinstance(connector, aiohttp.TCPConnector) and host is not None and port is not None:
+        connector.clear_dns_cache(host, port)
 
 
 def _current_task_is_cancelling() -> bool:
@@ -442,7 +456,6 @@ class LiteLLMAiohttpTransport(AiohttpTransport):
             ClientResponse from aiohttp
         """
         from aiohttp import ClientTimeout
-        from yarl import URL as YarlURL
 
         try:
             # Coerce an empty body to None so aiohttp does not attach a
@@ -458,22 +471,27 @@ class LiteLLMAiohttpTransport(AiohttpTransport):
         # not a valid value for aiohttp's ssl parameter).
         ssl_option: Final[AiohttpSslRequestOption] = _NO_SSL_OVERRIDE if ssl_verify is None else {"ssl": ssl_verify}
 
-        response: Final = await client_session.request(
-            method=request.method,
-            url=YarlURL(str(request.url), encoded=True),
-            headers=request.headers,
-            data=data,
-            allow_redirects=False,
-            auto_decompress=False,
-            timeout=ClientTimeout(
-                sock_connect=timeout.connect,
-                sock_read=timeout.read,
-                connect=timeout.pool,
-            ),
-            proxy=proxy,
-            server_hostname=sni_hostname,
-            **ssl_option,
-        ).__aenter__()
+        url: Final = URL(str(request.url), encoded=True)
+        try:
+            response: Final = await client_session.request(
+                method=request.method,
+                url=url,
+                headers=request.headers,
+                data=data,
+                allow_redirects=False,
+                auto_decompress=False,
+                timeout=ClientTimeout(
+                    sock_connect=timeout.connect,
+                    sock_read=timeout.read,
+                    connect=timeout.pool,
+                ),
+                proxy=proxy,
+                server_hostname=sni_hostname,
+                **ssl_option,
+            ).__aenter__()
+        except _CONNECT_FAILURES:
+            _forget_resolved_address(client_session, url)
+            raise
 
         return response
 
