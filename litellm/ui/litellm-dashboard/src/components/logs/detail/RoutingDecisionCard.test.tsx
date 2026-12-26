@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 import { RoutingDecisionCard, type RoutingDecision } from "./RoutingDecisionCard";
 
@@ -520,5 +520,73 @@ describe("RoutingDecisionCard", () => {
   it("falls back to the raw cause for a value this build does not know", () => {
     render(<RoutingDecisionCard decision={{ cause: "some_future_cause", routed_model: "m" }} />);
     expect(screen.getByText("some_future_cause")).toBeInTheDocument();
+  });
+
+  it("switches between Details and Timeline for decision-model routes with total timing", () => {
+    render(
+      <RoutingDecisionCard
+        decision={{
+          router_model_name: "auto-router",
+          router_type: "complexity",
+          cause: "llm_classifier",
+          classifier_model: "nimble-classifier",
+          classifier_latency_ms: 3080,
+          routed_model: "claude-haiku-5",
+          tier: "SIMPLE",
+        }}
+        modelDurationMs={4120}
+      />,
+    );
+
+    expect(screen.getByText("Decision time")).toBeInTheDocument();
+    expect(screen.getByText("3.08 s")).toBeInTheDocument();
+    expect(screen.getByText("Model response")).toBeInTheDocument();
+    expect(screen.getByText("4.12 s")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
+
+    expect(screen.getByText("Total request time")).toBeInTheDocument();
+    expect(screen.getAllByText("7.20 s").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("43% of it was the routing decision")).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", {
+        name: "Total request time 7.20 s: 3.08 s routing decision, 4.12 s model response",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/nimble-classifier/)).toBeInTheDocument();
+    expect(screen.getByText(/claude-haiku-5/)).toBeInTheDocument();
+  });
+
+  it("omits the Timeline switch for heuristic routes even when fallback classifier timing is passed", () => {
+    render(
+      <RoutingDecisionCard
+        decision={heuristic}
+        modelDurationMs={4120}
+        fallbackClassifierDurationMs={3080}
+        fallbackClassifierModel="nimble-classifier"
+      />,
+    );
+
+    expect(screen.queryByRole("tab", { name: "Timeline" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Decision time")).not.toBeInTheDocument();
+  });
+
+  it("uses sibling classifier fallback timing for legacy decision-model rows", () => {
+    render(
+      <RoutingDecisionCard
+        decision={{
+          cause: "jev_classifier",
+          routed_model: "claude-haiku-5",
+          tier: "SIMPLE",
+        }}
+        modelDurationMs={4120}
+        fallbackClassifierDurationMs={3080}
+        fallbackClassifierModel="laya-v1"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
+    expect(screen.getByText("Total request time")).toBeInTheDocument();
+    expect(screen.getByText(/laya-v1/)).toBeInTheDocument();
   });
 });
