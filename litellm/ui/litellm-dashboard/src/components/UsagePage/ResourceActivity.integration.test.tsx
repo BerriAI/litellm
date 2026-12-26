@@ -156,6 +156,15 @@ describe("ResourceActivity", () => {
     );
   });
 
+  it("filters an auto-router by model group instead of the strategy name", async () => {
+    render(<ResourceActivity scope="model" id="smart-router" modelGroup="smart-router" />);
+    expect(await screen.findByText("$12.34")).toBeInTheDocument();
+    expect(networking.dailyActivityAggregatedCall).toHaveBeenCalledWith(
+      "user",
+      expect.objectContaining({ model: undefined, modelGroup: "smart-router", includeEntityBreakdown: false }),
+    );
+  });
+
   it("includes today's UTC bucket for a team when the local date is still yesterday", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-09T01:00:00Z"));

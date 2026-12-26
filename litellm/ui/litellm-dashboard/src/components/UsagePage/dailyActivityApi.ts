@@ -24,6 +24,7 @@ export interface DailyActivityRequest {
   excludeEntityIds?: readonly string[];
   apiKey?: string | null;
   model?: string | null;
+  modelGroup?: string | null;
   includeCurrentUtcDay?: boolean;
   apiKeyLimit?: number;
   includeEntityBreakdown?: boolean;

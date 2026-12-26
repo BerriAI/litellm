@@ -433,7 +433,7 @@ class DailyActivityRepository:
                 if include_entity_breakdown
                 else None
             )
-            if not include_guardrails or scope.model:
+            if not include_guardrails or scope.model or scope.model_group:
                 return DailyReportSnapshot(groups, entities, None)
             async with db_span("daily_activity_transaction", None):
                 await transaction.execute_raw("SAVEPOINT optional_guardrails")
@@ -653,6 +653,25 @@ class DailyActivityRepository:
                 if scope.model == UNKNOWN_MODEL_SPEND_LOG_MODEL
                 else {"model": scope.model}
                 if scope.model
+                else {}
+            ),
+            **(
+                {
+                    "AND": [
+                        {
+                            "OR": [
+                                {"model_group": scope.model_group},
+                                {
+                                    "AND": [
+                                        {"OR": [{"model_group": None}, {"model_group": ""}]},
+                                        {"model": scope.model_group},
+                                    ]
+                                },
+                            ]
+                        }
+                    ]
+                }
+                if scope.model_group
                 else {}
             ),
             **({"api_key": {"in": list(scope.api_keys)}} if scope.api_keys is not None else {}),
