@@ -58,7 +58,6 @@ function parameterDraft(current: Record<string, unknown>, suggested: unknown) {
 
 export type Draft = ReturnType<typeof proposalDraft>;
 
-/** A field typed back to what is shown is no longer a change, so it follows the agent again. */
 export const typed = (shown: Draft, key: keyof Draft, value: string) => (value === shown[key] ? undefined : value);
 
 export const withEdits = (shown: Draft, edits: ProposalEdits): Draft => ({
