@@ -240,10 +240,15 @@ class CompressionInterceptionLogger(CustomLogger):
         # /v1/messages gives live proof there. Until then its requests are compressed exactly as before that change.
         context_window: Final = _context_window(catalog_model, model_info)
         reads_back: Final = not _is_github_copilot(model, kwargs)
+        breaks_thinking: Final = _read_back_breaks_thinking(catalog_model, kwargs, binds_thinking)
         left_whole_until_overflow: Final = reads_back and (
-            not self._route_answers_retrieval(model, kwargs)
-            or _read_back_breaks_thinking(catalog_model, kwargs, binds_thinking)
+            not self._route_answers_retrieval(model, kwargs) or breaks_thinking
         )
+        # A session whose thinking a binding model signed after the compressed history must get that same history
+        # back, so these requests are compressed from the trigger on exactly as before #61439.
+        resends_signed_history: Final = left_whole_until_overflow and binds_thinking and breaks_thinking
+
+        offers_read_back: Final = not left_whole_until_overflow or resends_signed_history
 
         async def compress_request(drops_left_out_tool_exchanges: bool, trigger: int) -> CompressedResult:
             return await asyncify(compress)(
@@ -270,7 +275,7 @@ class CompressionInterceptionLogger(CustomLogger):
         first_pass: Final = await compress_request(
             drops_left_out_tool_exchanges=not reads_back or left_whole_until_overflow,
             trigger=max(self.compression_trigger, context_window)
-            if left_whole_until_overflow
+            if left_whole_until_overflow and not resends_signed_history
             else self.compression_trigger,
         )
         still_overflows: Final = (
@@ -295,11 +300,13 @@ class CompressionInterceptionLogger(CustomLogger):
         # ``tools: []`` onto a request that originally had no tools breaks
         # Anthropic Messages requests.
         rewrites_request: Final = (
-            skip_reason is None if reads_back else bool(cache or compressed.get("replayed_thinking_dropped"))
+            skip_reason is None
+            if reads_back and not resends_signed_history
+            else bool(cache or compressed.get("replayed_thinking_dropped"))
         )
         if rewrites_request:
             kwargs["messages"] = compressed["messages"]
-            if compressed_tools and not left_whole_until_overflow:
+            if compressed_tools and offers_read_back:
                 kwargs["tools"] = self._merge_tools(
                     existing_tools=cast(list[dict[str, object]] | None, kwargs.get("tools")),
                     compressed_tools=compressed_tools,
@@ -312,7 +319,7 @@ class CompressionInterceptionLogger(CustomLogger):
             if not call_id:
                 call_id = str(uuid.uuid4())
                 kwargs["litellm_call_id"] = call_id
-            self._compression_cache_by_call_id[call_id] = ({} if left_whole_until_overflow else cache, time.time())
+            self._compression_cache_by_call_id[call_id] = (cache if offers_read_back else {}, time.time())
             savings: Final = _compression_savings_from_counts(
                 original_tokens=compressed.get("original_tokens"),
                 compressed_tokens=compressed.get("compressed_tokens"),
