@@ -1356,9 +1356,10 @@ def _search_attempt(
     search_provider: Final = params.get("search_provider")
     if not search_provider:
         raise ValueError(f"search_provider not found in litellm_params for search tool '{group}'")
+    request_params: Final = without(kwargs, *blank_request_credentials_over_configured(kwargs, params))
     search_params: Final = {
         key: value
-        for source in (params, kwargs)
+        for source in (params, request_params)
         for key, value in source.items()
         if key not in _SEARCH_PROTECTED_PARAMS and value is not None
     }  # comprehension-ok: the tool's params, then the request's

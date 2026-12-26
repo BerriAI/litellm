@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_
 from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
     configures_credential,
+    empty_aws_identity_fields_beside_a_caller_key_pair,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
@@ -812,6 +813,8 @@ def update_kwargs_with_deployment(
         )
     for key in blank_request_credentials_over_configured(kwargs, deployment_params, defaults):
         kwargs.pop(key)
+    for key in empty_aws_identity_fields_beside_a_caller_key_pair(kwargs):
+        kwargs[key] = None  # rebind-ok: this function shapes the request kwargs in place, as the Python router does
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
         model_info, deployment_model, deployment_api_base = (  # rebind-ok: rebound as the Python router rebinds it

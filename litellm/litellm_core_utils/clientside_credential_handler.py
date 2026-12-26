@@ -17,6 +17,7 @@ from typing import Final, cast  # noqa: TID251  # narrows the untyped request di
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
+from litellm.types.router import CredentialLiteLLMParams
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
 clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
@@ -93,7 +94,26 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(request_kwargs.get(key)) for key in clientside_credential_keys)
 
 
-CONFIGURABLE_CREDENTIAL_KEYS: Final = (*clientside_credential_keys, "litellm_credential_name", "organization")
+_AWS_CREDENTIAL_KEYS: Final = tuple(
+    field for field in CredentialLiteLLMParams.model_fields if field.startswith(("aws_", "s3_"))
+)
+CONFIGURABLE_CREDENTIAL_KEYS: Final = (
+    *clientside_credential_keys,
+    "litellm_credential_name",
+    "organization",
+    *_AWS_CREDENTIAL_KEYS,
+)
+_AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS: Final = frozenset(
+    (
+        "aws_session_token",
+        "aws_session_name",
+        "aws_profile_name",
+        "aws_role_name",
+        "aws_web_identity_token",
+        "aws_external_id",
+        "aws_session_tags",
+    )
+)
 _ENDPOINT_KEYS: Final = ("api_base", "base_url")
 
 
@@ -129,7 +149,25 @@ def blank_request_credentials_over_configured(
     )
     if not blank:
         return frozenset()
-    return frozenset(key for key in blank if configures_credential(key, request, *configured))
+    caller_sends_key_pair: Final = _sends_aws_key_pair(request)
+    return frozenset(
+        key
+        for key in blank
+        if not (caller_sends_key_pair and key in _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS)
+        and configures_credential(key, request, *configured)
+    )
+
+
+def empty_aws_identity_fields_beside_a_caller_key_pair(request: Mapping[str, object]) -> frozenset[str]:
+    if not _sends_aws_key_pair(request):
+        return frozenset()
+    return frozenset(key for key in _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS if request.get(key) == "")
+
+
+def _sends_aws_key_pair(request: Mapping[str, object]) -> bool:
+    return not is_blank_credential(request.get("aws_access_key_id")) and not is_blank_credential(
+        request.get("aws_secret_access_key")
+    )
 
 
 def configures_credential(key: str, request: Mapping[str, object], *configured: Mapping[str, object]) -> bool:

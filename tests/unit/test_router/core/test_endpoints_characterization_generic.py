@@ -1478,6 +1478,26 @@ async def test_asearch_keeps_the_tools_own_credential_name_over_the_requests(
     assert host.calls[0].kwargs["litellm_credential_name"] == "tool-cred"
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_asearch_keeps_the_tools_own_aws_keys_over_blank_request_keys(
+    make_core: MakeCore, host: EndpointHost, blank: str | None
+):
+    tools: Final = [
+        {
+            "search_tool_name": "s",
+            "litellm_params": {
+                "search_provider": "agentcore",
+                "aws_access_key_id": "tool-key",
+                "aws_secret_access_key": "tool-secret",
+            },
+        }
+    ]
+    core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=tools)
+    await core.asearch(model="s", query="q", aws_access_key_id=blank, aws_secret_access_key=blank)
+    sent: Final = host.calls[0].kwargs
+    assert (sent["aws_access_key_id"], sent["aws_secret_access_key"]) == ("tool-key", "tool-secret")
+
+
 async def test_asearch_with_an_unknown_tool_raises_value_error(make_core: MakeCore, host: EndpointHost):
     core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=SEARCH_TOOLS, num_retries=0)
     with pytest.raises(ValueError, match=re.escape("Search tool 'g' not found in router.search_tools")):

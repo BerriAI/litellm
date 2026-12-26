@@ -1558,6 +1558,17 @@ def test_create_paths_keep_a_request_bucket_and_reads_keep_the_deployment_bucket
     assert read_with_bucket == {field: "model-bucket", "api_key": "sk-deployment"}
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.parametrize("field", ["s3_bucket_name", "s3_output_bucket_name"])
+def test_a_create_path_keeps_the_deployment_bucket_over_a_blank_request_bucket(field: str, blank: str | None) -> None:
+    deployment: Final = {"custom_llm_provider": "bedrock", field: "model-bucket"}
+    create: Final[dict[str, object]] = {field: blank}
+
+    prepare_data_with_credentials(data=create, credentials=dict(deployment), keep_request_buckets=True)
+
+    assert create[field] == "model-bucket"
+
+
 @pytest.mark.parametrize(
     ("file_id", "canonical"),
     (

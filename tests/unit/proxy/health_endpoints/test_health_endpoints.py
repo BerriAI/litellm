@@ -5595,6 +5595,21 @@ class TestConfigBaseForHealthCheck:
 
         assert base["api_key"] == "sk-configured"
 
+    @pytest.mark.parametrize("blank", [None, ""])
+    @pytest.mark.parametrize("field", ["aws_profile_name", "aws_role_name", "aws_bedrock_runtime_endpoint"])
+    def test_a_blank_request_aws_field_inherits_the_configured_aws_keys(self, field, blank):
+        config: Final = {
+            "model": "bedrock/us.anthropic.claude-haiku-5-5",
+            "aws_access_key_id": "configured-key",
+            "aws_secret_access_key": "configured-secret",
+            field: "configured-value",
+        }
+        base: Final = self._base(
+            config, {"model": "bedrock/us.anthropic.claude-haiku-5-5", field: blank}, selected_by_id=False
+        )
+
+        assert (base["aws_access_key_id"], base["aws_secret_access_key"]) == ("configured-key", "configured-secret")
+
     def test_request_api_key_inherits_saved_endpoint_when_selected_by_id(self):
         config: Final = {**self.CONFIG, "api_version": "test-version"}
         request: Final = {"model": "openai/gpt-4o", "api_key": "sk-request"}
