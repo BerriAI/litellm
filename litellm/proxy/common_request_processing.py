@@ -2112,11 +2112,12 @@ def _anthropic_refusal_sse_frame(failure: BaseException) -> AnthropicErrorSseFra
 
 @dataclass(frozen=True, slots=True)
 class LateSseFraming:
-    """How a response the keepalive already opened ends once its upstream fails late."""
+    """Keepalive bytes and late-failure framing for a wire protocol."""
 
     failure: Callable[[Exception], tuple[str, ...]]
     body: Callable[[object], tuple[bytes, ...]]
     frames_error_status_streams: bool = False
+    keepalive_ping: bytes = SSE_COMMENT_PING_BYTES
 
 
 class _RenderedBody(Protocol):
@@ -2301,7 +2302,11 @@ RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_responses_late_failure_frames, body=_responses_late_body_frames
 )
 GOOGLE_LATE_SSE_FRAMING: Final = LateSseFraming(
-    failure=_google_late_failure_frames, body=_google_late_body_frames, frames_error_status_streams=True
+    failure=_google_late_failure_frames,
+    body=_google_late_body_frames,
+    frames_error_status_streams=True,
+    # Some go-genai releases reject SSE comments; blank lines do not dispatch an event.
+    keepalive_ping=b"\n\n",
 )
 
 
@@ -2637,7 +2642,7 @@ async def open_sse_before_first_byte(
     late_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
     on_passthrough_block: Callable[[ModifyResponseException], Awaitable[Response]] | None = None,
 ) -> _LateResponseT | StreamingResponse:
-    """Write SSE keepalive comments while the upstream LLM call is still in flight.
+    """Write SSE keepalive bytes while the upstream LLM call is still in flight.
 
     The whole time-to-first-token is spent inside `produce_response`: the upstream
     withholds its response headers until it emits its first token, so nothing has
@@ -2646,8 +2651,8 @@ async def open_sse_before_first_byte(
     then drops a connection that is perfectly healthy.
 
     When `produce_response` does not finish within one interval, the response is
-    opened immediately and `: ping` comments, which every conformant SSE client
-    ignores, fill the wire until the real response is ready to be replayed onto it.
+    opened immediately and protocol-appropriate keepalive bytes fill the wire
+    until the real response is ready to be replayed onto it.
     Committing the status line that early is the cost: a failure discovered after
     the first ping reaches the client as an SSE error frame under a 200 rather than
     as an HTTP error status, and LiteLLM's own `x-litellm-*` response headers are
@@ -2675,7 +2680,7 @@ async def open_sse_before_first_byte(
     async def keepalive_then_relay() -> AsyncGenerator[bytes, None]:
         try:
             while not produce_task.done():
-                yield SSE_COMMENT_PING_BYTES
+                yield late_framing.keepalive_ping
                 await asyncio.wait((produce_task,), timeout=interval)
         except BaseException:
             await _abandon_late_producer(produce_task)

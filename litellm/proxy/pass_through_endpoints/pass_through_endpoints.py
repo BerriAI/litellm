@@ -1925,6 +1925,7 @@ async def pass_through_request(
     preserve_trace_context: bool = False,
     follow_redirects: bool | None = None,
     strip_litellm_params: bool = True,
+    late_sse_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
 ) -> Response:
     """
     Pass through endpoint handler, makes the httpx request for pass-through endpoints and ensures logging hooks are called
@@ -1953,6 +1954,7 @@ async def pass_through_request(
         validate_redirects: Validate each redirect before sending a request to a caller-selected host
         raw_response: Relay opaque response bytes without parsing, buffering or following redirects
         response_owner: Request-scoped owner that closes the upstream even if streaming never starts
+        late_sse_framing: Wire-protocol framing used for SSE keepalives
         preserve_trace_context: Relay the caller trace context without injecting the proxy span
         follow_redirects: Override the HTTP client's redirect behavior
         strip_litellm_params: Remove body keys named like LiteLLM params from the upstream request, else send
@@ -2473,6 +2475,7 @@ async def pass_through_request(
                     ),
                     ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
                     upstream_headers=relay_response.headers,
+                    ping_chunk=late_sse_framing.keepalive_ping,
                 ),
                 headers=_response_headers,
                 status_code=relay_response.status_code,
@@ -2594,6 +2597,7 @@ async def pass_through_request(
                     ),
                     ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
                     upstream_headers=detected_relay_response.headers,
+                    ping_chunk=late_sse_framing.keepalive_ping,
                 ),
                 headers=_response_headers,
                 status_code=detected_relay_response.status_code,
@@ -3242,6 +3246,7 @@ def create_pass_through_route(
                         keep_target_query=keep_target_query,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
                         strip_litellm_params=target_params.get("strip_litellm_params") is not False,
+                        late_sse_framing=late_sse_framing,
                     )
                 finally:
                     _clear_pass_through_request_state(request.state)

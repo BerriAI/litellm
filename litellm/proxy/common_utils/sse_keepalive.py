@@ -152,8 +152,10 @@ def wrap_passthrough_sse_bytes_with_keepalive_pings(
     stream: AsyncGenerator[bytes, None],
     ping_interval_seconds: float | str | None,
     upstream_headers: Mapping[str, str],
+    *,
+    ping_chunk: bytes = SSE_COMMENT_PING_BYTES,
 ) -> AsyncGenerator[bytes, None]:
-    """Fill upstream silence on a byte-relaying passthrough stream with SSE comments.
+    """Fill silence on a byte-relaying passthrough SSE stream with keepalive bytes.
 
     Passthrough routes relay upstream bytes verbatim, so a model that thinks for
     longer than an intermediary's idle read timeout has its connection dropped
@@ -164,12 +166,13 @@ def wrap_passthrough_sse_bytes_with_keepalive_pings(
     interval: Final = coerce_keepalive_interval(ping_interval_seconds)
     if interval is None or not is_sse_content_type(upstream_headers.get("content-type")):
         return stream
-    return _keepalive_ping_byte_stream(stream=stream, ping_interval_seconds=interval)
+    return _keepalive_ping_byte_stream(stream=stream, ping_interval_seconds=interval, ping_chunk=ping_chunk)
 
 
 async def _keepalive_ping_byte_stream(
     stream: AsyncGenerator[bytes, None],
     ping_interval_seconds: float,
+    ping_chunk: bytes,
 ) -> AsyncGenerator[bytes, None]:
     pending = asyncio.ensure_future(stream.__anext__())
     # The tail of the bytes relayed so far, long enough to hold any delimiter.
@@ -185,7 +188,7 @@ async def _keepalive_ping_byte_stream(
                 # frames, so an upstream that stalls halfway through a frame
                 # must not have a comment spliced into it.
                 if recent_tail.endswith(_SSE_FRAME_DELIMITERS):
-                    yield SSE_COMMENT_PING_BYTES
+                    yield ping_chunk
                 continue
             try:
                 chunk: bytes = pending.result()
