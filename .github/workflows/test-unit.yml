@@ -606,6 +606,7 @@ jobs:
             test-path: |-
               tests/unit/proxy/hooks
               tests/unit/proxy/policy_engine
+              tests/unit/proxy/agent_policies
               tests/unit/proxy/client
               --ignore=tests/unit/proxy/hooks/test_banned_keyword_list.py
               --ignore=tests/unit/proxy/hooks/test_unit_test_max_model_budget_limiter.py

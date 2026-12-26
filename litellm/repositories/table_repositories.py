@@ -172,6 +172,10 @@ class ArtifactCommentRepository(PrismaTableRepository["prisma_models.LiteLLM_Art
     table_name = "litellm_artifactcommenttable"
 
 
+class AgentPolicyRepository(PrismaTableRepository["prisma_models.LiteLLM_AgentPolicyTable"]):
+    table_name = "litellm_agentpolicytable"
+
+
 class SearchToolsRepository(PrismaTableRepository["prisma_models.LiteLLM_SearchToolsTable"]):
     table_name = "litellm_searchtoolstable"
 

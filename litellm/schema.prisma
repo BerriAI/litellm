@@ -1948,6 +1948,21 @@ model LiteLLM_PolicyAttachmentTable {
   updated_by       String?
 }
 
+model LiteLLM_AgentPolicyTable {
+  policy_id   String   @id @default(uuid())
+  scope_type  String
+  scope_id    String   @default("")
+  config      Json     @default("{}")
+  locked_keys String[] @default([])
+  created_at  DateTime @default(now())
+  created_by  String?
+  updated_at  DateTime @default(now()) @updatedAt
+  updated_by  String?
+
+  @@unique([scope_type, scope_id])
+  @@index([scope_type])
+}
+
 // Global tool registry - auto-discovered from LLM responses; admins set input/output policies here
 model LiteLLM_ToolTable {
   tool_id        String   @id @default(uuid())
