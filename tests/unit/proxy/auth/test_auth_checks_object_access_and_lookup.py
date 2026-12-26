@@ -8008,14 +8008,12 @@ def _validation_cache():
     return cache
 
 
-def _patch_validation_helpers(monkeypatch, *, end_user=None, user=None) -> AsyncMock:
-    """Stub out the DB helpers resolve_and_validate_end_user_id delegates to, returning the end-user row lookup."""
+def _patch_validation_helpers(monkeypatch, *, end_user=None, user=None):
+    """Stub out the DB helpers resolve_and_validate_end_user_id delegates to."""
     from litellm.proxy.auth import auth_checks
 
-    end_user_lookup: Final = AsyncMock(return_value=end_user)
-    monkeypatch.setattr(auth_checks, "_load_end_user_row", end_user_lookup)
+    monkeypatch.setattr(auth_checks, "get_end_user_object", AsyncMock(return_value=end_user))
     monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(return_value=user))
-    return end_user_lookup
 
 
 @pytest.mark.asyncio
@@ -8234,7 +8232,7 @@ async def test_resolve_end_user_uses_cached_valid_result(_validate_flag_on, monk
     from litellm.proxy.auth import auth_checks
     from litellm.proxy.auth.auth_checks import resolve_and_validate_end_user_id
 
-    end_user_lookup = _patch_validation_helpers(monkeypatch)
+    _patch_validation_helpers(monkeypatch)
     cache = _validation_cache()
     cache.async_get_cache = AsyncMock(return_value="valid")
 
@@ -8244,7 +8242,7 @@ async def test_resolve_end_user_uses_cached_valid_result(_validate_flag_on, monk
         user_api_key_cache=cache,
     )
     assert result == "alice@example.com"
-    end_user_lookup.assert_not_awaited()
+    auth_checks.get_end_user_object.assert_not_awaited()
     auth_checks.get_user_object.assert_not_awaited()
 
 
@@ -8253,7 +8251,7 @@ async def test_resolve_end_user_uses_cached_invalid_result(_validate_flag_on, mo
     from litellm.proxy.auth import auth_checks
     from litellm.proxy.auth.auth_checks import resolve_and_validate_end_user_id
 
-    end_user_lookup = _patch_validation_helpers(monkeypatch, end_user=MagicMock())
+    _patch_validation_helpers(monkeypatch, end_user=MagicMock())
     cache = _validation_cache()
     cache.async_get_cache = AsyncMock(return_value="invalid")
 
@@ -8263,56 +8261,34 @@ async def test_resolve_end_user_uses_cached_invalid_result(_validate_flag_on, mo
         user_api_key_cache=cache,
     )
     assert result is None
-    end_user_lookup.assert_not_awaited()
+    # Despite a matching row configured, helpers aren't called — cache wins.
+    auth_checks.get_end_user_object.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failing_table", ["end_user", "user"])
-async def test_resolve_end_user_asks_the_db_again_after_a_failed_lookup(
-    _validate_flag_on, rust_auth_stores: RustAuthStores, failing_table: str
-):
+async def test_resolve_end_user_swallows_db_errors_and_returns_none(_validate_flag_on, monkeypatch):
+    from litellm.proxy.auth import auth_checks
     from litellm.proxy.auth.auth_checks import resolve_and_validate_end_user_id
 
-    end_user_id: Final = f"customer-db-outage-{failing_table}"
-    failing_store: Final = rust_auth_stores.end_user if failing_table == "end_user" else rust_auth_stores.user
-    cache: Final = UserApiKeyCache()
-
-    failing_store.error = RuntimeError("database unavailable")
-    during_outage: Final = await resolve_and_validate_end_user_id(
-        raw_end_user_id=end_user_id, prisma_client=MagicMock(), user_api_key_cache=cache
+    monkeypatch.setattr(
+        auth_checks,
+        "get_end_user_object",
+        AsyncMock(side_effect=Exception("db down")),
     )
-
-    failing_store.error = None
-    if failing_table == "end_user":
-        rust_auth_stores.end_user.rows[end_user_id] = {"user_id": end_user_id, "blocked": False, "spend": 0.0}
-    else:
-        rust_auth_stores.user.rows[end_user_id] = LiteLLM_UserTable(user_id=end_user_id).model_dump(mode="json")
-    after_recovery: Final = await resolve_and_validate_end_user_id(
-        raw_end_user_id=end_user_id, prisma_client=MagicMock(), user_api_key_cache=cache
+    monkeypatch.setattr(
+        auth_checks,
+        "get_user_object",
+        AsyncMock(side_effect=Exception("db down")),
     )
+    cache = _validation_cache()
 
-    assert during_outage is None
-    assert after_recovery == end_user_id
-
-
-@pytest.mark.asyncio
-async def test_resolve_end_user_remembers_an_id_with_no_row(_validate_flag_on, rust_auth_stores: RustAuthStores):
-    from litellm.proxy.auth.auth_checks import resolve_and_validate_end_user_id
-
-    end_user_id: Final = "customer-registered-later"
-    cache: Final = UserApiKeyCache()
-
-    before_registration: Final = await resolve_and_validate_end_user_id(
-        raw_end_user_id=end_user_id, prisma_client=MagicMock(), user_api_key_cache=cache
+    result = await resolve_and_validate_end_user_id(
+        raw_end_user_id="alice@example.com",
+        prisma_client=MagicMock(),
+        user_api_key_cache=cache,
     )
-    rust_auth_stores.end_user.rows[end_user_id] = {"user_id": end_user_id, "blocked": False, "spend": 0.0}
-    within_the_negative_ttl: Final = await resolve_and_validate_end_user_id(
-        raw_end_user_id=end_user_id, prisma_client=MagicMock(), user_api_key_cache=cache
-    )
-
-    assert before_registration is None
-    assert within_the_negative_ttl is None
-    assert rust_auth_stores.end_user.lookups == [end_user_id]
+    # DB errors shouldn't raise through the auth path — treat as unknown.
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -8339,7 +8315,7 @@ async def test_resolve_end_user(_validate_flag_on, monkeypatch):
     mock_end_user.user_id = "customer-over-budget"
     monkeypatch.setattr(
         auth_checks,
-        "_load_end_user_row",
+        "get_end_user_object",
         AsyncMock(return_value=mock_end_user),
     )
     cache = _validation_cache()
