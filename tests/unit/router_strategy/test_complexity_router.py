@@ -27,6 +27,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
+    DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS,
     OUTPUT_TOKEN_CEILING_PARAMS,
     RETURN_RAW_MODEL_NAME_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
@@ -6527,6 +6528,42 @@ class TestSemanticKeywordTierRules:
             messages=[{"role": "user", "content": "scale my container cluster"}],
         )
         assert router._semantic_routelayer is first_layer
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("cap_config", "expected_chars"),
+        [
+            ({}, DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS),
+            ({"embedding_max_input_chars": 50}, 50),
+            ({"embedding_max_input_chars": 0}, 10_000),
+        ],
+    )
+    async def test_semantic_query_embedding_is_capped_to_embedding_max_input_chars(
+        self, basic_config, cap_config, expected_chars
+    ):
+        fake_router: Final = FakeEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+                **cap_config,
+            },
+        )
+        long_ask: Final = "roll out my k8s cluster " + "x" * (10_000 - len("roll out my k8s cluster "))
+
+        await router.async_pre_routing_hook(
+            model="test-model", request_kwargs={}, messages=[{"role": "user", "content": long_ask}]
+        )
+
+        assert fake_router.async_embedding_calls == [[long_ask[:expected_chars]]], [
+            [len(doc) for doc in docs] for docs in fake_router.async_embedding_calls
+        ]
 
     @requires_semantic_router
     @pytest.mark.asyncio

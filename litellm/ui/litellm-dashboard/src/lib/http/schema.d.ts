@@ -49892,6 +49892,12 @@ export interface components {
                 [key: string]: number;
             };
             /**
+             * Embedding Max Input Chars
+             * @description Longest user ask, in characters, sent to embedding_model for semantic keyword matching. Longer asks are cut to their first embedding_max_input_chars characters. 0 sends the whole ask
+             * @default 2000
+             */
+            embedding_max_input_chars: number;
+            /**
              * Embedding Model
              * @description Embedding model (LiteLLM model name) used when semantic_keyword_matching is enabled
              */
