@@ -290,3 +290,35 @@ async def test_azure_ai_image_embedding_on_a_text_only_deployment_is_a_bad_reque
 
     assert error.value.status_code == 400
     assert route.call_count == 1
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("embedding_input", "route_path"),
+    [("hello world", "/models/embeddings"), ("data:image/png;base64,aGVsbG8=", "/models/images/embeddings")],
+    ids=["text", "image"],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_azure_ai_embedding_with_a_non_ascii_api_key_maps_to_authentication_error(
+    use_async: bool, embedding_input: str, route_path: str
+) -> None:
+    route: Final = respx.post(f"https://my-foundry.services.ai.azure.com{route_path}").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    api_key: Final = "pasted-text-with-ö-in-it"
+    request: Final = {
+        "model": "azure_ai/Cohere-embed-v3-multilingual",
+        "input": [embedding_input],
+        "api_base": "https://my-foundry.services.ai.azure.com",
+        "api_key": api_key,
+        "max_retries": 0,
+    }
+
+    with pytest.raises(litellm.AuthenticationError) as error:
+        _ = await aembedding(**request) if use_async else embedding(**request)
+
+    assert error.value.status_code == 401
+    assert "api_key contains a non-ASCII character at position 17 (counting from 0)" in str(error.value)
+    assert api_key not in str(error.value)
+    assert not route.called

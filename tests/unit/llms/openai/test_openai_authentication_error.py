@@ -100,7 +100,7 @@ async def test_openai_non_ascii_api_key_maps_to_authentication_error(
         )
 
     assert error.value.status_code == 401
-    assert "api_key contains a non-ASCII character at position 17" in str(error.value)
+    assert "api_key contains a non-ASCII character at position 17 (counting from 0)" in str(error.value)
     assert api_key not in str(error.value)
     assert not route.called
 
@@ -118,9 +118,7 @@ async def test_openai_non_ascii_api_key_is_unused_when_authorization_header_is_o
                 "object": "chat.completion",
                 "created": 1,
                 "model": "non-ascii-key-model",
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
-                ],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             },
         )
@@ -139,3 +137,84 @@ async def test_openai_non_ascii_api_key_is_unused_when_authorization_header_is_o
     )
 
     assert route.calls.last.request.headers["authorization"] == authorization
+
+
+async def _embed(sync_mode: bool, request: dict[str, object]) -> object:
+    if sync_mode:
+        return litellm.embedding(**request)
+    return await litellm.aembedding(**request)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    "encoding_format",
+    [{}, {"encoding_format": "float"}],
+    ids=["posted-as-given", "through-the-openai-sdk"],
+)
+async def test_openai_embedding_with_a_non_ascii_api_key_maps_to_authentication_error(
+    sync_mode: bool, encoding_format: dict[str, str], respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    api_key: Final = "pasted-text-with-\u00f6-in-it"
+    request: Final = {
+        "model": "openai/non-ascii-key-embedding-model",
+        "input": ["hello"],
+        "api_key": api_key,
+        "max_retries": 0,
+        **encoding_format,
+    }
+
+    with pytest.raises(litellm.AuthenticationError) as error:
+        await _embed(sync_mode, request)
+
+    assert error.value.status_code == 401
+    assert "api_key contains a non-ASCII character at position 17 (counting from 0)" in str(error.value)
+    assert api_key not in str(error.value)
+    assert not route.called
+
+
+@pytest.mark.parametrize(
+    "provider",
+    ["together_ai", "nvidia_nim", "litellm_proxy", "mistral", "fireworks_ai", "nebius", "wandb", "xinference"],
+)
+def test_embedding_on_a_provider_sharing_the_openai_handler_maps_a_non_ascii_api_key_to_authentication_error(
+    provider: str, respx_mock: respx.MockRouter
+) -> None:
+    api_key: Final = "pasted-text-with-ö-in-it"
+
+    with pytest.raises(litellm.AuthenticationError) as error:
+        litellm.embedding(
+            model=f"{provider}/non-ascii-key-embedding-model",
+            input=["hello"],
+            api_key=api_key,
+            api_base="https://non-ascii-key-test.invalid/v1",
+            max_retries=0,
+        )
+
+    assert error.value.status_code == 401
+    assert "api_key contains a non-ASCII character at position 17 (counting from 0)" in str(error.value)
+    assert api_key not in str(error.value)
+    assert not respx_mock.calls
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_openai_embedding_does_not_blame_the_api_key_for_another_headers_non_ascii_value(
+    sync_mode: bool, respx_mock: respx.MockRouter
+) -> None:
+    api_key: Final = "pasted-text-with-ö-in-it"
+    request: Final = {
+        "model": "openai/non-ascii-key-embedding-model",
+        "input": ["hello"],
+        "api_key": api_key,
+        "extra_headers": {"Authorization": "Bearer ascii-override", "x-note": "Müller"},
+        "max_retries": 0,
+    }
+
+    with pytest.raises(litellm.InternalServerError) as error:
+        await _embed(sync_mode, request)
+
+    assert "codec can't encode" in str(error.value)
+    assert "api_key contains a non-ASCII character" not in str(error.value)
+    assert not respx_mock.calls
