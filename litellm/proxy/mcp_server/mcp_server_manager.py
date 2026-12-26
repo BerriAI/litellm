@@ -144,6 +144,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
 )
 from litellm.proxy.mcp_server.interactions import bind_target
 from litellm.proxy.mcp_server.legacy_callbacks import (
+    downstream_ui_extension,
     get_client_meta_for_upstream,
     get_scope_response,
     has_active_mcp_request_context,
@@ -5198,6 +5199,7 @@ class MCPServerManager:
                 if resolved_server.allow_elicitation
                 else None
             ),
+            client_extensions=downstream_ui_extension(),
             upstream_transport=self._upstream_transport,
             for_tool_listing=for_tool_listing,
         )

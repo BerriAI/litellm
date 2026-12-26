@@ -419,6 +419,7 @@ async def prepare_upstream_client(
     protocol_version: MCPUpstreamProtocol,
     sampling_callback: SamplingCallback | None = None,
     elicitation_callback: ElicitationCallback | None = None,
+    client_extensions: Mapping[str, Mapping[str, object]] | None = None,
     upstream_transport: httpx2.AsyncBaseTransport | None = None,
     for_tool_listing: bool = False,
 ) -> MCPClient:
@@ -467,6 +468,7 @@ async def prepare_upstream_client(
             extra_headers=extra_headers,
             sampling_callback=sampling_callback,
             elicitation_callback=elicitation_callback,
+            client_extensions=client_extensions,
         )
     if spec is not None:
         inbound_token, forwarded_headers = (
@@ -502,6 +504,7 @@ async def prepare_upstream_client(
                 resolved_auth=resolved_auth,
                 sampling_callback=sampling_callback,
                 elicitation_callback=elicitation_callback,
+                client_extensions=client_extensions,
             ),
             for_tool_listing=for_tool_listing,
         )
@@ -545,6 +548,7 @@ async def prepare_upstream_client(
         aws_auth=aws_auth,
         sampling_callback=sampling_callback,
         elicitation_callback=elicitation_callback,
+        client_extensions=client_extensions,
     )
     openapi_injected: Final = (
         None
