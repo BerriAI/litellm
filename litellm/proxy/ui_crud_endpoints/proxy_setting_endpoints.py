@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 from collections import Counter
 from collections.abc import ItemsView, Mapping, MutableMapping, Sequence
 from types import MappingProxyType
@@ -15,6 +16,7 @@ from typing import (
     cast,  # noqa: TID251  # prisma types Json columns as fields.Json but de-serializes them to plain python on read
 )
 from urllib.parse import urlparse
+from xml.etree import ElementTree
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from pydantic import (
@@ -42,6 +44,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.rerank_shortlist import rerank_model_warning
+from litellm.proxy.common_utils.static_asset_utils import detect_local_image_media_type
 from litellm.proxy.common_utils.ui_theme_asset_store import (
     StoredThemeAsset,
     ThemeAssetRejection,
@@ -184,6 +187,24 @@ def _is_public_http_url(value: str | None) -> bool:
         return False
     parsed: Final = urlparse(value.strip())
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+_LOGO_RASTER_MEDIA_TYPES: Final = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+_SVG_ROOT_TAGS: Final = frozenset({"svg", "{http://www.w3.org/2000/svg}svg"})
+_XML_ENCODING: Final = re.compile(rb"""^<\?xml\s[^?]*\bencoding\s*=\s*['"]([A-Za-z][\w.-]*)['"]""")
+
+
+def _is_valid_logo_image(file_extension: str, file_content: bytes) -> bool:
+    if file_extension in _LOGO_RASTER_MEDIA_TYPES:
+        return detect_local_image_media_type(file_content) == _LOGO_RASTER_MEDIA_TYPES[file_extension]
+    try:
+        # Expat cannot decode some declared multibyte encodings, including Shift JIS.
+        declared: Final = _XML_ENCODING.match(file_content)
+        xml: Final = file_content.decode(declared[1].decode("ascii")) if declared else file_content
+        root: Final = ElementTree.fromstring(xml)
+    except (ElementTree.ParseError, LookupError, ValueError):
+        return False
+    return root.tag in _SVG_ROOT_TAGS
 
 
 def _resolve_ui_theme_field(stored_values: Mapping[str, object], field_name: str) -> str | None:
@@ -2432,11 +2453,12 @@ async def update_ui_settings(
     openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
     tags=["UI Theme Settings"],
     dependencies=[Depends(user_api_key_auth)],
+    response_model=None,
 )
 async def upload_logo(
     file: UploadFile = File(...),
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> Mapping[str, JsonValue]:
     """
     Upload a custom logo for the admin UI.
     Accepts image files (PNG, JPG, JPEG, SVG) and stores them for use in the UI.
@@ -2451,7 +2473,7 @@ async def upload_logo(
         )
 
     # Validate file type
-    allowed_extensions: Final = {".png", ".jpg", ".jpeg", ".svg"}
+    allowed_extensions: Final = frozenset({*_LOGO_RASTER_MEDIA_TYPES, ".svg"})
     file_extension: Final = Path(file.filename or "").suffix.lower()
 
     if file_extension not in allowed_extensions:
@@ -2466,6 +2488,8 @@ async def upload_logo(
     file_content: Final = await file.read(max_logo_size_bytes + 1)
     if len(file_content) > max_logo_size_bytes:
         raise HTTPException(status_code=400, detail="File size too large. Maximum size is 5MB.")
+    if not _is_valid_logo_image(file_extension, file_content):
+        raise HTTPException(status_code=400, detail="Invalid image file.")
 
     # Create uploads directory if it doesn't exist
     current_dir: Final = os.path.dirname(os.path.abspath(__file__))
