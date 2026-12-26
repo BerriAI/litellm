@@ -14,6 +14,10 @@ pub enum RouteGroup {
     AgentInference,
 }
 
+pub(crate) const ROOT: &str = "/";
+pub(crate) const V1_ROOT: &str = "/v1/";
+pub(crate) const OPENAI_MODELS_ROUTE: &str = "/v1/models";
+pub(crate) const UNVERSIONED_MODELS_ROUTE: &str = "/models";
 pub(crate) const METRICS: &str = "/metrics";
 pub(crate) const USER_AUTH: &str = "/user/auth";
 

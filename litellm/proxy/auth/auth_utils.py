@@ -1583,7 +1583,9 @@ def route_in_additonal_public_routes(current_route: str):
     - bool - True if the route is defined in public_routes
     - bool - False if the route is not defined in public_routes
 
-    Supports wildcard patterns (e.g., "/api/*" matches "/api/users", "/api/users/123")
+    Supports wildcard patterns (e.g., "/api/*" matches "/api/users", "/api/users/123"), except that an unversioned
+    Gemini action route (`/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`) is public only
+    when listed exactly or under `/*` or `*`, so `/models*` keeps the model list public without opening inference
 
     In order to use this the litellm config.yaml should have the following in general_settings:
 
@@ -1601,20 +1603,9 @@ def route_in_additonal_public_routes(current_route: str):
         if general_settings is None:
             return False
 
-        routes_defined: Final = RouteChecks.grants_reaching_route(
+        return RouteChecks.public_routes_grant(
             current_route, _configured_public_routes(general_settings.get("public_routes"))
         )
-
-        # Check exact match first
-        if current_route in routes_defined:
-            return True
-
-        # Check wildcard patterns
-        for route_pattern in routes_defined:
-            if RouteChecks.route_matches_wildcard_pattern(route=current_route, pattern=route_pattern):
-                return True
-
-        return False
     except Exception as e:
         verbose_proxy_logger.error("route_in_additonal_public_routes: %s", e)
         return False

@@ -5,7 +5,10 @@ use strum::VariantArray;
 
 use super::{
     MissingRouteGroup,
-    table::{FINE_TUNING_JOB_ROUTES, MANAGED_ID_PREFIX, RouteGroup},
+    table::{
+        FINE_TUNING_JOB_ROUTES, MANAGED_ID_PREFIX, OPENAI_MODELS_ROUTE, ROOT, RouteGroup,
+        UNVERSIONED_MODELS_ROUTE, V1_ROOT,
+    },
     template::Template,
 };
 
@@ -32,17 +35,22 @@ impl Entries {
     }
 }
 
-const V1_ROOT: &str = "/v1/";
-const GEMINI_V1_ACTIONS: [&str; 3] = [":countTokens", ":generateContent", ":streamGenerateContent"];
+const GEMINI_ACTIONS: [&str; 3] = [":countTokens", ":generateContent", ":streamGenerateContent"];
 
 /// `GEMINI_V1_ACTION_ROUTE`: google-genai's default `/v1/models/{model}:<action>` inference path.
 fn is_gemini_v1_action(route: &str) -> bool {
+    is_gemini_action(route, OPENAI_MODELS_ROUTE)
+}
+
+/// A Gemini `{models_route}/{model}:<action>` inference path.
+fn is_gemini_action(route: &str, models_route: &str) -> bool {
     route
         .strip_suffix('\n')
         .unwrap_or(route)
-        .strip_prefix("/v1/models/")
+        .strip_prefix(models_route)
+        .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| {
-            GEMINI_V1_ACTIONS
+            GEMINI_ACTIONS
                 .iter()
                 .find_map(|action| rest.strip_suffix(action))
         })
@@ -53,11 +61,15 @@ fn is_gemini_v1_action(route: &str) -> bool {
 /// `/v1/model*`) only shares the Gemini v1 prefix, so Gemini inference needs its own route or
 /// template, or a grant of all of `/v1`.
 fn reaches_gemini_v1_action(route: &str, allowed: &str) -> bool {
+    reaches_gemini_action(route, allowed, OPENAI_MODELS_ROUTE, V1_ROOT)
+}
+
+fn reaches_gemini_action(route: &str, allowed: &str, models_route: &str, root: &str) -> bool {
     allowed == route
-        || is_gemini_v1_action(allowed)
+        || is_gemini_action(allowed, models_route)
         || allowed
             .trim_end_matches('*')
-            .strip_prefix(V1_ROOT)
+            .strip_prefix(root)
             .is_none_or(str::is_empty)
 }
 
@@ -219,6 +231,14 @@ pub fn is_raw_provider_fine_tuning_job_route(route: &str) -> bool {
         .ok()
         .and_then(|decoded| String::from_utf8(decoded).ok())
         .is_some_and(|decoded| decoded.starts_with(MANAGED_ID_PREFIX))
+}
+
+/// `RouteChecks.public_routes_grant`: [`grants_route`], and a `public_routes` entry narrower than `/*`
+/// (`/models*`, `/models/*`, `/model*`) never makes unversioned Gemini inference keyless.
+pub fn grants_public_route(route: &str, public_route: &str) -> bool {
+    (!is_gemini_action(route, UNVERSIONED_MODELS_ROUTE)
+        || reaches_gemini_action(route, public_route, UNVERSIONED_MODELS_ROUTE, ROOT))
+        && grants_route(route, public_route)
 }
 
 /// `route_matches_wildcard_pattern`: a trailing `*` matches by prefix, anything else exactly.

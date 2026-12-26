@@ -8,8 +8,7 @@ mod template;
 
 pub use error::{MissingRouteGroup, RouteNotExposed};
 pub use exposed::ExposedRoutes;
-pub(crate) use groups::grants_route;
-pub use groups::{RouteAllowlist, RouteGroups, matches_wildcard};
+pub use groups::{RouteAllowlist, RouteGroups, grants_public_route, matches_wildcard};
 pub use managed::ManagedRoute;
 pub use table::RouteGroup;
 pub(crate) use template::RouteSet;

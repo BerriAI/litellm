@@ -27,6 +27,7 @@ from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
     auth_jwt_team_routes_grant,
+    auth_public_route_grant,
     auth_route_matches_denied,
     auth_route_matches_prefix,
     auth_route_matches_wildcard,
@@ -789,6 +790,10 @@ class RouteChecks:
             or allowed_route.rstrip("*") == _V1_ROOT
             or not allowed_route.startswith(_V1_ROOT)
         )
+
+    @staticmethod
+    def public_routes_grant(route: str, public_routes: Collection[str]) -> bool:
+        return any(auth_public_route_grant(route, public_route) for public_route in public_routes)
 
     @staticmethod
     def _route_matches_allowed_route(route: str, allowed_route: str) -> bool:

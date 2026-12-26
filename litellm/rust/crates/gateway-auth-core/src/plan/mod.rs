@@ -269,6 +269,77 @@ mod tests {
     }
 
     #[rstest]
+    #[case::list_wildcard_keeps_the_list("/models*", "/models", Ok(Plan::Public))]
+    #[case::list_wildcard_keeps_model_info("/models*", "/models/gpt-4o", Ok(Plan::Public))]
+    #[case::list_wildcard_skips_generate(
+        "/models*",
+        "/models/gemini-text:generateContent",
+        Ok(Plan::Key)
+    )]
+    #[case::list_wildcard_skips_stream(
+        "/models*",
+        "/models/gemini-text:streamGenerateContent",
+        Ok(Plan::Key)
+    )]
+    #[case::list_wildcard_skips_count_tokens(
+        "/models*",
+        "/models/provider/gemini-text:countTokens",
+        Ok(Plan::Key)
+    )]
+    #[case::list_wildcard_skips_generate_before_a_final_newline(
+        "/models*",
+        "/models/gemini-text:generateContent\n",
+        Ok(Plan::Key)
+    )]
+    #[case::model_info_wildcard_skips_generate(
+        "/models/*",
+        "/models/gemini-text:generateContent",
+        Ok(Plan::Key)
+    )]
+    #[case::model_wildcard_skips_generate(
+        "/models/gemini-text*",
+        "/models/gemini-text:generateContent",
+        Ok(Plan::Key)
+    )]
+    #[case::model_prefix_wildcard_skips_generate(
+        "/model*",
+        "/models/gemini-text:generateContent",
+        Ok(Plan::Key)
+    )]
+    #[case::exact_action_stays_public(
+        "/models/gemini-text:generateContent",
+        "/models/gemini-text:generateContent",
+        Ok(Plan::Public)
+    )]
+    #[case::broader_wildcard_stays_public(
+        "/*",
+        "/models/gemini-text:generateContent",
+        Ok(Plan::Public)
+    )]
+    #[case::bare_wildcard_stays_public(
+        "*",
+        "/models/gemini-text:generateContent",
+        Ok(Plan::Public)
+    )]
+    fn unversioned_models_public_route(
+        #[case] public_route: &str,
+        #[case] route: &str,
+        #[case] expected: Result<Plan, PremiumRequired>,
+    ) {
+        let general = GeneralSettings {
+            public_routes: Some(RouteList::Valid(Box::new([public_route.to_owned()]))),
+            ..GeneralSettings::default()
+        };
+        assert_eq!(
+            plan(
+                &request(route, &Token::new(KEY)),
+                &Settings::new(&general, true, true, &route_groups())
+            ),
+            expected
+        );
+    }
+
+    #[rstest]
     #[case::requires_auth("/metrics", true, Ok(Plan::Key))]
     #[case::trailing_slash_requires_auth("/metrics/", true, Ok(Plan::Key))]
     #[case::trailing_slash_public("/metrics/", false, Ok(Plan::Public))]

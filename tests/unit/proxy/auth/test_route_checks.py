@@ -3235,6 +3235,34 @@ def test_route_in_additional_public_routes_keeps_models_grants_off_gemini_v1(pub
         assert route_in_additonal_public_routes(route) is expected
 
 
+@pytest.mark.parametrize(
+    ("public_route", "route", "expected"),
+    [
+        ("/models*", "/models", True),
+        ("/models*", "/models/gpt-4o", True),
+        ("/models*", "/models/gemini-text:generateContent", False),
+        ("/models*", "/models/gemini-text:streamGenerateContent", False),
+        ("/models/*", "/models/provider/gemini-text:countTokens", False),
+        ("/models*", "/models/gemini-text:generateContent\n", False),
+        ("/models/gemini-text*", "/models/gemini-text:generateContent", False),
+        ("/model*", "/models/gemini-text:generateContent", False),
+        ("/models/gemini-text:generateContent", "/models/gemini-text:generateContent", True),
+        ("/*", "/models/gemini-text:generateContent", True),
+        ("*", "/models/gemini-text:generateContent", True),
+    ],
+)
+def test_route_in_additional_public_routes_keeps_models_list_off_unversioned_gemini(
+    public_route: str, route: str, expected: bool
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": [public_route]}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes(route) is expected
+
+
 def test_route_in_additional_public_routes_exact_match():
     """
     Test that route_in_additonal_public_routes supports exact matches.
