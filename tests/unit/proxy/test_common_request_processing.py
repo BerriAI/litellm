@@ -16405,6 +16405,137 @@ async def test_a_disconnect_after_the_upstream_answered_still_closes_the_respons
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+async def test_ttft_keepalive_asgi_disconnect_cancels_producer_and_audits_late_failure(spec_version: str):
+    producer_cancelled = asyncio.Event()
+    disconnected = asyncio.Event()
+    audited: list[Exception] = []
+
+    async def never_answers():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            producer_cancelled.set()
+            raise
+
+    async def record_late_failure(exc: Exception):
+        audited.append(exc)
+        return None
+
+    response = await open_sse_before_first_byte(
+        never_answers(), ping_interval_seconds=0.05, on_late_failure=record_late_failure
+    )
+
+    async def receive():
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            if spec_version >= "2.4":
+                raise OSError("client socket closed")
+            disconnected.set()
+
+    try:
+        await response({"type": "http", "asgi": {"version": "3.0", "spec_version": spec_version}}, receive, send)
+    except BaseException:
+        pass
+
+    await asyncio.sleep(0.05)
+    assert producer_cancelled.is_set()
+    assert len(audited) == 1
+    assert getattr(audited[0], "status_code", None) == 499
+
+
+@pytest.mark.asyncio
+async def test_ttft_keepalive_asgi_disconnect_mid_relay_closes_produced_upstream_stream():
+    body_closed = asyncio.Event()
+    upstream_closed = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def upstream():
+        try:
+            for i in range(50):
+                yield f'data: {{"i": {i}}}\n\n'
+                await asyncio.sleep(0.02)
+        finally:
+            upstream_closed.set()
+
+    up_gen = upstream()
+    first = await up_gen.__anext__()
+
+    async def body_with_first():
+        try:
+            yield first
+            async for item in up_gen:
+                yield item
+        finally:
+            body_closed.set()
+
+    body_gen = body_with_first()
+
+    async def slow_produce():
+        await asyncio.sleep(0.08)
+        return _UpstreamClosingStreamingResponse(
+            body_gen, media_type="text/event-stream", upstream_generator=up_gen
+        )
+
+    response = await open_sse_before_first_byte(slow_produce(), ping_interval_seconds=0.04)
+
+    async def receive():
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message.get("body", b"").startswith(b"data:"):
+            disconnected.set()
+
+    await response({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}}, receive, send)
+    await asyncio.sleep(0.05)
+    assert body_closed.is_set()
+    assert upstream_closed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+async def test_ttft_keepalive_asgi_disconnect_before_first_byte_cancels_unstarted_generator(spec_version: str):
+    producer_cancelled = asyncio.Event()
+    audited: list[Exception] = []
+
+    async def never_answers():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            producer_cancelled.set()
+            raise
+
+    async def record_late_failure(exc: Exception):
+        audited.append(exc)
+        return None
+
+    response = await open_sse_before_first_byte(
+        never_answers(), ping_interval_seconds=0.05, on_late_failure=record_late_failure
+    )
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start" and spec_version >= "2.4":
+            raise OSError("broken pipe on response.start")
+
+    try:
+        await response({"type": "http", "asgi": {"version": "3.0", "spec_version": spec_version}}, receive, send)
+    except BaseException:
+        pass
+
+    await asyncio.sleep(0.05)
+    assert producer_cancelled.is_set()
+    assert len(audited) == 1
+    assert getattr(audited[0], "status_code", None) == 499
+
+
+@pytest.mark.asyncio
 async def test_a_late_failure_is_reported_to_the_failure_hook():
     """Once a keepalive is on the wire this can no longer raise, so the caller's
     own `except` never runs and the failure would otherwise go unaudited."""

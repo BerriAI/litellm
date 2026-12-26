@@ -1925,9 +1925,11 @@ class _UpstreamClosingStreamingResponse(StreamingResponse):
         headers: Mapping[str, str] | None = None,
         status_code: int = status.HTTP_200_OK,
         upstream_generator: AsyncGenerator[str | bytes, None] | None = None,
+        on_close: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(content, status_code=status_code, headers=headers, media_type=media_type)
         self._upstream_generator = upstream_generator
+        self._on_close = on_close
 
     @property
     def upstream_generator(self) -> AsyncGenerator[str | bytes, None] | None:
@@ -1947,6 +1949,11 @@ class _UpstreamClosingStreamingResponse(StreamingResponse):
                         await aclose()
                     except BaseException as e:
                         verbose_proxy_logger.debug("error closing streaming generator: %s", e)
+                if self._on_close is not None:
+                    try:
+                        await self._on_close()
+                    except BaseException as e:
+                        verbose_proxy_logger.debug("error running streaming response on_close hook: %s", e)
 
 
 def _mark_first_stream_frame_refused(request: Request | None) -> None:
@@ -2672,17 +2679,35 @@ async def open_sse_before_first_byte(
         # written early and this is byte-identical to not being wrapped at all.
         return produce_task.result()
 
+    generator_started = False
+    late_failure_reported = False
+
+    async def _cleanup_unstarted_keepalive() -> None:
+        nonlocal late_failure_reported
+        if generator_started:
+            return
+        await _abandon_late_producer(produce_task)
+        if not late_failure_reported:
+            late_failure_reported = True
+            failure: Final = _abandoned_producer_failure(produce_task)
+            if failure is not None:
+                await _sanitized_late_failure(failure, on_late_failure)
+
     async def keepalive_then_relay() -> AsyncGenerator[bytes, None]:
+        nonlocal generator_started, late_failure_reported
+        generator_started = True
         try:
             while not produce_task.done():
                 yield SSE_COMMENT_PING_BYTES
                 await asyncio.wait((produce_task,), timeout=interval)
         except BaseException:
             await _abandon_late_producer(produce_task)
-            failure: Final = _abandoned_producer_failure(produce_task)
-            if failure is not None:
-                with anyio.CancelScope(shield=True):
-                    await _sanitized_late_failure(failure, on_late_failure)
+            if not late_failure_reported:
+                late_failure_reported = True
+                failure: Final = _abandoned_producer_failure(produce_task)
+                if failure is not None:
+                    with anyio.CancelScope(shield=True):
+                        await _sanitized_late_failure(failure, on_late_failure)
             raise
         try:
             try:
@@ -2703,6 +2728,7 @@ async def open_sse_before_first_byte(
                 # would never fire and the failure would go unaudited. The hook
                 # also gets to sanitize what reaches the client, by returning or
                 # raising a replacement, so its answer decides the frame.
+                late_failure_reported = True
                 for frame in late_framing.failure(await _sanitized_late_failure(late, on_late_failure)):
                     yield frame.encode()
                 return
@@ -2714,10 +2740,11 @@ async def open_sse_before_first_byte(
     verbose_proxy_logger.info(
         "no upstream response after %ss, opening the SSE response early and sending keepalives", interval
     )
-    return StreamingResponse(
+    return _UpstreamClosingStreamingResponse(
         keepalive_then_relay(),
         media_type=media_type,
         headers=_TTFT_KEEPALIVE_HEADERS,
+        on_close=_cleanup_unstarted_keepalive,
     )
 
 
