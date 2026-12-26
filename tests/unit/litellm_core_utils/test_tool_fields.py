@@ -480,6 +480,47 @@ async def test_a_malformed_client_drop_list_answers_400_over_a_configured_list_w
     assert upstream.bodies == []
 
 
+class _FailingUpstream(_Upstream):
+    def __init__(self) -> None:
+        super().__init__("acompletion")
+        self.failing: bool = False  # rebind-ok: the test switches the scripted upstream between phases
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.failing:
+            return httpx.Response(500, json={"error": {"message": "upstream down", "type": "server_error"}})
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize(
+    "malformed", [{"tools": 5}, {"additional_drop_params": "temperature"}], ids=["tools", "drop_list"]
+)
+@pytest.mark.asyncio
+async def test_rejected_requests_add_no_failures_toward_a_later_cooldown(malformed: Mapping[str, object]) -> None:
+    upstream: Final = _FailingUpstream()
+    router: Final = Router(
+        model_list=[
+            {"model_name": "group", "litellm_params": {"model": "openai/gpt-5.2", "api_key": "<API_KEY>"}, "model_info": {"id": name}}
+            for name in ("a", "b")
+        ],
+    )
+
+    async def answered_by(**fields: object) -> object:
+        response: Final = await router.acompletion(**_proxy_request("group", **fields), client=upstream.client())
+        return response._hidden_params["model_id"]
+
+    for _ in range(12):
+        with pytest.raises(litellm.BadRequestError):
+            await answered_by(**malformed)
+    upstream.failing = True
+    for _ in range(2):
+        with pytest.raises(litellm.InternalServerError):
+            await answered_by()
+    upstream.failing = False
+    served: Final = {await answered_by() for _ in range(24)}
+
+    assert served == {"a", "b"}
+
+
 _KEPT_UNDER_DROP_PARAMS_BY_CALL: Final[Mapping[str, tuple[str, object]]] = {
     "acompletion": ("seed", 7),
     "aembedding": ("dimensions", 256),

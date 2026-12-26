@@ -592,11 +592,11 @@ def _context_chain(error: BaseException, links_left: int = _LONGEST_CONTEXT_CHAI
 
 def _raised_before_provider(error: BaseException) -> bool:
     """A request litellm refused before it reached the provider (a parameter the provider does not
-    take, a malformed priority): neither a failure nor a request of the deployment it picked."""
-    from litellm.exceptions import UnsupportedParamsError
+    take, a malformed request field or priority): neither a failure nor a request of the deployment it picked."""
+    from litellm.exceptions import MalformedRequestFieldError, UnsupportedParamsError
 
     body: Final = getattr(error, "body", None)
-    return isinstance(error, UnsupportedParamsError) or (
+    return isinstance(error, (UnsupportedParamsError, MalformedRequestFieldError)) or (
         not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority"
     )
 
