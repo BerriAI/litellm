@@ -1591,6 +1591,31 @@ def test_tool_config_reads_function_calling_config_in_either_case(
     assert completion_request["tool_choice"] == expected_choice
 
 
+def test_tools_transformation_reads_the_camel_case_spelling_when_a_caller_sends_both():
+    camel_schema: Final = {"type": "object", "properties": {"city": {"type": "string"}}}
+    snake_schema: Final = {"type": "object", "properties": {"town": {"type": "string"}}}
+    tools: Final = [
+        {
+            "functionDeclarations": [
+                {"name": "get_weather", "parametersJsonSchema": camel_schema, "parameters_json_schema": snake_schema}
+            ],
+            "function_declarations": [{"name": "get_time", "parameters_json_schema": snake_schema}],
+        }
+    ]
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-4.1",
+        contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        tools=tools,
+        tool_config={"functionCallingConfig": {"mode": "NONE"}, "function_calling_config": {"mode": "ANY"}},
+    )
+
+    assert [(tool["function"]["name"], tool["function"]["parameters"]) for tool in completion_request["tools"]] == [
+        ("get_weather", camel_schema)
+    ]
+    assert completion_request["tool_choice"] == "none"
+
+
 def test_tools_transformation_prefers_parameters_json_schema_over_parameters():
     from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
 
