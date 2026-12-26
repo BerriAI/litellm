@@ -1326,6 +1326,15 @@ def _classifier_failure_reason(exc: Exception) -> ClassifierFailureReason:
     return "invalid_response" if isinstance(exc, ValidationError) else "classifier_error"
 
 
+def _classifier_failure_detail(exc: Exception) -> str:
+    if isinstance(exc, ValidationError):
+        return ""
+    detail: Final = " ".join(str(exc).split())
+    if not detail:
+        return ""
+    return f": {detail[:300]}..." if len(detail) > 300 else f": {detail}"
+
+
 def _allowed(models: tuple[str, ...], fit_filter: frozenset[str] | None) -> tuple[str, ...]:
     return models if fit_filter is None else tuple(model for model in models if model in fit_filter)
 
@@ -2410,7 +2419,14 @@ class ComplexityRouter(CustomLogger):
             response: Final = await asyncio.wait_for(client.evaluate(request, timeout_s, request_kwargs), timeout_s)
             answer: Final = response.answers.get("tier")
             if answer is None:
-                raise ValueError("Jev response is missing the 'tier' answer")
+                if breaker is not None and permit is not None:
+                    breaker.record_failure(permit, is_timeout=False)
+                return self._classifier_failure_outcome(
+                    "jev classifier declined to answer: the Decisions provider returned no 'tier' answer",
+                    prompt,
+                    system_prompt,
+                    failure_reason="declined",
+                )._replace(classifier_input_telemetry=budgeted.telemetry)
             tier: Final = self.config.resolve_classified_tier(answer.choice)
             if tier is None:
                 raise ValueError(f"Jev classifier returned unknown tier {answer.choice!r}")
@@ -2463,7 +2479,7 @@ class ComplexityRouter(CustomLogger):
             if breaker is not None and permit is not None:
                 breaker.record_failure(permit, is_timeout=_is_classifier_timeout(e))
             return self._classifier_failure_outcome(
-                f"jev classifier failed ({type(e).__name__})",
+                f"jev classifier failed ({type(e).__name__}){_classifier_failure_detail(e)}",
                 prompt,
                 system_prompt,
                 failure_reason=_classifier_failure_reason(e),

@@ -193,6 +193,21 @@ class _TimeoutJevClient:
         raise AssertionError("timeout should cancel the Jev call")
 
 
+class _SequenceJevClient:
+    def __init__(self, responses: Sequence[JevSystemOneResponse | BaseException]) -> None:
+        self.responses = list(responses)
+        self.calls = 0
+
+    async def evaluate(
+        self, request: JevSystemOneRequest, timeout_s: float, request_kwargs: Mapping[str, object] | None = None
+    ) -> JevSystemOneResponse:
+        self.calls += 1
+        response = self.responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
 class TestDimensionScore:
     """Test the DimensionScore class."""
 
@@ -567,7 +582,6 @@ class TestComplexityRouterInit:
                     )
                 }
             ),
-            JevSystemOneResponse(answers={}),
         ],
     )
     async def test_jev_failures_fall_back(self, mock_router_instance, response):
@@ -589,6 +603,94 @@ class TestComplexityRouterInit:
         assert outcome.cause != "jev_classifier"
         assert outcome.classifier_failure_reason == "classifier_error"
         assert outcome.classifier_error_type == ("RuntimeError" if isinstance(response, RuntimeError) else "ValueError")
+
+    @pytest.mark.asyncio
+    async def test_jev_refusal_falls_back_as_declined(self, mock_router_instance, caplog):
+        client = _StaticJevClient(JevSystemOneResponse(answers={}))
+        router = ComplexityRouter(
+            "test-router",
+            RoutingContext(mock_router_instance),
+            {
+                "classifier_type": "jev",
+                "jev_classifier_config": {"api_key": "test"},
+                "tiers": {"SIMPLE": "cheap", "MEDIUM": "mid", "COMPLEX": "strong", "REASONING": "top"},
+            },
+            derive_savings_baseline=False,
+            jev_client=client,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            outcome = await router.aclassify("Explain this")
+
+        assert outcome.cause != "jev_classifier"
+        assert outcome.classifier_failure_reason == "declined"
+        assert outcome.classifier_error_type is None
+        assert "declined to answer" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_jev_failure_logs_the_provider_message(self, mock_router_instance, caplog):
+        client = _StaticJevClient(RuntimeError("provider rejected the decision: max_tokens_exceeded"))
+        router = ComplexityRouter(
+            "test-router",
+            RoutingContext(mock_router_instance),
+            {
+                "classifier_type": "jev",
+                "jev_classifier_config": {"api_key": "test"},
+                "tiers": {"SIMPLE": "cheap", "MEDIUM": "mid", "COMPLEX": "strong", "REASONING": "top"},
+            },
+            derive_savings_baseline=False,
+            jev_client=client,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await router.aclassify("Explain this")
+
+        assert "provider rejected the decision: max_tokens_exceeded" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_jev_refusal_probe_restarts_cooldown(self, mock_router_instance):
+        now = 100.0
+        client = _SequenceJevClient(
+            [
+                TimeoutError("classifier timed out"),
+                JevSystemOneResponse(answers={}),
+                JevSystemOneResponse(
+                    answers={
+                        "tier": JevChoiceAnswer(
+                            type="choice", choice="SIMPLE", probabilities={"SIMPLE": 1.0}, confidence=1.0
+                        )
+                    }
+                ),
+            ]
+        )
+        router = ComplexityRouter(
+            "test-router",
+            RoutingContext(mock_router_instance),
+            {
+                "classifier_type": "jev",
+                "jev_classifier_config": {"api_key": "test"},
+                "tiers": {"SIMPLE": "cheap", "MEDIUM": "mid", "COMPLEX": "strong", "REASONING": "top"},
+            },
+            derive_savings_baseline=False,
+            jev_client=client,
+        )
+        router._classifier_circuit_breaker = _ClassifierCircuitBreaker(30.0, clock=lambda: now)
+
+        first = await router.aclassify("first ask")
+        assert first.classifier_failure_reason == "timeout"
+
+        now = 130.0
+        second = await router.aclassify("second ask")
+        assert second.classifier_failure_reason == "declined"
+
+        third = await router.aclassify("third ask")
+        assert third.classifier_failure_reason == "circuit_open"
+        assert client.calls == 2
+
+        now = 160.0
+        fourth = await router.aclassify("fourth ask")
+        assert client.calls == 3
+        assert fourth.cause == "jev_classifier"
 
 
 class TestTokenScoring:
