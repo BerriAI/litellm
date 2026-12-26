@@ -12737,10 +12737,18 @@ class ProviderConfigManager:
             return MinimaxVideoConfig()
         elif LlmProviders.EDENAI == provider:
             return litellm.EdenAIVideoConfig()
-        elif LlmProviders.VOLCENGINE == provider:
+        return ProviderConfigManager._get_json_job_video_config(provider)
+
+    @staticmethod
+    def _get_json_job_video_config(provider: LlmProviders) -> BaseVideoConfig | None:
+        if LlmProviders.VOLCENGINE == provider:
             from litellm.llms.volcengine.videos.transformation import VolcEngineVideoConfig
 
             return VolcEngineVideoConfig()
+        if LlmProviders.META == provider:
+            from litellm.llms.meta.videos.transformation import MetaVideoConfig
+
+            return MetaVideoConfig()
         return None
 
     @staticmethod

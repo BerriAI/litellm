@@ -103632,6 +103632,24 @@
             "image"
         ]
     },
+    "meta/muse-video-2.0": {
+        "litellm_provider": "meta",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.08,
+        "source": "https://dev.meta.ai/docs/pricing-rate-limits",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "video",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
     "fireworks_ai/accounts/fireworks/models/minimax-m3p1-flash": {
         "cache_read_input_token_cost": 1.5e-08,
         "cache_read_input_token_cost_priority": 2.25e-08,
