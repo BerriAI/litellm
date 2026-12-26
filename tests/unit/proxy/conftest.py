@@ -667,3 +667,11 @@ def _forget_email_in_use_checks() -> Iterator[None]:
     auth_checks.email_in_use_checked_at.clear()
     yield
     auth_checks.email_in_use_checked_at.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_vertex_pass_through_token_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    monkeypatch.setattr(llm_passthrough_endpoints, "vertex_llm_base", VertexBase())
