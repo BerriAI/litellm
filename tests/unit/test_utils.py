@@ -54,6 +54,7 @@ from litellm.integrations.custom_logger_v2.host import V2Outcome
 from litellm.integrations.humanloop import HumanloopLogger
 from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
 from litellm.litellm_core_utils import litellm_logging
+from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.duration_parser import (
     _extract_from_regex,
     duration_in_seconds,
@@ -13961,6 +13962,18 @@ def test_changing_a_keyed_get_model_info_result_leaves_later_lookups_alone() -> 
         litellm.get_model_info.cache_clear()
 
     assert shared_after == shared_before
+
+
+@pytest.mark.asyncio
+async def test_run_async_function_preserves_runtime_error_inside_running_loop() -> None:
+    error: Final = RuntimeError("operation failed")
+
+    async def operation() -> None:
+        raise error
+
+    with pytest.raises(RuntimeError) as caught:
+        run_async_function(operation)
+    assert caught.value is error
 
 
 @respx.mock
