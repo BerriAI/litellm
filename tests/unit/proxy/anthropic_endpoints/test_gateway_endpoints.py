@@ -3,10 +3,12 @@ Tests for the Claude Code gateway protocol (anthropic_endpoints/gateway_endpoint
 
 Covers the OAuth device-flow surface (RFC 8414 discovery, RFC 8628 device
 authorization + token, the rotating refresh grant, RFC 7009 revocation), managed
-settings, OTLP ingestion, and the enable flag.
+settings, OTLP ingestion and relay, and the enable flag.
 """
 
 import asyncio
+import secrets
+import gzip
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
@@ -16,12 +18,28 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
+from opentelemetry.proto.resource.v1.resource_pb2 import Resource
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm.caching.dual_cache import DualCache
-from litellm.proxy._types import CLI_SSO_AUTO_ENROLL, CLI_SSO_DEFAULT_TEAM_ID, ClaudeCodeGatewaySettings, ProxyException
+from litellm.proxy._types import (
+    CLI_SSO_AUTO_ENROLL,
+    CLI_SSO_DEFAULT_TEAM_ID,
+    ClaudeCodeGatewaySettings,
+    ClaudeCodeGatewayTelemetryDestination,
+    LiteLLM_UserTable,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.anthropic_endpoints import gateway_endpoints
+from litellm.proxy.anthropic_endpoints.gateway_telemetry import OtlpRelay
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.management_endpoints.ui_sso import (
     _get_cli_sso_flow_cache_key,
@@ -45,6 +63,8 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
 )
 from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
 
+_COLLECTOR_AUTH: Final = " ".join(("Bearer", secrets.token_hex(8)))
+_GATEWAY_SESSION_AUTH: Final = " ".join(("Bearer", secrets.token_hex(8)))
 _DEVICE_CODE_GRANT: Final = "urn:ietf:params:oauth:grant-type:device_code"
 _MASTER_KEY: Final = "sk-master-key"
 _TOKEN_URL: Final = "/claude_code_gateway/oauth/token"
@@ -135,6 +155,21 @@ class _Minter:
         return MintedProxyCredential(key=f"sk-cli-{user_id}", expires_in=7200, user_id=user_id, team_id=team_id)
 
 
+class _BodyReads:
+    def __init__(self) -> None:
+        self.count = 0
+
+    def around(self, app: ASGIApp) -> ASGIApp:
+        async def counting_app(scope: Scope, receive: Receive, send: Send) -> None:
+            async def counted_receive() -> Message:
+                self.count += 1
+                return await receive()
+
+            await app(scope, counted_receive if scope["type"] == "http" else receive, send)
+
+        return counting_app
+
+
 def _real_auth_proxy_attrs() -> Mapping[str, object]:
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.internal_usage_cache.dual_cache = AsyncMock()
@@ -163,6 +198,9 @@ def _gateway_env(
     minter: _Minter | None = None,
     real_auth: bool = False,
     extra_settings: Mapping[str, object] = MappingProxyType({}),
+    caller: UserAPIKeyAuth | None = None,
+    relay: OtlpRelay | None = None,
+    body_reads: _BodyReads | None = None,
 ) -> Iterator[tuple[TestClient, DualCache]]:
     general_settings: Final = {
         "enable_claude_code_gateway": enabled,
@@ -175,9 +213,11 @@ def _gateway_env(
     app.add_middleware(PrometheusAuthMiddleware)
     app.include_router(gateway_endpoints.router)
     app.dependency_overrides[gateway_endpoints._proxy_credential_minter] = lambda: minter or _Minter()
+    if relay is not None:
+        app.dependency_overrides[gateway_endpoints._otlp_relay] = lambda: relay
 
     async def _fake_auth() -> object:
-        return object()
+        return object() if caller is None else caller
 
     with ExitStack() as stack:
         stack.enter_context(
@@ -210,7 +250,7 @@ def _gateway_env(
                 stack.enter_context(patch(f"litellm.proxy.proxy_server.{name}", value))
         else:
             app.dependency_overrides[gateway_endpoints.user_api_key_auth] = _fake_auth
-        with TestClient(app) as client:
+        with TestClient(app if body_reads is None else body_reads.around(app)) as client:
             yield client, session_cache
 
 
@@ -944,6 +984,254 @@ def test_otlp_without_a_bearer_is_rejected_by_real_auth():
             headers={"Content-Type": "application/x-protobuf"},
         )
     assert exc_info.value.code == "401"
+
+
+_OTLP_SIGNALS: Final = ("metrics", "logs", "traces")
+_SIGNED_IN_CALLER: Final = UserAPIKeyAuth(user_id="user-123", team_id="team-a")
+_TELEMETRY_CONFIG: Final = """
+general_settings:
+  enable_claude_code_gateway: true
+  claude_code_gateway:
+    telemetry:
+      forward_to:
+        - url: https://otel-collector.internal.example.com/
+          headers:
+            Authorization: os.environ/LITELLM_TEST_OTLP_COLLECTOR_AUTH
+          logs: true
+        - url: https://metrics.internal.example.com
+        - url: http://audit.internal.example.com:4318
+          logs: true
+          metrics: false
+"""
+
+
+def _telemetry_settings() -> ClaudeCodeGatewaySettings:
+    loaded: Final = yaml.safe_load(_TELEMETRY_CONFIG)
+    return ClaudeCodeGatewaySettings.model_validate(loaded["general_settings"]["claude_code_gateway"])
+
+
+def _attribute(key: str, value: str) -> KeyValue:
+    return KeyValue(key=key, value=AnyValue(string_value=value))
+
+
+def _tool_decision_export(*attributes: KeyValue) -> ExportLogsServiceRequest:
+    return ExportLogsServiceRequest(
+        resource_logs=[
+            ResourceLogs(
+                resource=Resource(attributes=[_attribute("service.name", "claude-code"), *attributes]),
+                scope_logs=[
+                    ScopeLogs(
+                        log_records=[
+                            LogRecord(
+                                time_unix_nano=1_700_000_000_000_000_000,
+                                body=AnyValue(string_value="claude_code.tool_decision"),
+                                attributes=[_attribute("decision", "accept"), *attributes],
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+
+
+_GATEWAY_IDENTITY: Final = (
+    _attribute("user.id", "user-123"),
+    _attribute("user.email", "dev@example.com"),
+    _attribute("user.groups", "team-a,team-b"),
+)
+
+
+class _Collectors:
+    def __init__(self, failing: Mapping[str, Exception] = MappingProxyType({})) -> None:
+        self.failing: Final = failing
+        self.received: Mapping[str, tuple[bytes, Mapping[str, str]]] = MappingProxyType({})
+
+    async def __call__(self, url: str, body: bytes, headers: Mapping[str, str]) -> int:
+        self.received = MappingProxyType({**self.received, url: (body, MappingProxyType(dict(headers)))})
+        failure: Final = self.failing.get(url)
+        if failure is not None:
+            raise failure
+        return 200
+
+
+class _Users:
+    def __init__(self) -> None:
+        self.looked_up: tuple[str, ...] = ()
+
+    async def __call__(self, user_id: str) -> LiteLLM_UserTable | None:
+        self.looked_up = (*self.looked_up, user_id)
+        return LiteLLM_UserTable(user_id=user_id, user_email="dev@example.com", teams=["team-a", "team-b"])
+
+
+def _relay(
+    collectors: _Collectors,
+    users: _Users,
+    destinations: tuple[ClaudeCodeGatewayTelemetryDestination, ...] | None = None,
+    max_decompressed_bytes: int = 1024 * 1024,
+) -> OtlpRelay:
+    return OtlpRelay(
+        destinations=_telemetry_settings().telemetry.forward_to if destinations is None else destinations,
+        lookup_user=users,
+        post=collectors,
+        max_decompressed_bytes=max_decompressed_bytes,
+    )
+
+
+@pytest.mark.parametrize("signal", _OTLP_SIGNALS)
+def test_otlp_without_a_destination_for_the_signal_reads_no_body_and_looks_up_no_user(signal: str):
+    collectors: Final = _Collectors()
+    users: Final = _Users()
+    body_reads: Final = _BodyReads()
+    every_other_signal: Final = ClaudeCodeGatewayTelemetryDestination(
+        url="https://collector.example.com",
+        metrics=signal != "metrics",
+        logs=signal != "logs",
+        traces=signal != "traces",
+    )
+    relay: Final = _relay(collectors, users, (every_other_signal,))
+    with _gateway_env(caller=_SIGNED_IN_CALLER, relay=relay, body_reads=body_reads) as (client, _):
+        resp = client.post(
+            f"/claude_code_gateway/v1/{signal}",
+            content=_tool_decision_export().SerializeToString(),
+            headers={"Content-Type": "application/x-protobuf"},
+        )
+    assert resp.status_code == 200
+    assert resp.content == b""
+    assert body_reads.count == 0
+    assert users.looked_up == ()
+    assert collectors.received == {}
+
+
+@pytest.mark.parametrize("signal", _OTLP_SIGNALS)
+def test_otlp_with_no_telemetry_configured_reads_no_body(signal: str):
+    body_reads: Final = _BodyReads()
+    with _gateway_env(caller=_SIGNED_IN_CALLER, body_reads=body_reads) as (client, _):
+        resp = client.post(
+            f"/claude_code_gateway/v1/{signal}",
+            content=_PROTOBUF_BODY,
+            headers={"Content-Type": "application/x-protobuf"},
+        )
+    assert resp.status_code == 200
+    assert resp.content == b""
+    assert body_reads.count == 0
+
+
+def test_a_protobuf_logs_export_reaches_only_the_logs_destinations_stamped_with_the_signed_in_user(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("LITELLM_TEST_OTLP_COLLECTOR_AUTH", _COLLECTOR_AUTH)
+    collectors: Final = _Collectors()
+    users: Final = _Users()
+    with _gateway_env(caller=_SIGNED_IN_CALLER, relay=_relay(collectors, users)) as (client, _):
+        resp = client.post(
+            "/claude_code_gateway/v1/logs",
+            content=_tool_decision_export(_attribute("user.id", "anonymous-installation-hash")).SerializeToString(),
+            headers={"Content-Type": "application/x-protobuf", "Authorization": _GATEWAY_SESSION_AUTH},
+        )
+
+    assert resp.status_code == 200
+    assert resp.content == b""
+    assert users.looked_up == ("user-123",)
+    assert set(collectors.received) == {
+        "https://otel-collector.internal.example.com/v1/logs",
+        "http://audit.internal.example.com:4318/v1/logs",
+    }
+    body, headers = collectors.received["https://otel-collector.internal.example.com/v1/logs"]
+    assert headers == {"Authorization": _COLLECTOR_AUTH, "Content-Type": "application/x-protobuf"}
+    assert collectors.received["http://audit.internal.example.com:4318/v1/logs"] == (
+        body,
+        {"Content-Type": "application/x-protobuf"},
+    )
+    assert ExportLogsServiceRequest.FromString(body) == _tool_decision_export(*_GATEWAY_IDENTITY)
+
+
+def test_a_failing_destination_still_answers_200_and_the_other_destination_gets_its_copy(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("LITELLM_TEST_OTLP_COLLECTOR_AUTH", _COLLECTOR_AUTH)
+    collectors: Final = _Collectors(
+        {"https://otel-collector.internal.example.com/v1/logs": httpx.ConnectError("connection refused")}
+    )
+    with _gateway_env(caller=_SIGNED_IN_CALLER, relay=_relay(collectors, _Users())) as (client, _):
+        resp = client.post(
+            "/claude_code_gateway/v1/logs",
+            content=gzip.compress(_tool_decision_export().SerializeToString()),
+            headers={"Content-Type": "application/x-protobuf", "Content-Encoding": "gzip"},
+        )
+
+    assert resp.status_code == 200
+    assert set(collectors.received) == {
+        "https://otel-collector.internal.example.com/v1/logs",
+        "http://audit.internal.example.com:4318/v1/logs",
+    }
+    body, headers = collectors.received["http://audit.internal.example.com:4318/v1/logs"]
+    assert headers == {"Content-Type": "application/x-protobuf", "Content-Encoding": "gzip"}
+    assert ExportLogsServiceRequest.FromString(gzip.decompress(body)) == _tool_decision_export(*_GATEWAY_IDENTITY)
+
+
+@pytest.mark.parametrize(
+    ("content", "headers"),
+    [
+        pytest.param(b"\xff\xff\xff", {"Content-Type": "application/x-protobuf"}, id="malformed_protobuf"),
+        pytest.param(
+            b"payload",
+            {"Content-Type": "application/x-protobuf", "Content-Encoding": "br"},
+            id="unsupported_encoding",
+        ),
+        pytest.param(
+            gzip.compress(b"\x00" * 4096),
+            {"Content-Type": "application/x-protobuf", "Content-Encoding": "gzip"},
+            id="over_cap_gzip",
+        ),
+    ],
+)
+def test_an_export_the_gateway_cannot_read_is_dropped_and_still_answers_200(
+    content: bytes, headers: Mapping[str, str], caplog: pytest.LogCaptureFixture
+):
+    collectors: Final = _Collectors()
+    relay: Final = _relay(collectors, _Users(), max_decompressed_bytes=1024)
+    with _gateway_env(caller=_SIGNED_IN_CALLER, relay=relay) as (client, _):
+        resp = client.post("/claude_code_gateway/v1/logs", content=content, headers=dict(headers))
+
+    assert resp.status_code == 200
+    assert resp.content == b""
+    assert collectors.received == {}
+    assert any(
+        record.levelname == "WARNING" and record.getMessage().startswith("Claude Code gateway dropped a logs export")
+        for record in caplog.records
+    )
+
+
+def test_the_configured_destinations_receive_the_export_through_the_shared_http_client(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setenv("LITELLM_TEST_OTLP_COLLECTOR_AUTH", _COLLECTOR_AUTH)
+    collector: Final = respx_mock.post("https://otel-collector.internal.example.com/v1/logs").respond(200)
+    audit: Final = respx_mock.post("http://audit.internal.example.com:4318/v1/logs").respond(503)
+    with (
+        _gateway_env(caller=UserAPIKeyAuth(user_id="user-without-a-row", team_id="team-a")) as (client, _),
+        patch.object(proxy_server.proxy_config, "claude_code_gateway", _telemetry_settings()),
+    ):
+        resp = client.post(
+            "/claude_code_gateway/v1/logs",
+            content=_tool_decision_export().SerializeToString(),
+            headers={"Content-Type": "application/x-protobuf"},
+        )
+
+    assert resp.status_code == 200
+    assert audit.call_count == 1
+    forwarded: Final = collector.calls.last.request
+    assert forwarded.headers["authorization"] == _COLLECTOR_AUTH
+    assert forwarded.headers["content-type"] == "application/x-protobuf"
+    assert ExportLogsServiceRequest.FromString(forwarded.content) == _tool_decision_export(
+        _attribute("user.id", "user-without-a-row"), _attribute("user.groups", "team-a")
+    )
 
 
 def test_messages_gated_by_enable_flag():

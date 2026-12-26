@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType as MappingProxyType  # noqa: PLC0414  # public re-export
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, TypeAlias
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import (
@@ -2687,11 +2688,39 @@ CLI_SSO_DEFAULT_TEAM_ID: Final = "default_team_id"
 CLI_SSO_AUTO_ENROLL: Final = "auto_enroll"
 
 
+def _otlp_collector_url(url: str) -> str:
+    parts: Final = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("must be an absolute http or https URL")
+    if "?" in url or "#" in url:
+        raise ValueError("must not carry a query or a fragment, since the signal path is appended to it")
+    if "@" in parts.netloc:
+        raise ValueError("must not carry credentials, put them in the destination's headers instead")
+    return url
+
+
+class ClaudeCodeGatewayTelemetryDestination(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    url: Annotated[str, AfterValidator(_otlp_collector_url)]
+    headers: Mapping[str, str] = Field(default_factory=dict)
+    metrics: bool = True
+    logs: bool = False
+    traces: bool = False
+
+
+class ClaudeCodeGatewayTelemetrySettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    forward_to: tuple[ClaudeCodeGatewayTelemetryDestination, ...] = Field((), strict=False)
+
+
 class ClaudeCodeGatewaySettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     default_team_id: Annotated[str, Field(pattern=r"\S")] | None = None
     auto_enroll: bool = False
+    telemetry: ClaudeCodeGatewayTelemetrySettings = ClaudeCodeGatewayTelemetrySettings()
 
     @model_validator(mode="after")
     def _require_team_for_auto_enrollment(self) -> Self:
