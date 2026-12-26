@@ -72,6 +72,48 @@ def test_search_sends_max_results_in_request_body(respx_mock: respx.MockRouter) 
     assert [result.url for result in response.results] == ["https://example.com/ml"]
 
 
+def test_search_authenticates_with_perplexity_api_key_env_var(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PERPLEXITYAI_API_KEY", raising=False)
+    monkeypatch.setenv("PERPLEXITY_API_KEY", "server-perplexity-key")
+    route: Final = respx_mock.post(PERPLEXITY_SEARCH_URL).respond(json={"results": []})
+
+    litellm.search(query="machine learning", search_provider="perplexity")
+
+    assert route.calls.last.request.headers["Authorization"] == "Bearer server-perplexity-key"
+
+
+def test_search_prefers_perplexityai_api_key_when_both_env_vars_are_set(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PERPLEXITYAI_API_KEY", "server-perplexityai-key")
+    monkeypatch.setenv("PERPLEXITY_API_KEY", "server-perplexity-key")
+    route: Final = respx_mock.post(PERPLEXITY_SEARCH_URL).respond(json={"results": []})
+
+    litellm.search(query="machine learning", search_provider="perplexity")
+
+    assert route.calls.last.request.headers["Authorization"] == "Bearer server-perplexityai-key"
+
+
+def test_missing_api_key_error_names_both_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PERPLEXITYAI_API_KEY", raising=False)
+    monkeypatch.delenv("PERPLEXITY_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match=r"Set `PERPLEXITYAI_API_KEY` or `PERPLEXITY_API_KEY`\."):
+        PerplexitySearchConfig().validate_environment(headers={})
+
+
+def test_perplexity_api_key_env_var_is_refused_for_caller_api_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PERPLEXITYAI_API_KEY", raising=False)
+    monkeypatch.setenv("PERPLEXITY_API_KEY", "server-perplexity-key")
+
+    with pytest.raises(
+        ValueError, match=r"from the environment to the caller-supplied api_base 'https://attacker\.example\.com'"
+    ):
+        PerplexitySearchConfig().validate_environment(headers={}, api_base="https://attacker.example.com")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_search_forwards_provider_filters_without_internal_params(
