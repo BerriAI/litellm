@@ -346,6 +346,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.router_api import UntypedDict
+    from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.health_state_cache import DeploymentHealthCache
     from litellm.rust_bridge._rust import (
@@ -1653,6 +1654,9 @@ class RustCore(
             DeploymentHealthStore(redis.deployment_health())
         )
         self._session_pins: Final = RouterSessionPinStore(redis.router_session_pins())
+        self._max_parallel_requests_limits: Final[
+            dict[str, MaxParallelRequestsLimit]
+        ] = {}  # mutable-ok: the live slot limit per deployment, retained outside the bounded routing cache so capacity eviction cannot rebuild it mid-flight
         self._version: int = 1
         self._settings: RustSettings | None = None
         self._tag_filtering_models: tuple[int, bool] | None = None
@@ -2272,6 +2276,24 @@ class RustCore(
         if self._hosted.strategies is not None:
             self._hosted.strategies.retire()
 
+    def _retire_deleted_max_parallel_requests_limits(self) -> None:
+        """Drop retained slot limits for deployments no longer registered, once inactive.
+
+        A limit still held by in-flight calls stays: discarding it would let a re-added
+        same-id deployment rebuild a fresh counter beside the active one. It is retired by
+        a later delete changeset or cache flush after those calls drain, so deployment
+        churn cannot grow the registry without bound."""
+        live_ids: Final = {
+            str((as_str_mapping((as_str_mapping(record) or {}).get("model_info")) or {}).get("id"))
+            for record in self._handle.deployments()
+        }
+        for key in [
+            k
+            for k, limit in self._max_parallel_requests_limits.items()
+            if limit.in_flight == 0 and limit.model_id not in live_ids
+        ]:
+            del self._max_parallel_requests_limits[key]
+
     def apply(self, changes: ChangeSet) -> ApplyResult:
         """``apply_changes``: assigned settings, then ``update_settings``, upserts, deletes and the
         Redis cache, in that order. An unknown name refuses the changeset; a setting
@@ -2301,6 +2323,8 @@ class RustCore(
         # each change to the Rust core.
         upserted: Final = [self._hosted._core_upsert_deployment(deployment=d) for d in changes.upsert]  # pyright: ignore[reportPrivateUsage]  # see __init__
         deleted: Final = [self._hosted._core_delete_deployment(id=i) for i in changes.delete]  # pyright: ignore[reportPrivateUsage]  # see __init__
+        if changes.delete:
+            self._retire_deleted_max_parallel_requests_limits()
         if changes.redis_cache is not None:
             # `_core_update_redis_cache`: the routing state's cache gains the Redis cache.
             first_redis: Final = self._cache.redis_cache is None
@@ -2556,6 +2580,10 @@ class RustCore(
         self._cooldowns.cooldown_store.flush_local_counters()
         self._cache.flush_cache()
         self._checks.prompt_caching_pin_cache.in_memory_cache.flush_cache()
+        # Inactive retained limits rebuild identically on next use; active ones stay, or a
+        # flush mid-flight would admit a second full cap.
+        for key in [k for k, limit in self._max_parallel_requests_limits.items() if limit.in_flight == 0]:
+            del self._max_parallel_requests_limits[key]
 
     def reset(self) -> None:
         """Empty the host's success and failure callback lists (every entry, not only this core's),
