@@ -1087,14 +1087,14 @@ async def test_a_session_of_only_screenshots_past_the_window_share_goes_out_with
         {"model": "anthropic/claude-haiku-4-5", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024}},
     ],
 )
-async def test_a_route_left_whole_is_still_compressed_once_its_request_could_overflow_the_window(
+async def test_a_route_left_whole_is_still_compressed_once_its_request_overflows_the_window(
     deployment: dict[str, object],
 ) -> None:
     fits: Final = await _left_out_weather_result({**deployment, "model_info": {"max_input_tokens": 1_000_000}})
-    could_overflow: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+    overflowing: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
 
-    sent: Final = await could_overflow.async_pre_call_deployment_hook(
-        kwargs={**deployment, "model_info": {"max_input_tokens": 4000}, "messages": list(_LONG_SESSION)},
+    sent: Final = await overflowing.async_pre_call_deployment_hook(
+        kwargs={**deployment, "model_info": {"max_input_tokens": 3000}, "messages": list(_LONG_SESSION)},
         call_type=CallTypes.anthropic_messages,
     )
 
@@ -1106,7 +1106,7 @@ async def test_a_route_left_whole_is_still_compressed_once_its_request_could_ove
 
 
 @pytest.mark.asyncio
-async def test_kept_tool_calls_that_alone_could_overflow_the_window_are_dropped_as_before() -> None:
+async def test_kept_tool_calls_that_alone_overflow_the_window_are_dropped_as_before() -> None:
     edit_call: Final = {
         "role": "assistant",
         "content": [
@@ -1135,7 +1135,7 @@ async def test_kept_tool_calls_that_alone_could_overflow_the_window_are_dropped_
     logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
 
     sent: Final = await logger.async_pre_call_deployment_hook(
-        kwargs={"model": "anthropic/claude-haiku-4-5", "model_info": {"max_input_tokens": 4000}, "messages": session},
+        kwargs={"model": "anthropic/claude-haiku-4-5", "model_info": {"max_input_tokens": 3000}, "messages": session},
         call_type=CallTypes.anthropic_messages,
     )
 

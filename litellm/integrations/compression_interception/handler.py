@@ -101,10 +101,10 @@ def _is_github_copilot(model: str, kwargs: Mapping[str, object]) -> bool:
     return provider == "github_copilot"
 
 
-def _stub_attachments_past_tokens(model: str, model_info: Mapping[str, object]) -> int:
+def _context_window(model: str, model_info: Mapping[str, object]) -> int:
     deployment_limit: Final = model_info.get("max_input_tokens")
     limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
-    return int((_ASSUMED_CONTEXT_WINDOW if limit is None else limit) * _COUNTED_SHARE_OF_CONTEXT_WINDOW)
+    return _ASSUMED_CONTEXT_WINDOW if limit is None else limit
 
 
 def _compression_savings_from_counts(
@@ -238,7 +238,7 @@ class CompressionInterceptionLogger(CustomLogger):
         )
         # TODO(#61439): compress GitHub Copilot like every other route once a Copilot login that can call Claude on
         # /v1/messages gives live proof there. Until then its requests are compressed exactly as before that change.
-        overflow_tokens: Final = _stub_attachments_past_tokens(catalog_model, model_info)
+        context_window: Final = _context_window(catalog_model, model_info)
         reads_back: Final = not _is_github_copilot(model, kwargs)
         left_whole_until_overflow: Final = reads_back and (
             not self._route_answers_retrieval(model, kwargs)
@@ -259,23 +259,23 @@ class CompressionInterceptionLogger(CustomLogger):
                 custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
                 base_model=base_model if isinstance(base_model, str) else None,
                 thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
-                stub_attachments_past_tokens=overflow_tokens,
+                stub_attachments_past_tokens=int(context_window * _COUNTED_SHARE_OF_CONTEXT_WINDOW),
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
             )
 
-        # A request the model's window may not hold is compressed as before #61439, dropping left-out tool exchanges,
-        # since the provider would otherwise reject it: one on a route left whole below that size, and one whose kept
-        # tool calls alone still fill the window.
+        # The local count never reads above the provider's, so a request it puts past the window is one the provider
+        # rejects. That request is compressed as before #61439, dropping left-out tool exchanges: one on a route
+        # left whole below that size, and one whose kept tool calls alone still overflow the window.
         first_pass: Final = await compress_request(
             drops_left_out_tool_exchanges=not reads_back or left_whole_until_overflow,
-            trigger=max(self.compression_trigger, overflow_tokens)
+            trigger=max(self.compression_trigger, context_window)
             if left_whole_until_overflow
             else self.compression_trigger,
         )
         still_overflows: Final = (
             reads_back
             and not left_whole_until_overflow
-            and _counts_past(first_pass.get("compressed_tokens"), overflow_tokens)
+            and _counts_past(first_pass.get("compressed_tokens"), context_window)
         )
         compressed: Final = (
             await compress_request(drops_left_out_tool_exchanges=True, trigger=self.compression_trigger)
