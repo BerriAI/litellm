@@ -6,6 +6,27 @@ import i18n from "@/i18n/i18n";
 import type { SkillCatalogMetadata } from "./skillCatalog";
 import { userIdentityLabel, type UserIdentityLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 
+const VISIBLE_TAGS = 2;
+
+function TagsCell({ tags }: { tags: string[] }) {
+  if (!tags.length) return <span>—</span>;
+  const hidden = tags.length - VISIBLE_TAGS;
+  return (
+    <div className="flex max-w-52 items-center gap-1 overflow-hidden" title={tags.join(", ")}>
+      {tags.slice(0, VISIBLE_TAGS).map((tag) => (
+        <Badge key={tag} variant="secondary" className="max-w-28">
+          <span className="truncate">{tag}</span>
+        </Badge>
+      ))}
+      {hidden > 0 && (
+        <Badge variant="outline" className="text-muted-foreground">
+          +{hidden}
+        </Badge>
+      )}
+    </div>
+  );
+}
+
 const IDENTITY_LABELS = {
   created_by: "skills.table.columns.createdBy",
   approved_by: "skills.table.columns.approvedBy",
@@ -31,17 +52,7 @@ export function getSkillMetadataColumns<T extends SkillCatalogMetadata>(
       header: i18n.t("skills.table.columns.tags"),
       size: 180,
       enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex max-w-52 flex-wrap gap-1">
-          {row.original.keywords?.length
-            ? row.original.keywords.map((tag) => (
-                <Badge key={tag} variant="secondary">
-                  {tag}
-                </Badge>
-              ))
-            : "—"}
-        </div>
-      ),
+      cell: ({ row }) => <TagsCell tags={row.original.keywords ?? []} />,
     },
     ...(["created_by", "approved_by"] as const).map(
       (field): ColumnDef<T> => ({
