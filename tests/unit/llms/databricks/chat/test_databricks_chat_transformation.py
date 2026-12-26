@@ -1,6 +1,6 @@
 import copy
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
@@ -31,6 +31,7 @@ from litellm.llms.databricks.chat.transformation import (
     DatabricksConfig,
     _sanitize_empty_content,
     _should_replay_reasoning_as_content_block,
+    _strip_openai_annotations,
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponseStream, StreamingChoices
@@ -483,6 +484,171 @@ def test_transform_messages_drops_the_prefill_prefix_flag():
     assert messages[-1]["prefix"] is True
 
 
+@pytest.mark.parametrize(
+    "model,assistant_content,expected_content",
+    [
+        pytest.param(
+            "databricks-claude-sonnet-5-5",
+            [{"type": "text", "text": "Hello", "annotations": []}],
+            [{"type": "text", "text": "Hello"}],
+            id="claude-empty-annotations",
+        ),
+        pytest.param(
+            "databricks-claude-sonnet-5-5",
+            [
+                {
+                    "type": "text",
+                    "text": "Cited answer",
+                    "cache_control": {"type": "ephemeral"},
+                    "annotations": [
+                        {
+                            "type": "url_citation",
+                            "url_citation": {
+                                "url": "https://example.com",
+                                "title": "Example",
+                                "start_index": 0,
+                                "end_index": 5,
+                            },
+                        }
+                    ],
+                },
+                {"type": "text", "text": "Follow-up", "annotations": []},
+            ],
+            [
+                {"type": "text", "text": "Cited answer", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Follow-up"},
+            ],
+            id="claude-citations-and-cache-control",
+        ),
+        pytest.param(
+            "databricks-meta-llama-3-3-70b-instruct",
+            [{"type": "text", "text": "Hello", "annotations": []}],
+            "Hello",
+            id="non-claude-empty-annotations-collapses-plain-text",
+        ),
+        pytest.param(
+            "databricks-meta-llama-3-3-70b-instruct",
+            [
+                {
+                    "type": "text",
+                    "text": "Cited answer",
+                    "cache_control": {"type": "ephemeral"},
+                    "annotations": [
+                        {
+                            "type": "url_citation",
+                            "url_citation": {
+                                "url": "https://example.com",
+                                "title": "Example",
+                                "start_index": 0,
+                                "end_index": 5,
+                            },
+                        }
+                    ],
+                },
+                {"type": "text", "text": "Follow-up", "annotations": []},
+            ],
+            [
+                {"type": "text", "text": "Cited answer", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Follow-up"},
+            ],
+            id="non-claude-citations-and-cache-control",
+        ),
+        pytest.param(
+            "databricks-meta-llama-3-3-70b-instruct",
+            [{"type": "text", "text": "Cached", "cache_control": {"type": "ephemeral"}, "annotations": []}],
+            [{"type": "text", "text": "Cached", "cache_control": {"type": "ephemeral"}}],
+            id="non-claude-single-block-preserves-cache-control",
+        ),
+    ],
+)
+def test_transform_messages_strips_openai_annotations_from_content_blocks(
+    model: str,
+    assistant_content: Sequence[Mapping[str, object]],
+    expected_content: object,
+) -> None:
+    messages: Final = cast(
+        list[AllMessageValues],
+        [
+            {"role": "user", "content": "Summarize this"},
+            {"role": "assistant", "content": copy.deepcopy(list(assistant_content))},
+        ],
+    )
+    original_messages: Final = copy.deepcopy(messages)
+
+    result: Final = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+
+    assert result == [
+        {"role": "user", "content": "Summarize this"},
+        {"role": "assistant", "content": expected_content},
+    ]
+    assert messages == original_messages
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["databricks-claude-sonnet-5-5", "databricks-meta-llama-3-3-70b-instruct"],
+    ids=["claude", "non-claude"],
+)
+def test_transform_messages_preserves_string_content_and_unannotated_blocks(model: str) -> None:
+    messages: Final = cast(
+        list[AllMessageValues],
+        [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Plain reply"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Part 1", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "Part 2"},
+                ],
+            },
+        ],
+    )
+    original_messages: Final = copy.deepcopy(messages)
+
+    result: Final = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+
+    assert result == original_messages
+    assert messages == original_messages
+
+
+def test_strip_openai_annotations_identity_passthrough_and_mixed_content() -> None:
+    string_message: Final[AllMessageValues] = {"role": "assistant", "content": "Hello"}
+    unannotated_message: Final[AllMessageValues] = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Hello"}],
+    }
+    assert _strip_openai_annotations(string_message) is string_message
+    assert _strip_openai_annotations(unannotated_message) is unannotated_message
+
+    unannotated_block: Final = {"type": "text", "text": "Keep me"}
+    mixed_message: Final[AllMessageValues] = cast(
+        AllMessageValues,
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Annotated", "annotations": []},
+                unannotated_block,
+                "raw-entry",
+            ],
+        },
+    )
+    original_mixed: Final = copy.deepcopy(mixed_message)
+
+    stripped: Final = _strip_openai_annotations(mixed_message)
+
+    assert stripped is not mixed_message
+    assert stripped == {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Annotated"},
+            {"type": "text", "text": "Keep me"},
+            "raw-entry",
+        ],
+    }
+    assert mixed_message == original_mixed
+
+
 def test_transform_request_preserves_unity_model_service_name():
     config = DatabricksConfig()
     result = config.transform_request(
@@ -639,6 +805,13 @@ def _outgoing_messages(
             _JSON_OBJECT,
             "AB jsonAB json",
             id="json-object-four-blocks-joined-as-sent",
+        ),
+        pytest.param(
+            "databricks-meta-llama-3-3-70b-instruct",
+            [{"role": "user", "content": [{**block, "annotations": []} for block in _TWO_TEXT_BLOCKS]}],
+            _JSON_OBJECT,
+            "Reply in JSON",
+            id="json-object-two-annotated-blocks-joined",
         ),
         pytest.param(
             "databricks-meta-llama-3-3-70b-instruct",

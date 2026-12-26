@@ -280,6 +280,33 @@ def _without_cache_control(message: AllMessageValues) -> AllMessageValues:
             return cast(AllMessageValues, uncached)  # cast-ok: only cache_control was left out
 
 
+def _has_annotations(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return fields is not None and "annotations" in fields
+
+
+def _block_without_annotations(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    if fields is None or "annotations" not in fields:
+        return block
+    return {key: value for key, value in fields.items() if key != "annotations"}
+
+
+def _content_list(message: object) -> Sequence[object] | None:
+    fields: Final = as_str_mapping(message)
+    return None if fields is None else as_object_list(fields.get("content"))
+
+
+def _strip_openai_annotations(message: AllMessageValues) -> AllMessageValues:
+    content: Final = _content_list(message)
+    if content is None or not any(_has_annotations(block) for block in content):
+        return message
+    return cast(  # cast-ok: spread keeps the message shape with annotations omitted from content blocks
+        AllMessageValues,
+        {**message, "content": [_block_without_annotations(block) for block in content]},
+    )
+
+
 def _has_string_content(message: Mapping[str, object]) -> bool:
     return isinstance(message.get("content"), str)
 
@@ -289,7 +316,8 @@ def _is_system(message: Mapping[str, object]) -> bool:
 
 
 def _json_mode_message(message: AllMessageValues, drop_params: bool) -> AllMessageValues:
-    candidate: Final = _without_cache_control(message) if drop_params else message
+    unannotated: Final = _strip_openai_annotations(message)
+    candidate: Final = _without_cache_control(unannotated) if drop_params else unannotated
     texts: Final = _plain_texts(candidate)
     if "cache_control" in candidate or not (texts or _has_string_content(candidate)):
         return message
@@ -925,6 +953,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         Databricks does not support:
         - 'name' in user message.
         - the `prefix` prefill flag Mistral and DeepSeek read, which Claude does not need to continue an assistant turn.
+        - OpenAI-only `annotations` fields on content blocks.
         - non-Claude json_object "json" checks read only string content, so a single text block is sent as a string.
 
         Hosted FMAPI reasoning models replay prior assistant reasoning as a public `reasoning` content block.
@@ -946,7 +975,9 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 _message = cast(  # cast-ok: injection returns a copy of the same message shape
                     AllMessageValues, _inject_reasoning_content_block(_message)
                 )
-            _message = strip_prefill_prefix_field(strip_litellm_internal_message_fields(_message))
+            _message = _strip_openai_annotations(
+                strip_prefill_prefix_field(strip_litellm_internal_message_fields(_message))
+            )
             _sanitize_empty_content(cast(dict[str, object], _message))
             if _is_bare_assistant_message(_message):
                 continue
