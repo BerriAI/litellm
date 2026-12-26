@@ -3279,6 +3279,132 @@ async def test_stream_that_sends_no_chunks_keeps_the_default_stop(
     assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
 
 
+@pytest.mark.parametrize(
+    ("model", "extra"), [("openai/gpt-5.6", {}), ("azure/gpt-5.6", {"api_version": "2025-04-01-preview"})]
+)
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ({"message": "slow down", "type": "requests", "code": "rate_limit_exceeded"}, litellm.RateLimitError),
+        ({"message": "slow down", "type": "rate_limit_error", "code": None}, litellm.RateLimitError),
+        ({"message": "slow down", "type": None, "code": "429"}, litellm.RateLimitError),
+        ({"message": "busy", "type": "overloaded", "code": 503}, litellm.ServiceUnavailableError),
+        ({"message": "broken", "type": "server_error", "code": None}, litellm.APIConnectionError),
+        ({"message": "bad", "type": "invalid_request_error", "code": None}, litellm.APIConnectionError),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_an_error_event_in_an_openai_sdk_stream_keeps_its_retryable_status(
+    model: str,
+    extra: Mapping[str, str],
+    error: Mapping[str, object],
+    expected: type[Exception],
+    sync_mode: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(url__startswith="https://busy.example").respond(
+        200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps({'error': error})}\n\n"
+    )
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+        "api_base": "https://busy.example",
+        "api_key": "unused",
+        **extra,
+    }
+    stream: Final = litellm.completion(**request) if sync_mode else await litellm.acompletion(**request)
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        await _collect(stream, sync_mode)
+
+    assert type(excinfo.value.original_exception) is expected
+    assert str(error["message"]) in str(excinfo.value)
+
+
+_NON_STREAM_API_BASE: Final = "https://not-a-stream.example"
+
+
+@pytest.mark.parametrize(
+    ("model", "extra"),
+    [
+        ("openai/gpt-5.6", {}),
+        ("azure/gpt-5.6", {"api_version": "2025-04-01-preview"}),
+        ("hosted_vllm/served-model", {}),
+        ("anthropic/claude-sonnet-4-5", {}),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_an_html_page_answering_a_stream_request_raises_instead_of_an_empty_reply(
+    model: str,
+    extra: Mapping[str, str],
+    sync_mode: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(url__startswith=_NON_STREAM_API_BASE).respond(
+        200, headers={"content-type": "text/html; charset=utf-8"}, text="<html><body>Bad gateway</body></html>"
+    )
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+        "api_base": _NON_STREAM_API_BASE,
+        "api_key": "unused",
+        **extra,
+    }
+    stream: Final = litellm.completion(**request) if sync_mode else await litellm.acompletion(**request)
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        await _collect(stream, sync_mode)
+
+    assert isinstance(excinfo.value.original_exception, litellm.BadGatewayError)
+    assert excinfo.value.status_code == 502
+    assert excinfo.value.is_pre_first_chunk is True
+    assert "text/html" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_the_router_falls_back_when_a_stream_request_is_answered_with_plain_json(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(url__startswith=_NON_STREAM_API_BASE).respond(200, json={"status": "maintenance"})
+    answer: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-5.6",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "from b"}, "finish_reason": "stop"}],
+    }
+    respx_mock.post(url__startswith="https://healthy.example").respond(
+        200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(answer)}\n\ndata: [DONE]\n\n"
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-5.6", "api_base": api_base, "api_key": "unused"},
+            }
+            for name, api_base in (("a", _NON_STREAM_API_BASE), ("b", "https://healthy.example"))
+        ],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+    )
+
+    stream: Final = await router.acompletion(model="a", messages=[{"role": "user", "content": "hi"}], stream=True)
+
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in stream if chunk.choices]) == "from b"
+
+
 _ANTHROPIC_PARTIAL_EVENTS: Final[tuple[dict[str, object], ...]] = (
     {
         "type": "message_start",
