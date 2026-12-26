@@ -956,6 +956,7 @@ def _mock_scheduled_proxy_config() -> MagicMock:
         add_deployment=create_autospec(config.add_deployment),
         reload_search_tools_from_db=create_autospec(config.reload_search_tools_from_db),
         reload_mcp_servers_from_db=create_autospec(config.reload_mcp_servers_from_db),
+        reload_pass_through_endpoints_from_db=create_autospec(config.reload_pass_through_endpoints_from_db),
         reload_bucket_config_models=create_autospec(config.reload_bucket_config_models),
     )
 
@@ -1309,6 +1310,108 @@ async def test_ui_settings_saved_on_another_pod_are_applied_without_store_model_
     finally:
         scheduler.shutdown(wait=False)
         ui_settings_cache.in_memory_cache.delete_cache(UI_SETTINGS_CACHE_KEY)
+
+
+@pytest.mark.asyncio
+async def test_pass_throughs_saved_through_another_worker_are_served_without_store_model_in_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import respx
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _registered_pass_through_routes
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    def stored_general_settings(*endpoints: dict[str, object]) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            param_name="general_settings", param_value={"pass_through_endpoints": list(endpoints)}
+        )
+
+    team_a: Final = {"id": "team-a", "path": "/team-a/decide", "target": "https://team-a.example/decide"}
+    team_b: Final = {"id": "team-b", "path": "/team-b/decide", "target": "https://team-b.example/decide"}
+    team_b_moved: Final = {**team_b, "target": "https://team-b-moved.example/decide"}
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
+    mock_prisma_client.writer_db.litellm_config.find_first = AsyncMock(return_value=stored_general_settings(team_a))
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    serving_config: Final = proxy_server_module.ProxyConfig()
+    scheduled_config: Final = _mock_scheduled_proxy_config()
+    scheduled_config.reload_pass_through_endpoints_from_db = serving_config.reload_pass_through_endpoints_from_db
+    worker_app: Final = FastAPI()
+    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    scheduler: Final = AsyncIOScheduler()
+
+    def served(client: TestClient) -> tuple[int, int]:
+        def status(path: str) -> int:
+            return client.post(path, json={"state": "x"}).status_code
+
+        return status("/team-a/decide"), status("/team-b/decide")
+
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_config", scheduled_config),
+            patch("litellm.proxy.proxy_server.store_model_in_db", False),
+            patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
+            patch("litellm.proxy.proxy_server.general_settings", {}),
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
+            patch("litellm.proxy.proxy_server.app", worker_app),
+            patch("litellm.proxy.proxy_server.config_passthrough_endpoints", None),
+            patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
+            respx.mock(assert_all_called=False) as upstream,
+            TestClient(worker_app) as client,
+        ):
+            upstream.post(team_a["target"]).respond(200, json={"team": "a"})
+            upstream.post(team_b["target"]).respond(200, json={"team": "b"})
+            upstream.post(team_b_moved["target"]).respond(200, json={"team": "b moved"})
+            await ProxyStartupEvent.initialize_scheduled_background_jobs(
+                general_settings={},
+                prisma_client=mock_prisma_client,
+                proxy_budget_rescheduler_min_time=1,
+                proxy_budget_rescheduler_max_time=2,
+                proxy_batch_write_at=5,
+                proxy_logging_obj=mock_proxy_logging,
+            )
+            at_startup: Final = served(client)
+            reload_job: Final = scheduler.get_job("reload_pass_through_endpoints_job")
+
+            mock_prisma_client.writer_db.litellm_config.find_first.return_value = stored_general_settings(team_b)
+            await reload_job.func(*reload_job.args, **reload_job.kwargs)
+            after_another_worker_swapped_them: Final = served(client)
+
+            mock_prisma_client.writer_db.litellm_config.find_first.return_value = stored_general_settings(team_b_moved)
+            await reload_job.func(*reload_job.args, **reload_job.kwargs)
+            after_another_worker_moved_the_target: Final = served(client)
+
+            mock_prisma_client.writer_db.litellm_config.find_first.return_value = types.SimpleNamespace(
+                param_name="general_settings", param_value="not a settings object"
+            )
+            await reload_job.func(*reload_job.args, **reload_job.kwargs)
+            after_an_unreadable_row: Final = served(client)
+            upstream_hosts: Final = [sent.request.url.host for sent in upstream.calls]
+
+        assert at_startup == (200, 404)
+        assert after_another_worker_swapped_them == (404, 200)
+        assert after_another_worker_moved_the_target == (404, 200)
+        assert after_an_unreadable_row == (404, 200)
+        assert upstream_hosts == [
+            "team-a.example",
+            "team-b.example",
+            "team-b-moved.example",
+            "team-b-moved.example",
+        ]
+    finally:
+        scheduler.shutdown(wait=False)
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
 
 
 @pytest.mark.asyncio

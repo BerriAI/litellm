@@ -5213,6 +5213,44 @@ async def test_ProxyConfig_reload_search_tools_from_db_honors_supported_db_objec
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("supported_db_objects", "served"), [(["models"], False), (["pass_through_endpoints"], True)])
+async def test_ProxyConfig_reload_pass_through_endpoints_from_db_honors_supported_db_objects(
+    monkeypatch, supported_db_objects, served
+):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        InitPassThroughEndpointHelpers,
+        _registered_pass_through_routes,
+    )
+
+    stored = SimpleNamespace(
+        param_name="general_settings",
+        param_value={
+            "pass_through_endpoints": [{"id": "team-a", "path": "/team-a/decide", "target": "https://team-a.example"}]
+        },
+    )
+    prisma = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(return_value=stored)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": supported_db_objects})
+    saved_registry = dict(_registered_pass_through_routes)
+
+    try:
+        await ProxyConfig().reload_pass_through_endpoints_from_db()
+
+        assert InitPassThroughEndpointHelpers.is_registered_pass_through_route("/team-a/decide") is served
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig_reload_search_tools_from_db_serializes_overlapping_refreshes(monkeypatch):
     """An older snapshot must not land last and restore a tool a newer refresh deleted."""
     import asyncio

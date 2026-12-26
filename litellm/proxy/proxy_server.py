@@ -11338,6 +11338,21 @@ class ProxyConfig:
         async with DB_RECONCILE_LOCK:
             await self._init_search_tools_in_db(prisma_client=prisma_client)
 
+    async def reload_pass_through_endpoints_from_db(self) -> None:
+        if prisma_client is None or not self._should_load_db_object(object_type="pass_through_endpoints"):
+            return
+        with _applying_db_setting("pass_through_endpoints"):
+            row: Final = await _config_param_table(prisma_client, use_writer=True).find_first(
+                where={"param_name": "general_settings"}
+            )
+            if not _general_settings_row_is_readable(row):
+                self._warn_about_unreadable_db_general_settings()
+                return
+            stored: Final = (
+                None if row is None or row.param_value is None else row.param_value.get("pass_through_endpoints")
+            )
+            await self.serve_pass_through_endpoints(stored if isinstance(stored, list) else ())
+
     @staticmethod
     def _merge_config_and_db_search_tools(
         config_search_tools: Sequence[SearchToolTypedDict],
@@ -13351,11 +13366,18 @@ class ProxyStartupEvent:
             # Without this branch's own refresh, a UI-created search tool never reaches the router:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.
             await proxy_config.reload_search_tools_from_db()
+            await proxy_config.reload_pass_through_endpoints_from_db()
             if prisma_client is not None:
                 for job_id, job in (
                     (
                         "reload_search_tools_job",
                         traced_background_job("search_tools_reload", proxy_config.reload_search_tools_from_db),
+                    ),
+                    (
+                        "reload_pass_through_endpoints_job",
+                        traced_background_job(
+                            "pass_through_endpoints_reload", proxy_config.reload_pass_through_endpoints_from_db
+                        ),
                     ),
                     (
                         "sync_ui_settings_job",
