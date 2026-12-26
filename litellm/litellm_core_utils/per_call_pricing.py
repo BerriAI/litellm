@@ -11,7 +11,6 @@ from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_rep
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders, ModelInfo
 
-_STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
 _REQUEST_SET_PRICES: Final = "_request_set_prices"
 # Custom pricing fields that adjust or describe a price without being one: sent alone they price nothing.
@@ -71,14 +70,12 @@ def _without_mark(fields: Mapping[str, object]) -> Mapping[str, object]:
 def _router_deployment_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     """A Router stamps the deployment's ``model_info`` (with its ``id``) into the call's metadata and registers that
     deployment's full custom pricing under that id when the deployment is added."""
-    for metadata_key in ("litellm_metadata", "metadata"):
-        metadata = kwargs.get(metadata_key)
-        if not isinstance(metadata, Mapping):
-            continue
-        model_info = _STR_MAPPING.validate_python(metadata).get("model_info")
-        if isinstance(model_info, Mapping) and isinstance(model_info.get("id"), str):
-            return _STR_MAPPING.validate_python(model_info)
-    return None
+    stamped: Final = (
+        as_str_mapping(metadata.get("model_info"))
+        for metadata in (as_str_mapping(kwargs.get(key)) for key in ("litellm_metadata", "metadata"))
+        if metadata is not None
+    )
+    return next((info for info in stamped if info is not None and isinstance(info.get("id"), str)), None)
 
 
 def per_call_model_info(
@@ -109,16 +106,17 @@ def per_call_model_info(
         "mode": mode,
         "supported_openai_params": None,
     }
-    row: Final = litellm.utils.without_overridden_price_variants(
-        _priced_for_mode(_catalog_row(model, custom_llm_provider) or unmapped, mode), custom
-    )
-    catalog: Final = (
+    row: Final = _catalog_row(model, custom_llm_provider) or unmapped
+    merged: Final = (
         {
             **without_cache_thresholds_the_entry_replaces(row, registered),
             **{key: value for key, value in registered.items() if value is not None},
         }
         if registered
         else row
+    )
+    catalog: Final = litellm.utils.without_overridden_price_variants(
+        _priced_for_mode(merged, registered or _cost_map_entry(str(row.get("key"))), mode), custom
     )
     return _MODEL_INFO.validate_python(
         {
@@ -158,11 +156,13 @@ def _tiers_with_flat_overrides(catalog: Mapping[str, object], custom: Mapping[st
 
 
 def _priced_for_mode(
-    row: Mapping[str, object], mode: Literal["chat", "embedding", "decisions"]
+    row: Mapping[str, object], priced_by: Mapping[str, object] | None, mode: Literal["chat", "embedding", "decisions"]
 ) -> Mapping[str, object]:
+    """A Decisions call takes the ``_decisions`` rates of the entry that prices it, the deployment's registered entry
+    on a Router call (which keeps them only for a direction the deployment leaves unpriced), else the cost map row."""
     if mode != "decisions":
         return row
-    return {**row, **decisions_pricing_fields(_cost_map_entry(str(row.get("key"))) or {})}
+    return {**row, **decisions_pricing_fields(priced_by or {})}
 
 
 def _cost_map_entry(key: str) -> Mapping[str, object] | None:

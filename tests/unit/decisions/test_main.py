@@ -856,7 +856,7 @@ async def test_a_per_call_price_that_is_not_a_number_is_a_bad_request_sent_nowhe
     )
     call: Final = litellm.adecisions if route == "decisions" else litellm.asystemone
 
-    with pytest.raises(litellm.BadRequestError, match="input_cost_per_token"):
+    with pytest.raises(litellm.BadRequestError, match=r"^litellm\.BadRequestError: input_cost_per_token: Input should"):
         await call(
             model="litellm_proxy/openai/gpt-6-luna",
             api_base="https://proxy.example/v1",
@@ -866,6 +866,69 @@ async def test_a_per_call_price_that_is_not_a_number_is_a_bad_request_sent_nowhe
         )
 
     assert not upstream.called
+
+
+@pytest.mark.asyncio
+async def test_drop_params_drops_a_per_call_price_that_is_not_a_number(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://openai.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
+    request: Final = {
+        "model": "openai/gpt-6-luna",
+        **_PROXY_COST_REQUEST,
+        "api_base": "https://openai.example/v1",
+        "api_key": "caller-key",
+        "output_cost_per_token": 0.0004,
+    }
+
+    dropped: Final = await litellm.adecisions(**request, input_cost_per_token="abc", drop_params=True)
+    unpriced: Final = await litellm.adecisions(**request)
+
+    assert dropped._hidden_params["response_cost"] == pytest.approx(unpriced._hidden_params["response_cost"])
+
+
+@pytest.mark.asyncio
+async def test_a_decisions_call_whose_metadata_has_a_key_that_is_not_text_is_answered(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://openai.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
+
+    response: Final = await litellm.adecisions(
+        model="openai/gpt-6-luna",
+        **_PROXY_COST_REQUEST,
+        api_base="https://openai.example/v1",
+        api_key="caller-key",
+        metadata={1: "x"},
+    )
+
+    assert response._hidden_params["response_cost"] > 0
+
+
+@pytest.mark.asyncio
+async def test_a_request_input_price_on_a_priced_router_deployment_keeps_the_decisions_output_rate(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-6-luna",
+        {**litellm.model_cost["gpt-6-luna"], "output_cost_per_token": 1.0, "output_cost_per_token_decisions": 0.25},
+    )
+    respx_mock.post("https://openai.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-luna",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_base": "https://openai.example/v1",
+                    "api_key": "caller-key",
+                    "input_cost_per_token": 0.00002,
+                },
+            }
+        ]
+    )
+
+    response: Final = await router.adecisions(model="priced-luna", **_PROXY_COST_REQUEST, input_cost_per_token=0.0001)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(_INPUT_TOKENS * 0.0001 + _OUTPUT_TOKENS * 0.25)
 
 @pytest.mark.asyncio
 async def test_a_per_call_input_price_bills_every_input_token_past_the_long_context_threshold(

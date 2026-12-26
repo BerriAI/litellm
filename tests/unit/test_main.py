@@ -16439,6 +16439,62 @@ def test_a_litellm_proxy_chat_call_bills_cached_tokens_like_the_same_direct_call
     assert direct._hidden_params["response_cost"] < 2709 * 0.0001
     assert proxied._hidden_params["response_cost"] == pytest.approx(direct._hidden_params["response_cost"])
 
+
+_LONG_PROMPT_TOKENS: Final = 250_000
+
+
+def _long_prompt_answer() -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        model="acme-long-context",
+        usage=Usage(prompt_tokens=_LONG_PROMPT_TOKENS, completion_tokens=10, total_tokens=_LONG_PROMPT_TOKENS + 10),
+    )
+
+
+@pytest.mark.parametrize("through_router", [False, True], ids=["direct", "router"])
+def test_a_flat_per_call_price_bills_a_long_prompt_at_that_price(
+    monkeypatch: pytest.MonkeyPatch, through_router: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "acme-long-context",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "input_cost_per_token_above_200k_tokens": 3e-06,
+            "output_cost_per_token_above_200k_tokens": 4e-06,
+        },
+    )
+    prices: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    response: Final = (
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "long",
+                    "litellm_params": {
+                        "model": "openai/acme-long-context",
+                        "api_key": "fake-key",
+                        "input_cost_per_token": 0.0005,
+                        "output_cost_per_token": 0.0006,
+                    },
+                }
+            ]
+        ).completion(model="long", messages=messages, mock_response=_long_prompt_answer(), **prices)
+        if through_router
+        else litellm.completion(
+            model="openai/acme-long-context",
+            messages=messages,
+            api_key="fake-key",
+            mock_response=_long_prompt_answer(),
+            **prices,
+        )
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(_LONG_PROMPT_TOKENS * 0.001 + 10 * 0.002)
+
 class _PreCallParamsRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()

@@ -88,8 +88,9 @@ from litellm.types.decisions import (
     UnsupportedDecisionsRequest,
 )
 from litellm.types.llms.openai import ChatCompletionUserMessage
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.router import GenericLiteLLMParams, validate_litellm_params_strictly
 from litellm.types.utils import (
+    CustomPricingLiteLLMParams,
     LlmProviders,
     ModelInfo,
     ProviderSpecificHeader,
@@ -1141,24 +1142,25 @@ def prepare_call(
             model=model,
             llm_provider=provider,
         )
+    priced_kwargs: Final = _with_valid_prices(kwargs, model, provider)
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     served_location: Final = provider_config.served_location(canonical_model, kwargs)
     if isinstance(logging_obj, LiteLLMLoggingObj):
-        per_call_pricing: Final = _per_call_pricing(canonical_model, model, provider, kwargs)
+        per_call_pricing: Final = per_call_model_info(canonical_model, provider, priced_kwargs, "decisions")
         logging_obj.update_from_kwargs(
-            kwargs=dict(kwargs),
+            kwargs=dict(priced_kwargs),
             model=canonical_model,
             litellm_params={
                 "litellm_call_id": kwargs.get("litellm_call_id"),
                 "api_base": provider_config.get_complete_url(resolved_api_base, canonical_model),
                 "input_cost_per_query": (
-                    kwargs.get("input_cost_per_query") if _bills_per_query(provider, per_call_pricing) else None
+                    priced_kwargs.get("input_cost_per_query") if _bills_per_query(provider, per_call_pricing) else None
                 ),
                 **({"vertex_location": served_location} if served_location is not None else {}),
             },
             custom_llm_provider=provider,
         )
-        logging_obj.set_per_call_pricing(per_call_pricing, request_set_prices(kwargs))
+        logging_obj.set_per_call_pricing(per_call_pricing, request_set_prices(priced_kwargs))
     return DecisionsCall(
         model=canonical_model,
         requested_model=model,
@@ -1171,22 +1173,29 @@ def prepare_call(
         logging_obj=logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None,
         headers=headers,
         timeout=timeout,
-        litellm_params=kwargs,
+        litellm_params=priced_kwargs,
         caller_questions=caller_ir_request.questions,
     )
 
 
-def _per_call_pricing(
-    canonical_model: str, requested_model: str, provider: str, kwargs: Mapping[str, object]
-) -> ModelInfo | None:
+def _with_valid_prices(kwargs: Mapping[str, object], model: str, provider: str) -> Mapping[str, object]:
+    prices: Final = {
+        field: kwargs[field] for field in CustomPricingLiteLLMParams.model_fields if kwargs.get(field) is not None
+    }
     try:
-        return per_call_model_info(canonical_model, provider, kwargs, "decisions")
+        validate_litellm_params_strictly(GenericLiteLLMParams, prices)
     except ValidationError as error:
+        invalid: Final = tuple(detail for detail in error.errors() if detail["loc"])
+        invalid_keys: Final = frozenset(str(detail["loc"][0]) for detail in invalid)
+        if _drops_params(kwargs):
+            return {key: value for key, value in kwargs.items() if key not in invalid_keys}
         raise litellm.BadRequestError(
-            message=f"Invalid Decisions request: {error}",
-            model=requested_model,
+            message="; ".join(f"{detail['loc'][0]}: {detail['msg']}" for detail in invalid),
+            model=model,
             llm_provider=provider,
+            body={"param": ", ".join(sorted(invalid_keys))},
         ) from error
+    return kwargs
 
 
 def _bills_per_query(provider: str, per_call_pricing: ModelInfo | None) -> bool:
