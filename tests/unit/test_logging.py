@@ -182,6 +182,24 @@ def test_json_formatter_includes_extra_attributes():
     assert obj["authorization"] == "Bearer sk-***"
 
 
+def test_json_formatter_keeps_the_stack_of_a_record_logged_with_stack_info():
+    """A record logged with ``stack_info=True`` and no exception keeps its stack in the JSON output, so an error
+    that points at its caller stays diagnosable in JSON logs
+    """
+    record: Final = logging.LogRecord(
+        name="LiteLLM",
+        level=logging.ERROR,
+        pathname="",
+        lineno=0,
+        msg="refused a logging callback",
+        args=(),
+        exc_info=None,
+        sinfo='Stack (most recent call last):\n  File "caller.py", line 7, in queue_the_callback',
+    )
+    obj: Final = json.loads(JsonFormatter().format(record))
+    assert "queue_the_callback" in obj.get("stacktrace", "")
+
+
 def test_json_formatter_plain_message_unchanged():
     """
     Test that non-JSON messages are passed through as-is in the message field.

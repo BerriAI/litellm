@@ -914,6 +914,8 @@ class JsonFormatter(Formatter):
 
         if record.exc_info:
             json_record["stacktrace"] = record.exc_text or self.formatException(record.exc_info)
+        elif record.stack_info:
+            json_record["stacktrace"] = record.stack_info
 
         return safe_dumps(
             json_record if _is_redacted(record) or not _ENABLE_SECRET_REDACTION else _redact_json_record(json_record)
