@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
@@ -33,6 +34,7 @@ from litellm.proxy.pass_through_endpoints.success_handler import (
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy._types import SpendLogsPayload
+from litellm.rust_bridge.host import callbacks_legacy_python
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.utils import ClaudeSubscriptionUsage
 
@@ -390,6 +392,116 @@ async def test_failed_anthropic_stream_records_partial_usage_off_the_event_loop(
     partial_usage = logging_obj.record_partial_usage_for_failure.call_args.kwargs["usage"]
     assert partial_usage.completion_tokens > 100_000
     assert_loop_stayed_free(took, lags)
+
+
+class _RecordedOutcomes(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.outcomes: tuple[tuple[str, str], ...] = ()
+        self.proxy_failures: tuple[Exception, ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.outcomes = (*self.outcomes, ("success", kwargs["litellm_call_id"]))
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.outcomes = (*self.outcomes, ("failure", kwargs["litellm_call_id"]))
+
+    async def report_to_proxy(self, _: LiteLLMLoggingObj, failure: Exception) -> None:
+        self.proxy_failures = (*self.proxy_failures, failure)
+
+
+async def _drain_through_chunk_processor(logging_obj: LiteLLMLoggingObj, chunks: list[bytes], model: str) -> None:
+    async for _ in PassThroughStreamingHandler.chunk_processor(
+        response=httpx.Response(
+            200,
+            stream=_UpstreamStream(chunks),
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+        ),
+        request_body={"model": model, "stream": True},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="/v1/messages",
+    ):
+        pass
+
+
+async def _finish_through_rust_bridge(logging_obj: LiteLLMLoggingObj, chunks: list[bytes], model: str) -> None:
+    now: Final = datetime.now()
+    callbacks_legacy_python.stream_success(
+        logging_obj,
+        "/v1/messages",
+        EndpointType.ANTHROPIC.value,
+        {"model": model, "stream": True},
+        chunks,
+        now,
+        now,
+        now,
+        False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_stream", (_drain_through_chunk_processor, _finish_through_rust_bridge))
+@pytest.mark.parametrize(("sends_error", "sends_message_stop"), ((True, False), (True, True), (False, False)))
+@pytest.mark.parametrize("line_ending", (b"\n", b"\r\n"))
+async def test_a_cleanly_closed_anthropic_stream_is_a_failure_only_when_it_ends_on_an_error_event(
+    finish_stream: Callable[[LiteLLMLoggingObj, list[bytes], str], Awaitable[None]],
+    sends_error: bool,
+    sends_message_stop: bool,
+    line_ending: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "claude-sonnet-4-5-20250929"
+    recorder: Final = _RecordedOutcomes()
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [recorder])
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="error-event-call",
+        function_id="error-event-call",
+    )
+    logging_obj.update_environment_variables(
+        model=model, user=None, optional_params={}, litellm_params={}, custom_llm_provider="anthropic"
+    )
+    ends_on_error_event: Final = sends_error and not sends_message_stop
+    logging_obj.on_detached_stream_failure = recorder.report_to_proxy
+    error_frame: Final = (
+        b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
+    )
+    usage_frame: Final = (
+        b'event: message_delta\ndata: {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 500}}\n\n'
+    )
+    events: Final = b"".join(
+        (
+            *_interrupted_anthropic_stream(model, "partial answer"),
+            usage_frame,
+            error_frame if sends_error else b"",
+            b'event: message_stop\ndata: {"type": "message_stop"}\n\n' if sends_message_stop else b"",
+        )
+    )
+    stream: Final = events.replace(b"\n", line_ending)
+    chunks: Final = [stream[i : i + 40] for i in range(0, len(stream), 40)]
+
+    await finish_stream(logging_obj, chunks, model)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert recorder.outcomes == (("failure" if ends_on_error_event else "success", "error-event-call"),)
+    assert ["Overloaded" in str(failure) for failure in recorder.proxy_failures] == ([True] if ends_on_error_event else [])
+    logged_usage: Final = get_logging_payload(
+        kwargs=logging_obj.model_call_details,
+        response_obj=logging_obj.model_call_details.get("async_complete_streaming_response"),
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+    assert logged_usage["prompt_tokens"] == 29
+    assert logged_usage["completion_tokens"] == 500
+    assert logged_usage["spend"] > 0
 
 
 @pytest.mark.asyncio
