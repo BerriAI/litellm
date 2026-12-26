@@ -41,7 +41,6 @@ from litellm.litellm_core_utils.core_helpers import (
     filter_exceptions_from_params,
     filter_internal_params,
     map_finish_reason,
-    safe_deep_copy,
 )
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2728,7 +2727,7 @@ class AmazonConverseConfig(BaseConfig):
         # Filter out exception objects before deepcopy to prevent deepcopy failures
         # Exceptions should not be stored in optional_params (this is a defensive fix)
         cleaned_params: Final = _JSON_VALUE.validate_python(_params_without_exceptions(optional_params))
-        inference_params = safe_deep_copy(cleaned_params)
+        inference_params = cleaned_params
         supported_converse_params: Final = list(AmazonConverseConfig.__annotations__.keys()) + ["top_k"]
         supported_tool_call_params: Final = ["tools", "tool_choice"]
         supported_config_params: Final = list(self.get_config_blocks().keys())
