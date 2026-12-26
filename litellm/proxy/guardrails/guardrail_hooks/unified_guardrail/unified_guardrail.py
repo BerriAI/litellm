@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_chec
 import anyio
 from fastapi import HTTPException
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
@@ -274,12 +275,22 @@ def _get_a2a_request_id(responses_so_far: Sequence[object], request_data: Mappin
     return request_id if isinstance(request_id, (str, int)) else None
 
 
+class A2AJsonRpcError(TypedDict):
+    code: ReadOnly[int]
+    message: ReadOnly[str]
+    data: ReadOnly[Mapping[str, object]]
+
+
 def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) -> Mapping[str, object]:
     """Build the in-stream JSON-RPC error object for a mid-stream A2A failure.
 
     Returned as an object, not a serialized string: the A2A endpoint owns wire
     framing and serializes whatever the stream yields.
     """
+    return {"jsonrpc": "2.0", "id": request_id, "error": a2a_jsonrpc_error(exc, exc.status_code)}
+
+
+def a2a_jsonrpc_error(exc: HTTPException, status_code: int) -> A2AJsonRpcError:
     from litellm.proxy.common_request_processing import serialize_http_exception_detail
 
     detail: Final = _plain_error_detail(exc.detail)
@@ -290,13 +301,9 @@ def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) ->
         else serialize_http_exception_detail(exc.detail if detail is None else detail)[0]
     )
     return {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "error": {
-            "code": -32000 if exc.status_code < 500 else -32603,
-            "message": message,
-            "data": _a2a_jsonrpc_error_data(detail, message),
-        },
+        "code": -32000 if status_code < 500 else -32603,
+        "message": message,
+        "data": _a2a_jsonrpc_error_data(detail, message),
     }
 
 
@@ -313,7 +320,9 @@ def _dict_or_jsonable(value: object) -> object:
 def _a2a_jsonrpc_error_data(detail: Mapping[str, object] | None, message: str) -> Mapping[str, object]:
     if detail is None:
         return {}
-    top_level: Final = {key: value for key, value in detail.items() if key not in ("error", "message")}
+    top_level: Final = {
+        key: value for key, value in detail.items() if key != "error" and (key, value) != ("message", message)
+    }
     error: Final = detail.get("error")
     nested_error: Final = as_str_mapping(error)
     if nested_error is None:
