@@ -24,6 +24,7 @@ from litellm.types.utils import GenericGuardrailAPIInputs
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.llms.openai import ChatCompletionToolParam
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.guardrails.guardrail_hooks.mcp_end_user_permission import (
         MCPEndUserPermissionGuardrailConfigModel,
     )
@@ -91,19 +92,16 @@ class MCPEndUserPermissionGuardrail(CustomGuardrail):
 
         for tool in tools:
             tool_name = self._get_tool_name_from_definition(tool)
-            server_name = self._extract_mcp_server_name(tool_name) if tool_name else None
+            server = self._get_mcp_server_for_tool(tool_name) if tool_name else None
 
-            if server_name is None:
-                # Not an MCP tool (no prefix) or unrecognised format → keep
-                filtered_tools.append(tool)
-            elif server_name in allowed_mcp_servers:
+            if server is None or server.server_id in allowed_mcp_servers:
                 filtered_tools.append(tool)
             else:
                 removed_tools.append(tool_name)
                 verbose_proxy_logger.warning(
                     "MCP guardrail: removing tool '%s' (server: '%s') — not in end user's allowed servers",
                     tool_name,
-                    server_name,
+                    server.name,
                 )
 
         if removed_tools:
@@ -181,7 +179,7 @@ class MCPEndUserPermissionGuardrail(CustomGuardrail):
         """
         Returns:
             None  — no restrictions configured, allow all MCP servers
-            list  — restrict to exactly these server names
+            list  — restrict to exactly these server ids
         """
         if object_permission is None:
             return None
@@ -195,10 +193,11 @@ class MCPEndUserPermissionGuardrail(CustomGuardrail):
         from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
             MCPRequestHandler,
         )
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
         access_group_servers: Final = await MCPRequestHandler.get_mcp_servers_from_access_groups(mcp_access_groups)
 
-        return list(set(direct_mcp_servers + access_group_servers))
+        return global_mcp_server_manager.expand_permission_list(direct_mcp_servers + access_group_servers)
 
     # ------------------------------------------------------------------
     # Config model — exposes this guardrail in the UI
@@ -223,14 +222,20 @@ class MCPEndUserPermissionGuardrail(CustomGuardrail):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _extract_mcp_server_name(tool_name: str) -> str | None:
+    def _get_mcp_server_for_tool(tool_name: str) -> "MCPServer | None":
         """
-        Split "github-create_issue" → "github".
-        Returns None if the tool name has no '-' prefix (not an MCP tool).
+        Return the registered server a tool name belongs to, or None for a client function.
+
+        An unprefixed name is looked up only when it contains the separator, so a client
+        function such as "search" is kept even if some MCP server has a tool with that name.
         """
-        if not tool_name or "-" not in tool_name:
-            return None
-        return tool_name.split("-", 1)[0]
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+        from litellm.proxy.mcp_server.utils import MCP_TOOL_PREFIX_SEPARATOR
+
+        owner: Final = global_mcp_server_manager.server_owning_tool_name_prefix(tool_name)
+        if owner is not None or MCP_TOOL_PREFIX_SEPARATOR not in tool_name:
+            return owner
+        return global_mcp_server_manager.get_mcp_server_from_tool_name(tool_name)
 
     @staticmethod
     def _get_tool_name_from_definition(tool: object) -> str | None:

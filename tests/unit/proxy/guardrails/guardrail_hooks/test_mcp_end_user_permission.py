@@ -8,10 +8,13 @@ import pytest
 
 
 from litellm.exceptions import GuardrailRaisedException
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable
 from litellm.proxy.guardrails.guardrail_hooks.mcp_end_user_permission import (
     MCPEndUserPermissionGuardrail,
 )
+from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
@@ -21,22 +24,76 @@ from litellm.types.utils import (
 )
 
 
+UUID_SERVER_ID = "3f0c9a52-6a1d-4c3e-9b57-0d2f6f1c8e11"
+
+
+@pytest.fixture(autouse=True)
+def registered_servers():
+    servers = {
+        **{
+            f"id-{name}": MCPServer(server_id=f"id-{name}", name=name, server_name=name, transport="http")
+            for name in ("github", "slack", "jira")
+        },
+        UUID_SERVER_ID: MCPServer(server_id=UUID_SERVER_ID, name=UUID_SERVER_ID, transport="http"),
+    }
+    with patch.object(global_mcp_server_manager, "get_registry", return_value=servers):
+        yield
+
+
+async def _surviving_tools(tool_names, **permission):
+    end_user = MagicMock(object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="perm-1", **permission))
+    with patch.object(MCPEndUserPermissionGuardrail, "_fetch_end_user_object", return_value=end_user):
+        result = await MCPEndUserPermissionGuardrail().apply_guardrail(
+            inputs={"tools": [{"type": "function", "function": {"name": name}} for name in tool_names]},
+            request_data={"user_api_key_end_user_id": "end-user-123"},
+            input_type="request",
+        )
+    return [tool["function"]["name"] for tool in result["tools"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["id-github", "github"])
+async def test_server_granted_by_id_or_name_keeps_only_its_tools(entry):
+    survivors = await _surviving_tools(["github-create_issue", "slack-send_message"], mcp_servers=[entry])
+    assert survivors == ["github-create_issue"]
+
+
+@pytest.mark.asyncio
+async def test_server_granted_through_access_group_keeps_only_its_tools():
+    with patch.object(MCPRequestHandler, "get_mcp_servers_from_access_groups", AsyncMock(return_value=["id-github"])):
+        survivors = await _surviving_tools(["github-create_issue", "slack-send_message"], mcp_access_groups=["support"])
+    assert survivors == ["github-create_issue"]
+
+
+@pytest.mark.asyncio
+async def test_client_function_with_hyphen_is_not_treated_as_an_mcp_tool():
+    survivors = await _surviving_tools(["get-weather", "slack-send_message"], mcp_servers=["id-github"])
+    assert survivors == ["get-weather"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("granted, kept", [(UUID_SERVER_ID, True), ("id-github", False)])
+async def test_server_whose_prefix_contains_the_separator(granted, kept):
+    tool_name = f"{UUID_SERVER_ID}-search_docs"
+    assert await _surviving_tools([tool_name], mcp_servers=[granted]) == ([tool_name] if kept else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("granted, kept", [("id-slack", True), ("id-github", False)])
+async def test_unprefixed_mcp_tool_with_hyphen_follows_its_server(granted, kept):
+    routes = {"close-account": "slack", "search": "slack"}
+    with patch.dict(global_mcp_server_manager.tool_name_to_mcp_server_name_mapping, routes):
+        survivors = await _surviving_tools(["close-account", "search"], mcp_servers=[granted])
+    assert survivors == (["close-account", "search"] if kept else ["search"])
+
+
+@pytest.mark.asyncio
+async def test_grant_that_matches_no_server_still_removes_mcp_tools():
+    assert await _surviving_tools(["github-create_issue", "search"], mcp_servers=["deleted-server"]) == ["search"]
+
+
 class TestMCPEndUserPermissionGuardrail:
     """Test the MCP End User Permission Guardrail"""
-
-    def test_extract_mcp_server_name(self):
-        """Test extracting MCP server name from tool name"""
-        guardrail = MCPEndUserPermissionGuardrail()
-
-        # Test valid MCP tool names
-        assert guardrail._extract_mcp_server_name("github-create_issue") == "github"
-        assert guardrail._extract_mcp_server_name("slack-send_message") == "slack"
-        assert guardrail._extract_mcp_server_name("jira-create-ticket") == "jira"
-
-        # Test invalid/non-MCP tool names
-        assert guardrail._extract_mcp_server_name("search") is None
-        assert guardrail._extract_mcp_server_name("") is None
-        assert guardrail._extract_mcp_server_name(None) is None
 
     @pytest.mark.asyncio
     async def test_apply_guardrail_no_end_user(self):
@@ -268,7 +325,6 @@ class TestMCPEndUserPermissionGuardrail:
 
             # Should keep all non-MCP tools even with MCP restrictions
             assert len(result.get("tools", [])) == 2
-
 
     @pytest.mark.asyncio
     async def test_apply_guardrail_with_mixed_tools(self):
