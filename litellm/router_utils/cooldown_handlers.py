@@ -1037,7 +1037,7 @@ def _blamed(blamed_for: _AnyFailure | _OnlyStatuses | _OnlyStatusesOrUnsendable,
 
 
 def _is_sendable_header_value(value: object) -> bool:
-    return not isinstance(value, str) or (value.isascii() and value.isprintable())
+    return not isinstance(value, str) or (value.isascii() and value.isprintable() and value == value.strip())
 
 
 def _configured_value(sources: tuple[Mapping[str, object], ...], field: _CallerField) -> object:

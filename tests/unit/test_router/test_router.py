@@ -16819,16 +16819,28 @@ async def test_router_failure_a_caller_field_cannot_cause_cools_down_the_shared_
     assert await _shared_deployments_cooled_after(router, failure, caller_fields) is True
 
 
+def _shared_azure_chat(router: Router, azure_ad_token: str) -> Awaitable[object]:
+    return router.acompletion(
+        model="shared-model", messages=[{"role": "user", "content": "hi"}], azure_ad_token=azure_ad_token
+    )
+
+
+def _shared_azure_responses(router: Router, azure_ad_token: str) -> Awaitable[object]:
+    return router.aresponses(model="shared-model", input="hi", azure_ad_token=azure_ad_token)
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.parametrize(
-    ("caller_token", "cooled"),
+    ("call", "caller_token", "cooled"),
     [
-        pytest.param("caller-t\u00f6ken", False, id="token_that_cannot_be_a_header"),
-        pytest.param("caller-token", True, id="token_azure_answered_with_a_500"),
+        pytest.param(_shared_azure_chat, "caller-t\u00f6ken", False, id="chat_token_with_a_non_ascii_character"),
+        pytest.param(_shared_azure_responses, "caller-token ", False, id="responses_token_ending_in_a_space"),
+        pytest.param(_shared_azure_chat, "caller-token", True, id="chat_token_azure_answered_with_a_500"),
+        pytest.param(_shared_azure_responses, "caller-token", True, id="responses_token_azure_answered_with_a_500"),
     ],
 )
 async def test_router_azure_500_cools_down_the_shared_deployment_only_when_the_caller_token_could_be_sent(
-    caller_token: str, cooled: bool, monkeypatch: pytest.MonkeyPatch
+    call: Callable[[Router, str], Awaitable[object]], caller_token: str, cooled: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     router: Final = Router(
@@ -16853,9 +16865,7 @@ async def test_router_azure_500_cools_down_the_shared_deployment_only_when_the_c
             return_value=httpx.Response(500, json={"error": {"message": "The server had an error."}})
         )
         with pytest.raises(litellm.APIError):
-            await router.acompletion(
-                model="shared-model", messages=[{"role": "user", "content": "hi"}], azure_ad_token=caller_token
-            )
+            await call(router, caller_token)
 
     assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled
 
