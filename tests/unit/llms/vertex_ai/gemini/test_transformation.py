@@ -1,14 +1,16 @@
+import asyncio
 import gzip
 import itertools
 import json
 import logging
+import queue
 import traceback
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import Final, Literal, cast
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import httpx
 import pytest
@@ -17,9 +19,11 @@ import respx
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
+from litellm.llms.vertex_ai.context_caching.known_cached_contents import known_cached_contents
 from litellm.llms.vertex_ai.gemini import transformation
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     VertexGeminiConfig,
@@ -1942,3 +1946,474 @@ def test_gemini_conversion_rejects_speech_metadata_on_an_assistant_message_unles
         messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai", litellm_params={"drop_params": True}
     )
     assert dropped[1] == {"role": "model", "parts": [{"text": TTS_TEXT}]}
+
+
+_BREAKPOINT_MODEL: Final = "gemini/gemini-2.5-flash"
+
+
+_BREAKPOINT_CACHE_NAME: Final = "cachedContents/prompt-cache-breakpoint"
+
+
+_REFERENCE_DOCUMENT: Final = "Section watch: the watchlist feature tracks companies. " * 600
+
+
+_CREATED_CACHE: Final = {
+    "name": _BREAKPOINT_CACHE_NAME,
+    "model": "models/gemini-2.5-flash",
+    "expireTime": "2099-01-01T00:00:00Z",
+}
+
+
+_GENERATED: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "Section watch"}]}, "finishReason": "STOP"}],
+    "usageMetadata": {"promptTokenCount": 4000, "candidatesTokenCount": 2, "totalTokenCount": 4002},
+}
+
+
+_MALFORMED_BREAKPOINTS: Final = (
+    {"mode": "implicit"},
+    {"mode": "explicit", "ttl": "1h"},
+    {"ttl": "30m"},
+    {},
+    "explicit",
+)
+
+
+@pytest.fixture
+def forget_known_cached_contents() -> Iterator[None]:
+    known_cached_contents.clear()
+    yield
+    known_cached_contents.clear()
+
+
+def _url(args: tuple[object, ...], kwargs: Mapping[str, object]) -> str:
+    return str(kwargs.get("url", args[0] if args else ""))
+
+
+def _listed_caches(*args: object, **kwargs: object) -> httpx.Response:
+    return httpx.Response(200, json={"cachedContents": []}, request=httpx.Request("GET", _url(args, kwargs)))
+
+
+def _gemini_answer(*args: object, **kwargs: object) -> httpx.Response:
+    url: Final = _url(args, kwargs)
+    payload: Final = _CREATED_CACHE if "cachedContents" in url else _GENERATED
+    return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
+
+
+def _fake_gemini(spec: type[HTTPHandler] | type[AsyncHTTPHandler]) -> MagicMock:
+    client: Final = MagicMock(spec=spec)
+    client.get.side_effect = _listed_caches
+    client.post.side_effect = _gemini_answer
+    return client
+
+
+def _reference_messages(**marks: object) -> list[dict[str, object]]:
+    return [
+        {"role": "system", "content": [{"type": "text", "text": _REFERENCE_DOCUMENT, **marks}]},
+        {"role": "user", "content": "Which section mentions watchlists? One line."},
+    ]
+
+
+async def _complete_with(
+    client: MagicMock, sync_mode: bool, messages: list[dict[str, object]], **params: object
+) -> None:
+    request: Final = {
+        "model": _BREAKPOINT_MODEL,
+        "messages": messages,
+        "api_key": "fake-key",
+        "client": client,
+        **params,
+    }
+    if sync_mode:
+        litellm.completion(**request)
+    else:
+        await litellm.acompletion(**request)
+
+
+async def _sent_bodies(
+    sync_mode: bool, messages: list[dict[str, object]], **params: object
+) -> dict[str, dict[str, object]]:
+    client: Final = _fake_gemini(HTTPHandler if sync_mode else AsyncHTTPHandler)
+    await _complete_with(client, sync_mode, messages, **params)
+    return {
+        "cache" if "cachedContents" in _url(call.args, call.kwargs) else "generate": (
+            call.kwargs["json"] if "json" in call.kwargs else json.loads(call.kwargs["data"])
+        )
+        for call in client.post.call_args_list
+    }
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    "breakpoint_ttl, gemini_ttl",
+    [({}, "1800s"), ({"ttl": "30m"}, "1800s"), ({"ttl": "12h"}, "43200s")],
+)
+@pytest.mark.asyncio
+async def test_a_prompt_cache_breakpoint_part_is_moved_into_a_gemini_cache_for_the_marker_ttl(
+    sync_mode: bool, breakpoint_ttl: dict[str, str], gemini_ttl: str
+) -> None:
+    sent: Final = await _sent_bodies(
+        sync_mode, _reference_messages(prompt_cache_breakpoint={"mode": "explicit", **breakpoint_ttl})
+    )
+
+    assert sent["cache"]["ttl"] == gemini_ttl
+    assert _REFERENCE_DOCUMENT in json.dumps(sent["cache"])
+    assert sent["generate"]["cachedContent"] == _BREAKPOINT_CACHE_NAME
+    assert _REFERENCE_DOCUMENT not in json.dumps(sent["generate"])
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_prompt_cache_breakpoint_part_creates_the_same_cache_as_the_equivalent_cache_control(
+    sync_mode: bool,
+) -> None:
+    marked: Final = await _sent_bodies(
+        sync_mode, _reference_messages(prompt_cache_breakpoint={"mode": "explicit", "ttl": "12h"})
+    )
+    known_cached_contents.clear()
+    controlled: Final = await _sent_bodies(
+        sync_mode, _reference_messages(cache_control={"type": "ephemeral", "ttl": "12h"})
+    )
+
+    assert marked == controlled
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.asyncio
+async def test_cache_control_on_a_prompt_cache_breakpoint_part_keeps_its_own_ttl() -> None:
+    sent: Final = await _sent_bodies(
+        True,
+        _reference_messages(
+            cache_control={"type": "ephemeral", "ttl": "1h"},
+            prompt_cache_breakpoint={"mode": "explicit", "ttl": "12h"},
+        ),
+    )
+
+    assert sent["cache"]["ttl"] == "3600s"
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("marker", _MALFORMED_BREAKPOINTS)
+@pytest.mark.asyncio
+async def test_a_malformed_prompt_cache_breakpoint_is_a_400_before_anything_reaches_gemini(
+    sync_mode: bool, marker: object
+) -> None:
+    client: Final = _fake_gemini(HTTPHandler if sync_mode else AsyncHTTPHandler)
+
+    with pytest.raises(litellm.UnsupportedParamsError) as error:
+        await _complete_with(client, sync_mode, _reference_messages(prompt_cache_breakpoint=marker))
+
+    assert error.value.status_code == 400
+    assert "prompt_cache_breakpoint" in str(error.value)
+    client.get.assert_not_called()
+    client.post.assert_not_called()
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("marker", _MALFORMED_BREAKPOINTS)
+@pytest.mark.asyncio
+async def test_drop_params_sends_a_malformed_prompt_cache_breakpoint_part_uncached(
+    sync_mode: bool, marker: object
+) -> None:
+    sent: Final = await _sent_bodies(sync_mode, _reference_messages(prompt_cache_breakpoint=marker), drop_params=True)
+
+    assert list(sent) == ["generate"]
+    assert "cachedContent" not in sent["generate"]
+    assert _REFERENCE_DOCUMENT in json.dumps(sent["generate"])
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_global_drop_params_sends_a_malformed_prompt_cache_breakpoint_part_uncached(
+    sync_mode: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    sent: Final = await _sent_bodies(sync_mode, _reference_messages(prompt_cache_breakpoint={"mode": "implicit"}))
+
+    assert list(sent) == ["generate"]
+    assert "cachedContent" not in sent["generate"]
+    assert _REFERENCE_DOCUMENT in json.dumps(sent["generate"])
+
+
+_CACHE_MARKS: Final = (
+    {"prompt_cache_breakpoint": {"mode": "explicit"}},
+    {"cache_control": {"type": "ephemeral"}},
+)
+
+
+def _sent_texts(body: Mapping[str, object]) -> tuple[str, ...]:
+    contents: Final = body.get("contents", ())
+    return tuple(part["text"] for part in chain.from_iterable(content["parts"] for content in contents))
+
+
+def _conversation_marked_on_a_later_turn(**marks: object) -> list[dict[str, object]]:
+    return [
+        {"role": "system", "content": _REFERENCE_DOCUMENT},
+        {"role": "user", "content": "My favourite colour is blue."},
+        {"role": "assistant", "content": "OK"},
+        {"role": "user", "content": [{"type": "text", "text": "Actually, it is red.", **marks}]},
+        {"role": "assistant", "content": "Noted"},
+        {"role": "user", "content": "What is my favourite colour?"},
+    ]
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("marks", _CACHE_MARKS)
+@pytest.mark.asyncio
+async def test_a_mark_on_a_later_turn_caches_the_turns_before_it_and_keeps_the_conversation_order(
+    sync_mode: bool, marks: dict[str, object]
+) -> None:
+    sent: Final = await _sent_bodies(sync_mode, _conversation_marked_on_a_later_turn(**marks))
+
+    assert _sent_texts(sent["cache"]) + _sent_texts(sent["generate"]) == (
+        "My favourite colour is blue.",
+        "OK",
+        "Actually, it is red.",
+        "Noted",
+        "What is my favourite colour?",
+    )
+    assert sent["generate"]["cachedContent"] == _BREAKPOINT_CACHE_NAME
+
+
+class _LoggedInputRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.async_inputs: Final[asyncio.Queue[object]] = asyncio.Queue()
+        self.sync_inputs: Final[queue.Queue[object]] = queue.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        await self.async_inputs.put(kwargs["input"])
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.sync_inputs.put(kwargs["input"])
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("marks", [{}, *_CACHE_MARKS])
+@pytest.mark.asyncio
+async def test_success_callbacks_log_the_system_message_gemini_was_sent(
+    sync_mode: bool, marks: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _LoggedInputRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    messages: Final = _reference_messages(**marks)
+
+    await _complete_with(_fake_gemini(HTTPHandler if sync_mode else AsyncHTTPHandler), sync_mode, messages)
+    logged: Final = (
+        recorder.sync_inputs.get(timeout=5)
+        if sync_mode
+        else await asyncio.wait_for(recorder.async_inputs.get(), timeout=5)
+    )
+
+    assert logged == messages
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_the_cache_lives_as_long_as_the_longest_marked_ttl(sync_mode: bool) -> None:
+    sent: Final = await _sent_bodies(
+        sync_mode,
+        [
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": _REFERENCE_DOCUMENT, "prompt_cache_breakpoint": {"mode": "explicit"}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Answer from the document above.",
+                        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"},
+                    },
+                    {"type": "text", "text": "Which section mentions watchlists?"},
+                ],
+            },
+        ],
+    )
+
+    assert sent["cache"]["ttl"] == "43200s"
+
+
+_PDF_BASE64: Final = "JVBERi0xLjQKJSBsaXRlbGxtIGNhY2hlIHRlc3QK"
+
+
+_PNG_BASE64: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+
+_MEDIA_PARTS: Final = (
+    ({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_PNG_BASE64}"}}, _PNG_BASE64),
+    ({"type": "file", "file": {"file_data": f"data:application/pdf;base64,{_PDF_BASE64}"}}, _PDF_BASE64),
+)
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("marks", _CACHE_MARKS)
+@pytest.mark.parametrize("media_part, media_base64", _MEDIA_PARTS)
+@pytest.mark.asyncio
+async def test_a_mark_on_an_image_or_file_part_caches_the_turn_that_carries_it(
+    sync_mode: bool, marks: dict[str, object], media_part: dict[str, object], media_base64: str
+) -> None:
+    question: Final = "Which section mentions watchlists?"
+    sent: Final = await _sent_bodies(
+        sync_mode,
+        [
+            {"role": "user", "content": [{"type": "text", "text": _REFERENCE_DOCUMENT}, {**media_part, **marks}]},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": question},
+        ],
+    )
+
+    assert media_base64 in json.dumps(sent["cache"])
+    assert media_base64 not in json.dumps(sent["generate"])
+    assert sent["generate"]["cachedContent"] == _BREAKPOINT_CACHE_NAME
+    assert _sent_texts(sent["generate"]) == ("OK", question)
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("marks", _CACHE_MARKS)
+@pytest.mark.asyncio
+async def test_an_async_call_downloads_a_remote_image_for_the_cache_without_blocking_the_event_loop(
+    async_only_image_fetch: AsyncOnlyImageFetch, marks: dict[str, object]
+) -> None:
+    image_url: Final = f"http://img.example/{uuid.uuid4()}.png"
+    sent: Final = await _sent_bodies(
+        False,
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                    {"type": "text", "text": _REFERENCE_DOCUMENT, **marks},
+                    {"type": "text", "text": "What colour is the image?"},
+                ],
+            }
+        ],
+    )
+
+    assert async_only_image_fetch.fetched == [image_url]
+    assert async_only_image_fetch.base64_png in json.dumps(sent["cache"])
+    assert sent["generate"]["cachedContent"] == _BREAKPOINT_CACHE_NAME
+
+
+def _conversation_with_a_marked_tool_result(**marks: object) -> list[dict[str, object]]:
+    return [
+        {"role": "system", "content": _REFERENCE_DOCUMENT},
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "weather", "arguments": '{"city": "Paris"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "Sunny", **marks}]},
+    ]
+
+
+def _conversation_marked_on_the_newest_turn(**marks: object) -> list[dict[str, object]]:
+    return [
+        {"role": "system", "content": _REFERENCE_DOCUMENT},
+        {"role": "user", "content": "My favourite colour is blue."},
+        {"role": "assistant", "content": "OK"},
+        {"role": "user", "content": [{"type": "text", "text": "What is my favourite colour?", **marks}]},
+    ]
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    "conversation", [_conversation_marked_on_the_newest_turn, _conversation_with_a_marked_tool_result]
+)
+@pytest.mark.asyncio
+async def test_a_prompt_cache_breakpoint_sends_the_same_requests_as_the_equivalent_cache_control(
+    sync_mode: bool, conversation: Callable[..., list[dict[str, object]]]
+) -> None:
+    marked: Final = await _sent_bodies(sync_mode, conversation(prompt_cache_breakpoint={"mode": "explicit"}))
+    known_cached_contents.clear()
+    controlled: Final = await _sent_bodies(sync_mode, conversation(cache_control={"type": "ephemeral", "ttl": "30m"}))
+
+    assert "cache" in controlled
+    assert marked == controlled
+
+
+_MODEL_WITHOUT_PROMPT_CACHING: Final = "gemini/gemma-without-prompt-caching"
+
+
+@pytest.fixture
+def mapped_model_without_prompt_caching(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _MODEL_WITHOUT_PROMPT_CACHING,
+        {
+            "litellm_provider": "gemini",
+            "mode": "chat",
+            "max_input_tokens": 131072,
+            "max_output_tokens": 8192,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        },
+    )
+    litellm.get_model_info.cache_clear()
+    yield
+    litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents", "mapped_model_without_prompt_caching")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    "model, model_info, cached",
+    [
+        (_MODEL_WITHOUT_PROMPT_CACHING, None, False),
+        (_MODEL_WITHOUT_PROMPT_CACHING, {"supports_prompt_caching": True}, True),
+        (_BREAKPOINT_MODEL, {"supports_prompt_caching": False}, False),
+        ("gemini/gemini-newer-than-the-cost-map", None, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_marker_makes_a_cache_only_when_the_model_supports_prompt_caching(
+    sync_mode: bool, model: str, model_info: dict[str, bool] | None, cached: bool
+) -> None:
+    sent: Final = await _sent_bodies(
+        sync_mode,
+        _reference_messages(prompt_cache_breakpoint={"mode": "explicit"}),
+        model=model,
+        model_info=model_info,
+    )
+
+    assert ("cache" in sent) is cached
+    assert ("cachedContent" in sent["generate"]) is cached
+    assert (_REFERENCE_DOCUMENT in json.dumps(sent["generate"])) is not cached
+
+
+@pytest.mark.usefixtures("forget_known_cached_contents", "mapped_model_without_prompt_caching")
+@pytest.mark.asyncio
+async def test_a_malformed_marker_is_still_a_400_on_a_model_without_prompt_caching() -> None:
+    client: Final = _fake_gemini(HTTPHandler)
+
+    with pytest.raises(litellm.UnsupportedParamsError) as error:
+        await _complete_with(
+            client,
+            True,
+            _reference_messages(prompt_cache_breakpoint={"mode": "implicit"}),
+            model=_MODEL_WITHOUT_PROMPT_CACHING,
+        )
+
+    assert error.value.status_code == 400
+    client.post.assert_not_called()

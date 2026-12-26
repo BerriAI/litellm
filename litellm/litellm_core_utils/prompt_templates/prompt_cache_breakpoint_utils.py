@@ -1,4 +1,5 @@
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Final, TypeVar, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
 from pydantic import TypeAdapter, ValidationError
@@ -12,6 +13,9 @@ from litellm.types.llms.openai import (
 )
 
 _MarkedT = TypeVar("_MarkedT", bound=Mapping[str, object])
+
+
+OPENAI_DEFAULT_PROMPT_CACHE_TTL: Final = "30m"
 
 
 PROMPT_CACHE_BREAKPOINT_DROP_PARAMS_HINT: Final = (
@@ -127,22 +131,59 @@ def cache_control_as_responses_prompt_cache_breakpoint(block: _MarkedT) -> _Mark
 def prompt_cache_breakpoint_as_cache_control(block: _MarkedT, drop_params: bool) -> _MarkedT:
     """OpenAI's ``prompt_cache_breakpoint`` mark rewritten as Anthropic's ``cache_control`` on the same block.
     A ``cache_control`` the client already wrote on the block wins, TTL included."""
+    return _prompt_cache_breakpoint_renamed(
+        block, partial(_cache_control_for_prompt_cache_breakpoint, drop_params=drop_params)
+    )
+
+
+def prompt_cache_breakpoints_as_context_cache_control(message: _MarkedT, drop_params: bool) -> _MarkedT:
+    """Every content part's ``prompt_cache_breakpoint`` rewritten as the ``cache_control`` Gemini context caching
+    reads, with the marker's ttl, or OpenAI's 30m default, since a Gemini cache takes any ttl.
+    A ``cache_control`` the client already wrote on the part wins, TTL included."""
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return message
+    parts: Final = _BREAKPOINT_BLOCKS.validate_python(content)
+    fields: Final = tuple(map(_breakpoint_fields_or_none, parts))
+    if all(_breakpoint_of(part_fields) is None for part_fields in fields):
+        return message
+    control_for: Final = partial(_context_cache_control_for_prompt_cache_breakpoint, drop_params=drop_params)
+    renamed: Final = [
+        part if part_fields is None else _prompt_cache_breakpoint_renamed(part_fields, control_for)
+        for part, part_fields in zip(parts, fields)
+    ]
+    return cast(_MarkedT, {**message, "content": renamed})  # cast-ok: same message shape with its part markers renamed
+
+
+def has_prompt_cache_breakpoint_part(message: Mapping[str, object]) -> bool:
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(
+        _breakpoint_of(fields) is not None
+        for fields in map(_breakpoint_fields_or_none, _BREAKPOINT_BLOCKS.validate_python(content))
+    )
+
+
+def _breakpoint_of(fields: Mapping[str, object] | None) -> object:
+    return None if fields is None else fields.get("prompt_cache_breakpoint")
+
+
+def _prompt_cache_breakpoint_renamed(
+    block: _MarkedT, control_for: Callable[[object], Mapping[str, object] | None]
+) -> _MarkedT:
     marker: Final = block.get("prompt_cache_breakpoint")
     if marker is None:
         return block
     unmarked: Final = {key: value for key, value in block.items() if key != "prompt_cache_breakpoint"}
-    control: Final = (
-        None
-        if block.get("cache_control") is not None
-        else _cache_control_for_prompt_cache_breakpoint(marker, drop_params)
-    )
+    control: Final = None if block.get("cache_control") is not None else control_for(marker)
     marked: Final = unmarked if control is None else {**unmarked, "cache_control": control}
     return cast(_MarkedT, marked)  # cast-ok: same block shape as the input with the marker key renamed
 
 
-def _cache_control_for_prompt_cache_breakpoint(marker: object, drop_params: bool) -> ChatCompletionCachedContent | None:
+def _valid_prompt_cache_breakpoint(marker: object, drop_params: bool) -> PromptCacheBreakpoint | None:
     try:
-        breakpoint_mark: Final = _PROMPT_CACHE_BREAKPOINT.validate_python(marker)
+        return _PROMPT_CACHE_BREAKPOINT.validate_python(marker)
     except ValidationError:
         if not drop_params:
             raise UnsupportedParamsError(
@@ -154,6 +195,19 @@ def _cache_control_for_prompt_cache_breakpoint(marker: object, drop_params: bool
                 status_code=400,
             )
         verbose_logger.debug("Dropping malformed prompt_cache_breakpoint %r under drop_params", marker)
+        return None
+
+
+def _context_cache_control_for_prompt_cache_breakpoint(marker: object, drop_params: bool) -> Mapping[str, str] | None:
+    breakpoint_mark: Final = _valid_prompt_cache_breakpoint(marker, drop_params)
+    if breakpoint_mark is None:
+        return None
+    return {"type": "ephemeral", "ttl": breakpoint_mark.get("ttl", OPENAI_DEFAULT_PROMPT_CACHE_TTL)}
+
+
+def _cache_control_for_prompt_cache_breakpoint(marker: object, drop_params: bool) -> ChatCompletionCachedContent | None:
+    breakpoint_mark: Final = _valid_prompt_cache_breakpoint(marker, drop_params)
+    if breakpoint_mark is None:
         return None
     ttl: Final = breakpoint_mark.get("ttl")
     if ttl is not None and not drop_params:

@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm import verbose_logger
 from litellm.litellm_core_utils.core_helpers import independent_snapshot
+from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import has_prompt_cache_breakpoint_part
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.openai import AllMessageValues
@@ -110,7 +111,7 @@ def cache_rebuilds(
     """Returns one build with a fresh cache and one with the history inline, both over a snapshot of the inputs
     taken before the first transform, which pops keys from ``optional_params`` and ``messages``. Each call
     copies the snapshot again, since every transform consumes the inputs it is given."""
-    if not any(map(is_cached_message, messages)):
+    if not any(is_cached_message(message) or has_prompt_cache_breakpoint_part(message) for message in messages):
         return None, None
     from_snapshot: Final = partial(
         _build_from_copies, messages=deepcopy(messages), optional_params=independent_snapshot(optional_params)

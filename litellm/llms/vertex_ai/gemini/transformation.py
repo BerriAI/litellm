@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     drops_unsupported_params,
     has_attributes,
+    lax_bool,
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_blank_content
@@ -57,6 +58,9 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     place_mid_conversation_system,
     split_leading_system_run,
     string_field,
+)
+from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
+    prompt_cache_breakpoints_as_context_cache_control,
 )
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import invocation_with_half
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -1982,6 +1986,30 @@ def transform_request_body(
 _transform_request_body = transform_request_body
 
 
+def _caches_prompts(model: str, custom_llm_provider: str, deployment_model_info: object) -> bool:
+    deployment_fields: Final = as_str_mapping(deployment_model_info)
+    declared: Final = None if deployment_fields is None else lax_bool(deployment_fields.get("supports_prompt_caching"))
+    if declared is not None:
+        return declared
+    try:
+        mapped: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # a model newer than the cost map keeps its marks and still caches
+        return True
+    return mapped.get("supports_prompt_caching") is True
+
+
+def _with_prompt_cache_breakpoints_as_cache_control(
+    messages: Sequence[AllMessageValues], litellm_params: Mapping[str, object], model: str, custom_llm_provider: str
+) -> tuple[AllMessageValues, ...]:
+    drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+    rewritten: Final = tuple(
+        prompt_cache_breakpoints_as_context_cache_control(message, drop_params) for message in messages
+    )
+    if _caches_prompts(model, custom_llm_provider, litellm_params.get("model_info")):
+        return rewritten
+    return tuple(messages)
+
+
 def sync_transform_request_body(
     gemini_api_key: str | None,
     messages: list[AllMessageValues],
@@ -2018,7 +2046,9 @@ def sync_transform_request_body(
         optional_params,
         cached_content,
     ) = context_caching_endpoints.check_and_create_cache(
-        messages=messages,
+        messages=list(
+            _with_prompt_cache_breakpoints_as_cache_control(messages, request_settings, model, custom_llm_provider)
+        ),
         optional_params=dict(_with_settled_tool_fields(tool_settings)),
         api_key=gemini_api_key or "dummy",
         api_base=api_base,
@@ -2167,7 +2197,9 @@ async def async_transform_request_body(
         optional_params,
         cached_content,
     ) = await context_caching_endpoints.async_check_and_create_cache(
-        messages=messages,
+        messages=list(
+            _with_prompt_cache_breakpoints_as_cache_control(messages, request_settings, model, custom_llm_provider)
+        ),
         optional_params=dict(_with_settled_tool_fields(tool_settings)),
         api_key=gemini_api_key or "dummy",
         api_base=api_base,
