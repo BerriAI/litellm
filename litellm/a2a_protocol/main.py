@@ -177,11 +177,12 @@ def _agent_request_headers(
         **({"X-LiteLLM-Agent-Id": agent_id} if agent_id else {}),
         **(agent_extra_headers or {}),
     }
-    if any(name.lower() in _W3C_TRACE_HEADERS for name in headers):
-        return headers
     try:
         from litellm.integrations.otel.plumbing.context import inject_trace_context
+        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
     except ImportError:
+        return headers
+    if any(name.lower() in _W3C_TRACE_HEADERS for name in headers) and not ignores_context_propagation():
         return headers
     return inject_trace_context(headers, parent_span=parent_span)
 

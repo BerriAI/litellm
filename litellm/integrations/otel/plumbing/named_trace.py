@@ -14,30 +14,43 @@ from __future__ import annotations
 
 import functools
 import json
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+import os
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from weakref import WeakKeyDictionary
 
 import anyio
 import anyio.to_thread
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
-from opentelemetry.trace import Link, Span, SpanKind, Tracer, TracerProvider, get_current_span
+from opentelemetry.trace import (
+    INVALID_SPAN,
+    Link,
+    Span,
+    SpanKind,
+    Tracer,
+    TracerProvider,
+    get_current_span,
+    set_span_in_context,
+)
+from opentelemetry.util._decorator import (
+    _agnosticcontextmanager,  # pyright: ignore[reportPrivateUsage]  # the decorator the SDK Tracer uses for this method
+)
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.integrations.langfuse.trace_id import resolve_trace_id
+from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.model.semconv import LiteLLM
 from litellm.integrations.otel.model.utils import as_str_mapping
+from litellm.secret_managers.main import str_to_bool
 
 if TYPE_CHECKING:
     from opentelemetry.context import Context
     from opentelemetry.sdk.trace import Span as SDKSpan
-    from opentelemetry.util._decorator import (
-        _AgnosticContextManager,  # pyright: ignore[reportPrivateUsage]  # the return type the Tracer ABC declares
-    )
     from opentelemetry.util.types import Attributes
     from starlette.types import Message, Receive, Scope
 
@@ -78,6 +91,7 @@ _NOT_NAMED: Final = TraceNaming()
 
 _pending_naming: Final[ContextVar[TraceNaming | None]] = ContextVar("litellm_otel_pending_naming", default=None)
 _request_started_ns: Final[ContextVar[int | None]] = ContextVar("litellm_otel_request_started_ns", default=None)
+_ignored_caller_traces: Final[WeakKeyDictionary[Span, int]] = WeakKeyDictionary()
 
 _TRACE_HEADER_PREFIX: Final = "langfuse_"
 _TRACE_KEY: Final = "trace_id"
@@ -226,9 +240,9 @@ class _ArrivalTimedTracer(Tracer):
         record_exception: bool = True,
         set_status_on_exception: bool = True,
     ) -> Span:
-        return self.tracer.start_span(
+        span: Final = self.tracer.start_span(
             name,
-            context,
+            _server_span_context(kind, context),
             kind,
             attributes,
             links,
@@ -236,7 +250,10 @@ class _ArrivalTimedTracer(Tracer):
             record_exception,
             set_status_on_exception,
         )
+        _remember_ignored_caller(kind, context, span)
+        return span
 
+    @_agnosticcontextmanager
     def start_as_current_span(
         self,
         name: str,
@@ -248,10 +265,10 @@ class _ArrivalTimedTracer(Tracer):
         record_exception: bool = True,
         set_status_on_exception: bool = True,
         end_on_exit: bool = True,
-    ) -> _AgnosticContextManager[Span]:
-        return self.tracer.start_as_current_span(
+    ) -> Iterator[Span]:
+        with self.tracer.start_as_current_span(
             name,
-            context,
+            _server_span_context(kind, context),
             kind,
             attributes,
             links,
@@ -259,11 +276,38 @@ class _ArrivalTimedTracer(Tracer):
             record_exception,
             set_status_on_exception,
             end_on_exit,
-        )
+        ) as span:
+            _remember_ignored_caller(kind, context, span)
+            yield span
 
 
 def _arrival(kind: SpanKind, start_time: int | None) -> int | None:
     return _request_started_ns.get() if kind is SpanKind.SERVER and start_time is None else start_time
+
+
+def ignores_context_propagation() -> bool:
+    """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
+    whatever trace context its caller sends."""
+    return is_otel_v2_enabled() and str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is True
+
+
+def _server_span_context(kind: SpanKind, context: Context | None) -> Context | None:
+    """``context`` without the caller's span for a server span when the proxy ignores context propagation."""
+    if kind is SpanKind.SERVER and ignores_context_propagation():
+        return set_span_in_context(INVALID_SPAN, context)
+    return context
+
+
+def _remember_ignored_caller(kind: SpanKind, context: Context | None, span: Span) -> None:
+    caller: Final = get_current_span(context).get_span_context()
+    if kind is SpanKind.SERVER and caller.is_valid and ignores_context_propagation():
+        _ignored_caller_traces[span] = caller.trace_id
+
+
+def ignored_caller_trace_id(span: object) -> int | None:
+    """The trace id of the caller's context that ``span``, a server span started while the proxy ignores context
+    propagation, did not continue."""
+    return _ignored_caller_traces.get(span) if isinstance(span, Span) else None
 
 
 def forget_named_trace() -> None:
@@ -280,7 +324,10 @@ def sdk_named_trace_id(litellm_params: Mapping[str, object]) -> int | None:
 
 
 def _continues_a_trace(scope: Scope) -> bool:
-    """Whether the request's propagation headers carry a valid trace, read the way its server span reads them."""
+    """Whether the request's propagation headers carry a valid trace its server span continues, read the way the
+    server span reads them."""
+    if ignores_context_propagation():
+        return False
     from opentelemetry import propagate, trace
     from opentelemetry.instrumentation.asgi import (  # pyright: ignore[reportMissingTypeStubs]  # upstream ships no py.typed marker
         asgi_getter,
