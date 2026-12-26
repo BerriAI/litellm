@@ -6,6 +6,7 @@ from typing import Final
 import pytest
 
 from litellm.proxy.auth.master_key_boot_check import (
+    DISABLE_MASTER_KEY_SETTING,
     GENERATE_MASTER_KEY_COMMAND,
     MASTER_KEY_ENV_VAR,
     MIGRATE_FROM_MASTER_KEY_ENV_VAR,
@@ -86,6 +87,16 @@ def test_either_override_lets_an_unsafe_key_through(master_key: str | None):
     assert from_env == from_yaml
 
 
+@pytest.mark.parametrize(
+    ("master_key", "setting", "boots"),
+    [(None, True, True), (None, "true", False), (None, False, False), (PUBLICLY_KNOWN_KEY, True, False)],
+)
+def test_disabled_master_key_boots_only_with_no_key_and_the_boolean_true(
+    master_key: str | None, setting: object, boots: bool
+):
+    assert (_verdict(master_key, {DISABLE_MASTER_KEY_SETTING: setting}) == SafeMasterKey()) is boots
+
+
 def test_override_switched_off_in_yaml_still_refuses():
     assert isinstance(
         _verdict(PUBLICLY_KNOWN_KEY, {WEAK_OR_UNSET_MASTER_KEY_OVERRIDE_SETTING: False}), UnsafeMasterKeyRefused
@@ -125,9 +136,7 @@ def test_environment_is_the_source_when_yaml_only_relays_the_environment_variabl
 
 
 def test_environment_is_the_source_when_yaml_does_not_set_a_master_key():
-    verdict = _verdict(
-        PUBLICLY_KNOWN_KEY, {"database_url": "postgresql://db"}, config_file_path="/app/config.yaml"
-    )
+    verdict = _verdict(PUBLICLY_KNOWN_KEY, {"database_url": "postgresql://db"}, config_file_path="/app/config.yaml")
 
     assert isinstance(verdict, UnsafeMasterKeyRefused)
     assert verdict.source == EnvironmentSource()

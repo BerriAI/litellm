@@ -561,10 +561,14 @@ from litellm.proxy.auth.login_throttle import (
     warn_source_login_limit_is_off,
 )
 from litellm.proxy.auth.master_key_boot_check import (
+    DISABLE_MASTER_KEY_SETTING,
     MASTER_KEY_ENV_VAR,
+    MIGRATE_FROM_MASTER_KEY_ENV_VAR,
+    MIGRATE_FROM_SALT_KEY_ENV_VAR,
     SALT_KEY_ENV_VAR,
     WEAK_OR_UNSET_MASTER_KEY_OVERRIDE_ENV_VAR,
     announce_on_stderr_at_exit,
+    disable_master_key_until_restart,
     enforce_master_key_boot_verdict,
     master_key_boot_verdict,
     with_stored_secrets_counted,
@@ -8036,12 +8040,32 @@ class ProxyConfig:
                 database_url = get_secret(database_url)
                 verbose_proxy_logger.debug("Resolved database_url from secret manager")
             ### MASTER KEY ###
-            master_key = general_settings.get("master_key", get_secret("LITELLM_MASTER_KEY", None))
+            if not isinstance(general_settings.get(DISABLE_MASTER_KEY_SETTING, False), bool):
+                raise ValueError(f"general_settings.{DISABLE_MASTER_KEY_SETTING} must be true or false")
+            master_key_disabled: Final = general_settings.get(DISABLE_MASTER_KEY_SETTING) is True
+            master_key = (
+                None
+                if master_key_disabled
+                else general_settings.get("master_key", get_secret("LITELLM_MASTER_KEY", None))
+            )
 
             if master_key and master_key.startswith("os.environ/"):
                 master_key = get_secret(master_key)
 
-            if master_key is not None and isinstance(master_key, str):
+            if master_key_disabled:
+                if not os.getenv(SALT_KEY_ENV_VAR):
+                    raise ValueError(
+                        f"general_settings.{DISABLE_MASTER_KEY_SETTING} needs {SALT_KEY_ENV_VAR} set, "
+                        "since it encrypts stored credentials in place of the master key. If the proxy ran without "
+                        f"one before, also set {MIGRATE_FROM_SALT_KEY_ENV_VAR} to the old master key for the first start"
+                    )
+                if os.getenv(MIGRATE_FROM_MASTER_KEY_ENV_VAR):
+                    raise ValueError(
+                        f"{MIGRATE_FROM_MASTER_KEY_ENV_VAR} does nothing under general_settings."
+                        f"{DISABLE_MASTER_KEY_SETTING}. Set {MIGRATE_FROM_SALT_KEY_ENV_VAR} to the old master key instead"
+                    )
+                disable_master_key_until_restart()
+            elif master_key is not None and isinstance(master_key, str):
                 litellm_master_key_hash = hash_token(master_key)
             else:
                 verbose_proxy_logger.critical(
@@ -13010,7 +13034,7 @@ class ProxyStartupEvent:
             teams_pydantic_obj: Final = [NewUserRequestTeam(**team) for team in _teams]
             await update_default_team_member_budget(
                 teams=teams_pydantic_obj,
-                user_api_key_dict=UserAPIKeyAuth(token=hash_token(master_key)),
+                user_api_key_dict=UserAPIKeyAuth(token=None if master_key is None else hash_token(master_key)),
             )
 
     _update_default_team_member_budget = update_default_team_member_budget

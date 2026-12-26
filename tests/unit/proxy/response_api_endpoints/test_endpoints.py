@@ -5839,7 +5839,12 @@ class TestResponsesWSFirstFrameModelAuth:
         assert booked["request_data"]["model"] == "gpt-4o-mini"
 
     @pytest.mark.asyncio
-    async def test_reruns_model_auth_for_first_frame_model(self):
+    @pytest.mark.parametrize(
+        ("master_key", "settings"),
+        [("<MASTER_KEY>", {}), (None, {"disable_master_key": True})],
+        ids=["master-key", "master-key-disabled"],
+    )
+    async def test_reruns_model_auth_for_first_frame_model(self, master_key: str | None, settings: dict[str, object]):
         from starlette.requests import Request
 
         from litellm.proxy.response_api_endpoints.endpoints import (
@@ -5849,7 +5854,6 @@ class TestResponsesWSFirstFrameModelAuth:
         request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []})
         user_api_key_dict = MagicMock()
         llm_router = MagicMock()
-        empty_settings: Final[dict[str, object]] = {}
 
         with (
             patch(
@@ -5864,9 +5868,9 @@ class TestResponsesWSFirstFrameModelAuth:
                 "litellm.proxy.proxy_server.llm_model_list",
                 [],
             ),
-            patch("litellm.proxy.proxy_server.master_key", "sk-test"),
+            patch("litellm.proxy.proxy_server.master_key", master_key),
             patch("litellm.proxy.proxy_server.user_custom_auth", None),
-            patch("litellm.proxy.proxy_server.general_settings", empty_settings),
+            patch("litellm.proxy.proxy_server.general_settings", settings),
         ):
             await _enforce_responses_ws_first_frame_model_auth(
                 request=request,

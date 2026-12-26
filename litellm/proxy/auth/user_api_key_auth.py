@@ -169,6 +169,7 @@ from litellm.proxy.auth.impersonation import (
     UserLookup as ImpersonationUserLookup,
 )
 from litellm.proxy.auth.jwt import is_jwt
+from litellm.proxy.auth.master_key_boot_check import master_key_is_disabled
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_network_context
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
@@ -2932,9 +2933,13 @@ async def _inherit_org_identity(
 
 
 def is_no_auth_dev_mode(master_key: str | None, general_settings: Mapping[str, object]) -> bool:
-    return master_key is None and not any(
-        general_settings.get(flag, False)
-        for flag in ("enable_jwt_auth", "enable_oauth2_auth", "enable_oauth2_proxy_auth")
+    return (
+        master_key is None
+        and not master_key_is_disabled(general_settings)
+        and not any(
+            general_settings.get(flag, False)
+            for flag in ("enable_jwt_auth", "enable_oauth2_auth", "enable_oauth2_proxy_auth")
+        )
     )
 
 

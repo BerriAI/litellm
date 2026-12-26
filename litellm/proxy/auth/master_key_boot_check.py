@@ -1,6 +1,7 @@
 import atexit
 import hashlib
 import sys
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -14,6 +15,7 @@ from litellm._logging import verbose_proxy_logger
 WEAK_OR_UNSET_MASTER_KEY_OVERRIDE_SETTING: Final = "dangerously_permit_weak_or_unset_master_key"
 WEAK_OR_UNSET_MASTER_KEY_OVERRIDE_ENV_VAR: Final = "LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY"
 MASTER_KEY_SETTING: Final = "master_key"
+DISABLE_MASTER_KEY_SETTING: Final = "disable_master_key"
 MASTER_KEY_ENV_VAR: Final = "LITELLM_MASTER_KEY"
 SALT_KEY_ENV_VAR: Final = "LITELLM_SALT_KEY"
 MIGRATE_FROM_MASTER_KEY_ENV_VAR: Final = "LITELLM_MIGRATE_FROM_MASTER_KEY"
@@ -25,6 +27,24 @@ ROTATION_DOCS_URL: Final = "https://docs.litellm.ai/docs/proxy/master_key_rotati
 _NEW_MASTER_KEY: Final = "sk-$(openssl rand -hex 32)"
 GENERATE_MASTER_KEY_COMMAND: Final = f'echo "{MASTER_KEY_ENV_VAR}={_NEW_MASTER_KEY}" | tee -a .env'
 PRINT_NEW_MASTER_KEY_COMMAND: Final = f'echo "{_NEW_MASTER_KEY}"'
+
+
+_master_key_disabled_at_load: Final = threading.Event()
+
+
+def disable_master_key_until_restart() -> None:
+    """Keep the proxy in ``disable_master_key`` mode until it restarts, whatever later config reloads say."""
+    _master_key_disabled_at_load.set()
+
+
+def master_key_disabled_at_load() -> bool:
+    """Whether a config load turned the master key off, which holds until the proxy restarts."""
+    return _master_key_disabled_at_load.is_set()
+
+
+def master_key_is_disabled(general_settings: Mapping[str, object]) -> bool:
+    """Whether ``disable_master_key`` is on in ``general_settings`` or was on in a config loaded earlier."""
+    return master_key_disabled_at_load() or general_settings.get(DISABLE_MASTER_KEY_SETTING) is True
 
 
 class UnsafeMasterKeyReason(Enum):
@@ -87,6 +107,8 @@ def master_key_boot_verdict(
     salt_key_is_set: bool,
     database_is_configured: bool,
 ) -> MasterKeyBootVerdict:
+    if master_key is None and master_key_is_disabled(general_settings):
+        return SafeMasterKey()
     reason: Final = _unsafe_reason(master_key)
     if reason is None:
         return SafeMasterKey()

@@ -2365,10 +2365,12 @@ async def _enforce_responses_ws_first_frame_model_auth(
 ) -> None:
     from litellm.proxy.auth.user_api_key_auth import (
         enforce_key_and_fallback_model_access,
+        is_no_auth_dev_mode,
         run_centralized_common_checks,
     )
     from litellm.proxy.proxy_server import (
         general_settings,
+        general_settings_view,
         llm_model_list,
         master_key,
         user_custom_auth,
@@ -2376,11 +2378,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
 
     request_data: Final[dict[str, object]] = {"model": model}
     route: Final = request.scope.get("path") or "/v1/responses"
-    if master_key is None and not (
-        general_settings.get("enable_jwt_auth", False)
-        or general_settings.get("enable_oauth2_auth", False)
-        or general_settings.get("enable_oauth2_proxy_auth", False)
-    ):
+    if is_no_auth_dev_mode(master_key, general_settings_view()):
         return
     if user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False):
         return

@@ -816,7 +816,7 @@ def _proxy_environment(
     return MappingProxyType(
         {
             **{name: value for name, value in inherited.items() if name not in removed},
-            "LITELLM_MASTER_KEY": gateway.key,
+            **({} if "LITELLM_MASTER_KEY" in removed else {"LITELLM_MASTER_KEY": gateway.key}),
             **(
                 {}
                 if "LITELLM_SALT_KEY" in removed
