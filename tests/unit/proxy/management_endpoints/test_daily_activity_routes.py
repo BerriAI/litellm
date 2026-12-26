@@ -409,6 +409,7 @@ class _FakeRepository:
                 user_id="user-a",
                 user_email="user@example.test",
                 model=row.model,
+                model_group=row.model_group,
                 spend=row.spend,
                 flat_cost=row.flat_cost,
                 prompt_tokens=row.prompt_tokens,
@@ -1590,7 +1591,7 @@ def test_export_routes_stream_csv_and_preserve_row_counts(
     assert response.headers["cache-control"] == "no-store"
     assert "attachment;" in response.headers["content-disposition"]
     records: Final = tuple(csv.reader(io.StringIO(response.text)))
-    assert tuple(records[0]) == tuple(field.name for field in fields(ExportRow))
+    assert tuple(records[0]) == (*_DEFAULT_EXPORT_COLUMNS, "key_metadata", "user_metadata")
     assert len(records) == 7
     assert records[1][2] == "'=entity"
     assert records[1][4] == "'+key"
@@ -1688,6 +1689,27 @@ def test_export_metadata_only_when_an_admin_view_caller_opts_in(
         assert all(record["user_metadata"] == {"department": "research"} for record in records)
 
 
+def test_model_group_export_adds_the_model_group_column_after_model(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+) -> None:
+    client, _ = daily_activity_client
+    params: Final = {**_entity_params("user_id", "user-a"), "export_type": ExportType.DAILY_WITH_MODEL_GROUPS.value}
+    csv_response: Final = client.get("/user/daily/activity/export", params={**params, "format": "csv"})
+    json_response: Final = client.get("/user/daily/activity/export", params={**params, "format": "json"})
+    assert csv_response.status_code == 200, csv_response.text
+    assert json_response.status_code == 200, json_response.text
+    model_index: Final = _DEFAULT_EXPORT_COLUMNS.index("model") + 1
+    expected_columns: Final = (
+        *_DEFAULT_EXPORT_COLUMNS[:model_index],
+        "model_group",
+        *_DEFAULT_EXPORT_COLUMNS[model_index:],
+    )
+    assert tuple(next(csv.reader(io.StringIO(csv_response.text)))) == expected_columns
+    records: Final = json_response.json()
+    assert all(tuple(record) == expected_columns for record in records), json_response.text
+    assert {record["model_group"] for record in records} == {"popular-group", "rare-group"}
+
+
 def test_export_first_row_error_returns_json_error_before_streaming(
     daily_activity_client: tuple[TestClient, _FakeRepository],
 ) -> None:
@@ -1699,7 +1721,7 @@ def test_export_first_row_error_returns_json_error_before_streaming(
     )
     assert response.status_code >= 400
     assert response.headers["content-type"].startswith("application/json")
-    assert response.text != ",".join(field.name for field in fields(ExportRow)) + "\r\n"
+    assert response.text != ",".join(_DEFAULT_EXPORT_COLUMNS) + "\r\n"
     assert "database query failed" in response.text
 
 

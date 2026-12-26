@@ -29,6 +29,11 @@ const ExportTypeSelector: React.FC<ExportTypeSelectorProps> = ({ value, onChange
       description: t("usage.export.type.dailyWithModels.description"),
     },
     {
+      value: "daily_with_model_groups",
+      title: t("usage.export.type.dailyWithModelGroups.title", { entityType: entityLabel }),
+      description: t("usage.export.type.dailyWithModelGroups.description"),
+    },
+    {
       value: "daily_with_users",
       title: t("usage.export.type.dailyWithUsers.title", { entityType: entityLabel }),
       description: t("usage.export.type.dailyWithUsers.description", { entityType: entityLabel }),

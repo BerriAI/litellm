@@ -37663,7 +37663,7 @@ export interface components {
          * ExportType
          * @enum {string}
          */
-        ExportType: "daily" | "daily_with_keys" | "daily_with_models" | "daily_with_users";
+        ExportType: "daily" | "daily_with_keys" | "daily_with_models" | "daily_with_model_groups" | "daily_with_users";
         /** ExtractionAnswer */
         ExtractionAnswer: {
             /** Confidence */

@@ -94,9 +94,16 @@ describe("buildUsageReportHtml", () => {
     ["daily", [], "Team A"],
     ["daily_with_keys", ["Key"], "prod-key"],
     ["daily_with_models", ["Model"], "gpt-4o"],
+    ["daily_with_model_groups", ["Model group"], "chat-group"],
     ["daily_with_users", ["User"], "a@example.com"],
   ] as const)("adds the %s breakdown column", (exportType, extraHeader, expectedCell) => {
-    const labelled = { entity_alias: "Team A", key_alias: "prod-key", model: "gpt-4o", user_email: "a@example.com" };
+    const labelled = {
+      entity_alias: "Team A",
+      key_alias: "prod-key",
+      model: "gpt-4o",
+      model_group: "chat-group",
+      user_email: "a@example.com",
+    };
     const doc = render({ exportType, rows: [row(labelled)] });
 
     expect(headers(doc)).toEqual([

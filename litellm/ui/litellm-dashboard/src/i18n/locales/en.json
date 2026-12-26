@@ -17912,6 +17912,7 @@
           "date": "Date",
           "key": "Key",
           "model": "Model",
+          "modelGroup": "Model group",
           "user": "User",
           "spend": "Spend",
           "requests": "Requests",
@@ -17946,6 +17947,10 @@
         "dailyWithModels": {
           "title": "Day-by-day by {{entityType}} and model",
           "description": "Daily metrics split by model"
+        },
+        "dailyWithModelGroups": {
+          "title": "Day-by-day by {{entityType}} and model group",
+          "description": "Daily metrics split by model group"
         },
         "dailyWithUsers": {
           "title": "Day-by-day breakdown by {{entityType}} and user",

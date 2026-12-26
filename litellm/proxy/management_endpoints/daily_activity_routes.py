@@ -229,10 +229,11 @@ def _search_rows(keys: Sequence[str], response: SpendAnalyticsPaginatedResponse)
 _EXPORT_METADATA_COLUMNS: Final = frozenset({"key_metadata", "user_metadata"})
 
 
-def _export_columns(include_metadata: bool) -> tuple[str, ...]:
-    return tuple(
-        field.name for field in fields(ExportRow) if include_metadata or field.name not in _EXPORT_METADATA_COLUMNS
+def _export_columns(export_type: ExportType, include_metadata: bool) -> tuple[str, ...]:
+    hidden: Final = (frozenset[str]() if include_metadata else _EXPORT_METADATA_COLUMNS) | (
+        frozenset[str]() if export_type is ExportType.DAILY_WITH_MODEL_GROUPS else frozenset({"model_group"})
     )
+    return tuple(field.name for field in fields(ExportRow) if field.name not in hidden)
 
 
 def _export_values(row: ExportRow, columns: Sequence[str]) -> Mapping[str, object]:
@@ -248,9 +249,10 @@ def _stream_export_rows(
     first_row: ExportRow | None,
     rows: AsyncIterator[ExportRow],
     file_format: Literal["csv", "json"],
+    export_type: ExportType,
     include_metadata: bool,
 ) -> AsyncIterator[bytes]:
-    columns: Final = _export_columns(include_metadata)
+    columns: Final = _export_columns(export_type, include_metadata)
 
     async def stream() -> AsyncIterator[bytes]:
         if file_format == "csv":
@@ -546,7 +548,7 @@ def _register_export_route(router: APIRouter, resolver: EntityScopeResolver, pre
             )
             first_row: Final = await anext(rows, None)
             return StreamingResponse(
-                _stream_export_rows(first_row, rows, file_format, with_metadata),
+                _stream_export_rows(first_row, rows, file_format, export_type, with_metadata),
                 media_type="text/csv" if file_format == "csv" else "application/json",
                 headers={
                     "Cache-Control": "no-store",

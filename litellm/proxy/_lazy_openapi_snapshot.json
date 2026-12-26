@@ -4393,6 +4393,7 @@
             "daily",
             "daily_with_keys",
             "daily_with_models",
+            "daily_with_model_groups",
             "daily_with_users"
           ],
           "title": "ExportType",
