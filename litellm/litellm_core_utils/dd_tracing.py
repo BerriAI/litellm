@@ -189,8 +189,15 @@ def _registered_trace_processors(dd_global_tracer: object) -> tuple[object, ...]
     )
 
 
+def _dd_global_tracer() -> object:
+    try:
+        return getattr(importlib.import_module("ddtrace.trace"), "tracer", None)
+    except ImportError:
+        return None
+
+
 def mask_key_queries_in_dd_traces() -> None:
-    dd_global_tracer: Final[object] = getattr(importlib.import_module("ddtrace.trace"), "tracer", None)
+    dd_global_tracer: Final = _dd_global_tracer()
     if not (
         has_attributes(dd_global_tracer, _TraceProcessorConfigurable, "configure", "enabled")
         and dd_global_tracer.enabled
