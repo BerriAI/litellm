@@ -4046,6 +4046,40 @@ async def test_many_values_after_escapes_are_merged_without_stalling_the_worker(
 
 
 @pytest.mark.asyncio
+async def test_a_name_right_before_an_escape_is_masked_whole():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r"Maria Garcia(?=\s)"), PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text="printf 'Name: Maria Garcia\\nPhone: x'", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert masked == "printf 'Name: <PERSON>\\nPhone: x'"
+
+
+@pytest.mark.asyncio
+async def test_a_value_after_a_hex_escape_leaves_the_escape_whole():
+    async with _guardrail_over_regex_presidio(PiiEntityType.EMAIL_ADDRESS, _EMAIL_PATTERN, PiiAction.MASK) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text="Email:\\x0aAna@example.com", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert masked == "Email:\\x0a<EMAIL_ADDRESS>"
+
+
+@pytest.mark.asyncio
+async def test_a_name_both_readings_find_with_one_end_is_listed_once():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r"Mary\s+John Smith|\bSmith"), PiiAction.MASK
+    ) as guardrail:
+        found: Final = await guardrail.analyze_text(
+            text="Name: Mary\\nJohn Smith", presidio_config=None, request_data={}
+        )
+
+    assert [(item.get("start"), item.get("end")) for item in found] == [(6, 22)]
+
+
+@pytest.mark.asyncio
 async def test_detections_keep_the_first_readings_order_with_the_added_ones_after():
     scores: Final = MappingProxyType({"415": 0.9, "650": 0.5})
     async with TestServer(

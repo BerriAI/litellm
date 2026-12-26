@@ -679,13 +679,17 @@ def _as_line_break(escape: re.Match[str]) -> str:
     return " \n" + " " * (len(escape[0]) - 2)
 
 
-def _moved_past_its_escape(
-    item: PresidioAnalyzeResponseItem, escape_ends: frozenset[int]
+def _moved_past_its_escapes(
+    item: PresidioAnalyzeResponseItem, runs: Sequence[tuple[int, int]], run_starts: Sequence[int]
 ) -> PresidioAnalyzeResponseItem:
-    start: Final = item.get("start")
-    if start is None or start + 1 not in escape_ends or (item.get("end") or 0) <= start + 1:
+    start: Final = _detection_start(item)
+    index: Final = bisect_right(run_starts, start) - 1
+    if index < 0:
         return item
-    return item | {"start": start + 1}
+    run_start, run_end = runs[index]
+    if not run_start < start < run_end or (item.get("end") or 0) <= run_end:
+        return item
+    return item | {"start": run_end}
 
 
 def _detection_start(item: PresidioAnalyzeResponseItem) -> int:
@@ -696,16 +700,10 @@ def _detection_end(item: PresidioAnalyzeResponseItem) -> tuple[object, int]:
     return (item.get("entity_type"), item.get("end") or 0)
 
 
-def _reaches_past_an_escape(item: PresidioAnalyzeResponseItem, sorted_escape_ends: Sequence[int]) -> bool:
-    index: Final = bisect_left(sorted_escape_ends, _detection_start(item))
-    return index < len(sorted_escape_ends) and sorted_escape_ends[index] < (item.get("end") or 0)
-
-
-def _strictly_inside_a_first(
-    item: PresidioAnalyzeResponseItem, first_starts_by_end: Mapping[tuple[object, int], int]
-) -> bool:
-    first_start: Final = first_starts_by_end.get(_detection_end(item))
-    return first_start is not None and first_start < _detection_start(item)
+def _touches_escapes(item: PresidioAnalyzeResponseItem, run_ends: Sequence[int], run_starts: frozenset[int]) -> bool:
+    end: Final = item.get("end") or 0
+    index: Final = bisect_left(run_ends, _detection_start(item))
+    return end in run_starts or (index < len(run_ends) and run_ends[index] < end)
 
 
 def _detection_span(item: PresidioAnalyzeResponseItem) -> tuple[object, ...]:
@@ -975,13 +973,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         can start with (a digit, an uppercase or non-ASCII letter, ``(`` or
         ``+``), the text is analyzed again with every whitespace escape as a
         space and a line break, so a detected name stops at one as it would at
-        a real line break. Only the detections of that reading that start right
-        after such a run, or reach across it, are added, after the first
-        reading's and unless a first-reading one ending at the same place covers
-        it, and a first-reading detection that starts on the escape's last
-        character starts after it instead. A lowercase letter after the escape
-        reads as the rest of a word, as in ``\\rho`` or ``C:\\Users\\nancy``, so
-        nothing is added for it.
+        a real line break. The detections of that reading that start right
+        after such a run of escapes, end right before one, or reach across one
+        are added after the first reading's. A first-reading detection that
+        starts inside such a run starts after it instead, and of the detections
+        of one type that end at the same place only the widest is kept. A
+        lowercase letter after the escape reads as the rest of a word, as in
+        ``\\rho`` or ``C:\\Users\\nancy``, so nothing is added for it.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -1007,29 +1005,32 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if self.mock_redacted_text is not None:
             return self.mock_redacted_text
 
-        escape_ends: Final = frozenset(
-            escapes.end() for escapes in _ESCAPE_RUN.finditer(text) if _is_before_a_value(escapes)
-        )
-        if not escape_ends:
+        runs: Final = tuple(escapes.span() for escapes in _ESCAPE_RUN.finditer(text) if _is_before_a_value(escapes))
+        if not runs:
             return await self._analyze_text_once(text, presidio_config, request_data)
         found: Final = await self._analyze_text_once(text, presidio_config, request_data)
         found_with_line_breaks: Final = await self._analyze_text_once(
             _WHITESPACE_ESCAPE.sub(_as_line_break, text), presidio_config, request_data
         )
-        first: Final = tuple(_moved_past_its_escape(item, escape_ends) for item in found)
-        sorted_escape_ends: Final = tuple(sorted(escape_ends))
-        added: Final = (item for item in found_with_line_breaks if _reaches_past_an_escape(item, sorted_escape_ends))
-        first_starts_by_end: Final = MappingProxyType(
-            {_detection_end(item): _detection_start(item) for item in sorted(first, key=_detection_start, reverse=True)}
+        run_starts: Final = tuple(run_start for run_start, _ in runs)
+        run_ends: Final = tuple(run_end for _, run_end in runs)
+        run_start_set: Final = frozenset(run_starts)
+        first: Final = tuple(_moved_past_its_escapes(item, runs, run_starts) for item in found)
+        added: Final = (item for item in found_with_line_breaks if _touches_escapes(item, run_ends, run_start_set))
+        candidates: Final = (*first, *added)
+        widest_start_by_end: Final = MappingProxyType(
+            {
+                _detection_end(item): _detection_start(item)
+                for item in sorted(candidates, key=_detection_start, reverse=True)
+            }
         )
-        candidates: Final = (
-            *first,
-            *(item for item in added if not _strictly_inside_a_first(item, first_starts_by_end)),
+        widest: Final = tuple(
+            item for item in candidates if _detection_start(item) == widest_start_by_end[_detection_end(item)]
         )
         best_by_span: Final = MappingProxyType(
-            {_detection_span(item): item for item in sorted(candidates, key=_detection_score)}
+            {_detection_span(item): item for item in sorted(widest, key=_detection_score)}
         )
-        return [best_by_span[span] for span in dict.fromkeys(map(_detection_span, candidates))]
+        return [best_by_span[span] for span in dict.fromkeys(map(_detection_span, widest))]
 
     async def _analyze_text_once(
         self,
