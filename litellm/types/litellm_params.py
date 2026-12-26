@@ -246,6 +246,7 @@ class DeploymentOptions:
     tpm_counts_cached_tokens: bool | None = None
     kubernetes_pod_discovery: bool | None = None
     check_provider_endpoint: bool | None = None
+    openrouter_discovery_output_modalities: str | None = None
     default_api_key_rpm_limit: int | None = None
     default_api_key_tpm_limit: int | None = None
     max_parallel_requests: int | None = None

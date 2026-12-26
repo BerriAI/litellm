@@ -9,11 +9,13 @@ import respx
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm import get_valid_models
 from litellm.llms.openrouter.common_utils import (
     OpenRouterModelInfo,
     aget_openrouter_catalog_limits,
     openrouter_catalog_limits_for_model,
 )
+from litellm.types.router import LiteLLM_Params
 
 DEFAULT_BASE: Final = "https://openrouter.ai/api/v1"
 KEY_SOURCES: Final = ("api_key", "litellm.api_key", "litellm.openrouter_key", "OPENROUTER_API_KEY", "OR_API_KEY")
@@ -70,6 +72,44 @@ def test_get_models_lists_only_the_chat_catalog_under_openrouter_keeping_the_org
             "openrouter/anthropic/claude-haiku-5-5",
         ]
         assert [call.request.url.path for call in respx_mock.calls] == ["/api/v1/models/user"]
+
+
+@pytest.mark.parametrize("output_modalities", (None, ""))
+def test_discovery_without_the_modality_setting_asks_for_the_catalog_with_no_query(output_modalities: str | None):
+    with respx.mock() as respx_mock:
+        respx_mock.get(f"{DEFAULT_BASE}/models/user").mock(return_value=_catalog("openai/gpt-5.4-mini"))
+
+        assert get_valid_models(
+            check_provider_endpoint=True,
+            custom_llm_provider="openrouter",
+            litellm_params=LiteLLM_Params(
+                model="openrouter/*",
+                api_key=f"sk-or-default-{output_modalities!r}",
+                openrouter_discovery_output_modalities=output_modalities,
+            ),
+        ) == ["openrouter/openai/gpt-5.4-mini"]
+        assert [str(call.request.url) for call in respx_mock.calls] == [f"{DEFAULT_BASE}/models/user"]
+
+
+@pytest.mark.parametrize("output_modalities", ("all", "text,image"))
+def test_discovery_passes_the_configured_output_modalities_through_and_lists_what_openrouter_returns(
+    output_modalities: str,
+):
+    with respx.mock() as respx_mock:
+        respx_mock.get(f"{DEFAULT_BASE}/models/user", params={"output_modalities": output_modalities}).mock(
+            return_value=_catalog("openai/gpt-5.4-mini", "bytedance-seed/seedream-5-5")
+        )
+
+        assert get_valid_models(
+            check_provider_endpoint=True,
+            custom_llm_provider="openrouter",
+            litellm_params=LiteLLM_Params(
+                model="openrouter/*",
+                api_key=f"sk-or-modalities-{output_modalities}",
+                openrouter_discovery_output_modalities=output_modalities,
+            ),
+        ) == ["openrouter/openai/gpt-5.4-mini", "openrouter/bytedance-seed/seedream-5-5"]
+        assert [call.request.url.params["output_modalities"] for call in respx_mock.calls] == [output_modalities]
 
 
 @respx.mock
