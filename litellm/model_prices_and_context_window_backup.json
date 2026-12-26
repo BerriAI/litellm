@@ -92094,6 +92094,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/perplexity/hydra-1-flash": {
+        "supports_reasoning": true,
         "supports_web_search": true,
         "supports_function_calling": true,
         "litellm_provider": "perplexity",
@@ -98624,6 +98625,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/anthropic/claude-opus-5-6": {
+        "supports_reasoning": true,
         "supports_web_search": true,
         "supports_function_calling": true,
         "litellm_provider": "perplexity",
@@ -98665,6 +98667,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6.3-astra": {
+        "supports_reasoning": true,
         "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
@@ -98779,6 +98782,7 @@
         ]
     },
     "perplexity/google/gemini-helium": {
+        "supports_reasoning": true,
         "supports_web_search": true,
         "supports_function_calling": true,
         "litellm_provider": "perplexity",
