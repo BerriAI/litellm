@@ -59,8 +59,26 @@ class _SSOAdmissionUsers:
 
 
 class _SSOAdmissionTransaction(AbstractAsyncContextManager["_SSOAdmissionTransaction"]):
+    """Postgres behind Prisma's pgbouncer mode: a statement has run by the time the caller gets the transaction."""
+
     def __init__(self, users: _SSOAdmissionUsers) -> None:
         self.litellm_usertable: Final = users
+        self._tx_id: str | None = None
+        self.isolation_levels: tuple[str, ...] = ()
+
+    @property
+    def _engine(self) -> _SSOAdmissionTransaction:
+        return self
+
+    async def start_transaction(self, *, content: str) -> str:
+        self.isolation_levels = (*self.isolation_levels, json.loads(content)["isolation_level"])
+        return "admission"
+
+    async def commit_transaction(self, tx_id: str) -> None:
+        return None
+
+    async def rollback_transaction(self, tx_id: str) -> None:
+        return None
 
     async def __aenter__(self) -> _SSOAdmissionTransaction:
         return self
@@ -69,6 +87,8 @@ class _SSOAdmissionTransaction(AbstractAsyncContextManager["_SSOAdmissionTransac
         return None
 
     async def execute_raw(self, query: str) -> int:
+        if "ISOLATION LEVEL" in query:
+            raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
         return 0
 
     async def query_raw(self, query: str) -> object:
@@ -100,7 +120,9 @@ async def test_user_insert_enforces_free_sso_admission_only_for_its_owner(
 ) -> None:
     users: Final = _SSOAdmissionUsers(existing_count)
     prisma_client.db.litellm_usertable = users
-    prisma_client.db.tx.return_value = _SSOAdmissionTransaction(users)
+    transaction: Final = _SSOAdmissionTransaction(users)
+    prisma_client.db.tx.return_value = transaction
+    prisma_client.db._copy.return_value = transaction
     monkeypatch.setattr("asyncio.sleep", AsyncMock(return_value=None))
     original: Final = users.rows.get(user_id)
 
@@ -124,6 +146,8 @@ async def test_user_insert_enforces_free_sso_admission_only_for_its_owner(
             await attempt()
 
     assert len(users.rows) == existing_count + int(not refused and original is None)
+    admitted_here: Final = enabled and not child_task and scope_id in (None, user_id)
+    assert set(transaction.isolation_levels) == ({"ReadCommitted"} if admitted_here else set())
     if original is not None:
         assert users.rows[user_id] is original
 
