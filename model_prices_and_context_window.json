@@ -150920,7 +150920,7 @@
         "supports_vision": true
     },
     "scrokroad/qwen4-35b-uncensored": {
-        "cache_read_input_token_cost": 1.6e-08,
+        "cache_read_input_token_cost": 2e-08,
         "input_cost_per_token": 1.05e-07,
         "litellm_provider": "scrokroad",
         "max_input_tokens": 1048576,
