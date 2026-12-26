@@ -11,6 +11,7 @@ shared proxy lifespan and assembles its database configuration, so the imports
 below temporarily clear the database environment and restore the lifespan.
 """
 
+import importlib
 import os
 import sys
 from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
@@ -21,7 +22,7 @@ from typing import Final, Literal, NoReturn
 
 import pytest
 from fastapi import FastAPI, HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, APIRouter, APIWebSocketRoute
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -56,7 +57,7 @@ if _REPO_ROOT not in sys.path:
 from gateway.routes.allowlist import GATEWAY_MOUNT_PATHS
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
-from litellm.proxy._lazy_features import LazyFeature, _lazy_routes, attach_lazy_features
+from litellm.proxy._lazy_features import LAZY_FEATURES, LazyFeature, _lazy_routes, attach_lazy_features
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.proxy_server import app
@@ -471,6 +472,24 @@ async def test_registered_http_routes_survive_split_startup() -> None:
         f"HTTP routes lost during split startup: {sorted(unassigned - known_chat_gaps)}. "
         f"Remove restored Chat routes from the exceptions: {sorted((registered & known_chat_gaps) - unassigned)}."
     )
+
+
+def _websocket_routes_including_lazy_features() -> tuple[APIWebSocketRoute, ...]:
+    feature_routers: Final = tuple(
+        getattr(importlib.import_module(feature.module_path), "router", None) for feature in LAZY_FEATURES
+    )
+    routers: Final = tuple(router for router in feature_routers if isinstance(router, APIRouter))
+    routes: Final = chain(app.router.routes, *(router.routes for router in routers))
+    return tuple(route for route in routes if isinstance(route, APIWebSocketRoute))
+
+
+def test_every_websocket_route_is_served_by_a_component() -> None:
+    routes: Final = _websocket_routes_including_lazy_features()
+    unserved: Final = sorted(
+        frozenset(route.path for route in routes if not (_is_gateway_route(route) or _is_backend_route(route)))
+    )
+    assert "/soniox" in {route.path for route in routes}
+    assert unserved == []
 
 
 def test_every_app_mount_is_assigned_to_a_component():

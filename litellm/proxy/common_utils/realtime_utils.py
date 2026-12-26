@@ -3,6 +3,14 @@ from functools import lru_cache
 from typing import Final
 
 from litellm.constants import _REALTIME_BODY_CACHE_SIZE
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+
+FIXED_MODEL_WEBSOCKET_SCOPE_KEY: Final = "litellm_fixed_model_websocket"
+
+
+def is_fixed_model_websocket(request: object) -> bool:
+    scope: Final = as_str_mapping(attribute_or_none(request, "scope"))
+    return scope is not None and scope.get(FIXED_MODEL_WEBSOCKET_SCOPE_KEY) is True
 
 
 @lru_cache(maxsize=_REALTIME_BODY_CACHE_SIZE)

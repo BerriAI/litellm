@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import (
     REQUIRED_CUSTOMER_HEADERS_ADAPTER,
     REQUIRED_CUSTOMER_HEADERS_SETTING,
@@ -176,7 +177,10 @@ DEFAULT_CUSTOMER_HEADER_NAMES: Final = CustomerIdentityHeaderNames()
 
 
 def customer_identity_from_headers(
-    headers: Mapping[str, object] | None, *, names: CustomerIdentityHeaderNames = DEFAULT_CUSTOMER_HEADER_NAMES
+    headers: Mapping[str, object] | None,
+    *,
+    names: CustomerIdentityHeaderNames = DEFAULT_CUSTOMER_HEADER_NAMES,
+    allow_team_only: bool = False,
 ) -> CustomerRequestIdentity | None:
     """The customer the request named, or None when it carried neither customer header."""
     identity: Final = CustomerRequestIdentity(
@@ -184,9 +188,15 @@ def customer_identity_from_headers(
         customer_org_alias=_header_value(headers, names.org_alias),
         customer_team_id=_header_value(headers, CUSTOMER_TEAM_ID_HEADER),
     )
-    if identity.customer_member_id is None and identity.customer_org_alias is None:
-        return None
-    return identity
+    return _customer_identity_if_named(identity, allow_team_only=allow_team_only)
+
+
+def _customer_identity_if_named(
+    identity: CustomerRequestIdentity, *, allow_team_only: bool
+) -> CustomerRequestIdentity | None:
+    if identity.customer_member_id is not None or identity.customer_org_alias is not None:
+        return identity
+    return identity if allow_team_only and identity.customer_team_id is not None else None
 
 
 def _maps_customer_claims(mapping: LiteLLM_JWTAuth | JWTIssuerConfig) -> bool:
@@ -206,20 +216,21 @@ def customer_identity_from_request(
     settings: LiteLLM_JWTAuth,
     *,
     names: CustomerIdentityHeaderNames = DEFAULT_CUSTOMER_HEADER_NAMES,
+    allow_team_only: bool = False,
 ) -> CustomerRequestIdentity | None:
     """With customer claims mapped, a verified JWT alone names the customer and the headers are ignored."""
     claims_name_customer: Final = verified_claims is not None and (
         _maps_customer_claims(settings) or any(_maps_customer_claims(issuer) for issuer in settings.issuers or ())
     )
     if not claims_name_customer or verified_claims is None:
-        return customer_identity_from_headers(headers, names=names)
+        return customer_identity_from_headers(headers, names=names, allow_team_only=allow_team_only)
     mapped: Final = jwt_claims(dict(verified_claims), settings)
     identity: Final = CustomerRequestIdentity(
         customer_org_alias=mapped.customer_org_alias or None,
         customer_member_id=mapped.customer_member_id or None,
         customer_team_id=mapped.customer_team_id or None,
     )
-    return identity if identity.customer_member_id is not None or identity.customer_org_alias is not None else None
+    return _customer_identity_if_named(identity, allow_team_only=allow_team_only)
 
 
 def customer_scope(
@@ -426,6 +437,16 @@ async def _accounting_scope(
     return customer_scope(
         key, entity_id, _SPEND.validate_python(values.get("spend", 0)), related_budget(values.get("budget"), now)
     )
+
+
+@with_service_target(AUTH_OBJECTS_TARGET)
+async def get_bound_customer_organization_hierarchy(
+    customer_org_id: str, prisma_client: "PrismaClient"
+) -> CustomerHierarchyAuth | None:
+    row: Final = await _organization_table(prisma_client).find_unique(
+        where={"customer_org_id": customer_org_id}, include=_ORGANIZATION_INCLUDE
+    )
+    return customer_hierarchy_from_organization_row(row.model_dump(), utc_now()) if row is not None else None
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)
@@ -902,6 +923,115 @@ async def check_customer_hierarchy_access(
     if unavailable is not None:
         raise unavailable
     return measured
+
+
+async def resolve_key_bound_customer_hierarchy(
+    hierarchy: CustomerHierarchyAuth | None,
+    key_metadata: Mapping[str, object],
+    prisma_client: "PrismaClient | None",
+    llm_router: "RegistryReader | None",
+    request_model: str | Sequence[str] | None,
+    route: str,
+    *,
+    member_header: str,
+) -> CustomerHierarchyAuth | None:
+    bound_org_id: Final = key_metadata.get("customer_org_id")
+    if bound_org_id is None:
+        return hierarchy
+    if hierarchy is not None:
+        if hierarchy.customer_org_id != bound_org_id:
+            raise HTTPException(403, "This API key requires a matching customer identity")
+        return hierarchy
+    if not isinstance(bound_org_id, str) or prisma_client is None:
+        raise HTTPException(403, "The API key's customer organization could not be resolved")
+    organization: Final = await get_bound_customer_organization_hierarchy(bound_org_id, prisma_client)
+    if organization is None:
+        raise HTTPException(403, "The API key's customer organization could not be resolved")
+    from litellm.proxy.proxy_server import get_current_spend
+
+    return await check_customer_hierarchy_access(
+        await current_customer_spend(organization, get_current_spend),
+        llm_router,
+        request_model,
+        route,
+        key_metadata,
+        member_header=member_header,
+    )
+
+
+async def resolve_bound_customer_team_or_member(
+    identity: CustomerRequestIdentity | None,
+    key_metadata: Mapping[str, object],
+    prisma_client: "PrismaClient | None",
+    user_api_key_cache: UserApiKeyCache,
+    llm_router: "RegistryReader | None",
+    request_model: str | Sequence[str] | None,
+    route: str,
+    *,
+    member_header: str,
+) -> CustomerHierarchyAuth:
+    from litellm.proxy.proxy_server import get_current_spend
+
+    provided: Final = identity or CustomerRequestIdentity()
+    member: Final = key_metadata.get("customer_member_id")
+    team: Final = key_metadata.get("customer_team_id")
+    if member is not None and (not isinstance(member, str) or provided.customer_member_id not in (None, member)):
+        raise _forbidden("This API key requires a matching customer member", member_header)
+    if team is not None and (not isinstance(team, str) or provided.customer_team_id not in (None, team)):
+        raise _forbidden("This API key requires a matching customer team", CUSTOMER_TEAM_ID_HEADER)
+    if prisma_client is None:
+        raise _forbidden("The API key's customer identity could not be resolved", member_header)
+
+    member_id: Final = member if isinstance(member, str) else provided.customer_member_id
+    team_id: Final = team if isinstance(team, str) else provided.customer_team_id
+    hierarchy: Final = await _load_bound_customer_hierarchy(member_id, team_id, prisma_client, user_api_key_cache)
+    if hierarchy is None or provided.customer_org_alias not in (None, hierarchy.customer_org_alias):
+        raise _forbidden("This API key requires a matching customer identity", member_header)
+    return await check_customer_hierarchy_access(
+        await current_customer_spend(hierarchy, get_current_spend),
+        llm_router,
+        request_model,
+        route,
+        key_metadata,
+        member_header=member_header,
+    )
+
+
+async def _load_bound_customer_hierarchy(
+    member_id: str | None,
+    team_id: str | None,
+    prisma_client: "PrismaClient",
+    user_api_key_cache: UserApiKeyCache,
+) -> CustomerHierarchyAuth | None:
+    if member_id is None:
+        return await _get_bound_customer_team_hierarchy(team_id, prisma_client) if team_id is not None else None
+    hierarchy: Final = await get_customer_hierarchy(member_id, prisma_client, user_api_key_cache)
+    return select_customer_team(hierarchy, team_id) if hierarchy is not None and team_id is not None else hierarchy
+
+
+@with_service_target(AUTH_OBJECTS_TARGET)
+async def _get_bound_customer_team_hierarchy(
+    team_id: str, prisma_client: "PrismaClient"
+) -> CustomerHierarchyAuth | None:
+    row: Final = await _team_table(prisma_client).find_unique(
+        where={"customer_team_id": team_id}, include={**_TEAM_INCLUDE, "parent_org": {"include": _ORGANIZATION_INCLUDE}}
+    )
+    if row is None:
+        return None
+    values: Final = row.model_dump()
+    parent: Final = as_str_mapping(values.get("parent_org"))
+    if parent is None:
+        return None
+    now: Final = utc_now()
+    organization: Final = customer_hierarchy_from_organization_row(parent, now)
+    team: Final = _team_scope(_TeamRow.model_validate(values), now)
+    return organization.model_copy(
+        update={
+            "customer_team_id": team.entity_id,
+            "customer_team_alias": team.alias,
+            "scopes": (*organization.scopes, team),
+        }
+    )
 
 
 def check_customer_hierarchy_key_scope(

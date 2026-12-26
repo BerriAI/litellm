@@ -3261,7 +3261,7 @@ async def test_jwt_passes_whether_the_token_marks_its_email_unverified_to_the_si
     ]
 
 
-def _qa_websocket(messages):
+def _qa_websocket(messages, extra_headers=()):
     async def receive():
         return {"type": "websocket.connect"}
 
@@ -3275,7 +3275,7 @@ def _qa_websocket(messages):
             "scheme": "ws",
             "server": ("localhost", 4000),
             "query_string": b"model=qa-model",
-            "headers": [(b"authorization", b"Bearer qa-key")],
+            "headers": [(b"authorization", b"Bearer qa-key"), *extra_headers],
         },
         receive=receive,
         send=send,
@@ -3349,6 +3349,24 @@ async def test_websocket_inference_is_allowed_when_no_baggage_mapping_is_require
     assert result is authorized
     assert http_auth.await_args.kwargs["api_key"] == "Bearer qa-key"
     assert messages == []
+
+
+@pytest.mark.asyncio
+async def test_fixed_websocket_passes_its_server_model_to_auth():
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket_for_model
+    from litellm.proxy.common_utils.http_parsing_utils import read_raw_json_body, safe_get_request_parsed_body
+
+    authorized: Final = UserAPIKeyAuth(api_key="qa-key")
+    websocket: Final = _qa_websocket([], extra_headers=((b"content-type", b"application/x-www-form-urlencoded"),))
+    with patch(
+        "litellm.proxy.auth.user_api_key_auth.user_api_key_auth", new=AsyncMock(return_value=authorized)
+    ) as http_auth:
+        result: Final = await user_api_key_auth_websocket_for_model(websocket, "qa-model", fixed_model=True)
+
+    assert result is authorized
+    request: Final = http_auth.await_args.kwargs["request"]
+    assert safe_get_request_parsed_body(request) == {"model": "qa-model"}
+    assert await read_raw_json_body(request) == await request.body()
 
 
 async def _auth_then_serve_chat(monkeypatch, general_settings, body, headers):
