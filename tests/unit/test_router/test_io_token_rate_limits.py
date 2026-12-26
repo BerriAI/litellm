@@ -3241,6 +3241,42 @@ async def test_a_fallback_picks_by_the_image_it_downloads_again_after_the_primar
     assert image.call_count == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_answer",
+    [
+        httpx.Response(503, text="busy"),
+        httpx.Response(200, text="<html>not an image</html>"),
+        httpx.ConnectError("first fetch dropped"),
+    ],
+    ids=["503", "page-that-is-not-an-image", "dropped"],
+)
+async def test_a_request_goes_to_the_deployment_its_image_fits_when_the_first_download_answers_badly(
+    first_answer: httpx.Response | Exception, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("pair", "tight", weight=1_000_000, itpm=600),
+            _weighted_deployment("pair", "roomy", weight=1, itpm=1_000_000),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(
+            side_effect=[first_answer, httpx.Response(200, content=image_bytes), httpx.Response(200, content=image_bytes)]
+        )
+        answer: Final = await router.acompletion(model="pair", messages=messages)
+
+    assert answer.choices[0].message.content == "roomy"
+    assert image.call_count == 2
+
+
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
     answer: Final = await router.acompletion(
         model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi", **extra

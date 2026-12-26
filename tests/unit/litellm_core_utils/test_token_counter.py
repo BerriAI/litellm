@@ -4571,15 +4571,17 @@ def test_a_data_uri_to_an_embedding_model_the_cost_map_lacks_counts_as_its_text_
 
 
 class _ImageDownloads:
-    def __init__(self, *outcomes: bytes | Exception) -> None:
+    def __init__(self, *outcomes: bytes | httpx.Response | Exception) -> None:
         self.outcomes: Final = iter(outcomes)
         self.urls: Final[list[str]] = []
 
-    def safe_get(self, _client: object, url: str, **_kwargs: object) -> MagicMock:
+    def safe_get(self, _client: object, url: str, **_kwargs: object) -> MagicMock | httpx.Response:
         self.urls.append(url)
         outcome: Final = next(self.outcomes)
         if isinstance(outcome, Exception):
             raise outcome
+        if isinstance(outcome, httpx.Response):
+            return outcome
         return MagicMock(headers={"Content-Length": str(len(outcome))}, read=MagicMock(return_value=outcome))
 
 
@@ -4653,6 +4655,43 @@ def test_a_failed_image_download_is_not_shared_with_a_later_batch_of_the_same_ca
 
     assert later_batch == ((512, 384), (512, 384))
     assert downloads.urls == [url, url]
+
+
+@pytest.mark.parametrize(
+    "bad_answer",
+    [
+        httpx.Response(503, text="busy"),
+        httpx.Response(200, text="<html>not an image</html>"),
+        httpx.ConnectError("connection dropped"),
+    ],
+    ids=["error-status", "page-that-is-not-an-image", "dropped-connection"],
+)
+def test_a_batch_downloads_an_image_again_once_after_a_bad_first_answer(
+    bad_answer: httpx.Response | Exception, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads: Final = _ImageDownloads(bad_answer, _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call(), image_download_failures_shared():
+        sized: Final = (get_image_dimensions(url), get_image_dimensions(url))
+
+    assert sized == ((512, 384), (512, 384))
+    assert downloads.urls == [url, url]
+
+
+def test_a_batch_does_not_wait_out_an_image_download_that_timed_out_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    downloads: Final = _ImageDownloads(httpx.ReadTimeout("too slow"), _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call(), image_download_failures_shared():
+        with pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+        with pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+
+    assert downloads.urls == [url]
 
 
 def _size_in_thread(url: str) -> Future[tuple[int, int]]:
