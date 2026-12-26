@@ -4742,6 +4742,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "scaledown": _complete_with_provider_config,
             "xai": _complete_with_provider_config,
             "groq": _complete_with_provider_config,
+            "opencode": _complete_with_provider_config,
             "opencode_go": _complete_with_provider_config,
             "bedrock_mantle": _complete_bedrock_mantle,
             "a2a": _complete_with_provider_config,
@@ -5728,6 +5729,7 @@ def completion(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": proxy_server_request,
                         }
                     ),
                     default_header=default_affinity_header,
@@ -6414,8 +6416,8 @@ def embedding(
                 headers=headers or extra_headers,
                 litellm_params=litellm_params_dict,
             )
-        elif custom_llm_provider == "github_copilot":
-            api_key = api_key or litellm.api_key
+        elif custom_llm_provider in ("github_copilot", "opencode", "opencode_go"):
+            api_key = (api_key or litellm.api_key) if custom_llm_provider == "github_copilot" else api_key
             response = base_llm_http_handler.embedding(
                 model=model,
                 input=input,
@@ -6429,6 +6431,7 @@ def embedding(
                 client=client,
                 aembedding=aembedding,
                 litellm_params=litellm_params_dict,
+                headers=None if custom_llm_provider == "github_copilot" else headers or {},
             )
         elif (
             custom_llm_provider == "openai"
@@ -8148,8 +8151,10 @@ def transcription(
         base_model=pricing_model,
     )
 
-    uses_openai_transport: Final = custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS and not (
-        provider_config is not None and provider_config.has_native_transcription_endpoint
+    has_native_endpoint: Final = provider_config is not None and provider_config.has_native_transcription_endpoint
+    uses_openai_transport: Final = (
+        custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS - {"opencode", "opencode_go"}
+        and not has_native_endpoint
     )
 
     if custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS and provider_config is None:
@@ -8495,7 +8500,13 @@ def speech(
         custom_llm_provider=custom_llm_provider,
     )
     response: HttpxBinaryResponseContent | Coroutine[object, object, HttpxBinaryResponseContent] | None = None
-    if custom_llm_provider in ("edenai", "dashscope", "replicate") and text_to_speech_provider_config is not None:
+    if custom_llm_provider == "opencode_go":
+        raise litellm.UnsupportedEndpointError(
+            message=f"{custom_llm_provider}/{model} does not support audio speech.",
+            model=model,
+            llm_provider=custom_llm_provider,
+        )
+    elif custom_llm_provider in ("edenai", "dashscope", "replicate") and text_to_speech_provider_config is not None:
         litellm_params_dict["api_base"] = caller_api_base if custom_llm_provider == "dashscope" else api_base
         response = base_llm_http_handler.text_to_speech_handler(
             model=model,
@@ -8513,7 +8524,7 @@ def speech(
         )
     elif custom_llm_provider == "openai" or (
         custom_llm_provider in litellm.openai_compatible_providers
-        and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS
+        and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS | {"opencode", "opencode_go"}
     ):
         if voice is None or not (isinstance(voice, str)):
             raise litellm.BadRequestError(
@@ -8745,7 +8756,10 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
+    elif (
+        custom_llm_provider in ("gnani", "gradium", "openrouter", "opencode")
+        and text_to_speech_provider_config is not None
+    ):
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:

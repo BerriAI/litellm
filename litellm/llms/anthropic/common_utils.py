@@ -291,7 +291,7 @@ def verifies_claude_thinking_signatures(custom_llm_provider: str | None, model: 
     return upstream is None or not replays_unsigned_thinking(upstream)
 
 
-_ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode_go"})
+_ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode", "opencode_go"})
 
 
 def chat_target_keeps_unsigned_thinking(
