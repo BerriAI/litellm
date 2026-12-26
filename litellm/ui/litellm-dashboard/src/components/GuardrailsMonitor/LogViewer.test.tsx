@@ -114,7 +114,9 @@ describe("GuardrailsMonitor LogViewer failed lookups", () => {
     const timedOut = new ApiError("Spend log lookup by request_id took longer than 30s. Try again", 503, {});
     vi.mocked(uiSpendLogsCall).mockRejectedValue(timedOut);
 
-    renderWithProviders(<LogViewer logs={[guardrailLog]} accessToken="sk-test" />);
+    renderWithProviders(
+      <LogViewer logs={[guardrailLog]} accessToken="sk-test" startDate="2026-09-01" endDate="2026-09-02" />,
+    );
     await userEvent.click(screen.getByText("victim prompt"));
 
     await waitFor(() => {
@@ -128,7 +130,9 @@ describe("GuardrailsMonitor LogViewer failed lookups", () => {
       .mockRejectedValueOnce(new TypeError("Failed to fetch"))
       .mockResolvedValue({ data: [spendLog({ request_id: "provider-victim" })], total: 1 });
 
-    renderWithProviders(<LogViewer logs={[guardrailLog]} accessToken="sk-test" />);
+    renderWithProviders(
+      <LogViewer logs={[guardrailLog]} accessToken="sk-test" startDate="2026-09-01" endDate="2026-09-02" />,
+    );
     await userEvent.click(screen.getByText("victim prompt"));
 
     await waitFor(() => {
