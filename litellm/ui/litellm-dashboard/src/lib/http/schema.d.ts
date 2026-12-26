@@ -18690,7 +18690,7 @@ export interface paths {
          *     probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
          *     and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
          *     no such object, plus a `found` score when the provider sends one).
-         *     TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     TypeSafe, Eevo, Bivia and Sqwish models also take images in `assets`, each one referenced by its key in `state`. A
          *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
          *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
@@ -25430,7 +25430,7 @@ export interface paths {
          *     probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
          *     and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
          *     no such object, plus a `found` score when the provider sends one).
-         *     TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     TypeSafe, Eevo, Bivia and Sqwish models also take images in `assets`, each one referenced by its key in `state`. A
          *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
          *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
@@ -87770,7 +87770,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe, Eevo, Bivia and Sqwish only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -87968,7 +87968,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe, Eevo, Bivia and Sqwish only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -98105,7 +98105,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe, Eevo, Bivia and Sqwish only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -98303,7 +98303,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe, Eevo, Bivia and Sqwish only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
