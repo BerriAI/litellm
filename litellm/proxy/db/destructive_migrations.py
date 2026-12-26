@@ -34,7 +34,11 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_span import db_span
-from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW_SECONDS, SHIPPED_NEWEST_MIGRATION
+from litellm.proxy.db.proxy_worker_heartbeat import (
+    PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
+    SHIPPED_NEWEST_MIGRATION,
+    heartbeat_interval_seconds,
+)
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
 if TYPE_CHECKING:
@@ -63,7 +67,7 @@ SELECT
     )::int AS unsettled_workers,
     COUNT(*) FILTER (WHERE newest_migration = $1::text)::int AS same_workers
 FROM "LiteLLM_ProxyWorkerHeartbeat"
-WHERE last_heartbeat_at > NOW() - make_interval(secs => $3::int)
+WHERE COALESCE(expires_at, last_heartbeat_at + make_interval(secs => $3::int)) > NOW()
 """
 
 
@@ -114,7 +118,7 @@ DESTRUCTIVE_MIGRATIONS: Final = _shipped_destructive_migrations()
 
 def quiet_seconds() -> int:
     configured: Final = int(os.getenv("LITELLM_DESTRUCTIVE_MIGRATION_QUIET_SECONDS", str(DEFAULT_QUIET_SECONDS)))
-    return max(configured, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
+    return max(configured, PROXY_WORKER_LIVENESS_WINDOW_SECONDS, 3 * heartbeat_interval_seconds())
 
 
 def destructive_migrations_enabled() -> bool:

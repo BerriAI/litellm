@@ -70,6 +70,7 @@ class _Prisma:
 def _default_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LITELLM_DESTRUCTIVE_MIGRATION_QUIET_SECONDS", raising=False)
     monkeypatch.delenv("LITELLM_DISABLE_DESTRUCTIVE_MIGRATIONS", raising=False)
+    monkeypatch.delenv("PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS", raising=False)
 
 
 @pytest.mark.asyncio
@@ -192,6 +193,11 @@ async def test_a_failed_read_keeps_the_last_known_answer():
 def test_quiet_window_cannot_be_shorter_than_the_liveness_window(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LITELLM_DESTRUCTIVE_MIGRATION_QUIET_SECONDS", "5")
     assert quiet_seconds() == PROXY_WORKER_LIVENESS_WINDOW_SECONDS
+
+
+def test_quiet_window_expands_for_a_longer_heartbeat_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS", "1800")
+    assert quiet_seconds() == 5400
 
 
 @pytest.mark.asyncio

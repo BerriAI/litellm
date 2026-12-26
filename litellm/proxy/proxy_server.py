@@ -816,7 +816,7 @@ from litellm.proxy.db.master_key_migration import (
     migrate_if_requested,
 )
 from litellm.proxy.db.proxy_worker_heartbeat import (
-    PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS,
+    HeartbeatScheduler,
     ProxyWorkerHeartbeat,
 )
 from litellm.proxy.db.request_error_tracking import (
@@ -13159,20 +13159,13 @@ class ProxyStartupEvent:
 
         ### PROXY WORKER HEARTBEAT ###
         worker_heartbeat: Final = ProxyWorkerHeartbeat(prisma_client=prisma_client)
-        await worker_heartbeat.beat()
-        await destructive_migration_runner.tick(prisma_client)
 
-        async def beat_then_migrate() -> None:
-            await worker_heartbeat.beat()
+        async def run_destructive_migrations() -> None:
             await destructive_migration_runner.tick(prisma_client)
 
-        scheduler.add_job(
-            traced_background_job("worker_heartbeat", beat_then_migrate),
-            "interval",
-            seconds=PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS,
-            id="proxy_worker_heartbeat_job",
-            replace_existing=True,
-            misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+        await worker_heartbeat.start(
+            cast(HeartbeatScheduler, scheduler),  # cast-ok: APScheduler has no stubs for its add_job API
+            after_beat=run_destructive_migrations,
         )
 
         ### RESET BUDGET ###

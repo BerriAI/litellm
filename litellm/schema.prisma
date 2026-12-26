@@ -1482,6 +1482,7 @@ model LiteLLM_ProxyWorkerHeartbeat {
   hostname          String
   started_at        DateTime @default(now())
   last_heartbeat_at DateTime @default(now())
+  expires_at                    DateTime?
   newest_migration              String?
   newest_migration_stable_since DateTime?
 }
