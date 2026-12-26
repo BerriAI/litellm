@@ -694,13 +694,12 @@ def test_models_add_help_says_the_upstream_model_param_is_required(cli_runner):
         (["update", "model-123"], "update"),
     ],
 )
-def test_models_commands_refuse_a_bare_null_for_a_param_litellm_does_not_declare(
-    mock_client, cli_runner, command, sender
-):
-    result = cli_runner.invoke(cli, ["models", *command, "-p", "custom_meta=null"])
+@pytest.mark.parametrize("name", ["custom_meta", "extra_headers", "tools", "tags", "user"])
+def test_models_commands_refuse_a_bare_null(mock_client, cli_runner, command, sender, name):
+    result = cli_runner.invoke(cli, ["models", *command, "-p", f"{name}=null"])
 
     assert result.exit_code == 2, result.output
-    assert "--param custom_meta=null sends nothing the proxy stores" in result.output
+    assert f"--param {name}=null sends nothing the proxy stores" in result.output
     getattr(mock_client.return_value.models, sender).assert_not_called()
 
 
@@ -713,3 +712,48 @@ def test_models_add_sends_a_quoted_null_as_text(mock_client, cli_runner):
 
     assert result.exit_code == 0, result.output
     assert mock_client.return_value.models.new.call_args.kwargs["model_params"]["custom_meta"] == "null"
+
+
+def test_models_add_keeps_a_secret_named_param_as_text_so_the_proxy_encrypts_it(mock_client, cli_runner):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        [
+            "models",
+            "add",
+            "gpt-6.1-sol",
+            "-p",
+            "model=openai/gpt-6.1-sol",
+            "-p",
+            "token=123456",
+            "-p",
+            "client_secret=true",
+            "-p",
+            'watsonx_credentials={"url": "https://watsonx.example"}',
+            "-p",
+            "seconds=8",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = mock_client.return_value.models.new.call_args.kwargs["model_params"]
+    assert {name: value for name, value in sent.items() if name != "model"} == {
+        "token": "123456",
+        "client_secret": "true",
+        "watsonx_credentials": {"url": "https://watsonx.example"},
+        "seconds": 8,
+    }
+
+
+def test_models_add_decodes_a_json_quoted_value(mock_client, cli_runner):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", 'note="a\\nb"', "-p", 'odd="a"b"'],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = mock_client.return_value.models.new.call_args.kwargs["model_params"]
+    assert (sent["note"], sent["odd"]) == ("a\nb", 'a"b')

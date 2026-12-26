@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 
 # local imports
 from ... import Client
@@ -356,6 +357,15 @@ FiniteJsonValue = TypeAliasType(
     "list[FiniteJsonValue] | dict[str, FiniteJsonValue] | str | bool | int | Annotated[float, AllowInfNan(False)] | None",
 )
 _JSON: Final = TypeAdapter[JsonValue](FiniteJsonValue)
+_TEXT: Final = TypeAdapter[str](str)
+_SECRETS: Final = SensitiveDataMasker()
+
+
+def _quoted_text(value: str) -> str:
+    try:
+        return _TEXT.validate_json(value)
+    except ValidationError:
+        return value[1:-1]
 
 
 def _json_container(value: str) -> JsonValue | None:
@@ -397,7 +407,12 @@ def _undeclared_value(value: str) -> JsonValue:
 def _typed_param_value(name: str, value: str) -> JsonValue:
     """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
     if len(value) > 1 and value.startswith('"') and value.endswith('"'):
-        return value[1:-1]
+        return _quoted_text(value)
+    if value.strip() == "null":
+        raise click.UsageError(
+            f"--param {name}=null sends nothing the proxy stores, so leave it out, "
+            f"or send the text null with -p {name}='\"null\"'"
+        )
     if name in _ROUTER_TEXT_PARAMS:
         return value
     from litellm.types.router import updateLiteLLMParams
@@ -407,13 +422,7 @@ def _typed_param_value(name: str, value: str) -> JsonValue:
         return value if _admits_text(declared.annotation) else _container_or_text(value)
     chat_params: Final = _chat_params()
     if name not in chat_params:
-        undeclared: Final = _undeclared_value(value)
-        if undeclared is None:
-            raise click.UsageError(
-                f"--param {name}=null sends nothing the proxy stores, so leave it out, "
-                f"or send the text null with -p {name}='\"null\"'"
-            )
-        return undeclared
+        return value if _SECRETS.is_sensitive_key(name) and _json_container(value) is None else _undeclared_value(value)
     annotation: Final = chat_params[name]
     kind: Final = _scalar_type(annotation)
     if kind is None:
