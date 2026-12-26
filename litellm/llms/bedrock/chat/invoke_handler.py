@@ -175,6 +175,8 @@ class _InvocationTokenCounts(BaseModel):
 
     input_tokens: int = Field(alias="inputTokenCount")
     output_tokens: int = Field(alias="outputTokenCount")
+    cache_read_tokens: int = Field(default=0, alias="cacheReadInputTokenCount")
+    cache_write_tokens: int = Field(default=0, alias="cacheWriteInputTokenCount")
 
 
 _INVOCATION_TOKEN_COUNTS_OR_OTHER: Final[TypeAdapter[_InvocationTokenCounts | object]] = TypeAdapter(
@@ -182,20 +184,27 @@ _INVOCATION_TOKEN_COUNTS_OR_OTHER: Final[TypeAdapter[_InvocationTokenCounts | ob
 )
 
 
+def invocation_metrics_usage(event: Mapping[str, object]) -> Usage | None:
+    counts: Final = _INVOCATION_TOKEN_COUNTS_OR_OTHER.validate_python(event.get("amazon-bedrock-invocationMetrics"))
+    if not isinstance(counts, _InvocationTokenCounts) or not any(
+        (counts.input_tokens, counts.output_tokens, counts.cache_read_tokens, counts.cache_write_tokens)
+    ):
+        return None
+    return converse_config.transform_usage(
+        ConverseTokenUsageBlock(
+            inputTokens=counts.input_tokens,
+            outputTokens=counts.output_tokens,
+            cacheReadInputTokenCount=counts.cache_read_tokens,
+            cacheWriteInputTokenCount=counts.cache_write_tokens,
+        )
+    ).model_copy(update={"completion_tokens_details": None})
+
+
 def _with_invocation_metrics_usage(
     event: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: OpenAIChatCompletionStreamingHandler.chunk_parser takes a dict
-    counts: Final = _INVOCATION_TOKEN_COUNTS_OR_OTHER.validate_python(event.get("amazon-bedrock-invocationMetrics"))
-    if not isinstance(counts, _InvocationTokenCounts):
-        return dict(event)
-    return {
-        **event,
-        "usage": Usage(
-            prompt_tokens=counts.input_tokens,
-            completion_tokens=counts.output_tokens,
-            total_tokens=counts.input_tokens + counts.output_tokens,
-        ),
-    }
+    usage: Final = None if event.get("usage") is not None else invocation_metrics_usage(event)
+    return dict(event) if usage is None else {**event, "usage": usage}
 
 
 def _mistral_invoke_tool_call_chunk(
@@ -405,7 +414,7 @@ def _stream_decoder(
             ),
         )
     if bedrock_invoke_provider == "mistral":
-        return AmazonMistralStreamDecoder(model=model, sync_stream=sync_stream, json_mode=json_mode)
+        return AmazonMistralStreamDecoder(model=model, json_mode=json_mode)
     return AWSEventStreamDecoder(model=model, json_mode=json_mode)
 
 
@@ -675,6 +684,9 @@ class AWSEventStreamDecoder:
         self._content_block_start = 0
         self._content_block_citations: tuple[CitationReferenceBlock, ...] = ()
         self._last_text_span = (0, 0)
+        from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+
+        self._openai_chunks: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
     def check_empty_tool_call_args(self) -> bool:
         """
@@ -1106,6 +1118,9 @@ class AWSEventStreamDecoder:
     ) -> GChunk | ModelResponseStream | dict[str, object]:  # mutable-ok: mirrors override contract
         return self._chunk_parser(chunk_data)
 
+    def _openai_chunk(self, chunk_data: Mapping[str, object]) -> ModelResponseStream:
+        return self._openai_chunks.chunk_parser(chunk=_with_invocation_metrics_usage(chunk_data))
+
     def iter_bytes(
         self, iterator: Iterator[bytes], *, response_headers: Mapping[str, str] | None = None
     ) -> Iterator[GChunk | ModelResponseStream | dict[str, object]]:
@@ -1247,6 +1262,57 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
         return self.anthropic_model_response_iterator.cut_stream_chunk()
 
 
+_ANTHROPIC_STREAM_EVENT_TYPES: Final = frozenset(
+    {
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    }
+)
+_STREAM_CHOICES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _as_delta_choice(choice: Mapping[str, object]) -> Mapping[str, object]:
+    if "delta" in choice:
+        return choice
+    return {
+        "index": choice.get("index", 0),
+        "delta": object_mapping(choice.get("message")) or {"content": choice.get("text")},
+        "finish_reason": choice.get("finish_reason") or choice.get("stop_reason"),
+    }
+
+
+def _with_delta_choices(chunk_data: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **chunk_data,
+        "choices": [
+            _as_delta_choice(choice) for choice in _STREAM_CHOICES.validate_python(chunk_data["choices"] or ())
+        ],
+    }
+
+
+class AmazonUnmappedInvokeStreamDecoder(AWSEventStreamDecoder):
+    """Reads each event by its shape, since an invoke id that names no provider, such as an application inference
+    profile ARN, can front a Claude model or one that streams OpenAI-shaped chunks."""
+
+    def __init__(self, model: str) -> None:
+        super().__init__(model=model)
+        self._anthropic_chunks: Final = AmazonAnthropicClaudeStreamDecoder(model=model, sync_stream=True)
+
+    def chunk_parser(
+        self,
+        chunk_data: dict[str, object],  # mutable-ok: mirrors override contract
+    ) -> GChunk | ModelResponseStream | dict[str, object]:  # mutable-ok: mirrors override contract
+        if chunk_data.get("type") in _ANTHROPIC_STREAM_EVENT_TYPES:
+            return self._anthropic_chunks.chunk_parser(chunk_data)
+        if "choices" in chunk_data:
+            return self._openai_chunk(_with_delta_choices(chunk_data))
+        return super().chunk_parser(chunk_data)
+
+
 class AmazonDeepSeekR1StreamDecoder(AWSEventStreamDecoder):
     def __init__(
         self,
@@ -1283,18 +1349,10 @@ class AmazonOpenAICompatibleStreamDecoder(AWSEventStreamDecoder):
         )
 
     def _chunk_parser(self, chunk_data: dict[str, object]) -> ModelResponseStream:
-        return self.openai_model_response_iterator.chunk_parser(chunk=chunk_data)
+        return self.openai_model_response_iterator.chunk_parser(chunk=_with_invocation_metrics_usage(chunk_data))
 
 
 class AmazonMistralStreamDecoder(AWSEventStreamDecoder):
-    def __init__(self, model: str, sync_stream: bool, json_mode: bool | None = False) -> None:
-        super().__init__(model=model, json_mode=json_mode)
-        from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
-
-        self._openai_chunks: Final = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=sync_stream
-        )
-
     def _chunk_parser(
         self,
         chunk_data: dict[str, object],  # mutable-ok: mirrors override contract
@@ -1303,6 +1361,6 @@ class AmazonMistralStreamDecoder(AWSEventStreamDecoder):
             case _MistralInvokeChatEvent() as event:
                 return _mistral_invoke_chat_chunk(event)
             case _OpenAIDeltaEvent():
-                return self._openai_chunks.chunk_parser(chunk=_with_invocation_metrics_usage(chunk_data))
+                return self._openai_chunk(chunk_data)
             case _:
                 return super()._chunk_parser(chunk_data)
