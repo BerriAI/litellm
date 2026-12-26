@@ -4954,6 +4954,7 @@ class LlmProviders(str, Enum):
     GNANI = "gnani"
     SONIOX = "soniox"
     ZOOM_AI = "zoom_ai"
+    AIRCAPS = "aircaps"
     CEREBRAS = "cerebras"
     NADIR = "nadir"
     AI21_CHAT = "ai21_chat"

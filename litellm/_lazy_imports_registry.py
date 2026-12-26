@@ -634,6 +634,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.zoom_ai.audio_transcription.transformation",
                     "ZoomAIAudioTranscriptionConfig",
                 ),
+                "AirCapsAudioTranscriptionConfig": (
+                    ".llms.aircaps.audio_transcription.transformation",
+                    "AirCapsAudioTranscriptionConfig",
+                ),
                 "GuardrailItem": ("litellm.types.guardrails", "GuardrailItem"),
                 "DefaultTeamSSOParams": ("litellm.types.proxy.management_endpoints.ui_sso", "DefaultTeamSSOParams"),
                 "LiteLLM_UpperboundKeyGenerateParams": (

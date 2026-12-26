@@ -629,6 +629,20 @@
         ],
         "supports_vision": true
     },
+    "aircaps/a5s-async-v1": {
+        "input_cost_per_second": 5e-05,
+        "litellm_provider": "aircaps",
+        "metadata": {
+            "calculation": "$0.18/3600 seconds = $0.00005 per second",
+            "original_pricing_per_hour": 0.18
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://aircaps.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
     "us.writer.palmyra-x4-v1:0": {
         "successor_model": "us.writer.palmyra-x5-v1:0",
         "deprecation_date": "2027-03-09",

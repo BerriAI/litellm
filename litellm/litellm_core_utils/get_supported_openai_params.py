@@ -310,6 +310,13 @@ def get_supported_openai_params(
             )
 
             return ZoomAIAudioTranscriptionConfig().get_supported_openai_params(model=model)
+    elif custom_llm_provider == "aircaps":
+        if request_type == "transcription":
+            from litellm.llms.aircaps.audio_transcription.transformation import (
+                AirCapsAudioTranscriptionConfig,
+            )
+
+            return AirCapsAudioTranscriptionConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider in litellm._custom_providers:
         if request_type == "chat_completion":
             provider_config = litellm.ProviderConfigManager.get_provider_chat_config(

@@ -11990,6 +11990,12 @@ class ProviderConfigManager:
             )
 
             return ZoomAIAudioTranscriptionConfig()
+        elif litellm.LlmProviders.AIRCAPS == provider:
+            from litellm.llms.aircaps.audio_transcription.transformation import (
+                AirCapsAudioTranscriptionConfig,
+            )
+
+            return AirCapsAudioTranscriptionConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
             bare_vertex_model: Final = model.removeprefix("vertex_ai/")
             if bare_vertex_model.startswith("gemini") and "transcribe" in bare_vertex_model:

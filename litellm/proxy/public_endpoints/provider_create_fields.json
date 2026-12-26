@@ -4943,6 +4943,24 @@
     "default_model_placeholder": "zoom_ai/zoom-scribe-en"
   },
   {
+    "provider": "AIRCAPS",
+    "provider_display_name": "AirCaps AI",
+    "litellm_provider": "aircaps",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "AirCaps AI API Key",
+        "placeholder": null,
+        "tooltip": "Get your key at https://console.aircaps.ai/api-keys. Supports A5S Async v1 on /v1/audio/transcriptions.",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "aircaps/a5s-async-v1"
+  },
+  {
     "provider": "CURSOR",
     "provider_display_name": "Cursor",
     "litellm_provider": "cursor",

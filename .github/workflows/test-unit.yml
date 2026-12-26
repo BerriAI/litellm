@@ -431,6 +431,7 @@ jobs:
               tests/unit/llms/you_com
               tests/unit/llms/zai
               tests/unit/llms/zoom_ai
+              tests/unit/llms/aircaps
             python-version: "3.12"
             workers: 4
             reruns: 0
