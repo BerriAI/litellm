@@ -753,6 +753,18 @@
       "oauth_client": {"vendor": "dropbox", "vendor_name": "Dropbox", "setup_url": "https://help.dropbox.com/integrations/connect-dropbox-mcp-server", "scopes": ["account_info.read", "files.metadata.read", "files.content.read", "files.content.write", "sharing.read", "sharing.write", "file_requests.read", "file_requests.write"]}
     },
     {
+      "name": "everyinfra",
+      "title": "EveryInfra",
+      "description": "Structured public web data across 150+ platforms (1,600+ APIs in 11 categories), 9 per-platform video transcripts, and 17 web search, read, map, and crawl tools via one unified MCP endpoint",
+      "icon_url": "https://everyinfra.com/icon.svg",
+      "category": "Search",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.everyinfra%2Feveryinfra",
+      "transport": "http",
+      "url": "https://api.everyinfra.com/mcp/all",
+      "env_vars": [],
+      "auth_type": "oauth2"
+    },
+    {
       "name": "postman",
       "title": "Postman",
       "description": "Work with Postman collections, workspaces, and APIs. For EU data, use https://mcp.eu.postman.com/mcp with an API key.",
