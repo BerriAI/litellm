@@ -1581,3 +1581,58 @@ async def test_a_long_conversation_scans_exactly_the_reasoning_its_target_sends(
     await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
 
     assert data["messages"] == (_with_canary_masked(request)["messages"] if masked else request["messages"])
+
+
+FAKE_SIGNED_CHAT_TURN: Final = _turn(
+    reasoning_content=f"Plan {CANARY}",
+    thinking_blocks=[{"type": "thinking", "thinking": "The user wants OK.", "signature": SIGNATURE}],
+)
+CLAUDE_MULTI_BLOCK_REPLIES: Final = [
+    _turn(
+        reasoning_content=joiner.join((f"Plan {CANARY}", "Then answer.")),
+        thinking_blocks=[
+            {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE},
+            {"type": "thinking", "thinking": "Then answer.", "signature": SIGNATURE},
+        ],
+    )
+    for joiner in ("", "\n")
+]
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_guardrail_stops_chat_reasoning_that_only_sits_beside_a_signed_block_on_claude(
+    targets: litellm.Router,
+) -> None:
+    with pytest.raises(GuardrailRaisedException):
+        await _chat_handler(targets).process_input_messages(
+            data=_chat_request("claude", deepcopy(FAKE_SIGNED_CHAT_TURN), fallbacks=["deepseek"]),
+            guardrail_to_apply=CanaryBlockingGuardrail(),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "encrypted_content", [_minted_item("The user wants OK.")["encrypted_content"], "gAAAAABopaque"]
+)
+async def test_a_blocking_guardrail_stops_a_summary_that_only_sits_beside_encrypted_content_on_claude(
+    encrypted_content: str, targets: litellm.Router
+) -> None:
+    item: Final = {**_summary_item(f"Plan {CANARY}"), "encrypted_content": encrypted_content}
+
+    with pytest.raises(GuardrailRaisedException):
+        await _responses_handler(targets).process_input_messages(
+            data={**_responses_request("claude", item), "fallbacks": ["deepseek"]},
+            guardrail_to_apply=CanaryBlockingGuardrail(),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claude_reply", CLAUDE_MULTI_BLOCK_REPLIES)
+async def test_a_blocking_guardrail_lets_claude_continue_from_a_reply_with_several_signed_blocks(
+    claude_reply: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = _chat_request("claude", deepcopy(claude_reply), fallbacks=["deepseek"])
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    assert data["messages"][1] == claude_reply

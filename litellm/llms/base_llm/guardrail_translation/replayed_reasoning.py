@@ -322,18 +322,26 @@ def _reasoning_detail_texts(msg_idx: int, details: object) -> Iterator[ReplayedR
         yield from _detail_texts(msg_idx, detail_idx, detail)
 
 
+def _joined(texts: Sequence[str]) -> frozenset[str]:
+    return frozenset(("".join(texts), "\n".join(texts))) if texts else frozenset()
+
+
+def _signed_thinking_copies(blocks: Sequence[ReplayedReasoningText]) -> frozenset[str]:
+    return (
+        _joined([block.text for block in blocks]) if blocks and all(block.signed for block in blocks) else frozenset()
+    )
+
+
 def _chat_message_texts(msg_idx: int, message: Mapping[str, object]) -> Iterator[ReplayedReasoningText]:
     if message.get("role") != "assistant":
         return
-    thinking: Final = (
-        *thinking_texts(msg_idx, "thinking_blocks", message.get("thinking_blocks")),
-        *thinking_texts(msg_idx, "content", message.get("content")),
-    )
-    copies_signed_thinking: Final = any(item.signed for item in thinking)
+    blocks: Final = tuple(thinking_texts(msg_idx, "thinking_blocks", message.get("thinking_blocks")))
+    parts: Final = tuple(thinking_texts(msg_idx, "content", message.get("content")))
+    signed_copies: Final = _signed_thinking_copies(blocks) | _signed_thinking_copies(parts)
     for field in ("reasoning_content", "reasoning", "thinking"):
         if (top_level := _optional_str(message.get(field))) is not None:
             yield ReplayedReasoningText(
-                msg_idx, (), field, top_level, signed=field == "reasoning_content" and copies_signed_thinking
+                msg_idx, (), field, top_level, signed=field == "reasoning_content" and top_level in signed_copies
             )
     yield from _reasoning_detail_texts(msg_idx, message.get("reasoning_details"))
     stored: Final = _optional_str(
@@ -341,7 +349,8 @@ def _chat_message_texts(msg_idx: int, message: Mapping[str, object]) -> Iterator
     )
     if stored is not None:
         yield ReplayedReasoningText(msg_idx, ("provider_specific_fields",), "reasoning_content", stored)
-    yield from thinking
+    yield from blocks
+    yield from parts
     yield from _think_chunk_texts(msg_idx, message.get("content"))
 
 
@@ -637,16 +646,16 @@ async def sent_messages_thinking(
 def _reasoning_item_texts(item_idx: int, item: Mapping[str, object]) -> Iterator[ReplayedReasoningText]:
     if item.get("type") != "reasoning":
         return
-    beside_encrypted_thinking: Final = _optional_str(item.get("encrypted_content")) is not None
-    for part_idx, part in enumerate(as_object_list(item.get("summary")) or ()):
-        match part:
-            case {"text": str(text)} if text:
-                yield ReplayedReasoningText(
-                    item_idx, ("summary", part_idx), "text", text, signed=beside_encrypted_thinking
-                )
-            case _:
-                pass
-    for block_idx, text in thinking_block_texts(item.get("encrypted_content")).items():
+    minted: Final = thinking_block_texts(item.get("encrypted_content"))
+    summary: Final = tuple(
+        (part_idx, text)
+        for part_idx, part in enumerate(as_object_list(item.get("summary")) or ())
+        if (text := _optional_str((as_str_mapping(part) or _NO_FIELDS).get("text"))) is not None
+    )
+    copies_minted_thinking: Final = bool(_joined([text for _, text in summary]) & _joined(tuple(minted.values())))
+    for part_idx, text in summary:
+        yield ReplayedReasoningText(item_idx, ("summary", part_idx), "text", text, signed=copies_minted_thinking)
+    for block_idx, text in minted.items():
         yield ReplayedReasoningText(item_idx, ("encrypted_content", block_idx), "thinking", text, signed=True)
 
 
