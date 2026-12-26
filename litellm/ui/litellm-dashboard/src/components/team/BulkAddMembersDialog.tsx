@@ -1,5 +1,6 @@
 import { UserPlus } from "lucide-react";
 import { useId, useState, type ChangeEvent } from "react";
+import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { useBulkAddTeamMembers } from "@/app/(dashboard)/hooks/teams/useBulkAddTeamMembers";
 import type { Member } from "@/components/networking";
@@ -11,13 +12,10 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  BULK_ADD_MEMBERS_LIMIT,
-  isValidMemberBudget,
-  parseMemberList,
-  type AddedOutcome,
-  type MemberRole,
-} from "./bulkAddTeamMembers";
+import { useZodForm } from "@/lib/forms/useZodForm";
+import { mapBulkAddMembersInput } from "./bulk-add-members-form/mapper";
+import { bulkAddMembersSchema, emptyBulkAddMembersForm } from "./bulk-add-members-form/schema";
+import { BULK_ADD_MEMBERS_LIMIT, parseMemberList, type AddedOutcome, type MemberRole } from "./bulkAddTeamMembers";
 
 interface BulkAddMembersProps {
   canEdit: boolean;
@@ -26,10 +24,7 @@ interface BulkAddMembersProps {
   onMembersAdded: () => void;
 }
 
-type FormValues = Readonly<{ text: string; role: MemberRole; budget: string }>;
 type FailedOutcome = Extract<AddedOutcome, { status: "failed" }>;
-
-const EMPTY_FORM: FormValues = { text: "", role: "user", budget: "" };
 
 const SKIP_REASON_KEYS = {
   invalid: "teams.bulkAddMembers.skipReason.invalid",
@@ -130,28 +125,40 @@ interface BulkAddMembersDialogProps extends Omit<BulkAddMembersProps, "canEdit">
   onClose: () => void;
 }
 
-export default function BulkAddMembersDialog({
+interface BulkAddMembersDialogBodyProps {
+  teamId: string;
+  members: Member[];
+  isPending: boolean;
+  mutate: ReturnType<typeof useBulkAddTeamMembers>["mutate"];
+  onClose: () => void;
+  onMembersAdded: () => void;
+}
+
+function BulkAddMembersDialogBody({
   teamId,
   members,
-  open,
+  isPending,
+  mutate,
   onClose,
   onMembersAdded,
-}: BulkAddMembersDialogProps) {
+}: BulkAddMembersDialogBodyProps) {
   const { t } = useTranslation();
   const fieldId = useId();
-  const [values, setValues] = useState<FormValues>(EMPTY_FORM);
+  const form = useZodForm(bulkAddMembersSchema, { defaultValues: emptyBulkAddMembersForm });
+  const { field: textField } = useController({ control: form.control, name: "text" });
+  const { field: roleField } = useController({ control: form.control, name: "role" });
+  const { field: budgetField } = useController({ control: form.control, name: "budget" });
   const [outcomes, setOutcomes] = useState<readonly AddedOutcome[] | null>(null);
   const [processed, setProcessed] = useState(0);
-  const { mutate, isPending } = useBulkAddTeamMembers();
   const existingEmails = members.flatMap((member) => (member.user_email ? [member.user_email] : []));
-  const { emails, skipped } = parseMemberList(values.text, existingEmails);
+  const { emails, skipped } = parseMemberList(textField.value, existingEmails);
   const overLimit = emails.length > BULK_ADD_MEMBERS_LIMIT;
-  const budgetValid = isValidMemberBudget(values.budget);
+  const budgetValid = bulkAddMembersSchema.shape.budget.safeParse(budgetField.value).success;
   const canSubmit = emails.length > 0 && !overLimit && budgetValid;
   const roleLabels = { user: t("teams.bulkAddMembers.roles.user"), admin: t("teams.bulkAddMembers.roles.admin") };
 
   const close = () => {
-    setValues(EMPTY_FORM);
+    form.reset(emptyBulkAddMembersForm);
     setOutcomes(null);
     onClose();
   };
@@ -160,7 +167,7 @@ export default function BulkAddMembersDialog({
     const file = event.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => setValues((current) => ({ ...current, text: String(reader.result ?? "") }));
+    reader.onload = () => textField.onChange(String(reader.result ?? ""));
     reader.readAsText(file);
   };
 
@@ -171,106 +178,126 @@ export default function BulkAddMembersDialog({
 
   const submit = () => {
     setProcessed(0);
-    const input = { teamId, emails, role: values.role, budget: values.budget, onProgress: setProcessed };
+    const input = mapBulkAddMembersInput(teamId, emails, form.getValues(), setProcessed);
     mutate(input, { onSuccess: showOutcomes });
   };
+
+  if (outcomes !== null) {
+    return <SubmissionResult outcomes={outcomes} onBack={() => setOutcomes(null)} onClose={close} />;
+  }
+
+  return (
+    <>
+      <p className="text-sm text-muted-foreground">{t("teams.bulkAddMembers.description")}</p>
+      <div className="flex flex-col gap-4">
+        <Field data-invalid={overLimit}>
+          <FieldLabel htmlFor={`${fieldId}-emails`}>{t("teams.bulkAddMembers.fields.emails.label")}</FieldLabel>
+          <Textarea
+            id={`${fieldId}-emails`}
+            className="max-h-48 font-mono text-xs"
+            rows={6}
+            value={textField.value}
+            onChange={(event) => textField.onChange(event.target.value)}
+          />
+          <FieldDescription>{t("teams.bulkAddMembers.fields.emails.description")}</FieldDescription>
+          {overLimit && (
+            <FieldError>{t("teams.bulkAddMembers.overLimit", { limit: BULK_ADD_MEMBERS_LIMIT })}</FieldError>
+          )}
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`${fieldId}-file`}>{t("teams.bulkAddMembers.fields.file.label")}</FieldLabel>
+          <Input id={`${fieldId}-file`} type="file" accept=".csv,.txt,text/csv,text/plain" onChange={loadFile} />
+        </Field>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Field>
+            <FieldLabel htmlFor={`${fieldId}-role`}>{t("teams.bulkAddMembers.fields.role.label")}</FieldLabel>
+            <Select
+              items={roleLabels}
+              value={roleField.value}
+              onValueChange={(role: MemberRole | null) => roleField.onChange(role ?? emptyBulkAddMembersForm.role)}
+            >
+              <SelectTrigger id={`${fieldId}-role`} className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="user">{roleLabels.user}</SelectItem>
+                <SelectItem value="admin">{roleLabels.admin}</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field data-invalid={!budgetValid}>
+            <FieldLabel htmlFor={`${fieldId}-budget`}>{t("teams.bulkAddMembers.fields.budget.label")}</FieldLabel>
+            <Input
+              id={`${fieldId}-budget`}
+              inputMode="decimal"
+              value={budgetField.value}
+              onChange={(event) => budgetField.onChange(event.target.value)}
+            />
+            <FieldDescription>{t("teams.bulkAddMembers.fields.budget.description")}</FieldDescription>
+            {!budgetValid && <FieldError>{t("teams.bulkAddMembers.fields.budget.invalid")}</FieldError>}
+          </Field>
+        </div>
+        <p role="status" className="text-sm">
+          {t("teams.bulkAddMembers.preview", { count: emails.length })}
+        </p>
+        {skipped.length > 0 && (
+          <Alert>
+            <AlertTitle>{t("teams.bulkAddMembers.skippedTitle", { count: skipped.length })}</AlertTitle>
+            <AlertDescription>
+              <ul className="max-h-32 list-disc overflow-auto pl-4">
+                {skipped.map((entry, index) => (
+                  <li key={`${entry.value}-${index}`}>
+                    <span className="font-mono text-xs">{entry.value}</span>: {t(SKIP_REASON_KEYS[entry.reason])}
+                  </li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
+      </div>
+      <DialogFooter>
+        <Button variant="outline" onClick={close} disabled={isPending}>
+          {t("teams.bulkAddMembers.cancel")}
+        </Button>
+        <Button onClick={submit} disabled={isPending || !canSubmit}>
+          {isPending
+            ? t("teams.bulkAddMembers.adding", { processed, total: emails.length })
+            : t("teams.bulkAddMembers.add", { count: emails.length })}
+        </Button>
+      </DialogFooter>
+    </>
+  );
+}
+
+export default function BulkAddMembersDialog({
+  teamId,
+  members,
+  open,
+  onClose,
+  onMembersAdded,
+}: BulkAddMembersDialogProps) {
+  const { t } = useTranslation();
+  const { mutate, isPending } = useBulkAddTeamMembers();
 
   return (
     <Dialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && !isPending) close();
+        if (!nextOpen && !isPending) onClose();
       }}
     >
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{t("teams.bulkAddMembers.title")}</DialogTitle>
         </DialogHeader>
-        {outcomes === null ? (
-          <>
-            <p className="text-sm text-muted-foreground">{t("teams.bulkAddMembers.description")}</p>
-            <div className="flex flex-col gap-4">
-              <Field data-invalid={overLimit}>
-                <FieldLabel htmlFor={`${fieldId}-emails`}>{t("teams.bulkAddMembers.fields.emails.label")}</FieldLabel>
-                <Textarea
-                  id={`${fieldId}-emails`}
-                  className="max-h-48 font-mono text-xs"
-                  rows={6}
-                  value={values.text}
-                  onChange={(event) => setValues((current) => ({ ...current, text: event.target.value }))}
-                />
-                <FieldDescription>{t("teams.bulkAddMembers.fields.emails.description")}</FieldDescription>
-                {overLimit && (
-                  <FieldError>{t("teams.bulkAddMembers.overLimit", { limit: BULK_ADD_MEMBERS_LIMIT })}</FieldError>
-                )}
-              </Field>
-              <Field>
-                <FieldLabel htmlFor={`${fieldId}-file`}>{t("teams.bulkAddMembers.fields.file.label")}</FieldLabel>
-                <Input id={`${fieldId}-file`} type="file" accept=".csv,.txt,text/csv,text/plain" onChange={loadFile} />
-              </Field>
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Field>
-                  <FieldLabel htmlFor={`${fieldId}-role`}>{t("teams.bulkAddMembers.fields.role.label")}</FieldLabel>
-                  <Select
-                    items={roleLabels}
-                    value={values.role}
-                    onValueChange={(role: MemberRole | null) =>
-                      setValues((current) => ({ ...current, role: role ?? "user" }))
-                    }
-                  >
-                    <SelectTrigger id={`${fieldId}-role`} className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="user">{roleLabels.user}</SelectItem>
-                      <SelectItem value="admin">{roleLabels.admin}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </Field>
-                <Field data-invalid={!budgetValid}>
-                  <FieldLabel htmlFor={`${fieldId}-budget`}>{t("teams.bulkAddMembers.fields.budget.label")}</FieldLabel>
-                  <Input
-                    id={`${fieldId}-budget`}
-                    inputMode="decimal"
-                    value={values.budget}
-                    onChange={(event) => setValues((current) => ({ ...current, budget: event.target.value }))}
-                  />
-                  <FieldDescription>{t("teams.bulkAddMembers.fields.budget.description")}</FieldDescription>
-                  {!budgetValid && <FieldError>{t("teams.bulkAddMembers.fields.budget.invalid")}</FieldError>}
-                </Field>
-              </div>
-              <p role="status" className="text-sm">
-                {t("teams.bulkAddMembers.preview", { count: emails.length })}
-              </p>
-              {skipped.length > 0 && (
-                <Alert>
-                  <AlertTitle>{t("teams.bulkAddMembers.skippedTitle", { count: skipped.length })}</AlertTitle>
-                  <AlertDescription>
-                    <ul className="max-h-32 list-disc overflow-auto pl-4">
-                      {skipped.map((entry, index) => (
-                        <li key={`${entry.value}-${index}`}>
-                          <span className="font-mono text-xs">{entry.value}</span>: {t(SKIP_REASON_KEYS[entry.reason])}
-                        </li>
-                      ))}
-                    </ul>
-                  </AlertDescription>
-                </Alert>
-              )}
-            </div>
-            <DialogFooter>
-              <Button variant="outline" onClick={close} disabled={isPending}>
-                {t("teams.bulkAddMembers.cancel")}
-              </Button>
-              <Button onClick={submit} disabled={isPending || !canSubmit}>
-                {isPending
-                  ? t("teams.bulkAddMembers.adding", { processed, total: emails.length })
-                  : t("teams.bulkAddMembers.add", { count: emails.length })}
-              </Button>
-            </DialogFooter>
-          </>
-        ) : (
-          <SubmissionResult outcomes={outcomes} onBack={() => setOutcomes(null)} onClose={close} />
-        )}
+        <BulkAddMembersDialogBody
+          teamId={teamId}
+          members={members}
+          isPending={isPending}
+          mutate={mutate}
+          onClose={onClose}
+          onMembersAdded={onMembersAdded}
+        />
       </DialogContent>
     </Dialog>
   );

@@ -3,6 +3,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Ban, CalendarClock, ChevronDown, CircleCheck, DollarSign, Gauge, ListChecks, Trash2 } from "lucide-react";
 import { useId, useState, type FormEvent } from "react";
+import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
 import { invalidateKeyQueries } from "@/app/(dashboard)/hooks/keys/useKeys";
@@ -28,12 +29,14 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Field, FieldDescription, FieldError, FieldLabel, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
+import { mapTeamKeyBulkEdit } from "./team-keys-bulk-edit-form/mapper";
+import { emptyTeamKeysBulkInputs, teamKeysBulkEditSchema } from "./team-keys-bulk-edit-form/schema";
 import {
   TEAM_KEY_BULK_LIMIT,
   applyToEachKey,
-  buildTeamKeyUpdateFields,
   bulkUpdateOutcomes,
   type TeamKeyBulkAction,
   type TeamKeyBulkInputs,
@@ -62,8 +65,6 @@ interface TeamKeysBulkActionsProps {
   onSelectionModeChange: (enabled: boolean) => void;
   onKeysChanged: (tokens: readonly string[]) => void;
 }
-
-const EMPTY_INPUTS: TeamKeyBulkInputs = { budget: "", tpm: "", rpm: "", duration: "" };
 
 export function TeamKeysBulkActions({
   teamId,
@@ -259,15 +260,23 @@ function TeamKeysBulkDialog({
 }: TeamKeysBulkDialogProps) {
   const { t } = useTranslation();
   const fieldId = useId();
-  const [inputs, setInputs] = useState<TeamKeyBulkInputs>(EMPTY_INPUTS);
+  const { control } = useZodForm(teamKeysBulkEditSchema, { defaultValues: emptyTeamKeysBulkInputs });
+  const { field: budgetField } = useController({ control, name: "budget" });
+  const { field: tpmField } = useController({ control, name: "tpm" });
+  const { field: rpmField } = useController({ control, name: "rpm" });
+  const { field: durationField } = useController({ control, name: "duration" });
+  const inputs: TeamKeyBulkInputs = {
+    budget: budgetField.value,
+    tpm: tpmField.value,
+    rpm: rpmField.value,
+    duration: durationField.value,
+  };
   const isEdit = action !== "block" && action !== "unblock";
-  const fields = isEdit ? buildTeamKeyUpdateFields(action, inputs) : null;
+  const fields = isEdit ? mapTeamKeyBulkEdit(action, inputs) : null;
   const touched = Object.values(inputs).some((value) => value !== "");
   const invalid = isEdit && touched && fields === null;
   const complete = !isEdit || fields !== null;
   const canApply = !pending && targets.length > 0 && complete;
-  const setInput = (name: keyof TeamKeyBulkInputs, value: string) =>
-    setInputs((current) => ({ ...current, [name]: value }));
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -303,8 +312,8 @@ function TeamKeysBulkDialog({
                     type="number"
                     min={0}
                     step="any"
-                    value={inputs.budget}
-                    onChange={(event) => setInput("budget", event.target.value)}
+                    value={budgetField.value}
+                    onChange={(event) => budgetField.onChange(event.target.value)}
                     aria-invalid={invalid}
                   />
                 </Field>
@@ -320,8 +329,8 @@ function TeamKeysBulkDialog({
                       type="number"
                       min={0}
                       step={1}
-                      value={inputs.tpm}
-                      onChange={(event) => setInput("tpm", event.target.value)}
+                      value={tpmField.value}
+                      onChange={(event) => tpmField.onChange(event.target.value)}
                       aria-invalid={invalid}
                     />
                   </Field>
@@ -334,8 +343,8 @@ function TeamKeysBulkDialog({
                       type="number"
                       min={0}
                       step={1}
-                      value={inputs.rpm}
-                      onChange={(event) => setInput("rpm", event.target.value)}
+                      value={rpmField.value}
+                      onChange={(event) => rpmField.onChange(event.target.value)}
                       aria-invalid={invalid}
                     />
                     <FieldDescription>{t("teams.virtualKeysTable.bulkActions.fields.rateLimitsHint")}</FieldDescription>
@@ -349,8 +358,8 @@ function TeamKeysBulkDialog({
                   </FieldLabel>
                   <Input
                     id={`${fieldId}-duration`}
-                    value={inputs.duration}
-                    onChange={(event) => setInput("duration", event.target.value)}
+                    value={durationField.value}
+                    onChange={(event) => durationField.onChange(event.target.value)}
                     aria-invalid={invalid}
                   />
                   <FieldDescription>{t("teams.virtualKeysTable.bulkActions.fields.durationHint")}</FieldDescription>
