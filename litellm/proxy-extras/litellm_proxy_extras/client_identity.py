@@ -32,12 +32,12 @@ def with_client_identity(
     """``libpq_pairs`` presenting the client certificate Prisma presents for ``sslidentity``.
     libpq cannot read PKCS#12, so the identity is converted to PEM once per process and held in
     in-memory files libpq opens through ``/proc/self/fd`` on Linux, else written to the first of
-    ``folders`` that takes it, ``None`` being the temp directory, and removed at exit. It replaces any
-    libpq ``sslcert``/``sslkey`` pair, and the key is encrypted with a random passphrase that only
-    this process's ``sslpassword`` carries."""
+    ``folders`` that takes it, ``None`` being the temp directory, and removed at exit. The key is
+    encrypted with a random passphrase that only this process's ``sslpassword`` carries. A URL that
+    already carries libpq's own ``sslkey`` keeps that client certificate."""
     params: Final = dict(prisma_pairs)
     identity_path: Final = params.get("sslidentity")
-    if identity_path is None or params.get("sslmode") == "disable":
+    if identity_path is None or params.get("sslmode") == "disable" or "sslkey" in dict(libpq_pairs):
         return libpq_pairs
     with _CONVERSION_LOCK:
         pem: Final = _pem_identity(identity_path, params.get("sslpassword"), in_memory, folders)

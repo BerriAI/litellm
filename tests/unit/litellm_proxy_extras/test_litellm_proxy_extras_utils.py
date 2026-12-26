@@ -1987,17 +1987,21 @@ class TestStripPrismaQueryParamsClientIdentity:
         key: Final = load_pem_private_key(Path(query["sslkey"]).read_bytes(), query["sslpassword"].encode())
         assert key.public_key() == identity.client_public_key
 
-    def test_the_identity_replaces_a_libpq_client_certificate_pair(self, tmp_path: Path) -> None:
-        identity: Final = _client_identity(tmp_path, None)
+    def test_a_libpq_client_certificate_pair_is_kept_over_the_identity(self, tmp_path: Path) -> None:
+        identity: Final = _client_identity(tmp_path, "p12-pass")
         url: Final = (
             f"postgresql://writer/db?sslmode=require&sslcert=/other/client.crt&sslkey=/other/client.key"
-            f"&sslidentity={identity.p12}"
+            f"&sslidentity={identity.p12}&sslpassword=p12-pass"
         )
 
         pairs: Final = parse_qsl(urlparse(ProxyExtrasDBManager._strip_prisma_query_params(url)).query)
 
-        assert sorted(k for k, _ in pairs) == ["sslcert", "sslkey", "sslmode", "sslpassword"]
-        assert x509.load_pem_x509_certificates(Path(dict(pairs)["sslcert"]).read_bytes())[0] == identity.client_cert
+        assert pairs == [
+            ("sslmode", "require"),
+            ("sslcert", "/other/client.crt"),
+            ("sslkey", "/other/client.key"),
+            ("sslpassword", "p12-pass"),
+        ]
 
     @pytest.mark.parametrize(
         "unusable_identity",
