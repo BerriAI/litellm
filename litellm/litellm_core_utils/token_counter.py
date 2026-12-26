@@ -322,15 +322,6 @@ def image_download_failures_shared() -> Generator[None]:
         yield
     finally:
         _unread_image_sizes_shared.reset(token)
-        _forget_unread_image_sizes()
-
-
-def _forget_unread_image_sizes() -> None:
-    sizes: Final = _image_sizes_this_call.get()
-    if sizes is None:
-        return
-    for url in tuple(url for url, sizing in sizes.items() if _not_read_from_an_image(sizing)):
-        del sizes[url]
 
 
 def _not_read_from_an_image(sizing: Future[_ImageSize]) -> bool:

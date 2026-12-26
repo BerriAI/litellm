@@ -4674,6 +4674,50 @@ def test_a_sizing_waiting_on_the_same_calls_failed_download_fails_with_it(monkey
     assert all(isinstance(error, ValueError) for error in errors)
 
 
+def test_failure_sharing_ends_cleanly_while_other_threads_of_the_call_size_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _unreachable(_client: object, _url: str, **_kwargs: object) -> MagicMock:
+        raise httpx.ConnectError("unreachable")
+
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _unreachable)
+    stop: Final = threading.Event()
+    sized_urls: Final[SimpleQueue[str]] = SimpleQueue()
+
+    def _size_new_urls() -> None:
+        while not stop.is_set():
+            url: Final = f"https://example.com/{uuid4().hex}.png"
+            with contextlib.suppress(ValueError):
+                get_image_dimensions(url)
+            sized_urls.put(url)
+
+    def _share_failures_then_stop() -> bool:
+        with image_download_failures_shared():
+            return True
+
+    switch_interval: Final = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        with image_urls_sized_once_per_call():
+            sizers: Final = tuple(
+                threading.Thread(target=contextvars.copy_context().run, args=(_size_new_urls,), daemon=True)
+                for _ in range(3)
+            )
+            for sizer in sizers:
+                sizer.start()
+            try:
+                ended: Final = sum(_share_failures_then_stop() for _ in range(300))
+            finally:
+                stop.set()
+                for sizer in sizers:
+                    sizer.join(30)
+    finally:
+        sys.setswitchinterval(switch_interval)
+
+    assert ended == 300
+    assert not sized_urls.empty()
+
+
 def _jpeg_640(exif: bytes = b"", icc_profile: bytes = b"") -> bytes:
     buffer: Final = io.BytesIO()
     Image.new("RGB", (640, 640)).save(buffer, "JPEG", exif=exif, icc_profile=icc_profile)
