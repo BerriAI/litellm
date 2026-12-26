@@ -18,6 +18,7 @@ from litellm.constants import (
     KEY_EXPIRY_ALERT_JOB_NAME,
     KEY_EXPIRY_ALERT_MAX_DAYS,
     LITELLM_KEY_EXPIRY_ALERT_CHECK_INTERVAL_SECONDS,
+    UI_SESSION_TOKEN_TEAM_ID,
 )
 from litellm.proxy.common_utils.key_expiry_alert_manager import KeyExpiryAlertManager
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -63,12 +64,14 @@ async def test_database_query_filters_opt_in_and_batches_distinct_owners(clock_t
     email: Final = MagicMock(send_key_expiring_email=AsyncMock())
     await KeyExpiryAlertManager(db, DualCache(), email, lambda: clock_time).process_alerts()
     db.db.query_raw.assert_awaited_once()
-    query, start, end, default_end = db.db.query_raw.call_args.args
+    query, start, end, default_end, excluded_team = db.db.query_raw.call_args.args
     assert "SELECT token, key_alias, key_name, user_id, expires, metadata" in query
     assert "expires IS NOT NULL AND expires > $1::timestamp AND expires <= $2::timestamp" in query
     assert "(metadata ? 'key_expiry_alert_days' OR expires <= $3::timestamp)" in query
     assert "user_id IS NOT NULL AND (blocked = FALSE OR blocked IS NULL)" in query
     assert (start, end, default_end) == (NOW, NOW + timedelta(days=KEY_EXPIRY_ALERT_MAX_DAYS), NOW)
+    assert "(team_id IS NULL OR team_id <> $4)" in query
+    assert excluded_team == UI_SESSION_TOKEN_TEAM_ID
     assert start.tzinfo is timezone.utc
     assert end.tzinfo is timezone.utc
     db.db.litellm_usertable.find_many.assert_awaited_once_with(where={"user_id": {"in": ["owner", "second-owner"]}})
@@ -454,7 +457,7 @@ async def test_startup_built_job_waits_for_the_proxy_pod_lock_then_scans_with_th
     db.db.query_raw.assert_not_awaited()
     await other_pod.release_lock(cronjob_id=window_job)
     await manager.process_alerts()
-    _, start, _, default_end = db.db.query_raw.call_args.args
+    _, start, _, default_end, _ = db.db.query_raw.call_args.args
     assert default_end - start == timedelta(days=7)
     assert LITELLM_KEY_EXPIRY_ALERT_CHECK_INTERVAL_SECONDS == 12 * 60 * 60
 
@@ -476,7 +479,7 @@ async def test_invalid_global_default_is_logged_and_ignored_each_run(
     manager.clock = lambda: NOW
     with caplog.at_level("ERROR"):
         await manager.process_alerts()
-    _, start, _, default_end = db.db.query_raw.call_args.args
+    _, start, _, default_end, _ = db.db.query_raw.call_args.args
     assert default_end == start
     assert "general_settings.key_expiry_alert_days must be an integer between 1 and 365" in caplog.text
 
