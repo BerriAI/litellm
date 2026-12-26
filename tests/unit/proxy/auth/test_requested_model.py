@@ -1,102 +1,97 @@
-from collections.abc import Collection
-from dataclasses import dataclass
+import json
+from pathlib import Path
 from typing import Final
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
-from litellm.proxy.auth.requested_model import requested_models
-
-
-@dataclass(frozen=True, slots=True)
-class Groups:
-    azure: frozenset[str] = frozenset({"az-group"})
-    nim: frozenset[str] = frozenset({"nim", "nim/llama"})
-    other: frozenset[str] = frozenset({"plain"})
-
-    def names(self) -> Collection[str]:
-        return self.azure | self.nim | self.other
-
-    def azure_among(self, names: Collection[str]) -> Collection[str]:
-        return self.azure.intersection(names)
-
-    def nvidia_nim(self) -> Collection[str]:
-        return self.nim
+from litellm.proxy.auth.requested_model import (
+    InvalidModel,
+    ModelRequest,
+    RequestedModels,
+    RouterGroups,
+    identify,
+)
+from litellm.proxy.common_utils.http_parsing_utils import DispatchedUrlModel, ResolvedModelTarget
 
 
+class _Frozen(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class _UrlModel(_Frozen):
+    name: str
+    target: str
+
+
+class _Request(_Frozen):
+    route: str
+    body: dict[str, object]
+    headers: dict[str, object] | None = None
+    query: dict[str, object] | None = None
+    handler_model: str | None = None
+    url_model: _UrlModel | None = None
+    managed_models: tuple[str, ...] = ()
+    deployment_groups: dict[str, str] = {}
+    is_eu_jev_decision: bool = False
+    checks_url_model: bool = True
+
+
+class _Invalid(_Frozen):
+    invalid: str
+
+
+class _Case(_Frozen):
+    name: str
+    request: _Request
+    expected: tuple[str, ...] | _Invalid
+
+
+class _Groups(_Frozen):
+    names: frozenset[str]
+    azure: frozenset[str]
+    nvidia_nim: frozenset[str]
+
+
+class _CaseFile(_Frozen):
+    router_groups: _Groups
+    cases: tuple[_Case, ...]
+
+
+_FILE: Final = _CaseFile.model_validate_json(Path(__file__).with_name("requested_model_cases.json").read_bytes())
+_GROUPS: Final = RouterGroups(
+    names=_FILE.router_groups.names, azure=_FILE.router_groups.azure, nvidia_nim=_FILE.router_groups.nvidia_nim
+)
 _VERTEX_MODELS: Final = "/vertex_ai/v1/projects/p/locations/l/publishers/google/models"
 
 
-def _requested(route: str, *in_request: str, checks_url_model: bool = True) -> tuple[str, ...]:
-    return requested_models(route, in_request, Groups(), checks_url_model=checks_url_model)
+def _identify(request: _Request) -> RequestedModels | InvalidModel:
+    url_model: Final = request.url_model
+    return identify(
+        ModelRequest(
+            route=request.route,
+            body=request.body,
+            headers=request.headers,
+            query=request.query,
+            handler_model=request.handler_model,
+            url_model=None if url_model is None else DispatchedUrlModel(url_model.name, "applied", url_model.target),
+            managed_models=request.managed_models,
+            deployment_groups=request.deployment_groups,
+            groups=_GROUPS,
+            is_eu_jev_decision=request.is_eu_jev_decision,
+            checks_url_model=request.checks_url_model,
+        )
+    )
 
 
-@pytest.mark.parametrize(
-    ("route", "expected"),
-    [
-        ("/bedrock/model/anthropic.claude/converse", ("anthropic.claude",)),
-        ("/BEDROCK/model/team/claude/invoke", ("team/claude",)),
-        ("/bedrock/model/application-inference-profile/p1/invoke", ("application-inference-profile/p1",)),
-        ("/azure/az-group/chat/completions", ("az-group",)),
-        ("/azure_ai/az-group/chat/completions", ("az-group",)),
-        ("/azure/openai/deployments/plain/chat/completions", ("plain",)),
-        ("/azure/openai/deployments/unconfigured/chat/completions", ("unconfigured",)),
-        ("/azure_ai/openai/deployments/unconfigured/embeddings", ("unconfigured",)),
-        ("/azure/OpenAI/Deployments/unconfigured/chat/completions", ("unconfigured",)),
-        ("/azure/deployments/unconfigured/chat/completions", ("unconfigured",)),
-        ("/azure//openai//deployments//unconfigured/chat/completions", ("unconfigured",)),
-        ("/azure/az-group/openai/deployments/gpt-dep/chat/completions", ("az-group",)),
-        ("/nvidia_nim/nim/llama/v1/chat/completions", ("nim/llama",)),
-        ("/NVIDIA_NIM/nim/llama/v1/chat/completions", ("nim/llama",)),
-        ("/fal_ai/fal-ai/flux/schnell", ("fal_ai/fal-ai/flux/schnell",)),
-        ("/fal_ai/fal-ai/flux/requests/job-1/status", ()),
-        ("/gemini/v1beta/models/gemini:generateContent", ("gemini",)),
-        ("/gemini/v1/models/gemini:generateContent", ("gemini",)),
-        ("/gemini/v1alpha/models/gemini:streamGenerateContent", ("gemini",)),
-        ("/gemini//v1beta//models//gemini:generateContent", ("gemini",)),
-        (f"{_VERTEX_MODELS}/gemini:generateContent", ("gemini",)),
-        (f"{_VERTEX_MODELS}/gemini", ("gemini",)),
-        ("/vertex-ai/v1/publishers/google/models/team/gemini:predict", ("team/gemini",)),
-    ],
-)
-def test_a_provider_path_decides_the_model_over_the_request(route: str, expected: tuple[str, ...]) -> None:
-    assert _requested(route, "body-model") == expected
-
-
-@pytest.mark.parametrize(
-    "route",
-    [
-        "/bedrock/model/anthropic.claude/count-tokens",
-        "/bedrock/guardrail/g1/version/1/apply",
-        "/azure/openai/v1/chat/completions",
-        "/azure/openai/deployments",
-        "/azure/plain/chat/completions",
-        "/azure_ai/az-group",
-        "/nvidia_nim/plain/v1/chat/completions",
-        "/gemini/v1beta/models/gemini",
-        "/gemini/v1beta/cachedContents",
-        "/gemini/v1beta/openai/chat/completions",
-        "/vertex_ai/v1/projects/p/locations/l/batchPredictionJobs",
-        "/anthropic/v1/messages",
-        "/v1/chat/completions",
-    ],
-)
-def test_the_request_decides_where_the_path_names_no_model(route: str) -> None:
-    assert _requested(route, "body-model", "second-model") == ("body-model", "second-model")
-    assert _requested(route) == ()
-
-
-@pytest.mark.parametrize(
-    ("route", "expected"),
-    [
-        ("/openai/deployments/gpt/chat/completions", ("gpt",)),
-        ("/vertex_ai/v1/projects/p/locations/l/publishers/google/models/gemini:generateContent", ("gemini",)),
-        ("/gemini/v1beta/models/gemini:generateContent", ("gemini",)),
-        ("/v1/models/team/gemini:countTokens", ("team/gemini",)),
-        ("/models/team/gemini:streamGenerateContent", ("team/gemini",)),
-    ],
-)
-def test_a_model_url_names_the_model_of_a_request_that_names_none(route: str, expected: tuple[str, ...]) -> None:
-    assert _requested(route) == expected
+@pytest.mark.parametrize("case", [pytest.param(case, id=f"{case.name}: {case.request.route}") for case in _FILE.cases])
+def test_a_request_asks_for_the_models_its_case_lists(case: _Case) -> None:
+    answer: Final = _identify(case.request)
+    if isinstance(case.expected, _Invalid):
+        assert isinstance(answer, InvalidModel)
+        assert answer.detail.startswith(case.expected.invalid)
+    else:
+        assert answer == RequestedModels(case.expected)
 
 
 @pytest.mark.parametrize(
@@ -120,17 +115,18 @@ def test_a_model_url_names_the_model_of_a_request_that_names_none(route: str, ex
     ],
 )
 def test_a_path_the_upstream_reads_differently_names_the_model_it_reaches(route: str) -> None:
-    assert "secret" in _requested(route, "allowed")
+    answer: Final = _identify(_Request(route=route, body={"model": "allowed"}))
+    assert isinstance(answer, RequestedModels)
+    assert "secret" in answer.models
 
 
-def test_a_url_model_check_that_is_off_leaves_the_request_to_decide() -> None:
-    assert _requested("/fal_ai/fal-ai/flux/schnell", "body-model", checks_url_model=False) == ("body-model",)
-    assert _requested("/bedrock/model/claude/converse", "body-model", checks_url_model=False) == ("claude",)
-    for prefix in ("/azure", "/azure_ai"):
-        configured, unconfigured = (f"{prefix}/openai/deployments/{name}/embeddings" for name in ("plain", "other"))
-        assert _requested(configured, "body-model", checks_url_model=False) == ("plain",)
-        assert _requested(unconfigured, "body-model", checks_url_model=False) == ("body-model",)
-        assert _requested(unconfigured, checks_url_model=False) == ()
-    for route in ("/gemini/v1beta/models/gemini:generateContent", f"{_VERTEX_MODELS}/gemini:generateContent"):
-        assert _requested(route, "body-model", checks_url_model=False) == ("body-model",)
-        assert _requested(route, checks_url_model=False) == ("gemini",)
+def test_a_model_already_resolved_past_its_aliases_stays_marked_beside_the_same_name_in_the_body() -> None:
+    answer: Final = identify(
+        ModelRequest(
+            route="/v1/audio/speech",
+            body={"model": "gpt"},
+            url_model=DispatchedUrlModel("alias", "applied", ResolvedModelTarget("gpt")),
+        )
+    )
+    assert isinstance(answer, RequestedModels)
+    assert [type(model) for model in answer.models] == [ResolvedModelTarget]

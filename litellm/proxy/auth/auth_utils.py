@@ -52,12 +52,27 @@ from litellm.litellm_core_utils.url_utils import (
     provider_url_destination_candidates,
     validate_url,
 )
+from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_groups
 from litellm.proxy._types import *
-from litellm.proxy.auth.requested_model import model_in_url, requested_models
+from litellm.proxy.auth.requested_model import (
+    CACHE_PREDICTION_ROUTE,
+    MANAGED_ID_FIELDS,
+    MODEL_ROUTING_HEADER_NAME,
+    InvalidModel,
+    ModelRequest,
+    RequestedModels,
+    RequestPart,
+    RouterGroups,
+    case_insensitive_value,
+    identify,
+    model_in_url,
+    model_names,
+    reads_part,
+    unique_models,
+)
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
-    ResolvedModelTarget,
     dispatched_url_model,
     extract_nested_form_metadata,
     read_request_path_params,
@@ -1501,7 +1516,7 @@ async def pre_db_read_auth_checks(
         request_body=request_fields_for_body_check(request, request_data),
         general_settings=general_settings,
         llm_router=llm_router,
-        model=request_data.get("model") or model_in_url(route) or "",
+        model=request_data.get("model") or "",
         route=route,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
@@ -2747,118 +2762,8 @@ def get_end_user_id_from_request_body(
     return None
 
 
-MODEL_ROUTING_HEADER_NAME: Final = "x-litellm-model"
-_MODEL_ROUTING_ROUTE_MARKERS: Final = (
-    "/files",
-    "/batches",
-    "/vector_stores",
-    "/skills",
-    "/evals",
-    "/fine_tuning",
-    "/videos",
-    "/interactions/",
-)
-_MODEL_ROUTING_HEADER_OR_QUERY_ROUTE_MARKERS: Final = (
-    "/files",
-    "/batches",
-    "/skills",
-    "/evals",
-    "/interactions/",
-)
-_MODEL_ROUTING_QUERY_TARGET_MODEL_ROUTE_MARKERS: Final = (
-    "/files",
-    "/batches",
-    "/fine_tuning",
-)
-_MODEL_ROUTING_BODY_TARGET_MODEL_ROUTE_MARKERS: Final = (
-    "/files",
-    "/batches",
-    "/vector_stores",
-)
-_MODEL_ROUTING_COMPLETION_MODEL_ROUTE_MARKERS: Final = ("/evals",)
-# Realtime WebRTC routes carry the effective model inside the nested
-# ``session.model`` field (see realtime_endpoints.endpoints), so the model the
-# request will actually use is not present at the top level. Extract it here so
-# can_key_call_model() validates the real target model.
-_MODEL_ROUTING_SESSION_MODEL_ROUTE_MARKERS: Final = (
-    "/realtime/client_secrets",
-    "/realtime/translations/client_secrets",
-    "/realtime/calls",
-    "/live/sessions",
-)
-_MODEL_ROUTING_ID_FIELDS: Final = (
-    "file_id",
-    "input_file_id",
-    "output_file_id",
-    "error_file_id",
-    "batch_id",
-    "fine_tuning_job_id",
-    "training_file",
-    "validation_file",
-    "vector_store_id",
-    "video_id",
-    "character_id",
-)
-
-
-def _split_model_value(item: str) -> tuple[str, ...]:
-    wrap: Final = ResolvedModelTarget if isinstance(item, ResolvedModelTarget) else str
-    return tuple(wrap(stripped) for part in item.split(",") if (stripped := part.strip()))
-
-
-def _model_candidates(value: str | Sequence[str] | None) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    values: Final[tuple[str, ...]] = (value,) if isinstance(value, str) else tuple(value)
-    return tuple(chain.from_iterable(_split_model_value(item) for item in values))
-
-
 def _append_model_candidates(candidates: list[str], value: object) -> None:
-    if value is None:
-        return
-
-    values: Final[tuple[object, ...]] = tuple(value) if isinstance(value, (list, tuple, set)) else (value,)
-    for item in values:
-        if item is None:
-            continue
-        if isinstance(item, str):
-            model_names = [model.strip() for model in item.split(",")]
-        else:
-            model_names = [str(item).strip()]
-        candidates.extend(model for model in model_names if model)
-
-
-def _dedupe_model_candidates(candidates: Collection[str]) -> list[str]:
-    deduped: Final[list[str]] = []
-    for model in candidates:
-        if model not in deduped:
-            deduped.append(model)
-        elif isinstance(model, ResolvedModelTarget):
-            idx = deduped.index(model)
-            if not isinstance(deduped[idx], ResolvedModelTarget):
-                deduped[idx] = model
-    return deduped
-
-
-def _get_case_insensitive_mapping_value(mapping: Mapping[str, object] | None, key: str) -> object:
-    if not mapping:
-        return None
-    if key in mapping:
-        return mapping[key]
-    key_lower: Final = key.lower()
-    for mapping_key, value in mapping.items():
-        if str(mapping_key).lower() == key_lower:
-            return value
-    return None
-
-
-def _route_matches_any_marker(route: str, markers: tuple[str, ...]) -> bool:
-    normalized_route: Final = route.lower()
-    return any(marker in normalized_route for marker in markers)
-
-
-def _route_uses_model_routing_sources(route: str) -> bool:
-    return _route_matches_any_marker(route=route, markers=_MODEL_ROUTING_ROUTE_MARKERS)
+    candidates.extend(model_names(value))
 
 
 def _extract_models_from_managed_resource_id(
@@ -2928,7 +2833,7 @@ def _extract_models_from_managed_resource_id(
         except Exception as e:
             verbose_proxy_logger.debug("Unable to extract model from managed video/character ID: %s", str(e))
 
-    return _dedupe_model_candidates(candidates)
+    return list(unique_models(candidates))
 
 
 def video_access_group(
@@ -2954,12 +2859,7 @@ def video_access_group(
     return creating_group
 
 
-_INTERACTION_BY_ID_ROUTE_MARKERS: Final = ("/interactions/",)
-
-
-def _group_of_deployment_selector(selector: object, llm_router: Router | None) -> object:
-    if not isinstance(selector, str) or llm_router is None:
-        return selector
+def _group_of_deployment_selector(selector: str, llm_router: Router) -> str:
     registry: Final = llm_router.registry()
     if selector in registry.index("model_name"):
         return selector
@@ -3003,104 +2903,42 @@ def _cache_prediction_model_candidates(
     return tuple(deployment.model_name for deployment in deployments) if deployments is not None else ()
 
 
-def _extract_model_candidates_from_request(
-    request_data: Mapping[str, object],
+def _managed_models(
+    route: str, request_data: Mapping[str, object], llm_router: Router | None, team_id: str | None
+) -> tuple[str, ...]:
+    if route == CACHE_PREDICTION_ROUTE:
+        return _cache_prediction_model_candidates(request_data, llm_router, team_id)
+    if not reads_part(route, RequestPart.MANAGED_IDS):
+        return ()
+    return tuple(
+        chain.from_iterable(
+            _extract_models_from_managed_resource_id(request_data.get(field), field, llm_router)
+            for field in MANAGED_ID_FIELDS
+        )
+    )
+
+
+def _selected_deployment_groups(
     route: str,
-    request_headers: Mapping[str, object] | None = None,
-    request_query_params: Mapping[str, object] | None = None,
-    llm_router: Router | None = None,
-    team_id: str | None = None,
-) -> list[str]:
-    if route.rstrip("/") in ("/laya/v1/systemone", "/bespoke/v1/systemone"):
-        from litellm.llms.oss_decision import validate_oss_model
-
-        provider: Final = "bespoke" if route.startswith("/bespoke/") else "laya"
-        try:
-            decision_request: Final = TypeAdapter(Mapping[str, object]).validate_python(request_data)
-            decision_model: Final = validate_oss_model(provider, decision_request.get("model"))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return _dedupe_model_candidates((f"{provider}/{decision_model}",))
-    if RouteChecks.is_builtin_eu_jev_decision_route(route=route):
-        from litellm.llms.eu_jev.common_utils import eu_jev_registry_model
-
-        requested_model: Final = TypeAdapter(Mapping[str, object]).validate_python(request_data).get("model")
-        if requested_model is not None and not isinstance(requested_model, str):
-            raise HTTPException(status_code=400, detail="eu_jev model must be a string")
-        return [f"eu_jev/{eu_jev_registry_model(requested_model)}"]
-    if route == "/cost/predict-cache":
-        prediction_models: Final = _cache_prediction_model_candidates(request_data, llm_router, team_id)  # pyright: ignore[reportUnknownArgumentType]  # the typed reader validates each deployment ID from this legacy payload
-        return _dedupe_model_candidates(prediction_models)
-    candidates: Final[list[str]] = []
-    uses_model_routing_sources: Final = _route_uses_model_routing_sources(route=route)
-    uses_header_or_query_model_sources: Final = _route_matches_any_marker(
-        route=route, markers=_MODEL_ROUTING_HEADER_OR_QUERY_ROUTE_MARKERS
+    request_data: Mapping[str, object],
+    headers: Mapping[str, object] | None,
+    query: Mapping[str, object] | None,
+    llm_router: Router | None,
+) -> Mapping[str, str]:
+    if llm_router is None or "/interactions/" not in route.lower():
+        return EMPTY_MAPPING
+    selectors: Final = (
+        request_data.get("model"),
+        case_insensitive_value(query, "model"),
+        case_insensitive_value(headers, MODEL_ROUTING_HEADER_NAME),
     )
-    uses_query_target_model_sources: Final = _route_matches_any_marker(
-        route=route, markers=_MODEL_ROUTING_QUERY_TARGET_MODEL_ROUTE_MARKERS
+    return MappingProxyType(
+        {
+            selector: _group_of_deployment_selector(selector, llm_router)
+            for selector in selectors
+            if isinstance(selector, str)
+        }
     )
-    uses_body_target_model_sources: Final = _route_matches_any_marker(
-        route=route, markers=_MODEL_ROUTING_BODY_TARGET_MODEL_ROUTE_MARKERS
-    )
-    uses_completion_model_sources: Final = _route_matches_any_marker(
-        route=route, markers=_MODEL_ROUTING_COMPLETION_MODEL_ROUTE_MARKERS
-    )
-    selects_by_interaction_id: Final = _route_matches_any_marker(route=route, markers=_INTERACTION_BY_ID_ROUTE_MARKERS)
-
-    body_model: Final = request_data.get("model")
-    _append_model_candidates(
-        candidates,
-        _group_of_deployment_selector(body_model, llm_router)
-        if selects_by_interaction_id and isinstance(body_model, str)
-        else body_model,
-    )
-    if uses_body_target_model_sources or not body_model:
-        _append_model_candidates(candidates, request_data.get("target_model_names"))
-    if _route_matches_any_marker(route=route, markers=_MODEL_ROUTING_SESSION_MODEL_ROUTE_MARKERS):
-        session: Final = request_data.get("session")
-        if isinstance(session, Mapping):
-            _append_model_candidates(candidates, session.get("model"))
-    completion: Final = request_data.get("completion")
-    if uses_completion_model_sources and isinstance(completion, Mapping):
-        _append_model_candidates(candidates, completion.get("model"))
-
-    if uses_model_routing_sources:
-        if uses_header_or_query_model_sources:
-            for selector in (
-                _get_case_insensitive_mapping_value(request_query_params, "model"),
-                _get_case_insensitive_mapping_value(request_headers, MODEL_ROUTING_HEADER_NAME),
-            ):
-                _append_model_candidates(
-                    candidates,
-                    _group_of_deployment_selector(selector, llm_router) if selects_by_interaction_id else selector,
-                )
-        if uses_query_target_model_sources:
-            _append_model_candidates(
-                candidates,
-                _get_case_insensitive_mapping_value(request_query_params, "target_model_names"),
-            )
-
-        for field in _MODEL_ROUTING_ID_FIELDS:
-            _append_model_candidates(
-                candidates,
-                _extract_models_from_managed_resource_id(
-                    request_data.get(field),
-                    resource_id_field=field,
-                    llm_router=llm_router,
-                ),
-            )
-
-    return _dedupe_model_candidates(candidates)
-
-
-def _format_model_candidates(
-    candidates: list[str],
-) -> str | list[str] | None:
-    if not candidates:
-        return None
-    if len(candidates) == 1:
-        return candidates[0]
-    return candidates
 
 
 def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool:
@@ -3168,53 +3006,54 @@ def get_model_from_request(
         if request is not None
         else None
     )
-    if handler_model is not None:
-        if url_model is None:
-            return handler_model
-        if handler_model == url_model.name:
-            return url_model.target
-        return _format_model_candidates(
-            _dedupe_model_candidates((*_model_candidates(handler_model), *_model_candidates(url_model.target)))
-        )
-
-    candidates: Final = _extract_model_candidates_from_request(
-        request_data=request_data,
-        route=route,
-        request_headers=request_headers,
-        request_query_params=request_query_params,
-        llm_router=llm_router,
-        team_id=team_id,
-    )
-    if url_model is not None:
-        return _format_model_candidates(
-            _dedupe_model_candidates((*_model_candidates(candidates), *_model_candidates(url_model.target)))
-        )
-    return _format_model_candidates(
-        list(
-            requested_models(
-                route,
-                tuple(candidates),
-                ConfiguredRouterGroups(llm_router),
-                checks_url_model=litellm.check_url_model_against_key_models is not False,
-            )
+    checks_url_model: Final = litellm.check_url_model_against_key_models is not False
+    asked: Final = (
+        ModelRequest(route=route, body=handler_request_data, handler_model=handler_model, url_model=url_model)
+        if handler_model is not None
+        else ModelRequest(
+            route=route,
+            body=handler_request_data,
+            headers=request_headers,
+            query=request_query_params,
+            url_model=url_model,
+            managed_models=_managed_models(route, handler_request_data, llm_router, team_id),
+            deployment_groups=_selected_deployment_groups(
+                route, handler_request_data, request_headers, request_query_params, llm_router
+            ),
+            groups=_router_groups(route, llm_router, checks_url_model=checks_url_model),
+            is_eu_jev_decision=RouteChecks.is_builtin_eu_jev_decision_route(route=route),
+            checks_url_model=checks_url_model,
         )
     )
+    match identify(asked):
+        case InvalidModel(detail=detail):
+            raise HTTPException(status_code=400, detail=detail)
+        case RequestedModels(models=()):
+            return None
+        case RequestedModels(models=(model,)):
+            return model
+        case RequestedModels(models=models):
+            return list(models)
 
 
-@dataclass(frozen=True, slots=True)
-class ConfiguredRouterGroups:
-    router: Router | None
+def _router_groups(route: str, llm_router: Router | None, *, checks_url_model: bool) -> RouterGroups:
+    lowered: Final = route.lower()
+    if llm_router is None or not lowered.startswith(("/azure/", "/azure_ai/", "/nvidia_nim/")):
+        return RouterGroups()
+    registry: Final = llm_router.registry()
+    if lowered.startswith("/nvidia_nim/"):
+        return RouterGroups(nvidia_nim=nvidia_nim_model_groups(registry.deployments()))
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import is_azure_router_model_group
 
-    def names(self) -> Collection[str]:
-        return () if self.router is None else self.router.registry().names()
-
-    def azure_among(self, names: Collection[str]) -> Collection[str]:
-        from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import is_azure_router_model_group
-
-        return frozenset(name for name in names if is_azure_router_model_group(self.router, name))
-
-    def nvidia_nim(self) -> Collection[str]:
-        return () if self.router is None else nvidia_nim_model_groups(self.router.registry().deployments())
+    segments: Final = frozenset(route.split("/")[2:]) - {""}
+    azure: Final = frozenset(segment for segment in segments if is_azure_router_model_group(llm_router, segment))
+    deployment: Final = None if azure or checks_url_model else AZURE_DEPLOYMENT_SEGMENT.search(route)
+    return RouterGroups(
+        names=frozenset()
+        if deployment is None or deployment.group(1) not in registry.names()
+        else frozenset((deployment.group(1),)),
+        azure=azure,
+    )
 
 
 _HandlerModelKind: TypeAlias = Literal["completion", "image_generation", "image_edit", "path"]

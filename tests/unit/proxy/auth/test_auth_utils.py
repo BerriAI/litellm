@@ -8023,3 +8023,25 @@ def test_is_request_body_safe_does_not_judge_the_deployment_params_an_admin_stor
         is_request_body_safe(request_body=body, general_settings={}, llm_router=None, model="", route="/model/new")
         is True
     )
+
+
+@pytest.mark.parametrize(
+    ("route", "checks_url_model", "answer", "reads"),
+    [
+        ("/azure/openai/v1/responses", True, "body-model", 3),
+        ("/azure_ai//openai//v1//responses", True, "body-model", 3),
+        ("/azure/openai/deployments/plain/embeddings", True, "plain", 4),
+        ("/azure/openai/deployments/plain/embeddings", False, "plain", 5),
+        ("/azure/openai/deployments/unconfigured/embeddings", False, "body-model", 5),
+    ],
+)
+def test_an_azure_path_lists_the_router_names_at_most_once_for_each_name_it_could_ask_for(
+    monkeypatch: pytest.MonkeyPatch, route: str, checks_url_model: bool, answer: str, reads: int
+) -> None:
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", checks_url_model)
+    plain: Final = {"model_name": "plain", "litellm_params": {"model": "openai/gpt-6.2", "api_key": "<API_KEY>"}}
+    registry: Final = MagicMock(wraps=Router(model_list=[plain]).registry())
+    router: Final = MagicMock(spec=Router, registry=lambda: registry)
+
+    assert get_model_from_request({"model": "body-model"}, route, llm_router=router) == answer
+    assert registry.names.call_count == reads
