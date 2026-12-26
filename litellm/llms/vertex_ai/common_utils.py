@@ -1682,11 +1682,6 @@ def filter_schema_fields(
 
         if key == "properties" and isinstance(value, dict):
             result[key] = {k: filter_schema_fields(v, valid_fields, processed) for k, v in value.items()}
-        elif key == "format":
-            if value in {"enum", "date-time"}:
-                result[key] = value
-            else:
-                continue
         elif key == "items" and isinstance(value, dict):
             result[key] = filter_schema_fields(value, valid_fields, processed)
         elif key == "anyOf" and isinstance(value, list):
