@@ -302,6 +302,7 @@ _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
         LlmProviders.ANTHROPIC.value,
         LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.AZURE_AI.value,
+        LlmProviders.BEDROCK.value,
         LlmProviders.GEMINI.value,
         LlmProviders.OPENAI.value,
         LlmProviders.VERTEX_AI.value,
@@ -566,10 +567,16 @@ def _searches_through_web_search_options_on_the_responses_api(
     ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider)
 
 
-def _bedrock_rejects_hosted_web_search(model: str, custom_llm_provider: str) -> bool:
+def _is_bedrock_invoke_claude(model: str, custom_llm_provider: str) -> bool:
     resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
     return provider == LlmProviders.BEDROCK.value and isinstance(
         get_bedrock_chat_config(resolved_model), AmazonAnthropicClaudeConfig
+    )
+
+
+def _accepts_tool_choice_none(model: str, custom_llm_provider: object) -> bool:
+    return custom_llm_provider != LlmProviders.BEDROCK.value or _is_bedrock_invoke_claude(
+        model, LlmProviders.BEDROCK.value
     )
 
 
@@ -604,7 +611,7 @@ def _needs_interception_to_search_through_web_search_options(
         or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
     ):
         return False
-    return _bedrock_rejects_hosted_web_search(model, custom_llm_provider) or not _model_accepts_param(
+    return _is_bedrock_invoke_claude(model, custom_llm_provider) or not _model_accepts_param(
         "web_search_options", kwargs, model, custom_llm_provider
     )
 
@@ -712,7 +719,9 @@ class WebSearchInterceptionLogger(CustomLogger):
         )
 
     def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str, api_surface: str) -> bool:
-        return custom_llm_provider in _providers_verified_to_answer_without_search(api_surface)
+        return custom_llm_provider in _providers_verified_to_answer_without_search(api_surface) and (
+            custom_llm_provider != LlmProviders.BEDROCK.value or litellm.bedrock_neutralize_orphaned_tool_blocks
+        )
 
     def _is_capped_call(
         self,
@@ -770,11 +779,14 @@ class WebSearchInterceptionLogger(CustomLogger):
         is_search_tool: Callable[[Mapping[str, object]], bool],
         no_tools_choice: str | Mapping[str, str],
         auto_choice: str | Mapping[str, str],
+        accepts_no_tools_choice: bool,
     ) -> Mapping[str, object]:
         remaining_tools: Final = _tools_without_search(tools, is_search_tool)
         remaining_choice: Final = allowed_tools_tool_choice_without(tool_choice, is_search_tool)
         if not remaining_tools or remaining_choice == "none":
-            return MappingProxyType({"tools": None, "tool_choice": no_tools_choice})
+            return MappingProxyType(
+                {"tools": None, "tool_choice": no_tools_choice if accepts_no_tools_choice else None}
+            )
         return MappingProxyType(
             {
                 "tools": [dict(tool) for tool in remaining_tools],
@@ -1788,7 +1800,12 @@ class WebSearchInterceptionLogger(CustomLogger):
                 {
                     **optional_params_clean,
                     **self._final_followup_tool_params(
-                        tools_param, optional_params.get("tool_choice"), is_web_search_tool_responses, "none", "auto"
+                        tools_param,
+                        optional_params.get("tool_choice"),
+                        is_web_search_tool_responses,
+                        "none",
+                        "auto",
+                        _accepts_tool_choice_none(full_model_name, call_kwargs.get("custom_llm_provider")),
                     ),
                 }
                 if capped
@@ -1986,6 +2003,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                         is_web_search_tool,
                         {"type": "none"},
                         {"type": "auto"},
+                        _accepts_tool_choice_none(full_model_name, call_kwargs.get("custom_llm_provider")),
                     ),
                 }
                 if capped
@@ -2523,6 +2541,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                     is_web_search_tool_chat_completion,
                     "none",
                     "auto",
+                    _accepts_tool_choice_none(full_model_name, kwargs.get("custom_llm_provider")),
                 )
             )
             if capped

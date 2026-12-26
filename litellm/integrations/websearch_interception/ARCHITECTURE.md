@@ -242,14 +242,16 @@ from starting rather than surfacing later. The per-deployment one is checked whi
 not on `LiteLLM_Params`, because the proxy builds its router with `ignore_invalid_deployments=True` and a
 validator down there would drop the deployment silently instead of refusing to start.
 
-When the model asks for one more search at the ceiling on Anthropic, Azure AI, Gemini, OpenAI or Vertex AI,
+When the model asks for one more search at the ceiling on Anthropic, Azure AI, Bedrock, Gemini, OpenAI or Vertex AI,
 the interceptor answers that search with a `max_uses_exceeded` result and makes one last model call without the
 search tool, so the turn ends with an answer built from the results it already has. A `tool_choice` that forces
 some tool (`"required"`, `{"type": "any"}`, or `allowed_tools` in required mode) is relaxed to auto on that call,
 so the model is never pushed into a client tool instead of answering. A choice that names one client tool stays.
+Bedrock Converse has no `tool_choice: none`, so when no client tool is left its last call carries no tools and no
+`tool_choice` at all. Claude on Bedrock Invoke does take `tool_choice: none` and keeps it.
 
-Every other case ends the turn at the ceiling. That covers Bedrock, which was not checked live to answer once
-the search tool is gone, and a last call that still asks for a search. The client gets the last response back with the
+Every other case ends the turn at the ceiling. That covers the providers not listed above and a last call that
+still asks for a search. The client gets the last response back with the
 internal `litellm_web_search` call removed and a normal stop reason. The client never declared that tool, so
 leaving the call in would hand it a tool call it has no way to answer. Where the refused call was the only
 block left, the turn comes back with no text in it at all.
