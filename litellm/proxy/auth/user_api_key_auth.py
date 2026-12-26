@@ -1674,7 +1674,7 @@ async def user_api_key_auth_websocket_for_model(
         "client": ws_scope.get("client"),
         "state": ws_scope.setdefault("state", {}),
     }
-    for key in ("root_path", "app_root_path", "scheme", "server", "client"):
+    for key in ("root_path", "app_root_path", "scheme", "server", "client", "path_params"):
         if key in ws_scope:
             synthetic_scope[key] = ws_scope[key]
     request: Final = Request(scope=synthetic_scope)

@@ -11382,6 +11382,36 @@ async def test_websocket_auth_hands_the_reservation_to_the_socket_state():
 
 
 @pytest.mark.asyncio
+async def test_websocket_auth_sees_the_path_params_of_the_handler_serving_the_socket():
+    from fastapi import WebSocket
+
+    websocket = WebSocket(
+        scope={
+            "type": "websocket",
+            "path": "/openai/v1/responses",
+            "path_params": {"endpoint": "v1/responses"},
+            "headers": [(b"authorization", b"Bearer sk-9876")],
+            "query_string": b"model=gpt-5.4-nano",
+        },
+        receive=AsyncMock(),
+        send=AsyncMock(),
+    )
+    seen: dict[str, object] = {}  # mutable-ok: captures what auth received
+
+    async def auth_that_records(request, api_key):
+        seen.update(request.path_params)
+        return UserAPIKeyAuth(token="hashed")
+
+    with patch(
+        "litellm.proxy.auth.user_api_key_auth.user_api_key_auth",
+        new=AsyncMock(side_effect=auth_that_records),
+    ):
+        await user_api_key_auth_websocket_for_model(websocket, model="gpt-5.4-nano")
+
+    assert seen == {"endpoint": "v1/responses"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ("/realtime/translations", "/v1/realtime/translations"))
 @pytest.mark.parametrize("query", (b"", b"model=gpt-realtime-translate"), ids=("default_model", "explicit_model"))
 async def test_translation_websocket_auth_enforces_the_default_model_budget(
