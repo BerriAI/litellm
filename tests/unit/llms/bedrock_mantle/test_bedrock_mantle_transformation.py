@@ -1799,3 +1799,12 @@ def test_a_mantle_credential_source_outage_stays_a_retryable_500(monkeypatch: py
         exception_type(model="openai.gpt-6-sol", original_exception=signing.value, custom_llm_provider="bedrock_mantle")
 
     assert mapped.value.status_code == 500
+
+
+@pytest.mark.parametrize("model", ["OPENAI.GPT-5.5", "openai.gpt-7", "us-east-1/openai.gpt-7-mini"])
+def test_a_gpt_name_the_name_check_misses_sends_max_tokens_as_max_completion_tokens(model: str) -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="bedrock_mantle", max_tokens=1000
+    )
+    assert optional_params["max_completion_tokens"] == 1000
+    assert "max_tokens" not in optional_params

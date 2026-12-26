@@ -80,7 +80,10 @@ class AzureOpenAIGPT5Config(AzureOpenAIConfig, OpenAIGPT5Config):
         # Only gpt-5.2+ has been verified to support logprobs on Azure.
         # The base OpenAI class includes logprobs for gpt-5.1+, but Azure
         # hasn't verified support for gpt-5.1, so remove them unless gpt-5.2/5.4+.
-        supports_logprobs: Final = self.is_model_gpt_5_2_model(model)
+        declared_logprobs: Final = self._declared_flag(model, "supports_logprobs")
+        supports_logprobs: Final = (
+            self.is_model_gpt_5_2_model(model) if declared_logprobs is None else declared_logprobs
+        )
         if self._supports_reasoning_effort_level(model, "none") and not supports_logprobs:
             params = [p for p in params if p not in AZURE_LOGPROB_PARAMS]
         azure_params: Final = (*deployment_params, *AZURE_LOGPROB_PARAMS) if supports_logprobs else deployment_params
