@@ -106,6 +106,12 @@ NODE_STUB = """#!/bin/sh
 exit 0
 """
 
+CARGO_STUB = """#!/bin/sh
+[ -n "${STUB_ARGS_DIR:-}" ] && echo "$(pwd) $*" >> "$STUB_ARGS_DIR/cargo.args"
+[ "${STUB_FAIL:-}" = "rust-fmt" ] && exit 1
+exit 0
+"""
+
 
 def _write_executable(path: Path, body: str) -> None:
     path.write_text(body)
@@ -132,6 +138,7 @@ def _sandbox(tmp_path: Path) -> tuple[Path, Path]:
     _write_executable(bin_dir / "uv", UV_STUB)
     _write_executable(bin_dir / "npm", NPM_STUB)
     _write_executable(bin_dir / "node", NODE_STUB)
+    _write_executable(bin_dir / "cargo", CARGO_STUB)
     return repo, bin_dir
 
 
@@ -501,6 +508,64 @@ def test_a_staged_rust_crate_change_skips_the_api_type_sync(tmp_path: Path) -> N
     proc = _run(repo, bin_dir, {})
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "skipped: dashboard API-type sync (npm run gen:api)" in proc.stdout
+
+
+RUST_SOURCE = "litellm/rust/crates/traces/src/lib.rs"
+
+
+@pytest.mark.parametrize(
+    ("changed", "runs", "noop"),
+    ((RUST_SOURCE, True, False), ("litellm/rust/Cargo.toml", False, True), ("litellm/foo.py", False, False)),
+)
+def test_the_rust_format_check_runs_like_ci_only_when_rust_sources_change(
+    tmp_path: Path, changed: str, runs: bool, noop: bool
+) -> None:
+    repo, bin_dir = _sandbox(tmp_path)
+    _commit_all(repo, "base")
+    args_dir = tmp_path / "args"
+    args_dir.mkdir()
+    _stage_file(repo, changed, "fn main() {}\n")
+    proc = _run(repo, bin_dir, {"STUB_ARGS_DIR": str(args_dir)})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    expected = [f"{repo / 'litellm' / 'rust'} fmt --all --check"] if runs else []
+    assert _recorded(args_dir, "cargo.args") == expected
+    assert ("ran:     Rust format (cargo fmt --all --check)" in proc.stdout) is runs
+    assert ("no gating lint check matches the files in scope" in proc.stdout) is noop
+
+
+def test_partial_staging_warns_when_rust_files_are_left_unstaged(tmp_path: Path) -> None:
+    repo, bin_dir = _sandbox(tmp_path)
+    _commit_all(repo, "base")
+    _stage_file(repo, "notes.md", "hi\n")
+    (repo / RUST_SOURCE).parent.mkdir(parents=True)
+    (repo / RUST_SOURCE).write_text("fn main() {}\n")
+    proc = _run(repo, bin_dir, {})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "SKIPPED Rust format (cargo fmt --all --check)" in proc.stdout
+
+
+def test_unformatted_rust_fails_the_run_with_the_fix_command(tmp_path: Path) -> None:
+    repo, bin_dir = _sandbox(tmp_path)
+    _commit_all(repo, "base")
+    _stage_file(repo, RUST_SOURCE, "fn main() {}\n")
+    proc = _run(repo, bin_dir, {"STUB_FAIL": "rust-fmt"})
+    assert proc.returncode == 1
+    assert "cargo fmt --all), then re-stage" in proc.stdout
+    assert "check: FAIL" in proc.stdout
+
+
+@pytest.mark.skipif(
+    shutil.which("cargo", path=os.pathsep.join(["/usr/bin", "/bin"])) is not None,
+    reason="a system cargo on the sandbox PATH would run instead of the missing one",
+)
+def test_a_rust_change_without_cargo_fails_instead_of_passing_unchecked(tmp_path: Path) -> None:
+    repo, bin_dir = _sandbox(tmp_path)
+    (bin_dir / "cargo").unlink()
+    _commit_all(repo, "base")
+    _stage_file(repo, RUST_SOURCE, "fn main() {}\n")
+    proc = _run(repo, bin_dir, {})
+    assert proc.returncode == 1
+    assert "cargo is not on PATH" in proc.stdout
 
 
 def test_frontend_python_helpers_do_not_trigger_sdk_checks(tmp_path: Path) -> None:
