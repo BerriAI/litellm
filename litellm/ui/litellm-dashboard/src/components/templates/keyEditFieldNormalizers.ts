@@ -43,9 +43,18 @@ export const modelSentinelOptions = (
   teamLoaded: boolean,
   t: TFunction = i18n.t.bind(i18n),
 ): { value: string; label: string }[] => {
+  const noDirectModels = {
+    value: "no-default-models",
+    label: t("keyTeamHelpers.fetchAvailableModelsTeamKey.noDirectModels"),
+  };
   if (keyTeamId == null)
-    return [{ value: "all-proxy-models", label: t("keyDetail.keyEditFieldNormalizers.allProxyModels") }];
-  return teamLoaded ? [{ value: "all-team-models", label: t("keyDetail.keyEditFieldNormalizers.allTeamModels") }] : [];
+    return [
+      { value: "all-proxy-models", label: t("keyDetail.keyEditFieldNormalizers.allProxyModels") },
+      noDirectModels,
+    ];
+  if (teamLoaded)
+    return [{ value: "all-team-models", label: t("keyDetail.keyEditFieldNormalizers.allTeamModels") }, noDirectModels];
+  return [noDirectModels];
 };
 
 export type MovedMetadataTags = {

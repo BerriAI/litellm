@@ -76,7 +76,12 @@ import {
   tagLimitsToRows,
   tagRowsToLimits,
 } from "../key_team_helpers/TagRateLimitEditor";
-import { excludeProxyWideSentinel, hasAllModelsSentinel } from "../key_team_helpers/fetch_available_models_team_key";
+import {
+  excludeProxyWideSentinel,
+  hasModelAccessSentinel,
+  isModelAccessSentinel,
+  normalizeModelAccessSelection,
+} from "../key_team_helpers/fetch_available_models_team_key";
 import { KeyResponse } from "../key_team_helpers/key_list";
 import MCPServerSelector from "../mcp_server_management/MCPServerSelector";
 import MCPToolPermissions from "../mcp_server_management/MCPToolPermissions";
@@ -387,11 +392,13 @@ function KeyEditSession({
 
   const modelOptions = [
     ...modelSentinelOptions(keyData.team_id, team != null, t),
-    ...availableModels.map((model) => ({
-      value: model,
-      label: model,
-      disabled: hasAllModelsSentinel(selectedModels),
-    })),
+    ...availableModels
+      .filter((model) => !isModelAccessSentinel(model))
+      .map((model) => ({
+        value: model,
+        label: model,
+        disabled: hasModelAccessSentinel(selectedModels),
+      })),
   ];
 
   const visibleTeams =
@@ -443,15 +450,7 @@ function KeyEditSession({
                 id={id}
                 options={modelOptions}
                 value={isModelsDisabled ? [] : (value as string[] | undefined) ?? []}
-                onValueChange={(next) => {
-                  if (next.includes("all-team-models")) {
-                    onChange(["all-team-models"]);
-                  } else if (next.includes("all-proxy-models")) {
-                    onChange(["all-proxy-models"]);
-                  } else {
-                    onChange(next);
-                  }
-                }}
+                onValueChange={(next) => onChange(normalizeModelAccessSelection(next, selectedModels))}
                 disabled={isModelsDisabled}
                 placeholder={t("keyDetail.keyEditView.fields.modelsPlaceholder")}
               />

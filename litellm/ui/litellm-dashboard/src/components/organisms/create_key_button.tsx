@@ -82,7 +82,9 @@ import { TagRateLimitEditor, TagRateLimitEntry } from "../key_team_helpers/TagRa
 import {
   excludeProxyWideSentinel,
   getModelDisplayName,
-  hasAllModelsSentinel,
+  hasModelAccessSentinel,
+  isModelAccessSentinel,
+  normalizeModelAccessSelection,
 } from "../key_team_helpers/fetch_available_models_team_key";
 import { Team } from "../key_team_helpers/key_list";
 import MCPServerSelector from "../mcp_server_management/MCPServerSelector";
@@ -795,11 +797,14 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     ...(selectedProjectId === null && !selectedCreateKeyTeam
       ? [{ value: "all-proxy-models", label: t("createKey.models.allProxyModels") }]
       : []),
-    ...modelsToPick.map((model) => ({
-      value: model,
-      label: getModelDisplayName(model),
-      disabled: hasAllModelsSentinel(selectedModels),
-    })),
+    { value: "no-default-models", label: t("keyTeamHelpers.fetchAvailableModelsTeamKey.noDirectModels") },
+    ...modelsToPick
+      .filter((model) => !isModelAccessSentinel(model))
+      .map((model) => ({
+        value: model,
+        label: getModelDisplayName(model),
+        disabled: hasModelAccessSentinel(selectedModels),
+      })),
   ];
 
   const changeKeyType = (write: FieldWrite) => (value: string) => {
@@ -1111,14 +1116,9 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                         value={(control.value as string[] | undefined) ?? []}
                         placeholder={t("createKey.models.placeholder")}
                         disabled={keyType === "management" || keyType === "read_only"}
-                        onValueChange={(values) => {
-                          control.onChange(values);
-                          if (values.includes("all-team-models")) {
-                            form.setValue("models", ["all-team-models"]);
-                          } else if (values.includes("all-proxy-models")) {
-                            form.setValue("models", ["all-proxy-models"]);
-                          }
-                        }}
+                        onValueChange={(values) =>
+                          control.onChange(normalizeModelAccessSelection(values, selectedModels))
+                        }
                       />
                     )}
                   </MountedFormField>

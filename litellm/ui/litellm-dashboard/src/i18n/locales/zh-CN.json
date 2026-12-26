@@ -3713,9 +3713,9 @@
     },
     "models": {
       "label": "模型",
-      "tooltip": "选择此密钥可访问的模型。选择“所有团队模型”可授予团队全部模型的访问权限。留空表示允许访问所有模型。",
+      "tooltip": "选择此密钥可访问的模型。选择“所有团队模型”可授予团队全部模型的访问权限。选择“不直接授予模型访问权限”可将访问范围限制为访问组授予的模型。留空表示允许访问所有模型。",
       "helpDisabled": "此密钥类型不支持模型字段",
-      "helpOptional": "可选，留空允许访问所有模型",
+      "helpOptional": "选择“不直接授予模型访问权限”可仅通过访问组访问模型。留空允许访问所有模型。",
       "placeholder": "选择模型",
       "allTeamModels": "所有团队模型",
       "allProxyModels": "所有代理模型"
@@ -3899,6 +3899,7 @@
   },
   "keyTeamHelpers": {
     "fetchAvailableModelsTeamKey": {
+      "noDirectModels": "不直接授予模型访问权限",
       "allProxyModels": "所有代理模型",
       "allProviderModels": "所有 {{provider}} 模型"
     },

@@ -4008,9 +4008,9 @@
     },
     "models": {
       "label": "Models",
-      "tooltip": "Select which models this key can access. Choose 'All Team Models' to grant access to all models available to the team. Leave empty to allow access to all models.",
+      "tooltip": "Select which models this key can access. Choose 'All Team Models' to grant access to all models available to the team. Choose 'No Direct Models' to limit access to Access Groups. Leave empty to allow access to all models.",
       "helpDisabled": "Models field is disabled for this key type",
-      "helpOptional": "optional - leave empty to allow access to all models",
+      "helpOptional": "Choose No Direct Models for Access Group-only access. Leaving this empty allows all models.",
       "placeholder": "Select models",
       "allTeamModels": "All Team Models",
       "allProxyModels": "All Proxy Models"
@@ -4194,6 +4194,7 @@
   },
   "keyTeamHelpers": {
     "fetchAvailableModelsTeamKey": {
+      "noDirectModels": "No Direct Models",
       "allProxyModels": "All Proxy Models",
       "allProviderModels": "All {{provider}} models"
     },
