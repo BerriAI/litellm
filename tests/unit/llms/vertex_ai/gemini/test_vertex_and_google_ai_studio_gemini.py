@@ -4277,14 +4277,23 @@ def test_gemini_citations_cover_the_cited_sentence_when_thinking_splits_the_answ
 
 
 @pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.parametrize("plan", ["", _PLAN], ids=["cited_in_the_first_part", "cited_in_the_last_part"])
 def test_gemini_citation_stays_on_the_first_of_two_identical_sentences_when_its_offset_says_so(
-    respx_mock: respx.MockRouter,
+    respx_mock: respx.MockRouter, plan: str, stream: bool
 ) -> None:
     sentence: Final = _CITED_SENTENCES[0]
-    opening: Final = f"Found it. {sentence} "
-    _mock_split_turn(respx_mock, opening, f"To repeat, {sentence}", _split_turn_grounding(opening, (sentence,)))
+    cited_from: Final = f"Found it. {sentence} "
+    repeat_of_it: Final = f"Found it. {sentence}"
+    _mock_split_turn(
+        respx_mock,
+        plan or cited_from,
+        cited_from + repeat_of_it if plan else repeat_of_it,
+        _split_turn_grounding(cited_from, (sentence,)),
+    )
 
-    message: Final = litellm.completion(**_SEARCHED_REQUEST).choices[0].message
+    response: Final = litellm.completion(**_SEARCHED_REQUEST, stream=stream)
+    message: Final = (litellm.stream_chunk_builder(list(response)) if stream else response).choices[0].message
 
     assert [annotation["url_citation"]["start_index"] for annotation in message.annotations] == [
         message.content.index(sentence)
