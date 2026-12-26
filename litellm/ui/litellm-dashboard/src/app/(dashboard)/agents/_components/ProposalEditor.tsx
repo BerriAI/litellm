@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { type Control, useController, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -25,6 +25,31 @@ const JSON_BOXES: readonly (keyof Draft)[] = ["skills", "options", "headers", "f
 // The proxy does not show members the agent's address or headers, so only these can be said to be set or not.
 const ON_AGENT: readonly (keyof Draft)[] = ["description", "skills", "model", "cost"];
 
+// Showing a field's error moves what is below it, so a click that is under way finishes first and still reaches its target.
+function useAfterClick() {
+  const pressed = useRef(false);
+  const waiting = useRef<(() => void)[]>([]);
+  useEffect(() => {
+    const down = () => {
+      pressed.current = true;
+    };
+    const up = () => {
+      pressed.current = false;
+      const runs = waiting.current.splice(0);
+      setTimeout(() => runs.forEach((run) => run()));
+    };
+    document.addEventListener("pointerdown", down, true);
+    document.addEventListener("pointerup", up, true);
+    document.addEventListener("pointercancel", up, true);
+    return () => {
+      document.removeEventListener("pointerdown", down, true);
+      document.removeEventListener("pointerup", up, true);
+      document.removeEventListener("pointercancel", up, true);
+    };
+  }, []);
+  return (run: () => void) => (pressed.current ? void waiting.current.push(run) : run());
+}
+
 const takesCard = (agent?: EditableAgent) => !agent || Object.keys(agent.agent_card_params ?? {}).length > 0;
 
 export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorProps) {
@@ -33,6 +58,7 @@ export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorP
   const edits = useWatch({ control });
   const [base, setBase] = useState<EditableAgent>();
   const [visited, setVisited] = useState<readonly (keyof Draft)[]>([]);
+  const afterClick = useAfterClick();
   const shown = proposalDraft(agent, earlier);
   const draft = withEdits(shown, edits);
   const result = buildProposal(draft, team, agent, earlier);
@@ -69,7 +95,7 @@ export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorP
       value={draft[key]}
       disabled={action.busy}
       edited={(value) => edited(key, value)}
-      onBlur={() => setVisited((seen) => [...seen, key])}
+      onBlur={() => afterClick(() => setVisited((seen) => [...seen, key]))}
       error={problem(key)}
       underneath={moved && ON_AGENT.includes(key) && draft[key] !== current[key] ? current[key] : undefined}
     />

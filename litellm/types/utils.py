@@ -25,6 +25,7 @@ from openai.types.audio.transcription_create_params import (
 )
 from openai.types.batch_usage import BatchUsage, InputTokensDetails, OutputTokensDetails
 from openai.types.chat.chat_completion import ChatCompletion as ChatCompletion
+from openai.types.completion_choice import CompletionChoice
 from openai.types.completion_usage import (
     CompletionTokensDetails,
     CompletionUsage,
@@ -70,7 +71,12 @@ from litellm.types.llms.base import (
     LiteLLMPydanticObjectBase,
 )
 from litellm.types.mcp import MCPServerCostInfo
-from litellm.types.token_count import TokenCountModelInfo, TokenCountSource, TokenCountTokenizer
+from litellm.types.token_count import (
+    TokenCountModelInfo,
+    TokenCountSource,
+    TokenCountThinkingSwitch,
+    TokenCountTokenizer,
+)
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,
     OPENAI_WIF_KWARGS_KEYS,
@@ -286,6 +292,11 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     token_count_tool_framing: ReadOnly[int | None]
     token_count_responses_framing: ReadOnly[int | None]
     token_count_responses_tool_framing: ReadOnly[int | None]
+    token_count_thinking_framing: ReadOnly[int | None]
+    token_count_non_thinking_framing: ReadOnly[int | None]
+    token_count_thinking_on_by_default: ReadOnly[bool | None]
+    token_count_thinking_switches: ReadOnly[Sequence[TokenCountThinkingSwitch] | None]
+    token_count_responses_thinking_switches: ReadOnly[Sequence[TokenCountThinkingSwitch] | None]
     token_count_model: ReadOnly[TokenCountModelInfo | None]
     token_count_tokenizer: ReadOnly[TokenCountTokenizer | None]
 
@@ -2726,6 +2737,30 @@ class TextChoices(OpenAIObject):
             return self.dict()
 
 
+def _as_streaming_text_choice(choice: object) -> TextChoices | None:
+    if isinstance(choice, TextChoices):
+        return choice.model_copy()
+    if isinstance(choice, CompletionChoice):
+        return TextChoices(**choice.model_dump())
+    if not isinstance(choice, dict):
+        return None
+    if "text" not in choice and ("delta" in choice or "message" in choice):
+        return None
+    try:
+        return TextChoices(**choice)
+    except ValidationError:
+        return TextChoices(**{**choice, "logprobs": None})
+
+
+def _streaming_text_choices(choices: object) -> Sequence[TextChoices]:
+    if not isinstance(choices, list | tuple):
+        return [TextChoices()]
+    text_choices: Final = [
+        text_choice for text_choice in map(_as_streaming_text_choice, choices) if text_choice is not None
+    ]
+    return text_choices if text_choices or not choices else [TextChoices()]
+
+
 class TextCompletionResponse(OpenAIObject):
     """
     {
@@ -2776,7 +2811,7 @@ class TextCompletionResponse(OpenAIObject):
     ) -> None:
         if stream:
             object = "text_completion.chunk"
-            choices = [TextChoices()]
+            choices = _streaming_text_choices(choices)
         else:
             object = "text_completion"
             if choices is not None and isinstance(choices, list):
@@ -4520,6 +4555,11 @@ DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
         "token_count_tool_framing",
         "token_count_responses_framing",
         "token_count_responses_tool_framing",
+        "token_count_thinking_framing",
+        "token_count_non_thinking_framing",
+        "token_count_thinking_on_by_default",
+        "token_count_thinking_switches",
+        "token_count_responses_thinking_switches",
         "token_count_model",
     }
 )

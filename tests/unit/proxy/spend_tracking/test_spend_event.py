@@ -157,7 +157,7 @@ def test_round_trip_preserves_identity_usage_reservation_and_tools():
 
 
 @pytest.mark.parametrize(
-    ("failed_attempt_kwargs", "tokens"),
+    ("billing_kwargs", "tokens"),
     (
         pytest.param(
             {
@@ -168,16 +168,37 @@ def test_round_trip_preserves_identity_usage_reservation_and_tools():
             (5016, 4002, 9018),
             id="success_bills_a_failed_attempt",
         ),
+        pytest.param(
+            {
+                "stream": True,
+                "complete_streaming_response": _response(),
+                "continued_partial_usage": Usage(prompt_tokens=16, completion_tokens=2, total_tokens=18),
+            },
+            (5016, 4002, 9018),
+            id="stream_continued_on_a_fallback",
+        ),
+        pytest.param(
+            {
+                "continued_partial_usage": 1,
+                "combined_usage_object": {
+                    "prompt_tokens": 777777,
+                    "completion_tokens": 888888,
+                    "total_tokens": 1666665,
+                },
+            },
+            (5000, 4000, 9000),
+            id="combined_usage_that_is_not_a_usage_object",
+        ),
         pytest.param({}, (5000, 4000, 9000), id="no_failed_attempt"),
     ),
 )
 def test_collector_row_counts_the_tokens_the_success_billed(
-    failed_attempt_kwargs: dict[str, object], tokens: tuple[int, int, int]
+    billing_kwargs: dict[str, object], tokens: tuple[int, int, int]
 ):
     kwargs: Final = {
         **_success_kwargs(),
         "combined_usage_object": Usage(prompt_tokens=5016, completion_tokens=4002, total_tokens=9018),
-        **failed_attempt_kwargs,
+        **billing_kwargs,
     }
     event: Final = decode_spend_event(_build(kwargs, _response()))
     assert not isinstance(event, SpendEventDecodeError)
@@ -186,8 +207,16 @@ def test_collector_row_counts_the_tokens_the_success_billed(
     row: Final = get_logging_payload(
         kwargs=dict(args.kwargs), response_obj=args.response_obj, start_time=args.start_time, end_time=args.end_time
     )
+    in_process_row: Final = get_logging_payload(
+        kwargs=kwargs, response_obj=_response(), start_time=args.start_time, end_time=args.end_time
+    )
 
     assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == tokens
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (
+        in_process_row["prompt_tokens"],
+        in_process_row["completion_tokens"],
+        in_process_row["total_tokens"],
+    )
 
 
 def test_streaming_event_reconstructs_complete_streaming_response():
