@@ -7,7 +7,6 @@ Common utilities used across bedrock chat/embedding/image generation
 import contextlib
 import functools
 import json
-import os
 import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -352,19 +351,34 @@ def _warn_deprecated_bedrock_native_output_model_info() -> None:
     )
 
 
+def _is_copied_native_output_row(model_info: Mapping[str, object]) -> bool:
+    """Dashboards before v1.110 saved the cost map row back into the deployment, which looks like this pair."""
+    return (
+        model_info.get("supports_native_structured_output") is False
+        and model_info.get("supports_bedrock_native_structured_output") is True
+    )
+
+
 def _bedrock_native_output_flag(
     model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
 ) -> bool | None:
     deployment_info: Final = model_info or {}
     deployment_flag: Final = deployment_info.get("supports_native_structured_output")
-    if isinstance(deployment_flag, bool):
+    copied_row: Final = (
+        _is_copied_native_output_row(deployment_info)
+        and _bedrock_native_output_map_flag(model, custom_llm_provider) is True
+    )
+    if isinstance(deployment_flag, bool) and not copied_row:
         return deployment_flag
 
     deprecated_flag: Final = deployment_info.get("supports_bedrock_native_structured_output")
     if isinstance(deprecated_flag, bool):
         _warn_deprecated_bedrock_native_output_model_info()
         return deprecated_flag
+    return _bedrock_native_output_map_flag(model, custom_llm_provider)
 
+
+def _bedrock_native_output_map_flag(model: str, custom_llm_provider: str) -> bool | None:
     provider_model: Final = model if model.startswith(f"{custom_llm_provider}/") else f"{custom_llm_provider}/{model}"
     if custom_llm_provider == "bedrock_mantle":
         mantle_flag: Final = _map_native_output_flag((provider_model,))
@@ -429,7 +443,11 @@ def for_bedrock_json_tool_retry(litellm_params: Mapping[str, object]) -> Mapping
     return {
         **litellm_params,
         "model_info": {
-            **deployment_model_info(litellm_params),
+            **{
+                key: value
+                for key, value in deployment_model_info(litellm_params).items()
+                if key != "supports_bedrock_native_structured_output"
+            },
             "supports_native_structured_output": False,
         },
     }
@@ -634,13 +652,14 @@ BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES: Final = 64
 def _bedrock_batch_native_output_enabled(model: str, model_info: Mapping[str, object] | None) -> bool:
     deployment_info: Final = model_info or {}
     deployment_flag: Final = deployment_info.get("supports_native_structured_output")
-    if isinstance(deployment_flag, bool):
+    map_flag: Final = (
+        _bedrock_map_flag(model, "supports_bedrock_native_structured_output") is not False
+        if _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is True
+        else _bedrock_map_flag(model, "supports_native_structured_output") is True
+    )
+    if isinstance(deployment_flag, bool) and not (map_flag and _is_copied_native_output_row(deployment_info)):
         return deployment_flag
-    if deployment_info.get("supports_bedrock_native_structured_output") is False:
-        return False
-    if _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is True:
-        return _bedrock_map_flag(model, "supports_bedrock_native_structured_output") is not False
-    return _bedrock_map_flag(model, "supports_native_structured_output") is True
+    return deployment_info.get("supports_bedrock_native_structured_output") is not False and map_flag
 
 
 def bedrock_batch_record_takes_native_output(
@@ -2485,11 +2504,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return BedrockTokenCounter()
 
     @staticmethod
-    def extract_model_name_from_arn(model: str) -> str:
-        """Wrapper for standalone function. See extract_model_name_from_bedrock_arn()."""
-        return extract_model_name_from_bedrock_arn(model)
-
-    @staticmethod
     def get_non_litellm_routing_model_name(model: str) -> str:
         """Wrapper for standalone function. See strip_bedrock_routing_prefix()."""
         return strip_bedrock_routing_prefix(model)
@@ -2498,11 +2512,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
     def get_base_model(model: str) -> str:
         """Wrapper for standalone function. See get_bedrock_base_model()."""
         return get_bedrock_base_model(model)
-
-    @staticmethod
-    def _supported_cross_region_inference_region() -> list[str]:
-        """Wrapper for standalone function. See get_bedrock_cross_region_inference_regions()."""
-        return get_bedrock_cross_region_inference_regions()
 
     @staticmethod
     def get_bedrock_route(
@@ -2630,27 +2639,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return optional_params
 
     @staticmethod
-    def _explicit_invoke_route(model: str) -> bool:
-        """
-        Check if the model is an explicit invoke route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "invoke/")
-
-    @staticmethod
-    def _explicit_agent_route(model: str) -> bool:
-        """
-        Check if the model is an explicit agent route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "agent/")
-
-    @staticmethod
-    def _explicit_agentcore_route(model: str) -> bool:
-        """
-        Check if the model is an explicit agentcore route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "agentcore/")
-
-    @staticmethod
     def _model_has_route_prefix(model: str, prefix: str) -> bool:
         """Whether a route prefix (e.g. ``mantle/``) appears as a leading path segment.
 
@@ -2672,28 +2660,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         Check if the model is an explicit mantle route (bedrock-mantle endpoint).
         """
         return BedrockModelInfo._model_has_route_prefix(model, "mantle/")
-
-    @staticmethod
-    def _explicit_converse_like_route(model: str) -> bool:
-        """
-        Check if the model is an explicit converse like route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "converse_like/")
-
-    @staticmethod
-    def _explicit_async_invoke_route(model: str) -> bool:
-        """
-        Check if the model is an explicit async invoke route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "async_invoke/")
-
-    @staticmethod
-    def _explicit_openai_route(model: str) -> bool:
-        """
-        Check if the model is an explicit openai route.
-        Used for Bedrock imported models that use OpenAI Chat Completions format.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "openai/")
 
     @staticmethod
     def get_bedrock_provider_config_for_messages_api(
@@ -3161,20 +3127,6 @@ class CommonBatchFilesUtils:
     def __init__(self, aws: BaseAWSLLM) -> None:
         self._base_aws = aws
 
-    def get_bedrock_model_id_from_litellm_model(self, model: str) -> str:
-        """
-        Extract the actual Bedrock model ID from LiteLLM model name.
-
-        Args:
-            model: LiteLLM model name (e.g., "bedrock/anthropic.claude-3-sonnet-20240229-v1:0")
-
-        Returns:
-            Bedrock model ID (e.g., "anthropic.claude-3-sonnet-20240229-v1:0")
-        """
-        if model.startswith("bedrock/"):
-            return model[8:]  # Remove "bedrock/" prefix
-        return model
-
     def parse_s3_uri(self, s3_uri: str) -> tuple[str, str]:
         """
         Parse S3 URI into bucket and key components.
@@ -3276,43 +3228,6 @@ class CommonBatchFilesUtils:
         job_name: Final = f"{prefix}-batch-{unique_id}"
 
         return job_name
-
-    def get_s3_bucket_and_key_from_config(
-        self,
-        litellm_params: Mapping[str, object],
-        optional_params: Mapping[str, object],
-        bucket_env_var: str = "AWS_S3_BUCKET_NAME",
-        key_prefix: str = "litellm",
-    ) -> tuple[object, str]:
-        """
-        Get S3 bucket and generate a unique key from configuration.
-
-        Args:
-            litellm_params: LiteLLM parameters
-            optional_params: Optional parameters
-            bucket_env_var: Environment variable name for bucket
-            key_prefix: Prefix for the S3 key
-
-        Returns:
-            Tuple of (bucket_name, object_key)
-        """
-        import time
-
-        from litellm._uuid import uuid
-
-        # Get bucket name
-        bucket_name: Final = (
-            litellm_params.get("s3_bucket_name") or optional_params.get("s3_bucket_name") or os.getenv(bucket_env_var)
-        )
-        if not bucket_name:
-            raise ValueError(f"S3 bucket name is required. Set 's3_bucket_name' parameter or {bucket_env_var} env var")
-
-        # Generate unique object key
-        timestamp: Final = int(time.time())
-        unique_id: Final = str(uuid.uuid4())[:8]
-        object_key: Final = f"{key_prefix}-{timestamp}-{unique_id}"
-
-        return bucket_name, object_key
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         """
