@@ -151,7 +151,7 @@ _ensure_extra_body_is_safe = ensure_extra_body_is_safe
 def object_extra_body(
     extra_body: object, *, custom_llm_provider: str, drop_params: bool, reads_key_value_pairs: bool
 ) -> Mapping[str, object] | None:
-    if extra_body is None:
+    if not extra_body:
         return None
     fields: Final = _extra_body_fields(extra_body, reads_key_value_pairs)
     if fields is not None:
