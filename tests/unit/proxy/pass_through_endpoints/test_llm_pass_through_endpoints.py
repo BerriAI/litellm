@@ -9541,6 +9541,12 @@ async def test_bedrock_native_count_tokens_refuses_a_model_group_no_bedrock_depl
     assert len(respx_mock.calls) == 0
 
 
+def _ordered(deployment: Mapping[str, object], order: int) -> dict[str, object]:
+    litellm_params: Final = deployment["litellm_params"]
+    assert isinstance(litellm_params, dict)
+    return {**deployment, "litellm_params": {**litellm_params, "order": order}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_body",
@@ -9569,15 +9575,87 @@ async def test_bedrock_native_count_tokens_counts_on_the_bedrock_deployment_of_a
         httpx.Response(200, json={"inputTokens": 12}),
         Response(),
         request_body=request_body,
-        model_list=(
-            {**anthropic_first, "litellm_params": {**anthropic_first["litellm_params"], "order": 1}},
-            {**bedrock_second, "litellm_params": {**bedrock_second["litellm_params"], "order": 2}},
-        ),
+        model_list=(_ordered(anthropic_first, 1), _ordered(bedrock_second, 2)),
     )
 
     assert result == ({"inputTokens": 12} if "input" in request_body else {"input_tokens": 12})
     assert respx_mock.calls.last.request.url.path == "/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens"
     assert [line["model_id"] for line in token_count_log_lines()] == ["count-log-bedrock-deployment"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_counts_an_aws_sdk_request_on_the_bedrock_runtime_deployment_beside_a_mantle_one(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(200, json={"inputTokens": 12}),
+        Response(),
+        request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+        model_list=(
+            _ordered(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, "bedrock_mantle/anthropic.claude-sonnet-4-6", {"id": "mantle-deployment"}
+                ),
+                1,
+            ),
+            _ordered(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": "count-log-bedrock-deployment"}
+                ),
+                2,
+            ),
+        ),
+    )
+
+    assert result == {"inputTokens": 12}
+    assert respx_mock.calls.last.request.url.path == "/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens"
+
+
+@pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_moves_off_a_cooling_down_bedrock_deployment_when_the_router_serves_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+) -> None:
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(200, json={"inputTokens": 12}),
+        Response(),
+        request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+        model_list=(
+            _ordered(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, "anthropic/claude-sonnet-4-6", {"id": "anthropic-api-deployment"}
+                ),
+                1,
+            ),
+            _ordered(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": "cooling-down-bedrock-deployment"}
+                ),
+                2,
+            ),
+            _ordered(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS,
+                    "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                    {"id": "healthy-bedrock-deployment"},
+                ),
+                2,
+            ),
+        ),
+        cooled_down_ids=("cooling-down-bedrock-deployment",),
+    )
+
+    assert result == {"inputTokens": 12}
+    assert respx_mock.calls.last.request.url.path == "/model/anthropic.claude-sonnet-4-5-20250929-v1:0/count-tokens"
+    assert [line["model_id"] for line in token_count_log_lines()] == ["healthy-bedrock-deployment"]
 
 
 @pytest.mark.asyncio
@@ -9609,8 +9687,9 @@ async def test_bedrock_native_count_tokens_answers_an_aws_sdk_request_with_bedro
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ("count-tokens", "model/count-tokens"))
 async def test_bedrock_native_count_tokens_answers_400_for_an_aws_sdk_request_with_no_model_in_its_path(
-    respx_mock: respx.MockRouter,
+    respx_mock: respx.MockRouter, endpoint: str
 ) -> None:
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
         handle_bedrock_count_tokens,
@@ -9618,8 +9697,8 @@ async def test_bedrock_native_count_tokens_answers_400_for_an_aws_sdk_request_wi
 
     with pytest.raises(HTTPException) as exc_info:
         await handle_bedrock_count_tokens(
-            endpoint="count-tokens",
-            request=Request({"type": "http", "method": "POST", "path": "/bedrock/count-tokens", "headers": []}),
+            endpoint=endpoint,
+            request=Request({"type": "http", "method": "POST", "path": f"/bedrock/{endpoint}", "headers": []}),
             fastapi_response=Response(),
             user_api_key_dict=MagicMock(),
             request_body={"input": _AWS_SDK_CONVERSE_INPUT},

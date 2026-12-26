@@ -1948,9 +1948,10 @@ async def handle_bedrock_count_tokens(
 
 
 _BEDROCK_COUNT_TOKENS_PROVIDERS: Final = frozenset((LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value))
+_BEDROCK_RUNTIME_COUNT_TOKENS_PROVIDERS: Final = frozenset((LlmProviders.BEDROCK.value,))
 
 
-def _is_bedrock_count_tokens_deployment(deployment: Mapping[str, object]) -> bool:
+def _is_bedrock_count_tokens_deployment(deployment: Mapping[str, object], providers: frozenset[str]) -> bool:
     litellm_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
     model: Final = litellm_params.get("model")
     custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
@@ -1961,7 +1962,7 @@ def _is_bedrock_count_tokens_deployment(deployment: Mapping[str, object]) -> boo
             resolve_model_and_provider_for_metadata(
                 model, custom_llm_provider if isinstance(custom_llm_provider, str) else None
             )[1]
-            in _BEDROCK_COUNT_TOKENS_PROVIDERS
+            in providers
         )
     except litellm.BadRequestError:
         return False
@@ -1973,9 +1974,10 @@ def is_bedrock_native_count_tokens_body(request_body: Mapping[str, object]) -> b
 
 def bedrock_count_tokens_path_model(endpoint: str) -> str | None:
     try:
-        return extract_model_from_bedrock_endpoint(endpoint) or None
+        model: Final = extract_model_from_bedrock_endpoint(endpoint)
     except ValueError:
         return None
+    return model if model and model not in BEDROCK_ENDPOINT_ACTIONS else None
 
 
 async def _bedrock_count_tokens(
@@ -2038,14 +2040,23 @@ async def _bedrock_count_tokens(
         deployment: Final = (
             None
             if routed_deployment is None
-            else await route.usable_deployment_where(_is_bedrock_count_tokens_deployment)
+            else await route.usable_deployment_where(
+                partial(
+                    _is_bedrock_count_tokens_deployment,
+                    providers=_BEDROCK_RUNTIME_COUNT_TOKENS_PROVIDERS
+                    if native_count
+                    else _BEDROCK_COUNT_TOKENS_PROVIDERS,
+                )
+            )
         )
         if routed_deployment is not None and deployment is None:
             raise rejected_token_count(
                 HTTPException(
                     status_code=400,
                     detail={
-                        "error": f"{model} has no Bedrock deployment this key may use, so Bedrock cannot count its tokens"
+                        "error": f"{model} has no bedrock/ deployment this key may use, so Bedrock cannot count this request"
+                        if native_count
+                        else f"{model} has no Bedrock deployment this key may use, so Bedrock cannot count its tokens"
                     },
                 ),
                 litellm_call_id,

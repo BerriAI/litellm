@@ -1210,6 +1210,7 @@ from litellm.router import (
 )
 from litellm.router_api import ChangeSet, RoutingContext, deployment_id, router_init_args
 from litellm.router_rust.surface.settings import read_settings_update
+from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.router_strategy.tag_based_routing import (
     get_deployments_for_tag,
     get_tag_metadata_variable_name_from_kwargs,
@@ -17176,9 +17177,16 @@ class CountRoute:
         usable: Final = self.usable_deployment()
         if usable is not None and keep(usable):
             return usable
-        return await _first_caller_allowed_deployment(
+        allowed: Final = await _caller_allowed_deployments(
             self.served, self.select_request, tuple(filter(keep, self.routable))
         )
+        if not allowed:
+            return None
+        cooling_down: Final = await _cooling_down_ids(allowed)
+        healthy: Final = tuple(
+            deployment for deployment in allowed if deployment_model_id(deployment) not in cooling_down
+        )
+        return simple_shuffle(lambda _model: None, healthy or allowed, self.served, self.select_request)
 
 
 def _count_context_management(
@@ -17826,9 +17834,23 @@ async def _routed_count_deployment(
 async def _first_caller_allowed_deployment(
     served: str, select_request: Mapping[str, object], routable: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object] | None:
+    return next(iter(await _caller_allowed_deployments(served, select_request, routable)), None)
+
+
+async def _cooling_down_ids(deployments: tuple[Mapping[str, object], ...]) -> frozenset[str]:
+    if llm_router is None:
+        return frozenset()
+    model_ids: Final = tuple(model_id for model_id in map(deployment_model_id, deployments) if model_id is not None)
+    active: Final = await llm_router.health().cooldowns.async_get_active_cooldowns(model_ids, None)
+    return frozenset(model_id for model_id, _ in active)
+
+
+async def _caller_allowed_deployments(
+    served: str, select_request: Mapping[str, object], routable: tuple[Mapping[str, object], ...]
+) -> tuple[Mapping[str, object], ...]:
     team_usable: Final = deployments_the_caller_may_use(routable, select_request)
     if llm_router is None or not team_usable:
-        return next(iter(team_usable), None)
+        return tuple(team_usable)
     try:
         tag_allowed: Final = await get_deployments_for_tag(
             ctx=RoutingContext(llm_router),
@@ -17839,8 +17861,8 @@ async def _first_caller_allowed_deployment(
             request_deployments=routable,  # pyright: ignore[reportArgumentType]  # deployment dicts
         )
     except ValueError:
-        return None
-    return next((d for d in team_usable if d in tag_allowed), None)
+        return ()
+    return tuple(d for d in team_usable if d in tag_allowed)
 
 
 async def _caller_served_count_model(model: str, caller: UserAPIKeyAuth | None, settings: Mapping[str, object]) -> str:
