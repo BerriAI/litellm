@@ -1847,9 +1847,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._queue_annotation_added_events(annotations)
 
     def _queue_annotation_added_events(self, annotations: Sequence[ChatCompletionAnnotation]) -> None:
-        if not self.sent_message_item_added_event:
-            self._queue_message_item_added_events()
-        item_id: Final = self._message_item_id()
         response_annotations: Final = annotations_within_text(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
                 annotations=annotations
@@ -1857,6 +1854,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._closed_message_text_length,
             None,
         )
+        if not response_annotations:
+            return
+        if not self.sent_message_item_added_event:
+            self._queue_message_item_added_events()
+        item_id: Final = self._message_item_id()
         self._open_message_annotations = (*self._open_message_annotations, *response_annotations)
         self._pending_response_events.extend(
             self._annotation_added_event(item_id, annotation) for annotation in response_annotations

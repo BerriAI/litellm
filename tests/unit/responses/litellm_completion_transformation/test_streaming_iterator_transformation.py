@@ -3391,3 +3391,22 @@ async def test_a_message_written_before_a_cut_tool_call_says_incomplete_in_both_
     assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
     assert done_statuses == ["incomplete"]
     assert [item.status for item in events[-1].response.output if item.type == "message"] == ["incomplete"]
+
+
+def test_a_citation_for_text_closed_by_reasoning_opens_no_empty_message() -> None:
+    closing: Final = _chunk("", finish_reason="stop")
+    closing.choices[0].delta.annotations = [
+        {
+            "type": "url_citation",
+            "url_citation": {"start_index": 0, "end_index": 4, "url": "https://example.com/linz", "title": "Linz"},
+        }
+    ]
+
+    events: Final = list(
+        _build_iterator([_chunk("Linz is in Austria."), _unsigned_reasoning_chunk("Which river?"), closing])
+    )
+
+    streamed: Final = [event.item.type for event in events if event.type == "response.output_item.done"]
+    completed: Final = next(event for event in events if event.type == "response.completed")
+    assert streamed == ["message", "reasoning"]
+    assert [item.type for item in completed.response.output] == streamed
