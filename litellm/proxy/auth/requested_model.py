@@ -37,7 +37,9 @@ class ModelSource(Enum):
     NVIDIA_NIM_PATH = "nvidia_nim_path"
     FAL_AI_PATH = "fal_ai_path"
     GEMINI_PATH = "gemini_path"
+    """Names a tuned or dynamic model by its resource name, ``tunedModels/{id}`` or ``dynamic/{id}``."""
     VERTEX_PATH = "vertex_path"
+    """Names an endpoint by its resource name, ``endpoints/{id}``. The shared ``openapi`` one leaves it to the body."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,9 +120,9 @@ def _models_from(source: ModelSource, route: str, in_request: tuple[str, ...], g
         case ModelSource.FAL_AI_PATH:
             return fal_ai_models_in_route(route)
         case ModelSource.GEMINI_PATH:
-            return _named_in_forwarded_paths(route, lambda path: _first_group(_GEMINI_ACTION_MODEL, path))
+            return _named_in_forwarded_paths(route, lambda path: _first_group(_GEMINI_ACTION_TARGET, path))
         case ModelSource.VERTEX_PATH:
-            return _named_in_forwarded_paths(route, lambda path: _first_group(_VERTEX_MODEL, path))
+            return _named_in_forwarded_paths(route, lambda path: _first_group(_VERTEX_TARGET, path))
     return assert_never(source)
 
 
@@ -134,13 +136,15 @@ def _endpoint(route: str, *prefixes: str) -> str:
     return route[len(matched) :]
 
 
-_GEMINI_ACTION_MODEL: Final = re.compile(r"/models/(.+):")
+_GEMINI_ACTION_TARGET: Final = re.compile(r"/(?:models/(.+)|((?:tunedModels|dynamic)/.+)):")
 _VERTEX_MODEL: Final = re.compile(r"/models/([^:]+)")
+_VERTEX_TARGET: Final = re.compile(r"/(?:models/([^:]+)|endpoints/(?:openapi|google/science)/|(endpoints/[^/:]+))")
 
 
 def _first_group(pattern: re.Pattern[str], path: str) -> str | None:
+    """The group ``pattern`` captured at its first match, or None when it matched without capturing one."""
     match: Final = pattern.search(path)
-    return None if match is None else match.group(1)
+    return None if match is None or match.lastindex is None else match.group(match.lastindex)
 
 
 def _named_in_forwarded_paths(route: str, model_in: Callable[[str], str | None]) -> tuple[str, ...]:
