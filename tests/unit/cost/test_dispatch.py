@@ -7498,6 +7498,27 @@ def test_completion_cost_prefers_a_direct_row_over_the_together_size_bucket(monk
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "size_bucket"),
+    [
+        ("together_ai/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "together-ai-up-to-4b"),
+        ("together_ai/upstage/SOLAR-10.7B-Instruct-v1.0", "together-ai-8.1b-21b"),
+    ],
+)
+def test_together_size_bucket_reads_a_decimal_parameter_count(
+    monkeypatch: pytest.MonkeyPatch, model: str, size_bucket: str
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    response: Final = ModelResponse(
+        model=model, usage=Usage(prompt_tokens=1000, completion_tokens=0, total_tokens=1000)
+    )
+
+    assert litellm.completion_cost(completion_response=response) == pytest.approx(
+        1000 * litellm.model_cost[size_bucket]["input_cost_per_token"]
+    )
+
+
 def _logging_obj_with_call_window(duration_ms: float) -> Logging:
     start_time: Final = datetime.datetime(2026, 9, 21, 12, 0, 0)
     logging_obj: Final = Logging(
