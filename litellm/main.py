@@ -7303,7 +7303,12 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
-                litellm_params={"ssl_verify": kwargs.get("ssl_verify", None)},
+                litellm_params={
+                    "ssl_verify": kwargs.get("ssl_verify", None),
+                    "gigachat_access_token": kwargs.get("gigachat_access_token"),
+                    "gigachat_scope": kwargs.get("gigachat_scope"),
+                    "gigachat_auth_url": kwargs.get("gigachat_auth_url"),
+                },
             )
         elif custom_llm_provider == "perplexity":
             response = base_llm_http_handler.embedding(

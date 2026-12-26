@@ -3733,6 +3733,23 @@ class TestGetDynamicLitellmParamsClearsAdminConfigOnBaseOverride:
         assert out["api_base"] == "self-hosted.example.com:50051"
         assert "nvcf_function_id" not in out
 
+    def test_clears_gigachat_access_token_on_base_override(self):
+        from litellm.litellm_core_utils.clientside_credential_handler import (
+            get_dynamic_litellm_params,
+        )
+
+        admin_params = {
+            "model": "gigachat/GigaChat",
+            "api_base": "https://gigachat.devices.sberbank.ru/api/v1",
+            "gigachat_access_token": "admin-pinned-token",
+        }
+        out = get_dynamic_litellm_params(
+            litellm_params=dict(admin_params),
+            request_kwargs={"api_base": "https://caller.example/api/v1"},
+        )
+        assert out["api_base"] == "https://caller.example/api/v1"
+        assert "gigachat_access_token" not in out
+
     def test_clears_use_ssl_on_base_override(self):
         from litellm.litellm_core_utils.clientside_credential_handler import (
             get_dynamic_litellm_params,
@@ -4359,6 +4376,7 @@ class TestIsRequestBodySafeBlocksEndpointTargetingFields:
             "s3_endpoint_url",
             "sagemaker_base_url",
             "deployment_url",
+            "gigachat_auth_url",
         ],
     )
     def test_endpoint_targeting_field_in_request_body_is_rejected(self, field):

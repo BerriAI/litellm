@@ -6,11 +6,16 @@ from litellm_params/env, credential validation, caching, and error handling.
 """
 
 import time
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
+import respx
 
+import litellm
+from litellm.caching.caching import InMemoryCache
 from litellm.llms.gigachat import authenticator
 from litellm.llms.gigachat.authenticator import (
     GigaChatAuthError,
@@ -492,3 +497,93 @@ class TestGetHttpClient:
         """Regression: the sync OAuth path must use the shared cached httpx client,
         not construct a fresh HTTPHandler per token request."""
         assert authenticator._get_http_client() is authenticator._get_http_client()
+
+
+_FAR_FUTURE_EXPIRY_MS: Final = 4102444800000
+_CALLER_AUTH_URL: Final = "https://auth.caller.example/oauth"
+
+
+def _token_minted_for(request: httpx.Request) -> httpx.Response:
+    credentials: Final = request.headers["authorization"].removeprefix("Basic ")
+    scope: Final = parse_qs(request.content.decode())["scope"][0]
+    return httpx.Response(
+        200,
+        json={"access_token": f"{credentials}|{scope}|{request.url.host}", "expires_at": _FAR_FUTURE_EXPIRY_MS},
+    )
+
+
+@pytest.fixture
+def host_gigachat_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GIGACHAT_API_KEY", "GIGACHAT_AUTH_URL", "GIGACHAT_SCOPE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "env-token")
+    monkeypatch.setenv("GIGACHAT_CREDENTIALS", "host-credentials")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+async def _access_token(is_async: bool, credentials: str | None) -> str:
+    if is_async:
+        return await get_access_token_async(credentials=credentials, auth_url=_CALLER_AUTH_URL)
+    return get_access_token(credentials=credentials, auth_url=_CALLER_AUTH_URL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("is_async", (False, True), ids=("sync", "async"))
+@pytest.mark.parametrize(
+    ("credentials", "expected_token"),
+    (
+        ("caller-credentials", "caller-credentials|GIGACHAT_API_PERS|auth.caller.example"),
+        ("host-credentials", "env-token"),
+        ("", "env-token"),
+        (None, "env-token"),
+    ),
+    ids=("own credentials", "host credentials", "blank credentials", "no credentials"),
+)
+async def test_env_access_token_is_used_only_when_the_call_brings_no_credentials_of_its_own(
+    host_gigachat_env: None,
+    respx_mock: respx.MockRouter,
+    is_async: bool,
+    credentials: str | None,
+    expected_token: str,
+):
+    respx_mock.post(_CALLER_AUTH_URL).mock(side_effect=_token_minted_for)
+
+    assert await _access_token(is_async, credentials) == expected_token
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("second_call", "expected_token_requests"),
+    (
+        ({"credentials": "shared-16-prefix-two"}, 2),
+        ({"scope": "GIGACHAT_API_CORP"}, 2),
+        ({"auth_url": "https://auth-two.caller.example/oauth"}, 2),
+        ({}, 1),
+    ),
+    ids=("credentials sharing a 16-character prefix", "another scope", "another auth url", "same request"),
+)
+def test_a_cached_token_serves_only_the_same_credentials_scope_and_auth_url(
+    host_gigachat_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    second_call: dict[str, str],
+    expected_token_requests: int,
+):
+    monkeypatch.delenv("GIGACHAT_ACCESS_TOKEN")
+    token_route: Final = respx_mock.post(url__startswith="https://auth").mock(side_effect=_token_minted_for)
+    first_call: Final = {
+        "credentials": "shared-16-prefix-one",
+        "scope": "GIGACHAT_API_PERS",
+        "auth_url": _CALLER_AUTH_URL,
+    }
+    second: Final = {**first_call, **second_call}
+
+    with patch(f"{AUTH_MODULE}._token_cache", new=InMemoryCache()):
+        first_token: Final = get_access_token(**first_call)
+        second_token: Final = get_access_token(**second)
+
+    assert first_token == "shared-16-prefix-one|GIGACHAT_API_PERS|auth.caller.example"
+    assert second_token == f"{second['credentials']}|{second['scope']}|{httpx.URL(second['auth_url']).host}"
+    assert token_route.call_count == expected_token_requests
