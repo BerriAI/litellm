@@ -17,6 +17,7 @@ from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.audio_utils.container_duration import container_duration_seconds
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes
 from litellm.types.files import (
     AUDIO_FILE_TYPES,
@@ -391,6 +392,10 @@ def calculate_request_duration(file: FileTypes) -> float | None:
 
         if file_content is None or not isinstance(file_content, bytes):
             return None
+
+        container_duration: Final = container_duration_seconds(file_content)
+        if container_duration is not None:
+            return container_duration
 
         # Extract duration using soundfile
         file_object: Final = io.BytesIO(file_content)

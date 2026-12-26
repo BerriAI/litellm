@@ -447,6 +447,90 @@ def test_duration_is_unknown_for_a_flac_that_does_not_state_its_length() -> None
     assert calculate_request_duration(_unsized_flac()) is None
 
 
+def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", 8 + len(payload)) + box_type + payload
+
+
+def _m4a(timescale: int, duration: int) -> bytes:
+    movie_header: Final = bytes(12) + struct.pack(">II", timescale, duration) + bytes(80)
+    return (
+        _mp4_box(b"ftyp", b"M4A \x00\x00\x02\x00")
+        + _mp4_box(b"mdat", bytes(32))
+        + _mp4_box(b"moov", _mp4_box(b"mvhd", movie_header))
+    )
+
+
+_UNKNOWN_SIZE: Final = b"\x01" + b"\xff" * 7
+
+
+def _ebml(element_id: str, payload: bytes, size: bytes | None = None) -> bytes:
+    return bytes.fromhex(element_id) + (size or (0x4000 | len(payload)).to_bytes(2, "big")) + payload
+
+
+def _webm(info: bytes, clusters: bytes, size: bytes | None = None) -> bytes:
+    return _ebml("1a45dfa3", _ebml("4282", b"webm")) + _ebml("18538067", _ebml("1549a966", info) + clusters, size)
+
+
+def _simple_block(timestamp: int) -> bytes:
+    return _ebml("a3", b"\x81" + struct.pack(">h", timestamp) + b"\x80" + bytes(8))
+
+
+def _cluster(timestamp: int, blocks: bytes, size: bytes | None = None) -> bytes:
+    return _ebml("1f43b675", _ebml("e7", timestamp.to_bytes(2, "big")) + blocks, size)
+
+
+_MILLISECOND_SCALE: Final = _ebml("2ad7b1", (1_000_000).to_bytes(3, "big"))
+_BLOCK_GROUP_AT_40: Final = _ebml("a0", _ebml("a1", b"\x81" + struct.pack(">h", 40) + b"\x00" + bytes(8)))
+
+
+@pytest.mark.parametrize(
+    ("audio", "seconds"),
+    [
+        pytest.param(_m4a(1000, 6500), 6.5, id="m4a"),
+        pytest.param(
+            _webm(_MILLISECOND_SCALE + _ebml("4489", struct.pack(">d", 6500.0)), _cluster(0, _simple_block(20))),
+            6.5,
+            id="webm-with-stated-duration",
+        ),
+        pytest.param(
+            _webm(_ebml("2ad7b1", (500_000).to_bytes(3, "big")) + _ebml("4489", struct.pack(">f", 6500.0)), b""),
+            3.25,
+            id="webm-with-its-own-timestamp-scale",
+        ),
+        pytest.param(
+            _webm(
+                _MILLISECOND_SCALE,
+                _cluster(0, _simple_block(0) + _simple_block(4980), _UNKNOWN_SIZE)
+                + _cluster(5000, _simple_block(0) + _simple_block(1500), _UNKNOWN_SIZE),
+                _UNKNOWN_SIZE,
+            ),
+            6.5,
+            id="webm-recorded-live",
+        ),
+        pytest.param(_webm(_MILLISECOND_SCALE, _cluster(3000, _BLOCK_GROUP_AT_40)), 3.04, id="webm-block-group"),
+    ],
+)
+def test_duration_is_read_from_containers_libsndfile_cannot_open(audio: bytes, seconds: float) -> None:
+    assert calculate_request_duration(("recording", audio)) == pytest.approx(seconds)
+
+
+@pytest.mark.parametrize(
+    "audio",
+    [
+        pytest.param(_m4a(1000, 0), id="m4a-without-a-length"),
+        pytest.param(_m4a(0, 6500), id="m4a-without-a-timescale"),
+        pytest.param(_m4a(1000, 6500)[:-90], id="m4a-cut-off"),
+        pytest.param(_webm(_MILLISECOND_SCALE, b""), id="webm-without-blocks"),
+        pytest.param(_webm(_ebml("4489", struct.pack(">d", float("inf"))), b""), id="webm-infinite"),
+        pytest.param(_webm(_ebml("4489", struct.pack(">d", float("nan"))), b""), id="webm-nan"),
+        pytest.param(b"\x1a\x45\xdf\xa3", id="webm-magic-only"),
+        pytest.param(b"\x1a\x45\xdf\xa3\x80" + bytes(64), id="webm-zero-filled"),
+    ],
+)
+def test_duration_is_unknown_when_the_container_does_not_give_one(audio: bytes) -> None:
+    assert calculate_request_duration(("recording", audio)) is None
+
+
 class TestGetAudioFileContentHash:
     """Test the get_audio_file_content_hash function for cache key generation"""
 
