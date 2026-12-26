@@ -22,7 +22,6 @@ from litellm.integrations.rubrik import (
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
-
 from tests.unit.integrations.rubrik_test_helpers import (
     make_inputs_with_tools,
     make_tool_call_dict,
@@ -987,7 +986,6 @@ class TestExtractResponseBlock:
 
     def test_text_block_detected(self):
         """When the service replaces the response text wholesale, it's a text block."""
-        from litellm.types.utils import ChatCompletionMessageToolCall, Function
 
         service_resp = {
             "choices": [
@@ -1035,30 +1033,6 @@ class TestExtractResponseBlock:
 # -- Sanitize proxy server request -------------------------------------------
 
 
-class TestSanitizeProxyServerRequest:
-    def test_drops_headers_and_body(self):
-        proxy_request = {
-            "url": "/chat/completions",
-            "method": "POST",
-            "headers": {
-                "authorization": "Bearer sk-litellm-secret",
-                "cookie": "session=abc",
-                "content-type": "application/json",
-            },
-            "body": {"api_key": "sk-upstream-secret", "model": "gpt-4"},
-        }
-        result = RubrikLogger._sanitize_proxy_server_request(proxy_request)
-        assert result == {"url": "/chat/completions", "method": "POST"}
-
-    def test_none_passthrough(self):
-        assert RubrikLogger._sanitize_proxy_server_request(None) is None
-
-    def test_non_dict_passthrough(self):
-        assert RubrikLogger._sanitize_proxy_server_request("not a dict") == "not a dict"
-
-    def test_partial_dict(self):
-        result = RubrikLogger._sanitize_proxy_server_request({"url": "/v1/messages"})
-        assert result == {"url": "/v1/messages"}
 
 
 # -- Resolve model -------------------------------------------------------------

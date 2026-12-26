@@ -7390,6 +7390,63 @@ def test_synchronous_text_completion_rejects_a_restricted_model_before_the_provi
         assert provider.call_count == 0
 
 
+def _restricted_embedding_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "embed-only",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_base": "https://sync-router.invalid/v1",
+                    "api_key": "unit-provider-key",
+                },
+                "model_info": {"enforce_supported_endpoints": True, "supported_endpoints": ["/v1/embeddings"]},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+_GEMINI_CONTENTS: Final = [{"role": "user", "parts": [{"text": "test"}]}]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "call"),
+    [
+        ("/v1/responses", lambda router: router.responses(model="embed-only", input="test")),
+        ("generateContent", lambda router: router.generate_content(model="embed-only", contents=_GEMINI_CONTENTS)),
+        (
+            "streamGenerateContent",
+            lambda router: router.generate_content_stream(model="embed-only", contents=_GEMINI_CONTENTS),
+        ),
+    ],
+)
+def test_synchronous_chat_shaped_calls_reject_a_restricted_model_before_the_provider(
+    endpoint: str, call: Callable[[Router], object]
+) -> None:
+    router: Final = _restricted_embedding_router()
+    with respx.mock(assert_all_called=False) as upstream:
+        provider: Final = upstream.route(host="sync-router.invalid").respond(500)
+        with pytest.raises(litellm.BadRequestError, match=f"{endpoint} is not supported by model=embed-only"):
+            call(router)
+        assert provider.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_adapter_completion_rejects_a_restricted_model_before_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "adapters", [{"id": "passthrough", "adapter": _PassthroughAdapter()}])
+    router: Final = _restricted_embedding_router()
+    with respx.mock(assert_all_called=False) as upstream:
+        provider: Final = upstream.route(host="sync-router.invalid").respond(500)
+        with pytest.raises(litellm.BadRequestError, match="/v1/chat/completions is not supported by model=embed-only"):
+            await router.aadapter_completion(
+                adapter_id="passthrough", model="embed-only", messages=[{"role": "user", "content": "test"}]
+            )
+        assert provider.call_count == 0
+
+
 def test_routable_deployments_leave_out_models_that_refuse_the_call_type() -> None:
     router: Final = Router(
         model_list=[
@@ -7416,6 +7473,10 @@ def test_routable_deployments_leave_out_models_that_refuse_the_call_type() -> No
     assert routable("embed-only", "acompletion") == ()
     assert routable("embed-only", "aembedding") == ("embed-only",)
     assert routable("embed-only", None) == ("embed-only",)
+    assert routable("embed-only", "aadapter_completion") == ()
+    assert routable("embed-only", "responses") == ()
+    assert routable("embed-only", "generate_content") == ()
+    assert routable("embed-only", "generate_content_stream") == ()
 
 
 def test_routing_groups_legacy_property_forwards_to_public_attribute():
@@ -10002,6 +10063,195 @@ class TestPreRoutingStrategyRegistryLifecycle:
 
         hooks = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
         assert len(hooks) == 1
+
+    def test_set_model_list_keeps_adaptive_feedback_with_the_router_that_had_it(self):
+        import litellm as litellm_module
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        def model_list() -> list[Mapping[str, object]]:
+            return [
+                {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+                {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "router-1"},
+                },
+            ]
+
+        router: Final = litellm.Router(model_list=model_list(), ignore_invalid_deployments=True)
+        router.init_adaptive_router_deployment(
+            Deployment(
+                model_name="legacy-router",
+                litellm_params=LiteLLM_Params(
+                    model="auto_router/adaptive_router",
+                    adaptive_router_config={"available_models": ["gpt-4o-mini"]},
+                ),
+                model_info=ModelInfo(id="router-2"),
+            )
+        )
+
+        router.set_model_list(model_list())
+
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
+    def test_set_model_list_renames_an_adaptive_router_in_the_registry_a_caller_holds(self):
+        def model_list(router_name: str) -> list[Mapping[str, object]]:
+            return [
+                {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+                {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+                {
+                    "model_name": router_name,
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "router-1"},
+                },
+            ]
+
+        router: Final = litellm.Router(model_list=model_list("smart-router"))
+        held: Final = router.registry().plugins("adaptive")
+
+        router.set_model_list(model_list("renamed-router"))
+
+        assert list(held) == ["renamed-router"]
+
+    def test_upsert_keeps_feedback_for_a_router_registered_before_a_broken_marker(self):
+        import litellm as litellm_module
+        from litellm.router_api import ChangeSet
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        def adaptive_marker(name: str, quality_weight: float) -> Deployment:
+            return Deployment(
+                model_name=name,
+                litellm_params=LiteLLM_Params(
+                    model="auto_router/adaptive_router",
+                    adaptive_router_config={
+                        "available_models": ["gpt-4o", "gpt-4o-mini"],
+                        "weights": {"quality": quality_weight, "cost": 0.3},
+                    },
+                ),
+                model_info=ModelInfo(id=f"{name}-id"),
+            )
+
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+                {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+            ],
+            ignore_invalid_deployments=True,
+        )
+        for marker in (
+            adaptive_marker("broken-first", quality_weight=0.6),
+            adaptive_marker("smart-router", quality_weight=0.7),
+            adaptive_marker("broken-last", quality_weight=0.6),
+            adaptive_marker("broken-first", quality_weight=0.7),
+        ):
+            router.apply(ChangeSet(upsert=[marker]))
+
+        assert "smart-router" in router.adaptive_routers
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
+    def test_failed_adaptive_upsert_on_another_router_keeps_this_routers_feedback(self):
+        import litellm as litellm_module
+        from litellm.router_api import ChangeSet
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        candidates: Final = (
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+        )
+        other_router: Final = litellm.Router(model_list=[*candidates], ignore_invalid_deployments=True)
+        router: Final = litellm.Router(
+            model_list=[
+                *candidates,
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "smart-router-id"},
+                },
+            ],
+        )
+
+        other_router.apply(
+            ChangeSet(
+                upsert=[
+                    Deployment(
+                        model_name="broken-router",
+                        litellm_params=LiteLLM_Params(
+                            model="auto_router/adaptive_router",
+                            adaptive_router_config={
+                                "available_models": ["gpt-4o", "gpt-4o-mini"],
+                                "weights": {"quality": 0.6, "cost": 0.3},
+                            },
+                        ),
+                        model_info=ModelInfo(id="broken-router-id"),
+                    )
+                ]
+            )
+        )
+
+        assert "broken-router" not in other_router.adaptive_routers
+        assert "smart-router" in router.adaptive_routers
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
+    def test_rpm_only_adaptive_upsert_brings_back_feedback_another_router_dropped(self):
+        import litellm as litellm_module
+        from litellm.router_api import ChangeSet
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        candidates: Final = (
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+        )
+        router: Final = litellm.Router(
+            model_list=[
+                *candidates,
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "smart-router-id"},
+                    "rpm": 100,
+                },
+            ],
+        )
+        _ = litellm.Router(model_list=[*candidates], ignore_invalid_deployments=True)
+
+        router.apply(
+            ChangeSet(
+                upsert=[
+                    Deployment(
+                        model_name="smart-router",
+                        litellm_params=LiteLLM_Params(
+                            model="auto_router/adaptive_router",
+                            adaptive_router_config={"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                        ),
+                        model_info=ModelInfo(id="smart-router-id"),
+                        rpm=200,
+                    )
+                ]
+            )
+        )
+
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
 
 
 def test_model_info_is_active_for_environment_matrix(monkeypatch):

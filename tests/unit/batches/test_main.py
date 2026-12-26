@@ -1819,3 +1819,71 @@ async def test_batch_list_reports_no_call_type_to_pre_call_and_failure_deploymen
         await bm.alist_batches(limit=1, custom_llm_provider="openai")
 
     assert (hook.pre_call, hook.failure) == ((None,), (None,))
+
+
+_BATCH_BASE = "https://batches.unit-test/v1"
+_BATCH_RESPONSE = MappingProxyType(
+    {
+        "id": "batch_1",
+        "object": "batch",
+        "endpoint": "/v1/chat/completions",
+        "input_file_id": "file-1",
+        "completion_window": "24h",
+        "status": "validating",
+        "created_at": 1,
+    }
+)
+
+
+def _create_batch_at_the_unit_test_base(custom_llm_provider: str) -> object:
+    return litellm.create_batch(
+        completion_window="24h",
+        endpoint="/v1/chat/completions",
+        input_file_id="file-1",
+        custom_llm_provider=custom_llm_provider,
+        api_base=_BATCH_BASE,
+    )
+
+
+def _retrieve_batch_at_the_unit_test_base(custom_llm_provider: str) -> object:
+    return litellm.retrieve_batch(batch_id="batch_1", custom_llm_provider=custom_llm_provider, api_base=_BATCH_BASE)
+
+
+def _list_batches_at_the_unit_test_base(custom_llm_provider: str) -> object:
+    return litellm.list_batches(custom_llm_provider=custom_llm_provider, api_base=_BATCH_BASE)
+
+
+def _cancel_batch_at_the_unit_test_base(custom_llm_provider: str) -> object:
+    return litellm.cancel_batch(batch_id="batch_1", custom_llm_provider=custom_llm_provider, api_base=_BATCH_BASE)
+
+
+@pytest.mark.parametrize(
+    "call",
+    (
+        _create_batch_at_the_unit_test_base,
+        _retrieve_batch_at_the_unit_test_base,
+        _list_batches_at_the_unit_test_base,
+        _cancel_batch_at_the_unit_test_base,
+    ),
+    ids=("create", "retrieve", "list", "cancel"),
+)
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "expected_authorization"),
+    (("hosted_vllm", "Bearer vllm-own-key"), ("openai", "Bearer openai-canary")),
+)
+def test_batch_calls_send_the_openai_key_only_to_openai(monkeypatch, call, custom_llm_provider, expected_authorization):
+    import respx
+
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "vllm-own-key")
+
+    with respx.mock() as upstream:
+        route = upstream.route(url__startswith=_BATCH_BASE).respond(
+            200, json={**_BATCH_RESPONSE, "data": [dict(_BATCH_RESPONSE)], "has_more": False}
+        )
+        call(custom_llm_provider)
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization

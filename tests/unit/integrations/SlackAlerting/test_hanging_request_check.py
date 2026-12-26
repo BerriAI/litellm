@@ -446,6 +446,31 @@ async def test_finished_rest_mcp_tool_call_never_alerts(alerting_proxy: Alerting
 
 
 @pytest.mark.asyncio
+async def test_stuck_llm_request_still_alerts_while_a_burst_of_mcp_tool_calls_is_running(
+    alerting_proxy: AlertingProxy,
+) -> None:
+    release: Final = asyncio.Event()
+
+    async def run_tool_call() -> None:
+        async with alerting_proxy.logger.alert_if_tool_call_hangs("MCP: slow", UserAPIKeyAuth()):
+            await release.wait()
+
+    await alerting_proxy.track("stuck-chat")
+    alerting_proxy.clock.now = START + 1
+    with time_machine.travel(START + 1, tick=False):
+        running: Final = tuple(asyncio.create_task(run_tool_call()) for _ in range(220))
+        await asyncio.sleep(0)
+
+    await alerting_proxy.tick_at(301)
+    alerted: Final = alerting_proxy.alerted_models()
+    release.set()
+    await asyncio.gather(*running)
+
+    assert "stuck-chat" in alerted
+    assert "MCP: slow" in alerted
+
+
+@pytest.mark.asyncio
 async def test_completed_burst_never_alerts_after_its_status_markers_expire(alerting_proxy):
     for index in range(61):
         await alerting_proxy.track(f"finished-{index}")

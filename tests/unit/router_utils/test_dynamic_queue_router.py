@@ -1184,7 +1184,8 @@ async def test_a_congested_deployment_reached_on_a_forwarded_authorization_goes_
     assert "served" in str(outcome) if forwarded else isinstance(outcome, DynamicQueueTimeoutError)
 
 
-async def test_an_empty_api_key_field_still_waits_in_its_configured_deployments_queue() -> None:
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_an_empty_api_key_field_still_waits_in_its_configured_deployments_queue(blank: str | None) -> None:
     timer: Final = ManualTimer()
     host: Final = _QueueHost(timer)
     router: Final = _on_the_clock(
@@ -1199,7 +1200,7 @@ async def test_an_empty_api_key_field_still_waits_in_its_configured_deployments_
     await _congest_directly(host, "deployment:vertex")
 
     waited: Final = await _waited(
-        timer, router.acompletion(model="group", messages=MESSAGES, api_key=None, mock_response="never reached"), 0.25
+        timer, router.acompletion(model="group", messages=MESSAGES, api_key=blank, mock_response="never reached"), 0.25
     )
 
     assert isinstance(waited, DynamicQueueTimeoutError)

@@ -742,6 +742,7 @@ class BaseDecisionsConfig(ABC):
     api_base_env: tuple[str, ...] = ()
     api_key_required: bool = True
     supports_safety_identifier: bool = False
+    safety_identifier_max_length: int | None = None
     supports_prompt_cache: bool = False
     supports_developer_and_system_messages: bool = False
     supports_images: bool = False
@@ -751,6 +752,7 @@ class BaseDecisionsConfig(ABC):
     max_total_image_bytes: int | None = None
     image_media_types: frozenset[str] | None = None
     inlines_remote_images: bool = False
+    takes_google_requests: bool = False
     sends_images_as_assets: bool = False
     openai_evidence_fields: frozenset[str] = frozenset()
     provider_request_fields: tuple[str, ...] = ()

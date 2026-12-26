@@ -409,6 +409,18 @@ describe("PublicModelHub", () => {
     expect(example).not.toHaveTextContent("chat.completions");
   });
 
+  it("shows a rerank model's usage example on /v1/rerank instead of chat completions", async () => {
+    respondWith([model({ model_group: "example-reranker", providers: ["cohere"], mode: "rerank" })]);
+    renderHub();
+
+    fireEvent.click(await screen.findByRole("row", { name: "Open model example-reranker" }));
+
+    const example = await screen.findByText(/\/v1\/rerank/);
+    expect(example).toHaveTextContent('"model": "example-reranker"');
+    expect(example).toHaveTextContent('"documents": [');
+    expect(example).not.toHaveTextContent("chat.completions");
+  });
+
   it("keeps the chat completions usage example for a chat model", async () => {
     renderHub();
 

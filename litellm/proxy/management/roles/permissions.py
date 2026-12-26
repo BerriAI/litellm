@@ -74,19 +74,19 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.MCP_SERVER_LIMITS_UPDATE: PermissionInfo("Change a server's rate and concurrency limits"),
         Permission.MCP_SERVER_METADATA_UPDATE: PermissionInfo("Change a server's description, logo and tool labels"),
         Permission.MCP_SERVER_CONNECTION_UPDATE: PermissionInfo(
-            "Change where a server connects, how it signs in and who can use it", trusted=True
+            "Change a server's allowed tools, instructions, timeout and protocol settings", trusted=True
         ),
         Permission.MCP_SERVER_CREATE: PermissionInfo(
             "Add and import remote servers, and test any address the gateway can reach", trusted=True
         ),
         Permission.MCP_SERVER_DELETE: PermissionInfo("Delete a server"),
         Permission.MCP_TOOLSET_WRITE: PermissionInfo("Create, change and delete toolsets", trusted=True),
-        Permission.MCP_SUBMISSION_READ: PermissionInfo("See submitted servers, with their full URL"),
+        Permission.MCP_SUBMISSION_READ: PermissionInfo("See submitted servers and their addresses"),
         Permission.MCP_SUBMISSION_DECIDE: PermissionInfo("Approve or reject a server someone else submitted"),
         Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
         Permission.GUARDRAIL_READ: PermissionInfo("See every guardrail and submission, without settings"),
-        Permission.GUARDRAIL_TEST: PermissionInfo("Run any guardrail, or sandboxed guardrail code", trusted=True),
+        Permission.GUARDRAIL_TEST: PermissionInfo("Run any saved guardrail", trusted=True),
         Permission.GUARDRAIL_CREATE: PermissionInfo("Add guardrails that run inside the gateway", trusted=True),
         Permission.GUARDRAIL_UPDATE: PermissionInfo("Change when a guardrail runs and what it blocks", trusted=True),
         Permission.GUARDRAIL_DELETE: PermissionInfo("Delete a guardrail"),
