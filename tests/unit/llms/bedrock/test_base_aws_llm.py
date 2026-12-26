@@ -2754,7 +2754,65 @@ def test_assume_role_login_sends_tags_without_the_web_identity_warnings(caplog, 
 
     assert credentials.access_key == "ASIAASSUMED"
     assert {tag["Key"] for tag in sts.assume_role.call_args.kwargs["Tags"]} == {"env", "team", "user_api_key_team_id"}
-    assert [record.getMessage() for record in caplog.records if "are not applied to role" in record.getMessage()] == []
+    assert [record.getMessage() for record in caplog.records if "are not applied" in record.getMessage()] == []
+
+
+def test_web_identity_token_without_session_name_still_warns_that_identity_tags_are_not_sent(caplog, monkeypatch):
+    """With no session name the login falls back to AssumeRole, yet caller tags are still skipped for a web identity
+    deployment, so the warning names the fields that would have become tags and no others."""
+    monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id", "spend_logs_metadata"])
+    role = f"arn:aws:iam::123456789012:role/identity-tags-{uuid.uuid4().hex}"
+    sts = MagicMock()
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::123456789012:assumed-role/proxy/session"}
+    sts.assume_role.return_value = {
+        "Credentials": {
+            "AccessKeyId": "ASIAASSUMED",
+            "SecretAccessKey": "secret",
+            "SessionToken": "token",
+            "Expiration": datetime.now(timezone.utc) + timedelta(hours=1),
+        }
+    }
+
+    with (
+        patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True),
+        patch("boto3.client", return_value=sts),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        BaseAWSLLM().get_credentials(
+            aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+            aws_role_name=role,
+            aws_region_name="us-east-1",
+            litellm_params={"metadata": {"user_api_key_team_id": "team-growth"}},
+        )
+
+    assert "Tags" not in sts.assume_role.call_args.kwargs
+    [message] = [r.getMessage() for r in caplog.records if "bedrock_session_tag_fields" in r.getMessage()]
+    assert role in message and "user_api_key_team_id" in message and "spend_logs_metadata" not in message
+
+
+def test_session_tags_without_a_role_warn_once_that_no_assume_role_carries_them(caplog):
+    """Static keys make no STS call, so configured tags are reported once instead of dropped silently."""
+    tags = [{"Key": f"cost-center-{uuid.uuid4().hex[:8]}", "Value": "growth"}]
+
+    with (
+        patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True),
+        patch("boto3.client") as boto3_client,
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        credentials = tuple(
+            BaseAWSLLM().get_credentials(
+                aws_access_key_id="AKIASTATIC",
+                aws_secret_access_key="static-secret",
+                aws_region_name="us-east-1",
+                aws_session_tags=tags,
+            )
+            for _ in range(2)
+        )
+
+    assert tuple(item.access_key for item in credentials) == ("AKIASTATIC", "AKIASTATIC")
+    boto3_client.assert_not_called()
+    [message] = [r.getMessage() for r in caplog.records if "sets no aws_role_name" in r.getMessage()]
+    assert tags[0]["Key"] in message
 
 
 def test_get_credentials_canonicalizes_session_tag_order_for_the_cache():

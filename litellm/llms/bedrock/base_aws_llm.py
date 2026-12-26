@@ -38,7 +38,11 @@ from litellm.litellm_core_utils.aws_partition import (
 )
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
-from litellm.llms.bedrock.session_identity import resolve_bedrock_session_identity, warn_identity_tags_not_applied
+from litellm.llms.bedrock.session_identity import (
+    resolve_bedrock_session_identity,
+    warn_identity_tags_not_applied,
+    warn_session_tags_without_role,
+)
 from litellm.llms.bedrock.web_identity_session_policy import (
     BEDROCK_SESSION_POLICY,
     WebIdentitySessionPolicy,
@@ -461,13 +465,15 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         # AssumeRole. Do not cache profile / explicit session-token paths here.
         #########################################################
         ensure_optional_import("botocore")
+        if litellm_params is not None and aws_role_name and aws_web_identity_token is not None:
+            warn_identity_tags_not_applied(aws_role_name)
+        if session_tags and aws_role_name is None:
+            warn_session_tags_without_role(tuple(tag["Key"] for tag in session_tags))
         if self._is_auth_with_web_identity_token(
             aws_web_identity_token,
             aws_role_name,
             identity_name,
         ):
-            if litellm_params is not None and aws_role_name is not None:
-                warn_identity_tags_not_applied(aws_role_name)
             return self._get_or_set_cached_credentials(
                 {**args, "web_identity_session_policy": self._effective_web_identity_session_policy_document},
                 lambda: self._auth_with_web_identity_token(

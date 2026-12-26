@@ -58,9 +58,9 @@ fn warn_identity_tags_not_applied(role: &str, fields: &[String]) {
         .unwrap_or(true);
     if first {
         tracing::warn!(
-            "bedrock_session_tag_fields {fields:?} are not applied to role {role}: STS AssumeRoleWithWebIdentity \
-             takes no Tags parameter, so caller tags only reach AWS on deployments that assume the role with \
-             AssumeRole."
+            "bedrock_session_tag_fields {fields:?} are not applied to role {role}, because this deployment sets \
+             aws_web_identity_token. Caller tags only reach AWS on deployments that assume the role with AssumeRole \
+             and no web identity token."
         );
     }
 }
@@ -73,11 +73,18 @@ pub fn session_identity(
     let role = aws.aws_role_name.clone().or_else(|| env("AWS_ROLE_NAME"));
     let web_identity =
         aws.aws_web_identity_token.is_some() || env("AWS_WEB_IDENTITY_TOKEN").is_some();
-    let session_name_set = aws.aws_session_name.is_some() || env("AWS_SESSION_NAME").is_some();
-    if let Some(role) = role.as_deref().filter(|_| web_identity && session_name_set)
-        && !params.tag_fields.is_empty()
+    let unapplied_fields: Vec<String> = params
+        .tag_fields
+        .iter()
+        .filter(|field| {
+            field.starts_with("user_api_key_") && !CALLER_SUPPLIED_FIELDS.contains(&field.as_str())
+        })
+        .cloned()
+        .collect();
+    if let Some(role) = role.as_deref().filter(|_| web_identity)
+        && !unapplied_fields.is_empty()
     {
-        warn_identity_tags_not_applied(role, &params.tag_fields);
+        warn_identity_tags_not_applied(role, &unapplied_fields);
     }
     if role.is_none() || web_identity {
         return aws.clone();
@@ -275,14 +282,47 @@ mod tests {
     }
 
     #[rstest]
-    #[case::web_identity(Some("oidc/file/var/run/secrets/token"), "web-identity", 1, None)]
-    #[case::assume_role(None, "assume-role", 0, Some(vec![AwsSessionTag {
+    #[case::web_identity(
+        "web-identity",
+        Some("oidc/file/token"),
+        Some("session"),
+        "user_api_key_team_id",
+        1,
+        None
+    )]
+    #[case::web_identity_without_session_name(
+        "no-session-name",
+        Some("oidc/file/token"),
+        None,
+        "user_api_key_team_id",
+        1,
+        None
+    )]
+    #[case::fields_that_never_become_tags(
+        "never-tags",
+        Some("oidc/file/token"),
+        Some("session"),
+        "spend_logs_metadata",
+        0,
+        None
+    )]
+    #[case::caller_supplied_field(
+        "caller-supplied",
+        Some("oidc/file/token"),
+        Some("session"),
+        "user_api_key_end_user_id",
+        0,
+        None
+    )]
+    #[case::assume_role("assume-role", None, Some("session"), "user_api_key_team_id", 0, Some(vec![AwsSessionTag {
         key: "user_api_key_team_id".into(),
         value: "team-growth".into(),
     }]))]
     fn identity_tags_skipped_on_web_identity_warn_once_per_role(
-        #[case] token: Option<&str>,
         #[case] role_suffix: &str,
+        #[case] token: Option<&str>,
+        #[case] session_name: Option<&str>,
+        #[case] field: &str,
         #[case] expected_warnings: usize,
         #[case] expected_tags: Option<Vec<AwsSessionTag>>,
     ) {
@@ -290,12 +330,12 @@ mod tests {
         let aws = AwsParams {
             aws_role_name: Some(role.clone()),
             aws_web_identity_token: token.map(str::to_owned),
-            aws_session_name: Some("web-identity-session".into()),
+            aws_session_name: session_name.map(str::to_owned),
             ..Default::default()
         };
         let identity = SessionIdentity {
-            tag_fields: vec!["user_api_key_team_id".into()],
-            metadata: [("user_api_key_team_id".into(), "team-growth".into())].into(),
+            tag_fields: vec![field.into()],
+            metadata: [(field.into(), "team-growth".into())].into(),
             ..Default::default()
         };
         let warnings = Warnings::default();
@@ -321,7 +361,7 @@ mod tests {
         assert!(
             unapplied
                 .iter()
-                .all(|line| line.contains(&role) && line.contains("\"user_api_key_team_id\"")),
+                .all(|line| line.contains(&role) && line.contains(&format!("\"{field}\""))),
             "{logged:?}"
         );
     }

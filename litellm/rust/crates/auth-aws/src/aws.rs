@@ -585,6 +585,20 @@ async fn build_provider(
     flow: AwsAuthFlow,
     loader: &NativeProviderLoader,
 ) -> Result<SharedCredentialsProvider, Error> {
+    if !matches!(
+        flow,
+        AwsAuthFlow::AssumeRole { .. } | AwsAuthFlow::WebIdentity { .. }
+    ) && let Some(tags) = resolved
+        .session_tags
+        .as_ref()
+        .filter(|tags| !tags.is_empty())
+    {
+        tracing::warn!(
+            "aws_session_tags {:?} are not applied: this deployment sets no aws_role_name, so no STS AssumeRole call \
+             carries them. Set aws_role_name to the role the tags belong on.",
+            tags.iter().map(|tag| tag.key.as_str()).collect::<Vec<_>>()
+        );
+    }
     match flow {
         AwsAuthFlow::SessionToken {
             access_key_id,
@@ -2856,6 +2870,51 @@ mod tests {
             unapplied
                 .iter()
                 .all(|line| line.contains(TARGET_ROLE) && line.contains("\"team\"")),
+            "{logged:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::tags(Some(vec![AwsSessionTag { key: "team".into(), value: "growth".into() }]), 1)]
+    #[case::no_tags(None, 0)]
+    #[tokio::test]
+    async fn session_tags_without_a_role_warn_that_no_assume_role_carries_them(
+        #[case] aws_session_tags: Option<Vec<AwsSessionTag>>,
+        #[case] expected_warnings: usize,
+    ) {
+        let sts = Sts::default();
+        let warnings = Warnings::default();
+        let source = AwsCredentialSource::from_params(
+            &AwsParams {
+                aws_access_key_id: Some("static-access".into()),
+                aws_secret_access_key: Some("static-secret".into()),
+                aws_region_name: Some("us-east-1".into()),
+                aws_session_tags,
+                ..AwsParams::default()
+            },
+            &no_env,
+        );
+
+        let credentials = litellm_tracing::Logger::new(warnings.clone())
+            .instrument(source.resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), "static-access");
+        assert!(sts.sent().is_empty());
+        let logged = warnings.0.lock().unwrap().clone();
+        let unapplied: Vec<&String> = logged
+            .iter()
+            .filter(|line| line.contains("sets no aws_role_name"))
+            .collect();
+        assert_eq!(unapplied.len(), expected_warnings, "{logged:?}");
+        assert!(
+            unapplied.iter().all(|line| line.contains("\"team\"")),
             "{logged:?}"
         );
     }
