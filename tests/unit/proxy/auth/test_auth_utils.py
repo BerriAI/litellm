@@ -582,6 +582,17 @@ def test_user_config_naming_a_redis_setting_is_rejected_despite_client_side_opt_
         )
 
 
+def test_user_config_naming_a_redis_setting_is_rejected_under_a_deployment_opt_in() -> None:
+    user_config: Final = {**_CALLER_DEPLOYMENT, "redis_host": "redis.caller.example", "redis_port": 6379}
+
+    with pytest.raises(ValueError, match=r"user_config\.redis_host is not allowed in the request body"):
+        is_request_body_safe(
+            request_body={"model": "claude-sonnet-5-5", "user_config": user_config},
+            general_settings={},
+            llm_router=_claude_router(["user_config"]),
+            model="claude-sonnet-5-5",
+        )
+
 def test_user_config_with_unset_redis_settings_and_cache_responses_is_allowed_with_client_side_opt_in() -> None:
     user_config: Final = {
         **_CALLER_DEPLOYMENT,
