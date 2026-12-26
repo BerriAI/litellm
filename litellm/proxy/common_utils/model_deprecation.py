@@ -4,6 +4,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
+from functools import reduce
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
@@ -336,13 +337,17 @@ def _usage_is_looked_up_together(deployment: _DeploymentInfo, earlier: _Deployme
     )
 
 
+def _listed_unless_usage_is_answered(
+    listed: tuple[_DeploymentInfo, ...], deployment: _DeploymentInfo
+) -> tuple[_DeploymentInfo, ...]:
+    if any(_usage_is_looked_up_together(deployment, earlier) for earlier in listed):
+        return listed
+    return (*listed, deployment)
+
+
 def _listed_once_per_usage_model(group: Sequence[_DeploymentInfo]) -> tuple[_DeploymentInfo, ...]:
     """The group's deployments in config order, without those whose usage an earlier one already answers for"""
-    listed: Final[list[_DeploymentInfo]] = []  # mutable-ok: local accumulator
-    for deployment in group:
-        if not any(_usage_is_looked_up_together(deployment, earlier) for earlier in listed):
-            listed.append(deployment)
-    return tuple(listed)
+    return reduce(_listed_unless_usage_is_answered, group, ())
 
 
 def _merge_whole_group(group: Sequence[_DeploymentInfo], successor_log_level: int) -> tuple[ModelDeprecationInfo, ...]:
