@@ -718,7 +718,12 @@ def _intersect_key_and_team_models(
     from_team: Final = (
         tuple(
             model
-            for model in (*expanded_team_models, *team_public_names, *team_alias_names)
+            for model in (
+                *expanded_team_models,
+                *team_public_names,
+                *team_alias_names,
+                *leftover_aliases_named_like_a_model,
+            )
             if ("*" not in model or keep_unexpanded_wildcards)
             and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
         )

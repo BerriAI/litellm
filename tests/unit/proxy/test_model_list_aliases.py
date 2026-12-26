@@ -580,12 +580,20 @@ async def test_a_team_alias_to_a_deleted_team_model_is_not_listed(router: Router
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team_models", [["no-default-models"], ["gpt-4.1-mini"]])
+@pytest.mark.parametrize(
+    ("key_models", "team_models"),
+    [
+        (["gpt-4.1"], ["no-default-models"]),
+        (["gpt-4.1"], ["gpt-4.1-mini"]),
+        (["*"], ["no-default-models"]),
+        (["gpt-*"], ["no-default-models"]),
+    ],
+)
 async def test_a_model_stays_listed_when_a_same_named_team_alias_points_at_a_deleted_team_model(
-    router: Router, team_models: list[str]
+    router: Router, key_models: list[str], team_models: list[str]
 ) -> None:
     caller: Final = _team_member(
-        models=["gpt-4.1"], team_models=team_models, team_model_aliases={"gpt-4.1": "model_name_team1_gone"}
+        models=key_models, team_models=team_models, team_model_aliases={"gpt-4.1": "model_name_team1_gone"}
     )
     holder: Final = _team_member(models=["gpt-4.1"])
 
