@@ -487,13 +487,9 @@ _DEVELOPER_ITEM: Final = {"role": "developer", "content": "Keep answers short."}
             "Answer in one word.",
             None,
             (_SYSTEM_PROMPT_ITEM, _DEVELOPER_ITEM, _FIRST_USER_ITEM),
-            "Answer in one word.",
-            (
-                _reminder_as_user_item({"type": "input_text", "text": "You are a geography tutor."}),
-                _reminder_as_user_item({"type": "input_text", "text": "Keep answers short."}),
-                _FIRST_USER_ITEM,
-            ),
-            id="first-turn-leading-block-becomes-user-turns-beside-caller-instructions",
+            "Answer in one word.\n\nYou are a geography tutor.\n\nKeep answers short.",
+            (_FIRST_USER_ITEM,),
+            id="first-turn-leading-block-folds-into-caller-instructions",
         ),
         pytest.param(
             "",
@@ -550,24 +546,6 @@ def test_hosted_vllm_responses_keeps_system_items_where_a_system_first_deploymen
     )
     body: Final = _sent_body(route)
     assert (body.get("instructions"), tuple(body["input"])) == (expected_instructions, expected_input)
-
-
-@respx.mock
-def test_hosted_vllm_responses_folds_a_first_turns_leading_block_into_caller_instructions_when_store_is_false() -> None:
-    route: Final = _vllm_responses_route("Paris")
-    litellm.responses(
-        model="hosted_vllm/Qwen/Qwen3.8-27B",
-        instructions="Answer in one word.",
-        store=False,
-        input=[dict(_SYSTEM_PROMPT_ITEM), dict(_DEVELOPER_ITEM), dict(_FIRST_USER_ITEM)],
-        model_info=_SYSTEM_FIRST_DEPLOYMENT,
-        api_base="https://test-vllm.example.com/v1",
-    )
-    body: Final = _sent_body(route)
-    assert (body["instructions"], tuple(body["input"])) == (
-        "Answer in one word.\n\nYou are a geography tutor.\n\nKeep answers short.",
-        (_FIRST_USER_ITEM,),
-    )
 
 
 _LATER_SYSTEM_INPUT: Final = (
