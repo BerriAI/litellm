@@ -1402,6 +1402,10 @@ def test_redact_key_query_param_masks_every_key_value_and_leaves_urls_without_on
         (f"alt=sse&key={_QUERY_KEY}", f"alt=sse&key={REDACTED_HEADER_VALUE}"),
         ("alt=sse&apikey=kept", "alt=sse&apikey=kept"),
         (f"start_date=2026-12-01&api_key={_QUERY_KEY}", f"start_date=2026-12-01&api_key={REDACTED_HEADER_VALUE}"),
+        (f"alt=sse?key={_QUERY_KEY}", f"alt=sse?key={REDACTED_HEADER_VALUE}"),
+        (f"ref?key={_QUERY_KEY}&alt=sse", f"ref?key={REDACTED_HEADER_VALUE}&alt=sse"),
+        (f"key={_QUERY_KEY}?tail", f"key={REDACTED_HEADER_VALUE}"),
+        ("alt=sse?monkey=kept", "alt=sse?monkey=kept"),
     ],
 )
 def test_redact_key_query_masks_a_bare_query_string(query: str, logged: str) -> None:

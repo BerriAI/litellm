@@ -164,6 +164,48 @@ def test_dd_tracer_startup_masks_the_key_query_in_span_urls(monkeypatch: pytest.
     assert span.get_tag("http.url") == f"http://proxy.test{path}?alt=sse&key={REDACTED_HEADER_VALUE}"
 
 
+def test_dd_tracer_startup_masks_the_key_in_the_query_string_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ddtrace
+    from ddtrace.trace import tracer as dd_global_tracer
+
+    from litellm.constants import REDACTED_HEADER_VALUE
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    monkeypatch.setenv("USE_DDTRACE", "true")
+    monkeypatch.setenv("DD_TRACE_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(ddtrace, "patch_all", lambda **_: None)
+    ProxyStartupEvent.init_dd_tracer()
+    try:
+        with dd_global_tracer.trace("fastapi.request") as span:
+            span.set_tag("http.query.string", "alt=sse?key=query-key-of-the-caller&api_key=other-key-of-the-caller")
+    finally:
+        dd_global_tracer.configure(trace_processors=[])
+
+    assert span.get_tag("http.query.string") == f"alt=sse?key={REDACTED_HEADER_VALUE}&api_key={REDACTED_HEADER_VALUE}"
+
+
+def test_dd_tracer_startup_masks_span_urls_when_ddtrace_run_loaded_ddtrace_without_use_ddtrace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ddtrace
+    from ddtrace.trace import tracer as dd_global_tracer
+
+    from litellm.constants import REDACTED_HEADER_VALUE
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    monkeypatch.delenv("USE_DDTRACE", raising=False)
+    monkeypatch.setenv("DD_TRACE_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(ddtrace, "patch_all", lambda **_: pytest.fail("patch_all ran without USE_DDTRACE"))
+    ProxyStartupEvent.init_dd_tracer()
+    try:
+        with dd_global_tracer.trace("fastapi.request") as span:
+            span.set_tag("http.url", "http://proxy.test/v1beta/models/m:generateContent?key=query-key-of-the-caller")
+    finally:
+        dd_global_tracer.configure(trace_processors=[])
+
+    assert span.get_tag("http.url") == f"http://proxy.test/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}"
+
+
 def test_dd_tracer_startup_keeps_the_trace_processors_already_registered(monkeypatch: pytest.MonkeyPatch) -> None:
     import ddtrace
     from ddtrace.trace import tracer as dd_global_tracer

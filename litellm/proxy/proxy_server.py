@@ -14106,6 +14106,7 @@ class ProxyStartupEvent:
             import ddtrace
 
             ddtrace.patch_all(logging=True, openai=False)
+        if "ddtrace" in sys.modules:
             mask_key_queries_in_dd_traces()
 
         if should_use_dd_profiler():
