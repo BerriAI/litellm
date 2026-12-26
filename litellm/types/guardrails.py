@@ -1407,6 +1407,11 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
         fields: Final = cast(Mapping[str, object], data)  # cast-ok: pydantic hands a before-validator the raw mapping
         return {key: _default_if_blank(cls.model_fields.get(key), value) for key, value in fields.items()}
 
+    @field_validator("mask_request_content", "mask_response_content", mode="before", check_fields=False)
+    @classmethod
+    def strip_mask_setting(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
     @field_validator(
         "mode",
         "default_action",
