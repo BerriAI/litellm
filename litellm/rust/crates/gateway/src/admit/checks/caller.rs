@@ -155,23 +155,13 @@ fn maps_customer_claims(general: &GeneralSettings) -> bool {
     })
 }
 
-/// Python reserves what a call may cost against every budget its caller holds before the call
-/// runs, unless `general_settings.disable_budget_reservation` turns that off. The gateway reserves
-/// nothing, so a caller with a budget goes to Python while reservation is on.
+/// Python reads a budget's spend through the database, and refuses or lets through a call it cannot
+/// read for by rules of its own while `allow_requests_on_db_unavailable` is on, so a caller with a
+/// budget goes to Python then.
 pub(super) fn budgets(admit: &Admit, authentication: &Authentication) -> Option<Reason> {
     let caller = authentication.as_ref().ok()?;
-    if admit.verified_reads() && !budgets::counters(caller, budgets::Settings::default()).is_empty()
-    {
-        return Some(Reason::new(Refused::Credential, "budget"));
-    }
-    let reserves = !admit.config.general_settings.disable_budget_reservation
-        && !budgets::counters(caller, budgets::Settings::default()).is_empty();
-    reserves.then(|| {
-        Reason::new(
-            Refused::Settings,
-            "general_settings.disable_budget_reservation",
-        )
-    })
+    (admit.verified_reads() && !budgets::counters(caller, budgets::Settings::default()).is_empty())
+        .then(|| Reason::new(Refused::Credential, "budget"))
 }
 
 #[cfg(test)]
@@ -180,72 +170,13 @@ mod tests {
     use litellm_gateway_auth::Authenticated;
     use litellm_gateway_auth_core::{
         Affiliation, Caller, TeamCopy,
-        record::{Budget, EndUserRecord, MembershipRecord, TeamRecord, UserRecord},
+        record::{Budget, MembershipRecord, TeamRecord, UserRecord},
     };
     use rstest::rstest;
 
     use super::*;
-    use crate::{
-        host::{Key, RustRows, auth::UserRow},
-        test_support::master,
-    };
+    use crate::host::{Key, RustRows, auth::UserRow};
 
-    fn budget(max: f64) -> Budget {
-        Budget {
-            max: Some(max),
-            spend: 0.0,
-        }
-    }
-
-    fn budgeted_key(max: f64) -> Authenticated<RustRows> {
-        Authenticated::from(Caller {
-            credential: Credential::Key {
-                key: Key::from_hash("hash", None).with_budget(budget(max)),
-                via: Via::OwnToken,
-            },
-            affiliation: Affiliation::nobody(),
-            end_user: None,
-        })
-    }
-
-    fn master_for_a_budgeted_end_user() -> Authenticated<RustRows> {
-        Authenticated::from(Caller::master_key(Some(EndUserRecord {
-            end_user_id: Some("e1".to_owned()),
-            found: true,
-            budget: budget(5.0),
-            ..EndUserRecord::default()
-        })))
-    }
-
-    fn reserving(disabled: bool) -> Admit {
-        let config = Config::from_yaml(&format!(
-            "general_settings:\n  disable_budget_reservation: {disabled}\n"
-        ))
-        .unwrap();
-        Admit::over(&config, Vec::new())
-    }
-
-    #[rstest]
-    #[case::a_budgeted_key_while_python_reserves(budgeted_key(10.0), false, true)]
-    #[case::a_key_at_a_budget_of_zero(budgeted_key(0.0), false, true)]
-    #[case::the_master_key_for_a_budgeted_end_user(master_for_a_budgeted_end_user(), false, true)]
-    #[case::a_budgeted_key_once_reservation_is_off(budgeted_key(10.0), true, false)]
-    #[case::a_caller_with_no_budget(master(), false, false)]
-    fn a_caller_python_reserves_for_goes_to_python(
-        #[case] caller: Authenticated<RustRows>,
-        #[case] disabled: bool,
-        #[case] to_python: bool,
-    ) {
-        let reason = budgets(&reserving(disabled), &Ok(caller));
-
-        assert_eq!(
-            reason,
-            to_python.then(|| Reason::new(
-                Refused::Settings,
-                "general_settings.disable_budget_reservation"
-            ))
-        );
-    }
     fn key_of(holder: Holder<RustRows>, project: Option<&str>) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Key {
@@ -299,7 +230,11 @@ mod tests {
 
     fn refusal_of(caller: Authenticated<RustRows>) -> Option<Reason> {
         let (parts, ()) = axum::http::Request::new(()).into_parts();
-        super::caller(&reserving(false), &parts, &Ok(caller))
+        super::caller(
+            &Admit::over(&Config::default(), Vec::new()),
+            &parts,
+            &Ok(caller),
+        )
     }
 
     #[rstest]

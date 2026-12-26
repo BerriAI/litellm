@@ -10,7 +10,7 @@ use litellm_gateway_auth_core::{AuthzDenial, KeyDenial, PublicDenial};
 use litellm_gateway_inference::{Error, Refusal};
 use litellm_python_compat::{Value as PyValue, repr::repr};
 
-use crate::{callbacks::budget_check::BUDGET_EXCEEDED_STATUS, host::RustRows};
+use crate::{callbacks::budgets::BUDGET_EXCEEDED_STATUS, host::RustRows};
 
 const MESSAGES: &str = "/v1/messages";
 /// `ProxyErrorTypes.auth_error`, the type `_as_proxy_exception` gives an exception that is not
