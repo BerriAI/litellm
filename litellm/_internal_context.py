@@ -51,6 +51,8 @@ _nested_tool_call_failure: Final[ContextVar[Literal["marks_request_span", "spare
 
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
 
+_judge_call: Final[ContextVar[bool]] = ContextVar("judge_call", default=False)
+
 
 @contextmanager
 def retrying_call(*, retries_itself: bool) -> Generator[None]:
@@ -290,3 +292,17 @@ def current_billing_time() -> datetime:
     """The pinned billing moment, or now in UTC outside a pinned block."""
     pinned: Final = _billing_time.get()
     return pinned if pinned is not None else datetime.now(timezone.utc)
+
+
+@contextmanager
+def judge_call() -> Generator[None]:
+    """An internal LLM judge call: guardrails must not re-enter or scan it."""
+    token: Final = _judge_call.set(True)
+    try:
+        yield
+    finally:
+        _restore(_judge_call, token)
+
+
+def in_judge_call() -> bool:
+    return _judge_call.get()

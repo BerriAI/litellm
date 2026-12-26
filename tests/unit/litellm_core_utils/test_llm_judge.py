@@ -325,3 +325,39 @@ def test_caller_team_for_follows_an_alias_that_wins_over_the_team_name() -> None
         model_list=[dict(_TEAM_JUDGE), dict(_SHARED_JUDGE)], model_group_alias={"team-judge": "shared-judge"}
     )
     assert caller_team_for(router, "team-judge", UserAPIKeyAuth(team_id="owner")) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via", ["router", "sdk"])
+@pytest.mark.parametrize("should_raise", [False, True], ids=["success", "error"])
+async def test_judge_acompletion_sets_and_resets_in_judge_call(
+    monkeypatch: pytest.MonkeyPatch, via: str, should_raise: bool
+) -> None:
+    from typing import Final
+
+    from litellm._internal_context import in_judge_call
+
+    observed: Final[list[bool]] = []
+
+    async def fake_acompletion(*args: object, **kwargs: object) -> dict[str, object]:
+        observed.append(in_judge_call())
+        if should_raise:
+            raise RuntimeError("judge backend failed")
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    assert in_judge_call() is False
+    router: Final = _router(deployments=via == "router")
+    if via == "router":
+        monkeypatch.setattr(router, "acompletion", fake_acompletion)
+    else:
+        monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    target_model: Final = "gpt-4o" if via == "router" else "anthropic/claude-sonnet-5"
+
+    if should_raise:
+        with pytest.raises(RuntimeError, match="judge backend failed"):
+            await judge_acompletion(router, target_model, [{"role": "user", "content": "hi"}])
+    else:
+        await judge_acompletion(router, target_model, [{"role": "user", "content": "hi"}])
+
+    assert observed == [True]
+    assert in_judge_call() is False
