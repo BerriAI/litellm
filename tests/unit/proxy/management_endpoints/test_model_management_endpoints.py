@@ -4245,18 +4245,58 @@ def test_saving_the_model_info_page_never_stores_the_max_tokens_it_derived_from_
     assert shown(deployment(stored))[1]["max_tokens"] == 100
 
 
-def test_saving_the_model_info_page_keeps_a_max_tokens_the_admin_typed_on_a_catalog_model(
+def test_saving_an_untouched_model_info_page_never_stores_the_max_tokens_shown_for_a_provider_set_deployment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy import proxy_server
 
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
     db_model: Final = Deployment(
+        model_name="provider-set-own-limit",
+        litellm_params=LiteLLM_Params(
+            model=f"acme-unlisted-{uuid.uuid4().hex}", custom_llm_provider="groq", api_key="fake-key"
+        ),
+        model_info=ModelInfo.model_validate({"id": "provider-set-own-limit-id", "max_output_tokens": 30}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None and name != "key"}
+
+    stored: Final = json.loads(
+        update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed), llm_router=router)[
+            "model_info"
+        ]
+    )
+
+    assert (displayed["max_tokens"], stored.get("max_tokens")) == (30, None)
+
+
+@pytest.mark.parametrize("stored_encrypted", [False, True], ids=["stored-plain", "stored-encrypted"])
+def test_saving_the_model_info_page_keeps_a_max_tokens_the_admin_typed_on_a_catalog_model(
+    monkeypatch: pytest.MonkeyPatch, stored_encrypted: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    monkeypatch.setenv("LITELLM_SALT_KEY", "synthetic-max-tokens-salt")
+    served: Final = Deployment(
         model_name="catalog-own-limit",
         litellm_params=LiteLLM_Params(model="openai/gpt-4.1-mini", api_key="fake-key"),
         model_info=ModelInfo.model_validate({"id": "catalog-own-limit-id", "max_output_tokens": 50}),
     )
-    router: Final = Router(model_list=[db_model.to_json()])
+    db_model: Final = (
+        served.model_copy(
+            update={
+                "litellm_params": LiteLLM_Params(
+                    model=encrypt_value_helper(value="openai/gpt-4.1-mini"), api_key="fake-key"
+                )
+            }
+        )
+        if stored_encrypted
+        else served
+    )
+    router: Final = Router(model_list=[served.to_json()])
     monkeypatch.setattr(proxy_server, "llm_router", router)
     displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
     echoed: Final = {name: value for name, value in displayed.items() if value is not None}

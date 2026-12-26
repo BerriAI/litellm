@@ -4669,6 +4669,47 @@ def test_modify_params_clamps_to_a_deployments_own_limit_on_a_listed_model_whose
         litellm.get_model_info.cache_clear()
 
 
+def test_modify_params_keeps_the_limit_main_found_under_the_bare_name_for_a_deployment_served_by_another_provider() -> (
+    None
+):
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    catalog_key: Final = "acme-resolved-routing-test-model"
+    model: Final = f"openai/{catalog_key}"
+    litellm.register_model({catalog_key: {"litellm_provider": "openai", "max_output_tokens": 16384, "mode": "chat"}})
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (catalog_key, model, f"replicate/{model}", "resolved-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "resolved",
+                    "litellm_params": {"model": model, "custom_llm_provider": "replicate", "api_key": "fake-key"},
+                    "model_info": {"id": "resolved-deployment", "max_output_tokens": 500000},
+                }
+            ]
+        )
+
+        assert (
+            get_modified_max_tokens(
+                model=model,
+                base_model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                user_max_tokens=10000000,
+                buffer_perc=None,
+                buffer_num=None,
+                deployment_model_info={"id": "resolved-deployment", "max_output_tokens": 500000},
+                custom_llm_provider="replicate",
+            )
+            == 16384
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
 def test_modify_params_leaves_max_tokens_alone_where_main_found_no_catalog_limit_to_clamp_to() -> None:
     from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
 

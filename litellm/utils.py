@@ -4571,6 +4571,38 @@ def derived_max_tokens(model_info: Mapping[str, object]) -> object:
     return limits.get("max_output_tokens") or limits.get("max_input_tokens")
 
 
+def _catalog_limit_names(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    backend_key: Final = model if custom_llm_provider is None else f"{custom_llm_provider}/{model}"
+    model_prefix: Final = model.partition("/")[0]
+    catalog_provider: Final = (
+        custom_llm_provider
+        if custom_llm_provider is not None
+        else model_prefix
+        if model_prefix in LlmProvidersSet
+        else None
+    )
+    provider_names: Final = (
+        (model,) if catalog_provider is None else potential_model_names_in_lookup_order(model, catalog_provider)
+    )
+    try:
+        resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(model=model)
+    except Exception:  # noqa: BLE001  # get_llm_provider raises a bare Exception for a model it cannot place
+        return (backend_key, backend_key.replace("responses/", ""), *provider_names)
+    max_tokens_lookup_names: Final = () if resolved_provider == "huggingface" else (resolved_model,)
+    return (backend_key, backend_key.replace("responses/", ""), *provider_names, *max_tokens_lookup_names)
+
+
+def own_token_limit_applies(model: str, custom_llm_provider: str | None, field: str) -> bool:
+    """Whether a deployment's own ``field`` is the limit for its calls to ``model``: the catalog, without what
+    routers register, sets no ``field`` under any name the catalog lookup or ``get_max_tokens`` tries for it."""
+    catalog: Final = catalog_with_runtime_registrations()
+    return not any(
+        (catalog.get(name) or {}).get(field) is not None for name in _catalog_limit_names(model, custom_llm_provider)
+    )
+
+
 def shows_own_output_limit_as_max_tokens(
     own_model_info: Mapping[str, object], model: object, custom_llm_provider: object
 ) -> bool:
@@ -4579,8 +4611,6 @@ def shows_own_output_limit_as_max_tokens(
     limits: Final = numeric_limits(own_model_info)
     if limits.get("max_tokens") is not None or limits.get("max_output_tokens") is None or not isinstance(model, str):
         return False
-    from litellm.router_rust.surface.registry import own_token_limit_applies
-
     return own_token_limit_applies(
         model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, "max_output_tokens"
     )

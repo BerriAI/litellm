@@ -106,13 +106,11 @@ def _deployment_token_limit(
 ) -> int | None:
     if deployment_model_info is None:
         return None
-    from litellm.utils import numeric_limits
+    from litellm.utils import numeric_limits, own_token_limit_applies
 
     own: Final = coerce_token_limit(numeric_limits(deployment_model_info).get(field))
     if own is None or own <= 0:
         return None
-    from litellm.router_rust.surface.registry import own_token_limit_applies
-
     return own if own_token_limit_applies(model, custom_llm_provider, field) else None
 
 
