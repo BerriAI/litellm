@@ -64,6 +64,7 @@ class AI21ChatConfig(OpenAILikeChatConfig):
             "max_tokens",
             "max_completion_tokens",
             "temperature",
+            "top_p",
             "stop",
             "n",
             "stream",
