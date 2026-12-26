@@ -157,6 +157,40 @@ async def test_async_get_available_deployments_applies_rpm_limit_from_the_cost_e
     assert picked is None
 
 
+def test_get_available_deployments_applies_rpm_limit_from_the_cost_entry():
+    cache = DualCache()
+    handler = LowestCostLoggingHandler(router_cache=cache)
+    precise_minute = datetime.now().strftime("%Y-%m-%d-%H-%M")
+    cache.set_cache(key=COST_KEY, value={DEPLOYMENT_ID: {precise_minute: {"tpm": 12, "rpm": 1}}})
+    healthy_deployments = [{"model_info": {"id": DEPLOYMENT_ID}, "litellm_params": {"model": "gpt-5.5", "rpm": 1}}]
+
+    picked = handler.get_available_deployments(
+        model_group="gpt-5.5-pool",
+        healthy_deployments=healthy_deployments,
+        messages=[{"role": "user", "content": "hi"}],
+    )
+
+    assert picked is None
+
+
+def test_get_available_deployments_picks_the_cheapest_deployment():
+    cache = DualCache()
+    handler = LowestCostLoggingHandler(router_cache=cache)
+    healthy_deployments = [
+        {"model_info": {"id": "pricey-1"}, "litellm_params": {"model": "gpt-5.5", "input_cost_per_token": 0.001}},
+        {"model_info": {"id": "cheap-1"}, "litellm_params": {"model": "gpt-5.5", "input_cost_per_token": 0.000001}},
+    ]
+
+    picked = handler.get_available_deployments(
+        model_group="gpt-5.5-pool",
+        healthy_deployments=healthy_deployments,
+        messages=[{"role": "user", "content": "hi"}],
+    )
+
+    assert isinstance(picked, dict)
+    assert picked["model_info"] == {"id": "cheap-1"}
+
+
 @pytest.mark.asyncio
 async def test_async_log_success_event_counts_a_response_with_no_completion_tokens():
     cache = DualCache()

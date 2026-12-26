@@ -631,6 +631,20 @@ async def test_cost_based_routing_picks_the_cheapest_deployment(make_core: MakeC
     assert await _picked_ids(core, "g", messages=MESSAGES) == {"cheap"}
 
 
+@pytest.mark.parametrize("cheap_first", [True, False])
+def test_sync_cost_based_routing_picks_the_cheapest_deployment(
+    make_core: MakeCore, host: ScriptedHost, cheap_first: bool
+) -> None:
+    cheap: Final = deployment("g", "cheap", input_cost_per_token=0.000001, output_cost_per_token=0.000002)
+    pricey: Final = deployment("g", "pricey", input_cost_per_token=0.00001, output_cost_per_token=0.00002)
+    core: Final = make_core(
+        model_list=[cheap, pricey] if cheap_first else [pricey, cheap], routing_strategy="cost-based-routing"
+    )
+    for _ in range(PICKS):
+        core.completion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert host.deployments_called() == ["cheap"] * PICKS
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ids", [("tight", "roomy"), ("roomy", "tight")])
 async def test_usage_based_v2_skips_a_deployment_whose_tpm_the_request_exceeds(
