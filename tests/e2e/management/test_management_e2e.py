@@ -32,7 +32,10 @@ from models import (
     KeyGenerateResponse,
     KeyUpdateBody,
     LiteLLMParamsBody,
+    ModelInfoBody,
     ModelInfoEntry,
+    ModelInfoPatchBody,
+    ModelNewBody,
     OrgInfoResponse,
     OrgNewBody,
     OrgUpdateBody,
@@ -916,6 +919,46 @@ class TestModelRoutes:
             f"/model/info never reported input_cost_per_token {_UPDATED_INPUT_COST} for {model_name} "
             "after /model/update",
         )
+
+    @pytest.mark.covers("mgmt.model.update.removes_model_info_key")
+    @meta(
+        Subject(
+            domain=Domain.MANAGEMENT,
+            route=Route.MODEL_MANAGEMENT,
+        )
+    )
+    def test_patch_removes_custom_model_info_and_keeps_deployment_id(
+        self, client: ManagementClient, resources: ResourceManager
+    ) -> None:
+        model_name: Final = f"e2e-mgmt-model-metadata-{unique_marker()}"
+        model_id: Final = client.proxy.register_model(
+            ModelNewBody(
+                model_name=model_name,
+                litellm_params=LiteLLMParamsBody(model=OPENAI_MODEL, mock_response="ok"),
+                model_info=ModelInfoBody(custom_tag="e2e-metadata"),
+            )
+        )
+        resources.defer(lambda: client.proxy.delete_model(model_id))
+
+        before: Final = _poll(
+            client, lambda: _model_entry(client, model_name), f"{model_name} absent from /model/info"
+        )
+        assert before.model_info.id == model_id
+        assert before.model_info.custom_tag == "e2e-metadata"
+
+        client.proxy.remove_model_info_keys(
+            model_id,
+            ModelInfoPatchBody(model_info_to_remove=("custom_tag",)),
+        )
+
+        def cleared() -> ModelInfoEntry | None:
+            entry: Final = _model_entry(client, model_name)
+            if entry is None or entry.model_info.id != model_id or entry.model_info.custom_tag is not None:
+                return None
+            return entry
+
+        after: Final = _poll(client, cleared, f"/model/info never cleared custom_tag for {model_name}")
+        assert after.model_info.id == model_id
 
     @pytest.mark.covers("mgmt.model.delete.persists")
     @meta(
