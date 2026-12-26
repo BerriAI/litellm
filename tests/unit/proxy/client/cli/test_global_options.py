@@ -234,6 +234,31 @@ def test_a_key_given_without_a_server_never_goes_to_the_logged_in_one(
     assert requests_mock.last_request.headers.get("Authorization") == "Bearer sk-named-key"
 
 
+@pytest.mark.parametrize(
+    ("details_reply", "server_version_line"),
+    [
+        ({"json": {"status": "healthy", "litellm_version": "1.2.3"}}, "LiteLLM Proxy Server Version: 1.2.3"),
+        (
+            {"status_code": 401, "json": {"error": {"message": "Unauthorized"}}},
+            "LiteLLM Proxy Server Version: (unavailable)",
+        ),
+    ],
+)
+def test_version_reads_the_server_version_from_the_readiness_details_when_the_public_probe_hides_it(
+    cli_runner, isolated_home, monkeypatch, requests_mock, secret_vault_factory, details_reply, server_version_line
+):
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "test-key")
+    requests_mock.get("http://localhost:4000/health/readiness", json={"status": "healthy", "db": "Not connected"})
+    requests_mock.get("http://localhost:4000/health/readiness/details", **details_reply)
+
+    result = cli_runner.invoke(cli, ["version"], obj={"secret_vault": secret_vault_factory()})
+
+    assert result.exit_code == 0
+    assert server_version_line in result.output
+    assert requests_mock.last_request.url == "http://localhost:4000/health/readiness/details"
+    assert requests_mock.last_request.headers.get("Authorization") == "Bearer test-key"
+
+
 def test_bare_lite_says_why_it_stays_on_localhost_when_the_keychain_is_locked(
     cli_runner, isolated_home, secret_vault_factory
 ):
