@@ -735,8 +735,8 @@ def test_reauthorization_requests_the_configured_scope_when_the_token_response_r
     gateway: Gateway,
 ) -> None:
     with (
-        mcp_peer() as peer,
-        oauth_server(scopes=("read",), granted_scope=lambda requested: f"api://x/{requested}") as auth,
+        oauth_server(scopes=("tools.read",), granted_scope=lambda requested: f"api://x/{requested}") as auth,
+        _scope_enforcing_peer(auth) as (peer, wire),
         gateway.scenario() as scenario,
     ):
         alias: Final = "rs" + uuid.uuid4().hex[:8]
@@ -747,9 +747,13 @@ def test_reauthorization_requests_the_configured_scope_when_the_token_response_r
             alias,
             auth_type="oauth2",
             oauth2_flow="authorization_code",
-            credentials={"client_id": "rs-client", "client_secret": "rs-secret", "scopes": ["read"]},
+            credentials={
+                "client_id": "rs-client",
+                "client_secret": secrets.token_urlsafe(32),
+                "scopes": ["tools.read"],
+            },
         )
-        user: Final = scenario.user()
+        user: Final = scenario.member(scenario.team(object_permission={"mcp_servers": [identity]}))
         owner: Final = scenario.key(user_id=user, object_permission={"mcp_servers": [identity]})
         registered: Final = gateway.client.post(
             f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
@@ -757,16 +761,31 @@ def test_reauthorization_requests_the_configured_scope_when_the_token_response_r
         assert registered.status_code in (200, 201), registered.text
         client_id: Final = str(_response_object(registered)["client_id"])
         pkce: Final = _Pkce(secrets.token_urlsafe(32))
-        code, _ = _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="read")
+        code, _ = _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="tools.read")
         redeemed: Final = _redeem(gateway, alias, owner, client_id, code, pkce)
         assert redeemed.status_code == 200, redeemed.text
+        assert _response_object(redeemed)["scope"] == "api://x/tools.read"
         stored: Final = read_rows(
             'SELECT 1 FROM "LiteLLM_MCPUserCredentials" WHERE user_id = %s AND server_id = %s', (user, identity)
         )
         assert len(stored) == 1, stored
-        assert _scopes_requested_upstream(auth) == ("read",)
-        _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="read")
-        assert _scopes_requested_upstream(auth) == ("read",)
+        assert _scopes_requested_upstream(auth) == ("tools.read",)
+
+        bearer: Final = _gateway_session_bearer(gateway, scenario, user, resource=f"{_base(gateway)}/mcp/{alias}")
+        caller: Final = McpCaller(gateway, None, "mcp", headers={"Authorization": f"Bearer {bearer}"})
+        read: Final = caller.call(f"{alias}-read_op", {})
+        assert read.ok and read.text == "read completed", read.raw
+        calls: Final = [
+            request
+            for request in wire.drain()
+            if request.body and json.loads(request.body).get("method") == "tools/call"
+        ]
+        assert len(calls) == 1
+        assert calls[0].headers["authorization"] == f"Bearer {_issued_token(_response_object(redeemed))}"
+        assert not any(item.target.startswith("/authorize") for item in auth.drain())
+
+        _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="tools.read")
+        assert _scopes_requested_upstream(auth) == ("tools.read",)
 
 
 def test_reauthorization_keeps_a_prior_scope_the_server_advertises_with_a_comma_in_its_name(
