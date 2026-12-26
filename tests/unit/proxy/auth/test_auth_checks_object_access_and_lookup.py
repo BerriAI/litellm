@@ -67,6 +67,7 @@ from litellm.rust_bridge._rust import (
     RustTagRepository,
     RustTeamMembershipRepository,
     RustTeamRepository,
+    RustUserRepository,
 )
 from litellm.proxy.auth.auth_checks import (
     LITELLM_SESSION_TOKEN_PREFIX,
@@ -5411,6 +5412,7 @@ class _SplitStore:
     find_with_model_aliases = _read
     find_with_budget = _read
     find_with_optional_budget = _read
+    resolve = _read
 
 
 def _install_store(
@@ -6450,6 +6452,68 @@ async def test_runtime_alert_checks_skip_non_ascii_digit_thresholds_without_rais
 
     assert [info.max_budget_alert_emails for _, info in team_logging.alerts] == [{"50": ["good@co.com"]}]
     assert [info.max_budget_alert_emails for _, info in member_logging.alerts] == [{"50": ["good@co.com"]}]
+
+
+@pytest.mark.parametrize("runtime", [False, True], ids=["configured", "runtime"])
+@pytest.mark.parametrize(("error", "unreadable"), [(None, False), (OSError(), True)], ids=["missing", "unavailable"])
+@pytest.mark.asyncio
+async def test_personal_key_teams_distinguish_missing_owner_from_unavailable_policy(
+    monkeypatch: pytest.MonkeyPatch, runtime: bool, error: OSError | None, unreadable: bool
+) -> None:
+    cache = UserApiKeyCache()
+    _install_store(monkeypatch, RustUserRepository, AsyncMock(return_value=None, side_effect=error))
+    lookup = personal_key_owner_teams_with_status if runtime else auth_checks.configured_personal_key_teams
+    owner_id = "personal-key-team-status-owner"
+
+    try:
+        result = await lookup(
+            valid_token=UserAPIKeyAuth(user_id=owner_id),
+            prisma_client=MagicMock(),
+            user_api_key_cache=cache,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=cache),
+            check_db_only=True,
+        )
+    finally:
+        auth_checks.forget_missing_user(owner_id)
+
+    assert result.teams == result.withheld == ()
+    assert result.unreadable is unreadable
+
+
+@pytest.mark.asyncio
+async def test_configured_personal_key_teams_keeps_over_budget_team_without_budget_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth import auth_checks
+
+    cache: Final = UserApiKeyCache()
+    logging_obj: Final = ProxyLogging(user_api_key_cache=cache)
+    owner: Final = LiteLLM_UserTable(user_id="owner", teams=["team-a"])
+    team: Final = LiteLLM_TeamTable(team_id="team-a")
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="owner",
+        team_id="team-a",
+        spend=10.0,
+        litellm_budget_table=LiteLLM_BudgetTable(max_budget=5.0),
+    )
+    budget_check: Final = AsyncMock(side_effect=AssertionError("configured teams must not run budget checks"))
+
+    monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(return_value=owner))
+    monkeypatch.setattr(auth_checks, "get_team_object", AsyncMock(return_value=team))
+    monkeypatch.setattr(auth_checks, "get_team_membership", AsyncMock(return_value=membership))
+    monkeypatch.setattr(auth_checks, "_personal_key_team_within_budget", budget_check)
+
+    result: Final = await auth_checks.configured_personal_key_teams(
+        valid_token=UserAPIKeyAuth(api_key="<API_KEY>", user_id="owner"),
+        prisma_client=MagicMock(),
+        user_api_key_cache=cache,
+        proxy_logging_obj=logging_obj,
+    )
+
+    assert tuple(candidate.team_id for candidate in result.teams) == ("team-a",)
+    assert result.withheld == ()
+    assert result.unreadable is False
+    budget_check.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -9498,6 +9562,33 @@ async def test_organization_budget_check_carries_org_state_on_the_token():
 
     assert token.organization_alias == "platform-org"
     assert token.org_budget_snapshot == OrgBudgetSnapshot(spend=12.5, max_budget=100.0)
+
+
+@pytest.mark.parametrize("include_budget", [False, True])
+@pytest.mark.asyncio
+async def test_fresh_org_read_uses_writer_without_replacing_cached_policy(include_budget: bool) -> None:
+    from litellm.proxy._types import LiteLLM_OrganizationTable
+    from litellm.proxy.auth.auth_checks import get_org_object
+
+    cache, _ = shared_cache(FakeAuthCache(attached=False))
+    cached = LiteLLM_OrganizationTable(
+        organization_id="org", organization_alias="old", budget_id="budget", created_by="admin", updated_by="admin"
+    )
+    key = AuthObject.org_with_budget("org") if include_budget else AuthObject.org("org")
+    await cache.async_set_cache(key=key, value=cached, model_type=LiteLLM_OrganizationTable)
+    writer_row = cached.model_copy(update={"organization_alias": "new"})
+    find_unique = AsyncMock(return_value=writer_row)
+    writer = MagicMock(litellm_organizationtable=MagicMock(find_unique=find_unique))
+    prisma = MagicMock(writer_db=writer)
+
+    fresh = await get_org_object("org", prisma, cache, include_budget_table=include_budget, check_db_only=True)
+    ordinary = await get_org_object("org", prisma, cache, include_budget_table=include_budget)
+
+    assert fresh == writer_row
+    assert ordinary == cached
+    find_unique.assert_awaited_once_with(
+        where={"organization_id": "org"}, include={"litellm_budget_table": True} if include_budget else None
+    )
 
 
 @pytest.mark.parametrize("warmed_by_auth_prefetch", [False, True])

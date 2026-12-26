@@ -4875,6 +4875,7 @@ async def get_org_object(
     parent_otel_span: Span | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     include_budget_table: bool = False,
+    check_db_only: bool = False,
 ) -> LiteLLM_OrganizationTable | None:
     """
     - Check if org id in proxy Org Table
@@ -4888,6 +4889,7 @@ async def get_org_object(
         parent_otel_span: Optional OpenTelemetry span
         proxy_logging_obj: Optional proxy logging object
         include_budget_table: If True, includes litellm_budget_table in the query
+        check_db_only: If True, bypasses cache and reads directly from the database
     """
     if prisma_client is None:
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
@@ -4898,15 +4900,15 @@ async def get_org_object(
     cache_key: Final = AuthObject.org_with_budget(org_id) if include_budget_table else AuthObject.org(org_id)
 
     # check if in cache
-    deserialized_org: Final = await user_api_key_cache.async_get_cache(
-        key=cache_key,
-        model_type=LiteLLM_OrganizationTable,
-    )
-    if deserialized_org is not None:
-        return deserialized_org
+    if not check_db_only:
+        deserialized_org: Final = await user_api_key_cache.async_get_cache(
+            key=cache_key, model_type=LiteLLM_OrganizationTable
+        )
+        if deserialized_org is not None:
+            return deserialized_org
     _org_obj: Final = await bounded_db_lookup(
         OrganizationRepository(prisma_client).find_with_optional_budget(
-            org_id, include_budget_table=include_budget_table
+            org_id, include_budget_table=include_budget_table, use_writer=check_db_only
         ),
         name="organization",
     )
@@ -4914,6 +4916,9 @@ async def get_org_object(
         raise OrganizationNotFoundError(
             f"Organization doesn't exist in db. Organization={org_id}. Create organization via `/organization/new` call."
         )
+
+    if check_db_only:
+        return _org_obj
 
     # Cache the result
     await user_api_key_cache.async_set_cache(
@@ -5912,18 +5917,24 @@ async def can_key_call_model(
         raise
 
 
-async def _personal_key_owner(
+@dataclass(frozen=True, slots=True)
+class _PersonalKeyOwnerLoad:
+    owner: LiteLLM_UserTable | None
+    unreadable: bool
+
+
+async def _load_personal_key_owner(
     valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
     *,
     check_db_only: bool = False,
-) -> LiteLLM_UserTable | None:
+) -> _PersonalKeyOwnerLoad:
     if valid_token.user_id is None:
-        return None
+        return _PersonalKeyOwnerLoad(owner=None, unreadable=False)
     try:
-        return await get_user_object(
+        owner: Final = await get_user_object(
             user_id=valid_token.user_id,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
@@ -5937,7 +5948,27 @@ async def _personal_key_owner(
             "Personal key team model access: owner lookup failed, granting nothing: %s",
             e,
         )
-        return None
+        return _PersonalKeyOwnerLoad(owner=None, unreadable=not isinstance(e, UserNotFoundError))
+    return _PersonalKeyOwnerLoad(owner=owner, unreadable=False)
+
+
+async def _personal_key_owner(
+    valid_token: UserAPIKeyAuth,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+    *,
+    check_db_only: bool = False,
+) -> LiteLLM_UserTable | None:
+    return (
+        await _load_personal_key_owner(
+            valid_token=valid_token,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=check_db_only,
+        )
+    ).owner
 
 
 async def can_key_call_resolved_model(
@@ -6776,7 +6807,7 @@ class PersonalKeyOwnerTeams:
     withheld: tuple[LiteLLM_TeamTableCachedObj, ...]
 
 
-async def personal_key_owner_teams_with_status(
+async def configured_personal_key_teams(
     valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache | None,
@@ -6784,19 +6815,18 @@ async def personal_key_owner_teams_with_status(
     *,
     check_db_only: bool = False,
 ) -> PersonalKeyOwnerTeams:
-    """The owner's current, loadable, unblocked, within-budget teams: the grant sources a personal key inherits
-    MCP server, MCP tool and agent access from under ``personal_key_model_access_from_teams``."""
     if valid_token.user_id is None or prisma_client is None or user_api_key_cache is None or proxy_logging_obj is None:
         return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
-    owner: Final = await _personal_key_owner(
+    owner_load: Final = await _load_personal_key_owner(
         valid_token=valid_token,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
         check_db_only=check_db_only,
     )
+    owner: Final = owner_load.owner
     if owner is None:
-        return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
+        return PersonalKeyOwnerTeams(teams=(), unreadable=owner_load.unreadable, withheld=())
     team_ids: Final = tuple(team_id for team_id in dict.fromkeys(owner.teams) if team_id and team_id != UI_TEAM_ID)
     team_loads: Final = await asyncio.gather(
         *(
@@ -6823,12 +6853,31 @@ async def personal_key_owner_teams_with_status(
         for team in loaded_teams
         if valid_token.org_id is None or team.organization_id in (None, valid_token.org_id)
     )
-    if not eligible:
-        return PersonalKeyOwnerTeams(
-            teams=(),
-            unreadable=any(load.unreadable for load in team_loads),
-            withheld=blocked_teams,
-        )
+    return PersonalKeyOwnerTeams(
+        teams=eligible,
+        unreadable=any(load.unreadable for load in team_loads),
+        withheld=blocked_teams,
+    )
+
+
+async def personal_key_owner_teams_with_status(
+    valid_token: UserAPIKeyAuth,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache | None,
+    proxy_logging_obj: ProxyLogging | None,
+    *,
+    check_db_only: bool = False,
+) -> PersonalKeyOwnerTeams:
+    """The owner's current, loadable, unblocked, within-budget teams: the grant sources a personal key inherits
+    MCP server, MCP tool and agent access from under ``personal_key_model_access_from_teams``."""
+    configured: Final = await configured_personal_key_teams(
+        valid_token, prisma_client, user_api_key_cache, proxy_logging_obj, check_db_only=check_db_only
+    )
+    if not configured.teams:
+        return configured
+    if prisma_client is None or user_api_key_cache is None or proxy_logging_obj is None:
+        return configured
+    eligible: Final = configured.teams
     within_budget: Final = await asyncio.gather(
         *(
             _personal_key_team_within_budget(
@@ -6844,9 +6893,9 @@ async def personal_key_owner_teams_with_status(
     )
     return PersonalKeyOwnerTeams(
         teams=tuple(team for team, allowed in zip(eligible, within_budget, strict=True) if allowed),
-        unreadable=any(load.unreadable for load in team_loads),
+        unreadable=configured.unreadable,
         withheld=(
-            *blocked_teams,
+            *configured.withheld,
             *(team for team, allowed in zip(eligible, within_budget, strict=True) if not allowed),
         ),
     )
