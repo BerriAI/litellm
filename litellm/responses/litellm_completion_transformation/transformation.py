@@ -50,6 +50,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
     dropped_cache_control,
     newest_marks_within_cache_control_limit,
     routed_model_info,
+    validated_cache_control,
     whole_messages_within_cache_control_limit,
     with_cache_control,
 )
@@ -405,7 +406,6 @@ _MessageT = TypeVar("_MessageT")
 _MediaT = TypeVar("_MediaT")
 _SlicedMediaT = TypeVar("_SlicedMediaT", bound=Mapping[str, object])
 _InputItemT = TypeVar("_InputItemT")
-_CACHED_CONTENT_ADAPTER: Final = TypeAdapter(ChatCompletionCachedContent)
 _DICT_ITEMS_LIST_ADAPTER: Final = TypeAdapter(list[dict[object, object]])
 _TEXT_ADAPTER: Final = TypeAdapter(str)
 _RESPONSES_API_TOOL_CHOICE_ADAPTER: Final[TypeAdapter[ResponsesAPIResponseToolChoice]] = TypeAdapter(
@@ -1306,7 +1306,7 @@ def _tool_output_as_user_turn(tool_message: object) -> ChatCompletionUserMessage
         OpenAIMessageContent,
         tool_content if isinstance(tool_content, str) else list(map(_as_user_content_part, parts_of(tool_content))),
     )
-    cache_control: Final = _validated_cache_control(message_field(tool_message, "cache_control"))
+    cache_control: Final = validated_cache_control(message_field(tool_message, "cache_control"))
     if cache_control is None:
         return ChatCompletionUserMessage(role="user", content=content)
     return ChatCompletionUserMessage(role="user", content=content, cache_control=cache_control)
@@ -1319,13 +1319,6 @@ def _input_item_cache_control(input_item: Mapping[str, object]) -> ChatCompletio
     return cast(  # cast-ok: forwarded as the client sent it, like a message mark on chat completions
         ChatCompletionCachedContent, cache_control
     )
-
-
-def _validated_cache_control(value: object) -> ChatCompletionCachedContent | None:
-    try:
-        return _CACHED_CONTENT_ADAPTER.validate_python(value)
-    except ValidationError:
-        return None
 
 
 def _without_keys(item: object, keys: frozenset[str]) -> object:
@@ -1594,7 +1587,7 @@ class _ItemMarkRules:
     external_marks: int
 
     def sanitized(self, message: _MessageT) -> _MessageT:
-        valid: Final = with_cache_control(message, _validated_cache_control)
+        valid: Final = with_cache_control(message, validated_cache_control)
         return _without_tool_block_marks(valid) if self.refuses_tool_block_marks else valid
 
     def checked(self, message: _MessageT) -> _MessageT:
