@@ -899,7 +899,9 @@ def convert_to_model_response_object(
     ### CHECK IF ERROR IN RESPONSE ### - openrouter returns these in the dictionary
     # Some OpenAI-compatible providers (e.g., Apertis) return empty error objects
     # even on success. Only raise if the error contains meaningful data.
-    if isinstance(response_object, (list, str, int, float)):
+    if isinstance(response_object, (int, float)) and response_type == "completion":
+        pass
+    elif isinstance(response_object, (list, str, int, float)):
         _raise_on_present_keys(response_object, ("error",))
     elif response_object is not None and "error" in response_object and response_object["error"] is not None:
         error_obj: Final = response_object["error"]
@@ -944,17 +946,24 @@ def convert_to_model_response_object(
                 return convert_to_streaming_response(response_object=response_object)
             choice_list: Final[list[Choices]] = []
 
-            if isinstance(response_object, (list, str, int, float)):
-                _raise_missing_attribute(response_object, "get")
+            if isinstance(response_object, (str, list, int, float)):
+                from litellm.exceptions import UnparseableResponseError
+
+                body_preview: Final = str(response_object)[:200]
+                raise UnparseableResponseError(
+                    message=f"LiteLLM: provider returned a body that is not a JSON object: {body_preview!r}",
+                    llm_provider="",
+                    model="",
+                )
 
             if not isinstance(response_object.get("choices"), list):
-                from litellm.exceptions import APIError
+                from litellm.exceptions import UnparseableResponseError
 
-                raise APIError(
-                    status_code=500,
+                raise UnparseableResponseError(
                     message=_invalid_choices_message(response_object),
                     llm_provider="",
                     model="",
+                    usage=response_object.get("usage"),
                 )
 
             for idx, choice in enumerate(response_object["choices"]):

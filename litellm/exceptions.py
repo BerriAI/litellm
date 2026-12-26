@@ -1039,6 +1039,20 @@ class APIError(openai.APIError):
 
 
 # raised if an invalid request (not get, delete, put, post) is made
+class UnparseableResponseError(APIError):
+    """The provider answered 200 but the body is not a chat completion. Not retried, since the call was billed."""
+
+    def __init__(
+        self,
+        message: object,
+        llm_provider: str | None,
+        model: str | None,
+        usage: object | None = None,
+    ):
+        self.usage = usage
+        super().__init__(status_code=200, message=message, llm_provider=llm_provider, model=model)
+
+
 class APIConnectionError(openai.APIConnectionError):
     request: httpx.Request  # pyright: ignore[reportIncompatibleVariableOverride]  # LiteLLM constructs an HTTPX request
 
