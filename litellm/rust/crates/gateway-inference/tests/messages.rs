@@ -277,6 +277,61 @@ async fn deployment_cache_points_reach_the_provider_as_breakpoints(
     assert_eq!(response.status(), 200);
 }
 
+#[rstest]
+#[tokio::test]
+async fn automatic_caching_the_client_asks_for_leaves_three_breakpoints_for_the_deployments_points()
+{
+    let upstream = MockServer::start().await;
+    let marked = |text: &str| json!([{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]);
+    let unmarked = |text: &str| json!([{"type": "text", "text": text}]);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_json(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "cache_control": {"type": "ephemeral"},
+            "messages": [
+                {"role": "user", "content": unmarked("1")},
+                {"role": "user", "content": unmarked("2")},
+                {"role": "user", "content": marked("3")},
+                {"role": "user", "content": marked("4")},
+                {"role": "user", "content": marked("5")},
+            ],
+        })))
+        .respond_with(message_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = support::app_with_litellm_params(
+        "anthropic/test-model",
+        &upstream.uri(),
+        json!({
+            "model": "anthropic/test-model",
+            "cache_control_injection_points": [{"location": "message", "role": "user"}],
+        }),
+    );
+
+    let response = support::post(
+        app,
+        "/v1/messages",
+        json!({
+            "model": "public/model",
+            "max_tokens": 16,
+            "cache_control": {"type": "ephemeral"},
+            "messages": [
+                {"role": "user", "content": "1"},
+                {"role": "user", "content": "2"},
+                {"role": "user", "content": "3"},
+                {"role": "user", "content": "4"},
+                {"role": "user", "content": "5"},
+            ],
+        }),
+    )
+    .await;
+
+    assert_eq!(response.status(), 200);
+}
+
 #[tokio::test]
 async fn a_tool_config_point_marks_the_last_tool_the_provider_caches() {
     let upstream = MockServer::start().await;
