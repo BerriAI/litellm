@@ -867,6 +867,39 @@ def test_a_name_is_held_at_what_its_route_serves_it_as(
     assert reserved == (pytest.approx(routed_hold) if routed else as_sent)
 
 
+@pytest.mark.parametrize(
+    ("route", "path_params", "routed"),
+    [
+        ("/openai/v1/realtime/client_secrets", {"endpoint": "v1/realtime/client_secrets"}, False),
+        ("/openai/deployments/team-flash/chat/completions", {"model": "team-flash"}, True),
+        ("/v1/chat/completions", {}, True),
+    ],
+)
+def test_the_handler_a_request_reached_decides_whether_its_name_is_held_as_sent(
+    route: str, path_params: dict[str, object], routed: bool
+) -> None:
+    router: Final = Router(
+        model_list=[_priced_group("reference-flash", 1e-03), _priced_group("team-flash", 1e-03, team_id="team-a")]
+    )
+    caller: Final = HoldCaller(UserAPIKeyAuth(team_id="team-a"))
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route=route, llm_router=router, path_params=path_params, caller=caller
+    )
+    as_sent: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route=route, llm_router=router, path_params=path_params
+    )
+    routed_hold: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "reference-flash"},
+        route=route.replace("team-flash", "reference-flash"),
+        llm_router=Router(model_list=[_priced_group("reference-flash", 1e-03)]),
+        path_params={key: "reference-flash" for key in path_params if key == "model"} or path_params,
+    )
+
+    assert routed_hold is not None
+    assert reserved == (pytest.approx(routed_hold) if routed else as_sent)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_rates", [False, True])
 async def test_a_subscription_call_through_an_anthropic_wildcard_is_held_unless_priced_at_api_rates(

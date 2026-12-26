@@ -1485,7 +1485,7 @@ def _bound(
         )
         return model_cost_inputs.bound(document, tuple(chain.from_iterable(shapes.rows for shapes in per_model)))
 
-    routed: Final = _routed_groups(models, route, llm_router, caller)
+    routed: Final = _routed_groups(models, route, llm_router, caller, path_params)
     held: Final = bound_for(routed)
     as_sent: Final = MappingProxyType({model: (model,) for model in models})
     if held[0] is not None or routed == as_sent:
@@ -1494,18 +1494,28 @@ def _bound(
 
 
 def _routed_groups(
-    models: Sequence[str], route: str, llm_router: Router | None, caller: HoldCaller | None
+    models: Sequence[str],
+    route: str,
+    llm_router: Router | None,
+    caller: HoldCaller | None,
+    path_params: Mapping[str, object] | None,
 ) -> Mapping[str, tuple[str, ...]]:
     """Each requested model's router groups, the ones routing can send this caller's request to. The name is resolved
     through every alias request preparation applies first, and a team's model is held under the internal
     group name each of its deployments has, since routing sends the team's public name, or a teamless proxy admin's
     call to it, only to those deployments. Aliases resolve the way `_served_name` says request preparation applies
     them, and a pass-through route forwards the name as sent, so it is priced as sent."""
-    return MappingProxyType({model: _caller_groups(model, route, llm_router, caller) for model in models})
+    return MappingProxyType({model: _caller_groups(model, route, llm_router, caller, path_params) for model in models})
 
 
-def _caller_groups(model: str, route: str, llm_router: Router | None, caller: HoldCaller | None) -> tuple[str, ...]:
-    if caller is None or _forwards_the_name_as_sent(route, model, llm_router, caller.auth.team_id):
+def _caller_groups(
+    model: str,
+    route: str,
+    llm_router: Router | None,
+    caller: HoldCaller | None,
+    path_params: Mapping[str, object] | None,
+) -> tuple[str, ...]:
+    if caller is None or _forwards_the_name_as_sent(route, model, llm_router, caller.auth.team_id, path_params):
         return (model,)
     target: Final = _served_name(model, route, llm_router, caller)
     return _team_model_groups(target, llm_router, caller.auth) or (target,)
@@ -1528,13 +1538,20 @@ def _served_name(model: str, route: str, llm_router: Router | None, caller: Hold
     return model
 
 
-def _forwards_the_name_as_sent(route: str, model: str, llm_router: Router | None, team_id: str | None) -> bool:
+def _forwards_the_name_as_sent(
+    route: str, model: str, llm_router: Router | None, team_id: str | None, path_params: Mapping[str, object] | None
+) -> bool:
+    """Whether a provider pass-through forwards `model` to its provider as sent. With the request's path params known,
+    the handler that serves it says so, since a provider pass-through binds `endpoint`, even on a route the router
+    lists. Without them, the route decides."""
     from litellm.proxy.auth.user_api_key_auth import is_codex_native_litellm_turn
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
 
-    if RouteChecks.is_router_llm_route(route=route):
-        return False
     if llm_router is not None and is_codex_native_litellm_turn(route, model, llm_router, team_id):
+        return False
+    if path_params is not None:
+        return "endpoint" in path_params
+    if RouteChecks.is_router_llm_route(route=route):
         return False
     return RouteChecks.is_mapped_pass_through_route(
         route=route
@@ -1846,7 +1863,7 @@ async def count_request_input_tokens(
     if not models:
         return MappingProxyType({})
     team_id: Final = caller.auth.team_id if caller is not None else None
-    groups: Final = _routed_groups(models, route, llm_router, caller)
+    groups: Final = _routed_groups(models, route, llm_router, caller, path_params)
     counted_models: Final = MappingProxyType(
         {
             model: tuple(
