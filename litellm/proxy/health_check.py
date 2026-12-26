@@ -37,7 +37,7 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     classify_strategy_router_model,
     strategy_router_dependencies,
 )
-from litellm.types.utils import secret_bearing_wif_litellm_params, server_owned_wif_litellm_params
+from litellm.types.utils import ModelInfo, secret_bearing_wif_litellm_params, server_owned_wif_litellm_params
 
 # Provider routing and server-owned federation or OAuth token-exchange fields. Allowed for proxy
 # admins so they can see which region/version a deployment is checking and which identity it uses;
@@ -94,7 +94,20 @@ def _native_health_check_mode(model: str, provider_param: object) -> str | None:
     return native_health_check_mode(model=resolved_model, custom_llm_provider=custom_llm_provider)
 
 
-def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: Mapping[str, object]) -> str | None:
+def _cost_map_model_info(model: str) -> ModelInfo | None:
+    try:
+        return litellm.get_model_info(model=model)
+    except Exception:
+        return None
+
+
+def _health_check_capability_model(model: str, base_model: str | None) -> str:
+    return base_model if base_model is not None and _cost_map_model_info(model) is None else model
+
+
+def resolve_health_check_mode(
+    model_info: Mapping[str, object], litellm_params: Mapping[str, object], base_model: str | None = None
+) -> str | None:
     """
     Effective mode for a deployment's health-check probe.
 
@@ -104,6 +117,7 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
     cross-region inference-profile prefixes (`us.`, `eu.`, `apac.`). Without this,
     non-chat Bedrock deployments (e.g. embeddings) are probed as chat, so
     `max_tokens` is injected and the request 400s on "extraneous key [max_tokens]".
+    A `base_model` the caller passes stands in for a deployment name the cost map does not know.
     """
     explicit_mode: Final = model_info.get("mode")
     if isinstance(explicit_mode, str):
@@ -114,10 +128,8 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
     native_mode: Final = _native_health_check_mode(model, litellm_params.get("custom_llm_provider"))
     if native_mode is not None:
         return native_mode
-    try:
-        return litellm.get_model_info(model=model).get("mode")
-    except Exception:
-        return None
+    cost_map_info: Final = _cost_map_model_info(_health_check_capability_model(model, base_model))
+    return None if cost_map_info is None else cost_map_info.get("mode")
 
 
 def _should_inject_health_check_max_tokens(model_info: Mapping[str, object], mode: str | None) -> bool:
@@ -693,17 +705,22 @@ async def _run_model_health_check(model: dict):
     if _is_strategy_router_deployment(litellm_params):
         return {}
 
+    deployment_info: Final = _MODEL_INFO_ADAPTER.validate_python(model_info)
+    deployment_params: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params)
     mode: Final = resolve_health_check_mode(
-        model_info,
-        litellm_params,  # any-ok: untyped router config dict
+        deployment_info, deployment_params, _probe_capability_base_model(deployment_info, deployment_params)
     )
+    forwards_base_model: Final = _probe_uses_deployment_base_model(deployment_info, deployment_params)
     litellm_params = update_litellm_params_for_health_check(  # rebind-ok: pre-existing rebinding on a rename-only line
         model_info, litellm_params
     )
     timeout: Final = model_info.get("health_check_timeout") or HEALTH_CHECK_TIMEOUT_SECONDS
-    probe_params: Final = (
-        {**litellm_params, "model_info": {"mode": model_info["mode"]}} if "mode" in model_info else litellm_params
-    )
+    probe_model_info: Final = {
+        key: value
+        for key, value in deployment_info.items()
+        if key == "mode" or (key == "base_model" and forwards_base_model)
+    }
+    probe_params: Final = {**litellm_params, **({"model_info": probe_model_info} if probe_model_info else {})}
 
     return await run_with_timeout(
         litellm.ahealth_check(
@@ -886,14 +903,17 @@ def _health_check_deployment_is_wildcard(litellm_params: dict[str, object]) -> b
     return "*" in _deployment_model_string_for_health_check(litellm_params)
 
 
-def _resolve_health_check_max_tokens(model_info: dict, litellm_params: dict[str, object]) -> int | None:
+def _resolve_health_check_max_tokens(
+    model_info: dict, litellm_params: dict[str, object], base_model: str | None = None
+) -> int | None:
     """
     Pick max_tokens for the health check request.
 
     Priority:
     1. model_info.health_check_max_tokens (explicit override)
     2. For non-wildcard routes: health_check_max_tokens_reasoning / _non_reasoning
-       from model_info based on litellm.supports_reasoning(litellm_params["model"])
+       from model_info based on litellm.supports_reasoning(litellm_params["model"]), asking about
+       `base_model` instead when the cost map does not know the deployment name
     3. For non-wildcard reasoning routes: BACKGROUND_HEALTH_CHECK_MAX_TOKENS_REASONING
        from env (if set)
     4. BACKGROUND_HEALTH_CHECK_MAX_TOKENS (global, any route including wildcards)
@@ -909,7 +929,7 @@ def _resolve_health_check_max_tokens(model_info: dict, litellm_params: dict[str,
 
     if not is_wildcard:
         try:
-            is_reasoning = litellm.supports_reasoning(deployment_model)
+            is_reasoning = litellm.supports_reasoning(_health_check_capability_model(deployment_model, base_model))
         except Exception:
             is_reasoning = False
         tokens_reasoning: Final = model_info.get("health_check_max_tokens_reasoning", None)
@@ -953,6 +973,43 @@ def _same_health_check_model(deployment_model: str | None, probe_params: Mapping
     return (deployment_name, deployment_provider) == (probe_name, probe_provider)
 
 
+def _probe_targets_deployment_model(
+    model_info: Mapping[str, object], litellm_params: Mapping[str, object], deployment_model: str | None = None
+) -> bool:
+    incoming_model: Final = litellm_params.get("model")
+    health_check_params: Final = model_info.get("health_check_params")
+    health_check_model: Final = model_info.get("health_check_model")
+    return _same_health_check_model(
+        deployment_model or (incoming_model if isinstance(incoming_model, str) else None),
+        {
+            **litellm_params,
+            **(
+                _MODEL_INFO_ADAPTER.validate_python(health_check_params)
+                if isinstance(health_check_params, dict)
+                else {}
+            ),
+            **({} if health_check_model is None else {"model": health_check_model}),
+        },
+    )
+
+
+def _probe_uses_deployment_base_model(
+    model_info: Mapping[str, object], litellm_params: Mapping[str, object], deployment_model: str | None = None
+) -> bool:
+    incoming_model: Final = litellm_params.get("model")
+    owner: Final = deployment_model or (incoming_model if isinstance(incoming_model, str) else None)
+    return owner is not None and "*" not in owner and _probe_targets_deployment_model(model_info, litellm_params, owner)
+
+
+def _probe_capability_base_model(
+    model_info: Mapping[str, object], litellm_params: Mapping[str, object], deployment_model: str | None = None
+) -> str | None:
+    base_model: Final = litellm_params.get("base_model") or model_info.get("base_model")
+    if not isinstance(base_model, str) or not base_model:
+        return None
+    return base_model if _probe_uses_deployment_base_model(model_info, litellm_params, deployment_model) else None
+
+
 def update_litellm_params_for_health_check(
     model_info: dict, litellm_params: dict, deployment_model: str | None = None
 ) -> dict[str, object]:
@@ -982,9 +1039,20 @@ def update_litellm_params_for_health_check(
     """
     incoming_model: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("model")
     base_model_owner: Final = deployment_model or (incoming_model if isinstance(incoming_model, str) else None)
+    targets_deployment_model: Final = _probe_targets_deployment_model(
+        _MODEL_INFO_ADAPTER.validate_python(model_info),
+        _PROBE_PARAMS_ADAPTER.validate_python(litellm_params),
+        base_model_owner,
+    )
+    capability_base_model: Final = _probe_capability_base_model(
+        _MODEL_INFO_ADAPTER.validate_python(model_info),
+        _PROBE_PARAMS_ADAPTER.validate_python(litellm_params),
+        base_model_owner,
+    )
     mode: Final = resolve_health_check_mode(
         model_info,
         litellm_params,  # any-ok: untyped router config dict
+        capability_base_model,
     )
     _health_check_params: Final = model_info.get("health_check_params", None)
     if isinstance(_health_check_params, dict):
@@ -1001,7 +1069,9 @@ def update_litellm_params_for_health_check(
         model_info,
         mode,  # any-ok: untyped router config dict
     ):
-        _resolved_max_tokens: Final = _resolve_health_check_max_tokens(model_info, litellm_params)
+        _resolved_max_tokens: Final = _resolve_health_check_max_tokens(
+            model_info, litellm_params, capability_base_model
+        )
         if _resolved_max_tokens is not None:
             litellm_params["max_tokens"] = _resolved_max_tokens
 
@@ -1022,7 +1092,7 @@ def update_litellm_params_for_health_check(
     )
     probe_logging_model_info: Final = (
         logging_model_info
-        if _same_health_check_model(base_model_owner, _PROBE_PARAMS_ADAPTER.validate_python(litellm_params))
+        if targets_deployment_model
         else {key: value for key, value in logging_model_info.items() if key == "id"}
     )
 
