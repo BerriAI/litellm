@@ -976,3 +976,142 @@ def test_redact_internal_details_from_client_message_respects_disable_flag():
     with patch("litellm._logging._ENABLE_SECRET_REDACTION", False):  # test-quality-ok: the opt-out flag is the SUT
         text = "config file /etc/litellm/secrets/db.yaml"
         assert redact_internal_details_from_client_message(text) == text
+
+
+def test_redact_string_collapses_oversized_data_uri_and_preserves_surrounding_text() -> None:
+    payload: Final = (
+        "Upstream error sk-head1234567890abcdef "
+        f"data:application/pdf;base64,{'A' * 2_097_152} "
+        "status=429 api_key=secretvalue123"
+    )
+
+    result: Final = redact_string(payload)
+
+    assert "sk-head1234567890abcdef" not in result
+    assert "secretvalue123" not in result
+    assert "Upstream error REDACTED" in result
+    assert "status=429 REDACTED" in result
+    assert "data:application/pdf;base64,[base64_data truncated: 2097152 chars]" in result
+    assert len(result) < 512
+
+
+def test_redact_string_bounds_oversized_plain_text_and_guards_cut_boundaries() -> None:
+    head_prefix: Final = "Head error sk-headtoken1234567890 "
+    # Place a secret directly across the 16_384 head cut boundary.
+    head_cross_offset: Final = 16_380
+    head_filler: Final = "a" * (head_cross_offset - len(head_prefix))
+    head_crossing_secret: Final = "password=crossheadsecret123"
+
+    middle_filler_a: Final = "b" * 30_000
+    middle_secret: Final = "sk-middlesecret1234567890"
+    middle_filler_b: Final = "c" * 30_000
+
+    # Place a secret directly across the trailing 16_384 tail cut boundary.
+    tail_crossing_secret: Final = "api_key=crosstailsecret123"
+    tail_suffix: Final = " tail Rate limit exceeded sk-tailtoken1234567890"
+    tail_padding_needed: Final = 16_384 - len(tail_suffix) - 4
+    payload: Final = (
+        f"{head_prefix}{head_filler}{head_crossing_secret}"
+        f"{middle_filler_a}{middle_secret}{middle_filler_b}"
+        f"{tail_crossing_secret}{'d' * tail_padding_needed}{tail_suffix}"
+    )
+
+    result: Final = redact_string(payload)
+
+    assert "sk-headtoken1234567890" not in result
+    assert "crossheadsecret123" not in result
+    assert "sk-middlesecret1234567890" not in result
+    assert "crosstailsecret123" not in result
+    assert "sk-tailtoken1234567890" not in result
+    assert "Head error REDACTED" in result
+    assert "tail Rate limit exceeded REDACTED" in result
+    assert "...[truncated " in result
+    assert len(result) <= 34_000
+
+
+def test_redact_string_guards_unclosed_pem_spanning_truncation_cut() -> None:
+    prefix: Final = "h" * 16_370
+    pem_block: Final = f"-----BEGIN RSA PRIVATE KEY-----\n{'MIIE' * 10_000}\n-----END RSA PRIVATE KEY----- tail_ok"
+    payload: Final = f"{prefix}{pem_block}"
+
+    result: Final = redact_string(payload)
+
+    assert "MIIE" not in result
+    assert "-----BEGIN" not in result
+    assert "-----END" not in result
+    assert "REDACTED" in result
+    assert result.endswith(" tail_ok")
+
+
+def test_redact_internal_details_strips_traceback_before_bounding() -> None:
+    payload: Final = (
+        f"Failure at /etc/litellm/keys.yaml {'m' * 60_000} 10.20.30.40 end_ok\n"
+        'Traceback (most recent call last):\n  File "/srv/secret/app.py", line 9\nRuntimeError: boom'
+    )
+
+    result: Final = redact_internal_details(payload)
+
+    assert "/etc/litellm/keys.yaml" not in result
+    assert "10.20.30.40" not in result
+    assert "Traceback" not in result
+    assert "/srv/secret/app.py" not in result
+    assert "end_ok" in result
+    assert len(result) <= 34_000
+
+
+def test_redact_structured_value_keeps_key_redaction_when_oversized() -> None:
+    assert redact_structured_value("api_key", "x" * 100_000) == "REDACTED"
+
+    note_plain: Final = redact_structured_value("user_note", "x" * 100_000)
+    assert len(note_plain) <= 34_000
+    assert "...[truncated " in note_plain
+
+    note_b64: Final = redact_structured_value("user_note", f"data:image/png;base64,{'A' * 100_000}")
+    assert note_b64 == "data:image/png;base64,[base64_data truncated: 100000 chars]"
+
+
+def test_redact_string_scans_bounded_chars_under_counting_wrapper() -> None:
+    import litellm.litellm_core_utils.secret_redaction as sr  # noqa: PLC0415
+
+    scanned_chars: int = 0
+    original_pattern: Final = sr._SECRET_RE
+
+    class _CountingWrapper:
+        def sub(self, repl: str, text: str) -> str:
+            nonlocal scanned_chars
+            scanned_chars += len(text)
+            return original_pattern.sub(repl, text)
+
+    with patch.object(sr, "_SECRET_RE", _CountingWrapper()):
+        bounded: Final = redact_string("z" * 200_000)
+
+    assert scanned_chars <= 66_000
+    assert len(bounded) <= 34_000
+
+
+def test_redact_string_redacts_oversized_single_secrets_spanning_tail_margin() -> None:
+    bearer_payload: Final = f"{'h' * 16_380}Bearer {'A' * 40_000} end_ok"
+    bearer_result: Final = redact_string(bearer_payload)
+    assert "A" * 16 not in bearer_result
+    assert bearer_result.endswith("REDACTED end_ok")
+
+    api_key_payload: Final = f"{'h' * 100}api_key={'S' * 40_000} end_ok"
+    api_key_result: Final = redact_string(api_key_payload)
+    assert "S" * 16 not in api_key_result
+    assert api_key_result.endswith("REDACTED end_ok")
+
+    sa_payload: Final = f'{"h" * 16_300}{{"type": "service_account", "private_key": "' + ("K" * 40_000) + '"} tail_ok'
+    sa_result: Final = redact_string(sa_payload)
+    assert "K" * 16 not in sa_result
+    assert sa_result.endswith("REDACTED tail_ok")
+
+    unclosed_pem: Final = f"-----BEGIN RSA PRIVATE KEY-----\n{'M' * 40_000}"
+    pem_result: Final = redact_string(unclosed_pem)
+    assert "M" * 16 not in pem_result
+    assert pem_result.endswith("REDACTED")
+
+    short_then_benign: Final = f"ok sk-short1234567890 {'z' * 40_000} end_ok"
+    benign_result: Final = redact_string(short_then_benign)
+    assert "sk-short1234567890" not in benign_result
+    assert "z" * 16 in benign_result
+    assert benign_result.endswith(" end_ok")
