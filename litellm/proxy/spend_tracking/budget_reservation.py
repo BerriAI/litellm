@@ -1958,19 +1958,22 @@ def _native_output_cap_fields(deployment: _ServingDeployment) -> frozenset[str]:
 
 
 _MAPPED_PARAMS: Final = TypeAdapter(dict[str, object])
-_CAP_PROBE: Final = 1
+_CAP_PROBES: Final = (1, 4096)
 
 
 @lru_cache(maxsize=1024)
 def _provider_output_cap_fields(model: str, provider: str) -> frozenset[str]:
     try:
         config: Final = ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders(provider))
-        mapped: Final = _MAPPED_PARAMS.validate_python(
-            config.map_openai_params({"max_tokens": _CAP_PROBE}, {}, model, False) if config is not None else {}
+        low, high = (
+            _MAPPED_PARAMS.validate_python(
+                config.map_openai_params({"max_tokens": probe}, {}, model, False) if config is not None else {}
+            )
+            for probe in _CAP_PROBES
         )
     except (BadRequestError, BaseLLMException, ValueError, TypeError, KeyError):
         return frozenset()
-    return frozenset(field for field, value in mapped.items() if value == _CAP_PROBE)
+    return frozenset(field for field, value in low.items() if field in high and high[field] != value)
 
 
 def _always_bridges_to_chat_completions(deployment: _ServingDeployment) -> bool:

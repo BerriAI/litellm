@@ -58,6 +58,7 @@ attributes! {
     /// What depends on the Anthropic API serving the model.
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
+    bedrock_converse_min_max_tokens: u64 as NumericCount,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
@@ -707,6 +708,8 @@ mod tests {
     #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
     #[case::web_search_tool_cost_per_query("web_search_tool_cost_per_query", json!({"search_context_size_medium": 0.01}), true)]
     #[case::web_search_tool_cost_per_query_unknown_size("web_search_tool_cost_per_query", json!({"search_context_size_huge": 0.01}), false)]
+    #[case::converse_min_max_tokens("bedrock_converse_min_max_tokens", json!(16), true)]
+    #[case::converse_min_max_tokens_not_a_count("bedrock_converse_min_max_tokens", json!("16"), false)]
     #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]

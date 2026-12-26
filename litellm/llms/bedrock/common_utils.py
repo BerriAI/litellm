@@ -2299,13 +2299,39 @@ def _bedrock_model_id_without_region(model: str) -> str:
     return regional_id if separator and region in get_all_bedrock_regions() else routed_id
 
 
-def bedrock_model_is_in_catalog(model: str) -> bool:
-    model_id: Final = _bedrock_model_id_without_region(model)
+_CONVERSE_MIN_MAX_TOKENS_FIELD: Final = "bedrock_converse_min_max_tokens"
+
+
+def _bedrock_catalog_keys(model: str) -> tuple[str, ...]:
+    aws_region, routed_id = split_bedrock_region_path(model)
+    model_id: Final = strip_bedrock_routing_prefix(routed_id)
     base: Final = get_bedrock_base_model(model_id)
+    aws_region_rows: Final = () if aws_region is None else (f"bedrock/{aws_region}/{model_id}",)
     regional_ids: Final = (f"{region}.{base}" for region in get_bedrock_cross_region_inference_regions())
-    return any(
-        _cost_map_row_names_a_provider(key) for key in (*_bedrock_model_info_candidates(model_id), *regional_ids)
-    )
+    return tuple(dict.fromkeys((*aws_region_rows, *_bedrock_model_info_candidates(model_id), *regional_ids)))
+
+
+def bedrock_model_is_in_catalog(model: str) -> bool:
+    return any(_cost_map_row_names_a_provider(key) for key in _bedrock_catalog_keys(model))
+
+
+def _converse_min_max_tokens_value(value: object) -> int | None:
+    match value:
+        case bool():
+            return None
+        case int() if value >= 0:
+            return value
+        case float() if value >= 0 and value.is_integer():
+            return int(value)
+        case _:
+            return None
+
+
+def bedrock_converse_min_max_tokens(model: str) -> int | None:
+    entries: Final = (_model_cost_entry(key) for key in _bedrock_catalog_keys(model))
+    values: Final = (entry.get(_CONVERSE_MIN_MAX_TOKENS_FIELD) for entry in entries if entry is not None)
+    floors: Final = (_converse_min_max_tokens_value(value) for value in values)
+    return next((floor for floor in floors if floor is not None), None)
 
 
 def bedrock_model_is_unknown(model: str) -> bool:
