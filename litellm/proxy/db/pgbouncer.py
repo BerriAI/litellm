@@ -352,6 +352,22 @@ def database_url_is_pooled(environ: Mapping[str, str] = os.environ) -> bool:
     return environ.get(PGBOUNCER_POOLED_ENV_VAR) == "true"
 
 
+def database_url_uses_pgbouncer(url: str | None) -> bool:
+    """Whether a Prisma Postgres URL enables PgBouncer transaction-pooling mode."""
+    if not url:
+        return False
+    params: Final = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+    return params.get("pgbouncer", "").lower() == "true"
+
+
+def prisma_database_uses_pgbouncer(*env_vars: str, environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the in-container pooler or any named Prisma URL env var enables PgBouncer mode."""
+    env: Final = os.environ if environ is None else environ
+    if database_url_is_pooled(env):
+        return True
+    return any(database_url_uses_pgbouncer(env.get(env_var)) for env_var in env_vars)
+
+
 @dataclass(frozen=True, slots=True)
 class PgBouncerTokenSource:
     auth: DatabaseTokenAuth

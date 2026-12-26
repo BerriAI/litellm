@@ -75,6 +75,36 @@ class _SSOAdmissionTransaction(AbstractAsyncContextManager["_SSOAdmissionTransac
         return ({"locked": 1},)
 
 
+class _PgBouncerSSOAdmissionTransaction(_SSOAdmissionTransaction):
+    """Transaction behind pooled Prisma, rejecting isolation changes after its preamble."""
+
+    def __init__(self, users: _SSOAdmissionUsers) -> None:
+        super().__init__(users)
+        self.statements: list[str] = []
+
+    async def execute_raw(self, query: str) -> int:
+        if query.upper().startswith("SET TRANSACTION ISOLATION LEVEL"):
+            raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+        self.statements.append(query)
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_free_sso_user_creation_succeeds_behind_pgbouncer(
+    prisma_client: PrismaClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user@localhost:5432/litellm?pgbouncer=true")
+    monkeypatch.delenv("LITELLM_PGBOUNCER_POOLED_DATABASE_URL", raising=False)
+    users: Final = _SSOAdmissionUsers(4)
+    transaction: Final = _PgBouncerSSOAdmissionTransaction(users)
+    prisma_client.db.litellm_usertable = users
+    prisma_client.db.tx.return_value = transaction
+    with free_sso_user_creation("new-user"):
+        inserted: Final = await prisma_client.insert_data(data={"user_id": "new-user"}, table_name="user")
+    assert inserted is users.rows["new-user"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("existing_count", "scope_id", "user_id", "enabled", "child_task", "refused"),

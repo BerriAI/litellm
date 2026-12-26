@@ -389,9 +389,12 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
                 where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
             )
 
+        from litellm.proxy.db.pgbouncer import prisma_database_uses_pgbouncer
+
         client: Final = require_attributes(self._connected_client(), _PrismaClientView, "tx")
         async with client.tx() as transaction:
-            await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            if not prisma_database_uses_pgbouncer("DATABASE_URL"):
+                await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             await transaction.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock(468530001)")
             existing: Final = await transaction.litellm_usertable.find_unique(where={"user_id": data["user_id"]})
             if existing is not None:

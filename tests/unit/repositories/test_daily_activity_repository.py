@@ -1,7 +1,8 @@
 import asyncio
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -614,6 +615,114 @@ async def test_empty_report_keeps_independent_query_events_when_guardrail_read_f
     assert hooks.async_service_failure_hook.await_args.kwargs["event_metadata"] == {
         "table_name": "LiteLLM_DailyGuardrailUsageUnits"
     }
+
+
+class _PgReportTransaction:
+    """Postgres transaction behind Prisma, rejecting isolation changes after its pooled-mode preamble."""
+
+    def __init__(self, *, pooled: bool) -> None:
+        self.pooled: Final = pooled
+        self.statements: list[str] = []
+        self.isolation_level: str = "read committed"
+        self.read_only: bool = False
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        has_prior_query: Final = self.pooled or bool(self.statements)
+        normalized: Final = " ".join(query.upper().split())
+        self.statements.append(query)
+        if normalized.startswith("SET TRANSACTION ISOLATION LEVEL"):
+            if has_prior_query:
+                raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+            levels: Final = normalized.removeprefix("SET TRANSACTION ISOLATION LEVEL").strip()
+            self.isolation_level = levels.split(",")[0].lower()
+            self.read_only = normalized.endswith("READ ONLY")
+        elif normalized == "SET TRANSACTION READ ONLY":
+            self.read_only = True
+        return 0
+
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
+        self.statements.append(query)
+        return ()
+
+
+class _PgReportTransactionContext(AbstractAsyncContextManager[_PgReportTransaction]):
+    def __init__(self, transaction: _PgReportTransaction) -> None:
+        self.transaction: Final = transaction
+
+    async def __aenter__(self) -> _PgReportTransaction:
+        return self.transaction
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        return None
+
+
+class _PgReportReadConnection:
+    def __init__(self, transaction: _PgReportTransaction) -> None:
+        self.transaction: Final = transaction
+
+    def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AbstractAsyncContextManager[_PgReportTransaction]:
+        return _PgReportTransactionContext(self.transaction)
+
+
+class _PgReportPrismaClient:
+    def __init__(self, transaction: _PgReportTransaction) -> None:
+        self.read_db: Final = _PgReportReadConnection(transaction)
+        self.db: Final = _FakeDatabase()
+
+
+@pytest.mark.asyncio
+async def test_report_snapshot_succeeds_when_prisma_runs_in_pgbouncer_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user@localhost:5432/litellm?pgbouncer=true")
+    monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+    monkeypatch.delenv("LITELLM_PGBOUNCER_POOLED_DATABASE_URL", raising=False)
+    transaction: Final = _PgReportTransaction(pooled=True)
+    repository: Final = DailyActivityRepository(_PgReportPrismaClient(transaction), proxy_reads=_ProxyReads())
+    hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks)):
+        snapshot: Final = await repository.report_snapshot(
+            _scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False
+        )
+    assert not snapshot.groups.pages
+    assert transaction.read_only
+
+
+@pytest.mark.asyncio
+async def test_report_snapshot_uses_pooled_statement_for_a_pgbouncer_read_replica(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user@localhost:5432/litellm")
+    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", "postgresql://user@localhost:5432/litellm?pgbouncer=true")
+    monkeypatch.delenv("LITELLM_PGBOUNCER_POOLED_DATABASE_URL", raising=False)
+    transaction: Final = _PgReportTransaction(pooled=True)
+    repository: Final = DailyActivityRepository(_PgReportPrismaClient(transaction), proxy_reads=_ProxyReads())
+    hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks)):
+        snapshot: Final = await repository.report_snapshot(
+            _scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False
+        )
+    assert not snapshot.groups.pages
+    assert transaction.read_only
+
+
+@pytest.mark.asyncio
+async def test_report_snapshot_keeps_repeatable_read_without_pgbouncer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user@localhost:5432/litellm")
+    monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+    monkeypatch.delenv("LITELLM_PGBOUNCER_POOLED_DATABASE_URL", raising=False)
+    transaction: Final = _PgReportTransaction(pooled=False)
+    repository: Final = DailyActivityRepository(_PgReportPrismaClient(transaction), proxy_reads=_ProxyReads())
+    hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks)):
+        snapshot: Final = await repository.report_snapshot(
+            _scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False
+        )
+    assert not snapshot.groups.pages
+    assert transaction.read_only
+    assert transaction.isolation_level == "repeatable read"
 
 
 @pytest.mark.asyncio

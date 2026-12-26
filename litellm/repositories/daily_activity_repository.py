@@ -296,6 +296,17 @@ class _CursorRow:
 
 _CURSOR_ROWS: Final = TypeAdapter(tuple[_CursorRow, ...])
 _REPORT_PAGE_SIZE: Final = 256
+_REPORT_TRANSACTION_SNAPSHOT: Final = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+_REPORT_TRANSACTION_READ_ONLY: Final = "SET TRANSACTION READ ONLY"
+
+
+def _report_transaction_statement() -> str:
+    from litellm.proxy.db.pgbouncer import prisma_database_uses_pgbouncer
+
+    pooled: Final = prisma_database_uses_pgbouncer("DATABASE_URL", "DATABASE_URL_READ_REPLICA")
+    return _REPORT_TRANSACTION_READ_ONLY if pooled else _REPORT_TRANSACTION_SNAPSHOT
+
+
 _ReportRow = TypeVar("_ReportRow")
 
 
@@ -419,7 +430,7 @@ class DailyActivityRepository:
             timeout=timedelta(minutes=5),
         ) as transaction:
             async with db_span("daily_activity_transaction", None):
-                await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                await transaction.execute_raw(_report_transaction_statement())
             groups: Final = await _pack_rollups(
                 transaction, build_aggregated_sql(scope, api_key_limit=api_key_limit), _GROUPING_ADAPTER
             )
