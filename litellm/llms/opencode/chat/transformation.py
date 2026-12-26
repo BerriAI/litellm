@@ -336,7 +336,7 @@ class OpenCodeMessagesChatConfig(_OpenCodeReportedCostMixin, AnthropicConfig):
             list(messages),
             {**defaults, **optional_params},
             dict(litellm_params),
-            dict(headers),
+            headers if isinstance(headers, dict) else dict(headers),
         )
         return TypeAdapter(dict[str, object]).validate_python(raw)
 

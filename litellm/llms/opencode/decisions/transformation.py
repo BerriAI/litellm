@@ -26,7 +26,7 @@ _OPENCODE_FAMILY_PATH: Final = re.compile(
 
 class _OpenCodeHop(BaseDecisionsConfig):
     llm_provider: ClassVar[str] = OPENCODE_PROVIDER
-    family: ClassVar[str]
+    family: ClassVar[str] = "openai"
     api_key_env = ("OPENCODE_API_KEY",)
     api_base_env = ("OPENCODE_API_BASE",)
 
@@ -110,7 +110,6 @@ class OpenCodeGoSystemOneConfig(_OpenCodeGoHop, OpenCodeSystemOneConfig):
 
 
 class OpenCodeDecisionsConfig(_OpenCodeHop, OpenAIDecisionsConfig):
-    family: ClassVar[str] = "openai"
     path = "/v1/decisions"
 
     def systemone_config(self) -> BaseDecisionsConfig:

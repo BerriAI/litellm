@@ -1417,3 +1417,49 @@ def test_chat_verbosity_reaches_a_responses_format_model(opencode_catalog: None,
             extra_headers={"x-opencode-session": "conversation-1"},
         )
     assert json.loads(route.calls.last.request.content)["text"]["verbosity"] == "low"
+
+
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+def test_chat_structured_output_sends_the_beta_header_its_request_body_needs(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, f"{provider}/claude-sonnet-4-5", litellm.model_cost[f"{provider}/fixture-messages"]
+    )
+    with respx.mock(using="httpx", assert_all_mocked=False) as transport:
+        route: Final = transport.post(host="opencode.ai").mock(
+            return_value=httpx.Response(200, json=upstream_reply("messages", "claude-sonnet-4-5"))
+        )
+        litellm.completion(
+            model=f"{provider}/claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "ping"}],
+            api_key="console-key",
+            extra_headers={"x-opencode-session": "conversation-1"},
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "reply",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        )
+    sent: Final = route.calls.last.request
+    assert "output_format" in json.loads(sent.content)
+    assert "structured-outputs" in sent.headers["anthropic-beta"]
+
+
+def test_proxy_forwards_client_anthropic_headers_to_opencode_native_messages_only() -> None:
+    data: Final[dict[str, object]] = {}  # mutable-ok: pre-call helper writes its scoped headers into data
+    add_provider_specific_headers_to_request(data=data, headers={"anthropic-beta": "client-beta-1"})
+    scoped: Final = data["provider_specific_header"]
+    for provider in (LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value):
+        assert ProviderSpecificHeaderUtils.get_provider_specific_headers(
+            scoped, provider, native_anthropic_messages=True
+        ) == {"anthropic-beta": "client-beta-1"}
+        assert ProviderSpecificHeaderUtils.get_provider_specific_headers(scoped, provider) == {}
