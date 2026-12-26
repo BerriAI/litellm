@@ -398,6 +398,128 @@ def test_anthropic_description_uses_team_eligible_deployment(client: TestClient,
     assert (row["id"], row.get("description")) == ("shared", "A shared description")
 
 
+SONNET_EU: Final = "Claude Sonnet 5.6 – EU"
+
+
+def _anthropic_named_router(monkeypatch: pytest.MonkeyPatch, aliases: Mapping[str, str] | None = None) -> Router:
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": SONNET_EU,
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "model_info": {"anthropic_model_name": "claude-sonnet-5-6-eu", "display_name": "Sonnet 5.6 (EU)"},
+            },
+            {
+                "model_name": "Fast EU",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-test"},
+                "model_info": {"anthropic_model_name": "fast-eu"},
+            },
+            {"model_name": "gpt-plain", "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"}},
+        ],
+        model_group_alias=aliases,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    return router
+
+
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
+def test_only_the_anthropic_shape_lists_groups_under_their_anthropic_model_name(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
+) -> None:
+    _anthropic_named_router(monkeypatch)
+    with auth_as():
+        openai_shape = client.get("/v1/models", params=params)
+        anthropic_shape = client.get("/v1/models", params=params, headers={"anthropic-version": "2023-06-01"})
+
+    assert sorted(row["id"] for row in openai_shape.json()["data"]) == sorted(["Fast EU", SONNET_EU, "gpt-plain"])
+    rows = {row["id"]: (row["display_name"], row.get("source_model")) for row in anthropic_shape.json()["data"]}
+    assert rows == {
+        "claude-sonnet-5-6-eu": ("Sonnet 5.6 (EU)", SONNET_EU),
+        "fast-eu": ("Fast EU", "Fast EU"),
+        "gpt-plain": ("gpt-plain", None),
+    }
+
+
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
+def test_claude_code_lists_anthropic_model_names_in_its_own_view(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
+) -> None:
+    _anthropic_named_router(monkeypatch)
+    with auth_as():
+        response = client.get(
+            "/v1/models",
+            params=params,
+            headers={"anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.358 (external, cli)"},
+        )
+
+    rows = {row["id"]: row["source_model"] for row in response.json()["data"]}
+    assert rows == {
+        "claude-sonnet-5-6-eu": SONNET_EU,
+        "claude-router-" + "fast-eu".encode().hex(): "Fast EU",
+        "claude-router-" + "gpt-plain".encode().hex(): "gpt-plain",
+    }
+
+
+@pytest.mark.parametrize("team_model", ["team-sonnet", "model_name_team-1_sonnet"], ids=["public", "internal"])
+def test_a_team_key_lists_its_team_model_under_its_anthropic_model_name(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, team_model: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-1_sonnet",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "team-sonnet",
+                    "anthropic_model_name": "claude-team-sonnet",
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    with auth_as(team_id="team-1", team_models=[team_model]):
+        openai_shape = client.get("/v1/models")
+        anthropic_shape = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+
+    assert [row["id"] for row in openai_shape.json()["data"]] == ["team-sonnet"]
+    assert [(row["id"], row["display_name"]) for row in anthropic_shape.json()["data"]] == [
+        ("claude-team-sonnet", "team-sonnet")
+    ]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"anthropic-version": "2023-06-01"},
+        {"anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.358 (external, cli)"},
+    ],
+    ids=["anthropic", "claude-code"],
+)
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
+def test_a_visible_alias_named_like_an_anthropic_model_name_gives_way_to_the_named_model(
+    client: TestClient,
+    auth_as: _AuthAs,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: Mapping[str, str],
+    params: Mapping[str, str],
+) -> None:
+    _anthropic_named_router(monkeypatch, aliases={"claude-sonnet-5-6-eu": SONNET_EU})
+    with auth_as():
+        openai_shape = client.get("/v1/models", params=params)
+        anthropic_shape = client.get("/v1/models", params=params, headers=headers)
+
+    assert {SONNET_EU, "claude-sonnet-5-6-eu"} <= {row["id"] for row in openai_shape.json()["data"]}
+    rows = [row for row in anthropic_shape.json()["data"] if row["id"] == "claude-sonnet-5-6-eu"]
+    assert [(row["display_name"], row["source_model"]) for row in rows] == [("Sonnet 5.6 (EU)", SONNET_EU)]
+
+
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
 def test_get_models_invalid_scope_returns_400(client, auth_as, patched_models, path):
     """Pins: ``GET /v1/models``, ``GET /models`` (error path: invalid scope)."""

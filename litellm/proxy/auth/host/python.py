@@ -95,6 +95,7 @@ from litellm.proxy.auth.resolvers.store import IdentityStore
 from litellm.proxy.auth.team_grants import team_grants, team_model_aliases
 from litellm.proxy.auth.user_api_key_auth import (
     arm_routing_cooldowns,
+    claude_listed_model,
     identity_cache_keys,
     normalize_model_for_auth,
     prefetch_referenced_auth_objects,
@@ -669,9 +670,13 @@ class PythonAuthHost:
         )
 
     async def team_model_access(self, team: LiteLLM_TeamTable, model: str) -> bool:
+        aliases: Final = team_model_aliases(team)
         try:
             await can_team_access_model(
-                model=model, team_object=team, llm_router=self.llm_router, team_model_aliases=team_model_aliases(team)
+                model=claude_listed_model(model, self.route, self.llm_router, team.team_id, (aliases,)),
+                team_object=team,
+                llm_router=self.llm_router,
+                team_model_aliases=aliases,
             )
         except ProxyException:
             return False

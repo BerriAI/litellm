@@ -10867,7 +10867,18 @@ def test_jwt_builder_returns_every_team_grant_the_key_path_gets(is_proxy_admin):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "route", ["/v1/messages", "/messages", "/v1/chat/completions", "/chat/completions", "/v1/responses", "/responses"]
+    "route",
+    [
+        "/v1/messages",
+        "/messages",
+        "/v1/chat/completions",
+        "/chat/completions",
+        "/v1/responses",
+        "/responses",
+        "/v1/messages/count_tokens",
+        "/claude_code_gateway/v1/messages",
+        "/claude_code_gateway/v1/messages/count_tokens",
+    ],
 )
 async def test_claude_view_normalizes_before_model_access(monkeypatch, route):
     from starlette.requests import Request
@@ -10932,6 +10943,105 @@ async def test_claude_view_never_reinterprets_explicit_names(monkeypatch, layer)
     assert data["model"] == ("foo" if layer == "unclaimed" else encoded)
     await _normalize_claude_model(data, token, request, "/v1/messages")
     assert data["model"] == ("foo" if layer == "unclaimed" else encoded)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/v1/messages",
+        "/messages",
+        "/v1/chat/completions",
+        "/chat/completions",
+        "/v1/responses",
+        "/responses",
+        "/v1/messages/count_tokens",
+        "/claude_code_gateway/v1/messages",
+        "/claude_code_gateway/v1/messages/count_tokens",
+    ],
+)
+@pytest.mark.parametrize(
+    "anthropic_name,requested",
+    [
+        ("claude-sonnet-5-6-eu", "claude-sonnet-5-6-eu"),
+        ("claude-sonnet-5-6-eu", "claude-sonnet-5-6-eu[1m]"),
+        ("sonnet-eu", "claude-router-" + "sonnet-eu".encode().hex()),
+    ],
+    ids=["as_named", "claude_code_marked", "claude_code_hex"],
+)
+async def test_anthropic_model_name_normalizes_before_model_access(monkeypatch, route, anthropic_name, requested):
+    from starlette.requests import Request
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    group = "Claude Sonnet 5.6 – EU"
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-fake"},
+                "model_info": {"anthropic_model_name": anthropic_name},
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    data = {"model": requested, "messages": [{"role": "user", "content": "hi"}]}
+    request = Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""})
+    await enforce_key_and_fallback_model_access(
+        valid_token=UserAPIKeyAuth(models=[group]),
+        request_data=data,
+        route=route,
+        request=request,
+        llm_model_list=router.registry().all(),
+        llm_router=router,
+    )
+    assert data["model"] == group
+    assert json.loads(await request.body())["model"] == group
+
+    refused = {"model": requested, "messages": [{"role": "user", "content": "hi"}]}
+    fresh = Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""})
+    with pytest.raises(ProxyException):
+        await enforce_key_and_fallback_model_access(
+            valid_token=UserAPIKeyAuth(models=["other"]),
+            request_data=refused,
+            route=route,
+            request=fresh,
+            llm_model_list=router.registry().all(),
+            llm_router=router,
+        )
+    assert refused["model"] == group
+
+
+@pytest.mark.asyncio
+async def test_a_team_anthropic_model_name_is_rewritten_only_for_that_team(monkeypatch):
+    from starlette.requests import Request
+    from litellm.proxy.auth.user_api_key_auth import _normalize_claude_model
+
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_sonnet",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-fake"},
+                "model_info": {
+                    "team_id": "team-a",
+                    "team_public_model_name": "team-sonnet",
+                    "anthropic_model_name": "claude-team-sonnet",
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+
+    async def requested_by(team_id):
+        data = {"model": "claude-team-sonnet"}
+        scope = {"type": "http", "method": "POST", "path": "/v1/messages", "headers": [], "query_string": b""}
+        await _normalize_claude_model(data, UserAPIKeyAuth(team_id=team_id), Request(scope), "/v1/messages")
+        return data["model"]
+
+    assert [await requested_by(team_id) for team_id in ("team-a", "team-b", None)] == [
+        "team-sonnet",
+        "claude-team-sonnet",
+        "claude-team-sonnet",
+    ]
 
 
 def _alias_router() -> litellm.Router:
