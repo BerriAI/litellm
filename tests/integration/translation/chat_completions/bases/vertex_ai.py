@@ -1653,3 +1653,214 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
         "vertex_ai_citation_metadata": [],
     },
 )
+
+CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0: Final = (
+    "CAQSmwcKEggkEAIYAjgBQgh0aGlua2luZxIM4DyTReNLRM38p7egGgxvlFVpb2IHZC6nI8QiMKKMXR0L0iNIGZ2IJ6EJJNFgBzxZ"
+    "eJ/Y92ExE93BsAqCrKeJqUWgJhHA8fan7DND1Cq2BqNAjD4NxP6FmSioIFovl/zwgdKB2VCTFlz+ChbwRKkIKYcgxLxs5JIY6ERw"
+    "yzCQlXQ2dw/tTogzAMGJ2uXvdzKrEQ+AZd6x+t6MP36wiyInWnVyp4+X30wpjwFdsLRnaOoJhzGC4NjVhPSBPO3jZrSmRqpGT+yb"
+    "20Z8+mGtetct3q5k12s9s2xuv0KItZXZEZSzzsfXMCmgyazidDhRqbM+I050u+lfzsmgJUngHa4rJE2NJEuL96AJ7S9LbUM/lqRk"
+    "CT3CFxXHhXoZ2mXnRUlUnXLiNrCgQeCJqk85qU1sFTLKjvnFVWeAbptVfdbfFokwM7F+Kk0LAg5YIDe58t4FGdW/5FoNIIm6co5x"
+    "uJExatQJxp2AB7OGeC51WNCczfD+KmeFL2TaTZij8qKzRwlDG8tkgUUiIPeAPmE9BQlMi1WYbjI1PgXHsSWLCEzLNXtgvToBMPsF"
+    "LwrhLgCVj73my8G1G7FpSxdGzGIaQ9DzS2YNMbNMWpJrc8NxVdvmjfUxvLjBZDDvxoWbRaoIjOHX9AWrq31Yuge62JyrQkKeksIL"
+    "8y95CoG/pD0lgLietcucO8WyEGmXTuYAjf2mhm5a0xFYZp5lEz8q9bwsI1uEIK+xD40r4Hb+PokEq93op62SqS9uzgxmliW1P2sB"
+    "Cm5w66xyya10gHPL85SVrDO7YRDQ7ZOaDkFcprqBV4860ewA5Gm936gLkSPoVqm2CffNaffA2t/NCChjsDylA20T+upqeG0VpuCK"
+    "KyH/b0mA9il7V2cK012lv26xZF7kA7Whf/R/5x7QRxnbqpjxyUoEH394MIl0OKAzzv+gDGmQADo7rKuzHy1OiKWAl5YTZ2Kc3fpU"
+    "lfnJnrqe/HVZih0YI3ycYxrTD1AjWEYDqr2LXMgNUy65WPyM6kTW07IxGsd9+3PZW5O4AWdImbjZBQzFW1aSEWt7RmKYOgYDfQ6u"
+    "91s1DWN7kgO3Crfv0W2OlRMXtvno5c/F+mqIrYFIGikTHIB9vBcbbfxC7MoAa7MjRD+sOLBtxPlGW5iFZEQVcOxSKXgJAefN0GjJ"
+    "aeBybAfoHjT6tYZsKGUNaRjhRgCbcWJsI+eAmBgB"
+)
+
+CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1: Final = (
+    "CAQSnwYKEwgkEAIYAjgBQgluYXJyYXRpb24SDMxRDNFC8m/EJ49IQRoMlYMfRZ10aRIDkfo1IjCtzp1v8uEQIccPPlzLA0rlkgX1"
+    "WYi/n5ZZpUw5ynn+A/AkMO+t0sCNUG2QSdqt0MMquQU53niFTj5wYhZD7cYueWac2DVRPif4Iu55TQ+8rB/MMaho1hz5VeBCgB8f"
+    "3I42JRW9FV92uWojGbo0sfsd6oUmhjr/iEvf93Rau/sR5lZzIYyNBiZLjssdgWoQnPL8stCiKELWhPMLU0HWhNDzaNwwvS+tnA9m"
+    "vSVCk7rBRGIo71lXkEnF7cw+Ux6THauf0mBox/59p8VgM4jZm7nEXIzy7dO1gRKOIb2ptPGI/kTHN2y1bqFkk/8A7HaJHCjpHDZV"
+    "+JfjmTlVejIgJqp/1aXg7VNBLeWeqzQKJN2eKd3zpM/3qiEfeuJwRFiRDBzid6yznT+HcJDOUs4dGBt7AEURF+m6tvfflg0jGJbc"
+    "cIylsWUr/5GKRIHBC4Np0F/aBBMdEepM05/HVdyy+6WyiqaxwzffpjtUZ8y4xUPr5JzTxe+cPcFXidI+j/Uz4lKJdBIFnTY7d2VB"
+    "JdgQUn0oZ3Vq99OLmjriN1j7ilrOnaKh2z8b7aSjn0zlGX7dAH0HehD6BMpx5+wY5nLEhcsKrAuGHMih9lURfac1/eoRb8kEI8SH"
+    "QaSyk3dVxWZUEmAxX8zulnYIJtBzfMfj4zOvCKhmeEN0Yv/EQCZJPQ9N/krAK/ojn7c0RnmsoyAt0yfhEicGmflTbWmhAyyupfJn"
+    "fq2qX+VdzhLLupjDryEpT0UIZdANStlIn1De6CwT6XAuex4P4IcGVGRosCxGRI9YiHzH6jFhT76T6L6fZPAORZem9XuZFD3vu7j7"
+    "TamqGdXXni1zu9KE8fjXXq6AGe7Td9d3MCOZ0jahppbgiCfECYaQBuxW5zarDDeVQuqND5C8uabptZm70ChJzkz/8Qz8tgWChO3j"
+    "dPN9q+hRjsze0+M33wvGzUZL1eLRJeTX48povU0Q1lBLEKrTUfRQ0wdwuas3/tGKy4K2PuGIGAE="
+)
+
+CLAUDE_FABLE_5_2_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/chat/completions",
+    litellm_request={**CHAT_COMPLETIONS_REQUEST, "model": "vertex_ai/claude-fable-5-2@default"},
+    expected_provider_endpoint="/v1/projects/synthetic-vertex-project/locations/global/publishers/anthropic/models/claude-fable-5-2@default:rawPredict",
+    expected_provider_headers={
+        "authorization": "Bearer scripted-token",
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        "x-api-key": "scripted-token",
+    },
+    expected_provider_request=VERTEX_AI_ANTHROPIC_MESSAGES_REQUEST,
+    mock_provider_response={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-fable-5-2",
+            "id": "msg_vrtx_011CiJr8ozjZJbJGTLAxH91X",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'll read the validation file first, shop/validation.py, focusing on "
+                    "lines 1 through 60 so I get the imports and the whole function that "
+                    "starts at line 18.\n"
+                    "\n",
+                    "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "I'm opening shop/validation.py to check the imports and helpers that "
+                    "affect how validate_quantity handles zero, negative and non-integer "
+                    "values.\n"
+                    "\n",
+                    "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_0138maT6SpSJ7RgM8PUyif99",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 876,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 876, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 311,
+                "output_tokens_details": {"thinking_tokens": 132},
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **CHAT_COMPLETIONS_RESPONSE,
+        **{
+            "model": "vertex_ai/claude-fable-5-2@default",
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 2,
+                                "function": {
+                                    "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 60}',
+                                    "name": "read_file",
+                                },
+                                "id": "toolu_vrtx_0138maT6SpSJ7RgM8PUyif99",
+                                "type": "function",
+                            }
+                        ],
+                        "reasoning_content": "I'll read the validation file first, "
+                        "shop/validation.py, focusing on lines 1 through 60 "
+                        "so I get the imports and the whole function that "
+                        "starts at line 18.\n"
+                        "\n"
+                        "I'm opening shop/validation.py to check the "
+                        "imports and helpers that affect how "
+                        "validate_quantity handles zero, negative and "
+                        "non-integer values.\n"
+                        "\n",
+                        "thinking_blocks": [
+                            {
+                                "type": "thinking",
+                                "thinking": "I'll read the validation file first, "
+                                "shop/validation.py, focusing on lines "
+                                "1 through 60 so I get the imports and "
+                                "the whole function that starts at line "
+                                "18.\n"
+                                "\n",
+                                "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0,
+                            },
+                            {
+                                "type": "thinking",
+                                "thinking": "I'm opening shop/validation.py to "
+                                "check the imports and helpers that "
+                                "affect how validate_quantity handles "
+                                "zero, negative and non-integer "
+                                "values.\n"
+                                "\n",
+                                "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1,
+                            },
+                        ],
+                        "provider_specific_fields": {
+                            "citations": None,
+                            "thinking_blocks": [
+                                {
+                                    "type": "thinking",
+                                    "thinking": "I'll read "
+                                    "the "
+                                    "validation "
+                                    "file "
+                                    "first, "
+                                    "shop/validation.py, "
+                                    "focusing "
+                                    "on lines "
+                                    "1 through "
+                                    "60 so I "
+                                    "get the "
+                                    "imports "
+                                    "and the "
+                                    "whole "
+                                    "function "
+                                    "that "
+                                    "starts at "
+                                    "line 18.\n"
+                                    "\n",
+                                    "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0,
+                                },
+                                {
+                                    "type": "thinking",
+                                    "thinking": "I'm "
+                                    "opening "
+                                    "shop/validation.py "
+                                    "to check "
+                                    "the "
+                                    "imports "
+                                    "and "
+                                    "helpers "
+                                    "that "
+                                    "affect "
+                                    "how "
+                                    "validate_quantity "
+                                    "handles "
+                                    "zero, "
+                                    "negative "
+                                    "and "
+                                    "non-integer "
+                                    "values.\n"
+                                    "\n",
+                                    "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1,
+                                },
+                            ],
+                        },
+                        "content": None,
+                    },
+                }
+            ],
+            "usage": {
+                "completion_tokens": 311,
+                "prompt_tokens": 880,
+                "total_tokens": 1191,
+                "completion_tokens_details": {"reasoning_tokens": 132, "text_tokens": 179},
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "text_tokens": 4,
+                    "cache_write_tokens": 876,
+                    "cache_creation_tokens": 876,
+                    "cache_creation_token_details": {"ephemeral_5m_input_tokens": 876, "ephemeral_1h_input_tokens": 0},
+                },
+                "cache_creation_input_tokens": 876,
+                "cache_read_input_tokens": 0,
+                "speed": "standard",
+            },
+        },
+    },
+)
