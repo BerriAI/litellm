@@ -2396,28 +2396,90 @@ async def test_count_keeps_a_hosted_mcp_tool_for_a_deployment_whose_inference_fo
     assert _JSON_BODY.validate_json(bedrock.requests[0].content)["tools"] == inference_tools == [_HOSTED_MCP_TOOL]
 
 
+_SERVED_GATEWAY_PATH: Final = "https://litellm.example.com/mcp/deepwiki"
+
+
+async def _serves_deepwiki(tools: object) -> tuple[bool, ...]:
+    return tuple(
+        isinstance(tool, Mapping) and tool.get("server_url") == _SERVED_GATEWAY_PATH
+        for tool in (tools if isinstance(tools, (list, tuple)) else ())
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "server_url",
-    ("litellm_proxy/mcp/deepwiki", "litellm_proxy", "https://litellm.example.com/mcp/deepwiki"),
-    ids=("gateway_server", "whole_gateway", "gateway_server_path"),
+    ("deployment_model", "model_to_use"),
+    (
+        ("bedrock/converse/us.amazon.nova-2-lite-v1:0", "us.amazon.nova-2-lite-v1:0"),
+        ("bedrock/converse/us.anthropic.claude-sonnet-4-6", "us.anthropic.claude-sonnet-4-6"),
+    ),
+    ids=("nova_converse", "claude_converse"),
 )
-async def test_count_under_drop_params_never_counts_a_gateway_mcp_tool_as_dropped(server_url: str) -> None:
+@pytest.mark.parametrize(
+    "server_url",
+    ("litellm_proxy/mcp/deepwiki", "litellm_proxy", _SERVED_GATEWAY_PATH),
+    ids=("gateway_server", "whole_gateway", "served_gateway_path"),
+)
+@pytest.mark.parametrize("drop_params", (True, False), ids=("drop_params", "no_drop_params"))
+async def test_count_refuses_a_gateway_mcp_tool_before_calling_bedrock(
+    deployment_model: str, model_to_use: str, server_url: str, drop_params: bool
+) -> None:
     credentials: Final = DEPLOYMENT["litellm_params"]
-    deployment_model: Final = "bedrock/converse/us.anthropic.claude-sonnet-4-6"
     bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 583}), mantle=(200, {"input_tokens": 583}))
+    counter: Final = (
+        BedrockTokenCounter(
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)), gateway_routes=_serves_deepwiki
+        )
+        if server_url == _SERVED_GATEWAY_PATH
+        else _counter(bedrock)
+    )
+
+    result: Final = await counter.count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**credentials, "model": deployment_model, "drop_params": drop_params}},
+        request_model=model_to_use,
+        tools=[{**_HOSTED_MCP_TOOL, "server_url": server_url}, _WEATHER_TOOL],
+        messages_format="openai",
+        chat_params={"drop_params": True} if drop_params else {},
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
+    assert "`deepwiki`" in (result.error_message or "")
+    assert bedrock.posted_hosts() == ()
+
+
+@pytest.mark.asyncio
+async def test_count_under_drop_params_drops_a_hosted_mcp_tool_whose_path_no_gateway_server_serves() -> None:
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    deployment_model: Final = "bedrock/converse/us.amazon.nova-2-lite-v1:0"
+    tools: Final = [{**_HOSTED_MCP_TOOL, "server_url": "https://api.example.com/v1/mcp/sse"}, _WEATHER_TOOL]
+    inference: Final = _Bedrock(runtime=(200, _CONVERSE_REPLY), mantle=(200, _CONVERSE_REPLY))
+    await litellm.acompletion(
+        model=deployment_model,
+        messages=MESSAGES,
+        tools=tools,
+        max_tokens=8,
+        drop_params=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(inference)),
+        **credentials,
+    )
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 31}), mantle=(200, {"input_tokens": 31}))
 
     result: Final = await _counter(bedrock).count_tokens(
-        model_to_use="us.anthropic.claude-sonnet-4-6",
+        model_to_use="us.amazon.nova-2-lite-v1:0",
         messages=MESSAGES,
         contents=None,
         deployment={"litellm_params": {**credentials, "model": deployment_model, "drop_params": True}},
-        request_model="us.anthropic.claude-sonnet-4-6",
-        tools=[{**_HOSTED_MCP_TOOL, "server_url": server_url}, _WEATHER_TOOL],
+        request_model="us.amazon.nova-2-lite-v1:0",
+        tools=tools,
         messages_format="openai",
         chat_params={"drop_params": True},
     )
 
     assert result is not None
-    assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
-    assert bedrock.posted_hosts() == ()
+    assert (result.error, result.total_tokens) == (False, 31)
+    inference_tool_names: Final = _sent_tool_names(_JSON_BODY.validate_json(inference.requests[0].content))
+    assert _sent_tool_names(_counted_body(bedrock.requests[0])) == inference_tool_names == ("get_weather",)

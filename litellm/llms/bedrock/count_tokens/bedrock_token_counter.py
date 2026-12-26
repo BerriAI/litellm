@@ -2,7 +2,7 @@
 Bedrock Token Counter implementation using the CountTokens API.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
@@ -44,7 +44,7 @@ from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountT
 from litellm.llms.bedrock.count_tokens.transformation import invoke_context_management
 from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment, is_mantle_claude_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
+from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway, names_gateway_explicitly
 from litellm.types.utils import (
     CountContextManagement,
     LiteLLMPydanticObjectBase,
@@ -166,6 +166,32 @@ def _tool_params_inference_sends(
     )
 
 
+async def mcp_gateway_routes(tools: Sequence[Mapping[str, object]]) -> tuple[bool, ...]:
+    if not may_name_litellm_mcp_gateway(tools):
+        return tuple(False for _ in tools)
+    try:
+        from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+    except ImportError:
+        return tuple(map(names_gateway_explicitly, tools))
+    return await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(tools)
+
+
+def _mcp_gateway_count_refusal(
+    tools: Sequence[Mapping[str, object]], routes: Sequence[bool]
+) -> ChatCountTranslationError | None:
+    servers: Final = tuple(
+        f"`{tool.get('server_label') or 'unlabeled'}`" for tool, routed in zip(tools, routes) if routed
+    )
+    if not servers:
+        return None
+    return ChatCountTranslationError(
+        message=(
+            f"LiteLLM cannot count a request that sends the MCP gateway tool {', '.join(servers)} yet, since "
+            "counting does not turn a gateway server into the tools inference sends."
+        )
+    )
+
+
 def _has_role(message: Mapping[str, object]) -> bool:
     return isinstance(message.get("role"), str)
 
@@ -263,10 +289,12 @@ class BedrockTokenCounter(BaseTokenCounter):
         runtime_handler: BedrockCountTokensHandler | None = None,
         mantle_handler: BedrockMantleCountTokensHandler | None = None,
         client: AsyncHTTPHandler | None = None,
+        gateway_routes: Callable[[Sequence[Mapping[str, object]]], Awaitable[tuple[bool, ...]]] = mcp_gateway_routes,
     ) -> None:
         self._runtime_handler: Final = runtime_handler or BedrockCountTokensHandler()
         self._mantle_handler: Final = mantle_handler or BedrockMantleCountTokensHandler()
         self._client: Final = client
+        self._gateway_routes: Final = gateway_routes
 
     def should_use_token_counting_api(
         self,
@@ -332,9 +360,16 @@ class BedrockTokenCounter(BaseTokenCounter):
         counted_model: Final = model_to_use.removeprefix("bedrock_mantle/")
         resolved_model: Final = get_bedrock_base_model(counted_model)
         primary_tokenizer: Final = MANTLE_TOKENIZER_TYPE if use_mantle else RUNTIME_TOKENIZER_TYPE
+        gateway_refusal: Final = (
+            _mcp_gateway_count_refusal(tools, await self._gateway_routes(tools))
+            if messages_format == "openai" and tools
+            else None
+        )
+        if gateway_refusal is not None:
+            return gateway_refusal.response(request_model, model_to_use, primary_tokenizer)
         sent: Final = (
             _tool_params_inference_sends(tools, chat_params, litellm_params, counted_model)
-            if messages_format == "openai" and not may_name_litellm_mcp_gateway(tools)
+            if messages_format == "openai"
             else _InferenceToolParams(tools=tools, chat_params=chat_params)
         )
         if isinstance(sent, ChatCountTranslationError):
