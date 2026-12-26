@@ -127,6 +127,25 @@ def _openai_model(supports_tool_search: bool) -> str:
     )
 
 
+@pytest.mark.parametrize("status", ["completed", "incomplete", "failed"])
+@pytest.mark.parametrize("prefix", ["data: ", "data:", ""])
+def test_terminal_response_preserves_usage_with_or_without_sse_prefix(status: str, prefix: str) -> None:
+    response: Final = {
+        "id": "resp_example",
+        "created_at": 1,
+        "status": status,
+        "output": [],
+        "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
+    }
+    event: Final = json.dumps({"type": f"response.{status}", "response": response})
+
+    parsed: Final = OpenAIResponsesAPIConfig.parse_terminal_response_from_stream_chunks(
+        [f"event: response.{status}", prefix + event, "data: [DONE]"]
+    )
+
+    assert parsed == ResponsesAPIResponse.model_validate(response)
+
+
 class TestOpenAIResponsesAPIConfig:
     def setup_method(self):
         self.config = OpenAIResponsesAPIConfig()

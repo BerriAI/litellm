@@ -1267,7 +1267,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         for chunk_str in reversed(all_chunks):
             for event_model in (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent):
                 try:
-                    return event_model.model_validate_json(chunk_str.removeprefix("data: "))
+                    return event_model.model_validate_json(chunk_str.removeprefix("data:"))
                 except ValueError:
                     continue
         return None
