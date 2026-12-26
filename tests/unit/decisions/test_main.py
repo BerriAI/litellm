@@ -807,7 +807,6 @@ async def test_per_call_prices_set_the_cost_of_a_litellm_proxy_systemone_call(re
     assert response._hidden_params["response_cost"] == pytest.approx(_CALLER_PRICED_COST)
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "prices",
@@ -843,9 +842,13 @@ async def test_a_litellm_proxy_decisions_call_bills_its_per_call_prices_like_the
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("price", ["abc", "", [0.0001]], ids=["text", "empty", "list"])
+@pytest.mark.parametrize(
+    "price",
+    ["abc", "", [0.0001], True, -0.0001, float("inf"), float("nan"), "nan"],
+    ids=["text", "empty", "list", "bool", "negative", "infinite", "nan", "nan-text"],
+)
 @pytest.mark.parametrize("route", ["decisions", "systemone"])
-async def test_a_per_call_price_that_is_not_a_number_is_a_bad_request_sent_nowhere(
+async def test_a_per_call_price_that_is_not_a_billable_number_is_a_bad_request_sent_nowhere(
     respx_mock: respx.MockRouter, price: object, route: str
 ) -> None:
     upstream: Final = respx_mock.post(f"https://proxy.example/v1/{route}").respond(json=_UNCACHED_PREDICATE_RESPONSE)
@@ -866,6 +869,23 @@ async def test_a_per_call_price_that_is_not_a_number_is_a_bad_request_sent_nowhe
         )
 
     assert not upstream.called
+
+
+@pytest.mark.asyncio
+async def test_a_priced_call_to_a_litellm_proxy_name_the_cost_map_lacks_prints_nothing(
+    respx_mock: respx.MockRouter, capsys: pytest.CaptureFixture[str]
+) -> None:
+    respx_mock.post("https://proxy.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
+
+    await litellm.adecisions(
+        model="litellm_proxy/team-classifier",
+        **_PROXY_COST_REQUEST,
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        **_CALLER_PRICES,
+    )
+
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.asyncio
@@ -908,6 +928,7 @@ async def test_a_litellm_proxy_call_whose_malformed_price_drop_params_dropped_bi
     assert response._hidden_params["response_cost"] == pytest.approx(0.00042)
     assert recorder.standard_logging_object is not None
     assert recorder.standard_logging_object["response_cost"] == pytest.approx(0.00042)
+
 
 @pytest.mark.asyncio
 async def test_a_decisions_call_whose_metadata_has_a_key_that_is_not_text_is_answered(
@@ -954,6 +975,7 @@ async def test_a_request_input_price_on_a_priced_router_deployment_keeps_the_dec
 
     assert response._hidden_params["response_cost"] == pytest.approx(_INPUT_TOKENS * 0.0001 + _OUTPUT_TOKENS * 0.25)
 
+
 @pytest.mark.asyncio
 async def test_a_per_call_input_price_bills_every_input_token_past_the_long_context_threshold(
     respx_mock: respx.MockRouter,
@@ -981,6 +1003,7 @@ async def test_a_per_call_input_price_bills_every_input_token_past_the_long_cont
     assert response._hidden_params["response_cost"] == pytest.approx(
         long_input_tokens * 0.0001 + _OUTPUT_TOKENS * 0.0004
     )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

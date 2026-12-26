@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1180,23 +1181,43 @@ def prepare_call(
 
 
 def _with_valid_prices(kwargs: Mapping[str, object], model: str, provider: str) -> Mapping[str, object]:
-    prices: Final = {
-        field: kwargs[field] for field in CustomPricingLiteLLMParams.model_fields if kwargs.get(field) is not None
-    }
+    invalid: Final = _price_problems(
+        {field: kwargs[field] for field in CustomPricingLiteLLMParams.model_fields if kwargs.get(field) is not None}
+    )
+    if not invalid:
+        return kwargs
+    if _drops_params(kwargs):
+        return {key: value for key, value in kwargs.items() if key not in invalid}
+    raise litellm.BadRequestError(
+        message="; ".join(f"{field}: {problem}" for field, problem in invalid.items()),
+        model=model,
+        llm_provider=provider,
+        body={"param": ", ".join(sorted(invalid))},
+    )
+
+
+def _price_problems(prices: Mapping[str, object]) -> Mapping[str, str]:
     try:
         validate_litellm_params_strictly(GenericLiteLLMParams, prices)
     except ValidationError as error:
-        invalid: Final = tuple(detail for detail in error.errors() if detail["loc"])
-        invalid_keys: Final = frozenset(str(detail["loc"][0]) for detail in invalid)
-        if _drops_params(kwargs):
-            return {key: value for key, value in kwargs.items() if key not in invalid_keys}
-        raise litellm.BadRequestError(
-            message="; ".join(f"{detail['loc'][0]}: {detail['msg']}" for detail in invalid),
-            model=model,
-            llm_provider=provider,
-            body={"param": ", ".join(sorted(invalid_keys))},
-        ) from error
-    return kwargs
+        return {str(detail["loc"][0]): detail["msg"] for detail in error.errors() if detail["loc"]}
+    return {field: _UNBILLABLE_PRICE for field, value in prices.items() if _is_unbillable(value)}
+
+
+_UNBILLABLE_PRICE: Final = "Input should be a finite number of 0 or more"
+_RATE: Final = TypeAdapter(float)
+
+
+def _is_unbillable(price: object) -> bool:
+    if isinstance(price, bool):
+        return True
+    if not isinstance(price, (int, float, str)):
+        return False
+    try:
+        rate: Final = _RATE.validate_python(price)
+    except ValidationError:
+        return False
+    return not (math.isfinite(rate) and rate >= 0)
 
 
 def _bills_per_query(provider: str, per_call_pricing: ModelInfo | None) -> bool:

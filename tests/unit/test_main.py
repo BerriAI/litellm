@@ -16396,7 +16396,6 @@ async def _openai_completion(use_async: bool, **request_params: object) -> litel
     return await litellm.acompletion(**request) if use_async else litellm.completion(**request)
 
 
-
 def _cached_luna_chat_answer() -> httpx.Response:
     return httpx.Response(
         200,
@@ -16433,7 +16432,11 @@ def test_a_litellm_proxy_chat_call_bills_cached_tokens_like_the_same_direct_call
         **prices,
     )
     direct: Final = litellm.completion(
-        model="openai/gpt-6-luna", messages=messages, api_base="https://openai.example/v1", api_key="caller-key", **prices
+        model="openai/gpt-6-luna",
+        messages=messages,
+        api_base="https://openai.example/v1",
+        api_key="caller-key",
+        **prices,
     )
 
     assert direct._hidden_params["response_cost"] < 2709 * 0.0001
@@ -16494,6 +16497,7 @@ def test_a_flat_per_call_price_bills_a_long_prompt_at_that_price(
     )
 
     assert response._hidden_params["response_cost"] == pytest.approx(_LONG_PROMPT_TOKENS * 0.001 + 10 * 0.002)
+
 
 class _PreCallParamsRecorder(CustomLogger):
     def __init__(self) -> None:

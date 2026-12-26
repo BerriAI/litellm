@@ -9,7 +9,7 @@ import litellm
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields
 from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders, ModelInfo
+from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders, LlmProvidersSet, ModelInfo
 
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
 _REQUEST_SET_PRICES: Final = "_request_set_prices"
@@ -177,7 +177,14 @@ def _catalog_row(model: str, custom_llm_provider: str) -> ModelInfo | None:
         row is not None and row.get("litellm_provider") != custom_llm_provider
     ):
         return row
-    return _model_info(model, None) or row
+    return _served_model_row(model) or row
+
+
+def _served_model_row(model: str) -> ModelInfo | None:
+    provider, _, name = model.partition("/")
+    if name and provider in LlmProvidersSet:
+        return _model_info(name, provider)
+    return _model_info(model, None) if litellm.utils.get_model_cost_key(model) is not None else None
 
 
 def _model_info(model: str, custom_llm_provider: str | None) -> ModelInfo | None:
