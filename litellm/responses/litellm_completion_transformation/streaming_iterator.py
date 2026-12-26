@@ -783,9 +783,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if self._reasoning_active and not self._reasoning_done_emitted:
             return
         arrived: Final = self._arrived_web_search_call_ids
-        finished: Final = self._finished_web_search_call_ids
+        finished: Final = () if self.sent_message_item_added_event else self._finished_web_search_call_ids
         self._arrived_web_search_call_ids = ()
-        self._finished_web_search_call_ids = ()
+        self._finished_web_search_call_ids = self._finished_web_search_call_ids[len(finished) :]
         for call_id in (*(call_id for call_id in arrived if call_id not in claimed), *finished):
             if call_id in self._queued_web_search_call_ids:
                 continue
