@@ -357,6 +357,10 @@ _ERROR_CODE_HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType(
 )
 
 
+# A provider's own limit for one model, which another model group may accept.
+_FALLBACK_WITHOUT_RETRY_ERROR_CODES: Final = frozenset({"InvalidParameter"})
+
+
 def _error_event_fields(error_obj: object) -> tuple[str, str | None, str | None]:
     if _is_json_object(error_obj):
         raw_message = error_obj.get("message")
@@ -503,6 +507,7 @@ class BaseResponsesAPIStreamingIterator:
 
     _pending_logging_tasks: tuple[asyncio.Task[object], ...] = ()
     _started_tool_call: bool = False
+    fallback_only_failure: Exception | None = None
     _earlier_rounds_spend: BilledRoundsSpend | None = None
     _replays_stored_stream: bool = False
     _caches_incomplete_response: bool = False
@@ -984,6 +989,8 @@ class BaseResponsesAPIStreamingIterator:
 
         mapped_exception: Final = self._map_error_event_exception(error_obj)
         if not _mid_stream_fallback_eligible(mapped_exception):
+            if _error_event_fields(error_obj)[2] in _FALLBACK_WITHOUT_RETRY_ERROR_CODES:
+                self.fallback_only_failure = mapped_exception
             raise mapped_exception
         mapped_status: Final[object] = getattr(mapped_exception, "status_code", None)
         raise MidStreamFallbackError(
