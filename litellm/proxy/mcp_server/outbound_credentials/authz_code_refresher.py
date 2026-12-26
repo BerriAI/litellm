@@ -84,6 +84,31 @@ class CredentialPersist(Protocol):
 
 
 CredentialRevoker: TypeAlias = Callable[[str, str, str, str | None], Awaitable[None]]
+RefusalRecorder: TypeAlias = Callable[[str, str, str, str, float], Awaitable[None]]
+
+# "dead" ends the login, "unclear" ends it only once the provider has refused for the grace period, "kept" never does.
+RefusalVerdict: TypeAlias = Literal["dead", "unclear", "kept"]
+
+_DEAD_GRANT_ERRORS: Final = frozenset(
+    {"invalid_grant", "bad_refresh_token", "invalid_refresh_token", "token_expired", "token_revoked"}
+)
+UNCLEAR_REFUSAL_GRACE_SECONDS: Final = 300.0
+# The only provider error codes that are logged by name. Any other text could repeat a credential.
+_LOGGED_ERRORS: Final = _DEAD_GRANT_ERRORS | {
+    "access_denied",
+    "bad_client_secret",
+    "incorrect_client_credentials",
+    "invalid_client",
+    "invalid_client_id",
+    "invalid_request",
+    "invalid_scope",
+    "invalid_target",
+    "invalid_token",
+    "server_error",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_grant_type",
+}
 
 
 def _parse_expires_in(raw: object) -> int | None:
@@ -122,6 +147,7 @@ class AuthorizationCodeRefresher:
         persist: CredentialPersist,
         *,
         revoke: CredentialRevoker | None = None,
+        record_refusal: RefusalRecorder | None = None,
         clock: Callable[[], float] = time.time,
         identity_validator: BindingValidator = enforce_oauth_identity_binding,
         post_for_server: ServerTokenEndpointPost | None = None,
@@ -130,6 +156,7 @@ class AuthorizationCodeRefresher:
         self._token_endpoint = token_endpoint
         self._persist = persist
         self._revoke = revoke
+        self._record_refusal = record_refusal
         self._clock = clock
         self._identity_validator = identity_validator
         self._post_for_server = post_for_server
@@ -190,23 +217,16 @@ class AuthorizationCodeRefresher:
                     CredError.of_upstream_unavailable("OAuth token endpoint is unreachable; retry the request.")
                 )
             case AuthorizationCodeTokenDenied():
-                denial_failure, denial_dead = self._classify_error_body(
-                    outcome.status_code, outcome.body, outcome.detail
-                )
-                if denial_dead:
-                    await self._revoke_dead_grant(user_id, server_id, token)
-                return Error(denial_failure)
+                return Error(await self._handle_refusal(user_id, server_id, token, outcome))
             case AuthorizationCodeTokenSuccess():
                 body: Final = outcome.body or {}
         access_token: Final = body.get("access_token")
         if not isinstance(access_token, str) or not access_token:
             if body.get("error") or body.get("ok") is False:
-                body_failure, body_dead = self._classify_error_body(
-                    200, body, "token endpoint returned HTTP 200 with error"
+                refusal: Final = AuthorizationCodeTokenDenied(
+                    status_code=200, body=body, detail="token endpoint returned HTTP 200 with error"
                 )
-                if body_dead:
-                    await self._revoke_dead_grant(user_id, server_id, token)
-                return Error(body_failure)
+                return Error(await self._handle_refusal(user_id, server_id, token, refusal))
             return Error(CredError.of_upstream_unavailable("OAuth token endpoint response is missing an access token."))
 
         binding_proof: Final = await self._identity_validator(
@@ -252,7 +272,40 @@ class AuthorizationCodeRefresher:
         if self._revoke is not None:
             await self._revoke(user_id, server_id, token.access_token, token.refresh_token)
 
-    def _classify_error_body(self, status_code: int, body: Mapping[str, object], detail: str) -> tuple[CredError, bool]:
+    async def _handle_refusal(
+        self,
+        user_id: str,
+        server_id: str,
+        token: OAuthToken,
+        refusal: AuthorizationCodeTokenDenied,
+    ) -> CredError:
+        failure, verdict = self._classify_error_body(refusal.status_code, refusal.body, refusal.detail)
+        refused_since: Final = token.refresh_refused_since
+        now: Final = self._clock()
+        ends_login: Final = verdict == "dead" or (
+            verdict == "unclear" and refused_since is not None and now - refused_since >= UNCLEAR_REFUSAL_GRACE_SECONDS
+        )
+
+        error: Final = refusal.body.get("error")
+        listed_error: Final = error if isinstance(error, str) and error in _LOGGED_ERRORS else "unlisted"
+        verbose_logger.warning(
+            "MCP OAuth refresh refused for server %s: HTTP %s, error=%s; %s login",
+            server_id,
+            refusal.status_code,
+            "none" if error is None else listed_error,
+            "ending" if ends_login else "keeping",
+        )
+        if ends_login:
+            await self._revoke_dead_grant(user_id, server_id, token)
+            return CredError.of_unauthorized("The upstream OAuth grant is no longer valid; sign in again.")
+        is_first_unclear: Final = verdict == "unclear" and refused_since is None
+        if is_first_unclear and token.refresh_token and self._record_refusal is not None:
+            await self._record_refusal(user_id, server_id, token.access_token, token.refresh_token, now)
+        return failure
+
+    def _classify_error_body(
+        self, status_code: int, body: Mapping[str, object], detail: str
+    ) -> tuple[CredError, RefusalVerdict]:
         error: Final = body.get("error")
         error_code: Final = error if isinstance(error, str) else None
         is_unparsed_success: Final = status_code < 300 and not body
@@ -262,7 +315,7 @@ class AuthorizationCodeRefresher:
                 CredError.of_upstream_unavailable(
                     "OAuth token endpoint is temporarily unavailable; retry the request."
                 ),
-                False,
+                "kept",
             )
         if error_code in {
             "invalid_client",
@@ -274,22 +327,29 @@ class AuthorizationCodeRefresher:
         }:
             return (
                 CredError.of_misconfigured(f"OAuth token endpoint rejected the refresh grant: {detail}"),
-                False,
+                "kept",
             )
         if error_code == "unauthorized_client":
             return (
                 CredError.of_unauthorized("The upstream OAuth grant is no longer valid; sign in again."),
-                False,
+                "kept",
             )
         is_http_200_error: Final = status_code == 200 and (bool(error) or body.get("ok") is False)
         is_explicit_401_error: Final = status_code == 401 and bool(error)
         is_forbidden_invalid_grant: Final = status_code == 403 and error_code == "invalid_grant"
         if any((status_code == 400, is_explicit_401_error, is_http_200_error, is_forbidden_invalid_grant)):
+            if error_code in _DEAD_GRANT_ERRORS:
+                return (
+                    CredError.of_unauthorized("The upstream OAuth grant is no longer valid; sign in again."),
+                    "dead",
+                )
             return (
-                CredError.of_unauthorized("The upstream OAuth grant is no longer valid; sign in again."),
-                True,
+                CredError.of_upstream_unavailable(
+                    "OAuth token endpoint refused the refresh without a known reason; retry the request."
+                ),
+                "unclear",
             )
         return (
             CredError.of_misconfigured(f"OAuth token endpoint rejected the refresh grant: {detail}"),
-            False,
+            "kept",
         )

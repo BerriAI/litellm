@@ -274,6 +274,7 @@ class OAuthCredentialPayload(_OAuthCredentialAccessToken, total=False):
     scopes: list[str]
     server_id: str
     needs_scopes: ReadOnly[Sequence[str]]
+    refresh_refused_since: ReadOnly[float]
 
 
 _OAUTH_CREDENTIAL_PAYLOAD_ADAPTER: Final[TypeAdapter[OAuthCredentialPayload]] = TypeAdapter(OAuthCredentialPayload)
@@ -2333,6 +2334,31 @@ async def _record_oauth_scope_refusal(
         return
     if _oauth_grant_generation(latest_grant) == _oauth_grant_generation(grant):
         await _record_oauth_scope_refusal(prisma_client, latest, scope)
+
+
+async def record_oauth_refresh_refusal(
+    prisma_client: PrismaClient,
+    user_id: str,
+    server_id: str,
+    access_token: str,
+    refresh_token: str,
+    refused_since: float,
+) -> None:
+    """Note on the saved grant when the provider first refused its refresh token without calling it dead. The next
+    refresh or sign-in drops the note; a grant that changed since the refused attempt is left alone."""
+    row: Final = await _db_find_user_credential_row(prisma_client, user_id, server_id, use_writer=True)
+    grant: Final = None if row is None else decode_oauth_payload(row.credential_b64)
+    if row is None or grant is None or "refresh_refused_since" in grant:
+        return
+    if grant.get("access_token") != access_token or grant.get("refresh_token") != refresh_token:
+        return
+    await _user_credential_actions(prisma_client).update_many(
+        where={"user_id": user_id, "server_id": server_id, "credential_b64": row.credential_b64},
+        data={
+            "credential_b64": encrypt_value_helper(json.dumps({**grant, "refresh_refused_since": refused_since})),
+            "updated_at": row.updated_at,
+        },
+    )
 
 
 def _server_user_credential_item(

@@ -189,6 +189,26 @@ async def _revoke_credential(user_id: str, server_id: str, access_token: str, re
         await global_mcp_server_manager.invalidate_user_oauth_token_cache(user_id, server_id)
 
 
+async def _record_refresh_refusal(
+    user_id: str, server_id: str, access_token: str, refresh_token: str, refused_since: float
+) -> None:
+    from litellm.proxy.mcp_server.db import (  # noqa: PLC0415  # runtime global avoids a package import cycle
+        record_oauth_refresh_refusal,
+    )
+    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # runtime global is wired after module import
+
+    if prisma_client is None:
+        return
+    try:
+        await record_oauth_refresh_refusal(
+            prisma_client, user_id, server_id, access_token, refresh_token, refused_since
+        )
+    except Exception as exc:  # noqa: BLE001  # an unsaved note only delays the sign-in prompt; the caller still retries
+        verbose_logger.warning(
+            "MCP OAuth refresh refusal for server %s was not saved: %s", server_id, type(exc).__name__
+        )
+
+
 def _redis_cache_is_available() -> bool:
     from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # runtime global
 
@@ -291,6 +311,7 @@ def _build_per_user_oauth_token_store(
         _post_token_endpoint,
         _persist_credential,
         revoke=_revoke_credential,
+        record_refusal=_record_refresh_refusal,
         post_for_server=_post_for_server,
     )
     refreshing: Final = RefreshingTokenStore(
