@@ -1714,8 +1714,15 @@ class ResponseAPILoggingUtils:
             response_api_usage = ResponseAPIUsage(**usage_input)
         else:
             response_api_usage = usage_input
-        prompt_tokens: Final[int] = response_api_usage.input_tokens or 0
-        completion_tokens: Final[int] = response_api_usage.output_tokens or 0
+
+        chat_fields: Final = as_str_mapping(response_api_usage.model_extra) or {}
+        prompt_tokens: Final[int] = (
+            response_api_usage.input_tokens or _token_count(chat_fields.get("prompt_tokens")) or 0
+        )
+        completion_tokens: Final[int] = (
+            response_api_usage.output_tokens or _token_count(chat_fields.get("completion_tokens")) or 0
+        )
+
         prompt_tokens_details: Final = (
             _prompt_tokens_details_wrapper(response_api_usage.input_tokens_details)
             if response_api_usage.input_tokens_details
