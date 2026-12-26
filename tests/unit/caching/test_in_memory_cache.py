@@ -615,6 +615,17 @@ async def test_async_get_ttl_reports_seconds_left_until_the_key_expires() -> Non
     assert await cache.async_get_ttl("never_set") is None
 
 
+@pytest.mark.parametrize("character", ("Ā", "界", "😀"))
+def test_cache_rejects_unicode_strings_exceeding_the_byte_limit(character: str) -> None:
+    cache: Final = InMemoryCache(max_size_per_item=1, clock=lambda: 100.0)
+    oversized: Final = character * 700
+    assert sys.getsizeof(oversized) > 1024
+    cache.set_cache("large", oversized)
+    assert cache.get_cache("large") is None
+    cache.set_cache("small", character * 10)
+    assert cache.get_cache("small") == character * 10
+
+
 @pytest.mark.parametrize("ttl", [60, "NaN"])
 def test_rewriting_a_key_in_a_full_cache_keeps_the_other_entries(ttl: float | str) -> None:
     cache: Final = InMemoryCache(max_size_in_memory=2, clock=lambda: 1_000.0)
