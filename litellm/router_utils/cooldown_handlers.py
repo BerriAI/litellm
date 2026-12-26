@@ -151,10 +151,11 @@ _PROVIDER_SPECIFIC_HEADER_CALL_TYPES: Final = (
 _OPENAI_HEADER_CALL_TYPES: Final = (
     _PROVIDER_SPECIFIC_HEADER_CALL_TYPES | _EMBEDDING_CALL_TYPES | _IMAGE_GENERATION_CALL_TYPES
 )
-_OWN_AUTHORIZATION_HANDLER_CALL_TYPES: Final = _CHAT_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES
-_PROXY_AUTH_CALL_TYPES: Final = (
-    _CHAT_CALL_TYPES | _TEXT_COMPLETION_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES | _EMBEDDING_CALL_TYPES
+_CHAT_BRIDGED_CALL_TYPES: Final = (
+    _CHAT_CALL_TYPES | _TEXT_COMPLETION_CALL_TYPES | _RESPONSES_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES
 )
+_OWN_AUTHORIZATION_HANDLER_CALL_TYPES: Final = _CHAT_BRIDGED_CALL_TYPES
+_PROXY_AUTH_CALL_TYPES: Final = _CHAT_BRIDGED_CALL_TYPES | _EMBEDDING_CALL_TYPES
 
 
 @dataclass(frozen=True, slots=True)
@@ -1216,8 +1217,9 @@ def _rejected_account_headers(exception: object) -> frozenset[str]:
 def _sends_its_own_credential(deployment: Deployment, provider: str, call_type: object) -> bool:
     """The deployment's handler drops or overwrites a caller's key header with a credential of its own: an OAuth
     client-credentials or workload identity deployment, an Anthropic deployment on a Claude OAuth token or
-    subscription, OpenAI's experimental HTTP handler, which only chat completions use, or the SDK's
-    ``litellm.proxy_auth`` token on the routes that send it."""
+    subscription, OpenAI's experimental HTTP handler, or the SDK's ``litellm.proxy_auth`` token. Those two replace
+    the caller's header on chat completions, and text completions, Responses, and Messages can be bridged to chat
+    completions depending on the model and request, so a caller's key header is not counted on any of them."""
     from litellm.secret_managers.main import get_secret_bool
 
     params: Final = deployment.litellm_params

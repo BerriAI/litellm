@@ -3872,13 +3872,13 @@ def test_a_caller_authorization_counts_only_when_the_deployment_does_not_send_it
     ("call_type", "caller_failure"),
     [
         pytest.param("acompletion", False, id="chat_runs_on_the_handler"),
-        pytest.param("aanthropic_messages", False, id="messages_bridge_can_run_on_the_handler"),
-        pytest.param("aresponses", True, id="responses"),
-        pytest.param("aembedding", True, id="embeddings"),
-        pytest.param("atext_completion", True, id="text_completions"),
+        pytest.param("atext_completion", False, id="text_completions_of_a_chat_model_run_on_the_handler"),
+        pytest.param("aresponses", False, id="responses_can_bridge_to_chat"),
+        pytest.param("aanthropic_messages", False, id="messages_can_bridge_to_chat"),
+        pytest.param("aembedding", True, id="embeddings_keep_the_caller_key"),
     ],
 )
-def test_the_experimental_openai_handler_drops_a_caller_authorization_only_on_the_routes_it_serves(
+def test_the_experimental_openai_handler_drops_a_caller_authorization_on_every_route_that_can_reach_it(
     call_type: str, caller_failure: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
@@ -3895,7 +3895,8 @@ def test_the_experimental_openai_handler_drops_a_caller_authorization_only_on_th
     [
         pytest.param("acompletion", False, id="chat_sends_the_proxy_auth_token"),
         pytest.param("aembedding", False, id="embeddings_send_the_proxy_auth_token"),
-        pytest.param("aresponses", True, id="responses_send_the_caller_key"),
+        pytest.param("aresponses", False, id="responses_can_bridge_to_chat"),
+        pytest.param("aimage_generation", True, id="images_send_the_caller_key"),
     ],
 )
 def test_the_sdk_proxy_auth_token_replaces_a_caller_authorization_on_the_routes_that_send_it(
