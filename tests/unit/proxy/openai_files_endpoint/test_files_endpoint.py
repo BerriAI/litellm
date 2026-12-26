@@ -1964,6 +1964,45 @@ async def test_a_model_routed_gemini_batch_upload_keeps_the_count_of_the_rows_ge
 
 
 @pytest.mark.asyncio
+async def test_a_load_balanced_gemini_batch_upload_keeps_the_count_of_the_rows_gemini_received(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "enable_loadbalancing_on_batch_endpoints", True)
+    received: Final[list[bytes]] = []
+    recorded: Final = _RecordedUploads()
+
+    with respx.mock(assert_all_called=False) as gemini:
+        gemini.post(url__startswith="https://generativelanguage.googleapis.com/upload/v1beta/files").mock(
+            side_effect=_gemini_upload(received)
+        )
+        await route_create_file(
+            llm_router=Router(
+                model_list=[
+                    {
+                        "model_name": "gemini-batch",
+                        "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "gemini-test-key"},
+                        "model_info": {"id": "gemini-batch-id"},
+                    }
+                ]
+            ),
+            _create_file_request=CreateFileRequest(
+                file=("rows.jsonl", _batch_row("a", "gemini-batch") + b"\n" + _batch_row("b", "gemini-batch"), "application/jsonl"),
+                purpose="batch",
+            ),
+            purpose="batch",
+            proxy_logging_obj=MagicMock(get_proxy_hook=MagicMock(return_value=recorded)),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+            target_model_names_list=[],
+            is_router_model=True,
+            router_model="gemini-batch",
+            custom_llm_provider="openai",
+        )
+
+    assert recorded.batch_input_summaries == (_summary_of_rows_gemini_received(received[0]),)
+
+
+@pytest.mark.asyncio
 async def test_a_raw_gemini_batch_upload_keeps_the_count_of_the_rows_gemini_received(
     monkeypatch: pytest.MonkeyPatch,
 ):

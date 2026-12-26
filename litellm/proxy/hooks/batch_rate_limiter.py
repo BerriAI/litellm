@@ -262,21 +262,24 @@ def _unreadable_batch_input_file(file_id: str, status_code: int, reupload: bool)
     )
 
 
-def _recorded_batch_input_summary(
-    file_id: str, row: LiteLLM_ManagedFileTable | None, routing_model: str | None
-) -> BatchInputFileSummary | None:
-    from litellm.proxy.proxy_server import llm_router
+def _recorded_size(row: LiteLLM_ManagedFileTable | None) -> int:
+    return row.file_object.bytes if row is not None and row.file_object is not None else 0
 
-    if row is None:
-        return None
-    if row.batch_input_summary is not None:
-        return row.batch_input_summary
-    if row.storage_backend or llm_router is None or not no_copy_is_served_back(llm_router, tuple(row.model_mappings)):
-        return None
-    size_bytes: Final = row.file_object.bytes if row.file_object is not None else 0
+
+def _size_estimate(file_id: str, size_bytes: int, routing_model: str | None) -> BatchInputFileSummary:
     if not size_bytes:
         raise _unreadable_batch_input_file(file_id, 400, reupload=True)
     return size_estimate_summary(size_bytes, routing_model)
+
+
+async def _provider_file_size(provider_file_id: str, fetch_kwargs: Mapping[str, object]) -> int:
+    try:
+        file_object: Final = await litellm.afile_retrieve(
+            file_id=provider_file_id, **_FileContentFetchKwargs(**fetch_kwargs)
+        )
+    except Exception:  # noqa: BLE001  # a file the provider cannot describe is refused by the caller
+        return 0
+    return file_object.bytes or 0
 
 
 def _key_and_team_io_token_limits(
@@ -1296,17 +1299,17 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         serves_uploads: Final = provider_serves_uploaded_file_content(
             fetch_provider if isinstance(fetch_provider, str) else None
         )
-        recorded: Final = (
-            None
-            if serves_uploads
-            else _recorded_batch_input_summary(
+        if not serves_uploads:
+            row: Final = await _managed_file_row(
+                file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None
+            )
+            if row is not None and row.batch_input_summary is not None:
+                return row.batch_input_summary
+            return _size_estimate(
                 file_id,
-                await _managed_file_row(file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None),
+                _recorded_size(row) or await _provider_file_size(provider_file_id, fetch_kwargs),
                 decode_model_from_file_id(file_id),
             )
-        )
-        if recorded is not None:
-            return recorded
         try:
             file_content: Final = await litellm.afile_content(
                 file_id=provider_file_id,
@@ -1314,7 +1317,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 **_FileContentFetchKwargs(**fetch_kwargs),
             )
         except Exception as e:  # noqa: BLE001  # any failed read refuses the batch, with the provider's status kind
-            raise _unreadable_batch_input_file(file_id, _refusal_status(e), reupload=not serves_uploads) from e
+            raise _unreadable_batch_input_file(file_id, _refusal_status(e), reupload=False) from e
         return _summary_of_content(file_id, file_content)
 
     async def _enforce_batch_file_model_access(
@@ -1477,11 +1480,15 @@ class _PROXY_BatchRateLimiter(CustomLogger):
 
         await self._check_managed_file_ownership(managed_files_obj, file_id, user_api_key_dict)
 
-        recorded: Final = _recorded_batch_input_summary(
-            file_id, await _managed_file_row(file_id, user_api_key_dict.parent_otel_span), None
-        )
-        if recorded is not None:
-            return recorded
+        row: Final = await _managed_file_row(file_id, user_api_key_dict.parent_otel_span)
+        if row is not None and row.batch_input_summary is not None:
+            return row.batch_input_summary
+        if (
+            row is not None
+            and not row.storage_backend
+            and no_copy_is_served_back(llm_router, tuple(row.model_mappings))
+        ):
+            return _size_estimate(file_id, _recorded_size(row), None)
 
         try:
             file_content: Final = await managed_files_obj.afile_content(

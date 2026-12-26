@@ -1086,6 +1086,88 @@ async def test_a_gemini_file_with_no_count_and_no_recorded_size_is_refused_inste
     assert not refused_download.called
 
 
+def _gemini_proxy_without_a_file_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "gemini-batch",
+                    "litellm_params": {"model": f"gemini/{_GEMINI_DEPLOYMENT_MODEL}", "api_key": "gemini-test-key"},
+                    "model_info": {"id": "gemini-deployment", "mode": "batch"},
+                }
+            ]
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_file_with_no_file_table_is_held_to_an_estimate_from_the_size_gemini_reports(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    _gemini_proxy_without_a_file_table(monkeypatch)
+    described: Final = openai_files.get(f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "name": _GEMINI_PROVIDER_FILE,
+                "uri": f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}",
+                "sizeBytes": "352",
+                "createTime": "2026-12-25T00:00:00Z",
+                "state": "ACTIVE",
+            },
+        )
+    )
+    refused_download: Final = openai_files.get(_GEMINI_DOWNLOAD_URL).mock(return_value=httpx.Response(400))
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(5),
+            cache=DualCache(),
+            data={"input_file_id": encode_file_id_with_model(_GEMINI_PROVIDER_FILE, "gemini-batch"), "model": "gemini-batch"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert f"Batch requires {estimate_batch_entry_tokens(bytes(352))} tokens" in str(refused.value.detail)
+    assert described.called
+    assert not refused_download.called
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_file_gemini_cannot_describe_is_refused_instead_of_let_through(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    _gemini_proxy_without_a_file_table(monkeypatch)
+    openai_files.get(f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}").mock(
+        return_value=httpx.Response(404, json={"error": {"code": 404, "message": "not found"}})
+    )
+    file_id: Final = encode_file_id_with_model(_GEMINI_PROVIDER_FILE, "gemini-batch")
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(1_000_000),
+            cache=DualCache(),
+            data={"input_file_id": file_id, "model": "gemini-batch"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 400
+    assert "upload it through LiteLLM again" in refused.value.detail
+
+
 @pytest.mark.asyncio
 async def test_a_raw_gemini_upload_is_counted_from_its_upload(
     openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

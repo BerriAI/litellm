@@ -49,6 +49,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
     is_managed_cloud_storage_uri,
 )
 from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket, has_attributes, int_of
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import build_list_page
@@ -84,7 +85,9 @@ from litellm.proxy.common_utils.openai_error_payload import (
     with_notice_when_the_file_or_batch_create_may_exist,
 )
 from litellm.proxy.hooks.batch_input_file_summary import (
+    deployment_model_counted_at_upload,
     provider_serves_uploaded_file_content,
+    summarize_upload_to_deployment,
     summarize_uploaded_batch_input,
 )
 from litellm.proxy.openai_files_endpoints.batch_file_validation import (
@@ -637,8 +640,23 @@ async def route_create_file(
             router_model=router_model,
             _create_file_request=_create_file_request,
         )
+        loadbalanced_model_id: Final = (get_hidden_params(loadbalanced_file) or {}).get("model_id")
+        counted_model: Final = (
+            deployment_model_counted_at_upload(llm_router, purpose, (loadbalanced_model_id,))
+            if llm_router is not None and isinstance(loadbalanced_model_id, str)
+            else None
+        )
         return await _with_recorded_owner(
-            loadbalanced_file, loadbalanced_file.id, router_model, proxy_logging_obj, user_api_key_dict
+            loadbalanced_file,
+            loadbalanced_file.id,
+            router_model,
+            proxy_logging_obj,
+            user_api_key_dict,
+            batch_input_summary=(
+                await asyncio.to_thread(summarize_upload_to_deployment, _create_file_request, counted_model)
+                if counted_model is not None
+                else None
+            ),
         )
     await apply_team_provider_credentials(
         data=cast(dict, _create_file_request),  # cast-ok: TypedDict is a plain dict at runtime; merged in place
