@@ -1,5 +1,6 @@
 import json
 from collections.abc import Sequence
+from typing import Final
 
 import httpx
 import pytest
@@ -66,7 +67,7 @@ async def test_acreate_sandbox_builds_the_handle_from_a_running_create_response(
 async def test_acreate_sandbox_counts_the_requested_lifetime_from_before_the_readiness_wait(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    clock = [1_000.0]
+    clock: Final = [1_000.0]
     monkeypatch.setattr(opensandbox_transformation.time, "time", lambda: clock[0])
 
     def respond_ten_seconds_later(request: httpx.Request) -> httpx.Response:
@@ -75,7 +76,7 @@ async def test_acreate_sandbox_counts_the_requested_lifetime_from_before_the_rea
             return httpx.Response(202, json=PENDING)
         return httpx.Response(200, json=EXECD_ENDPOINT if "/endpoints/" in request.url.path else RUNNING)
 
-    handle = await OpenSandboxSandboxConfig().acreate_sandbox(
+    handle: Final = await OpenSandboxSandboxConfig().acreate_sandbox(
         api_key="osb_key",
         api_base=API_BASE,
         timeout=45,

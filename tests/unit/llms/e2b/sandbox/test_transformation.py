@@ -1,4 +1,5 @@
 import json
+from typing import Final
 
 import httpx
 import pytest
@@ -57,14 +58,14 @@ async def test_acreate_sandbox_builds_the_handle_from_the_create_response(
 async def test_acreate_sandbox_counts_the_requested_lifetime_from_before_a_slow_create(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    clock = [1_000.0]
+    clock: Final = [1_000.0]
     monkeypatch.setattr(e2b_transformation.time, "time", lambda: clock[0])
 
     def respond_after_twenty_seconds(request: httpx.Request) -> httpx.Response:
         clock[0] += 20
         return httpx.Response(201, json={"sandboxID": "sbx_1"})
 
-    handle = await E2BSandboxConfig().acreate_sandbox(
+    handle: Final = await E2BSandboxConfig().acreate_sandbox(
         api_key="e2b_key",
         timeout=45,
         client=AsyncHTTPHandler(transport=httpx.MockTransport(respond_after_twenty_seconds)),
