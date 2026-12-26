@@ -240,7 +240,7 @@ from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
+from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
@@ -6961,9 +6961,7 @@ class ProxyLogging:
             )
         if not ProxyLogging._refuse_cut_off_stream(request_data, error, provider_stream):
             return None
-        return partial(
-            ProxyLogging._bill_cut_off_stream, provider_stream, billed_at_read_back=requests_background(request_data)
-        )
+        return partial(ProxyLogging._bill_cut_off_stream, provider_stream)
 
     @staticmethod
     def _refuse_cut_off_stream(request_data: Mapping[str, object], error: Exception, provider_stream: object) -> bool:
@@ -7043,16 +7041,26 @@ class ProxyLogging:
             await unlogged_billing(logging_obj)
 
     @staticmethod
-    async def _bill_cut_off_stream(
-        provider_stream: object, logging_obj: Logging, *, billed_at_read_back: bool = False
-    ) -> None:
-        """A background Responses job keeps running after its stream is refused and the read of the finished response
-        bills all of it, so its failure row bills nothing."""
+    async def _left_to_background_settlement(response: object, logging_obj: Logging) -> bool:
+        """A background Responses job keeps running after its stream is refused. Once the job is tracked, the read
+        of the finished response or the cost poll bills all of it, so its failure row bills nothing. A job nothing
+        tracks keeps the partial bill."""
+        settle: Final = logging_obj.settle_unfinished_background_response
+        if settle is None or not is_background_response(response):
+            return False
+        try:
+            return await settle(response)
+        except Exception as e:  # noqa: BLE001  # an untracked job falls back to the partial bill
+            verbose_proxy_logger.warning("Tracking a refused background response for billing failed: %s", e)
+            return False
+
+    @staticmethod
+    async def _bill_cut_off_stream(provider_stream: object, logging_obj: Logging) -> None:
         cut_off_responses: Final = await offload_token_count(partial_responses_incomplete_event_on_disconnect)(
             provider_stream
         )
         if cut_off_responses is not None:
-            if not (billed_at_read_back or is_background_response(cut_off_responses.response)):
+            if not await ProxyLogging._left_to_background_settlement(cut_off_responses.response, logging_obj):
                 ProxyLogging._bill_cut_off_responses_stream(cut_off_responses, logging_obj)
             return
         await ProxyLogging._bill_cut_off_chat_stream(provider_stream, logging_obj)

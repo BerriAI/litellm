@@ -1298,6 +1298,14 @@ def _streamed_background_data_generator(
             request_tags=request_tags,
         )
 
+    async def track_unfinished(unfinished: object) -> bool:
+        if not isinstance(unfinished, ResponsesAPIResponse) or _background_cost_check() is None:
+            return False
+        return await track_untracked(unfinished.id, unfinished)
+
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    if isinstance(logging_obj, LiteLLMLoggingObj):
+        logging_obj.settle_unfinished_background_response = track_unfinished
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )
