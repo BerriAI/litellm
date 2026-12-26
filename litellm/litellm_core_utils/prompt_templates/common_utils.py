@@ -8,7 +8,8 @@ import sys
 import warnings
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain, groupby
+from functools import reduce
+from itertools import accumulate, chain, groupby
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
@@ -1714,25 +1715,211 @@ def get_last_user_message(messages: list[AllMessageValues]) -> str | None:
     return result if result else None
 
 
+def _user_content_parts(message: AllMessageValues) -> tuple[object, ...]:
+    content: Final = message.get("content")
+    if isinstance(content, str):
+        return ({"type": "text", "text": content},) if content else ()
+    return tuple(as_object_list(content) or ())
+
+
+def _is_user_text_part(part: object) -> bool:
+    return "text" in (as_str_mapping(part) or {})
+
+
 def set_last_user_message(messages: list[AllMessageValues], content: str) -> list[AllMessageValues]:
     """
-    Set the last user message
-
-    1. remove all the last consecutive user messages (FROM THE END)
-    2. add the new message
+    Replace the last consecutive user messages with one user message whose text is `content`,
+    keeping their other parts (tool results, images, files) in order
     """
-    idx_to_remove: Final[list[int]] = []
-    for idx, message in enumerate(reversed(messages)):
-        if message.get("role") == "user":
-            idx_to_remove.append(idx)
-        else:
-            # Stop when we hit a non-user message
-            break
-    if idx_to_remove:
-        messages = [message for idx, message in enumerate(reversed(messages)) if idx not in idx_to_remove]
-        messages.reverse()
-    messages.append({"role": "user", "content": content})
-    return messages
+    user_start: Final = next(
+        (len(messages) - index for index, message in enumerate(reversed(messages)) if message.get("role") != "user"),
+        0,
+    )
+    parts: Final = tuple(chain.from_iterable(_user_content_parts(message) for message in messages[user_start:]))
+    other_parts: Final = tuple(part for part in parts if not _is_user_text_part(part))
+    if not other_parts:
+        return [*messages[:user_start], {"role": "user", "content": content}]
+    text_at: Final = next((index for index, part in enumerate(parts) if _is_user_text_part(part)), len(parts))
+    return [
+        *messages[:user_start],
+        cast(  # cast-ok: the same user message parts with the screened text in place of the text parts
+            AllMessageValues,
+            {
+                "role": "user",
+                "content": [*other_parts[:text_at], {"type": "text", "text": content}, *other_parts[text_at:]],
+            },
+        ),
+    ]
+
+
+ToolOutputFieldPath: TypeAlias = tuple[int | str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutputField:
+    path: ToolOutputFieldPath
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    fields: tuple[ToolOutputField, ...]
+
+    @property
+    def text(self) -> str:
+        return "\n".join(field.text for field in self.fields)
+
+
+_TOOL_OUTPUT_ROLES: Final = frozenset({"tool", "function"})
+
+
+def _string_field(path: ToolOutputFieldPath, value: object) -> tuple[ToolOutputField, ...]:
+    return (ToolOutputField(path, value),) if isinstance(value, str) and value.strip() else ()
+
+
+def _text_block_fields(path: ToolOutputFieldPath, blocks: object) -> tuple[ToolOutputField, ...]:
+    return tuple(
+        chain.from_iterable(
+            _string_field((*path, index, "text"), _text_part(block))
+            for index, block in enumerate(as_object_list(blocks) or ())
+        )
+    )
+
+
+def _document_source_fields(path: ToolOutputFieldPath, source: object) -> tuple[ToolOutputField, ...]:
+    fields: Final = as_str_mapping(source) or {}
+    content: Final = fields.get("content")
+    match fields.get("type"):
+        case "text":
+            return _string_field((*path, "data"), fields.get("data"))
+        case "content" if isinstance(content, str):
+            return _string_field((*path, "content"), content)
+        case "content":
+            return _text_block_fields((*path, "content"), content)
+        case _:
+            return ()
+
+
+def _part_fields(path: ToolOutputFieldPath, part: object) -> tuple[ToolOutputField, ...]:
+    fields: Final = as_str_mapping(part) or {}
+    match fields.get("type"):
+        case "text":
+            return _string_field((*path, "text"), fields.get("text"))
+        case "search_result":
+            return (
+                *_string_field((*path, "title"), fields.get("title")),
+                *_string_field((*path, "source"), fields.get("source")),
+                *_text_block_fields((*path, "content"), fields.get("content")),
+            )
+        case "document":
+            return (
+                *_string_field((*path, "title"), fields.get("title")),
+                *_string_field((*path, "context"), fields.get("context")),
+                *_document_source_fields((*path, "source"), fields.get("source")),
+            )
+        case _:
+            return ()
+
+
+def _tool_output(path: ToolOutputFieldPath, content: object) -> tuple[ToolOutput, ...]:
+    content_path: Final = (*path, "content")
+    fields: Final = (
+        _string_field(content_path, content)
+        if isinstance(content, str)
+        else tuple(
+            chain.from_iterable(
+                _part_fields((*content_path, index), part) for index, part in enumerate(as_object_list(content) or ())
+            )
+        )
+    )
+    return (ToolOutput(fields),) if fields else ()
+
+
+def _tool_result_block_output(message_index: int, block_index: int, block: object) -> tuple[ToolOutput, ...]:
+    fields: Final = as_str_mapping(block)
+    if fields is None or fields.get("type") != "tool_result":
+        return ()
+    return _tool_output((message_index, "content", block_index), fields.get("content"))
+
+
+def _message_tool_outputs(message_index: int, message: Mapping[str, object]) -> tuple[ToolOutput, ...]:
+    role: Final = message.get("role")
+    if role in _TOOL_OUTPUT_ROLES:
+        return _tool_output((message_index,), message.get("content"))
+    if role != "user":
+        return ()
+    blocks: Final = as_object_list(message.get("content")) or ()
+    return tuple(
+        chain.from_iterable(
+            _tool_result_block_output(message_index, block_index, block) for block_index, block in enumerate(blocks)
+        )
+    )
+
+
+def current_turn_tool_outputs(messages: Sequence[object]) -> tuple[ToolOutput, ...]:
+    fields: Final = tuple(as_str_mapping(message) or {} for message in messages)
+    prefill_start: Final = next(
+        (index + 1 for index in range(len(fields) - 1, -1, -1) if fields[index].get("role") != "assistant"),
+        0,
+    )
+    turn_start: Final = next(
+        (index + 1 for index in range(prefill_start - 1, -1, -1) if fields[index].get("role") == "assistant"),
+        0,
+    )
+    return tuple(
+        chain.from_iterable(_message_tool_outputs(index, fields[index]) for index in range(turn_start, prefill_start))
+    )
+
+
+def current_turn_tool_output_fields(messages: Sequence[object]) -> tuple[ToolOutputField, ...]:
+    return tuple(chain.from_iterable(tool_output.fields for tool_output in current_turn_tool_outputs(messages)))
+
+
+def _child_at(value: object, key: int | str) -> object:
+    fields: Final = as_str_mapping(value)
+    if fields is not None and isinstance(key, str):
+        return fields.get(key)
+    items: Final = as_object_list(value)
+    if items is not None and isinstance(key, int) and 0 <= key < len(items):
+        return items[key]
+    return None
+
+
+def _with_child(child: object, parent_and_key: tuple[object, int | str]) -> object:
+    parent, key = parent_and_key
+    fields: Final = as_str_mapping(parent)
+    if fields is not None and isinstance(key, str):
+        return {**fields, key: child}
+    items: Final = as_object_list(parent)
+    if items is not None and isinstance(key, int):
+        return [child if index == key else item for index, item in enumerate(items)]
+    return parent
+
+
+def _with_text_at(value: object, path: Sequence[int | str], text: str) -> object:
+    parents: Final = tuple(accumulate(path[:-1], _child_at, initial=value))
+    return reduce(_with_child, reversed(tuple(zip(parents, path))), text)
+
+
+def _with_text_change(value: object, change: tuple[ToolOutputFieldPath, str]) -> object:
+    return _with_text_at(value, *change)
+
+
+def _message_with_field_texts(
+    message: AllMessageValues, message_index: int, texts: Mapping[ToolOutputField, str]
+) -> AllMessageValues:
+    own_texts: Final = tuple((field.path[1:], text) for field, text in texts.items() if field.path[0] == message_index)
+    if not own_texts:
+        return message
+    return cast(  # cast-ok: the same message with only the screened text fields replaced
+        AllMessageValues, reduce(_with_text_change, own_texts, message)
+    )
+
+
+def messages_with_tool_output_texts(
+    messages: Sequence[AllMessageValues], texts: Mapping[ToolOutputField, str]
+) -> tuple[AllMessageValues, ...]:
+    return tuple(_message_with_field_texts(message, index, texts) for index, message in enumerate(messages))
 
 
 def add_system_prompt_to_messages(

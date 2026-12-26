@@ -13370,7 +13370,7 @@
         },
         "skipToolMessages": {
           "label": "Skip tool messages in guardrail",
-          "hint": "Unified guardrails only: omit role: tool from guardrail evaluation input (OpenAI chat + Anthropic messages). The model still receives full messages. Use global default follows litellm_settings.skip_tool_message_in_guardrail."
+          "hint": "Unified guardrails, Azure Prompt Shield, Azure Text Moderation, Model Armor and Guardrails AI: omit role: tool from guardrail evaluation input (OpenAI chat + Anthropic messages). The model still receives full messages. Use global default follows litellm_settings.skip_tool_message_in_guardrail."
         }
       },
       "endpoint": {
@@ -13705,7 +13705,7 @@
         "skipSystemMessagesLabel": "Skip system messages in guardrail",
         "skipSystemMessagesHint": "Unified guardrails: omit role: system from guardrail input (LLM still gets full messages). Use global default follows litellm_settings.skip_system_message_in_guardrail.",
         "skipToolMessagesLabel": "Skip tool messages in guardrail",
-        "skipToolMessagesHint": "Unified guardrails: omit role: tool from guardrail input (LLM still gets full messages). Use global default follows litellm_settings.skip_tool_message_in_guardrail.",
+        "skipToolMessagesHint": "Unified guardrails, Azure Prompt Shield, Azure Text Moderation, Model Armor and Guardrails AI: omit role: tool from guardrail input (LLM still gets full messages). Use global default follows litellm_settings.skip_tool_message_in_guardrail.",
         "sections": {
           "piiProtection": "PII Protection",
           "providerSettings": "Provider Settings",

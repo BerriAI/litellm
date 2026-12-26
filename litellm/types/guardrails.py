@@ -1100,9 +1100,11 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
         default=None,
         description=(
             "When True, unified guardrails skip tool-role messages when building "
-            "evaluation inputs (texts and structured_messages). When False, tool "
-            "messages are included even if litellm_settings sets a global skip. When "
-            "None, use the global litellm.skip_tool_message_in_guardrail setting."
+            "evaluation inputs (texts and structured_messages), and the Azure Prompt "
+            "Shield, Azure Text Moderation, Model Armor and Guardrails AI hooks skip "
+            "the current turn's tool outputs. When False, tool messages are included "
+            "even if litellm_settings sets a global skip. When None, use the global "
+            "litellm.skip_tool_message_in_guardrail setting."
         ),
     )
 

@@ -11,9 +11,11 @@ every text fragment.
 import json
 import math
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import count
+from functools import partial
+from itertools import accumulate, count, pairwise, repeat, takewhile
 from typing import Final
 
 from pydantic import JsonValue, TypeAdapter
@@ -642,3 +644,26 @@ def build_inspection_messages(data: dict[str, object]) -> list[dict[str, str]]:
         role = message.get("role", "user") or "user"
         flattened.append({"role": role, "content": text})
     return flattened
+
+
+_WHITESPACE_OR_WORD_RUN: Final = re.compile(r"\S+|\s+")
+
+
+def _chunk_end(run_ends: Sequence[int], start: int, max_length: int) -> int:
+    limit: Final = min(start + max_length, run_ends[-1])
+    runs_within_limit: Final = bisect_right(run_ends, limit)
+    boundary: Final = run_ends[runs_within_limit - 1] if runs_within_limit else start
+    return boundary if boundary > start else limit
+
+
+def split_text_at_whitespace(text: str, max_length: int) -> tuple[str, ...]:
+    if len(text) <= max_length:
+        return (text,)
+    run_ends: Final = tuple(match.end() for match in _WHITESPACE_OR_WORD_RUN.finditer(text))
+    starts: Final = tuple(
+        takewhile(
+            lambda start: start < len(text),
+            accumulate(repeat(max_length), partial(_chunk_end, run_ends), initial=0),
+        )
+    )
+    return tuple(text[start:end] for start, end in pairwise((*starts, len(text))))

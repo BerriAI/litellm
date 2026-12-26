@@ -29,6 +29,7 @@ from litellm.repositories.table_repositories import (
     PolicyRepository,
     SpendLogGuardrailIndexRepository,
 )
+from litellm.types.guardrails import SupportedGuardrailIntegrations
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -881,7 +882,10 @@ def _usage_log_entry_from_row(
         resp: Final = entry_for_guardrail.get("guardrail_response")
         if isinstance(resp, str):
             reason_val = resp[:500]
-        elif isinstance(resp, dict):
+        elif isinstance(resp, dict) or (
+            isinstance(resp, list)
+            and entry_for_guardrail.get("guardrail_provider") == SupportedGuardrailIntegrations.MODEL_ARMOR.value
+        ):
             reason_val = str(resp)[:500]
     if action_filter and action_val != action_filter:
         return None

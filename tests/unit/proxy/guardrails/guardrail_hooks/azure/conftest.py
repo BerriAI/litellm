@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator, Sequence
 from typing import Final
 
@@ -9,12 +10,14 @@ from litellm.proxy.guardrails.guardrail_hooks.azure.base import (
     _default_entra_token_provider,
 )
 
-CLEAN_RESPONSE_FOR_BOTH_GUARDRAILS: Final = {
-    "userPromptAnalysis": {"attackDetected": False},
-    "documentsAnalysis": [],
-    "categoriesAnalysis": [],
-    "blocklistsMatch": [],
-}
+def _clean_response_for_both_guardrails(request: httpx.Request) -> dict[str, object]:
+    documents: Final = json.loads(request.content).get("documents") or ()
+    return {
+        "userPromptAnalysis": {"attackDetected": False},
+        "documentsAnalysis": [{"attackDetected": False} for _ in documents],
+        "categoriesAnalysis": [],
+        "blocklistsMatch": [],
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -37,7 +40,7 @@ def capturing_handler() -> tuple[AsyncHTTPHandler, Sequence[httpx.Request]]:
 
     def _record(request: httpx.Request) -> httpx.Response:
         sent.append(request)
-        return httpx.Response(200, json=CLEAN_RESPONSE_FOR_BOTH_GUARDRAILS)
+        return httpx.Response(200, json=_clean_response_for_both_guardrails(request))
 
     handler: Final = AsyncHTTPHandler()
     handler.client = httpx.AsyncClient(transport=httpx.MockTransport(_record))

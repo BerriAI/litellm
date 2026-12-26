@@ -751,6 +751,41 @@ async def test_logs_reports_post_call_flag_when_pre_call_allowed():
     ]
 
 
+SCANS = [{"filterMatchState": "NO_MATCH_FOUND"}, {"filterMatchState": "NO_MATCH_FOUND"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "response", "expected_reason"),
+    [
+        ("model_armor", SCANS, str(SCANS)),
+        ("presidio", [{"entity_type": "EMAIL_ADDRESS", "score": 1.0}], None),
+        ("litellm_content_filter", [], None),
+        (None, [{"entity_type": "EMAIL_ADDRESS"}], None),
+    ],
+)
+async def test_logs_reports_a_reason_for_a_passed_list_response_only_from_model_armor(
+    provider, response, expected_reason
+):
+    log = _spend_log("r-list", "success")
+    log.metadata["guardrail_information"][0].update(guardrail_provider=provider, guardrail_response=response)
+    prisma = _prisma(index_find_many=[_index_row("r-list")])
+    prisma.db.litellm_spendlogs.find_many = AsyncMock(return_value=[log])
+    p1, p2 = _patches(prisma, _config_handler())
+    with p1, p2:
+        resp = await guardrails_usage_logs(
+            guardrail_id="cc-flag",
+            policy_id=None,
+            page=1,
+            page_size=50,
+            action=None,
+            start_date=START,
+            end_date=END,
+            user_api_key_dict=ADMIN,
+        )
+    assert [(log.id, log.action, log.reason) for log in resp.logs] == [("r-list", "passed", expected_reason)]
+
+
 # ---- date window cap (LIT-5762) ---------------------------------------------
 
 

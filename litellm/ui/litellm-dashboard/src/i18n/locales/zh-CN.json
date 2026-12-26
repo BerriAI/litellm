@@ -13065,7 +13065,7 @@
         },
         "skipToolMessages": {
           "label": "护栏跳过工具消息",
-          "hint": "仅对统一护栏生效。检查 OpenAI 聊天和 Anthropic 消息时跳过 role: tool 消息，模型仍接收完整消息。跟随全局默认时使用 litellm_settings.skip_tool_message_in_guardrail。"
+          "hint": "对统一护栏以及 Azure Prompt Shield、Azure Text Moderation、Model Armor 和 Guardrails AI生效。检查 OpenAI 聊天和 Anthropic 消息时跳过 role: tool 消息，模型仍接收完整消息。跟随全局默认时使用 litellm_settings.skip_tool_message_in_guardrail。"
         }
       },
       "endpoint": {
@@ -13400,7 +13400,7 @@
         "skipSystemMessagesLabel": "护栏跳过系统消息",
         "skipSystemMessagesHint": "统一护栏检查时跳过 role: system 消息，LLM 仍接收完整消息。跟随全局默认时使用 litellm_settings.skip_system_message_in_guardrail。",
         "skipToolMessagesLabel": "护栏跳过工具消息",
-        "skipToolMessagesHint": "统一护栏检查时跳过 role: tool 消息，LLM 仍接收完整消息。跟随全局默认时使用 litellm_settings.skip_tool_message_in_guardrail。",
+        "skipToolMessagesHint": "统一护栏以及 Azure Prompt Shield、Azure Text Moderation、Model Armor 和 Guardrails AI检查时跳过 role: tool 消息，LLM 仍接收完整消息。跟随全局默认时使用 litellm_settings.skip_tool_message_in_guardrail。",
         "sections": {
           "piiProtection": "PII 保护",
           "providerSettings": "提供商设置",

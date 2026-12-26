@@ -1,7 +1,7 @@
 import asyncio
 import functools
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from typing import Final, Protocol
 
@@ -78,6 +78,14 @@ async def finish_even_if_cancelled(work: Awaitable[None]) -> None:
         with anyio.CancelScope(shield=True):
             _ = await asyncio.wait((task,))
         raise
+
+
+async def gather_then_raise_first_failure(awaitables: Iterable[Awaitable[T_Retval]]) -> tuple[T_Retval, ...]:
+    outcomes: Final = await asyncio.gather(*awaitables, return_exceptions=True)
+    failure: Final = next((outcome for outcome in outcomes if isinstance(outcome, BaseException)), None)
+    if failure is not None:
+        raise failure
+    return tuple(outcome for outcome in outcomes if not isinstance(outcome, BaseException))
 
 
 def is_event_loop_running() -> bool:
