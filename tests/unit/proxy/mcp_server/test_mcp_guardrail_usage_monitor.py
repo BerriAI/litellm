@@ -15,13 +15,25 @@ the bridge (which native guardrails depend on), including on the block path.
 
 import asyncio
 import datetime
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, Final, Literal
 from unittest import mock
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 
+import litellm
+from litellm.caching.caching import DualCache
+from litellm.cost.shared.guardrail_cost import guardrail_information_cost
 from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_guardrail import CustomGuardrail, log_guardrail_information
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server import mcp_server_manager as MOD
+from litellm.proxy.mcp_server import operations
+from litellm.proxy.utils import ProxyLogging
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 
 class _FakeLoggingObj:
@@ -310,3 +322,264 @@ async def test_call_tool_threads_logging_obj_into_both_hooks():
         )
 
     assert seen == {"pre_call": logging_obj, "during_call": logging_obj}
+
+
+POST_GUARDRAIL: Final = "post-mcp-guardrail"
+
+
+class _ToolResultGuardrail(CustomGuardrail):
+    def __init__(self, *, blocked_text: str | None) -> None:
+        super().__init__(guardrail_name=POST_GUARDRAIL, event_hook=GuardrailEventHooks.post_mcp_call, default_on=False)
+        self.blocked_text = blocked_text
+
+    @log_guardrail_information
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if self.blocked_text in inputs.get("texts", ()):
+            raise GuardrailRaisedException(guardrail_name=POST_GUARDRAIL, message="tool result blocked")
+        return inputs
+
+
+def _tool_call_logger() -> Logging:
+    logging_obj: Final = Logging(
+        model="MCP: tickets-get_ticket",
+        messages=[{"role": "user", "content": "tool call"}],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=datetime.datetime(2026, 7, 14),
+        litellm_call_id="post-mcp-call",
+        function_id="post-mcp-call-fn",
+    )
+    logging_obj.update_environment_variables(litellm_params={"metadata": {}}, optional_params={})
+    return logging_obj
+
+
+@pytest.fixture
+def post_guardrail(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    ProxyLogging._callback_capabilities_cache.clear()
+    yield
+    ProxyLogging._callback_capabilities_cache.clear()
+
+
+def _logged_runs(logging_obj: Logging) -> list[tuple[str, str, str]]:
+    metadata: Final = logging_obj.model_call_details["litellm_params"]["metadata"]
+    return [
+        (entry["guardrail_name"], entry["guardrail_mode"], entry["guardrail_status"])
+        for entry in metadata.get("standard_logging_guardrail_information", [])
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("post_guardrail")
+@pytest.mark.parametrize(
+    ("blocks", "status"), [(False, "success"), (True, "guardrail_intervened")], ids=["passes", "blocks"]
+)
+@pytest.mark.parametrize("selected_by", ["key", "server"])
+async def test_post_mcp_call_evaluation_is_recorded_on_the_tool_call_logger(
+    monkeypatch: pytest.MonkeyPatch, blocks: bool, status: str, selected_by: str
+) -> None:
+    """``post_mcp_call`` guardrails also run against a request dict the tool call is not
+    logged from, so their record has to be bridged onto the tool call's logger like the
+    pre and during records, on the block path too. A guardrail the key selects runs on
+    the merged-auth request dict, and one the server lists runs on the logger's own
+    ``model_call_details``."""
+    monkeypatch.setattr(litellm, "callbacks", [_ToolResultGuardrail(blocked_text="tool output" if blocks else None)])
+    logging_obj: Final = _tool_call_logger()
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
+    run: Final = operations._run_post_mcp_call_guardrails(
+        result=CallToolResult(content=[TextContent(type="text", text="tool output")]),
+        litellm_logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=caller.model_copy() if selected_by == "key" else None,
+        request_data={},
+        server_guardrails=(POST_GUARDRAIL,) if selected_by == "server" else (),
+    )
+
+    if blocks:
+        with pytest.raises(GuardrailRaisedException):
+            await run
+    else:
+        await run
+
+    assert _logged_runs(logging_obj) == [(POST_GUARDRAIL, "post_mcp_call", status)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("post_guardrail")
+@pytest.mark.parametrize("withheld", [None, "step 2"], ids=["progress-passes", "progress-withheld"])
+@pytest.mark.parametrize("selected_by", ["key", "server"])
+async def test_progress_message_scans_are_not_recorded_as_runs_of_the_tool_call(
+    monkeypatch: pytest.MonkeyPatch, withheld: str | None, selected_by: str
+) -> None:
+    """Every progress message is scanned before it is relayed, but the tool call records one
+    ``post_mcp_call`` run per guardrail, the scan of its final result, so a withheld progress
+    message does not show a tool call that succeeded as blocked."""
+    monkeypatch.setattr(litellm, "callbacks", [_ToolResultGuardrail(blocked_text=withheld)])
+    logging_obj: Final = _tool_call_logger()
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
+    guardrail_auth: Final = caller.model_copy() if selected_by == "key" else None
+    server_guardrails: Final = (POST_GUARDRAIL,) if selected_by == "server" else ()
+    relayed: Final[list[str | None]] = []
+
+    async def host(progress: float, total: float | None, message: str | None = None) -> None:
+        relayed.append(message)
+
+    forward: Final = operations._guarded_progress_callback(
+        callback=host,
+        logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=guardrail_auth,
+        request_data={},
+        server_guardrails=server_guardrails,
+    )
+    assert forward is not None
+    for step in (1, 2, 3):
+        await forward(step, 3, f"step {step}")
+    await operations._run_post_mcp_call_guardrails(
+        result=CallToolResult(content=[TextContent(type="text", text="tool output")]),
+        litellm_logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=guardrail_auth,
+        request_data={},
+        server_guardrails=server_guardrails,
+    )
+
+    assert relayed == ["step 1", None if withheld else "step 2", "step 3"]
+    assert _logged_runs(logging_obj) == [(POST_GUARDRAIL, "post_mcp_call", "success")]
+
+
+class _OverlappingGuardrail(CustomGuardrail):
+    """Holds a progress scan open until the result scan starts, and the result scan open until
+    the progress message is relayed, so the progress scan finishes during the result scan."""
+
+    def __init__(self, *, withholds: bool) -> None:
+        super().__init__(guardrail_name=POST_GUARDRAIL, event_hook=GuardrailEventHooks.post_mcp_call, default_on=False)
+        self.withholds = withholds
+        self.result_scan_started = asyncio.Event()
+        self.progress_relayed = asyncio.Event()
+
+    @log_guardrail_information
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if inputs.get("texts") == ["tool output"]:
+            self.result_scan_started.set()
+            await self.progress_relayed.wait()
+            return inputs
+        await self.result_scan_started.wait()
+        if self.withholds:
+            raise GuardrailRaisedException(guardrail_name=POST_GUARDRAIL, message="progress blocked")
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("post_guardrail")
+@pytest.mark.parametrize("withholds", [False, True], ids=["progress-passes", "progress-withheld"])
+@pytest.mark.parametrize("selected_by", ["key", "server"])
+async def test_a_progress_scan_that_finishes_during_the_result_scan_is_not_recorded(
+    monkeypatch: pytest.MonkeyPatch, withholds: bool, selected_by: str
+) -> None:
+    guardrail: Final = _OverlappingGuardrail(withholds=withholds)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    logging_obj: Final = _tool_call_logger()
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
+    guardrail_auth: Final = caller.model_copy() if selected_by == "key" else None
+    server_guardrails: Final = (POST_GUARDRAIL,) if selected_by == "server" else ()
+    relayed: Final[list[str | None]] = []
+
+    async def host(progress: float, total: float | None, message: str | None = None) -> None:
+        relayed.append(message)
+        guardrail.progress_relayed.set()
+
+    forward: Final = operations._guarded_progress_callback(
+        callback=host,
+        logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=guardrail_auth,
+        request_data={},
+        server_guardrails=server_guardrails,
+    )
+    assert forward is not None
+    progress: Final = asyncio.create_task(forward(1, 1, "step 1"))
+    await asyncio.wait_for(
+        operations._run_post_mcp_call_guardrails(
+            result=CallToolResult(content=[TextContent(type="text", text="tool output")]),
+            litellm_logging_obj=logging_obj,
+            original_auth=caller,
+            guardrail_auth=guardrail_auth,
+            request_data={},
+            server_guardrails=server_guardrails,
+        ),
+        timeout=5,
+    )
+    await asyncio.wait_for(progress, timeout=5)
+
+    assert relayed == [None if withholds else "step 1"]
+    assert _logged_runs(logging_obj) == [(POST_GUARDRAIL, "post_mcp_call", "success")]
+
+
+class _PricedGuardrail(CustomGuardrail):
+    def __init__(self, *, blocks: bool) -> None:
+        super().__init__(guardrail_name=POST_GUARDRAIL, event_hook=GuardrailEventHooks.post_mcp_call, default_on=False)
+        self.blocks = blocks
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={"scanned": True},
+            request_data=request_data,
+            guardrail_status="guardrail_intervened" if self.blocks else "success",
+            event_type=GuardrailEventHooks.post_mcp_call,
+            tracing_detail={"guardrail_cost": 0.25},
+        )
+        if self.blocks:
+            raise GuardrailRaisedException(guardrail_name=POST_GUARDRAIL, message="tool result blocked")
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("post_guardrail")
+@pytest.mark.parametrize("blocks", [False, True], ids=["passes", "blocks"])
+@pytest.mark.parametrize("selected_by", ["key", "server"])
+async def test_a_priced_post_mcp_call_run_is_recorded_without_adding_its_cost_to_spend(
+    monkeypatch: pytest.MonkeyPatch, blocks: bool, selected_by: str
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_PricedGuardrail(blocks=blocks)])
+    logging_obj: Final = _tool_call_logger()
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
+    run: Final = operations._run_post_mcp_call_guardrails(
+        result=CallToolResult(content=[TextContent(type="text", text="tool output")]),
+        litellm_logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=caller.model_copy() if selected_by == "key" else None,
+        request_data={},
+        server_guardrails=(POST_GUARDRAIL,) if selected_by == "server" else (),
+    )
+
+    if blocks:
+        with pytest.raises(GuardrailRaisedException):
+            await run
+    else:
+        await run
+
+    logged: Final = logging_obj.model_call_details["litellm_params"]["metadata"][
+        "standard_logging_guardrail_information"
+    ]
+    assert [(entry["guardrail_cost"], entry["guardrail_cost_in_spend"]) for entry in logged] == [(0.25, False)]
+    assert guardrail_information_cost(logged) == 0.0
