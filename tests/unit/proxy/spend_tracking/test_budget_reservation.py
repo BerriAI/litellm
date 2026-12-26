@@ -1070,21 +1070,17 @@ def _mp4_base64(seconds: int) -> str:
 
 
 def _gemini_media_part(kind: str) -> dict[str, object]:
-    from tests.unit.proxy.spend_tracking.test_input_tokens import _one_page_pdf_base64
-
     match kind:
         case "inline-image":
             return {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
         case "file-image":
             return {"fileData": {"mimeType": "image/jpeg", "fileUri": "gs://b/cat.jpg"}}
-        case "inline-pdf":
-            return {"inlineData": {"mimeType": "application/pdf", "data": _one_page_pdf_base64()}}
         case _:
             return {"inlineData": {"mimeType": "video/mp4", "data": _mp4_base64(20)}}
 
 
 @pytest.mark.parametrize("route", GEMINI_ROUTES)
-@pytest.mark.parametrize("kind", ["inline-image", "file-image", "inline-pdf", "inline-video"])
+@pytest.mark.parametrize("kind", ["inline-image", "file-image", "inline-video"])
 def test_a_gemini_media_body_reserves_its_counted_media_not_the_context_window(route: str, kind: str) -> None:
     body: Final = _gemini_media_body(_gemini_media_part(kind))
     counted: Final = count_input_tokens_for_model(request_body=body, model=GEMINI_MODEL)
@@ -1164,6 +1160,7 @@ async def test_a_gemini_image_body_on_a_deployment_with_no_context_window_still_
     "unsized",
     [
         {"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/gif", "data": "R0lGODlh"}}]}]},
+        {"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0xLjQK"}}]}]},
         {"contents": [{"role": "user", "parts": [{"fileData": {"mimeType": "video/mp4", "fileUri": "gs://b/a.mp4"}}]}]},
         {
             "contents": [
@@ -1172,7 +1169,7 @@ async def test_a_gemini_image_body_on_a_deployment_with_no_context_window_still_
         },
         GEMINI_QUESTION | {"tools": [{"googleSearch": {}}]},
     ],
-    ids=["inline-gif", "file-video", "file-pdf", "google-search"],
+    ids=["inline-gif", "inline-pdf", "file-video", "file-pdf", "google-search"],
 )
 def test_a_gemini_body_whose_input_google_sizes_on_its_side_reserves_the_whole_window(
     unsized: dict[str, object],

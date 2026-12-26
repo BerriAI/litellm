@@ -729,7 +729,7 @@ def test_a_gemini_part_media_resolution_wins_over_the_config_one(config_field: s
 def test_a_gemini_part_resolution_that_sets_no_level_keeps_the_config_one(part_resolution: object) -> None:
     high_config: Final = {"generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}}
 
-    for media in (_image(), _pdf_part(_REPORT_PAGES), _video(20)):
+    for media in (_image(), _video(20)):
         assert _gemini_media_tokens(media | {"mediaResolution": part_resolution}, **high_config) == (
             _gemini_media_tokens(media, **high_config)
         )
@@ -743,161 +743,6 @@ def test_a_gemini_body_setting_media_resolution_under_two_config_names_counts_th
     )
 
     assert both == _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_HIGH"))
-
-
-def _pdf_stream(data: bytes, fields: bytes = b"") -> bytes:
-    return b"<< " + fields + f"/Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
-
-
-def _pdf_document(bodies: Sequence[bytes]) -> str:
-    objects: Final = tuple(f"{n} 0 obj\n".encode() + body + b"\nendobj\n" for n, body in enumerate(bodies, start=1))
-    header: Final = b"%PDF-1.4\n"
-    offsets: Final = tuple(len(header) + sum(len(obj) for obj in objects[:index]) for index in range(len(objects)))
-    xref: Final = f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode() + b"".join(
-        f"{offset:010d} 00000 n \n".encode() for offset in offsets
-    )
-    trailer: Final = (
-        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{offsets[-1] + len(objects[-1])}\n%%EOF\n"
-    ).encode()
-    return base64.b64encode(header + b"".join(objects) + xref + trailer).decode()
-
-
-def _pdf_base64(pages: Sequence[str]) -> str:
-    page_ids: Final = range(4, 4 + 2 * len(pages), 2)
-    kids: Final = " ".join(f"{page_id} 0 R" for page_id in page_ids)
-    page_objects: Final = tuple(
-        (
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
-            + f"/Contents {page_id + 1} 0 R >>".encode(),
-            _pdf_stream(stream),
-        )
-        for page_id, stream in zip(page_ids, (f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode() for text in pages))
-    )
-    return _pdf_document(
-        (
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            f"<< /Type /Pages /Count {len(pages)} /Kids [ {kids} ] >>".encode(),
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            *(body for page in page_objects for body in page),
-        )
-    )
-
-
-def _pdf_drawing_text_through_a_form_and_an_annotation(form_text: str, annotation_text: str) -> str:
-    form: Final = b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
-    return _pdf_document(
-        (
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Count 1 /Kids [ 4 0 R ] >>",
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> "
-            b"/XObject << /Fm1 6 0 R >> >> /Contents 5 0 R /Annots [ 7 0 R ] >>",
-            _pdf_stream(b"q /Fm1 Do Q"),
-            _pdf_stream(f"BT /F1 12 Tf 72 720 Td ({form_text}) Tj ET".encode(), form),
-            b"<< /Type /Annot /Subtype /FreeText /Rect [72 72 540 144] /AP << /N 8 0 R >> >>",
-            _pdf_stream(f"BT /F1 10 Tf 2 2 Td ({annotation_text}) Tj ET".encode(), form),
-        )
-    )
-
-
-def _pdf_drawing_forms(forms: int) -> str:
-    form: Final = b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
-    names: Final = " ".join(f"/Fm{index} {6 + index} 0 R" for index in range(forms))
-    draws: Final = " ".join(f"q /Fm{index} Do Q" for index in range(forms)).encode()
-    return _pdf_document(
-        (
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Count 1 /Kids [ 4 0 R ] >>",
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> "
-            + f"/XObject << {names} >> >> /Contents 5 0 R >>".encode(),
-            _pdf_stream(draws),
-            *(_pdf_stream(f"BT /F1 12 Tf 72 720 Td (Cell {index}) Tj ET".encode(), form) for index in range(forms)),
-        )
-    )
-
-
-def _pdf_part(pages: Sequence[str], resolution: object = None) -> dict[str, object]:
-    pdf: Final = {"inlineData": {"mimeType": "application/pdf", "data": _pdf_base64(pages)}}
-    return pdf if resolution is None else pdf | {"mediaResolution": {"level": resolution}}
-
-
-_REPORT_PAGES: Final = (
-    "Revenue grew eleven percent while churn fell to two percent.",
-    "Operating margin held at thirty one percent for the third quarter.",
-    "Headcount rose by forty engineers across the platform teams.",
-)
-
-
-@pytest.mark.parametrize(
-    ("resolution", "billed_page_image"),
-    [
-        # IMAGE tokens per page Vertex AI and AI Studio billed gemini-3.8-flash and gemini-4-neon for a 5-page text PDF
-        # on 2026-12-25 (2,600, 1,330 and 5,510 for the document)
-        pytest.param(None, 520, id="unspecified"),
-        pytest.param("MEDIA_RESOLUTION_LOW", 266, id="low"),
-        pytest.param("MEDIA_RESOLUTION_HIGH", 1102, id="high"),
-    ],
-)
-def test_an_inline_gemini_pdf_counts_each_page_image_and_its_text(
-    resolution: str | None, billed_page_image: int
-) -> None:
-    page_text: Final = sum(litellm.token_counter(model=GEMINI_MODEL, text=page) for page in _REPORT_PAGES)
-
-    assert _gemini_media_tokens(_pdf_part(_REPORT_PAGES, resolution)) >= (
-        len(_REPORT_PAGES) * billed_page_image + page_text + _GEMINI_MEDIA_PREAMBLE_TOKENS
-    )
-
-
-def test_an_inline_gemini_pdf_holds_a_token_for_every_digit_of_its_text_because_gemini_bills_each_digit() -> None:
-    # On 2026-12-25 gemini-4-neon on AI Studio billed 4,726 TEXT tokens for the native text of a 2-page ledger PDF
-    # that LiteLLM's tokenizer counts at 2,867, since Gemini's tokenizer splits every digit, and gemini-4-hydrogen
-    # billed a 20-page number table 540 IMAGE tokens a page and 103,307 TEXT tokens for 102,530 bytes of page text,
-    # about 37 tokens a page past one per byte
-    ledger: Final = tuple(f"{page} " + " ".join(f"{page}{row:06d}{row * 7919 % 10**9:09d}" for row in range(60)) for page in (1, 2))
-
-    assert _gemini_media_tokens(_pdf_part(ledger)) >= (
-        len(ledger) * (540 + 37) + sum(map(len, ledger)) + _GEMINI_MEDIA_PREAMBLE_TOKENS
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_gemini_body_with_an_inline_pdf_is_counted_without_blocking_the_event_loop() -> None:
-    request_body: Final = {"contents": [_user({"text": "Summarize it."}, _pdf_part(_REPORT_PAGES))]}
-
-    counting: Final = asyncio.create_task(
-        count_input_tokens(request_body=request_body, raw_body=None, models=(GEMINI_MODEL,))
-    )
-    await asyncio.sleep(0)
-
-    assert not counting.done()
-    assert (await counting)[GEMINI_MODEL] == count_input_tokens_for_model(request_body=request_body, model=GEMINI_MODEL)
-
-
-@pytest.mark.parametrize(("forms", "sized"), [(256, True), (257, False)])
-def test_an_inline_gemini_pdf_with_more_xobjects_than_one_request_reads_is_unsized(forms: int, sized: bool) -> None:
-    pdf: Final = {"inlineData": {"mimeType": "application/pdf", "data": _pdf_drawing_forms(forms)}}
-
-    assert (_gemini_tokens(_user({"text": "Summarize it."}, pdf)) is not None) is sized
-
-
-def test_text_an_inline_gemini_pdf_draws_through_a_form_or_an_annotation_counts_like_page_text() -> None:
-    form_text: Final = "Quarterly revenue by region and segment. " * 80
-    annotation_text: Final = "Reviewer note on the revenue table. " * 60
-    pdf: Final = _pdf_drawing_text_through_a_form_and_an_annotation(form_text, annotation_text)
-
-    assert _gemini_media_tokens({"inlineData": {"mimeType": "application/pdf", "data": pdf}}) >= (
-        520 + len(form_text) + len(annotation_text) + _GEMINI_MEDIA_PREAMBLE_TOKENS
-    )
-
-
-@pytest.mark.parametrize(("pages", "sized"), [(1000, True), (1001, False)])
-def test_an_inline_gemini_pdf_past_the_thousand_pages_gemini_reads_is_unsized_rather_than_read(
-    pages: int, sized: bool
-) -> None:
-    counted: Final = _gemini_tokens(_user({"text": "Summarize it."}, _pdf_part(tuple(f"Page {page}." for page in range(pages)))))
-
-    assert (counted is not None) is sized
 
 
 @pytest.mark.parametrize(("images", "sized"), [(1, True), (2, False)])
@@ -919,20 +764,10 @@ def test_a_gemini_media_count_that_reaches_the_served_model_window_is_unsized(
     assert (counted is not None) is sized
 
 
-def test_each_page_of_an_inline_gemini_pdf_adds_its_page_image_and_its_text() -> None:
-    two_pages: Final = _gemini_media_tokens(_pdf_part(_REPORT_PAGES[:2]))
-    three_pages: Final = _gemini_media_tokens(_pdf_part(_REPORT_PAGES))
-
-    assert three_pages - two_pages >= 520 + litellm.token_counter(model=GEMINI_MODEL, text=_REPORT_PAGES[2])
-
-
 @pytest.mark.parametrize("level", ["MEDIA_RESOLUTION_SUPER_HIGH", 7])
 def test_a_gemini_media_resolution_level_gemini_does_not_list_counts_the_largest(level: object) -> None:
     assert _gemini_media_tokens(_image(resolution=level)) == (
         _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_ULTRA_HIGH"))
-    )
-    assert _gemini_media_tokens(_pdf_part(_REPORT_PAGES[:1], level)) == (
-        _gemini_media_tokens(_pdf_part(_REPORT_PAGES[:1], "MEDIA_RESOLUTION_HIGH"))
     )
 
 
@@ -1045,7 +880,6 @@ def test_media_for_a_name_no_provider_serves_is_unsized() -> None:
     "media",
     [
         pytest.param(_image(), id="image"),
-        pytest.param(_pdf_part(_REPORT_PAGES[:1]), id="pdf"),
         pytest.param(_video(3), id="video"),
     ],
 )
@@ -1077,6 +911,7 @@ def test_media_routing_may_send_to_a_gemini_model_that_takes_no_part_media_resol
             {},
             id="inline-pdf",
         ),
+        pytest.param({"inlineData": {"mimeType": "application/pdf", "data": _one_page_pdf_base64()}}, {}, id="readable-pdf"),
         pytest.param({"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}, {}, id="inline-video"),
         pytest.param({"inlineData": {"mimeType": "text/plain", "data": "aGVsbG8="}}, {}, id="inline-text-file"),
         pytest.param({"inlineData": "not-an-object"}, {}, id="malformed-inline-data"),

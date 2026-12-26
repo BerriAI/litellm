@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property, partial
-from itertools import accumulate, chain, islice, repeat
+from itertools import accumulate, chain, islice
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
@@ -2216,127 +2216,6 @@ def _read_pdf_pages(data_url: str, count_function: TokenCounterFunction) -> tupl
     if reader is None:
         return None
     return _pdf_or_none(lambda: tuple(_read_pdf_page(page, count_function) for page in reader.pages))
-
-
-_PDF_MAX_STREAM_BOUND_XOBJECTS: Final = 256
-
-
-def inline_pdf_page_stream_bytes(data_url: str, max_pages: int) -> tuple[int, ...] | None:
-    """The decoded length of every stream each page of an inline PDF draws, its content, form XObjects and annotation
-    appearances, a ceiling on the text the page shows that needs no text extraction, since every glyph a page shows
-    takes at least a byte of those streams. None when the PDF cannot be read, has more than `max_pages` pages, nests
-    forms past `PDF_MAX_FORM_XOBJECT_DEPTH`, or holds more than `_PDF_MAX_STREAM_BOUND_XOBJECTS` XObjects, which bounds
-    the objects read for one request."""
-    reader: Final = _inline_pdf_reader(data_url)
-    if reader is None:
-        return None
-    return _pdf_or_none(lambda: None if len(reader.pages) > max_pages else _pdf_document_stream_bytes(reader.pages))
-
-
-@dataclass(frozen=True, slots=True)
-class _PdfStreamCount:
-    pages: tuple[int, ...]
-    xobjects: frozenset[int]
-
-
-def _pdf_document_stream_bytes(pages: Sequence[_PdfPage]) -> tuple[int, ...] | None:
-    count: _PdfStreamCount | None = _PdfStreamCount(  # rebind-ok: folds the pages, recursion is banned
-        pages=(), xobjects=frozenset()
-    )
-    for page in pages:
-        if count is None:
-            return None
-        count = _pdf_count_page(count, page)
-    return None if count is None else count.pages
-
-
-def _pdf_count_page(count: _PdfStreamCount, page: _PdfPage) -> _PdfStreamCount | None:
-    page_dictionary: Final = _pdf_dictionary(page)
-    if page_dictionary is None:
-        return None
-    contents: Final = page.get_contents()
-    roots: Final = (*_pdf_xobject_entries(page_dictionary), *_pdf_annotation_streams(page_dictionary))
-    walked: Final = _pdf_stream_walk(_PdfStreamWalk(frontier=roots, seen=frozenset(), total=0, xobjects=count.xobjects))
-    if walked is None:
-        return None
-    page_bytes: Final = walked.total + (len(contents.get_data()) if contents is not None else 0)
-    return _PdfStreamCount(pages=(*count.pages, page_bytes), xobjects=walked.xobjects)
-
-
-def _pdf_xobject_entries(container: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    xobjects: Final = _pdf_xobjects(container, None)
-    if xobjects is None:
-        return ()
-    resolved: Final = (_pdf_dictionary(_pdf_value(xobjects, name)) for name in tuple(xobjects))
-    return tuple(xobject for xobject in resolved if xobject is not None)
-
-
-def _pdf_annotation_streams(page: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    entries: Final = as_object_list(_pdf_value(page, "/Annots")) or ()
-    appearances: Final = (_pdf_dictionary(_pdf_value(entry, "/AP")) for entry in map(_pdf_resolved, entries) if entry)
-    normal: Final = (_pdf_dictionary(_pdf_value(appearance, "/N")) for appearance in appearances if appearance)
-    return tuple(chain.from_iterable(map(_pdf_appearance_states, (state for state in normal if state is not None))))
-
-
-def _pdf_resolved(node: object) -> Mapping[str, object] | None:
-    get_object: Final = getattr(node, "get_object", None)
-    return _pdf_dictionary(get_object() if callable(get_object) else node)
-
-
-def _pdf_appearance_states(appearance: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    if _pdf_stream_data(appearance) is not None:
-        return (appearance,)
-    states: Final = (_pdf_dictionary(_pdf_value(appearance, name)) for name in tuple(appearance))
-    return tuple(state for state in states if state is not None and _pdf_stream_data(state) is not None)
-
-
-def _pdf_stream_data(node: Mapping[str, object]) -> bytes | None:
-    get_data: Final = getattr(node, "get_data", None)
-    data: Final = get_data() if callable(get_data) else None
-    return data if isinstance(data, bytes) else None
-
-
-def _pdf_stream_bytes(stream: Mapping[str, object]) -> int:
-    return len(_pdf_stream_data(stream) or b"")
-
-
-@dataclass(frozen=True, slots=True)
-class _PdfStreamWalk:
-    frontier: tuple[Mapping[str, object], ...]
-    seen: frozenset[int]
-    total: int
-    xobjects: frozenset[int]
-
-
-def _pdf_next_stream_walk(walk: _PdfStreamWalk) -> _PdfStreamWalk | None:
-    xobjects: Final = walk.xobjects | frozenset(map(id, walk.frontier))
-    if len(xobjects) > _PDF_MAX_STREAM_BOUND_XOBJECTS:
-        return None
-    forms: Final = {
-        id(stream): stream
-        for stream in walk.frontier
-        if id(stream) not in walk.seen and _pdf_value(stream, "/Subtype") != "/Image"
-    }
-    referenced: Final = sum(len(entries) for entries in map(_pdf_xobjects, forms.values(), repeat(None)) if entries)
-    if len(xobjects) + referenced > _PDF_MAX_STREAM_BOUND_XOBJECTS:
-        return None
-    return _PdfStreamWalk(
-        frontier=tuple(chain.from_iterable(map(_pdf_xobject_entries, forms.values()))),
-        seen=walk.seen | forms.keys(),
-        total=walk.total + sum(map(_pdf_stream_bytes, forms.values())),
-        xobjects=xobjects,
-    )
-
-
-def _pdf_stream_walk(walk: _PdfStreamWalk) -> _PdfStreamWalk | None:
-    current: _PdfStreamWalk = walk  # rebind-ok: breadth-first walk, recursion is banned
-    for _ in range(PDF_MAX_FORM_XOBJECT_DEPTH):
-        if not current.frontier:
-            return current
-        if (next_walk := _pdf_next_stream_walk(current)) is None:
-            return None
-        current = next_walk
-    return None if current.frontier else current
 
 
 def _read_claude_page_tokens(page: _ReadPdfPage) -> int:

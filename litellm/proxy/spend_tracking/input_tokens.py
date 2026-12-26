@@ -42,7 +42,6 @@ from litellm.litellm_core_utils.deployment_pricing import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
-    inline_pdf_page_stream_bytes,
     messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
@@ -73,8 +72,6 @@ TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS: Final = 30_000
 
 _OPENAI_PREFIX: Final = "openai/"
 
-_PDF_MIME_TYPE: Final = "application/pdf"
-
 REQUEST_BODY_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 _INPUT_SIZE_FIELDS: Final = (
@@ -101,14 +98,6 @@ def _approximate_input_size(request_body: Mapping[str, object]) -> int:
     and rendering rather than walking keeps mapping keys in the total, which a
     tool schema's property names are."""
     return sum(len(str(request_body.get(field, ""))) for field in _INPUT_SIZE_FIELDS)
-
-
-def _counts_on_event_loop(request_body: Mapping[str, object]) -> bool:
-    """Whether counting is cheap enough for the event loop: short input and no PDF, whose page parsing time its
-    compressed size does not bound."""
-    return _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS and not any(
-        _PDF_MIME_TYPE in str(request_body.get(field, "")).lower() for field in _INPUT_SIZE_FIELDS
-    )
 
 
 async def count_input_tokens(
@@ -148,7 +137,7 @@ async def _count_group(
     served_models: Sequence[str],
 ) -> Mapping[str, int]:
     async def python() -> Mapping[str, int]:
-        if _counts_on_event_loop(request_body):
+        if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
             return _count_input_tokens_for_models(request_body=request_body, models=models, served_models=served_models)
         return await asyncio.to_thread(
             _count_input_tokens_for_models,
@@ -461,7 +450,7 @@ class _GeminiCounter:
 
 @dataclass(frozen=True, slots=True)
 class _ResolutionTokens:
-    """The most tokens Gemini 3 and newer bill for one image, PDF page or video frame at each media resolution
+    """The most tokens Gemini 3 and newer bill for one image or video frame at each media resolution
     level, per https://aistudio.google.com/docs/media-resolution. A level Google does not list for the media holds
     the media's largest count."""
 
@@ -475,17 +464,12 @@ class _ResolutionTokens:
 _GEMINI_IMAGE_TOKENS: Final = _ResolutionTokens(
     MappingProxyType({"LOW": 280, "MEDIUM": 560, "HIGH": 1120, "ULTRA_HIGH": 2240}), default="HIGH"
 )
-_GEMINI_PDF_PAGE_TOKENS: Final = _ResolutionTokens(
-    MappingProxyType({"LOW": 280, "MEDIUM": 560, "HIGH": 1120}), default="MEDIUM"
-)
 _GEMINI_VIDEO_FRAME_TOKENS: Final = _ResolutionTokens(
     MappingProxyType({"LOW": 70, "MEDIUM": 70, "HIGH": 280}), default="LOW"
 )
 _GEMINI_MEDIA_PART_MARGIN_TOKENS: Final = 64
 _GEMINI_VIDEO_FRAME_MARGIN_TOKENS: Final = 32
-_GEMINI_PDF_PAGE_MARGIN_TOKENS: Final = 64
 _GEMINI_DEFAULT_VIDEO_FPS: Final = 1.0
-_GEMINI_PDF_MAX_COUNTED_PAGES: Final = 1000
 _GEMINI_IMAGE_MIME_TYPES: Final = frozenset(
     {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/heic", "image/heif"}
 )
@@ -605,10 +589,10 @@ def _thought_signature_tokens(part: Mapping[str, object]) -> int:
 
 
 def _gemini_media_tokens(part: Mapping[str, object], counter: _GeminiCounter) -> int | None:
-    """The input tokens of a part's inline or file media. Audio counts by its duration. An image, an inline PDF and
-    an inline MP4 or MOV video count at the most Gemini bills them for the part's media resolution, on models that
-    take a per-part media resolution, since those bill each image, page and frame up to a fixed count whatever its
-    pixels. Anything else stays unsized."""
+    """The input tokens of a part's inline or file media. Audio counts by its duration. An image and an inline MP4 or
+    MOV video count at the most Gemini bills them for the part's media resolution, on models that take a per-part
+    media resolution, since those bill each image and frame up to a fixed count whatever its pixels. Anything else,
+    a PDF included, stays unsized."""
     inline: Final = _first_mapping(part, _GEMINI_INLINE_DATA_FIELDS)
     media: Final = inline or _first_mapping(part, _GEMINI_FILE_DATA_FIELDS)
     mime: Final = _first_str(media, _GEMINI_MIME_TYPE_FIELDS).lower()
@@ -622,8 +606,6 @@ def _gemini_media_tokens(part: Mapping[str, object], counter: _GeminiCounter) ->
         return _GEMINI_MEDIA_PART_MARGIN_TOKENS + max(map(_GEMINI_IMAGE_TOKENS.at, level))
     if not isinstance(data, str):
         return None
-    if mime == _PDF_MIME_TYPE:
-        return _gemini_pdf_tokens(data, max(map(_GEMINI_PDF_PAGE_TOKENS.at, level)))
     if mime.startswith("video/"):
         return _gemini_video_tokens(data, part, max(map(_GEMINI_VIDEO_FRAME_TOKENS.at, level)), counter)
     return None
@@ -657,17 +639,6 @@ def _media_resolution_level(value: object) -> str | None:
     level: Final = fields.get("level") if fields is not None else value
     name: Final = str(level).upper().removeprefix("MEDIA_RESOLUTION_")
     return None if level is None or name == "UNSPECIFIED" else name
-
-
-def _gemini_pdf_tokens(data: str, page_tokens: int) -> int | None:
-    """Every page's image at `page_tokens` plus a token per decoded byte of the streams it draws and a page margin,
-    since Gemini 4 models bill each page's text with a tokenizer that splits digits and add text of their own per
-    page, and reading the streams costs a fraction of extracting the text."""
-    pages: Final = inline_pdf_page_stream_bytes(f"{PDF_DATA_URL_PREFIX}{data}", _GEMINI_PDF_MAX_COUNTED_PAGES)
-    if pages is None:
-        return None
-    page_margin: Final = page_tokens + _GEMINI_PDF_PAGE_MARGIN_TOKENS
-    return _GEMINI_MEDIA_PART_MARGIN_TOKENS + sum(page_margin + stream_bytes for stream_bytes in pages)
 
 
 def _gemini_video_tokens(
