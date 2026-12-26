@@ -19,6 +19,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.decisions_pricing import apply_decisions_pricing, decisions_pricing_fields
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
@@ -1426,7 +1427,7 @@ def _bound(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
-    per_model: Final = tuple(_model_shapes(model, llm_router) for model in models)
+    per_model: Final = tuple(_model_shapes(model, llm_router, route=route) for model in models)
     offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
     document: Final = _BoundDocument(
         models=tuple(
@@ -1484,6 +1485,11 @@ def _hold_for_row(
     input_tokens: int | None,
 ) -> tuple[float | None, float | None]:
     deployment_rows: Final = _deployment_price_rows(model_info)
+    rows: Final = (
+        tuple(_decisions_priced_row(row) for row in (model_info, *deployment_rows))
+        if _is_decisions_route(route)
+        else (model_info, *deployment_rows)
+    )
     document: Final = _BoundDocument(
         models=(
             _BoundModel(
@@ -1500,7 +1506,7 @@ def _hold_for_row(
         ),
         request=_request_caps(_WINDOW_OBJECT.validate_python(request_body), route),
     )
-    return model_cost_inputs.bound(document, (model_info, *deployment_rows))
+    return model_cost_inputs.bound(document, rows)
 
 
 def _offset_shape(shape: _CostShape, offset: int) -> _CostShape:
@@ -1548,7 +1554,7 @@ def _output_caps(
     )
 
 
-def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
+def _model_shapes(model: str, llm_router: Router | None, route: str = "") -> _ModelShapes:
     """Cost shapes to estimate a request against for one model group.
 
     Reservation runs before routing, so the deployment that will serve the request
@@ -1571,13 +1577,45 @@ def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
             exc_info=True,
         )
         return _NO_SHAPES
+    decisions_route: Final = _is_decisions_route(route)
     base_info: Final[Mapping[str, object]] = base.model_dump() if isinstance(base, ModelGroupInfo) else base
+    raw_deployment_rows: Final = _deployment_price_rows(base_info)
+    if decisions_route:
+        deployment_priced_infos: Final = tuple(_decisions_priced_row(d.model_info) for d in deployments)
+        deployment_rows: Final[tuple[Mapping[str, object], ...]] = tuple(
+            _decisions_priced_row(
+                row,
+                _decisions_overrides(deployments[index].model_info)
+                if len(raw_deployment_rows) == len(deployments)
+                else MappingProxyType({}),
+            )
+            for index, row in enumerate(raw_deployment_rows)
+        )
+        rate_sources: Final = deployment_priced_infos or deployment_rows
+        flat_input: Final = (
+            _decisions_group_rate("input_cost_per_token", base.input_cost_per_token, rate_sources)
+            if isinstance(base, ModelGroupInfo)
+            else None
+        )
+        flat_output: Final = (
+            _decisions_group_rate("output_cost_per_token", base.output_cost_per_token, rate_sources)
+            if isinstance(base, ModelGroupInfo)
+            else None
+        )
+        base_rows: Final[tuple[Mapping[str, object], ...]] = (
+            () if isinstance(base, ModelGroupInfo) else (_decisions_priced_row(base),)
+        )
+    else:
+        deployment_rows = raw_deployment_rows
+        flat_input = base.input_cost_per_token if isinstance(base, ModelGroupInfo) else None
+        flat_output = base.output_cost_per_token if isinstance(base, ModelGroupInfo) else None
+        base_rows = () if isinstance(base, ModelGroupInfo) else (base,)
     flat: Final = (
         _GroupRates(
             {
                 "from": "group",
-                "input": base.input_cost_per_token,
-                "output": base.output_cost_per_token,
+                "input": flat_input,
+                "output": flat_output,
                 "max_input_tokens": _to_int(base.max_input_tokens),
                 "max_output_tokens": _to_int(base.max_output_tokens),
             }
@@ -1585,8 +1623,6 @@ def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
         if isinstance(base, ModelGroupInfo)
         else _InfoRow({"from": "row", "row": 0})
     )
-    base_rows: Final = () if isinstance(base, ModelGroupInfo) else (base,)
-    deployment_rows: Final = _deployment_price_rows(base_info)
     deployment_refs: Final = tuple(range(len(base_rows), len(base_rows) + len(deployment_rows)))
     first_tier: Final = len(base_rows) + len(deployment_rows)
     return _ModelShapes(
@@ -2037,6 +2073,55 @@ def _deployment_output_count(key: str, deployment: _ServingDeployment) -> int | 
     if deployment.deployment is None:
         return None
     return _to_int(_get_value(deployment.deployment["litellm_params"], key))
+
+
+_DECISIONS_ROUTES: Final = frozenset(
+    {
+        "/decisions",
+        "/v1/decisions",
+        "/v1beta/decisions",
+        "/systemone",
+        "/v1/systemone",
+    }
+)
+
+
+def _is_decisions_route(route: str) -> bool:
+    return route.rstrip("/") in _DECISIONS_ROUTES
+
+
+def _decisions_overrides(row: Mapping[str, object]) -> Mapping[str, object]:
+    key: Final = row.get("key")
+    catalog_entry: Final = litellm.model_cost.get(key) if isinstance(key, str) else None
+    catalog_overrides: Final = decisions_pricing_fields(catalog_entry) if isinstance(catalog_entry, Mapping) else {}
+    row_overrides: Final = decisions_pricing_fields(row)
+    return {**catalog_overrides, **row_overrides}
+
+
+def _decisions_priced_row(
+    row: Mapping[str, object],
+    extra_overrides: Mapping[str, object] = MappingProxyType({}),
+) -> Mapping[str, object]:
+    overrides: Final = {**_decisions_overrides(row), **extra_overrides}
+    if not overrides:
+        return row
+    return {**apply_decisions_pricing(row), **overrides}
+
+
+def _decisions_group_rate(
+    field: str,
+    base_rate: float | None,
+    priced_rows: Sequence[Mapping[str, object]],
+) -> float | None:
+    if not priced_rows:
+        return base_rate
+    rates: Final = [
+        _to_float(row[field]) if field in row and row[field] is not None else base_rate for row in priced_rows
+    ]
+    resolved: Final = [rate for rate in rates if rate is not None]
+    if len(resolved) != len(priced_rows):
+        return base_rate
+    return max(resolved)
 
 
 def _is_input_only_route(route: str) -> bool:

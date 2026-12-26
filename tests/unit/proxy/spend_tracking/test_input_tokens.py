@@ -719,3 +719,62 @@ def test_input_audio_requests_reserve_at_least_the_serialised_fallback() -> None
     )
     assert text_count is not None
     assert text_count < fallback, "a text-only request must not be floored"
+
+
+def test_systemone_body_counts_state_and_questions() -> None:
+    state: Final = "customer asked for a refund"
+    questions: Final = {"q1": {"type": "noul", "instructions": "Is this a refund request?"}}
+    body: Final = {"model": CL100K_MODEL, "state": state, "questions": questions}
+
+    expected: Final = litellm.token_counter(model=CL100K_MODEL, text=state) + litellm.token_counter(
+        model=CL100K_MODEL, text=json.dumps(questions)
+    )
+    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL) == expected
+    assert count_input_tokens_for_model(request_body={"model": CL100K_MODEL, "state": state}, model=CL100K_MODEL) == (
+        litellm.token_counter(model=CL100K_MODEL, text=state)
+    )
+    assert count_input_tokens_for_model(
+        request_body={"model": CL100K_MODEL, "questions": questions}, model=CL100K_MODEL
+    ) == litellm.token_counter(model=CL100K_MODEL, text=json.dumps(questions))
+
+
+def test_decisions_body_counts_input_and_questions() -> None:
+    text_input: Final = "customer asked for a refund"
+    questions: Final = [{"type": "predicate", "name": "q1", "instructions": "Is this a refund request?"}]
+    body: Final = {"model": CL100K_MODEL, "input": text_input, "questions": questions}
+
+    input_only: Final = count_input_tokens_for_model(
+        request_body={"model": CL100K_MODEL, "input": text_input}, model=CL100K_MODEL
+    )
+    with_questions: Final = count_input_tokens_for_model(request_body=body, model=CL100K_MODEL)
+
+    assert input_only is not None and with_questions is not None
+    assert with_questions == input_only + litellm.token_counter(model=CL100K_MODEL, text=json.dumps(questions[0]))
+
+
+@pytest.mark.asyncio
+async def test_count_input_tokens_counts_decisions_questions_even_with_raw_body() -> None:
+    text_input: Final = "customer asked for a refund"
+    questions: Final = [{"type": "predicate", "name": "q1", "instructions": "Is this a refund request?"}]
+    body: Final = {"model": CL100K_MODEL, "input": text_input, "questions": questions}
+
+    counts: Final = await count_input_tokens(
+        request_body=body, raw_body=json.dumps(body).encode(), models=(CL100K_MODEL,)
+    )
+
+    assert counts[CL100K_MODEL] == count_input_tokens_for_model(request_body=body, model=CL100K_MODEL)
+
+
+@pytest.mark.asyncio
+async def test_large_systemone_state_offloads_tokenizing() -> None:
+    body: Final = {
+        "model": CL100K_MODEL,
+        "state": "x" * (TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS + 1),
+        "questions": {"q1": {"type": "noul", "instructions": "Refund?"}},
+    }
+
+    counting: Final = asyncio.create_task(count_input_tokens(request_body=body, raw_body=None, models=(CL100K_MODEL,)))
+    await asyncio.sleep(0)
+
+    assert not counting.done()
+    assert (await counting)[CL100K_MODEL] == count_input_tokens_for_model(request_body=body, model=CL100K_MODEL)
