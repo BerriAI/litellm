@@ -169,6 +169,7 @@ target-lexicon = "0.13.5"
 tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 moka = { version = "0.12.16", features = ["future"] }
+tikv-jemallocator = "0.8.0"
 strum = { version = "0.28.0", features = ["derive"] }
 struct-field-names-as-array = "0.3.0"
 url = "2.5.8"

@@ -85,6 +85,9 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6.11", features = ["catch-panic", "cors", "decompression-gzip", "decompression-zstd", "metrics", "propagate-header", "request-id", "set-header"] }
 uuid.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+tikv-jemallocator.workspace = true
+
 [dev-dependencies]
 chrono.workspace = true
 jsonwebtoken = { workspace = true, features = ["rust_crypto", "use_pem"] }
