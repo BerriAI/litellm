@@ -8230,15 +8230,19 @@ class _GeminiImageUpstream:
     def __init__(self, failing_request: int | None = None, prompt_tokens: int = 8) -> None:
         self.failing_request: Final = failing_request
         self.prompt_tokens: Final = prompt_tokens
+        self._lock: Final = threading.Lock()
         self.bodies: Final[
             list[Mapping[str, object]]
         ] = []  # mutable-ok: records each upstream request the handler sends
         self.wire_bodies: Final[list[bytes]] = []  # mutable-ok: retains the actual HTTP request buffers
 
     def respond(self, request: httpx.Request) -> httpx.Response:
-        self.bodies.append(json.loads(request.content))
-        self.wire_bodies.append(request.content)
-        if len(self.bodies) == self.failing_request:
+        body: Final = json.loads(request.content)
+        with self._lock:
+            self.bodies.append(body)
+            self.wire_bodies.append(request.content)
+            request_number: Final = len(self.bodies)
+        if request_number == self.failing_request:
             return httpx.Response(429, json={"error": {"message": "quota exceeded"}}, request=request)
         if request.url.path.endswith(":predict"):
             return httpx.Response(200, request=request, json={"predictions": [{"bytesBase64Encoded": "image-1"}]})
@@ -8249,7 +8253,7 @@ class _GeminiImageUpstream:
                 "candidates": [
                     {
                         "content": {
-                            "parts": [{"inlineData": {"mimeType": "image/png", "data": f"image-{len(self.bodies)}"}}]
+                            "parts": [{"inlineData": {"mimeType": "image/png", "data": f"image-{request_number}"}}]
                         }
                     }
                 ],
