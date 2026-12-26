@@ -32,7 +32,7 @@ export function getChangeColumns(t: TFunction<"translation", "agents.changes">):
           subtitle={
             <span className="flex flex-col wrap-anywhere whitespace-normal">
               {row.original.subtitle}
-              <span className="font-sans sm:hidden">{row.original.author}</span>
+              <span className="font-sans md:hidden">{row.original.author}</span>
               <span className="font-sans sm:hidden">{formatCellDate(new Date(row.original.createdAt), "date")}</span>
             </span>
           }
@@ -48,7 +48,11 @@ export function getChangeColumns(t: TFunction<"translation", "agents.changes">):
     {
       accessorKey: "author",
       header: t("columns.by"),
-      meta: WIDE_ONLY,
+      // The dialog only has room for this column at its full width, and a long email or ID wraps inside it.
+      meta: { className: "hidden md:table-cell" },
+      cell: ({ row }) => (
+        <span className="block w-max max-w-44 whitespace-normal wrap-anywhere">{row.original.author}</span>
+      ),
     },
     {
       accessorKey: "createdAt",
