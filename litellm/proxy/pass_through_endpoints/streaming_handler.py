@@ -8,6 +8,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import EMPTY_MAPPING
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -56,6 +57,7 @@ from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
 from .llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
+from .provider_bills import Reply
 from .success_handler import PassThroughEndpointLogging
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
@@ -98,7 +100,7 @@ def _interactions_provider(
     )
 
 
-def _fal_ai_response_body(raw_bytes: Sequence[bytes]) -> Mapping[str, object] | None:
+def _json_body(raw_bytes: Sequence[bytes]) -> Mapping[str, object] | None:
     try:
         return _REQUEST_FIELDS.validate_json(b"".join(raw_bytes))
     except ValidationError:
@@ -421,7 +423,7 @@ class PassThroughStreamingHandler:
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 async_coroutine=passthrough_success_handler_obj.register_fal_ai_job(
                     create_request=response.request,
-                    response_body=_fal_ai_response_body(raw_bytes),
+                    response_body=_json_body(raw_bytes),
                     logging_obj=litellm_logging_obj,
                     start_time=start_time,
                     custom_llm_provider=custom_llm_provider,
@@ -698,10 +700,28 @@ class PassThroughStreamingHandler:
         be unit-tested in isolation. The async callers run it in a worker
         thread so the token counts inside stay off the event loop.
         """
+        from .providers.registry import declared_bill  # noqa: PLC0415  # the entries import this module's callers
+
         all_chunks: Final = PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(raw_bytes)
         standard_logging_response_object: PassThroughEndpointLoggingResultValues | None = None
         kwargs: dict[str, object] = {}
-        if endpoint_type == EndpointType.ANTHROPIC:
+
+        def read_reply() -> Reply:
+            return Reply(
+                url=url_route,
+                request_body=request_body,
+                body=_json_body(raw_bytes) or EMPTY_MAPPING,
+                headers={},
+                logging_obj=litellm_logging_obj,
+            )
+
+        declared: Final = declared_bill(
+            _custom_llm_provider_of(litellm_logging_obj), url_route, read_reply, kwargs, start_time, end_time
+        )
+        if declared is not None:
+            standard_logging_response_object = declared["result"]  # rebind-ok: elif-chain
+            kwargs = _REQUEST_FIELDS.validate_python(declared["kwargs"])  # rebind-ok: elif-chain
+        elif endpoint_type == EndpointType.ANTHROPIC:
             anthropic_passthrough_logging_handler_result: Final = (
                 AnthropicPassthroughLoggingHandler.handle_logging_anthropic_collected_chunks(
                     litellm_logging_obj=litellm_logging_obj,
@@ -787,16 +807,6 @@ class PassThroughStreamingHandler:
             kwargs = (  # rebind-ok: branch bind in shared if/elif dispatch
                 interactions_logging_result[1]
             )
-        elif FalAIPassthroughLoggingHandler.is_fal_ai_route(url_route, _custom_llm_provider_of(litellm_logging_obj)):
-            fal_ai_handler_result: Final = FalAIPassthroughLoggingHandler().fal_ai_passthrough_handler(
-                response_body=_fal_ai_response_body(raw_bytes) or {},
-                request_body=request_body,
-                logging_obj=litellm_logging_obj,
-                url_route=url_route,
-                kwargs=kwargs,
-            )
-            standard_logging_response_object = fal_ai_handler_result["result"]  # rebind-ok: elif-chain
-            kwargs = _REQUEST_FIELDS.validate_python(fal_ai_handler_result["kwargs"])  # rebind-ok: elif-chain
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(

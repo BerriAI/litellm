@@ -24,6 +24,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     create_pass_through_route,
 )
 from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+from litellm.proxy.pass_through_endpoints.provider_bills import Reads
 from litellm.types.utils import LlmProviders
 
 
@@ -63,6 +64,8 @@ class ProviderPassThrough:
     models: tuple[InBody, ...]
     """Where the provider reads a model from the request."""
     build: Callable[[IncomingRequest], BuiltRequest | Refused]
+    bills: tuple[Reads, ...]
+    """What reads the price of a reply. The first that reads its path does."""
 
 
 async def check_and_send(

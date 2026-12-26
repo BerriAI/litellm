@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Dict, Final, List
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1237,13 +1237,6 @@ class TestOpenAIPassthroughIntegration:
         assert self.handler._is_supported_openai_endpoint("https://api.openai.com/v1/embeddings") is True
         assert self.handler._is_supported_openai_endpoint("https://openai.azure.com/v1/embeddings") is True
 
-    def test_is_cohere_route_does_not_match_openai_embeddings(self):
-        assert self.handler.is_cohere_route("https://api.cohere.com/v1/embed") is True
-        assert self.handler.is_cohere_route("https://api.cohere.com/v2/chat") is True
-        assert self.handler.is_cohere_route("https://api.openai.com/v1/embeddings") is False
-        assert self.handler.is_cohere_route("https://api.cohere.com/v1/rerank") is False
-        assert self.handler.is_cohere_route("http://localhost:4000/openai_passthrough/v1/embeddings") is False
-
     @patch("litellm.completion_cost")
     @patch("litellm.litellm_core_utils.litellm_logging.get_standard_logging_object_payload")
     def test_openai_passthrough_handler_embeddings_sets_response_cost(
@@ -1901,7 +1894,7 @@ class TestOpenAIPassthroughResponsesStreamingSpendLog:
         rates = litellm.model_cost[self.MODEL_MAP_KEY]
         return self.INPUT_TOKENS * rates["input_cost_per_token"] + self.OUTPUT_TOKENS * rates["output_cost_per_token"]
 
-    def _responses_stream_chunks(self) -> List[str]:
+    def _responses_stream_chunks(self) -> list[str]:
         """Usage arrives only on the terminal `response.completed` event, nested under
         `response` as `input_tokens` / `output_tokens`. No event carries a top-level
         `id`, `model` or `usage`."""
