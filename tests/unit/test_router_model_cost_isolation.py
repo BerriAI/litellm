@@ -4527,6 +4527,69 @@ def test_modify_params_clamps_an_unmapped_hugging_face_deployment_to_its_own_lim
         litellm.get_model_info.cache_clear()
 
 
+@pytest.mark.parametrize(
+    "litellm_params, model_name, requested",
+    [
+        ({"model": "hosted_vllm/*"}, "hosted_vllm/*", "hosted_vllm/acme-wild-routing-model"),
+        (
+            {"model": "acme-unmapped-compat-routing-model", "custom_llm_provider": "openai"},
+            "compat-capped",
+            "compat-capped",
+        ),
+    ],
+    ids=["wildcard", "provider-set-apart-from-the-name"],
+)
+def test_modify_params_leaves_max_tokens_alone_where_a_deployments_own_limit_never_reached_its_model_name(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: dict[str, str],
+    model_name: str,
+    requested: str,
+) -> None:
+    api_base: Final = "http://localhost:12367/v1"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-unreached",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "unmapped",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (
+            "hosted_vllm/*",
+            "hosted_vllm/acme-wild-routing-model",
+            "openai/acme-unmapped-compat-routing-model",
+            "acme-unmapped-compat-routing-model",
+            "unreached-deployment",
+        )
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": model_name,
+                    "litellm_params": {**litellm_params, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "unreached-deployment", "max_input_tokens": 8000, "max_output_tokens": 300},
+                }
+            ]
+        )
+
+        router.completion(model=requested, messages=[{"role": "user", "content": "hi"}], max_tokens=5000)
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 5000
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
 def test_modify_params_leaves_max_tokens_alone_where_main_found_no_catalog_limit_to_clamp_to() -> None:
     from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
 
@@ -4543,6 +4606,51 @@ def test_modify_params_leaves_max_tokens_alone_where_main_found_no_catalog_limit
         )
         == 16000
     )
+
+
+def test_drop_params_keeps_max_completion_tokens_on_a_zai_wildcard_whose_own_limit_never_reached_its_model_name(
+    respx_mock: respx.MockRouter,
+) -> None:
+    api_base: Final = "http://localhost:12368/api/paas/v4"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-zai-wildcard",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "glm-wildcard-routing-test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in ("zai/*", "zai/glm-wildcard-routing-test-model", "zai-wildcard-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "zai/*",
+                    "litellm_params": {"model": "zai/*", "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "zai-wildcard-deployment", "max_output_tokens": 1024},
+                }
+            ]
+        )
+
+        router.completion(
+            model="zai/glm-wildcard-routing-test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=100000,
+            drop_params=True,
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 100000
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
 
 
 @pytest.mark.parametrize("with_plain_sibling", [False, True], ids=["alone", "beside-a-plain-sibling"])

@@ -104,15 +104,16 @@ class UnsupportedContentTypeError(ValueError):
 def _deployment_token_limit(
     model: str, custom_llm_provider: str | None, deployment_model_info: Mapping[str, object] | None, field: str
 ) -> int | None:
-    from litellm.router_rust.surface.registry import catalog_sets_token_limit
+    if deployment_model_info is None:
+        return None
     from litellm.utils import numeric_limits
 
-    own: Final = (
-        None if deployment_model_info is None else coerce_token_limit(numeric_limits(deployment_model_info).get(field))
-    )
-    if own is None or own <= 0 or catalog_sets_token_limit(model, custom_llm_provider, field):
+    own: Final = coerce_token_limit(numeric_limits(deployment_model_info).get(field))
+    if own is None or own <= 0:
         return None
-    return own
+    from litellm.router_rust.surface.registry import own_token_limit_applies
+
+    return own if own_token_limit_applies(model, custom_llm_provider, field) else None
 
 
 def get_modified_max_tokens(
@@ -134,7 +135,8 @@ def get_modified_max_tokens(
     - the size of input - for models where input + output can't exceed X
     - model max output tokens - for models where there is a separate output token limit
 
-    A limit the deployment's own ``model_info`` sets counts where the catalog sets none for its model.
+    A limit the deployment's own ``model_info`` sets counts where ``model`` names a cost map row and the
+    catalog sets none for it.
     """
     try:
         if user_max_tokens is None:
