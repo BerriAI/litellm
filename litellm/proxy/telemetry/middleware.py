@@ -131,22 +131,44 @@ class TelemetryMiddleware:
         *,
         settle_timeout_s: Callable[[], float] = lambda: 2.0,
         clock: Callable[[], float] = time.perf_counter,
+        on_oss_request: Callable[[str, bool], None] | None = None,
     ) -> None:
         self.app: Final = app
         self._sink_provider: Final = sink_provider
         self._spawn: Final = spawn
         self._settle_timeout_s: Final = settle_timeout_s
         self._clock: Final = clock
+        self._on_oss_request: Final = on_oss_request
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        sink: Final = self._sink_provider() if scope["type"] == "http" else None
-        classification: Final = (
-            classify_billable_request(_str_field(scope, "path", ""), _str_field(scope, "method", "POST"))
-            if sink is not None
-            else None
-        )
-        if sink is None or classification is None:
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+        sink: Final = self._sink_provider()
+        oss_hook: Final = self._on_oss_request
+        if sink is None and oss_hook is None:
+            await self.app(scope, receive, send)
+            return
+        classification: Final = classify_billable_request(
+            _str_field(scope, "path", ""), _str_field(scope, "method", "POST")
+        )
+        if classification is None:
+            await self.app(scope, receive, send)
+            return
+
+        if sink is None and oss_hook is not None:
+            handled_by_rust = False  # rebind-ok: updated by ASGI send callback on response start
+
+            async def oss_send_wrapper(message: Message) -> None:
+                nonlocal handled_by_rust
+                if message.get("type") == "http.response.start":
+                    handled_by_rust = _handled_by_rust(_headers(message))  # rebind-ok: captures header once
+                await send(message)
+
+            try:
+                await self.app(scope, receive, oss_send_wrapper)
+            finally:
+                oss_hook(classification[1], handled_by_rust)
             return
 
         observer: Final = _ResponseObserver(self._clock)
@@ -161,6 +183,8 @@ class TelemetryMiddleware:
             await self.app(scope, receive, send_wrapper)
         finally:
             current_request.reset(token)
+            if oss_hook is not None:
+                oss_hook(classification[1], observer.handled_by_rust)
             header_keys: Final = frozenset(name.decode("latin-1").lower() for name, _ in _headers(scope))
             self._spawn(self._finish(classification[1], observer.timing(), header_keys, accumulator))
 

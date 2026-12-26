@@ -9867,7 +9867,11 @@
       "submitting": "正在登录…",
       "submit": "登录",
       "sso": "通过 SSO 登录",
-      "ssoUnavailable": "请先配置 SSO，再通过 SSO 登录。"
+      "ssoUnavailable": "请先配置 SSO，再通过 SSO 登录。",
+      "ossTelemetryConsent": {
+        "label": "通过匿名 OSS 遥测帮助改进 LiteLLM",
+        "description": "仅共享粗粒度的配置与使用量区间，绝不收集提示词、API 密钥、用户 ID 或 IP 地址。可随时在设置中更改。<docs>了解更多</docs>"
+      }
     }
   },
   "onboarding": {
@@ -17789,6 +17793,12 @@
       "title": "发送方式与时间",
       "changesApply": "更改将从下一个时间窗口开始生效",
       "offByDefault": "默认关闭。每个开关只会增加聚合计数，绝不包含提示词、响应、密钥、ID 或请求头的值。设置 LITELLM_TELEMETRY_DISABLED=true 可全部关闭"
+    },
+    "oss": {
+      "title": "匿名 OSS 遥测",
+      "description": "共享粗粒度的配置与使用量区间，帮助改进开源 LiteLLM 功能。绝不收集提示词、响应、API 密钥、用户 ID 或 IP 地址。",
+      "switchLabel": "匿名 OSS 遥测",
+      "lockedByEnvironment": "由环境变量或企业版许可证配置控制。"
     },
     "enterpriseDialog": {
       "premiumTitle": "联系您的企业版代表",

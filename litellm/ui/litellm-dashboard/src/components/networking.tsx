@@ -451,6 +451,7 @@ export interface LiteLLMWellKnownUiConfig {
   is_control_plane?: boolean;
   workers?: WorkerInfo[];
   mcp_stdio_enabled?: boolean;
+  oss_telemetry_consent_prompt?: boolean;
   use_si_terminology?: boolean;
 }
 
@@ -6823,6 +6824,7 @@ export interface LoginRequest {
   username: string;
   password: string;
   useV3?: boolean;
+  ossTelemetryOptIn?: boolean;
 }
 
 interface LoginResponse {
@@ -6832,7 +6834,12 @@ interface LoginResponse {
   expires_in?: number;
 }
 
-export const loginCall = async (username: string, password: string, useV3?: boolean): Promise<LoginResponse> => {
+export const loginCall = async (
+  username: string,
+  password: string,
+  useV3?: boolean,
+  ossTelemetryOptIn?: boolean,
+): Promise<LoginResponse> => {
   const proxyBaseUrl = getProxyBaseUrl();
   const loginPath = useV3 ? "/v3/login" : "/v2/login";
   const loginUrl = proxyBaseUrl ? `${proxyBaseUrl}${loginPath}` : loginPath;
@@ -6840,6 +6847,7 @@ export const loginCall = async (username: string, password: string, useV3?: bool
   const body = JSON.stringify({
     username,
     password,
+    ...(ossTelemetryOptIn !== undefined ? { oss_telemetry_opt_in: ossTelemetryOptIn } : {}),
   });
 
   const response = await fetch(loginUrl, {

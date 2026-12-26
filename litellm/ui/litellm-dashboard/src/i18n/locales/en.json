@@ -10169,7 +10169,11 @@
       "submitting": "Logging in...",
       "submit": "Login",
       "sso": "Login with SSO",
-      "ssoUnavailable": "Please configure SSO to log in with SSO."
+      "ssoUnavailable": "Please configure SSO to log in with SSO.",
+      "ossTelemetryConsent": {
+        "label": "Help improve LiteLLM with anonymous OSS telemetry",
+        "description": "Shares coarse configuration and usage buckets only. No prompts, API keys, user IDs, or IP addresses are collected. Change anytime in Settings. <docs>Learn more</docs>"
+      }
     }
   },
   "onboarding": {
@@ -18192,6 +18196,12 @@
       "title": "How and when it is sent",
       "changesApply": "Changes apply from the next window",
       "offByDefault": "Off by default. Each switch adds aggregated counts, never prompts, responses, keys, ids or header values. LITELLM_TELEMETRY_DISABLED=true turns everything off"
+    },
+    "oss": {
+      "title": "Anonymous OSS telemetry",
+      "description": "Shares coarse configuration and usage buckets to help prioritize open-source LiteLLM features. Never collects prompts, completions, API keys, user IDs, or IP addresses.",
+      "switchLabel": "Anonymous OSS telemetry",
+      "lockedByEnvironment": "Controlled by environment variables or Enterprise license configuration."
     },
     "enterpriseDialog": {
       "premiumTitle": "Contact your enterprise representative",

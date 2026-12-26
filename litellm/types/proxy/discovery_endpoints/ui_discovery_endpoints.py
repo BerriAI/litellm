@@ -21,6 +21,7 @@ class UiDiscoveryEndpoints(LiteLLMBaseModel):
     mcp_stdio_enabled: bool = False
     use_si_terminology: bool = False
     claude_code_marketplace_auth_required: bool = False
+    oss_telemetry_consent_prompt: bool = False
     workers: list[WorkerRegistryEntry] = Field(default=[])
 
 

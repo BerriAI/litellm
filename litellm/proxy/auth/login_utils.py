@@ -220,6 +220,7 @@ class LoginResult:
     user_role: str
     login_method: Literal["sso", "username_password"]
     password_reset_required: bool
+    is_env_admin: bool
 
     def __init__(
         self,
@@ -229,6 +230,7 @@ class LoginResult:
         user_role: str,
         login_method: Literal["sso", "username_password"] = "username_password",
         password_reset_required: bool = False,
+        is_env_admin: bool = False,
     ):
         self.user_id = user_id
         self.key = key
@@ -236,6 +238,7 @@ class LoginResult:
         self.user_role = user_role
         self.login_method = login_method
         self.password_reset_required = password_reset_required
+        self.is_env_admin = is_env_admin
 
 
 async def authenticate_user(
@@ -424,6 +427,7 @@ async def _sign_in(
             user_email=None,
             user_role=user_role,
             login_method="username_password",
+            is_env_admin=True,
         )
 
     elif _user_row is not None:

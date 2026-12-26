@@ -91,7 +91,11 @@ async def _rejected(request: Request) -> Response:
 
 
 def _client(
-    sink: _RecordingSink | Callable[[], _RecordingSink | None], spawned: _Spawned, *, settle_timeout_s: float = 0.0
+    sink: _RecordingSink | Callable[[], _RecordingSink | None],
+    spawned: _Spawned,
+    *,
+    settle_timeout_s: float = 0.0,
+    on_oss_request: Callable[[str, bool], None] | None = None,
 ) -> AsyncClient:
     app: Final = Starlette(
         routes=[
@@ -108,6 +112,7 @@ def _client(
         spawn=spawned,
         settle_timeout_s=lambda: settle_timeout_s,
         clock=_Clock(),
+        on_oss_request=on_oss_request,
     )
     return AsyncClient(transport=ASGITransport(app=wrapped), base_url="http://proxy")
 
@@ -201,3 +206,20 @@ async def test_a_request_finishing_after_the_groups_change_is_recorded_into_the_
     await spawned.drain()
 
     assert (before.requests, len(after.requests)) == ((), 1)
+
+
+@pytest.mark.asyncio
+async def test_oss_request_hook_records_billable_requests_even_when_opt_in_sink_is_off() -> None:
+    recorded: list[tuple[str, bool]] = []
+    spawned: Final = _Spawned()
+    async with _client(
+        lambda: None,
+        spawned,
+        on_oss_request=lambda endpoint, rust: recorded.append((endpoint, rust)),
+    ) as client:
+        await client.get("/health")
+        await client.post("/v1/responses", json={})
+        await client.post("/v1/messages", json={})
+
+    assert spawned.coroutines == ()
+    assert recorded == [("/responses", True), ("/v1/messages", False)]

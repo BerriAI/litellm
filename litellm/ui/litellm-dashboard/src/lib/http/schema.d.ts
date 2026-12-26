@@ -20350,6 +20350,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/telemetry/oss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Oss Telemetry Consent */
+        get: operations["get_oss_telemetry_consent_telemetry_oss_get"];
+        /** Update Oss Telemetry Consent */
+        put: operations["update_oss_telemetry_consent_telemetry_oss_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/telemetry/reports": {
         parameters: {
             query?: never;
@@ -47111,6 +47129,22 @@ export interface components {
             /** Updated By */
             updated_by: string;
         };
+        /** OssTelemetryConsentResponse */
+        OssTelemetryConsentResponse: {
+            /** Editable */
+            editable: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Locked By Environment */
+            locked_by_environment: boolean;
+            /** Stored Consent */
+            stored_consent: boolean | null;
+        };
+        /** OssTelemetryConsentUpdate */
+        OssTelemetryConsentUpdate: {
+            /** Enabled */
+            enabled: boolean;
+        };
         /**
          * OutcomeExit
          * @description Indicates that the shell commands finished and returned an exit code.
@@ -56952,6 +56986,11 @@ export interface components {
              * @default false
              */
             mcp_stdio_enabled: boolean;
+            /**
+             * Oss Telemetry Consent Prompt
+             * @default false
+             */
+            oss_telemetry_consent_prompt: boolean;
             /** Proxy Base Url */
             proxy_base_url: string | null;
             /** Server Root Path */
@@ -90066,6 +90105,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TeamMemberInfoResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_oss_telemetry_consent_telemetry_oss_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OssTelemetryConsentResponse"];
+                };
+            };
+        };
+    };
+    update_oss_telemetry_consent_telemetry_oss_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OssTelemetryConsentUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OssTelemetryConsentResponse"];
                 };
             };
             /** @description Validation Error */

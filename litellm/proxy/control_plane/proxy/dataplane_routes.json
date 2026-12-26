@@ -803,6 +803,8 @@
 {"path": "/team/{team_id}/member/{user_id}/reset_budget", "methods": ["POST"], "category": "management"},
 {"path": "/team/{team_id}/member/{user_id}/reset_spend", "methods": ["POST"], "category": "management"},
 {"path": "/team/{team_id}/members/me", "methods": ["GET"], "category": "management"},
+{"path": "/telemetry/oss", "methods": ["GET"], "category": "management"},
+{"path": "/telemetry/oss", "methods": ["PUT"], "category": "management"},
 {"path": "/telemetry/reports", "methods": ["GET"], "category": "management"},
 {"path": "/telemetry/settings", "methods": ["GET"], "category": "management"},
 {"path": "/telemetry/settings", "methods": ["PUT"], "category": "management"},

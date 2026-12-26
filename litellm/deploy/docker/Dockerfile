@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 ARG FLAVOR=standard
+ARG LITELLM_TELEMETRY_MODE=default
 
 # Base image for building
 ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2784fca8e78c1f0625487a63bc01b0c86c5fe66c1f3f67ed6bbed48aa6f16200
@@ -331,7 +332,12 @@ USER 65532:65532
 
 RUN nginx -t
 
-FROM runtime-app AS runtime-standard
+FROM runtime-app AS runtime-standard-default
+
+FROM runtime-app AS runtime-standard-disabled
+ENV LITELLM_TELEMETRY=false
+
+FROM runtime-standard-${LITELLM_TELEMETRY_MODE} AS runtime-standard
 
 FROM $LITELLM_FIPS_BUILD_IMAGE AS fips-scan
 RUN echo "FLAVOR=fips needs --build-context fips-scan=litellm/deploy/docker" >&2 && exit 1
@@ -355,6 +361,7 @@ RUN chmod +x /fips-scan/scan_bundled_crypto.sh && \
     /fips-scan/scan_bundled_crypto.sh /app/.venv /opt/prisma /usr/local/bin
 
 FROM runtime-app AS runtime-fips
+ENV LITELLM_TELEMETRY=false
 
 # Copying its report is what makes BuildKit run the fips-check stage
 COPY --from=fips-check /fips-scan-report.txt /fips-scan-report.txt

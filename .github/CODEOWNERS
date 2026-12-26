@@ -11,3 +11,4 @@
 /litellm/proxy/schema.prisma @kerry-berri @narmstrong-berri @yujonglee-berri
 /litellm/proxy-extras/litellm_proxy_extras/schema.prisma @kerry-berri @narmstrong-berri @yujonglee-berri
 /litellm/proxy-extras/litellm_proxy_extras/migrations/ @kerry-berri @narmstrong-berri @yujonglee-berri
+/litellm/telemetry/oss_schema.py @alex-berriai
