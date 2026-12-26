@@ -49,6 +49,12 @@ CI = [".github/workflows/test-unit.yml"]
 @pytest.mark.parametrize(
     "category,changed,expected",
     [
+        ("prisma-migrations", ["litellm/schema.prisma"], "run"),
+        ("prisma-migrations", ["litellm/proxy/schema.prisma"], "run"),
+        ("prisma-migrations", ["litellm/proxy-extras/litellm_proxy_extras/migrations/x/migration.sql"], "run"),
+        ("prisma-migrations", [".github/workflows/test-linting.yml"], "run"),
+        ("prisma-migrations", ["litellm/main.py"], "skip"),
+        ("prisma-migrations", DOCS, "skip"),
         ("windows-release", ["litellm/rust/crates/inference/src/lib.rs"], "run"),
         ("windows-release", ["litellm/rust_bridge/dispatch.py"], "run"),
         ("windows-release", ["litellm/rust/rust-toolchain.toml"], "run"),

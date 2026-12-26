@@ -558,6 +558,7 @@ jobs:
     name: code-quality
     permissions:
       contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -588,6 +589,38 @@ jobs:
 
       - name: Install the lint tools
         run: uv sync --frozen --only-group dev --no-install-project
+
+      - name: Detect Prisma schema and migration changes
+        if: github.event_name == 'pull_request'
+        id: prisma-changes
+        uses: ./.github/actions/detect-changes
+        with:
+          category: prisma-migrations
+
+      - name: Cache Prisma binaries for the migration check
+        if: steps.prisma-changes.outputs.decision == 'run'
+        uses: ./.github/actions/cache-prisma-binaries
+
+      - name: Check schema against committed migrations
+        if: steps.prisma-changes.outputs.decision == 'run'
+        timeout-minutes: 5
+        env:
+          PYTHONPATH: ${{ github.workspace }}/litellm/proxy-extras
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/prisma-schema-check-venv
+        run: |
+          postgres_id=$(docker run --detach --rm --publish 127.0.0.1::5432 \
+            --env POSTGRES_HOST_AUTH_METHOD=trust --env POSTGRES_DB=schema_check \
+            postgres:16@sha256:e17e86066e5ef83e0952a9347f5c792b7ece00972e2aa787a6986f471b3dd3d5)
+          trap 'docker stop "$postgres_id" >/dev/null' EXIT
+          pg_ready() { docker exec "$postgres_id" pg_isready -h 127.0.0.1 -U postgres -d schema_check; }
+          for attempt in $(seq 1 30); do
+            if pg_ready; then break; fi
+            sleep 1
+          done
+          pg_ready
+          address=$(docker port "$postgres_id" 5432/tcp)
+          export DATABASE_URL="postgresql://postgres@$address/schema_check"
+          uv run --frozen --only-group proxy-dev --no-install-project python .github/scripts/ci/check_migration_schema.py
 
       - name: Check that CI runs every test file and Dockerfile, before the docs checkout adds files
         run: |
