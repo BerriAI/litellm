@@ -102,7 +102,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     chat_allowed_tools_tool_choice,
     parse_allowed_tools_tool_choice_or_refuse,
 )
-from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
+from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered, take_deployment_attempt_recorder
 from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -2962,6 +2962,7 @@ def client(original_function):
         start_time: Final = datetime.datetime.now()
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
+        record_attempt: Final = take_deployment_attempt_recorder() if call_type == CallTypes.acompletion.value else None
         reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         result = None
         _update_response_metadata: Final[_ResponseMetadataUpdater] = litellm_utils.update_response_metadata
@@ -3087,7 +3088,13 @@ def client(original_function):
                 async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     with retrying_call(retries_itself=retries_itself):
                         result = await original_function(*args, **call_kwargs)
+            except asyncio.CancelledError:
+                if record_attempt is not None:
+                    record_attempt("cancelled")
+                raise
             except Exception as deployment_error:
+                if record_attempt is not None:
+                    record_attempt("error")
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
                     await async_post_call_failure_deployment_hook(
@@ -3154,6 +3161,8 @@ def client(original_function):
             elif call_type in (CallTypes.arealtime.value, CallTypes.aresponses_websocket.value):
                 return result
             mark_attempt_answered()
+            if record_attempt is not None:
+                record_attempt("success")
             ### POST-CALL RULES ###
             post_call_processing(
                 original_response=result,
