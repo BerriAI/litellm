@@ -104,6 +104,7 @@ from litellm.litellm_core_utils.bug_report import (
     should_report_bug,
     strip_bug_report_notice,
 )
+from litellm.litellm_core_utils.clientside_credential_handler import with_fallback_entry_credentials_marked
 from litellm.litellm_core_utils.cloud_storage_security import (
     file_id_embeds_s3_uri_matching,
     is_managed_s3_uri,
@@ -1667,7 +1668,7 @@ def _local_rate_limit_fallback_target(
         )
     except ValueError:
         return None
-    return model, served_model, {**request_data, **overrides}
+    return model, served_model, with_fallback_entry_credentials_marked(request_data, overrides)
 
 
 def _request_model(data: Mapping[str, object]) -> str | list[str] | None:

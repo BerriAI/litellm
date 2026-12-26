@@ -34,6 +34,8 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
+    without_credential_and_endpoint_params,
+    without_fallback_entry_credentials,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
@@ -720,6 +722,23 @@ def _without_forwarded_headers(
     }
     rest: Final = without(request, "headers")
     return {**rest, "headers": kept} if kept else rest
+
+
+def _is_team_scoped(deployment: Mapping[str, object]) -> bool:
+    team_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("team_id")
+    return isinstance(team_id, str) and bool(team_id)
+
+
+def attempt_target_params(
+    target: Mapping[str, object] | None, deployment: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    if target is None or not _is_team_scoped(deployment):
+        return target
+    return without_credential_and_endpoint_params(target)
+
+
+def attempt_base_request(request: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
+    return without_fallback_entry_credentials(request) if _is_team_scoped(deployment) else request
 
 
 def attempt_inherited_request(
