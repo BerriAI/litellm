@@ -274,6 +274,37 @@ async def test_a_hook_tag_picks_the_backup_deployment_after_the_main_model_fails
 
 
 @pytest.mark.asyncio
+async def test_a_hook_tag_is_found_two_fallbacks_away_and_a_fallback_loop_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RouteToHookTag()])
+    failing: Final = [
+        {
+            "model_name": name,
+            "litellm_params": {
+                "model": "openai/text-embedding-3-small",
+                "api_key": "<API_KEY>",
+                "mock_response": "error",
+                "tags": ["default"],
+            },
+        }
+        for name in ("embed", "embed-middle")
+    ]
+    router: Final = Router(
+        model_list=[*failing, *_embed_pool("embed-backup", "openai/text-embedding-3-small")],
+        fallbacks=[{"embed": ["embed-middle"]}, {"embed-middle": ["embed-backup"]}, {"embed-backup": ["embed"]}],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release"]})
+    embedder: Final = router_embedder(router, "embed", caller, ProxyLogging(UserApiKeyCache()))
+
+    served: Final = {(await embedder(("note",)))[0] for _ in range(20)}
+
+    assert served == {(1.0, 0.0)}, "the hook's tag must reach a backup two fallbacks away, and a fallback loop must end"
+
+
+@pytest.mark.asyncio
 async def test_a_hook_tag_only_an_unrelated_model_carries_only_labels_the_embedding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
