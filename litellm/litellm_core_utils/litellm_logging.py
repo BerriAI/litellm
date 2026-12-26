@@ -122,7 +122,7 @@ from litellm.integrations.agentops import AgentOps
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import CallbackSettingsError, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
@@ -8491,6 +8491,15 @@ def build_custom_logger_compatible_class(
         ternary_logger: Final = TernaryLogger()
         _in_memory_loggers.append(ternary_logger)
         return ternary_logger
+    elif logging_integration == "meteroid":
+        from litellm.integrations.meteroid import MeteroidLogger
+
+        for callback in _in_memory_loggers:
+            if isinstance(callback, MeteroidLogger):
+                return callback
+        meteroid_logger: Final = MeteroidLogger()
+        _in_memory_loggers.append(meteroid_logger)
+        return meteroid_logger
     elif logging_integration == "deepeval":
         for callback in _in_memory_loggers:
             if isinstance(callback, DeepEvalLogger):
@@ -8827,7 +8836,7 @@ def _init_custom_logger_compatible_class(
     internal_usage_cache: DualCache | None,
     llm_router: object,
     custom_logger_init_args: dict[str, object] | None = None,
-    raise_import_errors: bool = False,
+    raise_startup_errors: bool = False,
 ) -> CustomLogger | None:
     """
     Initialize a custom logger compatible class
@@ -8840,7 +8849,9 @@ def _init_custom_logger_compatible_class(
             custom_logger_init_args=custom_logger_init_args,
         )
     except Exception as e:
-        if raise_import_errors and isinstance(e, ImportError):
+        if raise_startup_errors and isinstance(e, CallbackSettingsError):
+            raise
+        if raise_startup_errors and isinstance(e, ImportError):
             raise ImportError(
                 f"Could not build the '{logging_integration}' callback configured in litellm_settings: {e}"
             ) from e
@@ -8854,7 +8865,7 @@ def init_custom_logger_compatible_class_at_startup(
     llm_router: object,
 ) -> CustomLogger | None:
     return _init_custom_logger_compatible_class(
-        callback, internal_usage_cache=internal_usage_cache, llm_router=llm_router, raise_import_errors=True
+        callback, internal_usage_cache=internal_usage_cache, llm_router=llm_router, raise_startup_errors=True
     )
 
 
@@ -9048,6 +9059,12 @@ def get_custom_logger_compatible_class(
 
             for callback in _in_memory_loggers:
                 if isinstance(callback, TernaryLogger):
+                    return callback
+        elif logging_integration == "meteroid":
+            from litellm.integrations.meteroid import MeteroidLogger
+
+            for callback in _in_memory_loggers:
+                if isinstance(callback, MeteroidLogger):
                     return callback
         elif logging_integration == "deepeval":
             for callback in _in_memory_loggers:

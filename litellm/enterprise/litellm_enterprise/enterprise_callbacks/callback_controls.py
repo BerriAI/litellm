@@ -14,6 +14,10 @@ from litellm.types.utils import StandardCallbackDynamicParams
 _DISABLE_ALIASES: Final = MappingProxyType({"s3_v2": frozenset({"s3"}), "aws_sqs": frozenset({"sqs"})})
 
 
+def _key_disabled_callbacks(standard_callback_dynamic_params: StandardCallbackDynamicParams) -> List[str]:
+    return [name.lower() for name in standard_callback_dynamic_params.get("litellm_disabled_callbacks") or ()]
+
+
 def _is_listed(callback_name: str, disabled_callbacks: List[str]) -> bool:
     return any(name in disabled_callbacks for name in {callback_name, *_DISABLE_ALIASES.get(callback_name, ())})
 
@@ -56,7 +60,12 @@ class EnterpriseCallbackControls:
                     elif isinstance(callback, CustomLogger | CustomLoggerV2):
                         # get the string name of the callback
                         callback_str = CustomLoggerRegistry.get_callback_str_from_class_type(callback.__class__)
-                        if callback_str is not None and _is_listed(callback_str.lower(), disabled_callbacks):
+                        listed: Final = (
+                            disabled_callbacks
+                            if not isinstance(callback, CustomLogger) or callback.callers_can_disable
+                            else _key_disabled_callbacks(standard_callback_dynamic_params)
+                        )
+                        if callback_str is not None and _is_listed(callback_str.lower(), listed):
                             verbose_logger.debug(f"Not logging to {callback_str} because it is disabled via {X_LITELLM_DISABLE_CALLBACKS}")
                             return True
                 return False
