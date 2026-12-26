@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_inline_remote_media,
     inline_remote_media,
+    tool_results_link_remote_images,
     with_inlined_media_placeholders,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import split_leading_system_run
@@ -175,7 +176,7 @@ def _links_web_media_gemini_fetches(
         cached_messages[_conversation_turns_start(cached_messages, model, custom_llm_provider) :],
         should_inline_remote_media(custom_llm_provider),
     )
-    return any(
+    return tool_results_link_remote_images(turns) or any(
         not url.startswith(GEMINI_FILES_API_URI_PREFIXES)
         for url in web_media_gemini_fetches(turns, custom_llm_provider, model)
     )

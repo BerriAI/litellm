@@ -3450,11 +3450,22 @@ async def test_a_bucket_video_before_the_mark_is_cached_with_the_turns_through_i
     assert _BUCKET_VIDEO_URL in json.dumps(_created_caches(calls))
 
 
+@pytest.mark.parametrize(
+    "tool_result",
+    [
+        [{"type": "image_url", "image_url": {"url": "https://images.example.com/button.png"}}],
+        [
+            {"type": "text", "text": "Here is the screenshot."},
+            {"type": "image_url", "image_url": {"url": "https://images.example.com/button", "format": "image/png"}},
+        ],
+    ],
+    ids=["image-link", "typed-image-link-beside-text"],
+)
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_a_web_image_in_a_tool_result_is_downloaded_into_the_cache_with_the_turns(
-    local_model_cost_map: None, served_images: list[str], use_async: bool
+async def test_a_web_image_link_in_a_tool_result_leaves_the_turns_uncached_and_caches_the_system_prompt_alone(
+    local_model_cost_map: None, served_images: list[str], tool_result: list[dict[str, object]], use_async: bool
 ) -> None:
-    image_url: Final = "https://images.example.com/button.png"
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
     turns: Final = _conversation_cached_through_notes(
         {"role": "user", "content": "Take a screenshot of the button."},
         {
@@ -3464,17 +3475,17 @@ async def test_a_web_image_in_a_tool_result_is_downloaded_into_the_cache_with_th
                 {"id": "call_1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
             ],
         },
-        {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "image_url", "image_url": {"url": image_url}}]},
+        cast(AllMessageValues, {"role": "tool", "tool_call_id": "call_1", "content": tool_result}),
     )
 
-    (uncached, _, cache_name), calls = await _vertex_cache_check(turns, {}, "gemini-2.5-flash", use_async)
+    (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
 
-    created: Final = json.dumps(_created_caches(calls))
+    created: Final = _created_caches(calls)
     assert cache_name == "cachedContents/created"
-    assert uncached == turns[-2:]
-    assert served_images == [image_url]
-    assert "images.example.com" not in created
-    assert base64.b64encode(_SERVED_IMAGE).decode() in created
+    assert uncached == turns
+    assert [cache["system_instruction"] for cache in created] == [{"parts": [{"text": "house rules " * 3000}]}]
+    assert "images.example.com" not in json.dumps(created)
+    assert served_images == []
 
 
 _YOUTUBE_URL: Final = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
