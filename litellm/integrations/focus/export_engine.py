@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta, timezone
 from typing import Final, SupportsFloat, SupportsIndex, SupportsInt, cast
 
 import polars as pl
@@ -13,6 +14,11 @@ from .database import FocusLiteLLMDatabase
 from .destinations import FocusDestination, FocusDestinationFactory, FocusTimeWindow
 from .serializers import FocusCsvSerializer, FocusParquetSerializer, FocusSerializer
 from .transformer import FocusTransformer
+
+
+def _day_window(day: str) -> FocusTimeWindow:
+    start: Final = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return FocusTimeWindow(start_time=start, end_time=start + timedelta(days=1), frequency="daily")
 
 
 class FocusExportEngine:
@@ -104,26 +110,13 @@ class FocusExportEngine:
         limit: int | None,
     ) -> None:
         """Export all available data without time-window filtering."""
-        data: Final = await self.database.get_usage_data(limit=limit)
-        if data.is_empty():
-            verbose_logger.debug("Focus export: no usage data available")
-            return
-
-        normalized: Final = self.transformer.transform(data)
-        if normalized.is_empty():
-            verbose_logger.debug("Focus export: normalized data empty")
-            return
-
-        # Build a window spanning the full data range for the filename
-        from datetime import datetime, timezone
-
         now: Final = datetime.now(timezone.utc)
         window: Final = FocusTimeWindow(
             start_time=now.replace(hour=0, minute=0, second=0, microsecond=0),
             end_time=now,
             frequency="all",
         )
-        await self._serialize_and_upload(normalized, window)
+        await self._export(window=window, limit=limit, start_time_utc=None, end_time_utc=None)
 
     async def export_window(
         self,
@@ -131,24 +124,40 @@ class FocusExportEngine:
         window: FocusTimeWindow,
         limit: int | None,
     ) -> None:
+        await self._export(window=window, limit=limit, start_time_utc=window.start_time, end_time_utc=window.end_time)
+
+    async def _export(
+        self,
+        *,
+        window: FocusTimeWindow,
+        limit: int | None,
+        start_time_utc: datetime | None,
+        end_time_utc: datetime | None,
+    ) -> None:
+        """Upload one file per UTC date, named after that date so a later export replaces it.
+
+        A limit can cut a day short, so a limited export goes to one file named after the window instead.
+        """
+        whole_days: Final = limit is None
         data: Final = await self.database.get_usage_data(
-            limit=limit,
-            start_time_utc=window.start_time,
-            end_time_utc=window.end_time,
+            limit=limit, start_time_utc=start_time_utc, end_time_utc=end_time_utc, whole_days=whole_days
         )
         if data.is_empty():
             verbose_logger.debug("Focus export: no usage data for window %s", window)
             return
 
-        normalized: Final = self.transformer.transform(data)
-        if normalized.is_empty():
-            verbose_logger.debug("Focus export: normalized data empty for window %s", window)
-            return
+        first_error: Exception | None = None
+        for rows in data.partition_by("date", maintain_order=True) if whole_days else (data,):
+            try:
+                await self._transform_and_upload(rows, _day_window(rows.item(0, "date")) if whole_days else window)
+            except Exception as e:  # noqa: BLE001  # one day's failure must not block the rest; re-raised below
+                verbose_logger.error("Focus export: upload failed: %s", e)
+                first_error = first_error or e
+        if first_error is not None:
+            raise first_error
 
-        await self._serialize_and_upload(normalized, window)
-
-    async def _serialize_and_upload(self, frame: pl.DataFrame, window: FocusTimeWindow) -> None:
-        payload: Final = self.serializer.serialize(frame)
+    async def _transform_and_upload(self, rows: pl.DataFrame, window: FocusTimeWindow) -> None:
+        payload: Final = self.serializer.serialize(self.transformer.transform(rows))
         if not payload:
             verbose_logger.debug("Focus export: serializer returned empty payload")
             return
@@ -161,8 +170,7 @@ class FocusExportEngine:
     def build_filename(self, window: FocusTimeWindow) -> str:
         if not self.serializer.extension:
             raise ValueError("Serializer must declare a file extension")
-        # Include time window in filename so Vantage (which deduplicates
-        # by filename) doesn't overwrite previous uploads.
+        # Vantage replaces an earlier upload that has the same filename.
         start_str: Final = window.start_time.strftime("%Y%m%dT%H%M%SZ")
         end_str: Final = window.end_time.strftime("%Y%m%dT%H%M%SZ")
         return f"usage_{start_str}_{end_str}.{self.serializer.extension}"

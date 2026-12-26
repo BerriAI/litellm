@@ -34,8 +34,9 @@ class FocusLiteLLMDatabase:
         limit: int | None = None,
         start_time_utc: datetime | None = None,
         end_time_utc: datetime | None = None,
+        whole_days: bool = False,
     ) -> pl.DataFrame:
-        """Return usage data for the requested window."""
+        """Return the rows updated in the requested window, or with whole_days every row of each date they touch."""
         client: Final = self._ensure_prisma_client()
 
         where_clauses: Final[list[str]] = []
@@ -52,7 +53,12 @@ class FocusLiteLLMDatabase:
 
         where_clause = ""
         if where_clauses:
-            where_clause = "WHERE " + " AND ".join(where_clauses)
+            updated_in_window: Final = " AND ".join(where_clauses)
+            where_clause = (
+                f'WHERE dus.date IN (SELECT dus.date FROM "LiteLLM_DailyUserSpend" dus WHERE {updated_in_window})'
+                if whole_days
+                else f"WHERE {updated_in_window}"
+            )
 
         limit_clause = ""
         if limit is not None:

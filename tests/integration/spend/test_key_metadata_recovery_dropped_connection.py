@@ -1,7 +1,6 @@
 import csv
 import io
 import json
-import re
 import socket
 import socketserver
 import threading
@@ -49,8 +48,8 @@ REVERSE_HASH_TRIGGER: Final = b"encode(sha256(convert_to(token, 'UTF8')), 'hex')
 OWNER_RECOVERY_TRIGGER: Final = b"MIN(user_id) AS first_owner"
 CLOUDZERO_HOST: Final = "api.cloudzero.com"
 CLOUDZERO_AUTHORITY: Final = f"{CLOUDZERO_HOST}:443"
-EXPORT_FILENAME: Final = re.compile(r"usage_\d{8}T\d{6}Z_\d{8}T\d{6}Z\.csv")
-FILENAME_STAMP: Final = "%Y%m%dT%H%M%SZ"
+DAY_START: Final = datetime.strptime(DAY, "%Y-%m-%d")
+DAY_FILENAME: Final = f"usage_{DAY_START:%Y%m%dT%H%M%SZ}_{DAY_START + timedelta(days=1):%Y%m%dT%H%M%SZ}.csv"
 VANTAGE_DONE: Final = "Vantage export completed successfully"
 CLOUDZERO_DONE: Final = "CloudZero export completed successfully"
 NO_ENVIRONMENT: Final[Mapping[str, str]] = MappingProxyType({})
@@ -274,10 +273,6 @@ def _window() -> tuple[datetime, datetime]:
 
 def _window_body(window: tuple[datetime, datetime]) -> dict[str, JsonValue]:
     return {"start_time_utc": window[0].isoformat(), "end_time_utc": window[1].isoformat()}
-
-
-def _window_filename(window: tuple[datetime, datetime]) -> str:
-    return f"usage_{window[0].strftime(FILENAME_STAMP)}_{window[1].strftime(FILENAME_STAMP)}.csv"
 
 
 def _last_received(wire: Wire) -> Request:
@@ -555,7 +550,7 @@ def test_vantage_export_delivers_a_blank_alias_under_a_dropped_database_connecti
         assert dropped["message"] == VANTAGE_DONE, dropped
         blank: Final = _upload(wire)
         assert (blank.target, blank.authorization) == (costs_target, f"Bearer {api_key}"), blank
-        assert EXPORT_FILENAME.fullmatch(blank.filename), blank
+        assert blank.filename == DAY_FILENAME, blank
         _assert_csv_row(blank.row, owned_key, alias=None)
         relay.dropped.clear()
         window: Final = _window()
@@ -563,7 +558,7 @@ def test_vantage_export_delivers_a_blank_alias_under_a_dropped_database_connecti
         assert relay.dropped.is_set(), windowed
         assert windowed["message"] == VANTAGE_DONE, windowed
         bounded: Final = _upload(wire)
-        assert bounded.filename == _window_filename(window), bounded
+        assert bounded.filename == DAY_FILENAME, bounded
         _assert_csv_row(bounded.row, owned_key, alias=None)
         relay.disarm()
         healthy: Final = reader.post("/vantage/export", {})
