@@ -86,6 +86,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     replace_complexity_router_headers,
 )
 from litellm.litellm_core_utils.asyncify import can_block_current_thread, handing_human_steps_to
+from litellm.litellm_core_utils.attempt_settlement import DeploymentAttemptResult
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
     as_object_list,
@@ -208,6 +209,7 @@ class StreamAttempt:
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
+    attempt_recorder: Callable[[DeploymentAttemptResult], None] | None = None
     pod_lease: "PodAttemptLease | None" = None
     _release_slot: Callable[[], None] | None = None
 
@@ -349,12 +351,20 @@ class StreamAttempt:
         self.outcome_reported = True
         return True
 
+    def record_attempt(self, result: DeploymentAttemptResult) -> None:
+        recorder: Final = self.attempt_recorder
+        if recorder is None:
+            return
+        self.attempt_recorder = None
+        recorder(result)
+
     def report_success(self, total_tokens: int, last: object = None, cache_read: int | None = None) -> None:
         """The stream ended: count its success and the tokens the attempt did not count, and re-pin
         the session on ``last``, the stream's final item (``deployment_callback_on_success``), in the
         background."""
         from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import cache_read_tokens
 
+        self.record_attempt("success")
         if self._claim():
             logged: Final = {**self.logged(), "standard_logging_object": {"total_tokens": total_tokens}}
             cached: Final = max(
@@ -369,6 +379,7 @@ class StreamAttempt:
         more request (``async_deployment_callback_on_failure``), in the background. A logging object
         shared with an earlier failure blocks it, read when the wrapper took the stream: the stream's own
         failure log marks the same object before this runs."""
+        self.record_attempt("error")
         if self._claim() and "async_failure" not in self.failure_logged_before:
             self.failure_recording = _record_in_background(
                 self.core.report_stream_failure(
@@ -508,7 +519,11 @@ async def _areported(
         if started or fails_before_first_item:
             attempt.report_failure(error)
         else:
+            attempt.record_attempt("error")
             attempt.outcome_reported = True  # rebind-ok: a stream that never opened counts nothing
+        raise
+    except BaseException:
+        attempt.record_attempt("cancelled")
         raise
     attempt.report_success(total_tokens(last), last, None if cache_read_tokens is None else cache_read_tokens(last))
 
@@ -1572,6 +1587,7 @@ class _AsyncChatStream(FallbackAwareStreamWrapper):
             await super().aclose()
         finally:
             with anyio.CancelScope(shield=True):
+                self._attempt.record_attempt("cancelled")
                 await self._close_attempt()
 
     def __aiter__(self) -> "_AsyncChatStream":  # pyright: ignore[reportIncompatibleMethodOverride]  # iterates the generator

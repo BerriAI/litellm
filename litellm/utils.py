@@ -102,7 +102,11 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     chat_allowed_tools_tool_choice,
     parse_allowed_tools_tool_choice_or_refuse,
 )
-from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
+from litellm.litellm_core_utils.attempt_settlement import (
+    defer_deployment_attempt_recorder,
+    mark_attempt_answered,
+    take_deployment_attempt_recorder,
+)
 from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -2962,6 +2966,7 @@ def client(original_function):
         start_time: Final = datetime.datetime.now()
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
+        record_attempt: Final = take_deployment_attempt_recorder() if call_type == CallTypes.acompletion.value else None
         reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         result = None
         _update_response_metadata: Final[_ResponseMetadataUpdater] = litellm_utils.update_response_metadata
@@ -3087,7 +3092,13 @@ def client(original_function):
                 async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     with retrying_call(retries_itself=retries_itself):
                         result = await original_function(*args, **call_kwargs)
+            except asyncio.CancelledError:
+                if record_attempt is not None:
+                    record_attempt("cancelled")
+                raise
             except Exception as deployment_error:
+                if record_attempt is not None:
+                    record_attempt("error")
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
                     await async_post_call_failure_deployment_hook(
@@ -3120,15 +3131,29 @@ def client(original_function):
                         and result.custom_llm_provider == LlmProviders.BEDROCK.value
                         else None
                     )
-                    streamed_chunks: Final = (
-                        [chunk async for chunk in bedrock_stream] if bedrock_stream is not None else list(result)
-                    )
-                    assembly_chunks: Final = (
-                        bedrock_stream.chunks
-                        if bedrock_stream is not None and any(chunk.choices for chunk in bedrock_stream.chunks)
-                        else streamed_chunks
-                    )
-                    return litellm.stream_chunk_builder(assembly_chunks, messages=kwargs.get("messages", None))
+                    try:
+                        streamed_chunks: Final = (
+                            [chunk async for chunk in bedrock_stream] if bedrock_stream is not None else list(result)
+                        )
+                        assembly_chunks: Final = (
+                            bedrock_stream.chunks
+                            if bedrock_stream is not None and any(chunk.choices for chunk in bedrock_stream.chunks)
+                            else streamed_chunks
+                        )
+                        built_response: Final = litellm.stream_chunk_builder(
+                            assembly_chunks, messages=kwargs.get("messages", None)
+                        )
+                    except asyncio.CancelledError:
+                        if record_attempt is not None:
+                            record_attempt("cancelled")
+                        raise
+                    except Exception:
+                        if record_attempt is not None:
+                            record_attempt("error")
+                        raise
+                    if record_attempt is not None:
+                        record_attempt("success")
+                    return built_response
                 else:
                     if call_type == CallTypes.atranscription.value and isinstance(result, openai.AsyncStream):
                         from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
@@ -3147,6 +3172,8 @@ def client(original_function):
                         start_time=start_time,
                         end_time=end_time,
                     )
+                    if record_attempt is not None:
+                        defer_deployment_attempt_recorder(record_attempt)
                     return _llm_caching_handler.wrap_streaming_result_for_cache(
                         result=result,
                         call_type=call_type,
@@ -3154,6 +3181,8 @@ def client(original_function):
             elif call_type in (CallTypes.arealtime.value, CallTypes.aresponses_websocket.value):
                 return result
             mark_attempt_answered()
+            if record_attempt is not None:
+                record_attempt("success")
             ### POST-CALL RULES ###
             post_call_processing(
                 original_response=result,
