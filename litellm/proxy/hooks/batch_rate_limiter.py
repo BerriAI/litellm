@@ -272,13 +272,14 @@ def _size_estimate(file_id: str, size_bytes: int, routing_model: str | None) -> 
     return size_estimate_summary(size_bytes, routing_model)
 
 
-async def _provider_file_size(provider_file_id: str, fetch_kwargs: Mapping[str, object]) -> int:
+async def _provider_file_size(file_id: str, provider_file_id: str, fetch_kwargs: Mapping[str, object]) -> int:
     try:
         file_object: Final = await litellm.afile_retrieve(
             file_id=provider_file_id, **_FileContentFetchKwargs(**fetch_kwargs)
         )
-    except Exception:  # noqa: BLE001  # a file the provider cannot describe is refused by the caller
-        return 0
+    except Exception as e:  # noqa: BLE001  # any failed lookup refuses the batch, with the provider's status kind
+        status_code: Final = _refusal_status(e)
+        raise _unreadable_batch_input_file(file_id, status_code, reupload=status_code < 500) from e
     return file_object.bytes or 0
 
 
@@ -1307,7 +1308,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 return row.batch_input_summary
             return _size_estimate(
                 file_id,
-                _recorded_size(row) or await _provider_file_size(provider_file_id, fetch_kwargs),
+                _recorded_size(row) or await _provider_file_size(file_id, provider_file_id, fetch_kwargs),
                 decode_model_from_file_id(file_id),
             )
         try:

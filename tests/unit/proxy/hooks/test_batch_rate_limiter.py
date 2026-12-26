@@ -1144,14 +1144,26 @@ async def test_a_gemini_file_with_no_file_table_is_held_to_an_estimate_from_the_
 
 
 @pytest.mark.asyncio
-async def test_a_gemini_file_gemini_cannot_describe_is_refused_instead_of_let_through(
-    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("gemini_status", "refusal_status", "advice"),
+    [
+        (404, 400, "upload it through LiteLLM again"),
+        (429, 503, "Create the batch again once the provider serves the file."),
+        (503, 503, "Create the batch again once the provider serves the file."),
+    ],
+)
+async def test_a_gemini_file_gemini_cannot_describe_is_refused_with_the_status_kind_gemini_gave(
+    openai_files: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    gemini_status: int,
+    refusal_status: int,
+    advice: str,
 ):
     from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
 
     _gemini_proxy_without_a_file_table(monkeypatch)
     openai_files.get(f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}").mock(
-        return_value=httpx.Response(404, json={"error": {"code": 404, "message": "not found"}})
+        return_value=httpx.Response(gemini_status, json={"error": {"code": gemini_status, "message": "cannot describe"}})
     )
     file_id: Final = encode_file_id_with_model(_GEMINI_PROVIDER_FILE, "gemini-batch")
     _, _, batch_limiter = _make_limiters()
@@ -1164,8 +1176,8 @@ async def test_a_gemini_file_gemini_cannot_describe_is_refused_instead_of_let_th
             call_type="acreate_batch",
         )
 
-    assert refused.value.status_code == 400
-    assert "upload it through LiteLLM again" in refused.value.detail
+    assert refused.value.status_code == refusal_status
+    assert advice in refused.value.detail
 
 
 @pytest.mark.asyncio
