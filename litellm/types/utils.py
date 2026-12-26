@@ -5081,6 +5081,7 @@ class LlmProviders(str, Enum):
     HUAWEI_MAAS = "huawei_maas"
     LYCEUM = "lyceum"
     COREWEAVE = "coreweave"
+    GENMAGIC = "genmagic"
     SARVAM = "sarvam"
     LITELLM_AGENT = "litellm_agent"
     CURSOR = "cursor"
