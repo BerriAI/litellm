@@ -116,7 +116,7 @@ TEAM_ENTRY: Final = (
     r' "vector_stores": ["store-a"], "agents": [], "agent_access_groups": [], "models": [],'
     r' "mcp_toolsets": [], "blocked_tools": [], "search_tools": [], "mcp_tool_search_enabled": null,'
     r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
-    r' "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}},'
+    r' "skills": [], "apps": null, "services": null, "mcp_auth_profiles": {"server-a": "Build"}},'
     r' "access_group_ids": [], "rotation_count": 0, "auto_rotate": false,'
     r' "rotation_interval": null, "last_rotation_at": null, "key_rotation_at": null,'
     r' "router_settings": null, "budget_limits": null, "team_spend": 2.25, "team_alias": "Team KV",'
@@ -152,7 +152,7 @@ PERMISSION_ENTRY: Final = (
     r' "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],'
     r' "search_tools": [], "mcp_tool_search_enabled": null,'
     r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
-    r' "skills": [], "apps": null,'
+    r' "skills": [], "apps": null, "services": null,'
     r' "mcp_auth_profiles": {"server-a": "Build"}}'
 )
 UNREADABLE_PERMISSION_ENTRY: Final = (
@@ -161,7 +161,7 @@ UNREADABLE_PERMISSION_ENTRY: Final = (
     r' "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],'
     r' "search_tools": [], "mcp_tool_search_enabled": null,'
     r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
-    r' "skills": [], "apps": null,'
+    r' "skills": [], "apps": null, "services": null,'
     r' "mcp_auth_profiles": "unreadable"}'
 )
 UNREADABLE_PERMISSION_ROW: Final = (
@@ -178,7 +178,7 @@ EMPTY_GRANTS_PERMISSION_ENTRY: Final = (
     r' "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],'
     r' "search_tools": [], "mcp_tool_search_enabled": null,'
     r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
-    r' "skills": [], "apps": null,'
+    r' "skills": [], "apps": null, "services": null,'
     r' "mcp_auth_profiles": null}'
 )
 GRANTS_NOT_READ_PERMISSION_ENTRY: Final = (
@@ -187,7 +187,7 @@ GRANTS_NOT_READ_PERMISSION_ENTRY: Final = (
     r' "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],'
     r' "search_tools": [], "mcp_tool_search_enabled": null,'
     r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
-    r' "skills": [], "apps": null}'
+    r' "skills": [], "apps": null, "services": null}'
 )
 FULL_ROW: Final = (
     r'{"token":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","key_name":"sk-...full",'
@@ -244,7 +244,7 @@ FULL_ENTRY: Final = (
     r' "search_tools": ["search-tool"], "mcp_tool_search_enabled": true,'
     r' "mcp_tool_search_ranking": "embedding", "mcp_tool_search_embedding_model": "key-emb",'
     r' "skills": ["skill"],'
-    r' "apps": null}, "access_group_ids": ["group-a"], "rotation_count": 3, "auto_rotate": true,'
+    r' "apps": null, "services": null}, "access_group_ids": ["group-a"], "rotation_count": 3, "auto_rotate": true,'
     r' "rotation_interval": "90d", "last_rotation_at": "2026-05-05T05:05:05Z",'
     r' "key_rotation_at": "2026-08-08T08:08:08Z",'
     r' "router_settings": {"routing_strategy": "simple-shuffle"}, "budget_limits": [{"model": "k-model",'
@@ -285,7 +285,7 @@ FULL_PERMISSION_ENTRY: Final = (
     r' "search_tools": ["search-tool"], "mcp_tool_search_enabled": true,'
     r' "mcp_tool_search_ranking": "embedding", "mcp_tool_search_embedding_model": "key-emb",'
     r' "skills": ["skill"],'
-    r' "apps": null}'
+    r' "apps": null, "services": null}'
 )
 
 

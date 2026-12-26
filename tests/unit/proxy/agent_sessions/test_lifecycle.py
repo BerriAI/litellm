@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Final
 
@@ -8,17 +8,22 @@ from pydantic import ValidationError
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth, hash_token
 from litellm.proxy.agent_sessions.errors import SessionRefusal
-from litellm.proxy.agent_sessions.lifecycle import AgentSessions
+from litellm.proxy.agent_sessions.lifecycle import ActingFor, AgentSessions
 from litellm.types.proxy.agent_sessions import (
     RenewSessionRequest,
     RenewSessionResponse,
     StartSessionRequest,
     StartSessionResponse,
 )
+from litellm.types.proxy.services import ServiceAccess
 from tests.unit.proxy.agent_sessions.conftest import KeyDesk, platform_key
 from tests.unit.proxy.rust_auth_stores import FakeAgentSessionStore
 
 ADMIN: Final = UserAPIKeyAuth(api_key="hashed-admin-key", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+
+async def _no_services(acting: ActingFor, names: Sequence[str]) -> tuple[ServiceAccess, ...]:
+    return ()
 
 
 def _request(**changes: object) -> StartSessionRequest:
@@ -28,7 +33,7 @@ def _request(**changes: object) -> StartSessionRequest:
 
 
 async def _started(sessions: AgentSessions, **changes: object) -> StartSessionResponse:
-    started: Final = await sessions.start(platform_key(), _request(**changes))
+    started: Final = await sessions.start(platform_key(), _request(**changes), _no_services)
     assert isinstance(started, StartSessionResponse), started
     return started
 
@@ -55,7 +60,7 @@ async def test_a_list_left_out_of_the_request_stays_empty_on_the_grant(
 ) -> None:
     request: Final = StartSessionRequest.model_validate({"team_id": "team-b"})
 
-    await sessions.start(platform_key(), request)
+    await sessions.start(platform_key(), request, _no_services)
 
     assert getattr(desk.created[0].grant, field) == ()
 
@@ -73,7 +78,7 @@ async def test_a_list_left_out_of_the_request_stays_empty_on_the_grant(
 async def test_only_a_marked_agent_key_starts_a_session_and_only_for_its_teams(
     sessions: AgentSessions, desk: KeyDesk, caller: UserAPIKeyAuth
 ) -> None:
-    assert _code(await sessions.start(caller, _request())) == "session_start_not_allowed"
+    assert _code(await sessions.start(caller, _request(), _no_services)) == "session_start_not_allowed"
     assert desk.created == []
 
 
@@ -91,7 +96,7 @@ async def test_no_session_starts_while_its_agent_team_or_person_cannot_act(
 ) -> None:
     store.standing = {**store.standing, **standing}
 
-    assert _code(await sessions.start(platform_key(), _request())) == code
+    assert _code(await sessions.start(platform_key(), _request(), _no_services)) == code
     assert (store.rows, desk.created) == ({}, [])
 
 
@@ -104,8 +109,7 @@ async def test_a_person_who_is_not_exactly_one_user_is_refused(
     store.people = {("email", "a@example.com"): people}
 
     answer: Final = await sessions.start(
-        platform_key(),
-        _request(on_behalf_of={"email": "a@example.com"}),
+        platform_key(), _request(on_behalf_of={"email": "a@example.com"}), _no_services
     )
 
     assert _code(answer) == "person_not_allowed"
@@ -118,7 +122,7 @@ async def test_no_session_acts_for_the_user_behind_the_master_key(
     store.people = {("user_id", LITELLM_PROXY_ADMIN_NAME): (LITELLM_PROXY_ADMIN_NAME,)}
     request: Final = _request(on_behalf_of={"user_id": LITELLM_PROXY_ADMIN_NAME})
 
-    assert _code(await sessions.start(platform_key(), request)) == "person_not_allowed"
+    assert _code(await sessions.start(platform_key(), request, _no_services)) == "person_not_allowed"
     assert desk.created == []
 
 
@@ -128,7 +132,7 @@ async def test_a_session_whose_key_could_not_be_written_is_ended(
     desk.failure = RuntimeError("key table is locked")
 
     with pytest.raises(RuntimeError):
-        await sessions.start(platform_key(), _request())
+        await sessions.start(platform_key(), _request(), _no_services)
 
     assert [row.end_reason for row in store.rows.values()] == ["start_failed"]
 

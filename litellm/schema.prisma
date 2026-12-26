@@ -305,6 +305,7 @@ model LiteLLM_AgentSession {
   user_id               String?
   requested_models      String[]  @default([])
   requested_mcp_servers String[]  @default([])
+  requested_services    String[]  @default([])
   metadata              Json      @default("{}")
   created_at            DateTime  @default(now())
   expires_at            DateTime
@@ -314,6 +315,22 @@ model LiteLLM_AgentSession {
 
   // SELECT ... WHERE agent_id = $1 AND ended_at IS NULL AND expires_at < $2
   @@index([agent_id, ended_at, expires_at])
+}
+
+// An API that agent sessions reach through /apis/{name}, with the key LiteLLM adds. Services in the config file are not here.
+model LiteLLM_ServiceTable {
+  service_id  String   @id
+  name        String   @unique
+  type        String
+  settings    Json // What only this type of service has, such as an address and rules
+  source      String
+  auth        Json // Where the key goes and which secret holds it, never the key
+  how_to_use  String   @default("")
+  enabled     Boolean  @default(true)
+  created_at  DateTime @default(now())
+  created_by  String?
+  updated_at  DateTime @default(now()) @updatedAt
+  updated_by  String?
 }
 
 model LiteLLM_AgentRevision {
@@ -639,6 +656,7 @@ model LiteLLM_ObjectPermissionTable {
   mcp_auth_profiles     Json?          @ignore
   skills                String[]       @default([]) // Claude Code plugin names granted to this key/team beyond the public (enabled) set
   apps                  String[]       @default([])
+  services              String[]       @default([]) // Names of the API services agent sessions may call for this agent, team or user
   teams                 LiteLLM_TeamTable[]
   projects              LiteLLM_ProjectTable[]
   verification_tokens   LiteLLM_VerificationToken[]
@@ -2007,6 +2025,7 @@ model LiteLLM_AccessGroupTable {
   access_agent_ids        String[] @default([])
   access_skill_names      String[] @default([])
   access_vector_store_ids String[] @default([])
+  access_service_names    String[] @default([])
 
   assigned_team_ids         String[] @default([])
   assigned_key_ids          String[] @default([])

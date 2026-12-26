@@ -640,6 +640,7 @@ jobs:
               tests/unit/proxy/artifacts
               tests/unit/proxy/agent_endpoints
               tests/unit/proxy/agent_sessions
+              tests/unit/proxy/services
               tests/unit/proxy/openai_files_endpoint
               tests/unit/proxy/health_endpoints
               tests/unit/proxy/batches_endpoints

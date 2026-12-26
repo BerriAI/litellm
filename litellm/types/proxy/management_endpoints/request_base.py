@@ -25,6 +25,7 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     mcp_tool_search_embedding_model: MCPToolSearchEmbeddingModel | None = None
     skills: list[str] | None = None
     apps: Sequence[str] | None = None
+    services: Sequence[str] | None = None
 
     @model_validator(mode="before")
     @classmethod

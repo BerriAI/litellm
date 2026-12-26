@@ -39,6 +39,7 @@ from litellm.rust_bridge._rust import (
     RustObjectPermissionRepository,
     RustOrganizationRepository,
     RustProjectRepository,
+    RustServiceRepository,
     RustSpendLogRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -791,6 +792,10 @@ class FakeAgentSessionStore:
             "team_usable": True,
             "person_usable": True,
             "person_in_team": True,
+            "agent_services": [],
+            "team_services": [],
+            "person_services": [],
+            "stored_services": [],
         }
     )
     people: Mapping[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
@@ -811,6 +816,7 @@ class FakeAgentSessionStore:
         user_id: str | None,
         models: Sequence[str],
         mcp_servers: Sequence[str],
+        services: Sequence[str],
         metadata: str,
         lifetime: timedelta,
         max_lifetime: timedelta,
@@ -843,7 +849,9 @@ class FakeAgentSessionStore:
             if row.agent_id == agent_id and row.ended_at is None and row.expires_at <= self.now:
                 await self.end(row.id, "expired")
 
-    async def find_standing(self, agent_id: str, team_id: str, user_id: str | None, session_id: str | None) -> str:
+    async def find_standing(
+        self, agent_id: str, team_id: str, user_id: str | None, session_id: str | None, services: Sequence[str] | None
+    ) -> str:
         if self.failure is not None:
             raise self.failure
         live: Final = self._live(self.rows.get(session_id or ""))
@@ -857,7 +865,43 @@ class FakeAgentSessionStore:
 
 
 @dataclass
+class FakeServiceStore:
+    """Service rows by name, as the Rust repository answers them."""
+
+    rows: dict[str, Mapping[str, object]] = field(default_factory=dict)
+
+    async def insert(self, service_id: str, service: Mapping[str, object], created_by: str | None) -> bool:
+        if service["name"] in self.rows:
+            return False
+        self.rows[str(service["name"])] = _service_row(service_id, service)
+        return True
+
+    async def update(self, service: Mapping[str, object], updated_by: str | None) -> bool:
+        stored: Final = self.rows.get(str(service["name"]))
+        if stored is None:
+            return False
+        self.rows[str(service["name"])] = _service_row(str(stored["service_id"]), service)
+        return True
+
+    async def delete(self, name: str) -> bool:
+        return self.rows.pop(name, None) is not None
+
+    async def find(self, names: Sequence[str] | None) -> list[str]:
+        return [json.dumps(row) for name, row in self.rows.items() if names is None or name in names]
+
+
+def _service_row(service_id: str, service: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **service,
+        "service_id": service_id,
+        "settings": json.loads(str(service["settings"])),
+        "auth": json.loads(str(service["auth"])),
+    }
+
+
+@dataclass
 class RustAuthStores:
+    service: FakeServiceStore = field(default_factory=FakeServiceStore)
     agent_session: FakeAgentSessionStore = field(default_factory=FakeAgentSessionStore)
     key: FakeKeyStore = field(default_factory=FakeKeyStore)
     key_owners: FakeKeyOwnersStore = field(default_factory=FakeKeyOwnersStore)
@@ -884,6 +928,7 @@ class RustAuthStores:
             RustJwtKeyMappingRepository: self.jwt_key_mapping,
             RustAgentIdentityRepository: self.agent_identity,
             RustAgentSessionRepository: self.agent_session,
+            RustServiceRepository: self.service,
             RustAuditLogRepository: self.audit_log,
             RustModelAccessGroupRepository: self.model_access_group,
             RustBudgetRepository: self.budget,

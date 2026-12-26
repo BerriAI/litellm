@@ -109,6 +109,7 @@ from litellm.types.proxy.carried_budget_state import (
 from litellm.types.proxy.control_plane_endpoints import WorkerRegistryEntry
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
+from litellm.types.proxy.services import ServiceDefinition
 from litellm.types.proxy.skill_scanning import SkillScannerConfig
 from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
 from litellm.types.router import AllowedModelRegion, CodexPriority, RouterErrors, UpdateRouterConfig
@@ -987,6 +988,9 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agent_sessions/{session_id}",
         "/v1/agent_sessions/{session_id}/renew",
         "/v1/agent_sessions/{session_id}/logs",
+        # Lists what a session or a marked agent key can use, and takes a proxy admin for everything else
+        "/v1/services",
+        "/v1/services/{name}",
         # Every handler scopes artifacts to the caller: listing and opening return only what they may view, and
         # sharing or deleting needs the owner or a proxy admin.
         "/artifact/list",
@@ -3526,6 +3530,13 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "When false, no session starts and every session token is refused."
         ),
     )
+    service_secret_prefixes: tuple[str, ...] = Field(
+        default=(),
+        description=(
+            "Where the keys of services may be stored, like `agent-services/`. A service can only name a secret that "
+            "starts with one of these, so it can never send LiteLLM's own keys to an API. Empty means none."
+        ),
+    )
     enable_change_requests: bool = Field(
         default=False,
         description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
@@ -3586,6 +3597,10 @@ class ConfigYAML(LiteLLMPydanticObjectBase):
             "Setting it makes this a control plane, which serves the UI and does not route LLM requests. "
             "Enterprise-only"
         ),
+    )
+    services: tuple[ServiceDefinition, ...] | None = Field(
+        None,
+        description="APIs that agent sessions can call at /apis/{name}, with a key that LiteLLM adds on the way",
     )
     router_settings: UpdateRouterConfig | None = Field(
         None,
