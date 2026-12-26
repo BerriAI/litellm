@@ -1701,6 +1701,61 @@ async def test_delete_organization_drops_the_committed_spend_of_the_org_and_its_
 
 
 @pytest.mark.asyncio
+async def test_delete_organization_hides_the_credentials_of_teams_in_its_response(monkeypatch):
+    from litellm.proxy._types import (
+        DeleteOrganizationRequest,
+        LiteLLM_OrganizationTableWithMembers,
+        LiteLLM_TeamTable,
+        LitellmUserRoles,
+        UserAPIKeyAuth,
+    )
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.organization_endpoints import delete_organization
+    from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
+
+    now: Final = datetime.now(timezone.utc)
+    deleted_row: Final = LiteLLM_OrganizationTableWithMembers(
+        organization_id="org-doomed",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        created_at=now,
+        updated_at=now,
+        teams=[
+            LiteLLM_TeamTable(
+                team_id="team-joined-mid-delete",
+                metadata={"secret_manager_settings": {"aws_secret_access_key": "stored-secret"}},
+            )
+        ],
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", FakeSpendCounters(redis=None).store())
+    prisma_client: Final = AsyncMock()
+    prisma_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_jwtkeymapping.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_organizationtable.delete = AsyncMock(return_value=deleted_row)
+
+    @asynccontextmanager
+    async def transaction():
+        yield prisma_client.db
+
+    prisma_client.tx = transaction
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
+
+    deleted: Final = await delete_organization(
+        data=DeleteOrganizationRequest(organization_ids=["org-doomed"]),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert [[team.metadata for team in organization.teams] for organization in deleted] == [
+        [{"secret_manager_settings": {"aws_secret_access_key": "***REDACTED***"}}]
+    ]
+
+
+@pytest.mark.asyncio
 async def test_delete_organization_is_refused_while_one_of_its_teams_holds_a_ptu_share(monkeypatch):
     """Deleting an organization deletes its teams, so a team still holding a PTU share stops it the
     way /team/delete does, before any team, member, key, or the organization itself is removed."""
@@ -2409,6 +2464,71 @@ async def test_new_organization_writes_tool_permissions_as_one_json_string() -> 
     written: Final = prisma_client.db.litellm_objectpermissiontable.create.await_args.kwargs["data"]
     assert isinstance(written["mcp_tool_permissions"], str)
     assert json.loads(written["mcp_tool_permissions"]) == {server_id: ["search"]}
+
+
+@pytest.mark.asyncio
+async def test_organization_info_hides_team_secret_manager_credentials(monkeypatch):
+    from datetime import datetime, timezone
+
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.organization_endpoints import info_organization
+
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    organization_row: Final = MagicMock()
+    organization_row.model_dump.return_value = {
+        "organization_id": "org-1",
+        "budget_id": "budget-1",
+        "models": [],
+        "created_by": "admin",
+        "updated_by": "admin",
+        "created_at": now,
+        "updated_at": now,
+        "teams": [
+            {
+                "team_id": "team-1",
+                "metadata": {
+                    "secret_manager_settings": {
+                        "aws_access_key_id": "stored-access-key-id",
+                        "aws_region_name": "us-gov-west-1",
+                    }
+                },
+            }
+        ],
+    }
+    prisma: Final = AsyncMock()
+    prisma.db.litellm_organizationtable.find_unique = AsyncMock(return_value=organization_row)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    organization: Final = await info_organization(
+        organization_id="org-1",
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+    )
+
+    assert [team.metadata for team in organization.teams] == [
+        {"secret_manager_settings": {"aws_access_key_id": "***REDACTED***", "aws_region_name": "us-gov-west-1"}}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("member_of", "org_id"), [((), None), (("org-other",), "org-1")])
+async def test_list_organization_returns_nothing_outside_the_callers_organizations(monkeypatch, member_of, org_id):
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.organization_endpoints import list_organization
+
+    prisma: Final = AsyncMock()
+    prisma.db.litellm_organizationmembership.find_many = AsyncMock(
+        return_value=[SimpleNamespace(organization_id=organization_id) for organization_id in member_of]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    organizations: Final = await list_organization(
+        org_id=org_id,
+        org_alias=None,
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="user-1"),
+    )
+
+    assert organizations == []
+    prisma.db.litellm_organizationtable.find_many.assert_not_called()
 
 
 class _OrgMemberTables:
