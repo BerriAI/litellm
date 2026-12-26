@@ -13,6 +13,7 @@ def initialize_guardrail(litellm_params: LitellmParams, guardrail: Guardrail):
         guardrail_name=guardrail.get("guardrail_name", "tool_policy"),
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on,
+        apply_to_mcp_calls=litellm_params.apply_to_mcp_calls is not False,
     )
     litellm.logging_callback_manager.add_litellm_callback(_callback)
     return _callback
