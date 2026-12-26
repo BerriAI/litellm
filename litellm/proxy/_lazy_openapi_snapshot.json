@@ -45146,7 +45146,7 @@
     "paths": {
       "/.well-known/jwks.json": {
         "get": {
-          "description": "JSON Web Key Set endpoint.\n\nReturns the RSA public key used by MCPJWTSigner to sign outbound MCP tokens.\nMCP servers and gateways use this endpoint to verify liteLLM-issued JWTs.\n\nReturns an empty key set if MCPJWTSigner is not configured.",
+          "description": "JSON Web Key Set endpoint.\n\nReturns the public signing keys used by MCPJWTSigner to sign outbound MCP and A2A tokens.\n\nReturns an empty key set if MCPJWTSigner is not configured.",
           "operationId": "jwks_json__well_known_jwks_json_get",
           "responses": {
             "200": {

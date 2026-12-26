@@ -5327,3 +5327,10 @@ async def test_apply_guardrail_still_accepts_an_explicitly_empty_text(mocker: Mo
 
     assert call.response.status_code == 200
     assert call.response.json() == {"response_text": ""}
+
+
+@pytest.mark.asyncio
+async def test_ui_settings_mcp_jwt_signer_advertises_only_pre_mcp_mode() -> None:
+    settings: Final = await get_guardrail_ui_settings()
+
+    assert settings.supported_modes_by_provider["mcp_jwt_signer"] == ["pre_mcp_call"]

@@ -8,7 +8,7 @@ import inspect
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType, UnionType
@@ -201,6 +201,7 @@ def _reject_encrypted_litellm_params(litellm_params: object) -> None:
 _AUDIT_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _AUDITED_GUARDRAIL_FIELDS: Final = ("guardrail_id", "guardrail_name", "guardrail_info", "status", "team_id")
 _AUDITED_LITELLM_PARAMS: Final = ("guardrail", "mode", "default_on")
+_SIGNER_SWITCH_PARAMS: Final = frozenset({"default_on"})
 _NEW_GUARDRAIL_STATUS: Final = "active"
 
 
@@ -630,6 +631,34 @@ async def list_guardrails_v2(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _signer_options_error(guardrail: Guardrail) -> str | None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import invalid_options_reason
+
+    litellm_params: Final = guardrail["litellm_params"]
+    if litellm_params.guardrail != SupportedGuardrailIntegrations.MCP_JWT_SIGNER.value:
+        return None
+    return invalid_options_reason(litellm_params, guardrail)
+
+
+def _same_json(sent: object, stored: object) -> bool:
+    return json.dumps(sent, sort_keys=True, default=str) == json.dumps(stored, sort_keys=True, default=str)
+
+
+def _reject_invalid_signer_update(
+    guardrail: Guardrail, caller: UserAPIKeyAuth, *, changed_params: Iterable[str] | None = None
+) -> None:
+    changed: Final = None if changed_params is None else frozenset(changed_params)
+    switches_off: Final = changed == _SIGNER_SWITCH_PARAMS and not guardrail["litellm_params"].default_on
+    if changed is not None and (not changed or switches_off):
+        return
+    options_error: Final = _signer_options_error(guardrail)
+    if options_error is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid guardrail configuration, update rejected: {_reason(options_error, caller)}",
+        )
+
+
 async def _save_admin_guardrail(
     guardrail: Guardrail,
     prisma_client: "PrismaClient",
@@ -749,6 +778,11 @@ async def create_guardrail(
     _reject_encrypted_litellm_params(guardrail.get("litellm_params"))
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
         require(user_api_key_dict, create_needs(_as_str_object_mapping(guardrail)))
+    options_error: Final = _signer_options_error(guardrail)
+    if options_error is not None:
+        raise HTTPException(
+            status_code=400, detail=f"Guardrail configuration error: {_reason(options_error, user_api_key_dict)}"
+        )
 
     try:
         result = await _save_admin_guardrail(guardrail=guardrail, prisma_client=prisma_client)
@@ -884,6 +918,7 @@ async def update_guardrail(
 
         if existing_guardrail is None:
             raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
+        _reject_invalid_signer_update(request.guardrail, user_api_key_dict)
 
         requested_guardrail: Final[Guardrail] = {
             **request.guardrail,
@@ -1775,6 +1810,15 @@ async def patch_guardrail(
             litellm_params=litellm_params,
             guardrail_info=guardrail_info,
             team_id=_as_str_object_mapping(existing_guardrail).get("team_id"),
+        )
+        _reject_invalid_signer_update(
+            guardrail,
+            user_api_key_dict,
+            changed_params=(
+                key
+                for key, value in requested_litellm_params.items()
+                if not _same_json(value, existing_litellm_params.get(key))
+            ),
         )
         result: Final = _as_str_object_mapping(
             await _save_admin_guardrail(

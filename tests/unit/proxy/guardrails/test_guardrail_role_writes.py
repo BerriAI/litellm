@@ -297,6 +297,25 @@ def test_a_save_that_cannot_be_loaded_is_undone_only_if_nobody_saved_after_it(
     assert table.rows["one"].litellm_params.get("default_on", False) is someone_saved_after
 
 
+def test_a_role_whose_signer_update_is_rejected_is_not_shown_the_stored_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signer: Final = {
+        "guardrail": "mcp_jwt_signer",
+        "mode": "pre_mcp_call",
+        "end_user_token_header": f"x-litellm-{SECRET}",
+    }
+    table: Final = _Table(_row("one", signer))
+    edit: Final = {"litellm_params": {"mode": ["pre_mcp_call"]}}
+
+    by_role: Final = _client(monkeypatch, table, Permission.GUARDRAIL_UPDATE).patch("/guardrails/one", json=edit)
+    by_admin: Final = _client(monkeypatch, table, role=LitellmUserRoles.PROXY_ADMIN).patch("/guardrails/one", json=edit)
+
+    assert by_role.json() == {"detail": f"Invalid guardrail configuration, update rejected: {ADMIN_CAN_SEE}"}
+    assert (by_admin.status_code, "end_user_token_header" in by_admin.text) == (422, True)
+    assert table.writes == []
+
+
 @pytest.mark.parametrize(
     "operation, method, path, body, status",
     [
@@ -483,7 +502,8 @@ def _opened_by_role_alone(monkeypatch: pytest.MonkeyPatch, table: _Table, *permi
 def test_what_a_role_reads_can_be_sent_back_and_only_the_edit_is_saved(
     monkeypatch: pytest.MonkeyPatch, kind: str, route: str
 ) -> None:
-    table: Final = _Table(_row("one", {**SETTINGS, "guardrail": kind}))
+    only_mode: Final = {SupportedGuardrailIntegrations.MCP_JWT_SIGNER.value: {"mode": "pre_mcp_call"}}.get(kind, {})
+    table: Final = _Table(_row("one", {**SETTINGS, "guardrail": kind, **only_mode}))
     admin: Final = _client(monkeypatch, table, role=LitellmUserRoles.PROXY_ADMIN)
     assert admin.patch("/guardrails/one", json={}).status_code == 200
     before: Final = dict(table.rows["one"].litellm_params)

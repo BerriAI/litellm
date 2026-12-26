@@ -73,17 +73,21 @@ import contextlib
 import functools
 import hashlib
 import itertools
+import math
 import os
 import re
 import time
 from collections.abc import AsyncIterator, Generator, Mapping, Sequence
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Final, Optional
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final, Optional, TypeAlias
 
 import httpx
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
 from fastapi import HTTPException
 from pydantic import TypeAdapter
@@ -122,8 +126,8 @@ class _OIDCDiscoveryDocument(TypedDict, total=False):
 class _JWTDecodeKwargs(TypedDict):
     algorithms: Sequence[str]
     options: "Options"
-    audience: NotRequired[str]
-    issuer: NotRequired[str]
+    audience: NotRequired[str | Sequence[str]]
+    issuer: NotRequired[str | Sequence[str]]
 
 
 class _DebugHeaderClaims(TypedDict, total=False):
@@ -139,8 +143,47 @@ class _SignedClaimSummary(TypedDict):
     exp: ReadOnly[object]
 
 
-# Module-level singleton for the JWKS discovery endpoint to access.
-_mcp_jwt_signer_instance: Optional["MCPJWTSigner"] = None
+DEFAULT_A2A_TARGET_HEADER: Final = "x-end-user-jwt"
+A2A_JWT_TYP: Final = "a2a+jwt"
+DEFAULT_END_USER_TOKEN_HEADER: Final = "end-user-token"
+DEFAULT_MAX_ACT_CHAIN_DEPTH: Final = 10
+
+_RFC7230_HEADER_TOKEN_RE: Final = re.compile(r"\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
+_FORBIDDEN_JWT_HEADERS: Final = frozenset(
+    {
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+_SigningPrivateKey: TypeAlias = RSAPrivateKey | Ed25519PrivateKey
+_SigningPublicKey: TypeAlias = RSAPublicKey | Ed25519PublicKey
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedIncomingToken:
+    claims: Mapping[str, object]
+    is_gateway_chain: bool
+
+
+@dataclass(frozen=True, slots=True)
+class A2ASignedResult:
+    token: str
+    claims: Mapping[str, object]
+    headers: Mapping[str, str]
+    target_header: str
+
+
+_A2A_PROTECTED_CLAIMS: Final = ("iss", "sub", "aud", "exp", "iat", "nbf", "act")
 
 _MCP_JWT_CALL_TYPES: Final = frozenset({"call_mcp_tool", "list_mcp_tools"})
 
@@ -149,23 +192,199 @@ _jwks_cache: Final[dict[str, tuple[object, float]]] = {}
 _JWKS_CACHE_TTL: Final = 3600  # 1 hour
 
 
+def validate_jwt_header_name(name: str, *, allow_litellm_prefix: bool = False) -> str:
+    """Validate an admin-configured HTTP header name against RFC 7230 token rules and reserved headers."""
+    if not name or not _RFC7230_HEADER_TOKEN_RE.fullmatch(name):
+        raise ValueError(f"Invalid HTTP header name: {name!r}")
+    lowered: Final = name.lower()
+    if lowered in _FORBIDDEN_JWT_HEADERS:
+        raise ValueError(f"Header name {name!r} is a reserved hop-by-hop or framing header")
+    if not allow_litellm_prefix and lowered.startswith("x-litellm-"):
+        raise ValueError(f"Header name {name!r} uses the reserved 'x-litellm-' prefix")
+    return name
+
+
+def _validated_header_option(option: str, name: str) -> str:
+    try:
+        return validate_jwt_header_name(name)
+    except ValueError as exc:
+        raise ValueError(f"MCPJWTSigner: '{option}' is not a usable header name. {exc}") from exc
+
+
+def _sanitize_act_chain(
+    raw_act: object,
+    *,
+    max_depth: int,
+) -> tuple[Mapping[str, object], int]:
+    """Iteratively validate and copy an RFC 8693 act chain, retaining only 'sub' and nested 'act'."""
+    if max_depth <= 0:
+        raise ValueError("act chain depth exceeds maximum allowed depth")
+    subjects: Final[list[str]] = []  # mutable-ok: iterative accumulator prevents recursion on untrusted JSON
+    cursor: object = raw_act  # rebind-ok: advances iteratively across nested act mappings
+    while True:
+        if len(subjects) >= max_depth:
+            raise ValueError(f"act chain depth exceeds max_depth={max_depth}")
+        mapping = as_str_mapping(cursor)
+        if mapping is None:
+            raise ValueError("act claim must be a JSON object")
+        raw_sub = mapping.get("sub")
+        sub = raw_sub.strip() if isinstance(raw_sub, str) else ""
+        if not sub:
+            raise ValueError("act claim requires a non-empty string 'sub'")
+        subjects.append(sub)
+        if "act" not in mapping:
+            break
+        nested_act = mapping["act"]
+        if nested_act is None:
+            raise ValueError("nested act claim must be a JSON object")
+        cursor = nested_act
+
+    rebuilt: dict[str, object] | None = None  # mutable-ok: JSON-serializable nested act payload; # rebind-ok: fold
+    for sub in reversed(subjects):
+        rebuilt = {"sub": sub} if rebuilt is None else {"sub": sub, "act": rebuilt}
+    if rebuilt is None:
+        raise ValueError("act claim must be a JSON object")
+    return rebuilt, len(subjects)
+
+
+def _build_act_claim(
+    current_act_sub: str,
+    prior_act: object,
+    *,
+    max_depth: int = DEFAULT_MAX_ACT_CHAIN_DEPTH,
+) -> Mapping[str, object]:
+    """Build a nested RFC 8693 act claim enforcing total chain depth <= max_depth."""
+    cleaned_sub: Final = current_act_sub.strip()
+    if not cleaned_sub:
+        raise ValueError("Actor subject must be a non-empty string")
+    if max_depth < 1:
+        raise ValueError(f"max_depth must be >= 1, got {max_depth}")
+    if prior_act is None:
+        return {"sub": cleaned_sub}
+    sanitized_prior, _ = _sanitize_act_chain(prior_act, max_depth=max_depth - 1)
+    return {"sub": cleaned_sub, "act": dict(sanitized_prior)}
+
+
+def peek_unverified_jwt_issuer(raw_token: str) -> str | None:
+    """Read the unverified 'iss' string from a 3-segment compact JWS for verification routing only."""
+    parts: Final = raw_token.split(".")
+    if len(parts) != 3 or not parts[0] or not parts[1]:
+        return None
+    padding: Final = "=" * (-len(parts[1]) % 4)
+    try:
+        decoded_bytes: Final = base64.urlsafe_b64decode(parts[1] + padding)
+        payload_obj: Final = _DECODED_JSON.validate_json(decoded_bytes)
+    except Exception:  # noqa: BLE001  # malformed untrusted payload falls through to strict verification
+        return None
+    mapping: Final = as_str_mapping(payload_obj)
+    if mapping is None:
+        return None
+    iss: Final = mapping.get("iss")
+    return iss if isinstance(iss, str) and iss else None
+
+
+def _non_empty_str(value: object) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _non_empty_strs(value: object) -> frozenset[str]:
+    if isinstance(value, (list, tuple)):
+        items: Final = _OBJECT_LIST_ADAPTER.validate_python(value)
+        return frozenset(item for item in map(_non_empty_str, items) if item is not None)
+    single: Final = _non_empty_str(value)
+    return frozenset() if single is None else frozenset({single})
+
+
+def _resolve_clamped_exp(now: int, effective_ttl: int, raw_incoming_exp: object) -> int:
+    candidate_exp: Final = now + effective_ttl
+    if raw_incoming_exp is None:
+        return candidate_exp
+    if isinstance(raw_incoming_exp, bool) or not isinstance(raw_incoming_exp, (int, float)):
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "Incoming end-user token carries an invalid 'exp' claim"},
+        )
+    if not math.isfinite(raw_incoming_exp):
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "Incoming end-user token carries an invalid 'exp' claim"},
+        )
+    clamped: Final = min(candidate_exp, int(raw_incoming_exp))
+    if clamped <= now:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "Incoming end-user token has expired"},
+        )
+    return clamped
+
+
 def get_mcp_jwt_signer() -> Optional["MCPJWTSigner"]:
-    """Return the active MCPJWTSigner singleton, or None if not initialized."""
-    return _mcp_jwt_signer_instance
+    """Return the newest live MCPJWTSigner, or None if none is active."""
+    return next(iter(get_active_mcp_jwt_signers()), None)
 
 
-def _load_private_key_from_env(env_var: str) -> RSAPrivateKey:
-    """Load an RSA private key from an env var (PEM string or file:// path)."""
-    key_material: Final = os.environ.get(env_var, "")
-    if not key_material:
-        raise ValueError(f"MCPJWTSigner: environment variable '{env_var}' is set but empty.")
+def get_active_mcp_jwt_signers() -> tuple["MCPJWTSigner", ...]:
+    """Return the MCPJWTSigner guardrails registered with the proxy, newest first.
+
+    Deleted or replaced signers drop out of signing and JWKS at once.
+    """
+    return tuple(
+        cb
+        for cb in reversed(litellm.logging_callback_manager.get_custom_loggers_for_type(MCPJWTSigner))
+        if isinstance(cb, MCPJWTSigner)
+    )
+
+
+def get_signing_mcp_jwt_signers() -> tuple["MCPJWTSigner", ...]:
+    return tuple(signer for signer in get_active_mcp_jwt_signers() if signer.config_error is None)
+
+
+def get_all_mcp_jwt_jwks() -> Mapping[str, Sequence[Mapping[str, str]]]:
+    """Return deduplicated JWKS entries across all active MCPJWTSigner instances that can sign."""
+    keys_by_kid: Final[dict[str, Mapping[str, str]]] = {}  # mutable-ok: deduplicates JWK entries by kid
+    for signer in get_signing_mcp_jwt_signers():
+        for jwk in signer.get_jwks().get("keys", ()):
+            kid = jwk.get("kid", "")
+            if kid and kid not in keys_by_kid:
+                keys_by_kid[kid] = jwk
+    return {"keys": list(keys_by_kid.values())}
+
+
+def get_all_mcp_jwt_signing_algorithms() -> tuple[str, ...]:
+    """Return deduplicated signing algorithms across all active MCPJWTSigner instances that can sign."""
+    return tuple(dict.fromkeys(signer.signing_algorithm for signer in get_signing_mcp_jwt_signers()))
+
+
+def _act_subject(user_api_key_dict: UserAPIKeyAuth) -> str:
+    return user_api_key_dict.team_id or user_api_key_dict.org_id or "litellm-proxy"
+
+
+def _read_key_bytes_from_material(key_material: str) -> bytes:
     if key_material.startswith("file://"):
         path: Final = key_material[len("file://") :]
         with open(path, "rb") as f:
-            key_bytes = f.read()
-    else:
-        key_bytes = key_material.encode("utf-8")
-    return serialization.load_pem_private_key(key_bytes, password=None)
+            return f.read()
+    return key_material.encode("utf-8")
+
+
+def _load_private_key_from_env(env_var: str) -> _SigningPrivateKey:
+    """Load an RSA or Ed25519 private key from an env var (PEM string or file:// path)."""
+    key_material: Final = os.environ.get(env_var, "")
+    if not key_material:
+        raise ValueError(f"MCPJWTSigner: environment variable '{env_var}' is set but empty.")
+    try:
+        loaded: Final = serialization.load_pem_private_key(_read_key_bytes_from_material(key_material), password=None)
+    except OSError as exc:
+        raise ValueError(
+            f"MCPJWTSigner: could not read the key file that {env_var} names: {exc.strerror or type(exc).__name__}"
+        ) from exc
+    except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+        raise ValueError(f"MCPJWTSigner: could not load the private key that {env_var} holds: {exc}") from exc
+    if isinstance(loaded, (RSAPrivateKey, Ed25519PrivateKey)):
+        return loaded
+    raise ValueError(
+        f"MCPJWTSigner: '{env_var}' holds an unsupported {type(loaded).__name__}; expected an RSA or Ed25519 key."
+    )
 
 
 def _generate_rsa_key_pair() -> RSAPrivateKey:
@@ -182,7 +401,7 @@ def _int_to_base64url(n: int) -> str:
     return base64.urlsafe_b64encode(n.to_bytes(byte_length, byteorder="big")).rstrip(b"=").decode("ascii")
 
 
-def _compute_kid(public_key: RSAPublicKey) -> str:
+def _compute_kid(public_key: _SigningPublicKey) -> str:
     """Derive a key ID from the public key's DER encoding (SHA-256, first 16 hex chars)."""
     der_bytes: Final = public_key.public_bytes(
         encoding=serialization.Encoding.DER,
@@ -260,10 +479,11 @@ class MCPJWTSigner(CustomGuardrail):
       FR-15: Incoming claim validation (required_claims, optional_claims)
     """
 
-    ALGORITHM = "RS256"
-    DEFAULT_TTL = 300
-    DEFAULT_AUDIENCE = "mcp"
-    SIGNING_KEY_ENV = "MCP_JWT_SIGNING_KEY"
+    ALGORITHM: Final = "RS256"
+    EDDSA_ALGORITHM: Final = "EdDSA"
+    DEFAULT_TTL: Final = 300
+    DEFAULT_AUDIENCE: Final = "mcp"
+    SIGNING_KEY_ENV: Final = "MCP_JWT_SIGNING_KEY"
 
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
@@ -273,13 +493,13 @@ class MCPJWTSigner(CustomGuardrail):
         self,
         # Core signing config
         issuer: str | None = None,
-        audience: str | None = None,
+        audience: str | Sequence[str] | None = None,
         ttl_seconds: int | None = None,
         # FR-5: Verify + re-sign
         access_token_discovery_uri: str | None = None,
         token_introspection_endpoint: str | None = None,
-        verify_issuer: str | None = None,
-        verify_audience: str | None = None,
+        verify_issuer: str | Sequence[str] | None = None,
+        verify_audience: str | Sequence[str] | None = None,
         # FR-12: End-user identity mapping
         end_user_claim_sources: list[str] | None = None,
         # FR-13: Claim operations
@@ -296,6 +516,10 @@ class MCPJWTSigner(CustomGuardrail):
         debug_headers: bool = False,
         # FR-10: Configurable scopes
         allowed_scopes: list[str] | None = None,
+        a2a_target_header: str | None = None,
+        end_user_token_header: str | None = None,
+        max_act_chain_depth: int | None = None,
+        config_error: str | None = None,
         **kwargs: Unpack[_CustomGuardrailOptions],
     ) -> None:
         options: Final[_CustomGuardrailOptions] = {
@@ -304,28 +528,28 @@ class MCPJWTSigner(CustomGuardrail):
         }
         super().__init__(**options)
 
-        # --- Signing key setup ---
-        key_material: Final = os.environ.get(self.SIGNING_KEY_ENV)
+        key_material: Final = os.environ.get(self.SIGNING_KEY_ENV) if config_error is None else None
         if key_material:
-            self._private_key = _load_private_key_from_env(self.SIGNING_KEY_ENV)
+            self._private_key: _SigningPrivateKey = _load_private_key_from_env(self.SIGNING_KEY_ENV)
             self._persistent_key: bool = True
-            verbose_proxy_logger.info("MCPJWTSigner: loaded RSA key from env var %s", self.SIGNING_KEY_ENV)
+            verbose_proxy_logger.info("MCPJWTSigner: loaded signing key from env var %s", self.SIGNING_KEY_ENV)
         else:
             self._private_key = _generate_rsa_key_pair()
             self._persistent_key = False
-            verbose_proxy_logger.info(
-                "MCPJWTSigner: auto-generated RSA-2048 keypair (set %s to use your own key)",
-                self.SIGNING_KEY_ENV,
-            )
+            if config_error is None:
+                verbose_proxy_logger.info(
+                    "MCPJWTSigner: auto-generated RSA-2048 keypair (set %s to use your own key)",
+                    self.SIGNING_KEY_ENV,
+                )
 
-        self._public_key = self._private_key.public_key()
+        self._public_key: _SigningPublicKey = self._private_key.public_key()
         self._kid = _compute_kid(self._public_key)
 
         # --- Core config ---
         self.issuer: str = (
             issuer or os.environ.get("MCP_JWT_ISSUER") or os.environ.get("LITELLM_EXTERNAL_URL") or "litellm"
         )
-        self.audience: str = audience or os.environ.get("MCP_JWT_AUDIENCE") or self.DEFAULT_AUDIENCE
+        self.audience: str | Sequence[str] = audience or os.environ.get("MCP_JWT_AUDIENCE") or self.DEFAULT_AUDIENCE
         resolved_ttl: Final = int(
             ttl_seconds if ttl_seconds is not None else os.environ.get("MCP_JWT_TTL_SECONDS", str(self.DEFAULT_TTL))
         )
@@ -336,8 +560,8 @@ class MCPJWTSigner(CustomGuardrail):
         # --- FR-5: Verify + re-sign ---
         self.access_token_discovery_uri: str | None = access_token_discovery_uri
         self.token_introspection_endpoint: str | None = token_introspection_endpoint
-        self.verify_issuer: str | None = verify_issuer
-        self.verify_audience: str | None = verify_audience
+        self.verify_issuer: str | Sequence[str] | None = verify_issuer
+        self.verify_audience: str | Sequence[str] | None = verify_audience
         # Cached OIDC discovery document (fetched lazily, TTL = 24 h)
         self._oidc_discovery_doc: _OIDCDiscoveryDocument | None = None
         self._oidc_discovery_fetched_at: float = 0.0
@@ -368,15 +592,23 @@ class MCPJWTSigner(CustomGuardrail):
         # --- FR-10: Configurable scopes ---
         self.allowed_scopes: list[str] | None = allowed_scopes
 
-        # Register singleton for JWKS/OIDC discovery endpoints.
-        global _mcp_jwt_signer_instance
-        if _mcp_jwt_signer_instance is not None:
-            verbose_proxy_logger.warning(
-                "MCPJWTSigner: replacing existing singleton — previously issued tokens "
-                "signed with the old key will fail JWKS verification. "
-                "Avoid configuring multiple mcp_jwt_signer guardrails."
-            )
-        _mcp_jwt_signer_instance = self
+        resolved_a2a_header: Final = _validated_header_option(
+            "a2a_target_header", a2a_target_header or DEFAULT_A2A_TARGET_HEADER
+        )
+        self.a2a_target_header: str = resolved_a2a_header
+        resolved_inbound_header: Final = _validated_header_option(
+            "end_user_token_header", end_user_token_header or DEFAULT_END_USER_TOKEN_HEADER
+        )
+        self.end_user_token_header: str = resolved_inbound_header
+        resolved_max_depth: Final = (
+            DEFAULT_MAX_ACT_CHAIN_DEPTH if max_act_chain_depth is None else int(max_act_chain_depth)
+        )
+        if resolved_max_depth <= 0:
+            raise ValueError(f"MCPJWTSigner: max_act_chain_depth must be > 0, got {resolved_max_depth}")
+        self.max_act_chain_depth: int = resolved_max_depth
+        self.config_error: str | None = config_error
+        if config_error is not None:
+            return
 
         verbose_proxy_logger.info(
             "MCPJWTSigner initialized: issuer=%s audience=%s ttl=%ds kid=%s verify=%s channel_token=%s debug=%s",
@@ -394,6 +626,11 @@ class MCPJWTSigner(CustomGuardrail):
     # ------------------------------------------------------------------
 
     @property
+    def signing_algorithm(self) -> str:
+        """Return 'EdDSA' when loaded with an Ed25519 private key, otherwise 'RS256'."""
+        return self.EDDSA_ALGORITHM if isinstance(self._private_key, Ed25519PrivateKey) else self.ALGORITHM
+
+    @property
     def jwks_max_age(self) -> int:
         """
         Recommended Cache-Control max-age for the JWKS response (seconds).
@@ -404,10 +641,25 @@ class MCPJWTSigner(CustomGuardrail):
         return 3600 if self._persistent_key else 300
 
     def get_jwks(self) -> Mapping[str, Sequence[Mapping[str, str]]]:
-        """
-        Return the JWKS for the RSA public key.
-        Used by GET /.well-known/jwks.json so MCP servers can verify tokens.
-        """
+        """Return the JWKS entry for this signer's RSA or Ed25519 public key."""
+        if isinstance(self._public_key, Ed25519PublicKey):
+            raw_bytes: Final = self._public_key.public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+            x_b64: Final = base64.urlsafe_b64encode(raw_bytes).rstrip(b"=").decode("ascii")
+            return {
+                "keys": [
+                    {
+                        "kty": "OKP",
+                        "crv": "Ed25519",
+                        "alg": self.EDDSA_ALGORITHM,
+                        "use": "sig",
+                        "kid": self._kid,
+                        "x": x_b64,
+                    }
+                ]
+            }
         public_numbers: Final = self._public_key.public_numbers()
         return {
             "keys": [
@@ -447,13 +699,18 @@ class MCPJWTSigner(CustomGuardrail):
                 return doc
         return self._oidc_discovery_doc or {}
 
-    async def _verify_incoming_jwt(self, raw_token: str) -> dict[str, object]:
+    async def _verify_incoming_jwt(self, raw_token: str, *, strict: bool = False) -> dict[str, object]:
         """
         Verify an incoming Bearer JWT against the configured IdP's JWKS.
+
+        With strict=True the verifier fails closed. It requires both verify_audience and verify_issuer
+        to be configured, requires an exp claim, and requires a kid when the JWKS holds several keys.
 
         Returns the verified payload claims dict.
         Raises jwt.PyJWTError (or subclass) if verification fails.
         """
+        if strict and not (self.verify_audience and self.verify_issuer):
+            raise ValueError("MCPJWTSigner: A2A IdP JWT verification requires verify_audience and verify_issuer.")
         discovery: Final = await self._get_oidc_discovery()
         jwks_uri: Final = discovery.get("jwks_uri")
         if not jwks_uri:
@@ -480,6 +737,9 @@ class MCPJWTSigner(CustomGuardrail):
         except Exception as exc:
             raise jwt.exceptions.PyJWKSetError(f"Failed to parse JWKS from {jwks_uri!r}: {exc}") from exc
 
+        if strict and not kid and len(jwks_set.keys) > 1:
+            raise jwt.exceptions.PyJWKSetError(f"Token carries no kid and the JWKS at {jwks_uri!r} has several keys")
+
         signing_jwk = None
         for jwk_obj in jwks_set.keys:
             if not kid or jwk_obj.key_id == kid:
@@ -494,7 +754,9 @@ class MCPJWTSigner(CustomGuardrail):
         # it infers from the key type (RSAPublicKey → RS256).
         alg: Final = getattr(signing_jwk, "algorithm_name", None) or "RS256"
 
-        decode_options: Final[Options] = {"verify_exp": True}
+        decode_options: Final[Options] = {"verify_exp": True, "verify_nbf": True}
+        if strict:
+            decode_options["require"] = ["exp"]
         decode_kwargs: Final[_JWTDecodeKwargs] = {
             "algorithms": [alg],
             "options": decode_options,
@@ -743,10 +1005,7 @@ class MCPJWTSigner(CustomGuardrail):
             claims["email"] = user_email
 
         # act — RFC 8693 delegation claim (team/org context)
-        team_id: Final = user_api_key_dict.team_id
-        org_id: Final = user_api_key_dict.org_id
-        act_sub: Final = team_id or org_id or "litellm-proxy"
-        claims["act"] = {"sub": act_sub}
+        claims["act"] = {"sub": _act_subject(user_api_key_dict)}
 
         # end_user_id when set separately from user_id
         end_user_id: Final = user_api_key_dict.end_user_id
@@ -804,6 +1063,316 @@ class MCPJWTSigner(CustomGuardrail):
         if len(scope) > 80:
             scope = scope[:77] + "..."
         return f"v=1; kid={kid}; sub={sub}; iss={iss}; exp={exp}; scope={scope}"
+
+    def _require_valid_config(self) -> None:
+        if self.config_error is not None:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": f"MCPJWTSigner guardrail '{self.guardrail_name}' signs nothing until a proxy admin fixes "
+                    "its configuration. The proxy log says which setting is wrong."
+                },
+            )
+
+    def _sign_jwt(self, claims: Mapping[str, object], *, typ: str | None = None) -> str:
+        """Sign claims using the configured private key, algorithm, and kid header."""
+        self._require_valid_config()
+        headers: Final = {"kid": self._kid} if typ is None else {"kid": self._kid, "typ": typ}
+        return jwt.encode(
+            dict(claims),
+            self._private_key,
+            algorithm=self.signing_algorithm,
+            headers=headers,
+        )
+
+    def _mcp_audiences(self) -> frozenset[str]:
+        return (
+            _non_empty_strs(self.audience)
+            | _non_empty_strs(self.channel_token_audience)
+            | _non_empty_strs(self.set_claims.get("aud"))
+        )
+
+    def _gateway_mcp_audiences(self) -> frozenset[str]:
+        return frozenset[str]().union(*(signer._mcp_audiences() for signer in (self, *get_active_mcp_jwt_signers())))
+
+    def _find_gateway_signer(self, kid: object) -> Optional["MCPJWTSigner"]:
+        if kid == self._kid:
+            return self
+        return next((signer for signer in get_signing_mcp_jwt_signers() if signer._kid == kid), None)
+
+    def _check_introspected_claims(self, claims: Mapping[str, object]) -> None:
+        if _non_empty_strs(claims.get("aud")).isdisjoint(_non_empty_strs(self.verify_audience)):
+            raise jwt.InvalidAudienceError("Introspected token audience is not in verify_audience")
+        if _non_empty_str(claims.get("iss")) not in _non_empty_strs(self.verify_issuer):
+            raise jwt.InvalidIssuerError("Introspected token issuer is not in verify_issuer")
+        raw_nbf: Final = claims.get("nbf")
+        if raw_nbf is None:
+            return
+        if isinstance(raw_nbf, bool) or not isinstance(raw_nbf, (int, float)) or not math.isfinite(raw_nbf):
+            raise jwt.InvalidTokenError("Introspected token carries an invalid 'nbf' claim")
+        if raw_nbf > time.time():
+            raise jwt.ImmatureSignatureError("Introspected token is not yet valid")
+
+    def _verify_self_issued_jwt(
+        self,
+        raw_token: str,
+        *,
+        target_audience: str,
+        caller_agent_audiences: frozenset[str] = frozenset(),
+    ) -> Mapping[str, object]:
+        """Verify a gateway-signed A2A JWT from an upstream hop against this signer's public key."""
+        unverified_header: Final = jwt.get_unverified_header(raw_token)
+        if unverified_header.get("typ") != A2A_JWT_TYP:
+            raise jwt.InvalidTokenError("Gateway-issued JWT is not an A2A token")
+        header_kid: Final = unverified_header.get("kid")
+        verifier: Final = self if header_kid is None else self._find_gateway_signer(header_kid)
+        if verifier is None:
+            raise jwt.InvalidTokenError("Unknown kid on gateway-issued JWT")
+
+        decode_options: Final[Options] = {
+            "verify_signature": True,
+            "verify_exp": True,
+            "verify_nbf": True,
+            "verify_aud": False,
+            "require": ["iss", "sub", "aud", "exp"],
+        }
+        decoded: Final[object] = jwt.decode(
+            raw_token,
+            verifier._public_key,
+            algorithms=[verifier.signing_algorithm],
+            issuer=self.issuer,
+            options=decode_options,
+        )
+        payload: Final = as_str_mapping(decoded)
+        if payload is None:
+            raise jwt.DecodeError("Decoded JWT payload must be an object")
+
+        incoming_aud: Final = _non_empty_str(payload.get("aud"))
+        if incoming_aud is None:
+            raise jwt.InvalidAudienceError("Gateway-issued JWT requires a non-empty string 'aud'")
+        if incoming_aud in self._gateway_mcp_audiences():
+            raise jwt.InvalidAudienceError("Gateway-issued MCP audience cannot be used for A2A authentication")
+        if incoming_aud == target_audience:
+            raise jwt.InvalidAudienceError("Direct self-replay of gateway-issued A2A JWT is not permitted")
+        if incoming_aud not in caller_agent_audiences:
+            raise jwt.InvalidAudienceError("Gateway-issued A2A JWT audience does not match calling agent")
+        return payload
+
+    async def _verify_a2a_incoming_token(
+        self,
+        raw_token: str,
+        *,
+        target_audience: str,
+        caller_agent_audiences: frozenset[str] = frozenset(),
+    ) -> _VerifiedIncomingToken:
+        """Verify an incoming A2A end-user token on a fail-closed basis."""
+        token: Final = raw_token.strip()
+        if not token:
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "Missing end-user token for A2A request"},
+            )
+
+        is_jws: Final = token.count(".") == 2
+        if is_jws:
+            unverified_iss: Final = peek_unverified_jwt_issuer(token)
+            if unverified_iss == self.issuer:
+                try:
+                    self_claims: Final = self._verify_self_issued_jwt(
+                        token,
+                        target_audience=target_audience,
+                        caller_agent_audiences=caller_agent_audiences,
+                    )
+                except (jwt.PyJWTError, ValueError, TypeError) as exc:
+                    verbose_proxy_logger.warning(
+                        "MCPJWTSigner: gateway-chained A2A JWT verification failed (%s)",
+                        type(exc).__name__,
+                    )
+                    raise HTTPException(
+                        status_code=401,
+                        detail={"error": "A2A gateway-chained JWT verification failed"},
+                    ) from exc
+                return _VerifiedIncomingToken(claims=self_claims, is_gateway_chain=True)
+
+            if not self.access_token_discovery_uri:
+                raise HTTPException(
+                    status_code=401,
+                    detail={"error": "A2A JWT verification requires access_token_discovery_uri"},
+                )
+            try:
+                external_claims: Final = await self._verify_incoming_jwt(token, strict=True)
+            except (jwt.PyJWTError, ValueError, TypeError, httpx.HTTPError) as exc:
+                verbose_proxy_logger.warning(
+                    "MCPJWTSigner: A2A incoming JWT verification failed (%s)",
+                    type(exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=401,
+                    detail={"error": "A2A incoming JWT verification failed"},
+                ) from exc
+            return _VerifiedIncomingToken(claims=external_claims, is_gateway_chain=False)
+
+        if not self.token_introspection_endpoint:
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "A2A opaque token verification requires token_introspection_endpoint"},
+            )
+        if not (self.verify_audience and self.verify_issuer):
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "A2A opaque token verification requires verify_audience and verify_issuer"},
+            )
+        try:
+            introspected_claims: Final = await self._introspect_opaque_token(token)
+            self._check_introspected_claims(introspected_claims)
+        except (jwt.PyJWTError, ValueError, TypeError, httpx.HTTPError) as exc:
+            verbose_proxy_logger.warning(
+                "MCPJWTSigner: A2A opaque token introspection failed (%s)",
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "A2A opaque token verification failed"},
+            ) from exc
+        return _VerifiedIncomingToken(claims=introspected_claims, is_gateway_chain=False)
+
+    def _resolve_a2a_end_user_sub(
+        self,
+        verified: _VerifiedIncomingToken,
+    ) -> str:
+        """Resolve outbound sub strictly from verified token claims without falling back to LiteLLM key fields."""
+        if verified.is_gateway_chain:
+            chained_sub: Final = _non_empty_str(verified.claims.get("sub"))
+            if chained_sub is not None:
+                return chained_sub
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "Gateway-chained A2A JWT is missing a valid 'sub' claim"},
+            )
+
+        token_sources: Final = tuple(
+            source[len("token:") :] for source in self.end_user_claim_sources if source.startswith("token:")
+        )
+        claim_names: Final = token_sources or ("sub",)
+        for claim_name in claim_names:
+            resolved = _non_empty_str(verified.claims.get(claim_name))
+            if resolved is not None:
+                return resolved
+
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "Verified end-user token is missing a valid end-user subject claim"},
+        )
+
+    def build_a2a_claims(
+        self,
+        *,
+        user_api_key_dict: UserAPIKeyAuth,
+        verified: _VerifiedIncomingToken,
+        target_audience: str,
+        ttl_seconds: int | None = None,
+    ) -> Mapping[str, object]:
+        """Build outbound A2A JWT claims with re-scoped audience, nested act chain, and clamped exp."""
+        effective_ttl: Final = self.ttl_seconds if ttl_seconds is None else ttl_seconds
+        if effective_ttl <= 0:
+            raise ValueError(f"ttl_seconds must be > 0, got {effective_ttl}")
+
+        now: Final = int(time.time())
+        clamped_exp: Final = _resolve_clamped_exp(now, effective_ttl, verified.claims.get("exp"))
+        sub: Final = self._resolve_a2a_end_user_sub(verified)
+
+        act_sub: Final = _act_subject(user_api_key_dict)
+        if "act" in verified.claims and verified.claims.get("act") is None:
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "Incoming end-user token contains a null 'act' claim"},
+            )
+        prior_act: Final = verified.claims.get("act")
+        try:
+            act_claim: Final = _build_act_claim(
+                act_sub,
+                prior_act,
+                max_depth=self.max_act_chain_depth,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "Incoming end-user token contains an invalid or over-deep 'act' chain"},
+            ) from exc
+
+        base_claims: Final[dict[str, object]] = {  # mutable-ok: passed through claim-operation helpers
+            "iss": self.issuer,
+            "aud": target_audience,
+            "sub": sub,
+            "act": act_claim,
+            "iat": now,
+            "nbf": now,
+            "exp": clamped_exp,
+        }
+        if self.allowed_scopes is not None:
+            base_claims["scope"] = " ".join(self.allowed_scopes)
+
+        with_optional: Final = self._passthrough_optional_claims(base_claims, verified.claims)
+        protected: Final = {k: with_optional[k] for k in _A2A_PROTECTED_CLAIMS if k in with_optional}
+        return {**self._apply_claim_operations(dict(with_optional)), **protected}
+
+    async def sign_a2a_request(
+        self,
+        *,
+        user_api_key_dict: UserAPIKeyAuth,
+        raw_token: str | None,
+        target_audience: str,
+        target_header: str | None = None,
+        ttl_seconds: int | None = None,
+        caller_agent_audiences: frozenset[str] = frozenset(),
+    ) -> A2ASignedResult:
+        """Verify an incoming end-user token on a fail-closed basis and mint an A2A gateway JWT."""
+        self._require_valid_config()
+        resolved_header: Final = validate_jwt_header_name(target_header or self.a2a_target_header)
+        cleaned_audience: Final = target_audience.strip()
+        if not cleaned_audience:
+            raise ValueError("target_audience must be a non-empty string")
+        if cleaned_audience in self._gateway_mcp_audiences():
+            raise ValueError("target_audience must not be an MCP audience of an active MCPJWTSigner")
+
+        if raw_token is None or not raw_token.strip():
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "Missing end-user token for A2A request"},
+            )
+
+        verified: Final = await self._verify_a2a_incoming_token(
+            raw_token,
+            target_audience=cleaned_audience,
+            caller_agent_audiences=caller_agent_audiences,
+        )
+        if not verified.is_gateway_chain:
+            self._validate_required_claims(verified.claims)
+
+        claims: Final = self.build_a2a_claims(
+            user_api_key_dict=user_api_key_dict,
+            verified=verified,
+            target_audience=cleaned_audience,
+            ttl_seconds=ttl_seconds,
+        )
+        signed_token: Final = self._sign_jwt(claims, typ=A2A_JWT_TYP)
+        header_value: Final = f"Bearer {signed_token}" if resolved_header.lower() == "authorization" else signed_token
+        act_mapping: Final = as_str_mapping(claims.get("act"))
+        verbose_proxy_logger.debug(
+            "MCPJWTSigner: signed A2A JWT sub=%s act=%s aud=%s exp=%s chain=%s header=%s",
+            claims.get("sub"),
+            act_mapping.get("sub") if act_mapping is not None else None,
+            claims.get("aud"),
+            claims.get("exp"),
+            verified.is_gateway_chain,
+            resolved_header,
+        )
+        return A2ASignedResult(
+            token=signed_token,
+            claims=claims,
+            headers={resolved_header: header_value},
+            target_header=resolved_header,
+        )
 
     # ------------------------------------------------------------------
     # Guardrail hook
@@ -881,12 +1450,7 @@ class MCPJWTSigner(CustomGuardrail):
         # ------------------------------------------------------------------
         claims: Final = self._build_claims(user_api_key_dict, hook_data, jwt_claims, call_type=call_type)
 
-        signed_token: Final = jwt.encode(
-            claims,
-            self._private_key,
-            algorithm=self.ALGORITHM,
-            headers={"kid": self._kid},
-        )
+        signed_token: Final = self._sign_jwt(claims)
 
         # Merge into existing extra_headers — a prior guardrail in the chain may
         # have already injected tracing headers or correlation IDs.
@@ -901,12 +1465,7 @@ class MCPJWTSigner(CustomGuardrail):
         # ------------------------------------------------------------------
         if self.channel_token_audience:
             channel_claims: Final = self._build_channel_token_claims(claims)
-            channel_token: Final = jwt.encode(
-                channel_claims,
-                self._private_key,
-                algorithm=self.ALGORITHM,
-                headers={"kid": self._kid},
-            )
+            channel_token: Final = self._sign_jwt(channel_claims)
             new_headers["x-mcp-channel-token"] = f"Bearer {channel_token}"
 
         # ------------------------------------------------------------------
@@ -1051,8 +1610,8 @@ async def inject_mcp_jwt_headers_for_upstream(
     whenever that call is.
     """
     merged: Final = dict(extra_headers or {})
-    latest_signer: Final = get_mcp_jwt_signer()
-    if latest_signer is None or user_api_key_dict is None:
+    signers: Final = get_active_mcp_jwt_signers()
+    if not signers or user_api_key_dict is None:
         return merged
 
     from litellm.proxy.litellm_pre_call_utils import (
@@ -1069,14 +1628,6 @@ async def inject_mcp_jwt_headers_for_upstream(
                 None, {name.lower(): value for name, value in (raw_headers or {}).items()}, {}
             )
             or ()
-        ),
-    )
-    signers: Final = (
-        latest_signer,
-        *(
-            registered
-            for registered in reversed(litellm.logging_callback_manager.get_custom_loggers_for_type(MCPJWTSigner))
-            if isinstance(registered, MCPJWTSigner)
         ),
     )
 
