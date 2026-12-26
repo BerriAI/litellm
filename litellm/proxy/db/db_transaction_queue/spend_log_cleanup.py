@@ -557,6 +557,13 @@ class SpendLogCleanup:
         except ValueError as e:
             verbose_proxy_logger.warning("Invalid %s value: %s, error: %s", setting_name, retention_setting, e)
             return None
+        if retention_seconds <= 0:
+            verbose_proxy_logger.warning(
+                "%s must be a positive duration, got %s seconds, so nothing is deleted for it",
+                setting_name,
+                retention_seconds,
+            )
+            return None
         verbose_proxy_logger.info("%s set to %s seconds", setting_name, retention_seconds)
         return retention_seconds
 

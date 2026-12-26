@@ -760,6 +760,24 @@ async def test_no_retention_keys_means_no_cleanup_at_all():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retention", ["0d", "0s", 0, -1])
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "maximum_spend_logs_retention_period",
+        "maximum_autorouter_session_retention_period",
+        "maximum_health_check_retention_period",
+        "maximum_daily_tag_spend_retention_period",
+    ],
+)
+async def test_a_non_positive_retention_period_deletes_nothing(setting: str, retention: str | int) -> None:
+    client: Final = _mock_prisma_for_retention([0, 0, 0])
+    cleaner: Final = SpendLogCleanup(general_settings={setting: retention})
+    await cleaner.cleanup_old_spend_logs(client)
+    assert client.db.execute_raw.await_count == 0
+
+
+@pytest.mark.asyncio
 async def test_run_budget_stops_the_loop_and_leaves_the_backlog_for_the_next_run():
     """
     The wall-clock budget is the bound that keeps a large backlog from turning
