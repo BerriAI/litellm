@@ -102,7 +102,7 @@ from .common_utils import (
     with_forwarded_text_offsets,
     without_text_offsets,
 )
-from .image_handling import convert_url_to_base64, is_pdf_media_type
+from .image_handling import convert_url_to_base64, is_pdf_media_type, is_plain_text_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
 from .tool_call_json_repair import parse_tool_call_arguments_object
 
@@ -2055,18 +2055,17 @@ def _sanitize_bedrock_tool_use_id(tool_use_id: str) -> str:
     return f"{sanitized[: _BEDROCK_TOOL_USE_ID_MAX_LEN - _BEDROCK_TOOL_USE_ID_HASH_LEN - 1]}_{digest}"
 
 
-_ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES: Final = {"application/pdf", "text/plain"}
+_ANTHROPIC_DOCUMENT_MEDIA_TYPES: Final = {"application/pdf", "text/plain"}
 
 
 def _is_anthropic_document_data_uri(url: str) -> bool:
-    # Anthropic's base64 document source accepts only application/pdf and
-    # text/plain (see select_anthropic_content_block_type_for_file). Routing
-    # other mimes here would produce a document block the API rejects, so we
-    # leave them on the image code path.
+    # Anthropic document blocks take PDF as a base64 source and plain text as a
+    # text source. Any other mime would produce a document block the API
+    # rejects, so we leave it on the image code path.
     match: Final = re.match(r"data:([^;,]+)", url)
     if not match:
         return False
-    return match.group(1) in _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES
+    return match.group(1) in _ANTHROPIC_DOCUMENT_MEDIA_TYPES
 
 
 def convert_to_anthropic_tool_result(
@@ -2988,6 +2987,15 @@ def anthropic_process_openai_file_message(
             openai_image_url=file_data,
             format=format,
         )
+        if is_plain_text_media_type(image_chunk["media_type"]):
+            return AnthropicMessagesDocumentParam(
+                type="document",
+                source=AnthropicContentParamSourceText(
+                    type="text",
+                    media_type="text/plain",
+                    data=base64.b64decode(image_chunk["data"]).decode("utf-8", errors="replace"),
+                ),
+            )
         anthropic_document_param: Final = AnthropicMessagesDocumentParam(
             type="document",
             source=AnthropicContentParamSource(

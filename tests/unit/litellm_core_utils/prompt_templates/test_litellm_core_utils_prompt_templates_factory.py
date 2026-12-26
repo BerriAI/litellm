@@ -1811,6 +1811,50 @@ def test_anthropic_messages_pt_converts_pdf_image_url_data_uri_to_document(llm_p
     }
 
 
+_PLAIN_TEXT_FILE: Final = "Annual leave is 24 days.\nUp to 5 unused days carry over."
+
+
+@pytest.mark.parametrize("llm_provider", ("anthropic", "vertex_ai"))
+@pytest.mark.parametrize("data_uri_prefix", ("data:text/plain;base64,", "data:text/plain;charset=utf-8;base64,"))
+def test_anthropic_messages_pt_sends_a_plain_text_file_as_a_text_document(
+    llm_provider: str, data_uri_prefix: str
+) -> None:
+    encoded: Final = base64.b64encode(_PLAIN_TEXT_FILE.encode()).decode()
+    result: Final = anthropic_messages_pt(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "summarize"},
+                    {"type": "file", "file": {"file_data": f"{data_uri_prefix}{encoded}"}},
+                ],
+            }
+        ],
+        model="claude-opus-5-5",
+        llm_provider=llm_provider,
+    )
+
+    assert result[0]["content"][1] == {
+        "type": "document",
+        "source": {"type": "text", "media_type": "text/plain", "data": _PLAIN_TEXT_FILE},
+    }
+
+
+def test_convert_to_anthropic_tool_result_sends_a_plain_text_file_as_a_text_document() -> None:
+    encoded: Final = base64.b64encode(_PLAIN_TEXT_FILE.encode()).decode()
+    result: Final = convert_to_anthropic_tool_result(
+        {
+            "role": "tool",
+            "tool_call_id": "toolu_txt_1",
+            "content": [{"type": "file", "file": {"file_data": f"data:text/plain;base64,{encoded}"}}],
+        }
+    )
+
+    assert result["content"] == [
+        {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": _PLAIN_TEXT_FILE}}
+    ]
+
+
 @pytest.mark.parametrize("llm_provider", ("anthropic", "vertex_ai"))
 def test_anthropic_messages_pt_uses_pdf_format_for_generic_mime_data_uri(llm_provider: str) -> None:
     pdf_data = "JVBERi0xLjQK"
