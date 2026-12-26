@@ -31,6 +31,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 MUTMUT_INVOCATION = ["uv", "run", "--no-sync", "--with", "mutmut==3.5.0", "mutmut"]
+CLASS_NAME_SEPARATOR: Final = "ǁ"
 
 
 def load_mutmut_config() -> dict:
@@ -69,18 +70,17 @@ def get_mutmut_show(mutant_name: str) -> str:
 
 
 def parse_mutant_name(name: str) -> tuple[str, str, str]:
-    """Parse `<dotted.module>.x_<function>__mutmut_<N>` -> (module, function, N).
-
-    mutmut prefixes mutated functions with `x_` (single underscore). For a
-    function named `foo`, mutants are `x_foo__mutmut_N`. For a function named
-    `_foo` (leading underscore), the mutant becomes `x__foo__mutmut_N` — so
-    the regex matches a single underscore after `x` and captures everything
-    (including any leading underscores) up to `__mutmut_<N>`.
-    """
-    m = re.match(r"^(.+)\.x_(.+)__mutmut_(\d+)$", name)
-    if not m:
+    """Return the module, qualified function name, and mutation number."""
+    match: Final = re.fullmatch(
+        rf"(.+)\.x(?:_|{CLASS_NAME_SEPARATOR}([^.{CLASS_NAME_SEPARATOR}]+){CLASS_NAME_SEPARATOR})"
+        r"([^.]+)__mutmut_(\d+)",
+        name,
+    )
+    if match is None:
         return name, name, "?"
-    return m.group(1), m.group(2), m.group(3)
+    module, class_name, function, mutation = match.groups()
+    qualified: Final = f"{class_name}.{function}" if class_name else function
+    return module, qualified, mutation
 
 
 def function_anchor(module_path: str, function_name: str) -> str:
@@ -97,23 +97,26 @@ def module_to_file(module_path: str) -> Path | None:
 def find_function_in_file(
     file_path: Path, function_name: str
 ) -> tuple[int, int, str, list[int]] | None:
-    """Find a top-level or nested function by name; returns the first match.
+    """Find a module function or a method in the class named by mutmut.
 
     Returns ``(start_line, end_line, source, all_match_lines)`` or ``None``.
-    ``all_match_lines`` is the start line of every function (any nesting
-    level) in the file with this name. When ``len(all_match_lines) > 1`` the
-    file defines the same name in multiple places (e.g., a module-level
-    helper and a class method) — mutmut's mutant identifier does not carry
-    class context, so we can't determine which definition was mutated.
-    Callers surface a disambiguation note in that case.
+    ``all_match_lines`` records repeated definitions in the same scope.
     """
     src = file_path.read_text()
     tree = ast.parse(src)
+    class_name, _, short_name = function_name.rpartition(".")
+    owner: Final = (
+        next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name), None)
+        if class_name
+        else tree
+    )
+    if owner is None:
+        return None
     matches = [
         node
-        for node in ast.walk(tree)
+        for node in owner.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == function_name
+        and node.name == short_name
     ]
     if not matches:
         return None
@@ -148,7 +151,7 @@ def render_meta_style_mutant(
     """Render the mutated function with `# MUTANT START`/`# MUTANT END` delimiters.
 
     Reads `mutants/<module>.py` (the trampoline file mutmut emits), finds
-    `x_<func>__mutmut_orig` and `x_<func>__mutmut_<N>`, and renders the
+    the original and mutated trampolines, and renders the
     mutated version with the lines that differ from `__mutmut_orig` wrapped
     in `# MUTANT START`/`# MUTANT END` comments — the format from Meta's
     ACH paper (arXiv 2501.12862, Table 1).
@@ -171,8 +174,12 @@ def render_meta_style_mutant(
         return None
     file_lines = src.splitlines()
 
-    orig_def = f"x_{function_name}__mutmut_orig"
-    mutant_def = f"x_{function_name}__mutmut_{mutant_num}"
+    class_name, _, short_name = function_name.rpartition(".")
+    prefix: Final = (
+        f"x{CLASS_NAME_SEPARATOR}{class_name}{CLASS_NAME_SEPARATOR}" if class_name else "x_"
+    )
+    orig_def = f"{prefix}{short_name}__mutmut_orig"
+    mutant_def = f"{prefix}{short_name}__mutmut_{mutant_num}"
 
     orig_node = mutated_node = None
     for node in ast.walk(tree):
@@ -192,8 +199,8 @@ def render_meta_style_mutant(
 
     # Rewrite the def line to use the original (non-trampolined) function name
     # so the agent sees the function as it appears in the source file.
-    orig_lines[0] = orig_lines[0].replace(orig_def, function_name, 1)
-    mutated_lines[0] = mutated_lines[0].replace(mutant_def, function_name, 1)
+    orig_lines[0] = orig_lines[0].replace(orig_def, short_name, 1)
+    mutated_lines[0] = mutated_lines[0].replace(mutant_def, short_name, 1)
 
     matcher = SequenceMatcher(a=orig_lines, b=mutated_lines)
     out: list[str] = []
@@ -350,10 +357,9 @@ def render(config: dict, results: MutmutResults, stats: dict | None) -> str:
                     line_list = ", ".join(str(line) for line in all_lines)
                     out.append(
                         f"> **Note:** {len(all_lines)} functions named "
-                        f"`{function_name}` are defined in this file at lines "
-                        f"{line_list}. Showing the first match. mutmut's "
-                        f"mutant identifier does not carry class context, so "
-                        f"the body below may not correspond to the function "
+                        f"`{function_name}` are defined at lines "
+                        f"{line_list}. Showing the first match. "
+                        f"The body below may not correspond to the function "
                         f"that was actually mutated — verify manually before "
                         f"writing the killing test."
                     )
