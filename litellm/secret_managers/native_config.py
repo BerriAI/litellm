@@ -111,6 +111,11 @@ _SDK_ADAPTERS: Final = (
 )
 
 
+def environment_names(system: KeyManagementSystem) -> frozenset[str]:
+    adapter: Final = next(adapter for adapter in _ADAPTERS if adapter.system is system)
+    return frozenset(name for name, _ in adapter.environment_attributes)
+
+
 def _capture(client: object, adapter: _ClientAdapter) -> NativeSecretManagerConfig:
     prefixes: Final = ("AWS_", "AZURE_", "GOOGLE_", "VERTEX_", "GCS_", "HCP_VAULT_", "CYBERARK_")
     config: Final = NativeSecretManagerConfig(

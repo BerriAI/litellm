@@ -20,7 +20,7 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 from litellm.secret_managers.base_secret_manager import BaseSecretManager
 from litellm.types.proxy.common_proxy_errors import CommonProxyErrors
-from litellm.types.secret_managers.main import KeyManagementSystem
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _BASE64_TEXT: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
@@ -53,11 +53,16 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
         self,
         refresh_interval: int | None = SECRET_MANAGER_REFRESH_INTERVAL,
         always_read_secret_manager: bool | None = False,
+        environ: Mapping[str, str] | None = None,
+        *,
+        make_default: bool = True,
     ) -> None:
         """
         Args:
             refresh_interval (int, optional): The refresh interval in seconds. Defaults to 86400. (24 hours)
             always_read_secret_manager (bool, optional): Whether to always read from the secret manager. Defaults to False. Since we do want to cache values
+            environ: replaces the process environment as the only place settings come from.
+            make_default: without it the proxy keeps the secret manager it has.
         """
         from litellm.proxy.proxy_server import premium_user
 
@@ -66,21 +71,24 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
                 f"Google Secret Manager requires an Enterprise License {CommonProxyErrors.not_premium_user.value}"
             )
         super().__init__()
-        self.PROJECT_ID = os.environ.get("GOOGLE_SECRET_MANAGER_PROJECT_ID", None)
+        env: Final = os.environ if environ is None else environ
+        self.path_service_account_json = env.get("GCS_PATH_SERVICE_ACCOUNT")
+        self.PROJECT_ID = env.get("GOOGLE_SECRET_MANAGER_PROJECT_ID", None)
         if self.PROJECT_ID is None:
             raise ValueError(
                 "Google Secret Manager requires a project ID, please set 'GOOGLE_SECRET_MANAGER_PROJECT_ID' in your .env"
             )
         self.sync_httpx_client = get_httpx_client()
-        litellm.secret_manager_client = self
-        litellm._key_management_system = KeyManagementSystem.GOOGLE_SECRET_MANAGER
-        _refresh_interval = os.environ.get("GOOGLE_SECRET_MANAGER_REFRESH_INTERVAL", refresh_interval)
+        if make_default:
+            litellm.secret_manager_client = self
+            litellm._key_management_system = KeyManagementSystem.GOOGLE_SECRET_MANAGER
+        _refresh_interval = env.get("GOOGLE_SECRET_MANAGER_REFRESH_INTERVAL", refresh_interval)
         _refresh_interval = int(_refresh_interval) if _refresh_interval else refresh_interval
         self.cache = InMemoryCache(default_ttl=_refresh_interval)  # store in memory for 1 day
         self._read_epochs = WeakValueDictionary[str, _SecretReadEpoch]()
         self._cache_lock = Lock()
 
-        _always_read_secret_manager: Final = os.environ.get(
+        _always_read_secret_manager: Final = env.get(
             "GOOGLE_SECRET_MANAGER_ALWAYS_READ_SECRET_MANAGER",
         )
         if _always_read_secret_manager and _always_read_secret_manager.lower() == "true":
@@ -89,7 +97,10 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
             # by default this should be False, we want to use in memory caching for this. It's a bad idea to fetch from secret manager for all requests
             self.always_read_secret_manager = always_read_secret_manager or False
 
-    def forget_cached_secret(self, secret_name: str) -> None:
+    def _token_project(self) -> str | None:
+        return self.PROJECT_ID
+
+    def forget_cached_secret(self, secret_name: str, settings: KeyManagementSettings | None = None) -> None:
         self._invalidate_secret_cache(secret_name)
 
     def get_secret_from_google_secret_manager(self, secret_name: str) -> str | None:

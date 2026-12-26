@@ -14,6 +14,7 @@ class KeyManagementSystem(enum.Enum):
     LOCAL = "local"
     AWS_KMS = "aws_kms"
     CUSTOM = "custom"
+    ONEPASSWORD_CONNECT = "onepassword_connect"
 
 
 class KeyManagementSettings(LiteLLMPydanticObjectBase):
@@ -53,6 +54,9 @@ class KeyManagementSettings(LiteLLMPydanticObjectBase):
     Path to custom secret manager class (e.g. "my_secret_manager.InMemorySecretManager")
     Required when key_management_system is "custom"
     """
+
+    google_kms_resource_name: str | None = None
+    """The key that Google KMS decrypts with. Without it, GOOGLE_KMS_RESOURCE_NAME is used"""
 
     # AWS IAM Role Assumption Settings (for AWS Secret Manager)
     aws_region_name: str | None = None

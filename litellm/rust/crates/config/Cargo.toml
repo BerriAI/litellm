@@ -12,6 +12,7 @@ litellm-yaml.workspace = true
 litellm-python-compat.workspace = true
 litellm-router-types.workspace = true
 litellm-secret-value.workspace = true
+litellm-secrets-types.workspace = true
 litellm-starlette.workspace = true
 serde.workspace = true
 serde_json.workspace = true

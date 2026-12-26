@@ -4081,6 +4081,7 @@ dependencies = [
  "litellm-python-compat",
  "litellm-router-types",
  "litellm-secret-value",
+ "litellm-secrets-types",
  "litellm-starlette",
  "litellm-yaml",
  "rstest",

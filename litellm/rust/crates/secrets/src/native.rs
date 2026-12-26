@@ -46,11 +46,15 @@ pub async fn load_native_manager(
             )?),
         ),
         #[cfg(feature = "google")]
-        (KeyManagementSystem::GoogleKms, _, environment, _) => {
-            crate::google::load_google_kms(Some(true), environment)
-                .await?
-                .map(SecretManager::GoogleKms)
-                .ok_or(Error::NativeBackendUnavailable)
+        (KeyManagementSystem::GoogleKms, settings, environment, _) => {
+            crate::google::load_google_kms(
+                Some(true),
+                settings.google_kms_resource_name,
+                environment,
+            )
+            .await?
+            .map(SecretManager::GoogleKms)
+            .ok_or(Error::NativeBackendUnavailable)
         }
         #[cfg(feature = "hashicorp")]
         (KeyManagementSystem::HashicorpVault, _, environment, enterprise_enabled) => {

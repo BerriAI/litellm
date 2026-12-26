@@ -35,23 +35,16 @@ impl GoogleKms {
     }
 }
 
-pub fn validate_environment(environment: &dyn Lookup) -> Result<(), Error> {
-    environment
-        .get(GOOGLE_KMS_RESOURCE_NAME)
-        .map(|_| ())
-        .ok_or(Error::MissingEnvironment(GOOGLE_KMS_RESOURCE_NAME))
-}
-
 pub async fn load_google_kms(
     use_google_kms: Option<bool>,
+    resource_name: Option<String>,
     environment: Arc<dyn Lookup + Send + Sync>,
 ) -> Result<Option<GoogleKms>, Error> {
     if use_google_kms != Some(true) {
         return Ok(None);
     }
-    validate_environment(environment.as_ref())?;
-    let resource_name = environment
-        .get(GOOGLE_KMS_RESOURCE_NAME)
+    let resource_name = resource_name
+        .or_else(|| environment.get(GOOGLE_KMS_RESOURCE_NAME))
         .ok_or(Error::MissingEnvironment(GOOGLE_KMS_RESOURCE_NAME))?;
     let credentials = auth::credentials(
         None,

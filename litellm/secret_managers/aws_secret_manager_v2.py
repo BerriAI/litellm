@@ -110,6 +110,20 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
             )
 
     @classmethod
+    def from_settings(cls, settings: KeyManagementSettings) -> "AWSSecretsManagerV2":
+        return cls(
+            aws_region_name=settings.aws_region_name,
+            aws_role_name=settings.aws_role_name,
+            aws_session_name=settings.aws_session_name,
+            aws_external_id=settings.aws_external_id,
+            aws_profile_name=settings.aws_profile_name,
+            aws_web_identity_token=settings.aws_web_identity_token,
+            aws_sts_endpoint=settings.aws_sts_endpoint,
+            replica_regions=settings.replica_regions,
+            kms_key_id=settings.kms_key_id,
+        )
+
+    @classmethod
     def load_aws_secret_manager(
         cls,
         use_aws_secret_manager: bool | None,
@@ -123,24 +137,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         try:
             cls.validate_environment()
 
-            # Extract AWS settings from key_management_settings if provided
-            aws_kwargs = {}
-            if key_management_settings is not None:
-                aws_kwargs = {
-                    "aws_region_name": getattr(key_management_settings, "aws_region_name", None),
-                    "aws_role_name": getattr(key_management_settings, "aws_role_name", None),
-                    "aws_session_name": getattr(key_management_settings, "aws_session_name", None),
-                    "aws_external_id": getattr(key_management_settings, "aws_external_id", None),
-                    "aws_profile_name": getattr(key_management_settings, "aws_profile_name", None),
-                    "aws_web_identity_token": getattr(key_management_settings, "aws_web_identity_token", None),
-                    "aws_sts_endpoint": getattr(key_management_settings, "aws_sts_endpoint", None),
-                    "replica_regions": key_management_settings.replica_regions,
-                }
-                # Remove None values
-                aws_kwargs = {k: v for k, v in aws_kwargs.items() if v is not None}
-
-            kms_key_id: Final = key_management_settings.kms_key_id if key_management_settings is not None else None
-            litellm.secret_manager_client = cls(kms_key_id=kms_key_id, **aws_kwargs)
+            litellm.secret_manager_client = cls.from_settings(key_management_settings or KeyManagementSettings())
             litellm._key_management_system = KeyManagementSystem.AWS_SECRET_MANAGER
 
         except Exception as e:

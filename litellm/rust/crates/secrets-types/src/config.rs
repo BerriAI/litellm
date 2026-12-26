@@ -37,6 +37,8 @@ pub enum KeyManagementSystem {
     AwsKms,
     #[strum(serialize = "custom")]
     Custom,
+    #[strum(serialize = "onepassword_connect")]
+    OnepasswordConnect,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -66,6 +68,7 @@ pub struct KeyManagementSettings {
     pub tags: Option<BTreeMap<String, String>>,
     pub kms_key_id: Option<String>,
     pub custom_secret_manager: Option<String>,
+    pub google_kms_resource_name: Option<String>,
     pub aws_region_name: Option<String>,
     pub aws_role_name: Option<String>,
     pub aws_session_name: Option<String>,
@@ -90,6 +93,7 @@ impl Default for KeyManagementSettings {
             tags: None,
             kms_key_id: None,
             custom_secret_manager: None,
+            google_kms_resource_name: None,
             aws_region_name: None,
             aws_role_name: None,
             aws_session_name: None,

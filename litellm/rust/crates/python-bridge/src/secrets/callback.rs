@@ -392,6 +392,7 @@ else:
     #[case::local(KeyManagementSystem::Local)]
     #[case::aws_kms(KeyManagementSystem::AwsKms)]
     #[case::custom(KeyManagementSystem::Custom)]
+    #[case::onepassword_connect(KeyManagementSystem::OnepasswordConnect)]
     fn python_names_round_trip_through_serde(#[case] system: KeyManagementSystem) {
         assert_eq!(
             serde_json::to_value(system).unwrap(),
