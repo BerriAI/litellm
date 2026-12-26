@@ -1,0 +1,389 @@
+import asyncio
+import types
+from collections.abc import Awaitable, Callable, Generator
+from typing import Final
+
+import pytest
+
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.proxy.guardrails.latency_added import CallBeside, GuardrailRun
+from litellm.types.guardrails import GuardrailEventHooks, Mode
+
+_CALL_END: Final = 4_000_000_000.0
+_Hooks = GuardrailEventHooks | list[GuardrailEventHooks] | Mode
+
+
+def _log(
+    request: dict[str, object],
+    mode: _Hooks,
+    end_time: float | None,
+    start_time: float | None = None,
+    duration: float | None = None,
+) -> None:
+    CustomGuardrail(guardrail_name="scan", event_hook=mode).add_standard_logging_guardrail_information_to_request_data(
+        guardrail_json_response={},
+        request_data=request,
+        guardrail_status="success",
+        start_time=start_time,
+        end_time=end_time,
+        duration=duration,
+    )
+
+
+def _runs(request: dict[str, object]) -> list[dict[str, object]]:
+    metadata: Final = request["metadata"]
+    assert isinstance(metadata, dict)
+    return metadata["standard_logging_guardrail_information"]
+
+
+def _ended_call() -> CallBeside:
+    beside: Final = CallBeside()
+    beside.ended_at = _CALL_END
+    return beside
+
+
+async def _during(beside: CallBeside, *logs: Callable[[], None]) -> None:
+    async def hook() -> None:
+        for log in logs:
+            log()
+
+    await beside.start_during(hook())
+
+
+@pytest.mark.asyncio
+async def test_a_during_run_that_outlasts_the_call_records_only_the_wait_past_its_end() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+
+    await _during(
+        beside,
+        lambda: _log(request, GuardrailEventHooks.during_call, _CALL_END + 0.375, duration=1.625),
+        lambda: _log(request, GuardrailEventHooks.during_mcp_call, _CALL_END + 1.0, duration=1.625),
+    )
+    beside.record_latency_added()
+
+    assert [run["latency_added"] for run in _runs(request)] == [0.375, 1.0]
+    assert [run["duration"] for run in _runs(request)] == [1.625, 1.625]
+
+
+@pytest.mark.asyncio
+async def test_a_during_run_that_ends_before_the_call_adds_nothing() -> None:
+    early: Final[dict[str, object]] = {}
+    unfinished: Final[dict[str, object]] = {}
+    ended: Final = _ended_call()
+    running: Final = CallBeside()
+
+    await _during(ended, lambda: _log(early, GuardrailEventHooks.during_call, _CALL_END - 1.0))
+    await _during(running, lambda: _log(unfinished, GuardrailEventHooks.during_mcp_call, _CALL_END - 1.0))
+    ended.record_latency_added()
+    running.record_latency_added()
+
+    assert _runs(early)[0]["latency_added"] == 0.0
+    assert _runs(unfinished)[0]["latency_added"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_during_run_that_starts_after_the_call_ended_counts_only_its_own_run() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+
+    await _during(
+        beside,
+        lambda: _log(request, GuardrailEventHooks.during_call, _CALL_END + 0.25, start_time=_CALL_END - 1.0),
+        lambda: _log(request, GuardrailEventHooks.during_call, _CALL_END + 0.3125, start_time=_CALL_END + 0.25),
+    )
+    beside.record_latency_added()
+
+    assert [run["latency_added"] for run in _runs(request)] == [0.25, 0.0625]
+
+
+@pytest.mark.asyncio
+async def test_a_list_or_tag_mode_that_names_a_during_hook_counts_as_a_during_run() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    tagged: Final = Mode(tags={"beta": [GuardrailEventHooks.during_call]}, default=GuardrailEventHooks.pre_call)
+
+    await _during(
+        beside,
+        lambda: _log(request, [GuardrailEventHooks.during_call], _CALL_END + 0.5),
+        lambda: _log(
+            request, [GuardrailEventHooks.pre_mcp_call, GuardrailEventHooks.during_mcp_call], _CALL_END + 0.25
+        ),
+        lambda: _log(request, tagged, _CALL_END + 0.75),
+    )
+    beside.record_latency_added()
+
+    assert [run["latency_added"] for run in _runs(request)] == [0.5, 0.25, 0.75]
+
+
+@pytest.mark.asyncio
+async def test_runs_the_caller_waited_out_in_full_are_left_unstamped() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    tagged: Final = Mode(tags={"beta": GuardrailEventHooks.pre_call}, default=GuardrailEventHooks.post_call)
+
+    await _during(
+        beside,
+        lambda: _log(request, GuardrailEventHooks.pre_call, _CALL_END + 1.0),
+        lambda: _log(request, GuardrailEventHooks.post_mcp_call, _CALL_END + 1.0),
+        lambda: _log(request, [GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call], _CALL_END + 1.0),
+        lambda: _log(request, tagged, _CALL_END + 1.0),
+        lambda: _log(request, GuardrailEventHooks.during_call, None),
+        lambda: _log(request, GuardrailEventHooks.during_call, 813.75, start_time=812.5, duration=1.25),
+    )
+    beside.record_latency_added()
+
+    assert [run.get("latency_added") for run in _runs(request)] == [None] * 6
+
+
+@pytest.mark.asyncio
+async def test_runs_logged_outside_the_during_hook_task_are_left_unstamped() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    both: Final = [GuardrailEventHooks.during_call, GuardrailEventHooks.post_call]
+
+    async def call() -> None:
+        _log(request, both, _CALL_END - 0.5)
+
+    _log(request, both, _CALL_END - 2.0)
+    await _during(beside, lambda: _log(request, both, _CALL_END + 0.5))
+    await beside.watch(asyncio.create_task(call()))
+    beside.ended_at = _CALL_END
+    beside.record_latency_added()
+
+    assert [run.get("latency_added") for run in _runs(request)] == [None, 0.5, None]
+
+
+@pytest.mark.asyncio
+async def test_a_task_the_during_hook_left_running_adds_nothing_once_the_runs_are_stamped() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    stamped: Final = asyncio.Event()
+
+    async def left_running() -> None:
+        await stamped.wait()
+        _log(request, GuardrailEventHooks.during_call, _CALL_END + 0.5)
+
+    tasks: Final[list[asyncio.Task[None]]] = []
+    await _during(beside, lambda: tasks.append(asyncio.create_task(left_running())))
+    beside.record_latency_added()
+    stamped.set()
+    await asyncio.gather(*tasks)
+    beside.record_latency_added()
+
+    assert _runs(request)[0].get("latency_added") is None
+
+
+class _Clock:
+    """Moves only when the test says so: inside a guardrail step for work that holds the event loop, or from another
+    task while the guardrail waits on its vendor."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def _timed(beside: CallBeside, guardrail: Callable[[], Awaitable[None]], clock: _Clock | None = None) -> None:
+    async def hook() -> None:
+        run: Final = GuardrailRun.beside_a_call()
+        assert run is not None
+        await (run.timed(guardrail()) if clock is None else GuardrailRun(beside, clock).timed(guardrail()))
+
+    await beside.start_during(hook())
+
+
+async def _vendor_reply(clock: _Clock, seconds: float) -> None:
+    replied: Final = asyncio.Event()
+
+    def reply() -> None:
+        clock.now += seconds
+        replied.set()
+
+    _ = asyncio.get_running_loop().call_soon(reply)
+    await replied.wait()
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_never_yields_counts_its_whole_run() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+
+    async def guardrail() -> None:
+        _log(request, GuardrailEventHooks.during_call, _CALL_END - 1.0, duration=0.8)
+
+    await _timed(beside, guardrail)
+    beside.record_latency_added()
+
+    assert _runs(request)[0]["latency_added"] == 0.8
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_pauses_then_holds_the_loop_counts_the_time_it_held_it() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 2.0)
+
+    async def guardrail() -> None:
+        started: Final = clock.now
+        await _vendor_reply(clock, 0.5)
+        clock.now += 0.25
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=0.75)
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert _runs(request)[0]["latency_added"] == 0.25
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_only_waits_on_its_vendor_counts_nothing() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 2.0)
+
+    async def guardrail() -> None:
+        started: Final = clock.now
+        await _vendor_reply(clock, 0.5)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=0.5)
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert _runs(request)[0]["latency_added"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_each_record_of_one_run_counts_only_the_loop_time_inside_it() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 4.0)
+
+    async def guardrail() -> None:
+        document_started: Final = clock.now
+        clock.now += 0.25
+        await _vendor_reply(clock, 0.5)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=document_started, duration=0.75)
+        text_started: Final = clock.now
+        await _vendor_reply(clock, 0.5)
+        clock.now += 0.125
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=text_started, duration=0.625)
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert [run["latency_added"] for run in _runs(request)] == [0.25, 0.125]
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_outlasts_the_call_counts_the_wait_when_it_held_the_loop_less() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 1.0)
+
+    async def guardrail() -> None:
+        started: Final = clock.now
+        await _vendor_reply(clock, 1.375)
+        clock.now += 0.125
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=1.5)
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert _runs(request)[0]["latency_added"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_never_yields_and_logs_no_duration_is_left_unstamped() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+
+    async def guardrail() -> None:
+        _log(request, GuardrailEventHooks.during_call, _CALL_END - 1.0)
+
+    await _timed(beside, guardrail)
+    beside.record_latency_added()
+
+    assert "latency_added" not in _runs(request)[0]
+
+
+@pytest.mark.asyncio
+async def test_a_timed_run_returns_what_the_guardrail_returns_and_raises_what_it_raises() -> None:
+    beside: Final = CallBeside()
+    outcomes: Final[list[object]] = []
+
+    async def answers() -> str:
+        await asyncio.sleep(0)
+        return "checked"
+
+    async def refuses() -> None:
+        await asyncio.sleep(0)
+        raise ValueError("blocked by the guardrail")
+
+    async def hook() -> None:
+        run: Final = GuardrailRun.beside_a_call()
+        assert run is not None
+        outcomes.append(await run.timed(answers()))
+        with pytest.raises(ValueError, match="blocked by the guardrail"):
+            await GuardrailRun(beside).timed(refuses())
+
+    await beside.start_during(hook())
+
+    assert outcomes == ["checked"]
+
+
+@types.coroutine
+def _generator_hook() -> Generator[None, None, str]:
+    yield
+    return "checked"
+
+
+@pytest.mark.asyncio
+async def test_a_hook_that_is_not_a_native_coroutine_runs_untimed() -> None:
+    beside: Final = CallBeside()
+    outcomes: Final[list[object]] = []
+
+    async def hook() -> None:
+        outcomes.append(await GuardrailRun(beside).timed(_generator_hook()))
+
+    await beside.start_during(hook())
+
+    assert outcomes == ["checked"]
+
+
+@pytest.mark.asyncio
+async def test_a_timed_run_is_cancelled_with_the_task_running_it() -> None:
+    beside: Final = CallBeside()
+    started: Final = asyncio.Event()
+
+    async def waits() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    async def hook() -> None:
+        await GuardrailRun(beside).timed(waits())
+
+    task: Final = beside.start_during(hook())
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def test_a_guardrail_run_outside_a_during_hook_task_is_not_timed() -> None:
+    assert GuardrailRun.beside_a_call() is None
+
+
+@pytest.mark.asyncio
+async def test_the_watched_call_marks_when_it_ended() -> None:
+    beside: Final = CallBeside()
+    release: Final = asyncio.Event()
+    call: Final = beside.watch(asyncio.create_task(release.wait()))
+    assert beside.ended_at is None
+
+    release.set()
+    await asyncio.gather(call)
+
+    assert beside.ended_at is not None
