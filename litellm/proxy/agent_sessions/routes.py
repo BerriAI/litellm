@@ -1,4 +1,4 @@
-"""What kind of call a session token is making. A call that names no model or MCP server is refused.
+"""What kind of call a session token is making. A call that names no model, MCP server, or service is refused.
 
 LiteLLM's own rule for managed agents says which routes run a model. A video is matched to the model that made it.
 """
@@ -7,9 +7,9 @@ import re
 from typing import Final, Literal, TypeAlias
 
 from litellm.rust_bridge._rust import auth_managed_route
-from litellm.types.proxy.services import SERVICES_ROUTE
+from litellm.types.proxy.services import SERVICE_PATH_PREFIX, SERVICES_ROUTE
 
-SessionRoute: TypeAlias = Literal["model", "video", "list_models", "mcp", "list_services"]
+SessionRoute: TypeAlias = Literal["model", "video", "list_models", "mcp", "service", "list_services"]
 
 _RESPONSES_HELPER_ROUTE: Final = re.compile(r"(?:/v1)?/responses/(?:compact|input_tokens)")
 _CREATE_VIDEO_ROUTES: Final = frozenset(("/videos", "/v1/videos"))
@@ -26,11 +26,14 @@ SESSION_KEY_ROUTES: Final = (
     "anthropic_routes",
     "google_routes",
     "mcp_inference_routes",
+    f"{SERVICE_PATH_PREFIX}/*",
     SERVICES_ROUTE,
 )
 
 
 def session_route(method: str, route: str) -> SessionRoute | None:
+    if route.startswith(f"{SERVICE_PATH_PREFIX}/"):
+        return "service"
     if method == "GET" and route == SERVICES_ROUTE:
         return "list_services"
     if method == "POST" and _names_its_model(route):

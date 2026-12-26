@@ -159,7 +159,9 @@ class SessionLogEntry(BaseModel):
     request: str
     model: str | None = None
     mcp_tool: str | None = None
-    outcome: str = Field(description="The HTTP status of the call, or `failed` when it has none")
+    outcome: str = Field(
+        description="The HTTP status of the call, `failed` when it has none, or why LiteLLM refused a service call"
+    )
     spend: float
 
 
