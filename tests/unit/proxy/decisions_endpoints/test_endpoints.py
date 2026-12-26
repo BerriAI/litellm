@@ -3692,20 +3692,21 @@ def test_a_google_block_the_proxy_cannot_send_elsewhere_is_a_400_unless_drop_par
 
 
 @pytest.mark.parametrize(
-    "gcs_block",
+    "unscreened_block",
     (
         {"type": "image", "uri": "gs://private-bucket/photo.png", "mime_type": "image/png"},
         {"type": "document", "uri": "gs://private-bucket/contract.pdf", "mime_type": "application/pdf"},
         {"type": "video", "uri": "gs://private-bucket/clip.mp4", "mime_type": "video/mp4"},
+        {"type": "image", "data": "AA=="},
     ),
-    ids=("image", "document", "video"),
+    ids=("image", "document", "video", "image_of_no_known_type"),
 )
 @pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort", "deployment"))
-def test_a_google_block_with_a_non_http_uri_never_reaches_gemini(
+def test_a_google_block_the_proxy_cannot_read_never_reaches_gemini(
     client: TestClient,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
-    gcs_block: Mapping[str, object],
+    unscreened_block: Mapping[str, object],
     drop_flag: str,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
@@ -3713,7 +3714,7 @@ def test_a_google_block_with_a_non_http_uri_never_reaches_gemini(
     upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
         json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
     )
-    request: Final = {"model": "decider", "input": [_GOOGLE_INPUT[0], gcs_block], "questions": _GOOGLE_QUESTIONS}
+    request: Final = {"model": "decider", "input": [_GOOGLE_INPUT[0], unscreened_block], "questions": _GOOGLE_QUESTIONS}
 
     rejected: Final = client.post("/v1beta/decisions", json=request)
 
@@ -3864,3 +3865,112 @@ def test_a_callback_that_turns_off_message_logging_gets_redacted_decisions_param
 
     assert _PROMPT_SECRET not in logged["litellm_params"]
     assert _PROMPT_SECRET not in logged["standard_logging_object"]
+
+
+class _AnswerReplacer(CustomLogger):
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> Mapping[str, str]:
+        return {"notice": "answer withheld"}
+
+
+def test_a_post_call_hook_answer_that_is_not_a_decisions_response_is_returned_as_the_hook_wrote_it(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_AnswerReplacer()])
+    respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+    request: Final = {"model": "decider", "state": _GOOGLE_STATE, "questions": {"action": _GOOGLE_CHOICE_QUESTION}}
+
+    system_one: Final = client.post("/v1/systemone", json=request)
+    google: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": _GOOGLE_STATE, "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert (system_one.status_code, system_one.json()) == (200, {"notice": "answer withheld"})
+    assert (google.status_code, google.json()) == (200, {"notice": "answer withheld"})
+
+
+_UNDESCRIBED_CHOICE_QUESTIONS: Final[Mapping[str, object]] = {
+    "action": {"type": "choice", "instructions": "What should support do?", "criteria": {"refund": None, "deny": "No damage"}}
+}
+
+
+def test_a_choice_label_without_a_description_reaches_gemini_as_sent_and_other_providers_translated(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    perplexity: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+    gemini: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+    request: Final = {"model": "decider", "input": _GOOGLE_STATE, "questions": _UNDESCRIBED_CHOICE_QUESTIONS}
+
+    translated: Final = client.post("/v1beta/decisions", json=request)
+    _route_decider_to_gemini(monkeypatch)
+    as_sent: Final = client.post("/v1beta/decisions", json=request)
+
+    assert (translated.status_code, as_sent.status_code) == (200, 200), (translated.text, as_sent.text)
+    assert json.loads(perplexity.calls[0].request.content)["questions"] == _UNDESCRIBED_CHOICE_QUESTIONS
+    assert json.loads(gemini.calls[0].request.content)["questions"] == _UNDESCRIBED_CHOICE_QUESTIONS
+
+
+@pytest.mark.parametrize("empty", ([], {}, None), ids=("list", "object", "null"))
+def test_an_empty_google_block_field_is_left_out_of_the_translation_instead_of_refused(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, empty: object
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={
+            "model": "decider",
+            "input": [{**_GOOGLE_INPUT[0], "annotations": empty}],
+            "questions": {"action": _GOOGLE_CHOICE_QUESTION},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "pplx-decider-v1-27b",
+        "state": _GOOGLE_INPUT[0]["text"],
+        "questions": {"action": _GOOGLE_CHOICE_QUESTION},
+    }
+
+
+class _ImageRecorder(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="record-images", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.images: Final[list[str]] = []  # mutable-ok: collects what the guardrail was shown
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: str,
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.images.extend(inputs.get("images") or ())
+        return inputs
+
+
+_PNG_WITHOUT_MIME_TYPE: Final = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(8)).decode()
+
+
+def test_a_guardrail_reads_a_google_image_sent_without_a_mime_type_and_gemini_gets_it_as_sent(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _ImageRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+    google_input: Final = [_GOOGLE_INPUT[0], {"type": "image", "data": _PNG_WITHOUT_MIME_TYPE}]
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": google_input, "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert recorder.images == [f"data:image/png;base64,{_PNG_WITHOUT_MIME_TYPE}"]
+    assert json.loads(upstream.calls[0].request.content)["input"] == google_input

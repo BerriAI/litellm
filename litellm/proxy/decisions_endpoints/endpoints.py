@@ -634,7 +634,7 @@ async def google_decisions(
     request: Request,
     fastapi_response: Response,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-) -> Mapping[str, JsonValue]:
+) -> object:
     """
     Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works
     by pointing its `base_url` at the proxy.
@@ -661,7 +661,11 @@ async def google_decisions(
         route_type="asystemone",
         data=translated,
     )
-    return google_response(_DECISIONS_RESPONSE_ADAPTER.validate_python(response))
+    try:
+        answered: Final = _DECISIONS_RESPONSE_ADAPTER.validate_python(response)
+    except ValidationError:
+        return response
+    return google_response(answered)
 
 
 @router.post(
