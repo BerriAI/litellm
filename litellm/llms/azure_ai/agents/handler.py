@@ -767,7 +767,7 @@ class AzureAIAgentsHandler:
                                 chunk = ModelResponseStream(
                                     id=response_id,
                                     created=created,
-                                    model=model,
+                                    model=run.model or model,
                                     object="chat.completion.chunk",
                                     choices=[
                                         StreamingChoices(

@@ -546,6 +546,28 @@ async def test_a_streamed_run_logs_its_usage_and_cost(
     )
 
 
+@pytest.mark.asyncio
+async def test_a_stream_the_client_stops_early_is_priced_at_the_runs_model(respx_mock: respx.MockRouter) -> None:
+    response: Final = await _stream_classic_agent(
+        respx_mock, _stream_of_run("thread.run.completed", {"status": "completed", "usage": _run_usage(0)})
+    )
+    received: Final = []  # mutable-ok: collects the chunks a client read before hanging up
+    async for chunk in response:
+        received.append(chunk)
+        if chunk.choices and chunk.choices[0].delta.content:
+            break
+    partial: Final = litellm.stream_chunk_builder(received)
+
+    cost: Final = litellm.completion_cost(completion_response=partial, custom_llm_provider="azure_ai")
+
+    assert cost > 0
+    assert cost == pytest.approx(
+        litellm.completion_cost(
+            completion_response=ModelResponse(model="gpt-4.1", usage=partial.usage), custom_llm_provider="azure_ai"
+        )
+    )
+
+
 _SERVER_ERROR: Final = {"code": "server_error", "message": "Sorry, something went wrong."}
 
 
