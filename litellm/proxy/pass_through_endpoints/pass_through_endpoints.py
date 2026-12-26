@@ -4965,26 +4965,72 @@ class InitPassThroughEndpointHelpers:
         return frozenset(chain.from_iterable(map(InitPassThroughEndpointHelpers._llm_api_routes_of_route, route_infos)))
 
     @staticmethod
-    def registered_methods(path: str) -> frozenset[str]:
-        """Every method a registered route answers on ``path``."""
-        return frozenset[str]().union(
-            *(
-                _route_methods(route)
-                for route in InitPassThroughEndpointHelpers.registered_pass_through_routes(route=path)
-            )
+    def methods_served_with_auth(paths: Iterable[str]) -> Mapping[str, tuple[str, ...]]:
+        """
+        For each path, the methods whose serving route was registered requiring auth.
+        The registry is read once for all paths, since a per-path scan of it blocks the event loop on every reload.
+        """
+        registered: Final = tuple(_registered_pass_through_routes.items())
+        # registry positions, so candidates for a path are checked in registration order
+        below: Final = tuple(
+            position for position, (key, _) in enumerate(registered) if key.split(":", 2)[1:2] == ["subpath"]
         )
 
-    @staticmethod
-    def serves_with_auth(path: str, method: str) -> bool:
-        """Whether the route now serving ``method`` on ``path`` was registered requiring auth."""
-        direct: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=path, method=method)
-        # HEAD falls back to the GET route when no route handles it directly
-        serving: Final = (
-            InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=path, method="GET")
-            if direct is None and method == "HEAD"
-            else direct
+        def on_exact_path(position: int) -> str:
+            return registered[position][0].split(":", 3)[2]
+
+        exact: Final[Mapping[str, tuple[int, ...]]] = MappingProxyType(
+            {
+                path: tuple(positions)
+                for path, positions in groupby(
+                    sorted(
+                        (
+                            position
+                            for position, (key, _) in enumerate(registered)
+                            if key.count(":") >= 2 and key.split(":", 2)[1] != "subpath"
+                        ),
+                        key=on_exact_path,
+                    ),
+                    key=on_exact_path,
+                )
+            }
         )
-        return serving is not None and serving["auth"] is True
+
+        def guarded(path: str) -> tuple[str, ...]:
+            comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(path)
+            candidates: Final = tuple(
+                registered[position]
+                for position in sorted(
+                    (
+                        *exact.get(comparison_route, ()),
+                        *(
+                            position
+                            for position in below
+                            if comparison_route == registered[position][1]["path"]
+                            or comparison_route.startswith(f"{registered[position][1]['path']}/")
+                        ),
+                    )
+                )
+            )
+
+            def serving(method: str) -> _RegisteredPassThroughRoute | None:
+                return next(InitPassThroughEndpointHelpers._matching_routes(candidates, comparison_route, method), None)
+
+            def requires_auth(method: str) -> bool:
+                direct: Final = serving(method)
+                # HEAD falls back to the GET route when no route handles it directly
+                route: Final = serving("GET") if direct is None and method == "HEAD" else direct
+                return route is not None and route["auth"] is True
+
+            # an entry can answer methods it does not list, so check every method a route answers on its path
+            answered: Final = frozenset[str]().union(*(_route_methods(route) for _, route in candidates))
+            return tuple(
+                method
+                for method in sorted(answered | {"HEAD"} if "GET" in answered else answered)
+                if requires_auth(method)
+            )
+
+        return MappingProxyType({path: guarded(path) for path in frozenset(paths)})
 
     @staticmethod
     def drop_llm_api_routes(routes: frozenset[str]) -> None:
@@ -5089,8 +5135,17 @@ class InitPassThroughEndpointHelpers:
     @staticmethod
     def registered_pass_through_routes(route: str, method: str | None = None) -> Iterator[_RegisteredPassThroughRoute]:
         """Preserve registration order for callers that take the first match."""
-        comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
-        for key in _registered_pass_through_routes:
+        return InitPassThroughEndpointHelpers._matching_routes(
+            _registered_pass_through_routes.items(),
+            InitPassThroughEndpointHelpers._route_for_registry_lookup(route),
+            method,
+        )
+
+    @staticmethod
+    def _matching_routes(
+        routes: Iterable[tuple[str, _RegisteredPassThroughRoute]], comparison_route: str, method: str | None
+    ) -> Iterator[_RegisteredPassThroughRoute]:
+        for key, entry in routes:
             parts = key.split(":", 3)  # Split into [endpoint_id, type, path, methods?]
             if len(parts) >= 3:
                 route_type = parts[1]
@@ -5099,7 +5154,7 @@ class InitPassThroughEndpointHelpers:
                 # Get the methods for this route. Prefer the registered metadata,
                 # but keep supporting test fixtures / older registry entries that
                 # only encoded methods in the route key.
-                methods_entry = _registered_pass_through_routes[key].get("methods", [])
+                methods_entry = entry.get("methods", [])
                 route_methods: list[str] = methods_entry if isinstance(methods_entry, list) else []
                 if not route_methods and len(parts) == 4:
                     route_methods = parts[3].split(",")
@@ -5113,7 +5168,6 @@ class InitPassThroughEndpointHelpers:
                         path_matches = True
 
                 # If path matches and method filter is provided, check if method is allowed
-                entry = _registered_pass_through_routes[key]
                 replaced = method is not None and method.upper() in (
                     entry.get("replaced_methods", ())
                     if comparison_route == registered_path
@@ -5121,7 +5175,7 @@ class InitPassThroughEndpointHelpers:
                 )
                 if path_matches and not replaced:
                     if method is None or not route_methods or method.upper() in (str(m).upper() for m in route_methods):
-                        yield _registered_pass_through_routes[key]
+                        yield entry
 
     @staticmethod
     def has_configured_route_ignoring_trailing_slash(route: str) -> bool:
@@ -5317,19 +5371,24 @@ def _owned_route_keys(
     served_methods: Mapping[tuple[str | None, str], frozenset[str]],
 ) -> frozenset[str]:
     """
-    The registry keys a route that failed to register keeps: those under its id, plus those on its path
-    with a method nothing registered there this sync (the route may have been saved under another id, or none).
+    The registry keys a route that failed to register keeps: those under its id, or when it has none there, those
+    on its path with a method nothing registered there this sync (it may have been saved under another id, or none).
     """
     endpoint_id, path = (
         (endpoint.id, endpoint.path)
         if isinstance(endpoint, PassThroughGenericEndpoint)
         else (endpoint.get("id"), endpoint.get("path"))
     )
-    return frozenset(
+    under_its_id: Final = frozenset(
         key
         for key, route in registered_routes.items()
-        if (endpoint_id is not None and route["endpoint_id"] == endpoint_id)
-        or (route["path"] == path and not _is_served(route, served_methods))
+        if endpoint_id is not None and route["endpoint_id"] == endpoint_id
+    )
+    # a route still registered under its id was not renamed, so the others on its path are not its own
+    return under_its_id or frozenset(
+        key
+        for key, route in registered_routes.items()
+        if route["path"] == path and not _is_served(route, served_methods)
     )
 
 

@@ -32307,6 +32307,20 @@
         "output_cost_per_token_flex": 1.5e-07,
         "cache_read_input_token_cost_flex": 0,
         "litellm_provider": "sail",
+        "token_count_responses_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning.effort"
+        ],
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort"
+        ],
         "mode": "chat",
         "supports_function_calling": true,
         "supports_tool_choice": true,
@@ -55738,6 +55752,10 @@
         "input_cost_per_token": 3e-07,
         "input_cost_per_token_batches": 1.5e-07,
         "litellm_provider": "mistral",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_switches": [
+            "reasoning_effort"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
@@ -64377,6 +64395,8 @@
         "cache_read_input_token_cost": 6e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "together_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
@@ -76152,6 +76172,14 @@
         "comment": "These are Sarvam's introductory rates, billed through the end of 2026. Update on 2026-12-31 when the promotion ends. The last published list rates per 1M tokens are INR 25 input, INR 0.5 cached input and INR 105 output (https://docs.sarvam.ai/changelog/2026/11/7.md).",
         "input_cost_per_token": 1.489361702e-07,
         "litellm_provider": "sarvam",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
@@ -76172,6 +76200,14 @@
         "cache_read_input_token_cost": 5.319148936e-09,
         "input_cost_per_token": 2.659574468e-07,
         "litellm_provider": "sarvam",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
@@ -77713,14 +77749,14 @@
         "supports_web_search": true
     },
     "bedrock_mantle/openai.gpt-daybreak-blue-5.6-sol": {
-        "input_cost_per_token": 4.4e-06,
-        "input_cost_per_token_above_272k_tokens": 8.8e-06,
-        "cache_creation_input_token_cost": 5.5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1.1e-05,
-        "cache_read_input_token_cost": 4.4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
-        "output_cost_per_token": 2.2e-05,
-        "output_cost_per_token_above_272k_tokens": 3.3e-05,
+        "input_cost_per_token": 5.5e-06,
+        "input_cost_per_token_above_272k_tokens": 1.1e-05,
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.375e-05,
+        "cache_read_input_token_cost": 5.5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1.1e-06,
+        "output_cost_per_token": 3.3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.95e-05,
         "litellm_provider": "bedrock_mantle",
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
@@ -77745,7 +77781,7 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html",
+        "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_web_search": true
     },
     "bedrock_mantle/openai.gpt-5.6-luna": {
@@ -77892,20 +77928,20 @@
     "us.openai.gpt-daybreak-blue-5.6-sol": {
         "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
-        "input_cost_per_token": 4.4e-06,
-        "input_cost_per_token_above_272k_tokens": 8.8e-06,
-        "cache_creation_input_token_cost": 5.5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1.1e-05,
-        "cache_read_input_token_cost": 4.4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
-        "output_cost_per_token": 2.2e-05,
-        "output_cost_per_token_above_272k_tokens": 3.3e-05,
+        "input_cost_per_token": 5.5e-06,
+        "input_cost_per_token_above_272k_tokens": 1.1e-05,
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.375e-05,
+        "cache_read_input_token_cost": 5.5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1.1e-06,
+        "output_cost_per_token": 3.3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.95e-05,
         "litellm_provider": "bedrock_converse",
         "supports_bedrock_converse_tool_result_images": false,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html",
+        "source": "https://aws.amazon.com/bedrock/pricing/",
         "supported_modalities": [
             "text",
             "image"
@@ -77925,10 +77961,10 @@
             "/v1/responses"
         ],
         "openai_chat_model_config": {
-            "cache_creation_input_token_cost_above_272k_tokens": 1.1e-05,
-            "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
-            "input_cost_per_token_above_272k_tokens": 8.8e-06,
-            "output_cost_per_token_above_272k_tokens": 3.3e-05
+            "cache_creation_input_token_cost_above_272k_tokens": 1.375e-05,
+            "cache_read_input_token_cost_above_272k_tokens": 1.1e-06,
+            "input_cost_per_token_above_272k_tokens": 1.1e-05,
+            "output_cost_per_token_above_272k_tokens": 4.95e-05
         },
         "bedrock_provider_config": {
             "supports_converse_reasoning_effort_block": true,
@@ -77939,20 +77975,20 @@
     "global.openai.gpt-daybreak-blue-5.6-sol": {
         "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
-        "input_cost_per_token": 4e-06,
-        "input_cost_per_token_above_272k_tokens": 8e-06,
-        "cache_creation_input_token_cost": 5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
-        "cache_read_input_token_cost": 4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
-        "output_cost_per_token": 2e-05,
-        "output_cost_per_token_above_272k_tokens": 3e-05,
+        "input_cost_per_token": 5e-06,
+        "input_cost_per_token_above_272k_tokens": 1e-05,
+        "cache_creation_input_token_cost": 6.25e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
+        "cache_read_input_token_cost": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1e-06,
+        "output_cost_per_token": 3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.5e-05,
         "litellm_provider": "bedrock_converse",
         "supports_bedrock_converse_tool_result_images": false,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html",
+        "source": "https://aws.amazon.com/bedrock/pricing/",
         "supported_modalities": [
             "text",
             "image"
@@ -77972,10 +78008,10 @@
             "/v1/responses"
         ],
         "openai_chat_model_config": {
-            "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
-            "cache_read_input_token_cost_above_272k_tokens": 8e-07,
-            "input_cost_per_token_above_272k_tokens": 8e-06,
-            "output_cost_per_token_above_272k_tokens": 3e-05
+            "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
+            "cache_read_input_token_cost_above_272k_tokens": 1e-06,
+            "input_cost_per_token_above_272k_tokens": 1e-05,
+            "output_cost_per_token_above_272k_tokens": 4.5e-05
         },
         "bedrock_provider_config": {
             "supports_converse_reasoning_effort_block": true,
@@ -81368,6 +81404,14 @@
         "cache_read_input_token_cost": 6e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "streamlake",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 384000,
         "mode": "chat",
@@ -81382,6 +81426,14 @@
         "cache_read_input_token_cost": 6e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "streamlake",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048568,
         "max_output_tokens": 384000,
         "mode": "chat",
@@ -84186,6 +84238,14 @@
         "input_cost_per_token": 4.5e-07,
         "input_cost_per_token_priority": 5.625e-07,
         "litellm_provider": "fireworks_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -84320,6 +84380,14 @@
         "input_cost_per_token": 4.5e-07,
         "input_cost_per_token_priority": 5.625e-07,
         "litellm_provider": "fireworks_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -86740,6 +86808,13 @@
         "cache_read_input_token_cost": 4.2e-09,
         "supports_prompt_caching": true,
         "litellm_provider": "deepinfra",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort"
+        ],
         "mode": "chat",
         "supports_function_calling": true,
         "supports_tool_choice": true,
@@ -86756,6 +86831,13 @@
         "cache_read_input_token_cost": 4.2e-09,
         "supports_prompt_caching": true,
         "litellm_provider": "deepinfra",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort"
+        ],
         "mode": "chat",
         "supports_function_calling": true,
         "supports_tool_choice": true,
@@ -88075,6 +88157,17 @@
         "cache_read_input_token_cost": 3e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "zerogpu",
+        "token_count_responses_thinking_switches": [
+            "reasoning.effort",
+            "reasoning.enabled"
+        ],
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
         "mode": "chat",
@@ -95017,6 +95110,19 @@
         "cache_read_input_token_cost": 2e-08,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "aiand",
+        "token_count_responses_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning.effort"
+        ],
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning.effort",
+            "reasoning_effort"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 384000,
         "mode": "chat",
@@ -96389,6 +96495,8 @@
         "cache_read_input_token_cost": 7e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "baseten",
+        "token_count_thinking_framing": 24,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
         "mode": "chat",
@@ -100345,6 +100453,14 @@
         "cache_read_input_token_cost": 7e-08,
         "input_cost_per_token": 1.7e-07,
         "litellm_provider": "prism",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1000000,
         "max_output_tokens": 384000,
         "mode": "chat",
@@ -100500,6 +100616,8 @@
         "cache_read_input_token_cost": 1.4e-08,
         "input_cost_per_token": 6e-07,
         "litellm_provider": "baseten",
+        "token_count_thinking_framing": 24,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
@@ -103094,6 +103212,13 @@
         "input_cost_per_token": 3e-07,
         "input_cost_per_token_batches": 1.5e-07,
         "litellm_provider": "vertex_ai-deepseek_models",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -103252,6 +103377,8 @@
         "cache_read_input_token_cost": 7e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "baseten",
+        "token_count_thinking_framing": 24,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
         "mode": "chat",
@@ -103268,6 +103395,8 @@
         "cache_read_input_token_cost": 1.4e-08,
         "input_cost_per_token": 6e-07,
         "litellm_provider": "baseten",
+        "token_count_thinking_framing": 24,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
         "mode": "chat",
@@ -103286,6 +103415,14 @@
         "input_cost_per_token": 3e-07,
         "input_cost_per_token_priority": 3.75e-07,
         "litellm_provider": "fireworks_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -103442,6 +103579,8 @@
         "cache_read_input_token_cost": 6e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "together_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
@@ -103532,6 +103671,14 @@
         "input_cost_per_token": 4.5e-07,
         "input_cost_per_token_priority": 5.625e-07,
         "litellm_provider": "fireworks_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -104939,6 +105086,13 @@
         "cache_read_input_token_cost": 3.5e-08,
         "input_cost_per_token": 1.4e-07,
         "litellm_provider": "refuseless",
+        "token_count_framing": 22,
+        "token_count_non_thinking_framing": 23,
+        "token_count_thinking_framing": 47,
+        "token_count_thinking_switches": [
+            "reasoning.effort",
+            "reasoning_effort"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 130000,
         "mode": "chat",
@@ -104960,6 +105114,11 @@
         "cache_read_input_token_cost": 3e-09,
         "input_cost_per_token": 5e-08,
         "litellm_provider": "refuseless",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_switches": [
+            "reasoning.effort",
+            "reasoning_effort"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
         "mode": "chat",
@@ -105319,6 +105478,12 @@
         "output_cost_per_token": 4.8e-07,
         "cache_read_input_token_cost": 2e-09,
         "litellm_provider": "clf_ai_gateway",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "reasoning.effort",
+            "reasoning_effort"
+        ],
         "mode": "chat",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -107430,6 +107595,14 @@
         "cache_read_input_token_cost": 3e-09,
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "fireworks_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -107447,6 +107620,14 @@
         "cache_read_input_token_cost": 2.4e-08,
         "input_cost_per_token": 1.2e-06,
         "litellm_provider": "fireworks_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -107464,6 +107645,14 @@
         "cache_read_input_token_cost": 3e-09,
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "fireworks_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -107481,6 +107670,14 @@
         "cache_read_input_token_cost": 3e-09,
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "fireworks_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -107813,6 +108010,13 @@
         "cache_read_input_token_cost": 6e-09,
         "output_cost_per_token": 1.2e-06,
         "litellm_provider": "nebius",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort"
+        ],
         "mode": "chat",
         "supports_vision": true,
         "supports_reasoning": true,
@@ -107826,6 +108030,14 @@
         "cache_read_input_token_cost": 1.2e-08,
         "output_cost_per_token": 2.4e-06,
         "litellm_provider": "nebius",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort"
+        ],
+        "token_count_tool_framing": 93,
         "mode": "chat",
         "supports_vision": true,
         "supports_reasoning": true,
@@ -107897,6 +108109,18 @@
     },
     "empiriolabs/deepseek-v4-1-flash-1017": {
         "litellm_provider": "empiriolabs",
+        "token_count_responses_thinking_switches": [
+            "reasoning.effort",
+            "reasoning.enabled"
+        ],
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort",
+            "thinking"
+        ],
         "mode": "chat",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
@@ -150081,6 +150305,8 @@
         "cache_read_input_token_cost": 1.2e-08,
         "input_cost_per_token": 6e-07,
         "litellm_provider": "together_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
@@ -150539,6 +150765,51 @@
         "supports_response_schema": true,
         "supports_vision": true
     },
+    "huawei_maas/deepseek-v4.1-flash-1214": {
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "huawei_maas",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 3e-09,
+            "input_cost_per_token": 1.5e-07,
+            "output_cost_per_token": 6e-07,
+            "weekday_timezone": "Asia/Shanghai",
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-01:00",
+                        "04:00-06:00",
+                        "10:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://support.huaweicloud.com/intl/en-us/price-maas/price-maas-0002.html",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
     "huawei_maas/deepseek-v4.1-flash": {
         "cache_read_input_token_cost": 3e-08,
         "deprecation_date": "2026-11-30",
@@ -150674,6 +150945,14 @@
         "cache_read_input_token_cost": 3.3e-08,
         "input_cost_per_token": 3.3e-07,
         "litellm_provider": "lyceum",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
@@ -150689,6 +150968,14 @@
         "cache_read_input_token_cost": 3.3e-08,
         "input_cost_per_token": 3.3e-07,
         "litellm_provider": "lyceum",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
@@ -151398,6 +151685,14 @@
         "input_cost_per_token": 3e-07,
         "input_cost_per_token_batches": 1.5e-07,
         "litellm_provider": "vertex_ai-deepseek_models",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_switches": [
+            "chat_template_kwargs.thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "reasoning_effort",
+            "thinking"
+        ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
@@ -153837,6 +154132,8 @@
         "cache_read_input_token_cost": 4e-09,
         "input_cost_per_token": 2e-07,
         "litellm_provider": "together_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
@@ -154256,6 +154553,8 @@
         "cache_read_input_token_cost": 5e-09,
         "input_cost_per_token": 2.5e-07,
         "litellm_provider": "baseten",
+        "token_count_thinking_framing": 24,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
         "mode": "chat",
@@ -154921,6 +155220,8 @@
         "cache_read_input_token_cost": 1e-08,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "baseten",
+        "token_count_thinking_framing": 24,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
         "mode": "chat",
@@ -154937,6 +155238,8 @@
         "cache_read_input_token_cost": 4.8e-09,
         "input_cost_per_token": 2.4e-07,
         "litellm_provider": "together_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
@@ -154953,6 +155256,8 @@
         "cache_read_input_token_cost": 1.2e-09,
         "input_cost_per_token": 6e-08,
         "litellm_provider": "together_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
@@ -155113,6 +155418,8 @@
         "cache_read_input_token_cost": 9.6e-09,
         "input_cost_per_token": 4.8e-07,
         "litellm_provider": "together_ai",
+        "token_count_thinking_framing": 23,
+        "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
@@ -162365,6 +162672,24 @@
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "fireworks_ai/accounts/fireworks/models/hy4p1-flash": {
+        "cache_read_input_token_cost": 3e-09,
+        "cache_read_input_token_cost_priority": 3.75e-09,
+        "input_cost_per_token": 7e-08,
+        "input_cost_per_token_priority": 8.75e-08,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 524288,
+        "mode": "chat",
+        "output_cost_per_token": 2.81e-07,
+        "output_cost_per_token_priority": 3.5125e-07,
+        "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
