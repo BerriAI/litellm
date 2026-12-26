@@ -66,21 +66,31 @@ cd "$repo_root"
 staged=$(git diff --cached --name-only --diff-filter=ACMRD)
 unstaged=$(git diff --name-only)
 untracked=$(git ls-files --others --exclude-standard)
+merge_head=$(git rev-parse -q --verify MERGE_HEAD || true)
 
-if [ -n "$staged" ]; then
-    scope=$staged
-else
+resolve_merge_base() {
     base_ref=$(python3 "$script_dir/default_branch.py" --base "${BASE_REF:-}") || {
         echo "check: FAIL"
         exit 1
     }
     export BASE_REF="$base_ref"
-    merge_base=$(git merge-base "$base_ref" HEAD 2>/dev/null) || {
+    merge_base=$(git merge-base "$base_ref" HEAD ${merge_head:+"$merge_head"} 2>/dev/null) || {
         echo "check: cannot resolve the merge base with $base_ref." >&2
         echo "  Fix: fetch the base ref and provide BASE_REF=<ref>" >&2
         echo "check: FAIL"
         exit 1
     }
+}
+
+if [ -n "$staged" ] && [ -z "$merge_head" ]; then
+    scope=$staged
+elif [ -n "$staged" ]; then
+    resolve_merge_base
+    scope=$(git diff --cached --name-only --diff-filter=ACMRD "$merge_base")
+    echo "check: merge in progress; scoping to the staged merge's diff against the merge base with $base_ref, the files CI checks on the merge commit:"
+    printf '%s\n' "$scope" | sed '/^$/d; s/^/    /'
+else
+    resolve_merge_base
     scope=$(printf '%s\n' "$(git diff --name-only --diff-filter=ACMRD "$merge_base")" "$untracked" | sed '/^$/d' | sort -u)
     if [ -z "$scope" ]; then
         echo "check: nothing to check (no staged files, no working-tree changes, no branch changes vs $base_ref)"

@@ -155,14 +155,17 @@ lint-install:
 	$(UV_RUN) python litellm/scripts/prisma_generate_if_needed.py
 
 # Diff-scoped format check, mirroring test-linting.yml's "Check ruff format" step:
-# only the litellm Python files changed vs the base are checked, so a pre-existing
-# format issue elsewhere doesn't block an unrelated commit. Git pathspecs match
-# recursively, so 'litellm/*.py' covers top-level files and nested modules alike,
-# the same set CI's ':(glob)litellm/**/*.py' selects.
+# only the litellm Python files changed vs the base, outside the folders that step
+# skips, are checked, so a pre-existing format issue elsewhere doesn't block an
+# unrelated commit. Mid-merge, the base is the merge base the merge commit will have.
+# Git pathspecs match recursively, so 'litellm/*.py' covers top-level files and
+# nested modules alike, the same set CI's ':(glob)litellm/**/*.py' selects.
 lint-format-check-changed: $(LINT_DEP_INSTALL) $(LINT_DEP_BASE)
 	@base_ref=$$($(RESOLVE_BASE)) && \
-	changed=$$(git diff --name-only --diff-filter=ACMR --merge-base "$$base_ref" -- 'litellm/*.py') && \
-	files=$$(printf '%s\n' "$$changed" | grep -v '^litellm/enterprise/' || true) || exit $$?; \
+	merge_head=$$(git rev-parse -q --verify MERGE_HEAD || true) && \
+	base_point=$$(git merge-base "$$base_ref" HEAD $$merge_head) && \
+	changed=$$(git diff --name-only --diff-filter=ACMR "$$base_point" -- 'litellm/*.py') && \
+	files=$$(printf '%s\n' "$$changed" | grep -Ev '^litellm/(enterprise|ui|vscode-extension|rust|proxy-extras|packaging|cli|scripts|runtime)/' || true) || exit $$?; \
 	if [ -z "$$files" ]; then \
 		echo "No changed litellm Python files to format-check."; \
 	else \
