@@ -29,6 +29,7 @@ from litellm.types.llms.oci import (
     OCIResponseUsage,
     OCIRoles,
     OCIStreamChunk,
+    OCIStreamUsage,
     OCITextContentPart,
     OCIToolCall,
     OCIToolDefinition,
@@ -330,6 +331,18 @@ def usage_from_oci_usage(oci_usage: OCIResponseUsage) -> Usage:
     )
 
 
+def _reported_stream_usage(usage: OCIStreamUsage | None) -> OCIResponseUsage | None:
+    if usage is None or usage.promptTokens is None or usage.totalTokens is None:
+        return None
+    return OCIResponseUsage(
+        promptTokens=usage.promptTokens,
+        completionTokens=usage.completionTokens,
+        totalTokens=usage.totalTokens,
+        completionTokensDetails=usage.completionTokensDetails,
+        promptTokensDetails=usage.promptTokensDetails,
+    )
+
+
 def handle_generic_response(
     json_data: dict,
     model: str,
@@ -456,6 +469,7 @@ def handle_generic_stream_chunk(dict_chunk: Mapping) -> ModelResponseStream:
         )
     ]
 
-    if typed_chunk.usage is None:
+    reported_usage: Final = _reported_stream_usage(typed_chunk.usage)
+    if reported_usage is None:
         return ModelResponseStream(choices=choices)
-    return ModelResponseStream(choices=choices, usage=usage_from_oci_usage(typed_chunk.usage))
+    return ModelResponseStream(choices=choices, usage=usage_from_oci_usage(reported_usage))

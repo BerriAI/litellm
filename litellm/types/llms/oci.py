@@ -203,6 +203,16 @@ class OCIStreamDelta(LiteLLMBaseModel):
     toolCalls: list[OCIToolCall] | None = None
 
 
+class OCIStreamUsage(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    promptTokens: int | None = None
+    completionTokens: int | None = None
+    totalTokens: int | None = None
+    completionTokensDetails: OCICompletionTokenDetails | None = None
+    promptTokensDetails: OCIPromptTokensDetails | None = None
+
+
 class OCIStreamChunk(LiteLLMBaseModel):
     """Model for a single SSE event chunk from OCI."""
 
@@ -210,7 +220,7 @@ class OCIStreamChunk(LiteLLMBaseModel):
     message: OCIStreamDelta | None = None
     pad: str | None = None
     index: int | None = None
-    usage: OCIResponseUsage | None = None
+    usage: OCIStreamUsage | None = None
 
 
 # --- Cohere-Specific Models ---

@@ -2429,7 +2429,8 @@ def test_other_oci_models_preserve_system_message_positions(model: str) -> None:
     ]
 
 
-# The last events of real streams OCI us-chicago-1 sent on 2026-12-26 for requests that set streamOptions.isIncludeUsage
+# Events of real streams OCI us-chicago-1 sent on 2026-12-26 for requests that set streamOptions.isIncludeUsage, the
+# whole Gemini stream since it carries a usage event with no counts before its text ends
 _GROK_STREAM_TAIL: Final = (
     '{"index":0,"message":{"role":"ASSISTANT","content":[{"type":"TEXT","text":"ok"}]},"pad":"aaaaaaaaaa",'
     '"serviceTier":"DEFAULT"}',
@@ -2439,10 +2440,12 @@ _GROK_STREAM_TAIL: Final = (
     '"pad":"aaaaaaaaa","serviceTier":"DEFAULT"}',
 )
 _GEMINI_STREAM_TAIL: Final = (
-    '{"index":0,"message":{"role":"ASSISTANT"},"pad":"aa"}',
-    '{"finishReason":"max_tokens","pad":"aaa"}',
-    '{"usage":{"completionTokens":1,"promptTokens":2,"totalTokens":30,"completionTokensDetails":'
-    '{"reasoningTokens":27}},"pad":"aaaaaaaa","serviceTier":"DEFAULT"}',
+    '{"index":0,"message":{"role":"ASSISTANT","content":[{"type":"TEXT","text":"ok"}]},"pad":"aaa"}',
+    '{"usage":{"completionTokensDetails":{}},"pad":"a","serviceTier":"DEFAULT"}',
+    '{"index":0,"message":{"role":"ASSISTANT"},"pad":"aaaaaaaaaaa"}',
+    '{"finishReason":"stop","pad":"aaaaaaaaaaaa"}',
+    '{"usage":{"completionTokens":1,"promptTokens":7,"totalTokens":26,"completionTokensDetails":'
+    '{"reasoningTokens":18}},"pad":"aa","serviceTier":"DEFAULT"}',
 )
 _LLAMA_STREAM_TAIL: Final = (
     '{"message":{"role":"ASSISTANT"},"finishReason":"stop","pad":"aaaaaaa"}',
@@ -2535,7 +2538,7 @@ def test_only_a_streamed_generic_request_asks_oci_for_its_usage(include_usage):
     ("model", "events", "prompt_tokens", "completion_tokens", "cached_tokens"),
     [
         ("oci/xai.grok-4.3", _GROK_STREAM_TAIL, 194, 114, 128),
-        ("oci/google.gemini-2.5-flash", _GEMINI_STREAM_TAIL, 2, 28, 0),
+        ("oci/google.gemini-2.5-flash", _GEMINI_STREAM_TAIL, 7, 19, 0),
         ("oci/meta.llama-3.3-70b-instruct", _LLAMA_STREAM_TAIL, 37, 2, 0),
     ],
 )
