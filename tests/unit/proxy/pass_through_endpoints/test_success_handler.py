@@ -214,7 +214,19 @@ async def test_handle_logging_runs_async_handler_for_passthrough():
 
 @pytest.mark.usefixtures("_drain_logging_worker", "_vcr_outcome_gate")
 @pytest.mark.asyncio
-async def test_unhandled_route_passes_passthrough_payload_to_custom_logger():
+@pytest.mark.parametrize(
+    "route, response_body",
+    [
+        ("/v1/moderations", {"id": "moderation-1", "results": [{"flagged": False}]}),
+        ("/sessions/42/messages", {"status": "accepted"}),
+        ("/sessions/42/messages", {"content": []}),
+        ("/messages-archive", {"status": "archived"}),
+        ("/notes?next=/v1/messages", {"status": "saved"}),
+    ],
+)
+async def test_unhandled_route_passes_passthrough_payload_to_custom_logger(
+    route: str, response_body: dict[str, object]
+) -> None:
     class _PayloadLogger(CustomLogger):
         def __init__(self) -> None:
             super().__init__()
@@ -233,9 +245,8 @@ async def test_unhandled_route_passes_passthrough_payload_to_custom_logger():
 
     start_time: Final = datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
     end_time: Final = datetime(2025, 1, 2, 3, 4, 9, tzinfo=timezone.utc)
-    url: Final = "https://upstream.example/v1/moderations"
+    url: Final = f"https://upstream.example{route}"
     request_body: Final = {"model": "omni-moderation-latest", "input": "check this"}
-    response_body: Final = {"id": "moderation-1", "results": [{"flagged": False}]}
     payload: Final = PassthroughStandardLoggingPayload(
         url=url,
         request_body=request_body,
@@ -259,7 +270,7 @@ async def test_unhandled_route_passes_passthrough_payload_to_custom_logger():
         httpx_response=response,
         response_body=response_body,
         logging_obj=logging_obj,
-        url_route="/v1/moderations",
+        url_route=route,
         result="",
         start_time=start_time,
         end_time=end_time,
@@ -269,6 +280,50 @@ async def test_unhandled_route_passes_passthrough_payload_to_custom_logger():
     )
 
     assert logger.payload == payload
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.anthropic.com/v1/messages",
+        "https://upstream.example/compatible/v1/messages/?beta=true",
+        "https://upstream.example/custom/messages",
+    ],
+)
+def test_messages_passthrough_logs_provider_usage(url: str) -> None:
+    now: Final = datetime(2025, 1, 2, tzinfo=timezone.utc)
+    model: Final = "claude-opus-4-8"
+    body: Final = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 12, "output_tokens": 2},
+    }
+    logged: Final = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=httpx.Response(200, request=httpx.Request("POST", url), json=body),
+        response_body=body,
+        request_body={"model": model},
+        logging_obj=LiteLLMLoggingObj(
+            model=model,
+            messages=[],
+            stream=False,
+            call_type="pass_through_endpoint",
+            start_time=now,
+            litellm_call_id="msg_1",
+            function_id="messages",
+        ),
+        url_route=url,
+        result="",
+        start_time=now,
+        end_time=now,
+        cache_hit=False,
+    )["standard_logging_response_object"]
+
+    assert isinstance(logged, litellm.ModelResponse)
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == (12, 2)
 
 
 @pytest.mark.usefixtures("_drain_logging_worker", "_vcr_outcome_gate")
