@@ -905,6 +905,26 @@ def test_oci_grok_rows_oracle_retired_retire_into_a_live_oci_row(path: Path, mod
     assert successor.deprecation_date is None
 
 
+# https://docs.cloud.google.com/gemini-enterprise-agent-platform/release-notes, read 2026-12-26, says on 2026-07-08
+# that Vertex AI shuts these down on 2026-08-20 and names Grok 4.2 or Grok 4.3 as the replacement
+VERTEX_GROK_4_1_FAST_RETIREMENTS: Final = (
+    "vertex_ai/xai/grok-4.1-fast-reasoning",
+    "vertex_ai/xai/grok-4.1-fast-non-reasoning",
+)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("model", VERTEX_GROK_4_1_FAST_RETIREMENTS)
+def test_vertex_grok_rows_google_retired_retire_into_a_live_vertex_row(path: Path, model: str) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    retired: Final = _ShutdownRow.model_validate(prices[model])
+    assert retired.deprecation_date == "2026-08-20"
+    assert retired.successor_model is not None
+    successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
+    assert successor.litellm_provider == "vertex_ai"
+    assert successor.deprecation_date is None
+
+
 @pytest.mark.usefixtures("local_model_cost_map")
 def test_oci_grok_wildcard_health_check_probes_a_model_oracle_still_serves_first() -> None:
     probes: Final = wildcard_health_check_models(wildcard="oci/xai.grok-*", custom_llm_provider="oci")
