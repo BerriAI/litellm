@@ -600,9 +600,9 @@ def test_openrouter_non_reasoning_models_support_reasoning_params():
     assert "thinking" in supported_params
 
 
-def test_openrouter_reasoning_effort_max_maps_to_xhigh():
+def test_openrouter_reasoning_effort_max_passes_through():
     """
-    OpenRouter expects 'xhigh' instead of 'max' for reasoning_effort.
+    OpenRouter supports 'max' for reasoning_effort and should preserve it unchanged.
     """
     config = OpenrouterConfig()
 
@@ -613,7 +613,7 @@ def test_openrouter_reasoning_effort_max_maps_to_xhigh():
         drop_params=False,
     )
 
-    assert result["reasoning_effort"] == "xhigh"
+    assert result["reasoning_effort"] == "max"
 
 
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():
