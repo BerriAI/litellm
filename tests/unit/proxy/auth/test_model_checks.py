@@ -3928,11 +3928,11 @@ def test_accessible_provider_credentials_and_nested_access_groups_expand_once() 
         ]
     )
     allowed_auth: Final = UserAPIKeyAuth(models=["model-a"], team_models=["team-group"], team_id="team-1")
-    creds: Final = _accessible_provider_credentials(router, allowed_auth, "openai")
+    creds: Final = _accessible_provider_credentials(router, allowed_auth, "openai", None)
     assert creds is not None and creds.get("custom_llm_provider") == "openai"
 
     denied_auth: Final = UserAPIKeyAuth(models=["model-b"], team_models=["team-group"], team_id="team-1")
-    assert _accessible_provider_credentials(router, denied_auth, "openai") is None
+    assert _accessible_provider_credentials(router, denied_auth, "openai", None) is None
 
     nested_groups: Final = {"outer": ["model-a"], "model-a": ["model-b"]}
     proxy_models: Final = ["model-a", "model-b"]

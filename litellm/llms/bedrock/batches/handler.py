@@ -47,6 +47,14 @@ def _sigv4_config() -> "Config":
     return Config(signature_version="v4")
 
 
+def is_bedrock_batch_job_arn(batch_id: str) -> bool:
+    return batch_id.startswith("arn:aws") and ":bedrock:" in batch_id and ":model-invocation-job/" in batch_id
+
+
+def bedrock_batch_job_region(batch_id: str) -> str | None:
+    return _extract_region_from_bedrock_arn(batch_id) if is_bedrock_batch_job_arn(batch_id) else None
+
+
 def _extract_region_from_bedrock_arn(arn: str) -> str | None:
     """ARN shape: ``arn:aws:bedrock:<region>:<account>:<type>/<id>``"""
     try:
@@ -322,7 +330,6 @@ class BedrockBatchesHandler:
         except ImportError as exc:
             raise ImportError("Missing boto3 to call bedrock. Run 'pip install boto3'.") from exc
 
-        # Resolve region: explicit > parsed-from-ARN > us-east-1 (boto3 default).
         region: Final = aws_region_name or _extract_region_from_bedrock_arn(batch_id) or "us-east-1"
 
         # Resolve credentials through the same path the rest of the bedrock

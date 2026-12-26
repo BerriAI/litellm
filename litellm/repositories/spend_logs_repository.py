@@ -162,9 +162,9 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
         )
         return frozenset(str(row["request_id"]) for row in rows)
 
-    async def has_delivery(self, delivery_id: str) -> bool:
+    async def has_any_delivery(self, delivery_ids: Sequence[str]) -> bool:
         database: Final = require_attributes(self._connected_client(), _RawQueryWriterClientView, "writer_db").writer_db
         rows: Final = await database.query_raw(
-            'SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = $1', delivery_id
+            'SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = ANY($1::text[]) LIMIT 1', list(delivery_ids)
         )
         return bool(rows)
