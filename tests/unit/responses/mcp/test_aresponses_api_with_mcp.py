@@ -762,7 +762,7 @@ async def test_streaming_mcp_events_validation():
         ),
     ):
         # Setup MCP mocks
-        mock_get_tools.return_value = (mock_mcp_tools, ["test_server"])
+        mock_get_tools.return_value = (mock_mcp_tools, ["test_server"], ())
 
         async def mock_execute_tool_calls_side_effect(
             tool_server_map, tool_calls, user_api_key_auth, **kwargs
@@ -2511,7 +2511,7 @@ async def _scripted_mcp_stream(
         patch.object(LiteLLM_Proxy_MCP_Handler, "_get_mcp_tools_from_manager", new_callable=AsyncMock) as fetch,
         patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", new_callable=AsyncMock) as execute,
     ):
-        fetch.return_value = ([WEATHER_TOOL], ["litellm_proxy"])
+        fetch.return_value = ([WEATHER_TOOL], ["litellm_proxy"], ())
         execute.return_value = [{"tool_call_id": "call_weather", "result": WEATHER_RESULT}]
         response: Final = await litellm.aresponses(
             model=model,

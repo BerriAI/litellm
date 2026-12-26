@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Optional, TypeAlias, TypedDict, overload
 
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
@@ -36,10 +36,13 @@ from litellm.litellm_core_utils.redact_messages import (
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.result_conversion import url_elicitation_as_error_result
 from litellm.proxy.mcp_server.utils import (
+    MCP_TOOL_PREFIX_SEPARATOR,
+    get_server_prefix,
     iter_known_server_prefixes,
     iter_known_tool_name_spellings,
     logging_safe_mcp_headers,
     match_known_tool_name,
+    normalize_server_name,
     split_server_prefix_from_name,
     strip_known_server_prefix,
 )
@@ -156,15 +159,57 @@ def _served_tool(tool_name: str, server_name: str) -> tuple[MCPServer | None, st
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
-    from litellm.proxy.mcp_server.server import (
-        _resolve_display_name_to_original,
-    )
 
     mcp_server: Final = global_mcp_server_manager.get_mcp_server_by_name(
         server_name
     ) or global_mcp_server_manager.get_mcp_server_from_tool_name(tool_name)
-    resolved_tool_name: Final = _resolve_display_name_to_original(tool_name, [mcp_server]) if mcp_server else tool_name
-    return mcp_server, strip_known_server_prefix(resolved_tool_name, mcp_server)
+    return mcp_server, _bare_tool_name(tool_name, mcp_server)
+
+
+def _bare_tool_name(listed_name: str, server: MCPServer | None) -> str:
+    from litellm.proxy.mcp_server.server import (
+        _resolve_display_name_to_original,
+    )
+
+    resolved_tool_name: Final = _resolve_display_name_to_original(listed_name, [server]) if server else listed_name
+    return strip_known_server_prefix(resolved_tool_name, server)
+
+
+def _routing_name(listed_name: str, server: MCPServer) -> str:
+    """The name a call to ``listed_name`` resolves back to ``server``: the prefix it was listed under, which names one
+    server, else (a display name carries no prefix) the alias first, since get_mcp_server_by_name matches aliases
+    before server names."""
+    prefix: Final = normalize_server_name(get_server_prefix(server))
+    if listed_name.startswith(prefix + MCP_TOOL_PREFIX_SEPARATOR):
+        return prefix
+    return server.alias or server.server_name or server.name
+
+
+def _listing_owners(
+    tools: Sequence[MCPTool], listed_by: Sequence[str], servers: Sequence[MCPServer]
+) -> tuple[MCPServer | None, ...]:
+    if len(listed_by) != len(tools):
+        return (None,) * len(tools)
+    by_id: Final = MappingProxyType({server.server_id: server for server in servers})
+    return tuple(by_id.get(server_id) for server_id in listed_by)
+
+
+def _aligned_owners(tools: Sequence[object], listed_by: Sequence[MCPServer | None]) -> tuple[MCPServer | None, ...]:
+    return tuple(listed_by) if len(listed_by) == len(tools) else (None,) * len(tools)
+
+
+def _allows_listed_tool(allowed_tools: Collection[str], listed_name: str, owner: MCPServer | None) -> bool:
+    if listed_name in allowed_tools:
+        return True
+    if owner is None:
+        return split_server_prefix_from_name(listed_name)[0] in allowed_tools
+    return match_known_tool_name(_bare_tool_name(listed_name, owner), owner, allowed_tools) is not None
+
+
+class MCPGatewayListing(NamedTuple):
+    tools: list[MCPTool]
+    server_names: list[str]
+    listed_by: tuple[MCPServer | None, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,7 +532,7 @@ class LiteLLM_Proxy_MCP_Handler:
         raw_headers: dict[str, str] | None = None,
         granted_toolsets: "GrantedToolsetIds | None" = None,
         request_trace_id: str | None = None,
-    ) -> tuple[list[MCPTool], list[str]]:
+    ) -> MCPGatewayListing:
         """
         Get available tools from the MCP server manager.
 
@@ -500,6 +545,7 @@ class LiteLLM_Proxy_MCP_Handler:
         Returns:
             List of MCP tools
             List names of allowed MCP servers
+            The server that listed each tool, None where the listing does not say
         """
         from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import is_mcp_admitted_user_subject
         from litellm.proxy.mcp_server.mcp_server_manager import (
@@ -549,9 +595,7 @@ class LiteLLM_Proxy_MCP_Handler:
         def server_names(servers: Sequence[MCPServer]) -> Sequence[str]:
             return tuple(dict.fromkeys(server.server_name or server.alias or server.name for server in servers))
 
-        async def list_scope(
-            auth: "UserAPIKeyAuth | None", server_filter: Sequence[str] | None
-        ) -> tuple[Sequence[MCPTool], Sequence[str]]:
+        async def list_scope(auth: "UserAPIKeyAuth | None", server_filter: Sequence[str] | None) -> MCPGatewayListing:
             listing: Final = await _get_tools_from_mcp_servers(
                 user_api_key_auth=None if auth is None else auth.model_copy(update={"budget_reservation": None}),
                 mcp_auth_header=mcp_auth_header,
@@ -564,7 +608,12 @@ class LiteLLM_Proxy_MCP_Handler:
                 request_tags=request_tags,
                 raw_headers=raw_headers,
             )
-            return listing.tools, server_names(await scope_servers(auth, server_filter))
+            servers: Final = await scope_servers(auth, server_filter)
+            return MCPGatewayListing(
+                tools=listing.tools,
+                server_names=list(server_names(servers)),
+                listed_by=_listing_owners(listing.tools, listing.listed_by, servers),
+            )
 
         if resolved_toolset_ids and is_mcp_admitted_user_subject(user_api_key_auth) and user_api_key_auth is not None:
             # Rewriting object_permission does not constrain an admitted user's team sources.
@@ -580,7 +629,11 @@ class LiteLLM_Proxy_MCP_Handler:
             )
             with shared_mcp_listing(servers):
                 listings: Final = [await list_scope(auth, server_filter) for auth, server_filter in scopes]
-            return list(chain.from_iterable(tools for tools, _ in listings)), list(server_names(servers))
+            return MCPGatewayListing(
+                tools=list(chain.from_iterable(listing.tools for listing in listings)),
+                server_names=list(server_names(servers)),
+                listed_by=tuple(chain.from_iterable(listing.listed_by for listing in listings)),
+            )
 
         if resolved_toolset_ids and user_api_key_auth is not None:
             scoped_auth: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
@@ -588,15 +641,13 @@ class LiteLLM_Proxy_MCP_Handler:
                 resolved_mcp_servers=resolved_mcp_servers,
                 user_api_key_auth=user_api_key_auth,
             )
-            tools, names = await list_scope(scoped_auth, None)
-        else:
-            server_filter: Final = None if resolved_toolset_ids else (resolved_mcp_servers or None)
-            tools, names = await list_scope(user_api_key_auth, server_filter)
-        return list(tools), list(names)
+            return await list_scope(scoped_auth, None)
+        server_filter: Final = None if resolved_toolset_ids else (resolved_mcp_servers or None)
+        return await list_scope(user_api_key_auth, server_filter)
 
     @staticmethod
     def _deduplicate_mcp_tools(
-        mcp_tools: list[MCPTool], allowed_mcp_servers: list[str]
+        mcp_tools: list[MCPTool], allowed_mcp_servers: list[str], listed_by: Sequence[MCPServer | None] = ()
     ) -> tuple[list[MCPTool], dict[str, str]]:
         """
         Deduplicate MCP tools by name, keeping the first occurrence of each tool.
@@ -611,8 +662,12 @@ class LiteLLM_Proxy_MCP_Handler:
         seen_names: Final[set[str]] = set()
         deduplicated_tools: Final[list[MCPTool]] = []
         tool_server_map: Final[dict[str, str]] = {}
+        owners: Final = _aligned_owners(mcp_tools, listed_by)
+        one_server: Final = (
+            len(allowed_mcp_servers) == 1 and len(frozenset(owner.server_id for owner in owners if owner)) <= 1
+        )
 
-        for tool in mcp_tools:
+        for tool, owner in zip(mcp_tools, owners):
             if isinstance(tool, dict):
                 tool_name = tool.get("name")
             else:
@@ -621,8 +676,10 @@ class LiteLLM_Proxy_MCP_Handler:
             if tool_name and tool_name not in seen_names:
                 seen_names.add(tool_name)
                 deduplicated_tools.append(tool)
-                if len(allowed_mcp_servers) == 1:
+                if one_server:
                     tool_server_map[tool_name] = allowed_mcp_servers[0]
+                elif owner is not None:
+                    tool_server_map[tool_name] = _routing_name(tool_name, owner)
                 else:
                     _, tool_server_map[tool_name] = split_server_prefix_from_name(tool_name)
 
@@ -630,28 +687,23 @@ class LiteLLM_Proxy_MCP_Handler:
 
     @staticmethod
     def _filter_mcp_tools_by_allowed_tools(
-        mcp_tools: list[MCPTool], mcp_tools_with_litellm_proxy: Sequence[Mapping[str, object]]
+        mcp_tools: list[MCPTool],
+        mcp_tools_with_litellm_proxy: Sequence[Mapping[str, object]],
+        listed_by: Sequence[MCPServer | None] = (),
     ) -> list[MCPTool]:
         """Filter MCP tools based on allowed_tools parameter from the original tool configs."""
-        # Collect all allowed tool names from all MCP tool configs
-        allowed_tool_names: Final[set[str]] = set()
-        for tool_config in mcp_tools_with_litellm_proxy:
-            if isinstance(tool_config, dict) and "allowed_tools" in tool_config:
-                allowed_tools = tool_config.get("allowed_tools", [])
-                if isinstance(allowed_tools, list):
-                    allowed_tool_names.update(allowed_tools)
-
-        # If no allowed_tools specified, return all tools
-        if not allowed_tool_names:
+        restricting: Final = tuple(
+            allowed for allowed in map(_listed_allowed_tools, mcp_tools_with_litellm_proxy) if allowed is not None
+        )
+        if not restricting:
             return mcp_tools
 
-        # Filter tools based on allowed names
+        allowed_tool_names: Final = frozenset(chain.from_iterable(restricting))
         filtered_tools: Final = [
             mcp_tool
-            for mcp_tool in mcp_tools
+            for mcp_tool, owner in zip(mcp_tools, _aligned_owners(mcp_tools, listed_by))
             for tool_name in (mcp_tool.get("name") if isinstance(mcp_tool, dict) else getattr(mcp_tool, "name", None),)
-            if tool_name
-            and (tool_name in allowed_tool_names or split_server_prefix_from_name(tool_name)[0] in allowed_tool_names)
+            if tool_name and _allows_listed_tool(allowed_tool_names, tool_name, owner)
         ]
 
         return filtered_tools
@@ -724,6 +776,7 @@ class LiteLLM_Proxy_MCP_Handler:
         (
             mcp_tools_fetched,
             allowed_mcp_servers,
+            listed_by,
         ) = await LiteLLM_Proxy_MCP_Handler._get_mcp_tools_from_manager(
             user_api_key_auth=typed_user_api_key_auth,
             mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy,
@@ -739,13 +792,19 @@ class LiteLLM_Proxy_MCP_Handler:
         filtered_mcp_tools: Final = LiteLLM_Proxy_MCP_Handler._filter_mcp_tools_by_allowed_tools(
             mcp_tools=mcp_tools_fetched,
             mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy,
+            listed_by=listed_by,
+        )
+        owner_of: Final = MappingProxyType(
+            {id(tool): owner for tool, owner in zip(mcp_tools_fetched, _aligned_owners(mcp_tools_fetched, listed_by))}
         )
 
         # Step 3: Deduplicate tools after filtering
         (
             deduplicated_mcp_tools,
             tool_server_map,
-        ) = LiteLLM_Proxy_MCP_Handler._deduplicate_mcp_tools(filtered_mcp_tools, allowed_mcp_servers)
+        ) = LiteLLM_Proxy_MCP_Handler._deduplicate_mcp_tools(
+            filtered_mcp_tools, allowed_mcp_servers, tuple(owner_of.get(id(tool)) for tool in filtered_mcp_tools)
+        )
 
         return deduplicated_mcp_tools, tool_server_map
 
@@ -1093,10 +1152,13 @@ class LiteLLM_Proxy_MCP_Handler:
                 server_name = tool_server_map[tool_name]
 
                 mcp_server, sanitized_tool_name = _served_tool(tool_name, server_name)
+                logged_server = (
+                    global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name) or mcp_server
+                )
                 # A dashboard session calls as the signed-in user, the identity its tools were listed for
                 if typed_user_api_key_auth is not None and (
-                    mcp_server is None
-                    or mcp_server.server_id
+                    logged_server is None
+                    or logged_server.server_id
                     not in await global_mcp_server_manager.get_allowed_mcp_servers(
                         await acting_user_auth(typed_user_api_key_auth)
                     )
@@ -1197,9 +1259,6 @@ class LiteLLM_Proxy_MCP_Handler:
                     except Exception:
                         verbose_logger.exception("Failed to run pre_call for MCP tool logging")
 
-                logged_server = (
-                    global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name) or mcp_server
-                )
                 standard_logging_mcp_tool_call: StandardLoggingMCPToolCall = {
                     "name": sanitized_tool_name,
                     "arguments": parsed_arguments,
