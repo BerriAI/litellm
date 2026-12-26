@@ -36,6 +36,7 @@ import {
   isToolSelected,
   matchesServerName,
   pickableServers,
+  pickableTools,
   selectTools,
   selectionState,
   toggleTool,
@@ -69,6 +70,8 @@ const SEARCH_DEBOUNCE_WAIT_MS = 300;
 const IDLE_SERVER_TOOLS: MCPServerToolsState = { tools: [], status: "idle" };
 
 const NO_SERVERS: ReadonlySet<string> = new Set();
+
+const NO_TOOLS: readonly MCPToolsetTool[] = [];
 
 // The modal stays mounted while closed, so fetch only while it is open; otherwise a finished
 // search keeps every server's query live and refetches all of them in the background.
@@ -111,11 +114,12 @@ const buildServerViews = (
   servers: readonly MCPServer[],
   toolsByServer: ReadonlyMap<string, MCPServerToolsState>,
   search: string,
+  pickable: (serverId: string, tools: readonly MCPServerToolEntry[]) => readonly MCPServerToolEntry[],
 ): ServerView[] =>
   servers.flatMap((server) => {
     const state = toolsByServer.get(server.server_id) ?? IDLE_SERVER_TOOLS;
     const names = [server.alias ?? "", server.server_name ?? ""];
-    const visibleTools = filterServerTools(search, names, state.tools);
+    const visibleTools = filterServerTools(search, names, pickable(server.server_id, state.tools));
     if (isHiddenBySearch(search, names, state, visibleTools)) return [];
     return [{ server, serverName: server.alias || server.server_name || server.server_id, state, visibleTools }];
   });
@@ -286,10 +290,15 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRo
   const [expandedServerIds, setExpandedServerIds] = useState<ReadonlySet<string>>(() => new Set());
   const { data: listedServers = [], isSuccess: serversLoaded } = useMCPServers();
   const listedServerIds = React.useMemo(() => listedServers.map((s) => s.server_id), [listedServers]);
-  const addableServerIds = useToolsetAddableServers(limitedToRoleServers && open, listedServerIds);
+  const { serverIds: addableServerIds, loading: addableServersLoading } = useToolsetAddableServers(
+    limitedToRoleServers,
+    open,
+    listedServerIds,
+  );
+  const savedTools = initialToolset?.tools ?? NO_TOOLS;
   const mcpServers = React.useMemo(
-    () => pickableServers(listedServers, addableServerIds),
-    [listedServers, addableServerIds],
+    () => pickableServers(listedServers, addableServerIds, savedTools),
+    [listedServers, addableServerIds, savedTools],
   );
   const serverIds = React.useMemo(() => mcpServers.map((s) => s.server_id), [mcpServers]);
   const searching = search.trim() !== "" && debouncedSearch.trim() !== "";
@@ -346,7 +355,9 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRo
   };
 
   const searchActive = search.trim() !== "";
-  const serverViews = buildServerViews(mcpServers, toolsByServer, search);
+  const serverViews = buildServerViews(mcpServers, toolsByServer, search, (serverId, tools) =>
+    pickableTools(serverId, tools, addableServerIds, savedTools),
+  );
   const { matchingTools, pendingServerCount } = searchActive
     ? summarizeSearch(serverViews)
     : { matchingTools: [], pendingServerCount: 0 };
@@ -438,13 +449,19 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRo
               </div>
             )}
             <div className="space-y-2 overflow-y-auto" style={{ maxHeight: 300 }}>
-              {serverViews.length === 0 ? (
+              {addableServersLoading && (
+                <div className="flex justify-center py-3">
+                  <UiLoadingSpinner className="size-4" />
+                </div>
+              )}
+              {!addableServersLoading && serverViews.length === 0 && (
                 <p className="text-muted-foreground text-sm">
                   {mcpServers.length === 0
                     ? t("mcpServers.toolsetsTab.modal.noServers")
                     : t("mcpServers.toolsetsTab.modal.noSearchMatches")}
                 </p>
-              ) : (
+              )}
+              {!addableServersLoading &&
                 serverViews.map(({ server, serverName, state, visibleTools }) => (
                   <ServerToolGroup
                     key={server.server_id}
@@ -459,8 +476,7 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRo
                     onToggleTool={handleToggleTool}
                     onSetToolsSelected={handleSetToolsSelected}
                   />
-                ))
-              )}
+                ))}
             </div>
           </div>
 
