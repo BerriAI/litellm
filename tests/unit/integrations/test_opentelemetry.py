@@ -45,6 +45,7 @@ from parameterized import parameterized
 import requests
 
 from tests.unit.integrations.conftest import TlsSink, write_self_signed_cert
+from tests.unit.integrations.otel_span_probe import EndedSpanProbe
 import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations import opentelemetry as otel_module
@@ -710,6 +711,31 @@ def test_v1_malformed_routing_metadata_preserves_inference_attributes(decision: 
     (finished,) = exporter.get_finished_spans()
     assert finished.attributes["gen_ai.request.model"] == "answer"
     assert not any(key.startswith("litellm.routing.") for key in finished.attributes)
+
+
+def test_safe_set_attribute_skips_ended_and_non_recording_spans() -> None:
+    provider: Final = TracerProvider()
+    tracer: Final = provider.get_tracer(__name__)
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+
+    recording_span: Final = EndedSpanProbe(tracer.start_span("recording"))
+    otel.safe_set_attribute(recording_span, "litellm.test", "recorded")
+    assert recording_span.attributes["litellm.test"] == "recorded"
+
+    ended_attributes: Final = dict(recording_span.attributes)
+    recording_span.end()
+    assert not recording_span.is_recording()
+    ended_span: Final = EndedSpanProbe(tracer.start_span("ended"))
+    ended_span.end()
+    non_recording_span: Final = trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT)
+
+    otel.safe_set_attribute(recording_span, "litellm.test", "skipped")
+    otel.safe_set_attribute(ended_span, "litellm.test", "skipped")
+    otel.safe_set_attribute(non_recording_span, "litellm.test", "skipped")
+
+    assert recording_span.writes_after_end == []
+    assert ended_span.writes_after_end == []
+    assert dict(recording_span.attributes) == ended_attributes
 
 
 def _a2a_span_attributes(call_type: str, response_obj: object) -> Mapping[str, object]:

@@ -25,7 +25,7 @@ import pytest
 pytest.importorskip("opentelemetry")
 
 from opentelemetry import baggage, trace  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
-from opentelemetry.context import attach  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from opentelemetry.context import Context, attach  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.sdk.trace import ReadableSpan  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
@@ -67,6 +67,7 @@ from litellm.integrations.otel.plumbing.context import (  # noqa: E402
     set_request_root_span,
 )
 from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN  # noqa: E402
+from tests.unit.integrations.otel_span_probe import EndedSpanProbe  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 #  Fixtures
@@ -74,22 +75,29 @@ from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _reset_request_root_span():
-    """Clear the request-root-span anchor around every test.
+def _reset_request_identity_state():
+    """Clear the request-scoped OTel state this module seeds, around every test.
 
     In production each request runs in its own asyncio task whose context is a
-    fresh copy, so the anchor never leaks between requests. The test process
-    shares one context, so reset it explicitly to keep tests order-independent.
+    fresh copy, so the anchor, the identity metadata and the identity Baggage
+    never leak between requests. The test process shares one context, so reset
+    them explicitly to keep tests order-independent: ``seed_request_identity``
+    sets ``_request_metadata`` and attaches Baggage to the current context
+    without detaching (its contextvar is expected to die with the request).
     """
     from litellm.integrations.otel.plumbing import context as _otel_context
 
-    _otel_context._request_root_span.set(None)
-    _otel_context._mcp_message_trace_carrier.set(None)
-    _otel_context._mcp_message_transport_span.set(None)
+    def _reset() -> None:
+        _otel_context._request_root_span.set(None)
+        _otel_context._request_metadata.set(MappingProxyType({}))
+        _otel_context._mcp_message_trace_carrier.set(None)
+        _otel_context._mcp_message_transport_span.set(None)
+        # Fresh empty context: drops the identity Baggage seeded by a test.
+        attach(Context())
+
+    _reset()
     yield
-    _otel_context._request_root_span.set(None)
-    _otel_context._mcp_message_trace_carrier.set(None)
-    _otel_context._mcp_message_transport_span.set(None)
+    _reset()
 
 
 def _payload(**overrides):
@@ -1840,6 +1848,29 @@ def test_provider_model_and_team_metadata_on_real_boundary_flow():
     expected = {"tier": "gold", "cost_center": "42"}
     assert json.loads(llm.attributes[LiteLLM.TEAM_METADATA]) == expected
     assert json.loads(srv.attributes[LiteLLM.TEAM_METADATA]) == expected
+
+
+def test_seed_request_identity_skips_a_server_span_that_already_ended() -> None:
+    """Identity is seeded at more than one entry point (auth, then the SDK path's
+    pre-call hook), so a seed can run after the server span closed. The re-seed
+    must leave that span alone rather than write to it: the SDK drops an
+    attribute write on an ended span and only warns, so the guard is what keeps
+    the write from being attempted at all."""
+    logger, exporter = _logger()
+    server: Final = EndedSpanProbe(logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME))
+    set_request_root_span(server)
+
+    logger.seed_request_identity(_Auth(), model="gpt-4o")
+    assert server.attributes[LiteLLM.TEAM_ID] == "t1"
+
+    server.end()
+    ended_attributes: Final = dict(server.attributes)
+    logger.seed_request_identity(_Auth(), model="gpt-4o")
+
+    assert server.writes_after_end == []
+    assert dict(server.attributes) == ended_attributes
+    (exported,) = exporter.get_finished_spans()
+    assert exported.attributes[LiteLLM.TEAM_ID] == "t1"
 
 
 def test_pre_call_hook_seeds_baggage_onto_server_and_child_spans():
