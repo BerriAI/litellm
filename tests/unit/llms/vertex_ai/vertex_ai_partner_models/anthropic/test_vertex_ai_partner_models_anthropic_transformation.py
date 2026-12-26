@@ -70,6 +70,147 @@ def test_vertex_anthropic_labels_move_from_body_to_header(
     assert (None if sent_labels is None else json.loads(base64.b64decode(sent_labels))) == expected_header
 
 
+def test_vertex_anthropic_turns_start_with_the_same_prompt_bytes() -> None:
+    tools: Final = [{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}]
+    first_turn: Final = [
+        {"role": "system", "content": "You are an AI assistant."},
+        {"role": "user", "content": "Hello"},
+    ]
+    second_turn: Final = [
+        *first_turn,
+        {"role": "assistant", "content": "Hi, how can I help?"},
+        {"role": "user", "content": "What is the weather?"},
+    ]
+    sent: Final = tuple(
+        json.dumps(
+            VertexAIAnthropicConfig().transform_request(
+                model="claude-sonnet-5-5",
+                messages=messages,
+                optional_params={
+                    "max_tokens": max_tokens,
+                    "tools": tools,
+                    "anthropic_version": "vertex-2023-10-16",
+                },
+                litellm_params={},
+                headers={},
+            )
+        )
+        for messages, max_tokens in ((first_turn, 16), (second_turn, 32))
+    )
+    shared_prompt: Final = json.dumps(
+        {
+            "tools": tools,
+            "system": [{"type": "text", "text": "You are an AI assistant."}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+        }
+    ).removesuffix("]}")
+
+    assert tuple(body.startswith(shared_prompt) for body in sent) == (True, True)
+    assert tuple(json.loads(body)["max_tokens"] for body in sent) == (16, 32)
+
+
+_CACHED_TEXT: Final = [{"type": "text", "text": "Très bref.", "cache_control": {"type": "ephemeral"}}]
+
+
+def _caching_turn(turn: int) -> Mapping[str, object]:
+    return {
+        "messages": [{"role": "system", "content": _CACHED_TEXT}, {"role": "user", "content": f"Turn {turn}"}],
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+        "max_tokens": 16 + turn,
+    }
+
+
+async def _sent_to_vertex(
+    router: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    params: Mapping[str, object],
+    *,
+    stream: bool = False,
+    sync_mode: bool = True,
+) -> bytes:
+    from litellm.main import vertex_partner_models_chat_completion
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        vertex_partner_models_chat_completion._credentials_project_mapping,
+        ("test-vertex-credentials", "test-project"),
+        (Credentials(token="test-vertex-token"), "test-project"),
+    )
+    reply: Final = {
+        "id": "msg-pad",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 4, "output_tokens": 1},
+    }
+    route: Final = router.post(url__regex=r"/publishers/anthropic/").mock(
+        return_value=httpx.Response(200, text='data: {"type": "message_stop"}\n\n')
+        if stream
+        else httpx.Response(200, json=reply)
+    )
+    call: Final = {
+        **params,
+        "model": "vertex_ai/claude-sonnet-5-5",
+        "stream": stream,
+        "vertex_project": "test-project",
+        "vertex_location": "global",
+        "vertex_credentials": "test-vertex-credentials",
+        "max_retries": 0,
+    }
+    if sync_mode:
+        litellm.completion(**call)
+    else:
+        await litellm.acompletion(**call)
+    return route.calls.last.request.content
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_anthropic_small_cached_prompt_fills_the_routing_prefix(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool, stream: bool
+) -> None:
+    first, second = [
+        await _sent_to_vertex(respx_mock, monkeypatch, _caching_turn(turn), stream=stream, sync_mode=sync_mode)
+        for turn in (1, 2)
+    ]
+
+    assert first[:16_384] == second[:16_384]
+    assert first.startswith(b" ") and first.lstrip(b" ").startswith(b'{"tools"')
+    assert tuple(json.loads(first))[:3] == ("tools", "system", "messages")
+    assert json.loads(first)["system"][0]["text"] == "Très bref."
+    assert json.loads(second)["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Turn 2"}]}]
+    assert b"Turn" not in first[:16_384]
+    assert first[16_384:].startswith(b', "messages"')
+
+
+@pytest.mark.parametrize(
+    ("params", "min_bytes"),
+    [
+        (_caching_turn(1), 0),
+        (_caching_turn(1), None),
+        (_caching_turn(1), 64),
+        ({**_caching_turn(1), "messages": [{"role": "user", "content": "Hi"}]}, 16_384),
+        ({"messages": [{"role": "user", "content": _CACHED_TEXT}]}, 16_384),
+    ],
+    ids=["zero", "null", "already_long_enough", "not_cached", "no_static_fields"],
+)
+@pytest.mark.asyncio
+async def test_vertex_anthropic_sends_no_padding_where_it_cannot_help(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    params: Mapping[str, object],
+    min_bytes: int | None,
+) -> None:
+    monkeypatch.setattr(litellm, "vertex_claude_static_prefix_min_bytes", min_bytes)
+
+    sent: Final = await _sent_to_vertex(respx_mock, monkeypatch, params)
+
+    assert b"  " not in sent
+
+
 @pytest.mark.parametrize(
     ("stream", "operation"),
     [(False, "rawPredict"), (True, "streamRawPredict")],

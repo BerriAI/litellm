@@ -220,6 +220,7 @@ const BEDROCK_REQUEST_METADATA_FIELDS: &str = "bedrock_request_metadata_fields";
 const VERTEX_AI_PROVIDER: &str = "vertex_ai";
 const VERTEX_REQUEST_LABEL_FIELDS: &str = "vertex_request_label_fields";
 const VERTEX_LABELS_METADATA: &str = "litellm_metadata";
+const VERTEX_CLAUDE_STATIC_PREFIX_MIN_BYTES: &str = "vertex_claude_static_prefix_min_bytes";
 
 fn text_pairs(value: &Bound<'_, PyAny>) -> PyResult<Map<String, Value>> {
     let Ok(mapping) = value.cast::<PyMapping>() else {
@@ -837,6 +838,8 @@ impl MessagesPythonHost {
         let vertex = match custom_llm_provider.as_deref() {
             Some(VERTEX_AI_PROVIDER) => VertexShaping {
                 supported_regions: super::model_catalog::vertex_supported_regions(py, &model)?,
+                static_prefix_min_bytes: module_global(py, VERTEX_CLAUDE_STATIC_PREFIX_MIN_BYTES)?
+                    .map_or(Ok(0), |min_bytes| min_bytes.extract())?,
             },
             _ => VertexShaping::default(),
         };

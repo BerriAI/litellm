@@ -10,6 +10,7 @@ from litellm.types.router import GenericLiteLLMParams
 
 from ....vertex_llm_base import VertexBase
 from ..output_params_utils import sanitize_vertex_anthropic_output_params
+from ..prompt_cache_prefix import lead_with_prompt_cache_prefix
 
 _VERSION_HEADER_VERTEX_READS_FROM_BODY: Final = "anthropic-version"
 _VERTEX_DEFAULT_VERSION: Final = "vertex-2023-10-16"
@@ -83,8 +84,4 @@ class VertexAIPartnerModelsAnthropicMessagesConfig(AnthropicMessagesConfig, Vert
 
         sanitize_vertex_anthropic_output_params(anthropic_messages_request, model)
 
-        # Vertex misses its prompt cache when the growing `messages` precede the stable `system` and `tools`
-        return {
-            **{key: value for key, value in anthropic_messages_request.items() if key != "messages"},
-            **{key: value for key, value in anthropic_messages_request.items() if key == "messages"},
-        }
+        return lead_with_prompt_cache_prefix(anthropic_messages_request)
