@@ -3060,10 +3060,7 @@ async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_jo
         "user-fir": 10.0,
     }
     audits: Final = await _exported_user_audits(export)
-    assert {user_id: after.get("max_budget") for user_id, (_, after) in audits.items()} == {
-        "user-spruce": None,
-        "user-fir": 10.0,
-    }
+    assert {user_id: after.get("max_budget") for user_id, (_, after) in audits.items()} == {"user-fir": 10.0}
     prior_fir: Final = audits["user-fir"][0]
     assert {key: prior_fir[key] for key in ("user_role", "max_budget", "budget_duration")} == {
         "user_role": LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
@@ -3452,7 +3449,7 @@ async def test_bulk_user_update_serializes_metadata_for_all_users(mocker: Mocker
 
 
 @pytest.mark.asyncio
-async def test_bulk_all_users_update_writes_one_audit_row_per_user_with_its_prior_values(
+async def test_bulk_all_users_update_writes_one_audit_row_per_changed_user_with_its_prior_values(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy._types import LiteLLM_UserTable
@@ -3462,6 +3459,7 @@ async def test_bulk_all_users_update_writes_one_audit_row_per_user_with_its_prio
     saved_users: Final = (
         LiteLLM_UserTable(user_id="user-spruce", metadata={"team": "infra"}, max_budget=5.0),
         LiteLLM_UserTable(user_id="user-fir"),
+        LiteLLM_UserTable(user_id="user-pine", metadata={"team": "ml", "note": "ab"}, max_budget=42.0),
     )
     prisma_client: Final = mocker.MagicMock()
     prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=list(saved_users))
@@ -3478,21 +3476,23 @@ async def test_bulk_all_users_update_writes_one_audit_row_per_user_with_its_prio
     export: Final = _export_audit_logs(mocker, monkeypatch)
 
     response: Final = await bulk_user_update(
-        data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": {"team": "ml"}, "max_budget": 42.0}),
+        data=BulkUpdateUserRequest(
+            all_users=True, user_updates={"metadata": {"team": "ml", "note": "a\x00b"}, "max_budget": 42.0}
+        ),
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
         litellm_changed_by=None,
     )
     audits: Final = await _exported_user_audits(export)
 
-    assert response.successful_updates == 2
+    assert response.successful_updates == 3
     assert audits == {
         "user-spruce": (
             {"metadata": {"team": "infra"}, "max_budget": 5.0},
-            {"metadata": {"team": "ml"}, "max_budget": 42.0},
+            {"metadata": {"team": "ml", "note": "ab"}, "max_budget": 42.0},
         ),
         "user-fir": (
             {"metadata": None, "max_budget": None},
-            {"metadata": {"team": "ml"}, "max_budget": 42.0},
+            {"metadata": {"team": "ml", "note": "ab"}, "max_budget": 42.0},
         ),
     }
 

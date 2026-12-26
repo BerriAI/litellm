@@ -41,6 +41,31 @@ class UserAuditChange:
     after_value: str
 
 
+def _updated_user_audit_rows(
+    changes: Sequence[UserAuditChange],
+    changed_by: str | None,
+    updated_at: datetime,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> tuple[LiteLLM_AuditLogs, ...]:
+    return tuple(
+        with_audit_actor(
+            LiteLLM_AuditLogs(
+                id=str(uuid.uuid4()),
+                updated_at=updated_at,
+                changed_by=changed_by,
+                changed_by_api_key=user_api_key_dict.api_key,
+                table_name=LitellmTableNames.USER_TABLE_NAME,
+                object_id=change.user_id,
+                action="updated",
+                updated_values=change.after_value,
+                before_value=change.before_value,
+            ),
+            user_api_key_dict,
+        )
+        for change in changes
+    )
+
+
 def _proxy_admin_id(caller: UserAPIKeyAuth) -> str | None:
     if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
         return None
@@ -285,23 +310,7 @@ class UserManagementEventHooks:
             user_api_key_dict=user_api_key_dict,
             litellm_proxy_admin_name=litellm_proxy_admin_name,
         )
-        updated_at: Final = datetime.now(timezone.utc)
-        await create_audit_logs_for_updates(
-            tuple(
-                with_audit_actor(
-                    LiteLLM_AuditLogs(
-                        id=str(uuid.uuid4()),
-                        updated_at=updated_at,
-                        changed_by=changed_by,
-                        changed_by_api_key=user_api_key_dict.api_key,
-                        table_name=LitellmTableNames.USER_TABLE_NAME,
-                        object_id=change.user_id,
-                        action="updated",
-                        updated_values=change.after_value,
-                        before_value=change.before_value,
-                    ),
-                    user_api_key_dict,
-                )
-                for change in changes
-            )
+        rows: Final = await asyncio.to_thread(
+            _updated_user_audit_rows, changes, changed_by, datetime.now(timezone.utc), user_api_key_dict
         )
+        await create_audit_logs_for_updates(rows)

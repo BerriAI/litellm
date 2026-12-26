@@ -14,6 +14,7 @@ These are members of a Team on LiteLLM
 
 import asyncio
 import contextlib
+import json
 import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -23,7 +24,6 @@ from typing import Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
-from pydantic_core import to_json
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -31,7 +31,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_get
-from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str, safe_dumps, safe_json_structure
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
@@ -2281,15 +2281,19 @@ def _prepare_bulk_all_users_update_data(
     }
 
 
-def _bulk_user_audit_change(prior: "prisma_models.LiteLLM_UserTable", written: Mapping[str, object]) -> UserAuditChange:
+def _audit_document(values: Mapping[str, object]) -> object:
+    return safe_json_structure(jsonable_or_str(values), non_finite_as_null=True)
+
+
+def _bulk_user_audit_change(
+    prior: "prisma_models.LiteLLM_UserTable", written: Mapping[str, object]
+) -> UserAuditChange | None:
     fields: Final = tuple(field for field in written if field != "user_id")
-    return UserAuditChange(
-        user_id=prior.user_id,
-        before_value=to_json(
-            {field: attribute_or_none(prior, field) for field in fields}, serialize_unknown=True
-        ).decode(),
-        after_value=to_json({field: written[field] for field in fields}, serialize_unknown=True).decode(),
-    )
+    before: Final = _audit_document({field: attribute_or_none(prior, field) for field in fields})
+    after: Final = _audit_document({field: written[field] for field in fields})
+    if before == after:
+        return None
+    return UserAuditChange(user_id=prior.user_id, before_value=json.dumps(before), after_value=json.dumps(after))
 
 
 @router.post(
@@ -2520,13 +2524,14 @@ async def bulk_user_update(
                 successful_updates += 1
 
             try:
+                audit_changes: Final = tuple(
+                    _bulk_user_audit_change(user, result.updated_user or {})
+                    for user, result in zip(locked_users, results, strict=True)
+                )
                 track_audit_task(
                     asyncio.create_task(
                         UserManagementEventHooks.create_internal_users_updated_audit_logs(
-                            changes=tuple(
-                                _bulk_user_audit_change(user, result.updated_user or {})
-                                for user, result in zip(locked_users, results, strict=True)
-                            ),
+                            changes=tuple(change for change in audit_changes if change is not None),
                             litellm_changed_by=litellm_changed_by or user_api_key_dict.user_id,
                             user_api_key_dict=user_api_key_dict,
                             litellm_proxy_admin_name=litellm_proxy_admin_name,
