@@ -760,7 +760,7 @@ def _hoisted_properties(
     if (
         not frozenset(missing) <= copyable
         or not optional <= copyable
-        or _sets_a_name_to_a_boolean(branches, names | optional)
+        or _sets_a_name_to_a_boolean(branches, names | optional | _names_declared_by(schema))
     ):
         return _EMPTY_SCHEMA, _HoistBudget(search_left, copies_left, reads_left)
     return (
@@ -931,11 +931,11 @@ def declare_branch_required_names(
     node gets no copy at all when it has alternatives but no `type`, since Gemini then follows only the
     alternatives, when its alternatives admit no object, when a branch rules out objects only through a `$ref` or
     its own alternatives, when a non-object value the node allows matches two alternatives of a `oneOf`, when a
-    branch sets a copied name to a boolean schema such as `false`, when a branch carries a rule the copy cannot
-    carry (`not`, `maxProperties`, a closed `additionalProperties`, a `required` name the node does not require, or
-    anything else outside _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, takes fewer types than
-    the node (an object-only branch under a nullable node), or sits in a `oneOf` whose alternatives no copied name's
-    single value tells apart. Gemini enforces only the keywords
+    branch sets a copied or declared name to a boolean schema such as `false`, when a branch carries a rule the copy
+    cannot carry (`not`, `maxProperties`, a closed `additionalProperties`, a `required` name the node does not
+    require, or anything else outside _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, takes
+    fewer types than the node (an object-only branch under a nullable node), or sits in a `oneOf` whose alternatives
+    no copied name's single value tells apart. Gemini enforces only the keywords
     https://ai.google.dev/gemini-api/docs/structured-output lists, here _KEYWORDS_GEMINI_ENFORCES, so the node may
     carry nothing else but annotations and `allOf`, and a copy is skipped when anything in it or in a `$defs` entry
     it reaches carries any other keyword (a `const` left after pinning, `pattern`, `not`), an empty, boolean, null,

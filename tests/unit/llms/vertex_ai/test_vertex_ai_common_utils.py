@@ -5007,6 +5007,18 @@ def test_build_json_schema_declares_names_in_a_definition_a_checked_position_rea
         pytest.param(
             {
                 "type": "object",
+                "properties": {"tracking": {"type": "string"}},
+                "oneOf": [
+                    {"properties": {"method": {"const": "pickup"}, "tracking": False}},
+                    {"properties": {"method": {"const": "ship"}}},
+                ],
+                "required": ["method"],
+            },
+            id="variant-forbids-a-declared-field",
+        ),
+        pytest.param(
+            {
+                "type": "object",
                 "oneOf": [{"type": "string"}],
                 "allOf": [{"properties": {"kind": {"const": "A"}}}],
                 "required": ["kind"],
