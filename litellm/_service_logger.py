@@ -226,6 +226,7 @@ class ServiceLogging(CustomLogger):
         end_time: datetime | float | None = None,
         event_metadata: dict | None = None,
         caller: str | None = None,
+        *,
         traces_only: bool = False,
     ):
         """
@@ -316,6 +317,7 @@ class ServiceLogging(CustomLogger):
         end_time: float | datetime | None = None,
         event_metadata: dict | None = None,
         caller: str | None = None,
+        *,
         traces_only: bool = False,
     ):
         """

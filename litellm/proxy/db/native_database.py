@@ -163,6 +163,7 @@ class DatabaseServiceHooks(Protocol):
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         event_metadata: dict[str, str] | None = None,  # mutable-ok: matches the ServiceLogging hook signature
+        *,
         traces_only: bool = False,
     ) -> None: ...
 
@@ -176,6 +177,7 @@ class DatabaseServiceHooks(Protocol):
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         event_metadata: dict[str, str] | None = None,  # mutable-ok: matches the ServiceLogging hook signature
+        *,
         traces_only: bool = False,
     ) -> None: ...
 

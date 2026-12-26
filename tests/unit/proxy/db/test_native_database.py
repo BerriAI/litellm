@@ -248,6 +248,7 @@ class _RecordingServiceLogging(ServiceLogging):
         end_time: datetime | float | None = None,
         event_metadata: dict[str, str] | None = None,
         caller: str | None = None,
+        *,
         traces_only: bool = False,
     ) -> None:
         self.traces_only = (*self.traces_only, traces_only)
@@ -267,6 +268,7 @@ class _RecordingServiceLogging(ServiceLogging):
         end_time: datetime | float | None = None,
         event_metadata: dict[str, str] | None = None,
         caller: str | None = None,
+        *,
         traces_only: bool = False,
     ) -> None:
         self.traces_only = (*self.traces_only, traces_only)
