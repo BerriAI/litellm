@@ -15,6 +15,8 @@ import respx
 from pydantic import ValidationError
 
 import litellm
+from litellm.caching.caching import DualCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.interactions.litellm_responses_transformation.streaming_iterator import (
     LiteLLMResponsesInteractionsStreamingIterator,
 )
@@ -23,6 +25,8 @@ from litellm.interactions.litellm_responses_transformation.transformation import
 )
 from litellm.litellm_core_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.interactions import Turn
 from litellm.types.llms.openai import ResponsesAPIResponse
 
@@ -294,3 +298,31 @@ async def test_streamed_interaction_priced_per_second_reports_no_cost_before_it_
 
     assert "response_cost" not in at_open
     assert "callback_duration_ms" not in at_open
+
+
+class _ProviderHeader(CustomLogger):
+    async def async_post_call_response_headers_hook(
+        self,
+        data: Mapping[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        response: object,
+        request_headers: Mapping[str, str] | None = None,
+        litellm_call_info: Mapping[str, object] | None = None,
+    ) -> dict[str, str]:
+        return {"x-served-by": str((litellm_call_info or {}).get("custom_llm_provider"))}
+
+
+@pytest.mark.asyncio
+async def test_response_headers_callback_gets_the_provider_of_a_router_streamed_interaction(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ProviderHeader()])
+    with respx.mock() as upstream:
+        _upstream(upstream)
+        stream: Final = await _router().acreate_interaction(model="per-second", input="12 * 12", stream=True)
+        headers: Final = await ProxyLogging(user_api_key_cache=DualCache()).post_call_response_headers_hook(
+            data={"model": "per-second"}, user_api_key_dict=UserAPIKeyAuth(), response=stream
+        )
+        _ = [event async for event in stream]
+
+    assert headers == {"x-served-by": "openai"}
