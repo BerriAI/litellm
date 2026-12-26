@@ -2689,8 +2689,8 @@ class LiteLLMCompletionResponsesConfig:
         text, keeps every block in order, since Claude binds each block to the
         one before it and rejects a replay with a block missing from the middle
         of the run. A plain text answer keeps only blocks whose place is known:
-        all of them when their text offsets place them or they follow their
-        own text item, else the blocks marked as written before any text, and
+        all of them when their text offsets place them, else the first one that
+        follows its own text item, else the first one written before any text, and
         none when several carry no marks, since its text parts arrive joined
         and nothing then records whether Claude wrote text before them. Any other
         assistant message keeps only the newest one, including
@@ -2706,9 +2706,11 @@ class LiteLLMCompletionResponsesConfig:
         If the reasoning item is not followed by an assistant message (e.g. a
         stateless chain replays ``reasoning`` + ``user``), the standalone
         reasoning message is preserved so the reasoning is still passed back,
-        with the blocks written before any text, or the first block when none
-        is marked. After a plain text answer it keeps its blocks only when they
-        follow that text item, and after any other answer only the newest.
+        with the first block written before any text. After a plain text answer
+        it keeps its first block only when that one follows the text item, and
+        after any other answer only the newest. Only one block goes back at
+        each of these places, since the silent server tool steps Claude wrote
+        between two blocks are not recorded either.
         """
 
         def _role(msg: object) -> str:
@@ -2799,9 +2801,9 @@ class LiteLLMCompletionResponsesConfig:
             if text_split_at_thinking_blocks(_content(msg), blocks) is not None:
                 return blocks
             if follows_its_text and _written_after_text(blocks[0]):
-                return blocks
+                return blocks[:1]
             if any(map(_written_after_text, blocks)):
-                return _opening_blocks(blocks)
+                return _opening_blocks(blocks)[:1]
             return blocks if len(blocks) <= 1 else ()
 
         def _kept_blocks(
@@ -2823,12 +2825,10 @@ class LiteLLMCompletionResponsesConfig:
             previous: object | None,
         ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
             if previous is not None and _answers_in_plain_text(previous):
-                return blocks if blocks and _written_after_text(blocks[0]) else ()
+                return blocks[:1] if blocks and _written_after_text(blocks[0]) else ()
             if previous is not None and _role(previous) == "assistant":
                 return blocks[-1:]
-            if any(map(_written_after_text, blocks)):
-                return _opening_blocks(blocks)
-            return blocks[:1]
+            return _opening_blocks(blocks)[:1] if any(map(_written_after_text, blocks)) else blocks[:1]
 
         def _apply_pending(
             msg: object,
