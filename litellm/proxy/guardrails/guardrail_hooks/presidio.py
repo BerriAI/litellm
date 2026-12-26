@@ -688,16 +688,24 @@ def _moved_past_its_escape(
     return item | {"start": start + 1}
 
 
-def _strictly_inside_one_of(item: PresidioAnalyzeResponseItem, others: Sequence[PresidioAnalyzeResponseItem]) -> bool:
-    start: Final = item.get("start") or 0
-    end: Final = item.get("end") or 0
-    return any(
-        other.get("entity_type") == item.get("entity_type")
-        and (other.get("start") or 0) <= start
-        and end <= (other.get("end") or 0)
-        and _detection_span(other) != _detection_span(item)
-        for other in others
-    )
+def _detection_start(item: PresidioAnalyzeResponseItem) -> int:
+    return item.get("start") or 0
+
+
+def _detection_end(item: PresidioAnalyzeResponseItem) -> tuple[object, int]:
+    return (item.get("entity_type"), item.get("end") or 0)
+
+
+def _reaches_past_an_escape(item: PresidioAnalyzeResponseItem, sorted_escape_ends: Sequence[int]) -> bool:
+    index: Final = bisect_left(sorted_escape_ends, _detection_start(item))
+    return index < len(sorted_escape_ends) and sorted_escape_ends[index] < (item.get("end") or 0)
+
+
+def _strictly_inside_a_first(
+    item: PresidioAnalyzeResponseItem, first_starts_by_end: Mapping[tuple[object, int], int]
+) -> bool:
+    first_start: Final = first_starts_by_end.get(_detection_end(item))
+    return first_start is not None and first_start < _detection_start(item)
 
 
 def _detection_span(item: PresidioAnalyzeResponseItem) -> tuple[object, ...]:
@@ -968,11 +976,12 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         ``+``), the text is analyzed again with every whitespace escape as a
         space and a line break, so a detected name stops at one as it would at
         a real line break. Only the detections of that reading that start right
-        after such a run are added, after the first reading's and unless one of
-        the first reading's covers it, and a first-reading detection that starts
-        on the escape's last character starts after it instead. A lowercase
-        letter after the escape reads as the rest of a word, as in ``\\rho`` or
-        ``C:\\Users\\nancy``, so nothing starting there is added.
+        after such a run, or reach across it, are added, after the first
+        reading's and unless a first-reading one ending at the same place covers
+        it, and a first-reading detection that starts on the escape's last
+        character starts after it instead. A lowercase letter after the escape
+        reads as the rest of a word, as in ``\\rho`` or ``C:\\Users\\nancy``, so
+        nothing is added for it.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -1008,8 +1017,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             _WHITESPACE_ESCAPE.sub(_as_line_break, text), presidio_config, request_data
         )
         first: Final = tuple(_moved_past_its_escape(item, escape_ends) for item in found)
-        added: Final = (item for item in found_with_line_breaks if item.get("start") in escape_ends)
-        candidates: Final = (*first, *(item for item in added if not _strictly_inside_one_of(item, first)))
+        sorted_escape_ends: Final = tuple(sorted(escape_ends))
+        added: Final = (item for item in found_with_line_breaks if _reaches_past_an_escape(item, sorted_escape_ends))
+        first_starts_by_end: Final = MappingProxyType(
+            {_detection_end(item): _detection_start(item) for item in sorted(first, key=_detection_start, reverse=True)}
+        )
+        candidates: Final = (
+            *first,
+            *(item for item in added if not _strictly_inside_a_first(item, first_starts_by_end)),
+        )
         best_by_span: Final = MappingProxyType(
             {_detection_span(item): item for item in sorted(candidates, key=_detection_score)}
         )

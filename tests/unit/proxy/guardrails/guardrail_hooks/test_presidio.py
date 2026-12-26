@@ -4021,6 +4021,31 @@ async def test_a_value_several_detections_share_after_an_escape_is_masked_in_pla
 
 
 @pytest.mark.asyncio
+async def test_a_name_the_second_reading_finds_across_an_escape_is_masked():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r"Mary\s+John Smith"), PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text="Name: Mary\\nJohn Smith", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert masked == "Name: <PERSON>"
+
+
+@pytest.mark.asyncio
+async def test_many_values_after_escapes_are_merged_without_stalling_the_worker():
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        started: Final = time.monotonic()
+        found: Final = await guardrail.analyze_text(
+            text=f"\\n{_PHONE}" * 20_000, presidio_config=None, request_data={}
+        )
+        elapsed: Final = time.monotonic() - started
+
+    assert len(found) == 20_000
+    assert elapsed < 15
+
+
+@pytest.mark.asyncio
 async def test_detections_keep_the_first_readings_order_with_the_added_ones_after():
     scores: Final = MappingProxyType({"415": 0.9, "650": 0.5})
     async with TestServer(
