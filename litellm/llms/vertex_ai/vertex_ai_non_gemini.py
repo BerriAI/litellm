@@ -7,6 +7,7 @@ from typing import Any, Final, cast
 import httpx
 
 import litellm
+from litellm.exceptions import InternalServerError
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.common_utils import ModelResponseIterator
@@ -17,6 +18,7 @@ from litellm.llms.vertex_ai.credentials_source import (
     raise_vertex_credentials_failure,
 )
 from litellm.types.llms.vertex_ai import *
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 from litellm.utils import CustomStreamWrapper, ModelResponse, Usage
 
 
@@ -35,7 +37,11 @@ class TextStreamer:
     """
 
     def __init__(self, text: str):
-        self.text = text.split()  # let's assume words as a streaming unit
+        self.text: Final = (
+            (ModelResponseStream(choices=[StreamingChoices(delta=Delta(content=text), index=0, finish_reason="stop")]),)
+            if text
+            else ()
+        )
         self.index = 0
 
     def __iter__(self):
@@ -59,6 +65,33 @@ class TextStreamer:
             return result
         else:
             raise StopAsyncIteration  # once we run out of data to stream, we raise this error
+
+
+class _PredictionIsNotText(InternalServerError):
+    pass
+
+
+def _text_stream(prediction: object, model_name: str, mode: str) -> TextStreamer:
+    if not isinstance(prediction, str):
+        raise _PredictionIsNotText(
+            message=f"{model_name}: a stream in mode '{mode}' needs a text prediction, and Vertex AI returned "
+            f"{type(prediction).__name__}",
+            model=model_name,
+            llm_provider="vertex_ai",
+        )
+    return TextStreamer(prediction)
+
+
+def _prediction_text(prediction: object, model_name: str, mode: str) -> str:
+    type_name: Final = type(prediction).__name__
+    if isinstance(prediction, (Mapping, Sequence)) and not isinstance(prediction, str):
+        raise _PredictionIsNotText(
+            message=f"{model_name}: a prediction in mode '{mode}' cannot be a struct or a list, and Vertex AI "
+            f"returned {type_name}",
+            model=model_name,
+            llm_provider="vertex_ai",
+        )
+    return str(prediction)
 
 
 def _get_client_cache_key(model: str, vertex_project: str | None, vertex_location: object) -> str:
@@ -347,7 +380,7 @@ def completion(
             if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
                 completion_response = completion_response.split("\nOutput:\n", 1)[1]
             if stream is True:
-                response = TextStreamer(completion_response)
+                response = _text_stream(completion_response, f"vertex_ai/{model}", mode)
                 return response
         elif mode == "private":
             """
@@ -373,7 +406,7 @@ def completion(
             if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
                 completion_response = completion_response.split("\nOutput:\n", 1)[1]
             if stream is True:
-                response = TextStreamer(completion_response)
+                response = _text_stream(completion_response, f"vertex_ai/{model}", mode)
                 return response
 
         ## LOGGING
@@ -382,8 +415,8 @@ def completion(
         ## RESPONSE OBJECT
         if isinstance(completion_response, litellm.Message):
             model_response.choices[0].message = completion_response
-        elif len(str(completion_response)) > 0:
-            model_response.choices[0].message.content = str(completion_response)
+        elif text := _prediction_text(completion_response, f"vertex_ai/{model}", mode):
+            model_response.choices[0].message.content = text
         model_response.created = int(time.time())
         model_response.model = model
         ## CALCULATING USAGE
@@ -419,7 +452,7 @@ def completion(
             return ModelResponseIterator(model_response)
         return model_response
     except Exception as e:
-        if isinstance(e, VertexAIError):
+        if isinstance(e, (VertexAIError, _PredictionIsNotText)):
             raise e
         raise litellm.APIConnectionError(message=str(e), llm_provider="vertex_ai", model=model)
 
@@ -529,8 +562,8 @@ async def async_completion(
         ## RESPONSE OBJECT
         if isinstance(completion_response, litellm.Message):
             model_response.choices[0].message = completion_response
-        elif len(str(completion_response)) > 0:
-            model_response.choices[0].message.content = str(completion_response)
+        elif text := _prediction_text(completion_response, f"vertex_ai/{model}", mode):
+            model_response.choices[0].message.content = text
         model_response.created = int(time.time())
         model_response.model = model
         ## CALCULATING USAGE
@@ -562,6 +595,8 @@ async def async_completion(
             )
         setattr(model_response, "usage", usage)
         return model_response
+    except _PredictionIsNotText:
+        raise
     except Exception as e:
         raise VertexAIError(status_code=500, message=str(e))
 
@@ -651,7 +686,7 @@ async def async_streaming(
         if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
             completion_response = completion_response.split("\nOutput:\n", 1)[1]
         if stream:
-            response = TextStreamer(completion_response)
+            response = _text_stream(completion_response, f"vertex_ai/{model}", mode)
 
     elif mode == "private":
         if instances is None:
@@ -667,7 +702,7 @@ async def async_streaming(
         if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
             completion_response = completion_response.split("\nOutput:\n", 1)[1]
         if stream:
-            response = TextStreamer(completion_response)
+            response = _text_stream(completion_response, f"vertex_ai/{model}", mode)
 
     if response is None:
         raise ValueError("Unable to generate response")
