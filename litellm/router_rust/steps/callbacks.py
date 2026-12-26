@@ -261,7 +261,11 @@ class OptionalChecks:
             session_affinity_repin_on_failover=self.session_affinity_repin_on_failover,  # pyright: ignore[reportArgumentType]  # same
             session_pin_admits=self._session_pin_admits,
             registered_deployment_ids=self._registered_deployment_ids,
+            deployments_named=self._deployments_named,
         )
+
+    def _deployments_named(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        return self._hosted._core_deployments_named(model_name) or ()  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
 
     def _registered_deployment_ids(self, model_group: str, team_id: str | None) -> Sequence[str]:
         if team_id is None:
@@ -314,6 +318,7 @@ class OptionalChecks:
         existing.session_affinity_repin_on_failover = self.session_affinity_repin_on_failover  # pyright: ignore[reportAttributeAccessIssue]  # same
         existing.session_pin_admits = self._session_pin_admits
         existing.registered_deployment_ids = self._registered_deployment_ids
+        existing.deployments_named = self._deployments_named
         if self.model_group_affinity_config:
             existing.model_group_affinity_config = self.model_group_affinity_config
 
