@@ -63,7 +63,7 @@ def _spend_counter_store() -> SpendCounterStore:
     return FakeSpendCounters(redis=None).store()
 
 
-_STATE_CACHES: Final = ("hook_cache", "mcp_state_cache", "jwks_cache", "ui_settings_cache")
+_STATE_CACHES: Final = ("hook_cache", "mcp_state_cache", "jwks_cache", "jwks_refresh_cache", "ui_settings_cache")
 
 
 @dataclass(frozen=True, slots=True)

@@ -1602,25 +1602,32 @@ class RustAuthStep:
 
     @final
     class CachedDocument(RustAuthStep):
-        __match_args__: tuple[Literal["key"]] = ("key",)
-        def __new__(cls, key: str) -> RustAuthStep.CachedDocument: ...
+        __match_args__: tuple[Literal["key"], Literal["shared"]] = ("key", "shared")
+        def __new__(cls, key: str, shared: bool) -> RustAuthStep.CachedDocument: ...
         @property
         def key(self) -> str: ...
+        @property
+        def shared(self) -> bool: ...
 
     @final
     class CacheDocument(RustAuthStep):
-        __match_args__: tuple[Literal["key"], Literal["value"], Literal["ttl_seconds"]] = (
+        __match_args__: tuple[Literal["key"], Literal["value"], Literal["ttl_seconds"], Literal["replace_ttl"]] = (
             "key",
             "value",
             "ttl_seconds",
+            "replace_ttl",
         )
-        def __new__(cls, key: str, value: object, ttl_seconds: float) -> RustAuthStep.CacheDocument: ...
+        def __new__(
+            cls, key: str, value: object, ttl_seconds: float, replace_ttl: bool
+        ) -> RustAuthStep.CacheDocument: ...
         @property
         def key(self) -> str: ...
         @property
         def value(self) -> object: ...
         @property
         def ttl_seconds(self) -> float: ...
+        @property
+        def replace_ttl(self) -> bool: ...
 
     @final
     class CachedKeyMapping(RustAuthStep):

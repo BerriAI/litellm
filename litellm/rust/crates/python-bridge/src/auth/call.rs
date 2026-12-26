@@ -352,11 +352,13 @@ pub(crate) enum AuthStep {
     },
     CachedDocument {
         key: String,
+        shared: bool,
     },
     CacheDocument {
         key: String,
         value: Py<PyAny>,
         ttl_seconds: f64,
+        replace_ttl: bool,
     },
     CachedKeyMapping {
         claim_field: String,
@@ -1106,13 +1108,21 @@ impl AuthStep {
                 endpoint: endpoint.clone(),
                 token: token.expose().to_owned(),
             },
-            AuthHostCall::CachedDocument { key, .. } => Self::CachedDocument { key: key.clone() },
+            AuthHostCall::CachedDocument { key, shared, .. } => Self::CachedDocument {
+                key: key.clone(),
+                shared: *shared,
+            },
             AuthHostCall::CacheDocument {
-                key, value, ttl, ..
+                key,
+                value,
+                ttl,
+                replace_ttl,
+                ..
             } => Self::CacheDocument {
                 key: key.clone(),
                 value: to_py(py, &**value)?,
                 ttl_seconds: ttl.as_secs_f64(),
+                replace_ttl: *replace_ttl,
             },
             AuthHostCall::CachedKeyMapping { claim, .. } => Self::CachedKeyMapping {
                 claim_field: claim.field.clone(),

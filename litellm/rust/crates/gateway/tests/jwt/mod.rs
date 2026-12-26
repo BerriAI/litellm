@@ -78,8 +78,13 @@ pub async fn unreachable_jwks() -> String {
     format!("http://{}/jwks.json", listener.local_addr().unwrap())
 }
 
+/// The provider's public key as a JWK published under `kid`.
+pub fn public_jwk(kid: &str) -> Value {
+    json!({"kty": "OKP", "kid": kid, "crv": "Ed25519", "x": PUBLIC_X})
+}
+
 async fn jwks_with_status(status: StatusCode) -> Jwks {
-    let jwks = json!({"keys": [{"kty": "OKP", "kid": KID, "crv": "Ed25519", "x": PUBLIC_X}]});
+    let jwks = json!({"keys": [public_jwk(KID)]});
     let fetches = Arc::new(AtomicUsize::new(0));
     let counted = fetches.clone();
     let status = Arc::new(AtomicU16::new(status.as_u16()));

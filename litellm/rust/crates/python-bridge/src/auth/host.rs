@@ -238,12 +238,14 @@ pub(crate) enum AuthHostCall {
     },
     CachedDocument {
         key: String,
+        shared: bool,
         reply: Reply<Option<Value>>,
     },
     CacheDocument {
         key: String,
         value: Box<Value>,
         ttl: Duration,
+        replace_ttl: bool,
         reply: Reply<()>,
     },
     CachedKeyMapping {
@@ -384,6 +386,30 @@ impl PythonAuthHost {
             .yield_(host_call)
             .await
             .map_err(|_| Error::HostFailed)
+    }
+
+    async fn read_document(&self, key: &str, shared: bool) -> Result<Option<Value>, Error> {
+        let key = key.to_owned();
+        self.call_host(|reply| AuthHostCall::CachedDocument { key, shared, reply })
+            .await
+    }
+
+    async fn write_document(
+        &self,
+        key: &str,
+        value: &Value,
+        ttl: Duration,
+        replace_ttl: bool,
+    ) -> Result<(), Error> {
+        let (key, value) = (key.to_owned(), Box::new(value.clone()));
+        self.call_host(|reply| AuthHostCall::CacheDocument {
+            key,
+            value,
+            ttl,
+            replace_ttl,
+            reply,
+        })
+        .await
     }
 }
 
@@ -583,20 +609,19 @@ impl AuthHost for PythonAuthHost {
         .await
     }
     async fn cached_document(&self, key: &str) -> Result<Option<Value>, Error> {
-        let key = key.to_owned();
-        self.call_host(|reply| AuthHostCall::CachedDocument { key, reply })
-            .await
+        self.read_document(key, false).await
+    }
+    async fn shared_document(&self, key: &str) -> Result<Option<Value>, Error> {
+        self.read_document(key, true).await
     }
     async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
-        let (key, value) = (key.to_owned(), Box::new(value.clone()));
-        self.call_host(|reply| AuthHostCall::CacheDocument {
-            key,
-            value,
-            ttl,
-            reply,
-        })
-        .await
+        self.write_document(key, value, ttl, false).await
     }
+    async fn replace_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
+        self.write_document(key, value, ttl, true).await
+    }
+    /// Python only drops a call mid-step when its task is cancelled, which a client hanging up does not do.
+    fn cache_document_detached(&self, _: &str, _: &Value, _: Duration) {}
     async fn cached_key_mapping(&self, claim: MappedClaim<'_>) -> Result<Option<Value>, Error> {
         let claim = OwnedClaim::from(claim);
         self.call_host(|reply| AuthHostCall::CachedKeyMapping { claim, reply })

@@ -7,7 +7,10 @@ use super::{
     Claims, JwtSettings,
     verify::{self, is_internal_claim, ttl, with_issuer_claim_mappings},
 };
-use crate::{AuthHost, Error, Token, VerifyDenial, identity::jwt::claims::InternalClaim};
+use crate::{
+    AuthHost, Error, Token, USERINFO_DOCUMENT_PREFIX, VerifyDenial,
+    identity::jwt::claims::InternalClaim,
+};
 
 /// `get_oidc_userinfo`
 pub async fn oidc_userinfo(
@@ -23,7 +26,7 @@ pub async fn oidc_userinfo(
     else {
         return Err(VerifyDenial::UserinfoNotConfigured.into());
     };
-    let cache_key = format!("oidc_userinfo_{}", token.hash());
+    let cache_key = format!("{USERINFO_DOCUMENT_PREFIX}{}", token.hash());
     if let Some(cached) = host.cached_document(&cache_key).await? {
         return Ok(cached);
     }

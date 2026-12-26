@@ -3249,6 +3249,7 @@ hook_cache: Final = HookCache(
 )
 mcp_state_cache: Final = StateCache(default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value)
 jwks_cache: Final = StateCache(default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value)
+jwks_refresh_cache: Final = StateCache(default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value)
 ui_settings_cache: Final = StateCache(default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value)
 sso_flow_cache: Final = StateCache(default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value)
 budget_windows_absent_cache: Final = DualCache(
@@ -5338,7 +5339,7 @@ def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: 
     )
     if enable_redis_auth_cache is True:
         user_api_key_cache.attach_redis_cache(redis_cache)
-        for shared_cache in (hook_cache, mcp_state_cache, jwks_cache, ui_settings_cache):
+        for shared_cache in (hook_cache, mcp_state_cache, jwks_cache, jwks_refresh_cache, ui_settings_cache):
             shared_cache.attach_redis_cache(redis_cache, default_redis_ttl=litellm.default_redis_ttl)
         verbose_proxy_logger.info(
             "enable_redis_auth_cache=True: attached Redis to "
