@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 
 import litellm
 from litellm.llms.base_llm.files.transformation import BaseFileUploadStream
+from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.llms.vertex_ai.files.transformation import (
     _BIGQUERY_MAX_NESTED_LEVELS,
     VertexAIFilesConfig,
@@ -3432,7 +3433,7 @@ def test_a_json_schema_row_one_level_deeper_than_bigquery_takes_answers_400_nami
         r"request\.generation_config\.response_json_schema\.properties\.grid\.items\.items",
         str(exc_info.value),
     )
-    assert "line 1" not in str(exc_info.value)
+    assert not re.search(r"^Batch input file line 1 ", exc_info.value.message, re.MULTILINE)
     assert exc_info.value.status_code == 400
 
 
@@ -3528,7 +3529,8 @@ def test_json_schema_keys_differing_only_in_case_across_rows_answer_400(config: 
     ]
 
     with pytest.raises(
-        VertexAIError, match=r"^Batch input file line 3 .*keys \['Name'\].*line 2 spelled the same columns \['name'\]"
+        VertexAIError,
+        match=r"(?m)^Batch input file line 3 .*keys \['Name'\].*line 2 spelled the same columns \['name'\]",
     ) as exc_info:
         _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
     assert exc_info.value.status_code == 400
@@ -3562,8 +3564,8 @@ def test_rows_spelling_a_column_one_way_or_putting_a_case_variant_elsewhere_reac
 ) -> None:
     schemas: Final = (
         _string_properties_schema("name"),
-        _string_properties_schema("name", "city"),
-        {"type": "object", "properties": {"home": _string_properties_schema("Name")}},
+        _string_properties_schema("name"),
+        {**_string_properties_schema("name"), "anyOf": [_string_properties_schema("Name")]},
     )
 
     rows: Final = _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema) for schema in schemas])
@@ -4187,6 +4189,15 @@ def test_drop_params_keeps_json_schema_literals_whole_while_dropping_annotations
     }
 
 
+_CITY_SCHEMA: Final = MappingProxyType(
+    {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "population": {"type": "integer"}},
+        "required": ["city", "population"],
+    }
+)
+
+
 _OPTIONAL_TAGS: Final = MappingProxyType(
     {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "title": "Tags"}
 )
@@ -4196,6 +4207,334 @@ _OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
         "title": "Tags",
     }
 )
+
+
+def _object_schema(properties: Mapping[str, object], **keywords: object) -> Mapping[str, object]:
+    return {"type": "object", "properties": dict(properties), **keywords}
+
+
+def _tags_schema(item_property: str) -> Mapping[str, object]:
+    return _object_schema(
+        {"tags": {"type": "array", "items": _object_schema({item_property: {"type": "string"}})}}
+    )
+
+
+def _x_any_of_schema(*first_option_keywords: tuple[str, object]) -> Mapping[str, object]:
+    return _object_schema({"x": {"anyOf": [{"type": "string", **dict(first_option_keywords)}, {"type": "integer"}]}})
+
+
+def _batch_entry(schema: Mapping[str, object] | None) -> Mapping[str, object]:
+    return dict(_chat_entry("gemini-2.5-flash", {})) if schema is None else _schema_entry(schema)
+
+
+@pytest.mark.parametrize(
+    ("schemas", "clash"),
+    [
+        ((_ANSWER_SCHEMA, _CITY_SCHEMA), (2, 1, "properties.city", 1)),
+        (
+            (_object_schema({"answer": {"type": "string"}, "country": {"type": "string"}}), _ANSWER_SCHEMA),
+            (2, 1, "properties.country", 2),
+        ),
+        (
+            (_ANSWER_SCHEMA, _object_schema({"answer": {"type": "string", "description": "a city"}})),
+            (2, 1, "properties.answer.description", 1),
+        ),
+        ((_object_schema({"answer": {"type": "string"}}, description="d"), _ANSWER_SCHEMA), (2, 1, "description", 2)),
+        (
+            (_object_schema({"n": {"type": "integer"}}), _object_schema({"n": {"type": "integer", "minimum": 0}})),
+            (2, 1, "properties.n.minimum", 1),
+        ),
+        ((_tags_schema("a"), _tags_schema("b")), (2, 1, "properties.tags.items.properties.b", 1)),
+        ((_x_any_of_schema(), _x_any_of_schema(("maxLength", 5))), (2, 1, "properties.x.anyOf[].maxLength", 1)),
+        ((_ANSWER_SCHEMA, None, _ANSWER_SCHEMA, _CITY_SCHEMA), (4, 1, "properties.city", 1)),
+        ((_ANSWER_SCHEMA, {**_ANSWER_SCHEMA, "additionalProperties": False}), (2, 1, "additionalProperties", 1)),
+        (
+            (_ANSWER_SCHEMA, _object_schema({"answer": {"type": "string", "readOnly": True}})),
+            (2, 1, "properties.answer.readOnly", 1),
+        ),
+        (
+            (_object_schema({"answer": {"type": "string", "nullable": True}}), _ANSWER_SCHEMA),
+            (2, 1, "properties.answer.nullable", 2),
+        ),
+        (
+            (
+                _object_schema({"tags": {"type": "array", "items": {"type": "string"}}}),
+                _object_schema({"tags": {"type": "array", "items": {"type": "string"}, "minContains": 1}}),
+            ),
+            (2, 1, "properties.tags.minContains", 1),
+        ),
+    ],
+    ids=[
+        "different_properties",
+        "later_row_lacks_a_property",
+        "property_description_on_one_row",
+        "top_level_description_on_one_row",
+        "minimum_on_one_row",
+        "different_array_item_properties",
+        "any_of_option_keyword_on_one_row",
+        "clash_after_plain_and_repeated_rows",
+        "additional_properties_on_one_row",
+        "read_only_on_one_row",
+        "nullable_on_the_first_row_only",
+        "min_contains_on_one_row",
+    ],
+)
+def test_json_schemas_the_batch_merge_breaks_answer_400_naming_both_lines(
+    config: VertexAIFilesConfig,
+    schemas: Sequence[Mapping[str, object] | None],
+    clash: tuple[int, int, str, int],
+) -> None:
+    """Vertex loads a batch file into one BigQuery table, so each row's schema gains a null for every key another
+    row's schema sets, and Vertex then fails every row with 'Invalid response_json_schema'"""
+    line, earlier_line, path, nulled_line = clash
+    nulled: Final = "this line's json_schema" if nulled_line == line else "that json_schema"
+
+    with pytest.raises(
+        VertexAIError,
+        match=rf"^Batch input file line {line} could not be converted to a Vertex AI request: .* json_schema on line "
+        rf"{earlier_line}, .* set {re.escape(path)} to null in {nulled},",
+    ) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_batch_entry(schema) for schema in schemas])
+    assert exc_info.value.status_code == 400
+
+
+def test_a_responses_row_json_schema_the_batch_merge_breaks_answers_400(config: VertexAIFilesConfig) -> None:
+    responses_entry: Final = _responses_entry(
+        {
+            "model": "gemini-2.5-flash",
+            "input": "hi",
+            "text": {"format": {"type": "json_schema", "name": "city", "schema": dict(_CITY_SCHEMA)}},
+        }
+    )
+
+    with pytest.raises(VertexAIError, match=r"line 2 .* line 1, .* set properties\.city to null") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_ANSWER_SCHEMA), responses_entry])
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("schemas", "path", "kinds"),
+    [
+        (
+            (_object_schema({"notes": {"type": "string"}}), _object_schema({"notes": {"type": ["string", "null"]}})),
+            "properties.notes.type",
+            ("a single value", "a list"),
+        ),
+        (
+            (
+                {**_ANSWER_SCHEMA, "additionalProperties": False},
+                {**_ANSWER_SCHEMA, "additionalProperties": {"type": "string"}},
+            ),
+            "additionalProperties",
+            ("a single value", "an object"),
+        ),
+        (
+            (
+                _object_schema({"tags": {"type": "array", "items": {"type": "string"}}}),
+                _object_schema({"tags": {"type": "array", "items": True}}),
+            ),
+            "properties.tags.items",
+            ("an object", "a single value"),
+        ),
+        (
+            (
+                _object_schema({"answer": {"type": "object", "default": {"city": "Paris"}}}),
+                _object_schema({"answer": {"type": "object", "default": {"city": {"name": "Paris"}}}}),
+            ),
+            "properties.answer.default.city",
+            ("a single value", "an object"),
+        ),
+        (
+            (
+                _object_schema({"answer": {"type": "string", "examples": ["Paris"]}}),
+                _object_schema({"answer": {"type": "string", "examples": [{"name": "Paris"}]}}),
+            ),
+            "properties.answer.examples[]",
+            ("a single value", "an object"),
+        ),
+        (
+            (
+                _object_schema({"answer": {"type": "string", "not": {"enum": ["x"]}}}),
+                _object_schema({"answer": {"type": "string", "not": {"enum": [{"name": "x"}]}}}),
+            ),
+            "properties.answer.not.enum[]",
+            ("a single value", "an object"),
+        ),
+    ],
+    ids=[
+        "type_list_beside_type_name",
+        "schema_beside_boolean_additional_properties",
+        "boolean_beside_schema_items",
+        "object_beside_text_inside_a_default",
+        "object_beside_text_in_an_examples_list",
+        "object_beside_text_under_not",
+    ],
+)
+def test_json_schemas_giving_one_key_different_kinds_of_value_answer_400(
+    config: VertexAIFilesConfig, schemas: Sequence[Mapping[str, object]], path: str, kinds: tuple[str, str]
+) -> None:
+    """BigQuery cannot load one column as a list or object on one row and a single value on another, so Vertex
+    failed the whole batch at import with 'Repeated field must be imported as a JSON array' or 'Flat value specified
+    for record field'"""
+    earlier_kind, kind = kinds
+
+    with pytest.raises(
+        VertexAIError,
+        match=rf"^Batch input file line 2 .* json_schema on line 1, .* where {re.escape(path)} is {earlier_kind} on "
+        rf"that line and {kind} on this one, and BigQuery then fails the whole batch",
+    ) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema) for schema in schemas])
+    assert exc_info.value.status_code == 400
+
+
+def test_a_null_value_never_hides_a_later_kind_clash_at_the_same_key(config: VertexAIFilesConfig) -> None:
+    defaults: Final = (None, {"city": "Paris"}, "Paris")
+    entries: Final = [
+        _schema_entry(_object_schema({"answer": {"type": "string", "default": default}})) for default in defaults
+    ]
+
+    with pytest.raises(
+        VertexAIError,
+        match=r"^Batch input file line 3 .* json_schema on line 2, .* where properties\.answer\.default is an object "
+        r"on that line and a single value on this one",
+    ):
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+
+def test_a_line_refused_for_another_reason_still_has_its_json_schema_clash_listed(config: VertexAIFilesConfig) -> None:
+    entries: Final = [_schema_entry(_string_properties_schema("a.b")), _schema_entry(_ANSWER_SCHEMA)]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+    first, second = exc_info.value.message.splitlines()[:2]
+    assert first.startswith("Batch input file line 1 could not be converted to a Vertex AI request: keys ['a.b']")
+    assert second.startswith(
+        "Batch input file line 2 could not be converted to a Vertex AI request: its json_schema cannot share a "
+        "Vertex AI batch with the json_schema on line 1,"
+    )
+
+
+def test_every_line_whose_json_schema_the_batch_merge_breaks_is_listed_in_one_400(
+    config: VertexAIFilesConfig,
+) -> None:
+    entries: Final = [_schema_entry(schema) for schema in (_ANSWER_SCHEMA, _CITY_SCHEMA, _ANSWER_SCHEMA, _CITY_SCHEMA)]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.message.startswith(
+        "Batch input file lines 2, 4 could not be converted to a Vertex AI request: its json_schema cannot share a "
+        "Vertex AI batch with the json_schema on line 1,"
+    )
+    assert "\n" not in exc_info.value.message
+
+
+def test_google_maps_rows_whose_json_schemas_the_batch_merge_breaks_answer_400(config: VertexAIFilesConfig) -> None:
+    entries: Final = [_schema_entry(schema, tools=list(_GOOGLE_MAPS_TOOLS)) for schema in (_ANSWER_SCHEMA, _CITY_SCHEMA)]
+
+    with pytest.raises(VertexAIError, match=r"line 2 .* line 1, .* set properties\.city to null") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    assert exc_info.value.status_code == 400
+
+
+def _google_maps_json_object_entry() -> Mapping[str, object]:
+    return dict(
+        _chat_entry(
+            "gemini-2.5-flash", {"response_format": {"type": "json_object"}, "tools": list(_GOOGLE_MAPS_TOOLS)}
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("schema_first", "message_start"),
+    [
+        (True, "Batch input file line 2 could not be converted to a Vertex AI request: it asks for JSON with no"),
+        (False, "Batch input file line 2 could not be converted to a Vertex AI request: its json_schema cannot share"),
+    ],
+    ids=["schema_row_first", "json_object_row_first"],
+)
+def test_a_google_maps_json_object_row_beside_a_google_maps_json_schema_row_answers_400(
+    config: VertexAIFilesConfig, schema_first: bool, message_start: str
+) -> None:
+    """A Maps row asking for JSON with no schema shares the responseFormat column with a Maps schema row, so its
+    schema loads as null and Vertex failed it with 'schema at top-level must be a boolean or an object'"""
+    schema_entry: Final = _schema_entry(_ANSWER_SCHEMA, tools=list(_GOOGLE_MAPS_TOOLS))
+    json_object_entry: Final = _google_maps_json_object_entry()
+    entries: Final = [schema_entry, json_object_entry] if schema_first else [json_object_entry, schema_entry]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.message.startswith(message_start)
+    assert "line 1" in exc_info.value.message
+
+
+def test_google_maps_json_object_rows_without_any_json_schema_row_upload(config: VertexAIFilesConfig) -> None:
+    rows: Final = _uploaded_rows(
+        config, _GEMINI_DEPLOYMENT, [_google_maps_json_object_entry(), _google_maps_json_object_entry()]
+    )
+
+    assert len(rows) == 2
+
+
+def test_a_google_maps_row_json_schema_never_merges_with_a_plain_row_json_schema(config: VertexAIFilesConfig) -> None:
+    entries: Final = [_schema_entry(_ANSWER_SCHEMA), _schema_entry(_CITY_SCHEMA, tools=list(_GOOGLE_MAPS_TOOLS))]
+
+    rows: Final = _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+    assert _request_of(rows[0])["generation_config"]["response_json_schema"] == dict(_ANSWER_SCHEMA)
+    assert _request_of(rows[1])["generationConfig"]["responseFormat"]["text"]["schema"] == dict(_CITY_SCHEMA)
+
+
+@pytest.mark.parametrize(
+    "schemas",
+    [
+        (_ANSWER_SCHEMA, _ANSWER_SCHEMA, None, _ANSWER_SCHEMA),
+        (
+            _object_schema({"x": {"type": "string", "enum": ["a", "b"]}}),
+            _object_schema({"x": {"type": "string", "enum": ["c"]}}),
+        ),
+        (_object_schema({"x": {"type": "string", "enum": ["a"]}}), _object_schema({"x": {"type": "string"}})),
+        (_ANSWER_SCHEMA, _object_schema({"answer": {"type": "string"}})),
+        (
+            _object_schema({"answer": {"type": "string", "description": "a city"}}),
+            _object_schema({"answer": {"type": "string", "description": "a country"}}),
+        ),
+        (
+            _object_schema({"x": {"type": "string"}}),
+            _object_schema({"x": {"type": "string", "anyOf": [{"type": "string"}]}}),
+        ),
+        (
+            _object_schema({"x": {"type": ["string", "null"]}}),
+            _object_schema({"x": {"anyOf": [{"type": "string"}, {"type": "null"}]}}),
+        ),
+    ],
+    ids=[
+        "identical_schemas_and_a_plain_row",
+        "different_enum_values",
+        "enum_on_one_row",
+        "required_on_one_row",
+        "different_descriptions",
+        "any_of_on_one_row",
+        "type_list_beside_any_of",
+    ],
+)
+def test_json_schemas_the_batch_merge_keeps_valid_upload_unchanged(
+    config: VertexAIFilesConfig, schemas: Sequence[Mapping[str, object] | None]
+) -> None:
+    rows: Final = TypeAdapter(list[dict[str, object]]).validate_python(
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_batch_entry(schema) for schema in schemas])
+    )
+    schema_configs: Final = [
+        TypeAdapter(dict[str, object]).validate_python(_request_of(row).get("generation_config", {})) for row in rows
+    ]
+
+    assert [schema_config.get("response_json_schema") for schema_config in schema_configs] == [
+        None if schema is None else dict(schema) for schema in schemas
+    ]
 
 
 @pytest.mark.parametrize(
@@ -4491,12 +4830,8 @@ def test_a_file_with_a_json_schema_union_bigquery_cannot_merge_still_uploads_eve
     config: VertexAIFilesConfig,
 ) -> None:
     unmergeable: Final = {"type": "object", "properties": {"pet": dict(_UNMERGEABLE_PET)}}
-    optional_tags: Final = {"type": "object", "properties": {"tags": dict(_OPTIONAL_TAGS)}}
-    entries: Final = (
-        dict(_chat_entry("gemini-2.5-flash", {})),
-        _schema_entry(unmergeable),
-        _schema_entry(optional_tags),
-    )
+    plain_entry: Final = dict(_chat_entry("gemini-2.5-flash", {}))
+    entries: Final = (plain_entry, _schema_entry(unmergeable), plain_entry)
 
     rows: Final = TypeAdapter(tuple[dict[str, object], ...]).validate_python(
         _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
@@ -4507,7 +4842,7 @@ def test_a_file_with_a_json_schema_union_bigquery_cannot_merge_still_uploads_eve
         .validate_python(_request_of(row).get("generation_config", {}))
         .get("response_json_schema")
         for row in rows
-    ] == [None, unmergeable, {"type": "object", "properties": {"tags": _OPTIONAL_TAGS_ALIGNED}}]
+    ] == [None, unmergeable, None]
 
 
 def test_a_json_schema_union_that_grows_past_the_inlining_budget_once_aligned_goes_as_is(

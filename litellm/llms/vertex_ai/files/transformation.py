@@ -123,6 +123,7 @@ from litellm.utils import get_non_default_completion_params, get_optional_params
 
 from ..common_utils import VertexAIError
 from ..vertex_llm_base import VertexBase
+from .batch_json_schema_merge import BatchJsonSchemaMerge
 
 _GCP_LABEL_VALUE_MAX_LEN: Final = 63
 _CUSTOM_ID_RAW_LABEL_PREFIX: Final = "b32_"
@@ -1180,15 +1181,32 @@ class _RowJsonSchema:
 
 
 @dataclass(frozen=True, slots=True)
+class _UploadedJsonSchema:
+    schema: Mapping[str, object]
+    column_path: _ColumnPath
+    source_json: str
+
+
+@dataclass(frozen=True, slots=True)
+class _SchemalessJsonOutput:
+    column_path: _ColumnPath
+
+
+_JsonOutput: TypeAlias = _UploadedJsonSchema | _SchemalessJsonOutput | None
+
+
+@dataclass(frozen=True, slots=True)
 class _VertexBatchLine:
     rows: tuple[Mapping[str, object], ...]
     columns: tuple[_Columns, ...] = ()
+    json_schema: _JsonOutput = None
 
 
 @dataclass(frozen=True, slots=True)
 class _UnloadableVertexBatchLine:
     problem: str
     columns: tuple[_Columns, ...]
+    json_schema: _JsonOutput = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1382,6 +1400,19 @@ def _with_json_schema_config_in_its_own_column(
     }
 
 
+def _uploaded_json_output(
+    vertex_request_body: Mapping[str, object],
+    json_schema: _RowJsonSchema | None,
+    schema_json: str,
+    loadable: _LoadableJsonSchema,
+) -> _JsonOutput:
+    if json_schema is not None:
+        return _UploadedJsonSchema(loadable.schema, json_schema.column_path, schema_json)
+    generation_config: Final = as_str_mapping(vertex_request_body.get("generationConfig"))
+    text: Final = None if generation_config is None else _response_format_text(generation_config)
+    return None if text is None else _SchemalessJsonOutput(_RESPONSE_FORMAT_SCHEMA_COLUMN_PATH)
+
+
 def _bigquery_loadable_gemini_line(
     vertex_request_body: Mapping[str, object],
     drop_params: bool,
@@ -1400,10 +1431,11 @@ def _bigquery_loadable_gemini_line(
     too, counting `request` as the first level and a json_schema with its `$defs` inlined, so it answers 400 as well.
     """
     json_schema: Final = _response_json_schema(vertex_request_body)
+    schema_json: Final = "" if json_schema is None else json.dumps(json_schema.schema)
     loadable: Final = (
         _NO_JSON_SCHEMA
         if json_schema is None
-        else loadable_json_schema(json.dumps(json_schema.schema), drop_params, json_schema.column_path)
+        else loadable_json_schema(schema_json, drop_params, json_schema.column_path)
     )
     without_json_schema: Final = _with_json_schema(
         vertex_request_body, None if json_schema is None else _EMPTY_JSON_SCHEMA
@@ -1415,10 +1447,11 @@ def _bigquery_loadable_gemini_line(
         _bigquery_nesting_message(columns, loadable),
     )
     message: Final = ". ".join(part for part in messages if part)
+    uploaded_json_schema: Final = _uploaded_json_output(vertex_request_body, json_schema, schema_json, loadable)
     if message:
-        return _UnloadableVertexBatchLine(problem=message, columns=columns)
+        return _UnloadableVertexBatchLine(problem=message, columns=columns, json_schema=uploaded_json_schema)
     request: Final = _with_json_schema(vertex_request_body, None if json_schema is None else loadable.schema)
-    return _VertexBatchLine(rows=({"request": request},), columns=columns)
+    return _VertexBatchLine(rows=({"request": request},), columns=columns, json_schema=uploaded_json_schema)
 
 
 def _openai_batch_jsonl_entry_to_vertex_line(
@@ -1629,6 +1662,7 @@ class _RefusedBatchLine:
     lineno: int
     problem: str
     columns: tuple[_Columns, ...] = ()
+    json_schema: _JsonOutput = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1744,6 +1778,24 @@ class _BatchColumnSpellings:
         return clashes
 
 
+@dataclass(frozen=True, slots=True)
+class _AcrossBatchLines:
+    spellings: _BatchColumnSpellings
+    json_schemas: BatchJsonSchemaMerge
+
+
+def _json_output_clash(json_schemas: BatchJsonSchemaMerge, json_output: _JsonOutput, lineno: int) -> str | None:
+    match json_output:
+        case None:
+            return None
+        case _UploadedJsonSchema(schema=schema, column_path=column_path, source_json=source_json):
+            return json_schemas.clash_problem(column_path, schema, source_json, lineno)
+        case _SchemalessJsonOutput(column_path=column_path):
+            return json_schemas.schemaless_problem(column_path, lineno)
+        case _:
+            assert_never(json_output)
+
+
 def _case_clash_order(clash: _CaseClash) -> tuple[str, str, str]:
     return (clash.key.casefold(), clash.key, clash.first.key)
 
@@ -1762,15 +1814,17 @@ def _cross_line_case_clash_problem(clashes: frozenset[_CaseClash]) -> str:
     )
 
 
-def _with_cross_line_case_clashes(
-    line: _VertexBatchLine | _RefusedBatchLine, lineno: int, clashes: frozenset[_CaseClash]
-) -> _RefusedBatchLine:
-    clash: Final = _cross_line_case_clash_problem(clashes)
+def _with_cross_line_problems(
+    line: _VertexBatchLine | _RefusedBatchLine, lineno: int, problems: tuple[str, ...]
+) -> _VertexBatchLine | _RefusedBatchLine:
+    if not problems:
+        return line
+    added: Final = ". ".join(problems)
     match line:
         case _VertexBatchLine():
-            return _RefusedBatchLine(lineno, clash)
+            return _RefusedBatchLine(lineno, added)
         case _RefusedBatchLine(problem=problem):
-            return _RefusedBatchLine(lineno, f"{problem}. {clash}")
+            return _RefusedBatchLine(lineno, f"{problem}. {added}")
         case _:
             assert_never(line)
 
@@ -1817,8 +1871,8 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
         match line:
             case _VertexBatchLine():
                 return line
-            case _UnloadableVertexBatchLine(problem=problem, columns=columns):
-                return _RefusedBatchLine(lineno, problem, columns)
+            case _UnloadableVertexBatchLine(problem=problem, columns=columns, json_schema=json_schema):
+                return _RefusedBatchLine(lineno, problem, columns, json_schema)
             case _UnconvertedMediaBatchLine():
                 return _StoppedBatchCheck(
                     f"Batch input file line {lineno} and the lines after it were not checked, "
@@ -1828,19 +1882,24 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
                 assert_never(line)
 
     def _checked_vertex_batch_line(
-        self, spellings: _BatchColumnSpellings, lineno: int, entry: Mapping[str, object], fetch_media: bool
+        self, across_lines: _AcrossBatchLines, lineno: int, entry: Mapping[str, object], fetch_media: bool
     ) -> _VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck:
         line: Final = self._vertex_batch_line(lineno, entry, fetch_media)
         if isinstance(line, _StoppedBatchCheck):
             return line
-        clashes: Final = spellings.clashes(line.columns, lineno)
-        return _with_cross_line_case_clashes(line, lineno, clashes) if clashes else line
+        case_clashes: Final = across_lines.spellings.clashes(line.columns, lineno)
+        merge_clash: Final = _json_output_clash(across_lines.json_schemas, line.json_schema, lineno)
+        problems: Final = (
+            *((_cross_line_case_clash_problem(case_clashes),) if case_clashes else ()),
+            *((merge_clash,) if merge_clash is not None else ()),
+        )
+        return _with_cross_line_problems(line, lineno, problems)
 
     def _iter_lines_after_a_refused_line(
-        self, spellings: _BatchColumnSpellings, entries: Iterator[tuple[int, Mapping[str, object]]]
+        self, across_lines: _AcrossBatchLines, entries: Iterator[tuple[int, Mapping[str, object]]]
     ) -> Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck]:
         checked: Final = (
-            self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=False) for lineno, entry in entries
+            self._checked_vertex_batch_line(across_lines, lineno, entry, fetch_media=False) for lineno, entry in entries
         )
         for line in checked:
             yield line
@@ -1848,15 +1907,17 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
                 return
 
     def _iter_vertex_batch_lines(self) -> Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck]:
-        spellings: Final = _BatchColumnSpellings()
+        across_lines: Final = _AcrossBatchLines(
+            spellings=_BatchColumnSpellings(), json_schemas=BatchJsonSchemaMerge(_MAX_TRACKED_BATCH_COLUMNS)
+        )
         entries: Final = _iter_openai_jsonl_entries(self._openai_file_content)
         checked: Final = (
-            self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=True) for lineno, entry in entries
+            self._checked_vertex_batch_line(across_lines, lineno, entry, fetch_media=True) for lineno, entry in entries
         )
         for line in checked:
             yield line
             if isinstance(line, _RefusedBatchLine):
-                yield from self._iter_lines_after_a_refused_line(spellings, entries)
+                yield from self._iter_lines_after_a_refused_line(across_lines, entries)
                 return
 
     def _iter_vertex_rows(self) -> Iterator[Mapping[str, object]]:

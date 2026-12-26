@@ -46,9 +46,9 @@ _NEUTRAL_FILLERS: Final = MappingProxyType({"title": "", "description": "", "rea
 _NO_OP_VALUES: Final = MappingProxyType(
     {"format": "", "pattern": "", "minLength": 0, "minItems": 0, "uniqueItems": False}
 )
-_KEYWORDS_VERTEX_REFUSES_AS_NULL: Final = frozenset({"type", *_NEUTRAL_FILLERS, *_TYPES_EACH_KEYWORD_APPLIES_TO})
-_SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "additionalProperties"})
-_SUBSCHEMA_LIST_KEYWORDS: Final = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
+KEYWORDS_VERTEX_REFUSES_AS_NULL: Final = frozenset({"type", *_NEUTRAL_FILLERS, *_TYPES_EACH_KEYWORD_APPLIES_TO})
+SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "additionalProperties"})
+SUBSCHEMA_LIST_KEYWORDS: Final = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
 _MISSING: Final = object()
 _CACHED_SCHEMA_MAX_CHARS: Final = 65_536
 
@@ -137,7 +137,7 @@ def _filler_skeleton(value: object, names_properties: bool) -> object:
     return {
         key: _keyword_filler(key, child)
         for key, child in entries.items()
-        if key in _KEYWORDS_VERTEX_REFUSES_AS_NULL and _json_kind(child) in ("object", "scalar")
+        if key in KEYWORDS_VERTEX_REFUSES_AS_NULL and _json_kind(child) in ("object", "scalar")
     }
 
 
@@ -168,7 +168,7 @@ def _holds_schema_lists(value: object, levels: int) -> bool:
     entries: Final = as_str_mapping(value)
     if entries is not None:
         return any(
-            key in _SUBSCHEMA_LIST_KEYWORDS or _holds_schema_lists(child, levels - 1) for key, child in entries.items()
+            key in SUBSCHEMA_LIST_KEYWORDS or _holds_schema_lists(child, levels - 1) for key, child in entries.items()
         )
     elements: Final = as_object_list(value)
     return elements is not None and any(_holds_schema_lists(child, levels - 1) for child in elements)
@@ -191,7 +191,7 @@ def _filler(group: _Entries, key: str, value: object) -> object:
         return _MISSING
     if group.names_properties:
         return _filler_skeleton(value, names_properties=False)
-    if key not in _KEYWORDS_VERTEX_REFUSES_AS_NULL:
+    if key not in KEYWORDS_VERTEX_REFUSES_AS_NULL:
         return _MISSING
     return _keyword_filler(key, value)
 
@@ -217,11 +217,11 @@ def _aligned_values(
 ) -> tuple[object, ...] | UnloadableJsonSchema:
     if group.names_properties:
         return _aligned_schemas(present, (*group.path, "properties", key), group.budget)
-    if key in _SUBSCHEMA_KEYWORDS:
+    if key in SUBSCHEMA_KEYWORDS:
         return _aligned_schemas(present, (*group.path, key), group.budget)
     if key == "properties":
         return _aligned_entries(present, owners, group.path, names_properties=True, budget=group.budget)
-    if key in _SUBSCHEMA_LIST_KEYWORDS:
+    if key in SUBSCHEMA_LIST_KEYWORDS:
         return _aligned_schema_lists(present, (*group.path, key), group.budget)
     return present
 
