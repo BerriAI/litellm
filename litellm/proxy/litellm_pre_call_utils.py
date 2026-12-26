@@ -2421,6 +2421,32 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
+_PASS_THROUGH_KEY_HEADER: Final = "litellm_user_api_key"
+
+
+def _pass_through_endpoint_key_header(endpoint: object) -> str | None:
+    headers: Final = as_str_mapping((as_str_mapping(endpoint) or {}).get("headers")) or {}
+    configured: Final = headers.get(_PASS_THROUGH_KEY_HEADER)
+    return configured.lower() if isinstance(configured, str) else None
+
+
+def caller_key_header_names() -> frozenset[str]:
+    """Header names, beyond the standard credential headers, that ``user_api_key_auth`` reads the caller's key from."""
+    from litellm.proxy import proxy_server
+
+    settings: Final = as_str_mapping(attribute_or_none(proxy_server, "general_settings")) or {}
+    endpoint_headers: Final = map(
+        _pass_through_endpoint_key_header, as_object_list(settings.get("pass_through_endpoints")) or ()
+    )
+    configured: Final = (configured_proxy_key_header(), *endpoint_headers)
+    return frozenset((_PASS_THROUGH_KEY_HEADER, *(name for name in configured if name is not None)))
+
+
+def _is_caller_key_header(header: str, key_headers: frozenset[str]) -> bool:
+    name: Final = header.lower()
+    return name in key_headers or name.removeprefix("x-pass-") in key_headers
+
+
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     """Return a copy of `headers` with credential-bearing values masked.
 
@@ -2444,6 +2470,14 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
             else value
         )
         for header, value in headers.items()
+    }
+
+
+def redact_pass_through_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    key_headers: Final = caller_key_header_names()
+    return {
+        header: REDACTED_HEADER_VALUE if _is_caller_key_header(header, key_headers) else value
+        for header, value in redact_credential_headers(headers).items()
     }
 
 

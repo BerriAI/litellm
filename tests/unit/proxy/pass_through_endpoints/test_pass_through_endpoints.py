@@ -16357,6 +16357,80 @@ async def test_passthrough_header_and_callback_share_finalized_cost(
         await client.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_header", "pass_through_endpoints"),
+    [
+        (
+            "x-team-gateway-key",
+            [
+                {
+                    "path": "/team-gateway",
+                    "target": "http://key-header-upstream.invalid/v1/chat",
+                    "headers": {"litellm_user_api_key": "X-Team-Gateway-Key"},
+                }
+            ],
+        ),
+        ("litellm_user_api_key", []),
+    ],
+    ids=["endpoint-key-header", "mapped-route-key-header"],
+)
+async def test_pass_through_key_header_never_reaches_a_success_callback(
+    monkeypatch: pytest.MonkeyPatch, key_header: str, pass_through_endpoints: list[dict[str, object]]
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy import proxy_server
+
+    observed: Final = asyncio.get_running_loop().create_future()
+
+    class Observer(CustomLogger):
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            observed.set_result(kwargs)
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"pass_through_endpoints": pass_through_endpoints})
+    monkeypatch.setattr(litellm, "_async_success_callback", [Observer()])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    caller_key: Final = "-".join(("sk", uuid.uuid4().hex))
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
+    try:
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/team-gateway",
+                "headers": [(key_header.encode(), caller_key.encode()), (b"x-request-tag", b"kept")],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("test", 80),
+            }
+        )
+        result: Final = await pass_through_request(
+            request=request,
+            target="http://key-header-upstream.invalid/v1/chat",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token(caller_key)),
+        )
+        await GLOBAL_LOGGING_WORKER.flush()
+    finally:
+        cleanup()
+        await client.aclose()
+
+    assert result.status_code == 200
+    assert observed.done(), "the success callback never ran"
+    kwargs: Final = observed.result()
+    logged_headers: Final = kwargs["litellm_params"]["proxy_server_request"]["headers"]
+    custom_headers: Final = kwargs["standard_logging_object"]["metadata"]["requester_custom_headers"]
+    assert logged_headers[key_header] == REDACTED_HEADER_VALUE
+    assert logged_headers["x-request-tag"] == "kept"
+    assert custom_headers["x-request-tag"] == "kept"
+    assert caller_key not in json.dumps(custom_headers)
+    assert caller_key not in json.dumps(kwargs["standard_logging_object"], default=str)
+
+
 def _stub_adapter_proxy(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])

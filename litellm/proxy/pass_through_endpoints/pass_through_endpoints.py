@@ -197,7 +197,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     matches_proxy_key_header,
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
-    redact_credential_headers,
+    redact_pass_through_headers,
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
@@ -988,7 +988,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                     "url": str(request.url),
                     "method": request.method,
                     "body": copy.copy(_parsed_body),  # use copy instead of deepcopy
-                    "headers": redact_credential_headers(request.headers),
+                    "headers": redact_pass_through_headers(request.headers),
                 },
             },
             "call_type": "pass_through_endpoint",
@@ -1825,7 +1825,7 @@ async def _opaque_passthrough_response(
         data=dict(body or {}),
         user_api_key_dict=user,
         response=response,
-        request_headers=dict(redact_credential_headers(request.headers)),
+        request_headers=dict(redact_pass_through_headers(request.headers)),
     )
     parser: Final = require_attributes(HttpPassThroughEndpointHelpers, _ResponseHeadersParser, "get_response_headers")
     headers: Final = _RELAY_HEADERS.validate_python(
@@ -2346,7 +2346,7 @@ async def pass_through_request(
             additional_args={
                 "complete_input_dict": upstream_body,
                 "api_base": str(logging_url),
-                "headers": redact_credential_headers(outbound_headers),
+                "headers": redact_pass_through_headers(outbound_headers),
             },
         )
         stream = HttpPassThroughEndpointHelpers.update_stream_param_based_on_request_body(
@@ -2438,7 +2438,7 @@ async def pass_through_request(
                 data=_parsed_body or {},
                 user_api_key_dict=user_api_key_dict,
                 response=relay_response,
-                request_headers=dict(redact_credential_headers(request.headers)),
+                request_headers=dict(redact_pass_through_headers(request.headers)),
             )
             if callback_headers:
                 _response_headers.update(callback_headers)
@@ -2559,7 +2559,7 @@ async def pass_through_request(
                 data=_parsed_body or {},
                 user_api_key_dict=user_api_key_dict,
                 response=detected_relay_response,
-                request_headers=dict(redact_credential_headers(request.headers)),
+                request_headers=dict(redact_pass_through_headers(request.headers)),
             )
             if callback_headers:
                 _response_headers.update(callback_headers)
@@ -2611,7 +2611,7 @@ async def pass_through_request(
                 data=_parsed_body or {},
                 user_api_key_dict=user_api_key_dict,
                 response=response,
-                request_headers=dict(redact_credential_headers(request.headers)),
+                request_headers=dict(redact_pass_through_headers(request.headers)),
             )
             if relay_callback_headers:
                 relay_custom_headers.update(relay_callback_headers)
@@ -2793,7 +2793,7 @@ async def pass_through_request(
             data=_parsed_body or {},
             user_api_key_dict=user_api_key_dict,
             response=response,
-            request_headers=dict(redact_credential_headers(request.headers)),
+            request_headers=dict(redact_pass_through_headers(request.headers)),
         )
         if callback_headers:
             custom_headers.update(callback_headers)
@@ -3997,7 +3997,7 @@ async def websocket_passthrough_request(
     dummy_request: Final = DummyRequest(
         url=target,
         method="WEBSOCKET",
-        headers=dict(redact_credential_headers(websocket.headers)) if hasattr(websocket, "headers") else {},
+        headers=dict(redact_pass_through_headers(websocket.headers)) if hasattr(websocket, "headers") else {},
     )
 
     # Initialize kwargs for logging using the same pattern as HTTP passthrough
