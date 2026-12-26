@@ -26,6 +26,7 @@ import litellm.proxy.auth.user_api_key_auth
 import litellm.proxy.proxy_server
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.common_utils.fips import enforce_fips_mode
+from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
 from litellm.rust_bridge import _rust
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
@@ -667,3 +668,11 @@ def _forget_email_in_use_checks() -> Iterator[None]:
     auth_checks.email_in_use_checked_at.clear()
     yield
     auth_checks.email_in_use_checked_at.clear()
+
+
+@pytest.fixture(autouse=True)
+def _forget_db_lookup_stalls() -> Iterator[None]:
+    """Its own fixture, because a conftest below this folder replaces setup_and_teardown."""
+    db_lookup_stall_tracker.clear()
+    yield
+    db_lookup_stall_tracker.clear()

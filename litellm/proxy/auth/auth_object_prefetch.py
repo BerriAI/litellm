@@ -26,6 +26,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     UserApiKeyCache,
     get_management_object_ttl,
 )
+from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.key_owners_repository import KeyOwnersRepository
@@ -164,12 +165,15 @@ def _validate_row(
 
 async def _fetch_rows(refs: AuthObjectRefs, kinds: frozenset[_RowKind]) -> Mapping[str, object]:
     with service_target(AUTH_OBJECTS_TARGET):
-        return await KeyOwnersRepository().find(
-            user_id=refs.user_id if "user_row" in kinds else None,
-            team_id=refs.team_id if kinds & _TEAM_BOUND_ROWS else None,
-            membership_user_id=refs.membership_user_id if "membership_row" in kinds else None,
-            organization_id=refs.organization_id if "organization_row" in kinds else None,
-            project_id=refs.project_id if "project_row" in kinds else None,
+        return await bounded_db_lookup(
+            KeyOwnersRepository().find(
+                user_id=refs.user_id if "user_row" in kinds else None,
+                team_id=refs.team_id if kinds & _TEAM_BOUND_ROWS else None,
+                membership_user_id=refs.membership_user_id if "membership_row" in kinds else None,
+                organization_id=refs.organization_id if "organization_row" in kinds else None,
+                project_id=refs.project_id if "project_row" in kinds else None,
+            ),
+            name="key_owners",
         )
 
 

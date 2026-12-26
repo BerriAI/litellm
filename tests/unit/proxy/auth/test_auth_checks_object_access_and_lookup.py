@@ -973,7 +973,8 @@ async def test_fetch_key_object_from_db_fails_a_stalled_burst_within_the_deadlin
     """The incident: a stalled database parked every request in the pod with liveness
     and readiness green until it OOMed. Every lookup in a burst larger than the gate,
     the ones queued behind it included, must fail within one deadline and must leave
-    every gate slot free for the next burst."""
+    every gate slot free for the next burst. After the stall, the first lookup that
+    gets an answer lets the lookups of the next burst run together again."""
     from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 
     install_rust_auth_stores(monkeypatch, RustAuthStores(key=_StalledKeyStore()))
@@ -1002,6 +1003,14 @@ async def test_fetch_key_object_from_db_fails_a_stalled_burst_within_the_deadlin
     assert elapsed < 3
 
     install_rust_auth_stores(monkeypatch, RustAuthStores(key=_InFlightCountingKeyStore()))
+    first_after: Final = await load_key_object(
+        hashed_token="after-first",
+        prisma_client=MagicMock(),
+        parent_otel_span=None,
+        proxy_logging_obj=None,
+        user_api_key_cache=UserApiKeyCache(),
+    )
+    assert first_after is not None and first_after.token == "after-first"
     after: Final = await asyncio.wait_for(
         asyncio.gather(
             *(
