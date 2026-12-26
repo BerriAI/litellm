@@ -472,5 +472,14 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "zgo": {
+    "base_url": "https://zgoapi.cc/v1",
+    "api_key_env": "ZGO_API_KEY",
+    "api_base_env": "ZGO_API_BASE",
+    "param_mappings": {
+      "max_completion_tokens": "max_tokens"
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]
   }
 }

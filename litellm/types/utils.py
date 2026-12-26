@@ -5052,6 +5052,7 @@ class LlmProviders(str, Enum):
     SYNTHETIC = "synthetic"
     APERTIS = "apertis"
     NANOGPT = "nano-gpt"
+    ZGO = "zgo"
     POE = "poe"
     CHUTES = "chutes"
     NEOSANTARA = "neosantara"

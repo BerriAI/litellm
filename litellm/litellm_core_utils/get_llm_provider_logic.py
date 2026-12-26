@@ -427,6 +427,8 @@ def _get_llm_provider(
                         dynamic_api_key = get_secret_str("STIMA_API_KEY")
                     elif endpoint == "https://nano-gpt.com/api/v1":
                         custom_llm_provider = "nano-gpt"
+                    elif endpoint == "https://zgoapi.cc/v1":
+                        custom_llm_provider = "zgo"
                         dynamic_api_key = get_secret_str("NANOGPT_API_KEY")
                     elif endpoint == "https://api.poe.com/v1":
                         custom_llm_provider = "poe"
