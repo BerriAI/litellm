@@ -143,12 +143,13 @@ class BudgetManager:
         total_budget: float,
         user: str,
         duration: Literal["daily", "weekly", "monthly", "yearly"] | None = None,
-        created_at: float = time.time(),
+        created_at: float | None = None,
     ):
         self.user_dict[user] = {"total_budget": total_budget}
         if duration is None:
             return self.user_dict[user]
 
+        created_timestamp: Final = time.time() if created_at is None else created_at
         if duration == "daily":
             duration_in_days = 1
         elif duration == "weekly":
@@ -162,8 +163,8 @@ class BudgetManager:
         self.user_dict[user] = {
             "total_budget": total_budget,
             "duration": duration_in_days,
-            "created_at": created_at,
-            "last_updated_at": created_at,
+            "created_at": created_timestamp,
+            "last_updated_at": created_timestamp,
         }
         self._save_data_thread()  # [Non-Blocking] Update persistent storage without blocking execution
         return self.user_dict[user]
