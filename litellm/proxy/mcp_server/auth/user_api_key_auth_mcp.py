@@ -739,6 +739,40 @@ def shares_entitlement_reads(function: Callable[_P, Awaitable[_R]]) -> Callable[
     return wrapped
 
 
+@dataclass(slots=True)
+class _OwnPermissionScope:
+    reads: _EntitlementReads[LiteLLM_ObjectPermissionTable | None] | None
+
+
+_own_permission_scope: Final[ContextVar[_OwnPermissionScope | None]] = ContextVar(
+    "mcp_own_permission_reads", default=None
+)
+
+
+def _open_own_permission_reads() -> _EntitlementReads[LiteLLM_ObjectPermissionTable | None] | None:
+    scope: Final = _own_permission_scope.get()
+    return scope.reads if scope is not None else None
+
+
+@contextmanager
+def shared_own_permission_reads() -> Generator[None]:
+    """Read a credential's own permission row once per MCP operation, as a row loaded at auth rides the auth object
+    for the whole request. A read that finds no row is shared too, so the server and tool checks of one operation agree
+    and wait on it once. A task started inside the operation keeps its context, so the reads close with it."""
+    if _open_own_permission_reads() is not None:
+        yield
+        return
+    reads: Final = _EntitlementReads[LiteLLM_ObjectPermissionTable | None]()
+    scope: Final = _OwnPermissionScope(reads)
+    token: Final = _own_permission_scope.set(scope)
+    try:
+        yield
+    finally:
+        scope.reads = None
+        reads.cancel_pending()
+        _own_permission_scope.reset(token)
+
+
 class MCPRequestHandler:
     """
     Class to handle MCP request processing, including:
@@ -3235,8 +3269,8 @@ class MCPRequestHandler:
         requires_fresh_policy: bool = False,
     ) -> Mapping[str, Sequence[str]]:
         """The ``server_id -> tool names`` grants of this permission row's toolsets, empty when it
-        declares none. The shared resolver for the team, org, and internal-user levels, so a toolset
-        behaves identically wherever it is attached.
+        declares none. The shared resolver for the key, team, org, internal-user, end-user, and agent
+        levels, so a toolset behaves identically wherever it is attached.
 
         RAISES ``UnloadableEntitlementError`` when the row DECLARES toolsets but resolution yields
         nothing (deleted or unknown ids, a swallowed DB fault, or a toolset with no tools): that is a
@@ -3271,6 +3305,39 @@ class MCPRequestHandler:
             object_permission, requires_fresh_policy=requires_fresh_policy
         )
         return grants.get(server_id)
+
+    @staticmethod
+    async def _key_toolset_tool_permissions(
+        key_object_permission: LiteLLM_ObjectPermissionTable | None, *, requires_fresh_policy: bool
+    ) -> Mapping[str, Sequence[str]]:
+        try:
+            return await MCPRequestHandler._toolset_tool_permissions(
+                key_object_permission, requires_fresh_policy=requires_fresh_policy
+            )
+        except UnloadableEntitlementError:
+            raise
+        except Exception as e:  # noqa: BLE001  # declared key toolsets we cannot read must deny, not inherit the team
+            raise UnloadableEntitlementError(f"key mcp_toolsets unreadable: {e}") from e
+
+    @staticmethod
+    async def _readable_key_object_permission(
+        user_api_key_auth: UserAPIKeyAuth,
+    ) -> LiteLLM_ObjectPermissionTable | None:
+        try:
+            return await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth)
+        except Exception:  # noqa: BLE001  # an unreadable key row is indeterminate and keeps its unloaded scope
+            return None
+
+    @staticmethod
+    async def refused_by_key_toolsets(user_api_key_auth: UserAPIKeyAuth) -> bool:
+        row: Final = await MCPRequestHandler._readable_key_object_permission(user_api_key_auth)
+        try:
+            await MCPRequestHandler._key_toolset_tool_permissions(
+                row, requires_fresh_policy=bool(user_api_key_auth.requires_fresh_policy)
+            )
+        except UnloadableEntitlementError:
+            return True
+        return False
 
     @staticmethod
     def _union_tool_grants(
@@ -3457,9 +3524,16 @@ class MCPRequestHandler:
 
         if prisma_client is None:
             return None
-        return await MCPRequestHandler._read_object_permission(
-            user_api_key_auth.object_permission_id, prisma_client, user_api_key_auth
-        )
+        permission_id: Final = user_api_key_auth.object_permission_id
+        client: Final = prisma_client
+
+        async def load() -> LiteLLM_ObjectPermissionTable | None:
+            return await MCPRequestHandler._read_object_permission(permission_id, client, user_api_key_auth)
+
+        reads: Final = _open_own_permission_reads()
+        if reads is None:
+            return await load()
+        return await reads.get((permission_id, bool(user_api_key_auth.requires_fresh_policy)), load)
 
     @staticmethod
     async def _key_or_team_declares_toolsets(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
@@ -3572,7 +3646,7 @@ class MCPRequestHandler:
     ) -> list[str] | None:  # mutable-ok: resolver returns a list
         """Tool allowlist on ``server_id`` for one credential pinned to at most one team: the key's own
         and its team's tool rules under the end-user, user, agent-caller, agent and org ceilings."""
-        key_obj_perm: Final = MCPRequestHandler._get_key_object_permission(user_api_key_auth)
+        key_obj_perm: Final = await MCPRequestHandler._readable_key_object_permission(user_api_key_auth)
         team_obj_perm, team_group_tools = await MCPRequestHandler._team_tool_policy(
             user_api_key_auth, server_id, keyless_source=keyless_source
         )
@@ -3594,16 +3668,8 @@ class MCPRequestHandler:
         # Tools granted through the key's toolsets restrict this server exactly
         # as direct tool permissions do; union with any direct grants so the
         # tool-level check sees the key's full effective tool scope
-        key_toolset_ids: Final = (key_obj_perm.mcp_toolsets or []) if key_obj_perm else []
-        key_toolset_tools: Final = (
-            (
-                await global_mcp_server_manager.resolve_toolset_tool_permissions(
-                    toolset_ids=key_toolset_ids,
-                    requires_fresh_policy=user_api_key_auth.requires_fresh_policy,
-                )
-            ).get(server_id)
-            if key_toolset_ids
-            else None
+        key_toolset_tools: Final = await MCPRequestHandler._toolset_tools_for_server(
+            key_obj_perm, server_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
         )
 
         key_group_tools: Final = await MCPRequestHandler._key_access_group_tools_for_server(
@@ -3845,29 +3911,11 @@ class MCPRequestHandler:
         if user_api_key_auth is None:
             return []
         try:
-            from litellm.proxy.auth.auth_checks import (
-                get_object_permission,
-            )
             from litellm.proxy.mcp_server.mcp_server_manager import (
                 global_mcp_server_manager,
             )
-            from litellm.proxy.proxy_server import (
-                prisma_client,
-                proxy_logging_obj,
-                user_api_key_cache,
-            )
 
-            # Get key object permission (already loaded in main auth flow, or fetch from DB)
-            key_object_permission = MCPRequestHandler._get_key_object_permission(user_api_key_auth)
-            if key_object_permission is None and user_api_key_auth.object_permission_id and prisma_client is not None:
-                key_object_permission = await get_object_permission(
-                    object_permission_id=user_api_key_auth.object_permission_id,
-                    prisma_client=prisma_client,
-                    user_api_key_cache=user_api_key_cache,
-                    parent_otel_span=user_api_key_auth.parent_otel_span,
-                    proxy_logging_obj=proxy_logging_obj,
-                    check_db_only=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
-                )
+            key_object_permission: Final = await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth)
             if key_object_permission is None:
                 return []
 
@@ -3895,23 +3943,19 @@ class MCPRequestHandler:
             # servers referenced by the key's toolset grants are part of the key's
             # scope on every path (list, call, REST), subject to the same team/org
             # ceilings as any other key-level grant
-            toolset_ids: Final = key_object_permission.mcp_toolsets or []
-            toolset_servers: Final = (
-                list(
-                    (
-                        await global_mcp_server_manager.resolve_toolset_tool_permissions(
-                            toolset_ids=toolset_ids,
-                            requires_fresh_policy=user_api_key_auth.requires_fresh_policy,
-                        )
-                    ).keys()
-                )
-                if toolset_ids
-                else []
+            toolset_servers: Final = list(
+                (
+                    await MCPRequestHandler._key_toolset_tool_permissions(
+                        key_object_permission, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
+                    )
+                ).keys()
             )
 
             # Combine all lists
             all_servers: Final = direct_mcp_servers + access_group_servers + tool_perm_servers + toolset_servers
             return list(MCPRequestHandler._server_grants_with_group_scope(set(all_servers), key_object_permission))
+        except UnloadableEntitlementError:
+            raise
         except Exception as e:
             verbose_logger.warning("Failed to get allowed MCP servers for key: %s", e)
             return []

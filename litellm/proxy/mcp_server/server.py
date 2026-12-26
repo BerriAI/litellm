@@ -1992,6 +1992,11 @@ if MCP_AVAILABLE:
         tool_permissions = await operations.global_mcp_server_manager.resolve_toolset_tool_permissions(
             toolset_ids=[toolset_id], requires_fresh_policy=acting.requires_fresh_policy
         )
+        if not tool_permissions and not is_admin:
+            raise HTTPException(
+                status_code=403,
+                detail=f"API key does not have access to toolset '{toolset_id}'.",
+            )
         server_ids: Final = list(tool_permissions.keys())
         existing_op: Final = acting.object_permission
         if existing_op is not None:

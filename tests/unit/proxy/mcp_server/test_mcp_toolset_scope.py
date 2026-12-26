@@ -88,6 +88,24 @@ class TestApplyToolsetScope:
         assert auth.mcp_toolset_id is None
 
     @pytest.mark.asyncio
+    async def test_a_granted_toolset_that_resolves_to_nothing_is_denied_instead_of_unscoped(self):
+        from litellm.proxy.mcp_server.server import apply_toolset_scope
+
+        auth: Final = UserAPIKeyAuth(
+            api_key="<API_KEY>",
+            team_id="team-a",
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="key-op", mcp_toolsets=["toolset-123"]),
+        )
+        with patch(
+            "litellm.proxy.mcp_server.server.global_mcp_server_manager.resolve_toolset_tool_permissions",
+            new=AsyncMock(return_value={}),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await apply_toolset_scope(auth, "toolset-123", granted=_granted_through_team())
+
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
     async def test_admin_creates_object_permission_when_none(self):
         """Admin key with object_permission=None can access any toolset."""
         from litellm.proxy.mcp_server.server import apply_toolset_scope
