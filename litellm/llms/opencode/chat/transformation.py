@@ -85,6 +85,7 @@ class _OpenCodeReportedCostMixin:
 
 _CONTENT_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _OBJECT: Final = TypeAdapter(Mapping[str, object])
+_BLOCK_SIGNATURE: Final = "mistral"
 _ASSISTANT_MESSAGE: Final[TypeAdapter[AllMessageValues]] = TypeAdapter(dict[str, object])  # pyright: ignore[reportAssignmentType]  # the replayed turn keeps the caller's keys
 
 
@@ -108,19 +109,22 @@ def _message_with_text_content(message: Mapping[str, object]) -> Mapping[str, ob
         **message,
         "content": _block_text(blocks, "text"),
         **(
-            {"reasoning_content": reasoning, "thinking_blocks": [{"type": "thinking", "thinking": reasoning}]}
+            {
+                "reasoning_content": reasoning,
+                "thinking_blocks": [{"type": "thinking", "thinking": reasoning, "signature": _BLOCK_SIGNATURE}],
+            }
             if reasoning
             else {}
         ),
     }
 
 
-def _unsigned_thinking(message: Mapping[str, object]) -> str:
+def _content_block_thinking(message: Mapping[str, object]) -> str:
     thinking_blocks: Final = message.get("thinking_blocks")
     blocks: Final = _CONTENT_BLOCKS.validate_python(thinking_blocks) if isinstance(thinking_blocks, list) else ()
     return (
         ""
-        if any(block.get("type") != "thinking" or block.get("signature") for block in blocks)
+        if any(block.get("type") != "thinking" or block.get("signature") != _BLOCK_SIGNATURE for block in blocks)
         else "".join(text for block in blocks if isinstance(text := block.get("thinking"), str))
     )
 
@@ -128,7 +132,7 @@ def _unsigned_thinking(message: Mapping[str, object]) -> str:
 def _message_with_replayed_thinking(message: AllMessageValues) -> AllMessageValues:
     """OpenCode models that answer in content blocks only take their thinking back in that shape."""
     fields: Final = _OBJECT.validate_python(message)
-    thinking: Final = _unsigned_thinking(fields)
+    thinking: Final = _content_block_thinking(fields)
     text: Final = fields.get("content")
     if fields.get("role") != "assistant" or not thinking or not (text is None or isinstance(text, str)):
         return message

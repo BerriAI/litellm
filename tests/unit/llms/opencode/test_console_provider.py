@@ -1696,6 +1696,12 @@ def test_chat_sends_replayed_content_block_thinking_back_in_the_shape_opencode_r
                 {"role": "user", "content": "again"},
                 {"role": "assistant", "content": "plain", "reasoning_content": "kept as the caller wrote it"},
                 {"role": "user", "content": "last"},
+                {
+                    "role": "assistant",
+                    "content": "from another model",
+                    "thinking_blocks": [{"type": "thinking", "thinking": "unsigned"}],
+                },
+                {"role": "user", "content": "end"},
             ],
             api_key="console-key",
             stream=stream,
@@ -1709,6 +1715,7 @@ def test_chat_sends_replayed_content_block_thinking_back_in_the_shape_opencode_r
         ],
     }
     assert sent[3] == {"role": "assistant", "content": "plain", "reasoning_content": "kept as the caller wrote it"}
+    assert sent[5]["content"] == "from another model"
 
 
 @pytest.mark.asyncio
