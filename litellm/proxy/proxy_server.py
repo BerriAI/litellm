@@ -471,6 +471,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_parent_otel_span_from_kwargs,
     has_attributes,
     http_response_status,
+    is_mistral_sdk_user_agent,
     iter_items,
     json_contains,
     normalize_drop_params,
@@ -490,7 +491,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import (
     SensitiveDataMasker,
     mask_sensitive_keys,
 )
-from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
+from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact, mistral_shaped_stream
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.context_management.inference_view import (
     InferenceRequestView,
@@ -674,6 +675,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     read_request_body,
     resolve_inference_model,
     safe_get_request_headers,
+    safe_get_request_parsed_body,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
@@ -12017,6 +12019,16 @@ def _object_stream(stream: AsyncIterator[object]) -> AsyncIterator[object]:
     return stream
 
 
+def _sent_by_mistral_sdk(request: Request | None) -> bool:
+    return request is not None and is_mistral_sdk_user_agent(request.headers.get("user-agent", ""))
+
+
+def _usage_left_to_the_proxy(request: Request | None, settings: Mapping[str, object]) -> bool:
+    if isinstance(settings.get("always_include_stream_usage"), bool):
+        return False
+    return "stream_options" not in (safe_get_request_parsed_body(request) or {})
+
+
 async def _iter_with_keepalive(
     aiter: AsyncIterator[object],
     resolve_keepalive_seconds: Callable[[object], float],
@@ -12304,14 +12316,19 @@ async def async_data_generator(
         # happens to start with it off.
         resolve_keepalive_seconds: Final = _make_keepalive_resolver(request_data)
         initial_keepalive_seconds: Final = resolve_keepalive_seconds(response)
+        chunk_source: Final = (
+            mistral_shaped_stream(stream_iterator)
+            if _sent_by_mistral_sdk(request) and _usage_left_to_the_proxy(request, response_model_settings)
+            else stream_iterator
+        )
         stream_source = (
             _iter_with_keepalive(
-                stream_iterator.__aiter__(),
+                chunk_source.__aiter__(),
                 resolve_keepalive_seconds,
                 initial_keepalive_seconds,
             )
             if llm_router is not None or initial_keepalive_seconds > 0
-            else stream_iterator
+            else chunk_source
         )
 
         loop_released_at = time.monotonic()  # rebind-ok: last time this stream let other tasks run
