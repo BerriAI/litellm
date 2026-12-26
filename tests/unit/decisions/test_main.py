@@ -6385,38 +6385,46 @@ async def test_ollama_decisions_maps_upstream_bad_requests(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ("ollama", "ollama_chat"))
 @pytest.mark.parametrize("drop_params", (False, True))
-@pytest.mark.parametrize("image", ("data:image/png;base64,AA==", "https://images.example/input.png"))
-async def test_ollama_decisions_rejects_input_images_before_http_or_drops_them(
-    provider: str, drop_params: bool, image: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    ("image", "image_bytes"),
+    (("data:image/png;base64,AA==", b"\x00"), ("https://images.example/input.png", b"\x89PNG\r\n\x1a\n")),
+)
+async def test_ollama_decisions_send_input_images_as_raw_base64(
+    provider: str,
+    drop_params: bool,
+    image: str,
+    image_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
 ) -> None:
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
     monkeypatch.delenv("OLLAMA_API_BASE", raising=False)
     monkeypatch.setattr(litellm, "drop_params", False)
-    kwargs: Final = {
-        "model": f"{provider}/d3:4b",
-        "input": [
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()))
+    respx_mock.get("https://images.example/input.png").respond(
+        content=image_bytes, headers={"content-type": "image/png"}
+    )
+    route: Final = respx_mock.post("http://ollama.local:11434/v1/systemone").respond(json=_RESPONSE)
+
+    response: Final = await litellm.adecisions(
+        model=f"{provider}/d3:4b",
+        input=[
             {
                 "role": "user",
                 "content": [{"type": "input_text", "text": "review"}, {"type": "input_image", "image_url": image}],
             }
         ],
-        "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
-        "api_base": "http://ollama.local:11434",
-        "drop_params": drop_params,
-    }
-    if not drop_params:
-        with pytest.raises(litellm.UnsupportedParamsError, match=r"\['input_image'\].*drop_params"):
-            await litellm.adecisions(**kwargs)
-        assert len(respx_mock.calls) == 0
-        return
-    route: Final = respx_mock.post("http://ollama.local:11434/v1/systemone").respond(json=_RESPONSE)
-
-    response: Final = await litellm.adecisions(**kwargs)
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        api_base="http://ollama.local:11434",
+        drop_params=drop_params,
+    )
 
     assert json.loads(route.calls.last.request.content) == {
         "model": "d3:4b",
         "state": "review",
         "questions": {"is_defect": {"type": "noul", "instructions": "Is this a defect?"}},
+        "images": [base64.b64encode(image_bytes).decode()],
     }
     assert response.answers[0].probability == 0.9
 
