@@ -9,12 +9,15 @@ import inspect
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext, suppress
+from dataclasses import dataclass
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast, overload
+from weakref import ReferenceType, WeakKeyDictionary
+from weakref import ref as weakref_ref
 
 import anyio
 import httpx2
@@ -41,8 +44,6 @@ _DispatcherFactory: TypeAlias = Callable[
     [ReadStream[SessionMessage | Exception], WriteStream[SessionMessage]], JSONRPCDispatcher
 ]
 _SessionCallbackName: TypeAlias = Literal["sampling_callback", "elicitation_callback", "logging_callback"]
-
-
 SESSION_CLEANUP_TIMEOUT_MESSAGE: Final = "MCP session cleanup timed out"
 
 
@@ -104,6 +105,8 @@ from litellm.constants import (
     MCP_MAX_SSE_EVENT_SIZE_BYTES,
     MCP_NPM_CACHE_DIR,
     MCP_TOOL_LISTING_MAX_PAGES,
+    MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS,
+    MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS_PER_OWNER,
     MCP_TOOL_LISTING_TIMEOUT,
 )
 from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
@@ -343,6 +346,267 @@ def _operation_trace_scope(transport: MCPTransport, *, queued: bool) -> Abstract
     except ImportError:
         return nullcontext()
     return mcp_operation_trace_scope(queued=queued)
+
+
+_SessionKey: TypeAlias = tuple[str, str]
+_SessionTerminator: TypeAlias = Callable[[], Coroutine[object, object, None]]
+
+
+@dataclass(frozen=True)
+class _RetainedListingSession:
+    owner_key: _SessionKey
+    terminate: _SessionTerminator
+    timer: asyncio.TimerHandle | None
+    pending_delay: float | None = None
+
+
+class _ListingReleases:
+    def __init__(self) -> None:
+        self.check_closed: Callable[[], Awaitable[bool]] | None = None
+        self.final_hold: _SessionTerminator | None = None
+        self.page = 0
+        self.completed = False
+        self.outstanding = 0
+        self.retry_delay = 0.0
+
+
+class _ToolListingSessionTracker:
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        max_per_owner: int = MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS_PER_OWNER,
+        max_total: int = MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS,
+    ) -> None:
+        self._loop_ref: Final[ReferenceType[asyncio.AbstractEventLoop]] = weakref_ref(loop)
+        self.retry_owner: Final = f"worker:{os.urandom(16).hex()}"
+        self._max_per_owner, self._max_total = max_per_owner, max_total
+        self._entries: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: bounded LRU registry
+        self._deferred: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: deferred timers
+        self._retrying: Final[dict[_SessionKey, _SessionKey]] = {}  # mutable-ok: reserve capacity during DELETE
+        self._expiring: Final[dict[_SessionKey, _SessionKey]] = {}  # mutable-ok: retained slots during cleanup
+        self._releases: Final[dict[_SessionKey, _ListingReleases]] = {}  # mutable-ok: one group per retained session
+        self.closing: Final[set[_SessionKey]] = set()  # mutable-ok: in-flight upstream DELETEs
+        self._active_counts: Final[dict[_SessionKey, int]] = {}  # mutable-ok: tracks in-flight local continuations
+        self._pending_cleanups: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tracks deferred DELETE tasks
+
+    def _active_loop(self) -> asyncio.AbstractEventLoop | None:
+        loop: Final = self._loop_ref()
+        return None if loop is None or loop.is_closed() else loop
+
+    def _has_capacity(self, owner_key: _SessionKey, *, replacing: bool = False) -> bool:
+        owner_count: Final = sum(1 for entry in self._entries.values() if entry.owner_key == owner_key)
+        reserved: Final = sum(owner == owner_key for owner in self._expiring.values())
+        return owner_count + reserved < self._max_per_owner and (
+            replacing or len(self._entries) + len(self._expiring) < self._max_total
+        )
+
+    def _pop_cancel(self, key: _SessionKey, *, deferred: bool = False) -> _RetainedListingSession | None:
+        if (entry := (self._deferred if deferred else self._entries).pop(key, None)) and entry.timer is not None:
+            entry.timer.cancel()
+        return entry
+
+    def _arm(self, key: _SessionKey, entry: _RetainedListingSession, delay: float, *, deferred: bool = False) -> None:
+        if (loop := self._active_loop()) is not None:
+            (self._deferred if deferred else self._entries)[key] = _RetainedListingSession(
+                entry.owner_key, entry.terminate, loop.call_later(delay, self._on_expired, key, deferred)
+            )
+
+    def _remaining_delay(self, entry: _RetainedListingSession, loop: asyncio.AbstractEventLoop | None) -> float | None:
+        if entry.timer is not None:
+            rem: Final = max(0.0, entry.timer.when() - loop.time()) if loop is not None else 0.0
+            return rem if entry.pending_delay is None else min(entry.pending_delay, rem)
+        return entry.pending_delay
+
+    def try_retain(
+        self,
+        session_key: _SessionKey,
+        owner_key: _SessionKey,
+        delay_seconds: float,
+        terminate: _SessionTerminator,
+        *,
+        preserve_delay: bool = False,
+    ) -> bool:
+        if (loop := self._active_loop()) is None:
+            return False
+        current: Final = self._entries.get(session_key)
+        if (current is None or current.owner_key != owner_key) and not self._has_capacity(
+            owner_key, replacing=current is not None
+        ):
+            return False
+        existing, deferred = self._pop_cancel(session_key), self._pop_cancel(session_key, deferred=True)
+        carried: Final = self._remaining_delay(prior, loop) if (prior := existing or deferred) is not None else None
+        delay: Final = carried if preserve_delay and carried is not None else max(0.0, delay_seconds)
+        entry: Final = _RetainedListingSession(owner_key, terminate, None, delay)
+        if self._active_counts.get(session_key, 0) > 0:
+            self._entries[session_key] = entry
+        else:
+            self._arm(session_key, entry, delay)
+        return True
+
+    async def delete_if_idle(
+        self, key: _SessionKey, delete: Callable[[], Awaitable[httpx2.Response]]
+    ) -> httpx2.Response | None:
+        if self.is_retained_or_active(key) or key in self.closing:
+            return None
+        self.closing.add(key)
+        try:
+            return await delete()
+        finally:
+            self.closing.discard(key)
+
+    def pause_expiration(self, session_key: _SessionKey, page: int = 0) -> None:
+        if session_key in self.closing:
+            raise MCPError(code=-32602, message="Upstream session is closing; start a fresh listing")
+        previous: Final = self._releases.get(session_key)
+        duplicate: Final = previous is not None and 0 < page <= previous.page
+        if not self.is_active(session_key) and not duplicate:
+            self._releases.pop(session_key, None)
+        self._active_counts[session_key] = self._active_counts.get(session_key, 0) + 1
+        loop: Final = self._active_loop()
+        for store in (self._entries, self._deferred):
+            if (existing := store.get(session_key)) is not None and existing.timer is not None:
+                delay = self._remaining_delay(existing, loop)
+                existing.timer.cancel()
+                store[session_key] = _RetainedListingSession(existing.owner_key, existing.terminate, None, delay)
+
+    def release_active(self, session_key: _SessionKey) -> None:
+        if (remaining := self._active_counts.get(session_key, 0) - 1) > 0:
+            self._active_counts[session_key] = remaining
+            return
+        self._active_counts.pop(session_key, None)
+        for is_deferred, store in ((False, self._entries), (True, self._deferred)):
+            if (existing := store.get(session_key)) is None or existing.pending_delay is None:
+                continue
+            if existing.timer is None or existing.timer.cancelled():
+                self._on_expired(session_key, is_deferred) if existing.pending_delay <= 0 else self._arm(
+                    session_key, existing, existing.pending_delay, deferred=is_deferred
+                )
+
+    def is_active(self, session_key: _SessionKey) -> bool:
+        return self._active_counts.get(session_key, 0) > 0
+
+    def is_retained_or_active(self, session_key: _SessionKey) -> bool:
+        return (
+            session_key in self._entries or session_key in self._deferred or self._active_counts.get(session_key, 0) > 0
+        )
+
+    def defer_if_absent(
+        self,
+        session_key: _SessionKey,
+        owner_key: _SessionKey,
+        delay_seconds: float,
+        terminate: _SessionTerminator,
+        *,
+        completed: bool = False,
+    ) -> bool:
+        if self._active_loop() is None:
+            return False
+        delay, active = max(0.0, delay_seconds), self._active_counts.get(session_key, 0) > 0
+        for is_deferred, store in ((False, self._entries), (True, self._deferred)):
+            if (existing := store.get(session_key)) is not None:
+                if active and existing.pending_delay is None:
+                    store[session_key] = _RetainedListingSession(existing.owner_key, existing.terminate, None, delay)
+                elif not active and (existing.timer is None or existing.timer.cancelled()):
+                    self._arm(session_key, existing, delay, deferred=is_deferred)
+                return True
+        deferred: Final = self._can_defer(session_key, owner_key, completed)
+        if not deferred and self._expiring.get(session_key) != owner_key:
+            return False
+        entry: Final = _RetainedListingSession(owner_key, terminate, None, delay if active else None)
+        if active:
+            pending: Final = self._deferred if deferred else self._entries
+            pending[session_key] = entry
+        else:
+            self._arm(session_key, entry, delay, deferred=deferred)
+        return True
+
+    def _can_defer(self, key: _SessionKey, owner: _SessionKey, completed: bool) -> bool:
+        if key in self._retrying:
+            return self._retrying[key] == owner
+        if len(self._deferred) + len(self._retrying) >= self._max_total:
+            return False
+        # A final page resumed here uses the same global queue as a locally completed walk.
+        if completed:
+            return True
+        queued: Final = sum(entry.owner_key == owner for entry in self._deferred.values())
+        return queued + sum(value == owner for value in self._retrying.values()) < self._max_per_owner
+
+    def eviction_candidates(self, owner_key: _SessionKey) -> tuple[_SessionKey, ...]:
+        owner_keys: Final = tuple(k for k, e in self._entries.items() if e.owner_key == owner_key)
+        pool: Final = owner_keys if len(owner_keys) >= self._max_per_owner else self._entries
+        if len(owner_keys) < self._max_per_owner and len(self._entries) < self._max_total:
+            return ()
+        return tuple(k for k in pool if self._active_counts.get(k, 0) == 0)
+
+    def discard(self, session_key: _SessionKey) -> None:
+        self._releases.pop(session_key, None)
+        self._pop_cancel(session_key)
+        self._pop_cancel(session_key, deferred=True)
+
+    def expire_in(self, session_key: _SessionKey, delay_seconds: float) -> None:
+        is_deferred: Final = session_key not in self._entries
+        store: Final = self._deferred if is_deferred else self._entries
+        if (existing := store.get(session_key)) is None:
+            return
+        if self._active_counts.get(session_key, 0) > 0:
+            clamped: Final = max(0.0, delay_seconds)
+            delay: Final = clamped if existing.pending_delay is None else min(existing.pending_delay, clamped)
+            store[session_key] = _RetainedListingSession(existing.owner_key, existing.terminate, None, delay)
+        elif delay_seconds <= 0:
+            self._pop_cancel(session_key, deferred=is_deferred)
+            self._terminate_expired(session_key, existing, is_deferred)
+        elif (loop := self._active_loop()) is not None:
+            if existing.timer is not None and not existing.timer.cancelled():
+                if existing.timer.when() <= loop.time() + delay_seconds:
+                    return
+                existing.timer.cancel()
+            self._arm(session_key, existing, delay_seconds, deferred=is_deferred)
+
+    def _on_expired(self, session_key: _SessionKey, deferred: bool = False) -> None:
+        store: Final = self._deferred if deferred else self._entries
+        if self._active_counts.get(session_key, 0) == 0 and (entry := store.pop(session_key, None)) is not None:
+            self._terminate_expired(session_key, entry, deferred)
+
+    def _terminate_expired(self, key: _SessionKey, entry: _RetainedListingSession, deferred: bool) -> None:
+        group: Final = self._releases.pop(key, None)
+        # Completed walks can use the global cleanup queue. Keep the original
+        # slot if the queue is full until DELETE or a retry takes ownership.
+        completed: Final = group is not None and group.completed
+        room: Final = len(self._deferred) + len(self._retrying) < self._max_total
+        reservations: Final = self._retrying if deferred or (completed and room) else self._expiring
+
+        async def retry() -> None:
+            try:
+                await entry.terminate()
+            finally:
+                reservations.pop(key, None)
+
+        reservations[key] = entry.owner_key
+        self._spawn_termination(retry)
+
+    def spawn_cleanup(self, work: _SessionTerminator) -> None:
+        self._spawn_termination(work)
+
+    def _spawn_termination(self, terminate: _SessionTerminator) -> None:
+        if (loop := self._active_loop()) is not None:
+            task: Final = loop.create_task(terminate())
+            self._pending_cleanups.add(task)
+            task.add_done_callback(self._forget_cleanup)
+
+    def _forget_cleanup(self, task: asyncio.Task[None]) -> None:
+        self._pending_cleanups.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            verbose_logger.debug("Deferred MCP tool listing session cleanup failed: %s", error)
+
+
+_LISTING_SESSION_TRACKERS: Final = WeakKeyDictionary[asyncio.AbstractEventLoop, _ToolListingSessionTracker]()
+
+
+def listing_session_tracker() -> _ToolListingSessionTracker:
+    for stale in [k for k in list(_LISTING_SESSION_TRACKERS) if k.is_closed()]:
+        _LISTING_SESSION_TRACKERS.pop(stale, None)
+    return _LISTING_SESSION_TRACKERS.setdefault(loop := asyncio.get_running_loop(), _ToolListingSessionTracker(loop))
 
 
 class _MCPHTTPClient(httpx2.AsyncClient):
