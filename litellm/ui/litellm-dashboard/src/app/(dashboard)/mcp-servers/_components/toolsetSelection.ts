@@ -61,3 +61,28 @@ export const selectionState = (
   if (count === 0) return "none";
   return count === tools.length ? "all" : "some";
 };
+
+const savedToolNames = (savedTools: readonly MCPToolsetTool[], serverId: string): ReadonlySet<string> =>
+  new Set(savedTools.filter((tool) => tool.server_id === serverId).map((tool) => tool.tool_name));
+
+export const pickableServers = <T extends { server_id: string }>(
+  servers: readonly T[],
+  addableServerIds: ReadonlySet<string> | null,
+  savedTools: readonly MCPToolsetTool[] = [],
+): readonly T[] =>
+  addableServerIds === null
+    ? servers
+    : servers.filter(
+        ({ server_id }) => addableServerIds.has(server_id) || savedTools.some((tool) => tool.server_id === server_id),
+      );
+
+export const pickableTools = <T extends SearchableTool>(
+  serverId: string,
+  tools: readonly T[],
+  addableServerIds: ReadonlySet<string> | null,
+  savedTools: readonly MCPToolsetTool[] = [],
+): readonly T[] => {
+  if (addableServerIds === null || addableServerIds.has(serverId)) return tools;
+  const saved = savedToolNames(savedTools, serverId);
+  return tools.filter((tool) => saved.has(tool.name));
+};

@@ -60,10 +60,17 @@ const memberFieldSchema = z
   .union([z.string(), z.number(), z.null(), z.array(z.string()), modelMaxBudgetSchema])
   .optional();
 
-const buildMemberSchema = (config: ModalConfig, t: TFunction): z.ZodType<MemberFormValues, MemberFormValues> => {
+const buildMemberSchema = (
+  mode: "add" | "edit",
+  config: ModalConfig,
+  t: TFunction,
+): z.ZodType<MemberFormValues, MemberFormValues> => {
   const roleRequired = t("teams.editMembership.errors.roleRequired");
   const shape = {
-    user_email: z.string().refine(isEmailish, t("teams.editMembership.errors.invalidEmail")).nullish(),
+    user_email:
+      mode === "edit"
+        ? z.string().nullish()
+        : z.string().refine(isEmailish, t("teams.editMembership.errors.invalidEmail")).nullish(),
     user_id: z.string().nullish(),
     role: z.string({ error: roleRequired }).min(1, roleRequired),
     ...Object.fromEntries((config.additionalFields ?? []).map((field) => [field.name, memberFieldSchema])),
@@ -84,7 +91,7 @@ const MemberModal = <T extends BaseMember>({
   config,
 }: MemberModalProps<T>) => {
   const { t } = useTranslation();
-  const schema = useMemo(() => buildMemberSchema(config, t), [config, t]);
+  const schema = useMemo(() => buildMemberSchema(mode, config, t), [mode, config, t]);
   const form = useZodForm(schema, { defaultValues: emptyMemberFormValues(config) });
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -117,7 +124,7 @@ const MemberModal = <T extends BaseMember>({
       : config.roleOptions;
 
   const renderField = (field: MemberAdditionalField, name: string) => (
-    <FormField key={name} control={form.control} name={name} label={field.label}>
+    <FormField key={name} control={form.control} name={name} label={field.label} description={field.description}>
       {({ ref, id, value, onChange, ...rest }) => {
         switch (field.type) {
           case "input":
@@ -166,6 +173,8 @@ const MemberModal = <T extends BaseMember>({
           case "multi-select":
             return (
               <MultiSelect
+                id={id}
+                aria-describedby={rest["aria-describedby"]}
                 options={field.options ?? []}
                 value={Array.isArray(value) ? value : []}
                 onValueChange={onChange}
@@ -224,6 +233,7 @@ const MemberModal = <T extends BaseMember>({
                   <Input
                     {...rest}
                     ref={ref}
+                    readOnly={mode === "edit"}
                     placeholder={codeSamples.teams.memberEmail}
                     value={typeof value === "string" ? value : ""}
                     onChange={(event) => onChange(event.target.value)}
@@ -242,6 +252,7 @@ const MemberModal = <T extends BaseMember>({
                   <Input
                     {...rest}
                     ref={ref}
+                    readOnly={mode === "edit"}
                     placeholder="user_123"
                     value={typeof value === "string" ? value : ""}
                     onChange={(event) => onChange(event.target.value)}

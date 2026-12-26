@@ -1,14 +1,15 @@
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Final
 
 import pytest
 from pydantic import BaseModel
 
-from litellm.harness.context import SessionContext
+from litellm.harness.context import GatewayTarget, SessionContext
 from litellm.harness.errors import (
     CapabilityUnsupported,
     HarnessError,
@@ -118,6 +119,9 @@ class FakeSandbox:
     stall_runs: bool = False
     failing_subcommand: str | None = None
     run_stdout: str = ""
+    version: CompletedRun | SandboxError = field(default_factory=lambda: CompletedRun("1.19.3\n", "", 0))
+    version_by_path: dict[str, CompletedRun] = field(default_factory=dict)
+    version_env: dict[str, str] = field(default_factory=dict)
     runs: list[Sequence[str]] = field(default_factory=list)
     run_envs: list[dict[str, str]] = field(default_factory=list)
     tempdirs: int = 0
@@ -127,6 +131,13 @@ class FakeSandbox:
         return self.outputs.pop(0)
 
     async def run(self, cmd, *, env=None, cwd=None, timeout=None):
+        if tuple(cmd) == ("opencode", "--version"):
+            self.version_env = dict(env or {})
+            if (env or {}).get("PATH") in self.version_by_path:
+                return self.version_by_path[env["PATH"]]
+            if isinstance(self.version, SandboxError):
+                raise self.version
+            return self.version
         self.runs.append(cmd)
         self.run_envs.append(dict(env or {}))
         if self.stall_runs:
@@ -363,11 +374,12 @@ def test_disable_tools_map_to_native_denies_after_wildcard():
 def test_build_config_merges_user_config_under_managed_keys():
     config = build_opencode_config(
         model="m1",
+        images=True,
         base_url="http://h:1/v1",
         token_path="/tmp/p/token",
-        permissions="full",
+        permission=permission_rules("full", ()),
         user_config={"instructions": ["RULES.md"], "compaction": {"auto": False}},
-        instructions_path="/tmp/p/instructions.md",
+        instructions_paths=("/tmp/p/instructions.md",),
         skills_path="/tmp/p/skills",
     )
     provider = config["provider"]["litellm"]
@@ -376,7 +388,12 @@ def test_build_config_merges_user_config_under_managed_keys():
         "baseURL": "http://h:1/v1",
         "apiKey": "{file:/tmp/p/token}",
     }
-    assert provider["models"] == {"m1": {}}
+    assert provider["models"] == {
+        "m1": {
+            "attachment": True,
+            "modalities": {"input": ("text", "image"), "output": ("text",)},
+        }
+    }
     assert config["model"] == config["small_model"] == "litellm/m1"
     assert config["enabled_providers"] == ["litellm"]
     assert config["instructions"] == ["RULES.md", "/tmp/p/instructions.md"]
@@ -394,6 +411,7 @@ def test_build_config_merges_user_config_under_managed_keys():
         {"agent": {"build": {"permission": {"bash": "allow"}}}},
         {"mode": {"x": {"model": "a/b"}}},
         {"agent": "not-a-mapping"},
+        {"agents": {"build": {"permissions": []}}},
     ],
 )
 def test_managed_keys_rejected(config):
@@ -746,6 +764,48 @@ async def test_resume_that_cannot_be_prepared_fails_the_turn_without_running_ope
     assert sandbox.execs == []
 
 
+def exported_session_2(directory: str) -> str:
+    return json.dumps(
+        {
+            "info": {"id": SAVED, "title": "litellm-harness", "location": {"directory": directory}},
+            "messages": [
+                {"id": SAVED_USER_MSG, "type": "user", "text": "Remember 4817"},
+                {"id": SAVED_REPLY_MSG, "type": "assistant", "content": [{"type": "text", "text": "OK"}]},
+            ],
+        }
+    )
+
+
+async def resumed_on_2(saved_in: str) -> FakeSandbox:
+    handler, ctx, sandbox = await started(FakeSandbox(version=OPENCODE_2))
+    sandbox.run_stdout = exported_session_2(saved_in)
+    await handler.resume(ctx, SAVED)
+    sandbox.outputs.append(fixture_proc("turn2_session_skill.jsonl"))
+    await collect(handler, ctx, "hi")
+    return sandbox
+
+
+async def test_opencode_2_resume_elsewhere_continues_a_copy_under_fresh_ids() -> None:
+    sandbox: Final = await resumed_on_2("/other")
+
+    raw_copy: Final = sandbox.files[COPY_PATH].decode()
+    export, imported = (tuple(run) for run in sandbox.runs if run[0] == "opencode")
+    assert json.loads(raw_copy)["info"]["id"] == resumed_session_arg(sandbox)
+    assert all(old not in raw_copy for old in (SAVED, SAVED_USER_MSG, SAVED_REPLY_MSG))
+    assert export == ("opencode", "session", "export", "--standalone", SAVED)
+    assert imported == (
+        *("opencode", "session", "import", "--standalone", "--directory", sandbox.workdir),
+        COPY_PATH,
+    )
+
+
+async def test_opencode_2_resume_in_the_folder_it_was_saved_in_continues_the_original() -> None:
+    sandbox: Final = await resumed_on_2("/work")
+
+    assert resumed_session_arg(sandbox) == SAVED
+    assert COPY_PATH not in sandbox.files
+
+
 async def test_resume_runs_nothing_until_the_first_turn() -> None:
     handler, ctx, sandbox = await started()
     runs_before_resume: Final = len(sandbox.runs)
@@ -892,7 +952,12 @@ async def test_model_falls_back_to_endpoint_model():
     sandbox.outputs.append(fixture_proc("turn1_write_read.jsonl"))
     await collect(handler, ctx, "x")
     assert "litellm/gw-model" in sandbox.execs[0]["cmd"]
-    assert exec_config(sandbox)["provider"]["litellm"]["models"] == {"gw-model": {}}
+    assert exec_config(sandbox)["provider"]["litellm"]["models"] == {
+        "gw-model": {
+            "attachment": True,
+            "modalities": {"input": ["text", "image"], "output": ["text"]},
+        }
+    }
 
 
 def test_turn_request_never_loads_plugins():
@@ -902,13 +967,226 @@ def test_turn_request_never_loads_plugins():
     assert argv[:3] == ["opencode", "run", "--pure"]
 
 
+OPENCODE_2: Final = CompletedRun("opencode v2.4.3\n", "", 0)
+
+
+async def first_turn(version: CompletedRun | SandboxError, **kwargs) -> dict:
+    handler, ctx, sandbox = await started(FakeSandbox(version=version), **kwargs)
+    sandbox.outputs.append(fixture_proc("turn1_write_read.jsonl"))
+    await collect(handler, ctx, "hi")
+    return sandbox.execs[0]
+
+
+@pytest.mark.parametrize("printed", ["opencode v2.4.3\n", "2.3.0\n", "10.1.0\n"])
+async def test_opencode_2_turn_blocks_plugins_without_the_removed_pure_flag(printed: str) -> None:
+    turn: Final = await first_turn(CompletedRun(printed, "", 0))
+    assert "--pure" not in turn["cmd"]
+    assert "--standalone" in turn["cmd"]
+    assert turn["env"]["OPENCODE_CONFIG_PROJECT_DISABLE"] == "1"
+    assert turn["env"]["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+
+
+async def test_opencode_2_options_env_cannot_turn_project_plugins_back_on() -> None:
+    options: Final = OpenCodeOptions(env={"OPENCODE_CONFIG_PROJECT_DISABLE": "0"})
+    turn: Final = await first_turn(OPENCODE_2, options=options)
+    assert turn["env"]["OPENCODE_CONFIG_PROJECT_DISABLE"] == "1"
+
+
+async def test_opencode_2_still_reads_the_repo_agents_md() -> None:
+    turn: Final = await first_turn(OPENCODE_2, instructions="Be brief.")
+    config: Final = json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["instructions"] == ["/work/AGENTS.md", f"/tmp/oc-1/{INSTRUCTIONS_FILENAME}"]
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        CompletedRun("1.19.3\n", "", 0),
+        CompletedRun("local build\n", "", 0),
+        CompletedRun("2.4.3\n", "crashed", 1),
+        SandboxError("command timed out"),
+    ],
+    ids=["1.x", "unreadable", "probe_fails", "probe_times_out"],
+)
+async def test_turn_keeps_pure_unless_opencode_says_it_is_2(version: CompletedRun | SandboxError) -> None:
+    turn: Final = await first_turn(version)
+    assert turn["cmd"][:3] == ["opencode", "run", "--pure"]
+    assert "OPENCODE_DISABLE_PROJECT_CONFIG" not in turn["env"]
+    assert "instructions" not in json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])
+
+
+@pytest.mark.parametrize(
+    ("version", "reason"),
+    [
+        (CompletedRun("", "cannot open shared object file\n", 1), "cannot open shared object file"),
+        (SandboxError("command timed out"), "command timed out"),
+    ],
+    ids=["probe_fails", "probe_times_out"],
+)
+async def test_a_failed_version_check_is_logged_with_its_reason(
+    version: CompletedRun | SandboxError, reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        await first_turn(version)
+    assert [reason in record.getMessage() for record in caplog.records] == [True]
+
+
+def first_permission(turn: Mapping[str, Mapping[str, str]]) -> dict[str, object]:
+    return json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])["permission"]
+
+
+def last_match(rules: Mapping[str, object], text: str) -> object:
+    return [value for pattern, value in rules.items() if fnmatchcase(text, pattern)][-1]
+
+
+def is_allowed(rules: Mapping[str, object], action: str, resource: str = "x") -> bool:
+    """Whether the last rule for the action allows the resource, the way opencode 2 reads them."""
+    rule: Final = last_match(rules, action)
+    if not isinstance(rule, dict):
+        return rule == "allow"
+    return last_match({"*": "deny", **rule}, resource) == "allow"
+
+
+@pytest.mark.parametrize(("permissions", "may_edit"), [("read-only", False), ("edit", True)])
+async def test_opencode_2_restricted_modes_allow_only_known_tools_in_the_sandbox_folder(
+    permissions: str, may_edit: bool
+) -> None:
+    rules: Final = first_permission(await first_turn(OPENCODE_2, permissions=permissions))
+    assert is_allowed(rules, "edit", "src/a.py") is may_edit
+    assert not is_allowed(rules, "edit", "/home/me/another-worktree")
+    assert all(is_allowed(rules, tool) for tool in ("read", "glob", "grep", "skill", "subagent"))
+    assert not any(is_allowed(rules, tool) for tool in ("bash", "opencode_session_create", "a_tool_added_later"))
+    assert is_allowed(rules, "external_directory", "/tmp/oc-1/skills/s/*")
+    assert not is_allowed(rules, "external_directory", "/etc/*")
+    assert not is_allowed(rules, "external_directory", f"/tmp/oc-1/{TOKEN_FILENAME}")
+    assert not is_allowed(rules, "read", "app/.env")
+
+
+async def test_opencode_2_restricted_modes_keep_disabled_tools_off_and_configured_mcp_servers_on() -> None:
+    options: Final = OpenCodeOptions(config={"mcp": {"my docs": {"type": "local", "command": ["docs"]}}})
+    turn: Final = await first_turn(OPENCODE_2, permissions="read-only", disable_tools=["read"], options=options)
+    rules: Final = first_permission(turn)
+    assert not is_allowed(rules, "read")
+    assert is_allowed(rules, "my_docs_search")
+
+
+@pytest.mark.parametrize("permissions", ["read-only", "edit", "full"])
+async def test_opencode_2_disabling_every_tool_beats_what_the_mode_allows(permissions: str) -> None:
+    rules: Final = first_permission(await first_turn(OPENCODE_2, permissions=permissions, disable_tools=["*"]))
+    assert not any(is_allowed(rules, tool, "a.py") for tool in ("read", "edit", "glob", "webfetch", "execute"))
+
+
+@pytest.mark.parametrize("permissions", ["read-only", "edit", "full"])
+async def test_opencode_2_offers_web_search_only_with_a_configured_provider(permissions: str) -> None:
+    configured: Final = OpenCodeOptions(config={"websearch": {"provider": "exa"}})
+    without: Final = first_permission(await first_turn(OPENCODE_2, permissions=permissions))
+    with_provider: Final = first_permission(await first_turn(OPENCODE_2, permissions=permissions, options=configured))
+    disabled: Final = first_permission(
+        await first_turn(OPENCODE_2, permissions=permissions, options=configured, disable_tools=["web_search"])
+    )
+    offered: Final = [is_allowed(rules, "websearch") for rules in (without, with_provider, disabled)]
+    assert offered == [False, True, False]
+
+
+async def test_opencode_2_full_mode_allows_everything_but_web_search_without_a_provider() -> None:
+    rules: Final = first_permission(await first_turn(OPENCODE_2, permissions="full"))
+    assert rules == {"*": "allow", "websearch": "deny"}
+
+
+@pytest.mark.parametrize("printed", ["opencode v2.0.0\n", "2.2.7\n"])
+async def test_early_opencode_2_is_refused_with_the_version_to_upgrade_to(printed: str) -> None:
+    with pytest.raises(HarnessInstallFailed, match=r"Upgrade to opencode 2\.3\.0"):
+        await started(FakeSandbox(version=CompletedRun(printed, "", 0)))
+
+
+@pytest.mark.parametrize(("native", "name"), [("shell", "bash"), ("subagent", "task")])
+def test_opencode_2_tool_names_match_the_opencode_1_ones(native: str, name: str) -> None:
+    part: Final = {"tool": native, "callID": "c1", "state": {"status": "completed", "input": {}, "output": "ok"}}
+    call: Final = CONFIG.transform_stream_line({"type": "tool_use", "part": part}, CONFIG.create_stream_state())[0]
+    assert isinstance(call, ToolCall)
+    assert (call.name, call.native_name, call.builtin) == (name, native, True)
+
+
+def test_opencode_2_provider_error_reaches_the_caller() -> None:
+    state: Final = CONFIG.create_stream_state()
+    error: Final = {"type": "provider.invalid-request", "message": "model does not exist"}
+    CONFIG.transform_stream_line({"type": "error", "error": error}, state)
+    with pytest.raises(HarnessTurnError, match="model does not exist"):
+        CONFIG.transform_turn_response(make_ctx(), state, 0, ())
+
+
+async def test_version_is_read_from_the_opencode_that_options_env_puts_on_the_path() -> None:
+    sandbox: Final = FakeSandbox(version_by_path={"/opt/opencode2/bin": OPENCODE_2})
+    handler, ctx, _ = await started(sandbox, options=OpenCodeOptions(env={"PATH": "/opt/opencode2/bin"}))
+    sandbox.outputs.append(fixture_proc("turn1_write_read.jsonl"))
+    await collect(handler, ctx, "hi")
+    assert sandbox.execs[0]["env"]["PATH"] == "/opt/opencode2/bin"
+    assert "--pure" not in sandbox.execs[0]["cmd"]
+
+
+@pytest.mark.parametrize("key", ["providers", "permissions", "policies", "plugins"])
+async def test_opencode_2_config_names_are_rejected_only_on_opencode_2(key: str) -> None:
+    options: Final = OpenCodeOptions(config={key: {}})
+    await started(FakeSandbox(), options=options)
+    with pytest.raises(OptionsMismatch, match=key):
+        await started(FakeSandbox(version=OPENCODE_2), options=options)
+
+
+async def test_opencode_2_keeps_its_saved_sessions_apart_from_opencode_1() -> None:
+    folders: Final = [
+        [cmd[-1] for cmd in (await started(FakeSandbox(version=version)))[2].runs if PERSIST_DIR_SCRIPT in cmd]
+        for version in (CompletedRun("1.19.3\n", "", 0), OPENCODE_2)
+    ]
+    assert folders == [["opencode"], ["opencode2"]]
+
+
+async def test_version_check_leaves_no_folders_in_the_users_home_or_the_session() -> None:
+    _, _, sandbox = await started()
+    folders: Final = [sandbox.version_env[f"XDG_{name}_HOME"] for name in ("CONFIG", "DATA", "STATE", "CACHE")]
+    assert all(folder.startswith("/tmp/oc-1/") for folder in folders)
+    assert not any(folder.startswith(f"/tmp/oc-1/{XDG_DIRNAME}/") for folder in folders)
+
+
+async def test_restart_follows_an_opencode_downgrade() -> None:
+    handler, ctx, sandbox = await started(FakeSandbox(version=OPENCODE_2))
+    sandbox.version = CompletedRun("1.19.3\n", "", 0)
+    await handler.start(ctx)
+    sandbox.outputs.append(fixture_proc("turn1_write_read.jsonl"))
+    await collect(handler, ctx, "hi")
+    assert sandbox.execs[0]["cmd"][:3] == ["opencode", "run", "--pure"]
+
+
 def test_options_config_cannot_add_plugins():
     with pytest.raises(OptionsMismatch, match="plugin"):
         validate_user_config({"plugin": ["./evil.js"]})
 
 
-def test_endpoint_request_fixture_documents_contract():
-    requests = load_fixture("endpoint_requests.jsonl")
-    assert {r["path"] for r in requests} == {"/v1/chat/completions"}
-    assert all(r["stream"] is True for r in requests)
-    assert all(r["stream_options"] == {"include_usage": True} for r in requests)
+IMAGE_INPUT: Final[Mapping[str, object]] = {
+    "attachment": True,
+    "modalities": {"input": ["text", "image"], "output": ["text"]},
+}
+GATEWAY: Final = GatewayTarget(api_base="http://gateway.test", api_key="sk-test")
+UNLISTED: Final = "a-group-the-model-map-does-not-list"
+
+
+@pytest.mark.parametrize(
+    ("model", "gateway", "declared"),
+    [
+        ("claude-haiku-4-5-20251001", None, IMAGE_INPUT),
+        ("gpt-3.5-turbo", None, {}),
+        (UNLISTED, None, IMAGE_INPUT),
+        ("ollama/a-model-the-model-map-does-not-list", None, IMAGE_INPUT),
+        ("gpt-3.5-turbo", GATEWAY, {}),
+        (UNLISTED, GATEWAY, IMAGE_INPUT),
+    ],
+)
+def test_model_takes_images_unless_the_model_map_lists_it_without_vision(
+    model: str, gateway: GatewayTarget | None, declared: Mapping[str, object]
+) -> None:
+    config: Final = setup_config(setup_for(make_ctx(model=model, gateway=gateway)))
+    assert config["provider"]["litellm"]["models"] == {model: declared}
+
+
+def test_gateway_group_lookup_prints_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    setup_for(make_ctx(model=UNLISTED, gateway=GATEWAY))
+    assert capsys.readouterr().out == ""

@@ -64,7 +64,7 @@ pub fn system_prompt(blocks: Vec<Recognized<ContentBlock>>) -> Recognized<System
 
 /// Every block typed, or every block as JSON when one of them did not parse.
 fn known_blocks(blocks: Vec<Recognized<ContentBlock>>) -> Result<Vec<ContentBlock>, Vec<Value>> {
-    if blocks.iter().all(|block| block.known().is_some()) {
+    if blocks.iter().all(|block| block.as_known().is_some()) {
         return Ok(blocks
             .into_iter()
             .filter_map(|block| match block {
@@ -131,7 +131,7 @@ pub fn opens_with_tool_results(message: &Recognized<Message>) -> bool {
                 && matches!(
                     &message.content,
                     MessageContent::Blocks(blocks)
-                        if blocks.first().and_then(|block| block.block_type.as_ref()) == Some(&ContentBlockType::ToolResult)
+                        if blocks.first().and_then(ContentBlock::known_type) == Some(&ContentBlockType::ToolResult)
                 )
         }
         Recognized::Unrecognized(message) => {

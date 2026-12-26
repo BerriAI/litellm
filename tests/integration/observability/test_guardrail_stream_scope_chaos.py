@@ -18,6 +18,7 @@ from typing import Final, Literal, TypeAlias, cast
 import httpx
 import pytest
 import yaml
+from integration._support.budget import case_timeout_seconds
 from integration._support.client import Gateway, JsonValue, eventually
 from integration._support.database import read_rows
 from integration._support.process import OwnedProxy, owned_proxy_process
@@ -870,7 +871,7 @@ def _postgres_is_running(cluster: PostgresCluster) -> bool:
     return state.returncode == 0 and state.stdout.strip() == "true"
 
 
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(case_timeout_seconds())
 def test_h5_stored_scope_survives_owned_postgres_outage_and_recovers_once(
     rig: ChaosRig,
     tmp_path: Path,

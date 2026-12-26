@@ -196,33 +196,20 @@ class AttachmentRegistry:
         if attachment.is_global():
             return "scope:*"
 
-        reasons: Final = []
-        if attachment.tags and context.tags:
-            matching_tags: Final = [t for t in context.tags if PolicyMatcher.matches_pattern(t, attachment.tags)]
-            if matching_tags:
-                reasons.append(f"tag:{matching_tags[0]}")
-        if attachment.teams and context.team_alias:
-            reasons.append(f"team:{context.team_alias}")
-        if attachment.keys and context.key_alias:
-            reasons.append(f"key:{context.key_alias}")
-        if attachment.models and context.model:
-            reasons.append(f"model:{context.model}")
+        matching_tags: Final = (
+            [t for t in context.tags if PolicyMatcher.matches_pattern(t, attachment.tags)]
+            if attachment.tags and context.tags
+            else []
+        )
+        candidates: Final = (
+            f"tag:{matching_tags[0]}" if matching_tags else None,
+            f"team:{context.team_alias}" if attachment.teams and context.team_alias else None,
+            f"key:{context.key_alias}" if attachment.keys and context.key_alias else None,
+            f"model:{context.model}" if attachment.models and context.model else None,
+        )
+        reasons: Final = [reason for reason in candidates if reason is not None]
 
         return "+".join(reasons) if reasons else "scope:default"
-
-    def is_policy_attached(self, policy_name: str, context: PolicyMatchContext) -> bool:
-        """
-        Check if a specific policy is attached to the given context.
-
-        Args:
-            policy_name: Name of the policy to check
-            context: The request context to match against
-
-        Returns:
-            True if the policy is attached to a matching scope
-        """
-        attached: Final = self.get_attached_policies(context)
-        return policy_name in attached
 
     def get_all_attachments(self) -> list[PolicyAttachment]:
         """
@@ -241,18 +228,6 @@ class AttachmentRegistry:
             Tuple of config-defined PolicyAttachment objects
         """
         return self._config_attachments
-
-    def get_attachments_for_policy(self, policy_name: str) -> list[PolicyAttachment]:
-        """
-        Get all attachments for a specific policy.
-
-        Args:
-            policy_name: Name of the policy
-
-        Returns:
-            List of attachments for the policy
-        """
-        return [a for a in self._attachments if a.policy == policy_name]
 
     def is_initialized(self) -> bool:
         """
@@ -281,37 +256,6 @@ class AttachmentRegistry:
         self._attachments.append(attachment)
         self._initialized = True
         verbose_proxy_logger.debug("Added attachment for policy: %s", attachment.policy)
-
-    def remove_attachments_for_policy(self, policy_name: str) -> int:
-        """
-        Remove all attachments for a specific policy.
-
-        Args:
-            policy_name: Name of the policy
-
-        Returns:
-            Number of attachments removed
-        """
-        original_count: Final = len(self._attachments)
-        self._attachments = [a for a in self._attachments if a.policy != policy_name]
-        removed_count: Final = original_count - len(self._attachments)
-        if removed_count > 0:
-            verbose_proxy_logger.debug("Removed %s attachment(s) for policy: %s", removed_count, policy_name)
-        return removed_count
-
-    def remove_attachment_by_id(self, attachment_id: str) -> bool:
-        """
-        Remove an attachment by its ID (for DB-synced attachments).
-
-        Args:
-            attachment_id: The ID of the attachment to remove
-
-        Returns:
-            True if removed, False if not found
-        """
-        # Note: In-memory attachments don't have IDs, so this is primarily
-        # for consistency after DB operations
-        return False
 
     # ─────────────────────────────────────────────────────────────────────────
     # Database CRUD Methods
