@@ -7,9 +7,10 @@ proxy config, it must never be forwarded to the upstream provider's request
 body. OpenAI/Anthropic reject unknown body params with HTTP 400.
 """
 
-from unittest.mock import MagicMock
+import json
 
-from openai._legacy_response import LegacyAPIResponse
+import httpx
+from openai import OpenAI
 
 import litellm
 from litellm.types.utils import all_litellm_params
@@ -21,15 +22,12 @@ def test_use_chat_completions_api_is_a_known_litellm_param():
 
 
 def test_use_chat_completions_api_not_forwarded_as_provider_param():
-    forwarded = get_non_default_completion_params(
-        {"use_chat_completions_api": True, "temperature": 0.5}
-    )
+    forwarded = get_non_default_completion_params({"use_chat_completions_api": True, "temperature": 0.5})
     assert "use_chat_completions_api" not in forwarded
 
 
-def test_completion_does_not_leak_flag_into_provider_request_body():
-    mock_response = MagicMock()
-    mock_response.model_dump.return_value = {
+def test_completion_does_not_leak_flag_into_provider_request_body() -> None:
+    response = {
         "id": "chatcmpl-1",
         "object": "chat.completion",
         "created": 1234567890,
@@ -48,25 +46,26 @@ def test_completion_does_not_leak_flag_into_provider_request_body():
         },
     }
 
-    mock_raw_response = MagicMock(spec=LegacyAPIResponse)
-    mock_raw_response.headers = {}
-    mock_raw_response.parse.return_value = mock_response
+    requests: list[httpx.Request] = []
 
-    mock_client = MagicMock()
-    mock_client.post.return_value = (
-        mock_raw_response
-    )
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=response)
 
-    litellm.completion(
-        model="openai/gpt-4o-mini",
-        messages=[{"role": "user", "content": "hi"}],
-        use_chat_completions_api=True,
+    with OpenAI(
         api_key="sk-test",
-        client=mock_client,
-    )
-
-    create_kwargs = (
-        mock_client.post.call_args.kwargs
-    )
-    assert "use_chat_completions_api" not in create_kwargs
-    assert "use_chat_completions_api" not in (create_kwargs.get("extra_body") or {})
+        max_retries=1,
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    ) as client:
+        litellm.completion(
+            model="openai/gpt-4o-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            use_chat_completions_api=True,
+            api_key="sk-test",
+            client=client,
+            num_retries=0,
+        )
+    (request,) = requests
+    body = json.loads(request.content)
+    assert "use_chat_completions_api" not in body
+    assert "use_chat_completions_api" not in (body.get("extra_body") or {})
