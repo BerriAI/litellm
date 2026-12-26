@@ -11,6 +11,7 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.google_genai import agenerate_content, agenerate_content_stream
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
@@ -1463,3 +1464,142 @@ def test_proxy_forwards_client_anthropic_headers_to_opencode_native_messages_onl
             scoped, provider, native_anthropic_messages=True
         ) == {"anthropic-beta": "client-beta-1"}
         assert ProviderSpecificHeaderUtils.get_provider_specific_headers(scoped, provider) == {}
+
+
+NATIVE_GEMINI_REQUEST: Final[Mapping[str, object]] = {
+    "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+    "tools": [{"functionDeclarations": [{"name": "lookup", "parameters": {"type": "object"}}]}],
+    "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+    "systemInstruction": {"parts": [{"text": "be brief"}]},
+    "generationConfig": {"maxOutputTokens": 64, "thinkingConfig": {"thinkingLevel": "low", "includeThoughts": True}},
+}
+
+NATIVE_GEMINI_REPLY: Final[Mapping[str, object]] = {
+    "responseId": "reply-1",
+    "modelVersion": "fixture-gemini-001",
+    "candidates": [
+        {
+            "index": 0,
+            "finishReason": "STOP",
+            "content": {
+                "role": "model",
+                "parts": [
+                    {"text": "planning", "thought": True},
+                    {"functionCall": {"id": "call-1", "name": "lookup", "args": {}}, "thoughtSignature": "c2ln"},
+                ],
+            },
+        }
+    ],
+    "usageMetadata": {
+        "promptTokenCount": 10,
+        "candidatesTokenCount": 5,
+        "thoughtsTokenCount": 7,
+        "cachedContentTokenCount": 4,
+        "totalTokenCount": 22,
+        "cost": 0.0123,
+        "opencode": {"list_cost": 0.0456},
+    },
+}
+
+NATIVE_GEMINI_ROUTES: Final = [
+    ("opencode", "https://opencode.ai/inference/google/v1beta/models/fixture-gemini", 0.0123),
+    ("opencode_go", "https://opencode.ai/inference/go/google/v1beta/models/fixture-gemini", 0.0456),
+]
+
+
+def _native_gemini_call_args(provider: str) -> Mapping[str, object]:
+    return {
+        "model": f"{provider}/fixture-gemini",
+        "contents": NATIVE_GEMINI_REQUEST["contents"],
+        "tools": NATIVE_GEMINI_REQUEST["tools"],
+        "config": NATIVE_GEMINI_REQUEST["generationConfig"],
+        "toolConfig": NATIVE_GEMINI_REQUEST["toolConfig"],
+        "systemInstruction": NATIVE_GEMINI_REQUEST["systemInstruction"],
+        "api_key": "console-key",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "url", "reported_cost"), NATIVE_GEMINI_ROUTES)
+async def test_native_generate_content_sends_the_callers_body_and_returns_the_upstream_reply(
+    opencode_catalog: None, cost_recorder: CostRecorder, provider: str, url: str, reported_cost: float
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=NATIVE_GEMINI_REPLY))
+        response: Final = await agenerate_content(
+            **_native_gemini_call_args(provider), extra_headers={"x-opencode-session": "conversation-1"}
+        )
+        cost: Final = await logged_cost(cost_recorder)
+    sent: Final = route.calls.last.request
+    assert str(sent.url) == f"{url}:generateContent"
+    assert json.loads(sent.content) == NATIVE_GEMINI_REQUEST
+    assert sent.headers["x-opencode-session"] == "conversation-1"
+    assert sent.headers["authorization"] == "Bearer console-key"
+    assert response.model_dump(by_alias=True, exclude_none=True) == NATIVE_GEMINI_REPLY
+    assert cost == reported_cost
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "url", "reported_cost"), NATIVE_GEMINI_ROUTES)
+async def test_native_stream_generate_content_relays_upstream_events_and_bills_the_reported_cost(
+    opencode_catalog: None, cost_recorder: CostRecorder, provider: str, url: str, reported_cost: float
+) -> None:
+    events: Final = (
+        {"responseId": "reply-1", "candidates": NATIVE_GEMINI_REPLY["candidates"]},
+        {"responseId": "reply-1", "usageMetadata": NATIVE_GEMINI_REPLY["usageMetadata"]},
+    )
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in events).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = await agenerate_content_stream(
+            **_native_gemini_call_args(provider), extra_headers={"x-opencode-session": "conversation-1"}
+        )
+        relayed: Final = [json.loads(chunk.decode().removeprefix("data: ")) async for chunk in stream]
+        cost: Final = await logged_cost(cost_recorder)
+    sent: Final = route.calls.last.request
+    assert str(sent.url) == f"{url}:streamGenerateContent?alt=sse"
+    assert json.loads(sent.content) == NATIVE_GEMINI_REQUEST
+    assert relayed == list(events)
+    assert cost == reported_cost
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+@pytest.mark.parametrize(
+    ("session_args", "expected"),
+    [
+        ({}, None),
+        ({"litellm_session_id": "trace-1"}, "trace-1"),
+        ({"litellm_session_id": "trace-1", "extra_headers": {"x-opencode-session": "client-1"}}, "client-1"),
+    ],
+)
+async def test_native_generate_content_only_sends_a_session_the_caller_supplied(
+    opencode_catalog: None, provider: str, session_args: Mapping[str, object], expected: str | None
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=NATIVE_GEMINI_REPLY))
+        await agenerate_content(**_native_gemini_call_args(provider), **session_args)
+    assert route.calls.last.request.headers.get("x-opencode-session") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+async def test_native_generate_content_on_a_chat_format_model_still_goes_through_chat_completions(
+    opencode_catalog: None, provider: str
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(200, json=upstream_reply("chat", "fixture-chat"))
+        )
+        await agenerate_content(
+            model=f"{provider}/fixture-chat",
+            contents=NATIVE_GEMINI_REQUEST["contents"],
+            api_key="console-key",
+            extra_headers={"x-opencode-session": "conversation-1"},
+        )
+    assert route.calls.last.request.url.path.endswith("/v1/chat/completions")

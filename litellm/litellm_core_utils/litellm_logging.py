@@ -3992,17 +3992,8 @@ class Logging(LiteLLMLoggingBaseClass):
         if isinstance(result, ModelResponse) or not isinstance(result, (BaseModel, dict)):
             return None
         try:
-            import httpx
-
             completion_response = result.model_dump(by_alias=True) if isinstance(result, BaseModel) else dict(result)
-            return litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
-                completion_response=completion_response,
-                model_response=ModelResponse(),
-                model=self.model or "",
-                logging_obj=self,
-                raw_response=httpx.Response(status_code=200, headers={}),
-                keeps_requested_audio_format=True,
-            )
+            return self._generate_content_model_response(completion_response)
         except Exception as e:  # noqa: BLE001 - cost normalization must never break the response path
             verbose_logger.debug("generate_content response cost normalization failed: %s", e)
             return None
@@ -7859,24 +7850,34 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         Handles logging for Google GenAI generate content responses.
         """
-        import httpx
-
         httpx_response: Final[Response | None] = self.model_call_details.get("httpx_response", None)
         if httpx_response is None:
             raise ValueError("Google GenAI Generate Content: httpx_response is None")
-        decoded_body: Final = _DECODED_BODY.validate_python(httpx_response.json())
-        result = litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
-            completion_response=require_attributes(decoded_body, dict[str, object], "get"),
-            model_response=litellm.ModelResponse(),
-            model=self.model,
+        return self._generate_content_model_response(
+            require_attributes(_DECODED_BODY.validate_python(httpx_response.json()), dict[str, object], "get")
+        )
+
+    def _generate_content_model_response(
+        self,
+        body: dict[str, object],  # mutable-ok: the Gemini transformation takes a dict
+    ) -> ModelResponse:
+        import httpx
+
+        model_response: Final = litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
+            completion_response=body,
+            model_response=ModelResponse(),
+            model=self.model or "",
             logging_obj=self,
-            raw_response=httpx.Response(
-                status_code=200,
-                headers={},
-            ),
+            raw_response=httpx.Response(status_code=200, headers={}),
             keeps_requested_audio_format=True,
         )
-        return result
+        set_response_cost_in_hidden_params(
+            model_response,
+            native_messages_reported_cost(
+                body.get("usageMetadata"), self.model_call_details.get("custom_llm_provider")
+            ),
+        )
+        return model_response
 
     def _handle_a2a_response_logging(self, result: object) -> object:
         """

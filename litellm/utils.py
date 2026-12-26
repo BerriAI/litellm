@@ -13242,6 +13242,18 @@ class ProviderConfigManager:
             if not uses_vertex_gemini_api(model, litellm_params):
                 return None
             return VertexAIGoogleGenAIConfig()
+        elif provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.common_utils import opencode_endpoint
+            from litellm.llms.opencode.google_genai.transformation import (
+                OpenCodeGoGoogleGenAIConfig,
+                OpenCodeGoogleGenAIConfig,
+            )
+
+            if opencode_endpoint(model, provider.value) != "/v1beta/models":
+                return None
+            return (
+                OpenCodeGoGoogleGenAIConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeGoogleGenAIConfig()
+            )
         return None
 
 
