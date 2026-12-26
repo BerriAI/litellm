@@ -23,6 +23,8 @@ import { KeyResponse } from "@/components/key_team_helpers/key_list";
 import { useKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { useAccessGroups } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
+import { useGrantableServices } from "@/app/(dashboard)/hooks/services/useServices";
+import { MultiSelect } from "@/components/shared/MultiSelect";
 import AccessGroupSelector from "@/components/common_components/AccessGroupSelector";
 import KeyInfoView from "@/components/templates/key_info_view";
 import MCPServerSelector from "@/components/mcp_server_management/MCPServerSelector";
@@ -175,6 +177,7 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
 
   const selectedAgentTypeInfo = agentTypeMetadata.find((info) => info.agent_type === detectedAgentType);
   const watchedFormValues = useWatch({ control: form.control });
+  const grantableServices = useGrantableServices();
   const mcpSelection = useWatch({ control: form.control, name: "allowed_mcp_servers_and_groups" });
   const mcpToolPermissions = useWatch({ control: form.control, name: "mcp_tool_permissions" });
   const { data: mcpServers = [] } = useMCPServers();
@@ -432,6 +435,13 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
               }}
             />
 
+            {agent.object_permission?.services && agent.object_permission.services.length > 0 && (
+              <div className="mt-6">
+                <h3 className="text-lg font-medium">{t("services.grant.title")}</h3>
+                <p className="mt-2 text-sm">{agent.object_permission.services.join(", ")}</p>
+              </div>
+            )}
+
             {agent.object_permission &&
               (agent.object_permission.mcp_servers?.length ||
                 agent.object_permission.mcp_access_groups?.length ||
@@ -604,6 +614,22 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
                         <Separator className="my-6" />
                         <h3 className="text-lg font-medium mb-4">{t("agents.info.settings.mcpServers.title")}</h3>
                         <FieldGroup>
+                          {grantableServices && (
+                            <AgentFormField
+                              name="allowed_services"
+                              label={labelWithHint(t("services.grant.label"), t("services.grant.agentHint"))}
+                            >
+                              {({ value, onChange, id }) => (
+                                <MultiSelect
+                                  id={id}
+                                  options={grantableServices.map((name) => ({ label: name, value: name }))}
+                                  value={Array.isArray(value) ? (value as string[]) : []}
+                                  onValueChange={onChange}
+                                  placeholder={t("services.grant.placeholder")}
+                                />
+                              )}
+                            </AgentFormField>
+                          )}
                           <AgentFormField
                             name="allowed_mcp_servers_and_groups"
                             label={labelWithHint(

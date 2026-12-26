@@ -1134,6 +1134,7 @@ from litellm.proxy.route_priority import hot_routes_first
 from litellm.proxy.search_endpoints.endpoints import router as search_router
 from litellm.proxy.services.configured import load_configured_services, refuse_names_in_config_and_database
 from litellm.proxy.services.connection_endpoints import router as service_connection_router
+from litellm.proxy.services.endpoints import management_router as services_management_router
 from litellm.proxy.services.endpoints import router as services_router
 from litellm.proxy.services.relay_endpoints import relay_router as service_relay_router
 from litellm.proxy.services.runtime import SERVICES, describe_session_services
@@ -25304,6 +25305,7 @@ include_router(app, moyai_router, RouteCategory.AUTH)
 include_router(app, agent_sessions_router(describe_session_services), RouteCategory.AUTH)
 include_router(app, service_connection_router, RouteCategory.USER_CREDENTIALS)
 include_router(app, services_router, RouteCategory.MANAGEMENT)
+include_router(app, services_management_router, RouteCategory.MANAGEMENT)
 include_router(app, service_relay_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, user_banner_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)

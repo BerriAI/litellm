@@ -2,7 +2,9 @@ import { LensCreateField } from "@/components/lens/LensControls";
 import { lensCreationMetadata, readLensPolicy, type LensPolicy } from "@/components/lens/lensPolicy";
 import { PageTabs, PageTabsBar, PageTabsTrigger } from "@/components/shared/Page";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
+import { useGrantableServices } from "@/app/(dashboard)/hooks/services/useServices";
 import useCan from "@/app/(dashboard)/hooks/useCan";
+import { MultiSelect } from "@/components/shared/MultiSelect";
 import AvailableTeamsPanel from "@/components/team/AvailableTeamsPanel";
 import TeamInfoView from "@/components/team/TeamInfo";
 import TeamSSOSettings from "@/components/TeamSSOSettings";
@@ -119,6 +121,7 @@ const buildTeamCreateFieldsSchema = (t: TFunction) =>
     allowed_agents_and_groups: z.object({ agents: z.array(z.string()), accessGroups: z.array(z.string()) }).optional(),
     object_permission_search_tools: z.array(z.string()).optional(),
     object_permission_skills: z.array(z.string()).optional(),
+    object_permission_services: z.array(z.string()).optional(),
   });
 
 type TeamCreateFormValues = z.infer<ReturnType<typeof buildTeamCreateFieldsSchema>>;
@@ -151,6 +154,7 @@ const EMPTY_TEAM_CREATE_VALUES: TeamCreateFormValues = {
   allowed_agents_and_groups: undefined,
   object_permission_search_tools: undefined,
   object_permission_skills: undefined,
+  object_permission_services: undefined,
 };
 
 const ADDITIONAL_SETTINGS_FIELDS = [
@@ -239,6 +243,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
   const [additionalSettingsOpen, setAdditionalSettingsOpen] = useState(false);
   const [mcpSettingsOpen, setMcpSettingsOpen] = useState(false);
   const [agentSettingsOpen, setAgentSettingsOpen] = useState(false);
+  const grantableServices = useGrantableServices();
   const [searchToolSettingsOpen, setSearchToolSettingsOpen] = useState(false);
   const [skillSettingsOpen, setSkillSettingsOpen] = useState(false);
 
@@ -546,6 +551,14 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
           formValues.object_permission.skills = formValues.object_permission_skills;
         }
         delete formValues.object_permission_skills;
+
+        if (formValues.object_permission_services?.length > 0) {
+          formValues.object_permission = {
+            ...formValues.object_permission,
+            services: formValues.object_permission_services,
+          };
+        }
+        delete formValues.object_permission_services;
 
         // Add model_aliases if any are defined
         if (Object.keys(modelAliases).length > 0) {
@@ -1303,6 +1316,25 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
                       </FormField>
                     </CollapsibleContent>
                   </Collapsible>
+
+                  {grantableServices && (
+                    <FormField
+                      control={form.control}
+                      name="object_permission_services"
+                      className="mt-8"
+                      label={labelWithHint(t("services.grant.label"), t("services.grant.teamHint"))}
+                    >
+                      {({ id, value, onChange }) => (
+                        <MultiSelect
+                          id={id}
+                          options={grantableServices.map((name) => ({ label: name, value: name }))}
+                          value={value ?? []}
+                          onValueChange={onChange}
+                          placeholder={t("services.grant.placeholder")}
+                        />
+                      )}
+                    </FormField>
+                  )}
 
                   <Collapsible
                     open={skillSettingsOpen}

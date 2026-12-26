@@ -35,6 +35,13 @@ export const codeSamples = {
     envJson: '{\n  "KEY": "value"\n}',
     toolSearchToolNames: "my_server-get_rates\nmy_server-list_accounts",
   },
+  services: {
+    setting: "general_settings.enable_agent_sessions: true",
+    url: "https://api.example.com",
+    extraHost: "uploads.example.com",
+    host: "db.example.com:5432",
+    prefix: "Bearer",
+  },
   memory: {
     metadataJson: '{"tags": ["example"]}',
   },
