@@ -11,6 +11,7 @@ implement the LiteLLM BaseConfig interface.  Heavy-lifting lives in:
 
 import json
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -27,7 +28,14 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     messages_with_file_parts_as_image_urls,
     system_messages_first,
 )
-from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    configured_reasoning_effort_rounding,
+    declared_reasoning_efforts_for_model,
+)
+from litellm.litellm_core_utils.reasoning_effort_strength import (
+    DEFAULT_REASONING_EFFORT,
+    nearest_declared_reasoning_effort,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
@@ -329,16 +337,58 @@ def _model_supports_reasoning_effort(model: str) -> bool:
     return _declared_reasoning_efforts(model) != ()
 
 
-def _unsupported_reasoning_effort_reason(model: str, effort: object) -> str | None:
+@dataclass(frozen=True, slots=True)
+class _SendEffort:
+    level: object
+
+
+@dataclass(frozen=True, slots=True)
+class _OmitEffort:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _RefuseEffort:
+    reason: str
+
+
+def _normalized_effort(effort: str) -> str:
+    return "none" if effort.lower() == "disable" else effort.lower()
+
+
+def _effort_level(effort: object) -> object:
+    match effort:
+        case {"effort": str(level)}:
+            return _normalized_effort(level)
+        case Mapping():
+            return None
+        case str():
+            return _normalized_effort(effort)
+        case _:
+            return effort
+
+
+def _reasoning_effort_decision(model: str, effort: object) -> _SendEffort | _OmitEffort | _RefuseEffort:
     declared: Final = _declared_reasoning_efforts(model)
     if declared is None:
-        return None
+        return _SendEffort(effort)
     if declared == ():
-        return "the model map lists no reasoning_effort levels for it, so OCI would reject reasoningEffort"
-    requested: Final = "none" if isinstance(effort, str) and effort.lower() == "disable" else effort
-    if isinstance(requested, str) and requested.lower() in declared:
-        return None
-    return f"the model map lists only {', '.join(declared)} for it, so OCI would reject reasoningEffort {effort!r}"
+        return _RefuseEffort(
+            "the model map lists no reasoning_effort levels for it, so OCI would reject reasoningEffort"
+        )
+    level: Final = _effort_level(effort)
+    if level == DEFAULT_REASONING_EFFORT:
+        return _OmitEffort()
+    accepted: Final = (
+        nearest_declared_reasoning_effort(level, declared, configured_reasoning_effort_rounding())
+        if isinstance(level, str)
+        else None
+    )
+    if accepted in declared:
+        return _SendEffort(accepted)
+    return _RefuseEffort(
+        f"the model map lists only {', '.join(declared)} for it, so OCI would reject reasoningEffort {effort!r}"
+    )
 
 
 def get_vendor_from_model(model: str) -> OCIVendors:
@@ -471,21 +521,23 @@ class OCIChatConfig(BaseConfig):
         )
         for key, value in request_params.items():
             alias = param_map.get(key)
-            if (
-                key == "reasoning_effort"
-                and alias
-                and (unsupported_effort := _unsupported_reasoning_effort_reason(model, value)) is not None
-            ):
-                if drop_params or litellm.drop_params:
-                    warn_dropped_reasoning(key, value, model, f"{unsupported_effort}.", drop_params_gated=True)
-                    continue
-                raise OCIError(
-                    status_code=400,
-                    message=(
-                        f"param `reasoning_effort` value {value!r} is not supported on OCI model `{model}` "
-                        f"({unsupported_effort}); set drop_params=True to omit it"
-                    ),
-                )
+            if key == "reasoning_effort" and alias:
+                match _reasoning_effort_decision(model, value):
+                    case _SendEffort(level=level):
+                        adapted_params[alias] = level
+                    case _OmitEffort():
+                        pass
+                    case _RefuseEffort(reason=reason) if drop_params or litellm.drop_params:
+                        warn_dropped_reasoning(key, value, model, f"{reason}.", drop_params_gated=True)
+                    case _RefuseEffort(reason=reason):
+                        raise OCIError(
+                            status_code=400,
+                            message=(
+                                f"param `reasoning_effort` value {value!r} is not supported on OCI model `{model}` "
+                                f"({reason}); set drop_params=True to omit it"
+                            ),
+                        )
+                continue
             if alias is False:
                 # max_retries is a litellm-level control param (litellm applies
                 # retries itself); it is never a generation param OCI accepts, so

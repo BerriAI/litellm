@@ -2236,10 +2236,8 @@ class TestReasoningEffortGating:
                 drop_params=False,
             )
 
-    @pytest.mark.parametrize(
-        ("model", "effort"), [("xai.grok-4.6", "none"), ("xai.grok-4.7", "disable"), ("xai.grok-4.3", "xhigh")]
-    )
-    def test_an_effort_the_row_does_not_list_is_dropped_under_drop_params(self, local_model_cost_map, model, effort):
+    @pytest.mark.parametrize(("model", "effort"), [("xai.grok-4.6", "none"), ("xai.grok-4.7", "disable")])
+    def test_an_effort_the_row_cannot_take_is_dropped_under_drop_params(self, local_model_cost_map, model, effort):
         result = OCIChatConfig().map_openai_params(
             non_default_params={"reasoning_effort": effort, "temperature": 0.1},
             optional_params={},
@@ -2249,30 +2247,48 @@ class TestReasoningEffortGating:
         assert "reasoningEffort" not in result
         assert result["temperature"] == 0.1
 
-    @pytest.mark.parametrize(("model", "effort"), [("xai.grok-4.6", "none"), ("xai.grok-4.3", "xhigh")])
-    def test_an_effort_the_row_does_not_list_raises_without_drop_params(
-        self, local_model_cost_map, monkeypatch, model, effort
-    ):
+    def test_an_effort_the_row_cannot_take_raises_without_drop_params(self, local_model_cost_map, monkeypatch):
         monkeypatch.setattr(litellm, "drop_params", False)
-        with pytest.raises(OCIError, match=rf"reasoning_effort.*{effort}.*{re.escape(model)}"):
+        with pytest.raises(OCIError, match=r"reasoning_effort.*none.*xai\.grok-4\.6"):
             OCIChatConfig().map_openai_params(
-                non_default_params={"reasoning_effort": effort},
+                non_default_params={"reasoning_effort": "none"},
                 optional_params={},
-                model=model,
+                model="xai.grok-4.6",
                 drop_params=False,
             )
 
     @pytest.mark.parametrize(
-        ("model", "effort"), [("xai.grok-4.6", "low"), ("xai.grok-4.7", "high"), ("xai.grok-4.3", "none")]
+        ("model", "effort", "sent"),
+        [
+            ("xai.grok-4.6", "low", "low"),
+            ("xai.grok-4.7", "high", "high"),
+            ("xai.grok-4.3", "none", "none"),
+            ("xai.grok-4.3", "xhigh", "high"),
+            ("xai.grok-4.6", "max", "high"),
+            ("xai.grok-4.6", {"effort": "medium", "summary": "detailed"}, "medium"),
+        ],
     )
-    def test_an_effort_the_row_lists_is_forwarded(self, local_model_cost_map, model, effort):
+    def test_an_effort_is_sent_as_the_nearest_level_the_row_lists(
+        self, local_model_cost_map, monkeypatch, model, effort, sent
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
         result = OCIChatConfig().map_openai_params(
             non_default_params={"reasoning_effort": effort},
             optional_params={},
             model=model,
-            drop_params=True,
+            drop_params=False,
         )
-        assert result["reasoningEffort"] == effort
+        assert result["reasoningEffort"] == sent
+
+    def test_the_default_effort_is_left_to_oci(self, local_model_cost_map, monkeypatch):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        result = OCIChatConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "default"},
+            optional_params={},
+            model="xai.grok-4.7",
+            drop_params=False,
+        )
+        assert "reasoningEffort" not in result
 
     @pytest.mark.parametrize(
         "model", ["openai.gpt-5", "google.gemini-2.5-flash", "openai.gpt-oss-120b", "meta.llama-3.3-70b-instruct"]

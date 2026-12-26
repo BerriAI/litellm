@@ -887,10 +887,8 @@ OCI_GROK_ON_DEMAND_RETIREMENTS: Final = (
     "oci/xai.grok-3-mini",
     "oci/xai.grok-3-mini-fast",
     "oci/xai.grok-4",
-    "oci/xai.grok-4-fast-reasoning",
-    "oci/xai.grok-4-fast-non-reasoning",
-    "oci/xai.grok-4-1-fast-reasoning",
-    "oci/xai.grok-4-1-fast-non-reasoning",
+    "oci/xai.grok-4-fast",
+    "oci/xai.grok-4.1-fast",
     "oci/xai.grok-code-fast-1",
 )
 
