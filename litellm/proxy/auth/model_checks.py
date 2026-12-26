@@ -12,7 +12,7 @@ from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Final, TypeAlias, TypeVar
+from typing import Final, TypeAlias, TypeVar, get_args
 
 from pydantic import TypeAdapter
 
@@ -20,16 +20,30 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS
 from litellm.cost.shared.batch_rates import with_batch_rates
+from litellm.litellm_core_utils.aws_partition import get_aws_partition, is_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base, deployment_server
+from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
+from litellm.llms.azure.chat.gpt_reasoning_transformation import AzureOpenAIGPT5Config
+from litellm.llms.azure.chat.o_series_transformation import AZURE_O_SERIES_ROUTE
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
+from litellm.llms.bedrock.common_utils import (
+    BEDROCK_MODEL_ID_SPECS,
+    BEDROCK_ROUTING_PREFIXES,
+    BedrockAgentRoute,
+    BedrockRoute,
+    get_all_bedrock_regions,
+    get_bedrock_cross_region_inference_regions,
+)
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
 from litellm.llms.ollama.common_utils import server_reported_model_info
+from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, uses_vertex_gemini_api
+from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
 from litellm.proxy.common_utils.model_listing_utils import (
@@ -39,7 +53,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     dispatched_model,
 )
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
-from litellm.responses.main import strip_responses_routing_prefix
+from litellm.responses.main import RESPONSES_ROUTING_PREFIX, strip_responses_routing_prefix
 from litellm.router import Router
 from litellm.router_api import RouterRegistry, fallback_chain
 from litellm.router_rust.surface.registry import cost_map_backend_model
@@ -61,9 +75,6 @@ LLM_PROVIDER_PREFIXES: Final = frozenset(llm_provider.value for llm_provider in 
 _PROVIDERS_WITH_ROUTES_THE_CATALOG_LOOKUP_CANNOT_PARSE: Final = frozenset(
     provider.value
     for provider in (
-        LlmProviders.AZURE,
-        LlmProviders.BEDROCK,
-        LlmProviders.VERTEX_AI,
         LlmProviders.HUGGINGFACE,
         LlmProviders.AWS_POLLY,
         LlmProviders.BLACK_FOREST_LABS,
@@ -112,7 +123,15 @@ _PROVIDER_BASE_URL_ENV_VARS_NOT_NAMED_AFTER_THE_PROVIDER: Final = MappingProxyTy
     }
 )
 _PROVIDERS_CHECKED_AGAINST_THE_CATALOG_BEHIND_AN_API_BASE: Final = frozenset(
-    provider.value for provider in (LlmProviders.TOGETHER_AI, LlmProviders.AZURE_AI, LlmProviders.WATSONX)
+    provider.value
+    for provider in (
+        LlmProviders.TOGETHER_AI,
+        LlmProviders.AZURE_AI,
+        LlmProviders.WATSONX,
+        LlmProviders.AZURE,
+        LlmProviders.BEDROCK,
+        LlmProviders.VERTEX_AI,
+    )
 )
 
 _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
@@ -968,25 +987,146 @@ def _provider_base_url_is_set_in_env(provider: str) -> bool:
     )
 
 
-def _endpoint_serves_the_provider_catalog(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
-    if provider in _PROVIDERS_CHECKED_AGAINST_THE_CATALOG_BEHIND_AN_API_BASE:
-        return True
+@dataclass(frozen=True, slots=True)
+class _DeploymentEndpoint:
+    serves_the_provider_catalog: bool
+    is_the_providers_own: bool
+
+
+def _deployment_endpoint(provider: str, litellm_params: LiteLLM_Params | None) -> _DeploymentEndpoint:
     deployment_api_base: Final = configured_api_base(litellm_params) if litellm_params is not None else None
-    return not (deployment_api_base or litellm.api_base or _provider_base_url_is_set_in_env(provider))
+    is_the_providers_own: Final = not (
+        deployment_api_base or litellm.api_base or _provider_base_url_is_set_in_env(provider)
+    )
+    return _DeploymentEndpoint(
+        serves_the_provider_catalog=is_the_providers_own
+        or provider in _PROVIDERS_CHECKED_AGAINST_THE_CATALOG_BEHIND_AN_API_BASE,
+        is_the_providers_own=is_the_providers_own,
+    )
+
+
+def _bedrock_routing_segments() -> Iterable[str]:
+    routes: Final[tuple[BedrockRoute, ...]] = get_args(BedrockRoute)
+    agent_routes: Final[tuple[BedrockAgentRoute, ...]] = get_args(BedrockAgentRoute)
+    return itertools.chain(
+        frozenset(routes).difference(agent_routes),
+        BEDROCK_MODEL_ID_SPECS,
+        (prefix.removesuffix("/") for prefix in BEDROCK_ROUTING_PREFIXES),
+        get_all_bedrock_regions(),
+    )
+
+
+def _azure_routing_segments() -> Iterable[str]:
+    return (
+        route.removesuffix("/")
+        for route in (
+            AZURE_O_SERIES_ROUTE,
+            AzureOpenAIGPT5Config.GPT5_SERIES_ROUTE,
+            RESPONSES_ROUTING_PREFIX,
+        )
+    )
+
+
+_ROUTING_SEGMENTS_BY_PROVIDER: Final[Mapping[str, Callable[[], Iterable[str]]]] = MappingProxyType(
+    {
+        LlmProviders.BEDROCK.value: _bedrock_routing_segments,
+        LlmProviders.AZURE.value: _azure_routing_segments,
+    }
+)
+
+
+@functools.cache
+def _known_routing_segments(provider: str) -> frozenset[str]:
+    routing_segments: Final = _ROUTING_SEGMENTS_BY_PROVIDER.get(provider)
+    return frozenset(routing_segments()) if routing_segments is not None else frozenset()
+
+
+_VERTEX_ROUTES_A_CALL_STRIPS: Final = frozenset(
+    (f"{VertexAIModelRoute.MODEL_GARDEN.value}/", f"{VertexAIModelRoute.PARTNER_MODELS.value}/")
+)
+
+
+def _call_strips_routing_prefix(provider: str, routing_prefix: str) -> bool:
+    if provider == LlmProviders.VERTEX_AI.value:
+        return (
+            VertexGeminiConfig.is_model_gemini_spec_model(routing_prefix)
+            or routing_prefix in _VERTEX_ROUTES_A_CALL_STRIPS
+        )
+    return frozenset(routing_prefix.removesuffix("/").split("/")) <= _known_routing_segments(provider)
 
 
 def _catalog_lookup_parses_route(provider: str, routing_prefix: str) -> bool:
     route: Final = f"{provider}/{routing_prefix}"
     return (
         provider not in _PROVIDERS_WITH_ROUTES_THE_CATALOG_LOOKUP_CANNOT_PARSE
+        and not _call_strips_routing_prefix(provider, routing_prefix)
         and route not in _ROUTES_THE_CATALOG_LOOKUP_CANNOT_PARSE
         and not route.startswith(_ROUTE_PREFIXES_THE_CATALOG_LOOKUP_CANNOT_PARSE)
     )
 
 
+def _cross_region_profile_geo(model_id: str) -> str | None:
+    geo: Final = model_id.partition(".")[0]
+    return geo if geo in get_bedrock_cross_region_inference_regions() else None
+
+
+def _partition_serving_geo(geo: str) -> str:
+    return get_aws_partition(f"{geo}-").partition
+
+
+def _names_a_cross_region_inference_profile_in(partition: str) -> Callable[[str], bool]:
+    def names_one(model_id: str) -> bool:
+        geo: Final = _cross_region_profile_geo(model_id)
+        return geo is not None and _partition_serving_geo(geo) == partition
+
+    return names_one
+
+
+def _names_a_foundation_model(model_id: str) -> bool:
+    return _cross_region_profile_geo(model_id) is None and "." in model_id and "/" not in model_id
+
+
+def _bedrock_ids_an_arn_route_can_reach(routing_prefix: str, provider_model_ids: tuple[str, ...]) -> tuple[str, ...]:
+    arn: Final = routing_prefix.removesuffix("/").rpartition("/")[2]
+    if not is_bedrock_arn(arn):
+        return provider_model_ids
+    match arn.rpartition(":")[2]:
+        case "inference-profile":
+            return tuple(filter(_names_a_cross_region_inference_profile_in(arn.split(":")[1]), provider_model_ids))
+        case "foundation-model":
+            return tuple(filter(_names_a_foundation_model, provider_model_ids))
+        case _:
+            return ()
+
+
+def _names_a_gemini_api_model(model_id: str) -> bool:
+    return "/" not in model_id and uses_vertex_gemini_api(model_id)
+
+
+_PROVIDERS_WHOSE_ROUTED_CALLS_SEND_A_LATEST_ALIAS_UNRESOLVED: Final = frozenset(
+    (LlmProviders.BEDROCK.value, LlmProviders.VERTEX_AI.value)
+)
+
+
+def _ids_a_routed_call_resolves(
+    provider: str, routing_prefix: str, provider_model_ids: tuple[str, ...], endpoint: _DeploymentEndpoint
+) -> tuple[str, ...]:
+    if (
+        not routing_prefix
+        or not endpoint.is_the_providers_own
+        or provider not in _PROVIDERS_WHOSE_ROUTED_CALLS_SEND_A_LATEST_ALIAS_UNRESOLVED
+    ):
+        return provider_model_ids
+    return tuple(model_id for model_id in provider_model_ids if not is_model_latest_alias(model_id, provider))
+
+
 def _model_ids_a_route_can_reach(
     provider: str, routing_prefix: str, provider_model_ids: tuple[str, ...]
 ) -> tuple[str, ...]:
+    if provider == LlmProviders.BEDROCK.value:
+        return _bedrock_ids_an_arn_route_can_reach(routing_prefix, provider_model_ids)
+    if provider == LlmProviders.VERTEX_AI.value and VertexGeminiConfig.is_model_gemini_spec_model(routing_prefix):
+        return tuple(filter(_names_a_gemini_api_model, provider_model_ids))
     if not f"{provider}/{routing_prefix}".startswith(_FIREWORKS_ROUTER_ROUTES):
         return provider_model_ids
     return tuple(
@@ -1008,11 +1148,11 @@ def _ids_routing_to_catalog_models(
     provider: str,
     catalog_ids: Sequence[str],
     routes_to_model: Callable[[str, str], bool],
-    endpoint_serves_the_catalog: bool,
+    endpoint: _DeploymentEndpoint,
 ) -> tuple[str, ...]:
     if name_pattern.count("*") > deployment_pattern.count("*"):
         return _catalog_ids_a_wider_name_matches(
-            name_pattern, deployment_pattern, provider, catalog_ids, routes_to_model, endpoint_serves_the_catalog
+            name_pattern, deployment_pattern, provider, catalog_ids, routes_to_model, endpoint
         )
     if name_pattern.count("*") != deployment_pattern.count("*") or _lists_name_fragments(
         name_pattern, deployment_pattern
@@ -1027,7 +1167,9 @@ def _ids_routing_to_catalog_models(
     routing_prefix: Final = deployment_model_pattern_without_provider.removesuffix(catalog_pattern)
     reaches_catalog_model: Final = (
         _routes_to_catalog_model(routes_to_model, provider, frozenset(provider_model_ids))
-        if routing_prefix and endpoint_serves_the_catalog and _catalog_lookup_parses_route(provider, routing_prefix)
+        if routing_prefix
+        and endpoint.serves_the_provider_catalog
+        and _catalog_lookup_parses_route(provider, routing_prefix)
         else routes_to_model
     )
     deployment_model_pattern: Final = f"{provider_id_prefix}{catalog_pattern}"
@@ -1035,7 +1177,11 @@ def _ids_routing_to_catalog_models(
     name_regex: Final = re.compile(PatternMatchRouter().pattern_to_regex(name_pattern))
     catalog_matches: Final = (
         deployment_regex.fullmatch(f"{provider_id_prefix}{model_id}")
-        for model_id in _model_ids_a_route_can_reach(provider, routing_prefix, provider_model_ids)
+        for model_id in _model_ids_a_route_can_reach(
+            provider,
+            routing_prefix,
+            _ids_a_routed_call_resolves(provider, routing_prefix, provider_model_ids, endpoint),
+        )
     )
     listed_ids: Final = (
         (
@@ -1147,13 +1293,13 @@ def _catalog_ids_a_wider_name_matches(
     provider: str,
     catalog_ids: Sequence[str],
     routes_to_model: Callable[[str, str], bool],
-    endpoint_serves_the_catalog: bool,
+    endpoint: _DeploymentEndpoint,
 ) -> tuple[str, ...]:
     name_regex: Final = _wildcard_name_regex(name_pattern)
     return tuple(
         catalog_id
         for catalog_id in _ids_routing_to_catalog_models(
-            deployment_pattern, deployment_pattern, provider, catalog_ids, routes_to_model, endpoint_serves_the_catalog
+            deployment_pattern, deployment_pattern, provider, catalog_ids, routes_to_model, endpoint
         )
         if name_regex.fullmatch(catalog_id)
     )
@@ -1367,7 +1513,7 @@ def _known_models_from_wildcard(
             provider=provider,
             catalog_ids=wildcard_models if has_provider_prefix else _without_azure_placeholder(wildcard_models),
             routes_to_model=routes_to_model,
-            endpoint_serves_the_catalog=_endpoint_serves_the_provider_catalog(provider, litellm_params),
+            endpoint=_deployment_endpoint(provider, litellm_params),
         )
     if wildcard_suffix != "*":
         model_prefix: Final = wildcard_suffix.replace("*", "")
