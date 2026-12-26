@@ -147,7 +147,7 @@ def _health_check_requires_audio_output(
     if isinstance(operator_modalities, list) and "audio" not in operator_modalities:
         return False
     model: Final = probe_params.get("model")
-    if not isinstance(model, str):
+    if not isinstance(model, str) or "*" in model:
         return False
     provider_param: Final = probe_params.get("custom_llm_provider")
     try:
