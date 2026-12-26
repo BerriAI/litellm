@@ -1,7 +1,7 @@
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
-from itertools import accumulate, chain
+from itertools import accumulate, chain, pairwise, takewhile
 from typing import Final, cast
 from urllib.parse import unquote
 
@@ -149,9 +149,8 @@ _GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
 
 
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
-_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
+_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 16
 _QUERY_OR_FRAGMENT: Final = re.compile(r"[?#]")
-_STILL_ENCODED_DOT_OR_SLASH: Final = re.compile(r"%(?:25)*(?:2e|2f)", re.IGNORECASE)
 _UNGRANTABLE_ROUTE: Final = "\x00"
 
 
@@ -168,9 +167,12 @@ def _url_path(path: str) -> str:
 
 
 def _percent_decoding_rounds(path: str) -> tuple[str, ...]:
-    return tuple(
-        accumulate(range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), lambda decoded, _: unquote(decoded), initial=path)
+    """``path`` and each further percent-decoding of it, up to the first round that changes nothing."""
+    decodings: Final = accumulate(
+        range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), lambda decoded, _: unquote(decoded), initial=path
     )
+    changed: Final = takewhile(lambda pair: pair[0] != pair[1], pairwise(decodings))
+    return (path, *(after for _, after in changed))
 
 
 def _readings(rounds: tuple[str, ...]) -> tuple[str, ...]:
@@ -183,10 +185,10 @@ def _readings(rounds: tuple[str, ...]) -> tuple[str, ...]:
 
 def _ungrantable_while_still_encoded(rounds: tuple[str, ...]) -> tuple[str, ...]:
     """
-    A route no grant covers when a dot or slash is still percent-encoded after the last round: an upstream that keeps
-    decoding could resolve it anywhere, so neither a grant nor a deny entry can be judged on the forms checked.
+    A route no grant covers when the path still decodes after the last round: an upstream that keeps decoding could
+    resolve it anywhere, so neither a grant nor a deny entry can be judged on the forms checked.
     """
-    return (_UNGRANTABLE_ROUTE,) if _STILL_ENCODED_DOT_OR_SLASH.search(rounds[-1]) else ()
+    return (_UNGRANTABLE_ROUTE,) if unquote(rounds[-1]) != rounds[-1] else ()
 
 
 def _resolved_path(path: str) -> str:

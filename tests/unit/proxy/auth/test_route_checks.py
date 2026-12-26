@@ -5134,6 +5134,8 @@ def test_non_admin_trace_reads_reach_endpoint_visibility_checks(route: str) -> N
     )
 
 
+_DOT_SEGMENT_PAST_THE_DECODING_LIMIT: Final = ("%" + "25" * 70 + "2e") * 2
+
 _DENY_TEST_REGISTERED_ROUTES: Final = {
     "test-uuid-1:subpath:/svc:GET,POST": {
         "endpoint_id": "test-uuid-1",
@@ -5412,22 +5414,57 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
         pytest.param(
             "/svc/public/%2525252525252525252e%2525252525252525252e/admin/users",
             {"allowed_passthrough_routes": ["/svc/public"]},
-            id="registered-endpoint-grant-dot-segments-still-encoded-after-the-last-decoding-round",
+            id="registered-endpoint-grant-dot-segments-encoded-ten-times",
         ),
         pytest.param(
             "/svc/x/%2525252525252525252e%2525252525252525252e/admin/users",
             {"allowed_passthrough_routes": ["/", "/svc"], "denied_passthrough_routes": ["/svc/admin"]},
-            id="registered-endpoint-deny-under-a-root-grant-dot-segments-still-encoded-after-the-last-decoding-round",
+            id="registered-endpoint-deny-under-a-root-grant-dot-segments-encoded-ten-times",
         ),
         pytest.param(
             "/fal_ai/fal-ai/x/%2525252525252525252e%2525252525252525252e/flux-pro/v1.1",
             {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
-            id="fal-ai-deny-dot-segments-still-encoded-after-the-last-decoding-round",
+            id="fal-ai-deny-dot-segments-encoded-ten-times",
         ),
         pytest.param(
             "/svc/x/%2525252525252525252e%2525252525252525252e/admin/users",
             {"allowed_passthrough_routes": [""], "denied_passthrough_routes": ["/svc/admin"]},
-            id="registered-endpoint-deny-under-an-empty-grant-dot-segments-still-encoded-after-the-last-decoding-round",
+            id="registered-endpoint-deny-under-an-empty-grant-dot-segments-encoded-ten-times",
+        ),
+        pytest.param(
+            "/svc/public/%252525252525252525%25252525252525252532e%252525252525252525%25252525252525252532e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-nested-escape-dot-segments-encoded-ten-times",
+        ),
+        pytest.param(
+            "/svc/public/%2525252525252525252E%2525252525252525252E/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-uppercase-dot-segments-encoded-ten-times",
+        ),
+        pytest.param(
+            "/svc/public%2525252525252525252F..%2525252525252525252Fadmin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-slashes-encoded-ten-times",
+        ),
+        pytest.param(
+            f"/svc/public/{_DOT_SEGMENT_PAST_THE_DECODING_LIMIT}/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-dot-segments-past-the-decoding-limit",
+        ),
+        pytest.param(
+            f"/svc/x/{_DOT_SEGMENT_PAST_THE_DECODING_LIMIT}/admin/users",
+            {"allowed_passthrough_routes": ["/", "/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-under-a-root-grant-dot-segments-past-the-decoding-limit",
+        ),
+        pytest.param(
+            f"/svc/x/{_DOT_SEGMENT_PAST_THE_DECODING_LIMIT}/admin/users",
+            {"allowed_passthrough_routes": [""], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-under-an-empty-grant-dot-segments-past-the-decoding-limit",
+        ),
+        pytest.param(
+            f"/fal_ai/fal-ai/x/{_DOT_SEGMENT_PAST_THE_DECODING_LIMIT}/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-dot-segments-past-the-decoding-limit",
         ),
         pytest.param(
             "/svc/admin%3Fx",
@@ -5468,6 +5505,8 @@ def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
         ("/svc/public/items%2Fv2", "/svc/public"),
         ("/svc/public/%2525252e%2525252e/public/items", "/svc/public"),
         ("/svc/public/items%25252525252525252520x", "/svc/public"),
+        ("/svc/public/file%252525252525252525252etxt", "/svc/public"),
+        ("/svc/public/%2525252525252525252e%2525252525252525252e/public/items", "/svc/public"),
     ],
     ids=[
         "fal-ai",
@@ -5475,7 +5514,9 @@ def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
         "registered-endpoint-encoded-dot-segments",
         "registered-endpoint-encoded-slash",
         "registered-endpoint-dot-segments-encoded-four-times",
-        "registered-endpoint-space-still-encoded-after-the-last-decoding-round",
+        "registered-endpoint-space-encoded-ten-times",
+        "registered-endpoint-dot-in-a-name-encoded-eleven-times",
+        "registered-endpoint-dot-segments-encoded-ten-times-back-inside-the-grant",
     ],
 )
 def test_a_dot_segment_route_that_resolves_inside_the_grant_is_allowed(  # test-quality-ok: allowed path returns None, not raising is the observable
