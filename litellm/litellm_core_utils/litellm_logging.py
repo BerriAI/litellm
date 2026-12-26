@@ -625,6 +625,8 @@ _DEPLOYMENT_PRICING_KEYS: Final = (
     "ocr_cost_per_page_batches",
     "annotation_cost_per_page",
     "annotation_cost_per_page_batches",
+    "ocr_add_on_cost_per_page",
+    "ocr_query_fields_cost_per_page",
 )
 _INPUT_PRICING_KEY_PREFIXES: Final = (
     "input_cost_per_token",

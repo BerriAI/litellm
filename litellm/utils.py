@@ -8782,6 +8782,8 @@ def _look_up_model_info(
                 ocr_cost_per_credit=_model_info.get("ocr_cost_per_credit", None),
                 annotation_cost_per_page=_model_info.get("annotation_cost_per_page", None),
                 annotation_cost_per_page_batches=_model_info.get("annotation_cost_per_page_batches", None),
+                ocr_add_on_cost_per_page=_model_info.get("ocr_add_on_cost_per_page", None),
+                ocr_query_fields_cost_per_page=_model_info.get("ocr_query_fields_cost_per_page", None),
                 provider_specific_entry=_model_info.get("provider_specific_entry", None),
                 uses_embed_content=_model_info.get("uses_embed_content", None),
                 supports_image_size=_model_info.get("supports_image_size", None),

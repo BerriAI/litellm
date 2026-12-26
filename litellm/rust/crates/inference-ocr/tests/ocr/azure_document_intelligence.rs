@@ -13,6 +13,7 @@ use super::*;
 
 const MODEL: &str = "azure_ai/doc-intelligence/prebuilt-read";
 const LAYOUT_MODEL: &str = "azure_ai/doc-intelligence/prebuilt-layout";
+const INVOICE_MODEL: &str = "azure_ai/doc-intelligence/prebuilt-invoice";
 
 fn read_request(base: &str, options: Value) -> LiteLLMOcrRequest {
     ocr_request(MODEL, base, options)
@@ -461,6 +462,105 @@ async fn other_azure_query_options_reach_the_analyze_query(#[case] options: Valu
             Some("utf16CodeUnit")
         ]
         .map(|value| value.map(String::from))
+    );
+}
+
+#[rstest]
+#[case::no_features(LAYOUT_MODEL, "", 2, json!({}), [None, None])]
+#[case::free_features_only(
+    LAYOUT_MODEL,
+    "",
+    2,
+    json!({"features": ["languages", "barcodes", "keyValuePairs"]}),
+    [None, None]
+)]
+#[case::every_paid_add_on(
+    LAYOUT_MODEL,
+    "",
+    2,
+    json!({
+        "features": ["ocrHighResolution", "formulas", "styleFont", "queryFields"],
+        "queryFields": ["Total"]
+    }),
+    [Some(6), Some(2)]
+)]
+#[case::extra_body_in_any_case(
+    LAYOUT_MODEL,
+    "",
+    2,
+    json!({"extra_body": {"features": "STYLEFONT, queryFields", "queryFields": "Total"}}),
+    [Some(2), Some(2)]
+)]
+#[case::query_fields_only(
+    LAYOUT_MODEL,
+    "",
+    2,
+    json!({"features": ["queryFields"], "queryFields": ["Total"]}),
+    [None, Some(2)]
+)]
+#[case::dropped_invalid_features(
+    LAYOUT_MODEL,
+    "",
+    2,
+    json!({"features": "ocrHighResolution&pages=1", "drop_params": true}),
+    [None, None]
+)]
+#[case::features_in_api_base_add_to_the_request(
+    LAYOUT_MODEL,
+    "/?features=formulas,%20styleFont",
+    2,
+    json!({"features": ["styleFont", "queryFields"], "queryFields": ["Total"]}),
+    [Some(4), Some(2)]
+)]
+#[case::no_pages_analyzed(
+    LAYOUT_MODEL,
+    "",
+    0,
+    json!({"features": ["ocrHighResolution", "queryFields"], "queryFields": ["Total"]}),
+    [None, None]
+)]
+#[case::query_fields_counted_only_on_layout(
+    INVOICE_MODEL,
+    "",
+    2,
+    json!({"features": ["ocrHighResolution", "queryFields"], "queryFields": ["Total"]}),
+    [Some(2), None]
+)]
+#[case::read_add_ons(MODEL, "", 2, json!({"features": ["formulas", "styleFont"]}), [Some(4), None])]
+#[tokio::test]
+async fn usage_counts_the_pages_each_paid_add_on_bills(
+    #[case] model: &str,
+    #[case] api_base_query: &str,
+    #[case] page_count: i64,
+    #[case] options: Value,
+    #[case] expected: [Option<i64>; 2],
+) {
+    let pages = (1..=page_count)
+        .map(|page_number| json!({"pageNumber": page_number, "lines": [{"content": "Total: $42.00"}]}))
+        .collect::<Vec<_>>();
+    let upstream = upstream([json_response(json!({
+        "status": "succeeded",
+        "analyzeResult": {"pages": pages}
+    }))])
+    .await;
+
+    let usage = perform(ocr_request(
+        model,
+        &format!("{}{api_base_query}", upstream.uri()),
+        options,
+    ))
+    .await
+    .unwrap()
+    .usage_info
+    .unwrap();
+
+    assert_eq!(usage.pages_processed, Some(page_count));
+    assert_eq!(
+        [
+            usage.pages_processed_add_on,
+            usage.pages_processed_query_fields
+        ],
+        expected
     );
 }
 

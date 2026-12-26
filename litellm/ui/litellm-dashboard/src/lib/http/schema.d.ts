@@ -41572,12 +41572,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */
@@ -60021,12 +60025,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */

@@ -45,6 +45,8 @@ def test_ocr_annotation_pages_are_billed_at_annotation_cost_per_page(gateway: Ga
         assert response.json()["usage_info"] == {
             "pages_processed": 3,
             "pages_processed_annotation": 2,
+            "pages_processed_add_on": None,
+            "pages_processed_query_fields": None,
             "credits": None,
             "doc_size_bytes": 4096,
         }, response.text

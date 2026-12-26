@@ -540,6 +540,8 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     ocr_cost_per_credit: float | None  # for OCR models priced by credit
     annotation_cost_per_page: float | None  # for OCR models
     annotation_cost_per_page_batches: ReadOnly[float | None]
+    ocr_add_on_cost_per_page: ReadOnly[float | None]
+    ocr_query_fields_cost_per_page: ReadOnly[float | None]
     search_context_cost_per_query: SearchContextCostPerQuery | None  # Cost for using web search tool
     search_queries_cost_per_query: ReadOnly[float | SearchContextCostPerQuery | None]
     web_search_billing_unit: (
@@ -4490,6 +4492,8 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     ocr_cost_per_credit: float | None = None
     annotation_cost_per_page: float | None = None
     annotation_cost_per_page_batches: float | None = None
+    ocr_add_on_cost_per_page: float | None = None
+    ocr_query_fields_cost_per_page: float | None = None
     regional_processing_uplift_multiplier_eu: float | None = None
     regional_processing_uplift_multiplier_us: float | None = None
     fedramp_uplift_multiplier: float | None = None

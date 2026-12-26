@@ -66,6 +66,8 @@ class OCRUsageInfo(LiteLLMPydanticObjectBase):
 
     pages_processed: int | None = None
     pages_processed_annotation: int | None = None
+    pages_processed_add_on: int | None = None
+    pages_processed_query_fields: int | None = None
     credits: float | None = None
     doc_size_bytes: int | None = None
 

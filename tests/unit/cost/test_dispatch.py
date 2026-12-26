@@ -30,6 +30,7 @@ from litellm.cost.chat.providers.together_ai import get_model_params_and_categor
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.entry import completion_cost, response_cost_calculator
 from litellm.cost.image.dispatch import CostCalculatorUtils
+from litellm.cost.ocr.calculator import OCRPricing
 from litellm.cost.realtime.calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
@@ -10086,6 +10087,105 @@ def test_completion_cost_ocr_ignores_deployment_pricing_without_custom_pricing_f
         litellm_logging_obj=logging_obj,
     )
     assert cost == 0.0
+
+
+AZURE_DI_LAYOUT_MODEL: Final = "azure_ai/doc-intelligence/prebuilt-layout"
+
+
+def _azure_di_response(model: str, add_on_pages: int | None, query_fields_pages: int | None) -> OCRResponse:
+    return OCRResponse(
+        pages=[OCRPage(index=index, markdown=f"page {index}") for index in range(2)],
+        model=model,
+        usage_info=OCRUsageInfo(
+            pages_processed=2,
+            pages_processed_add_on=add_on_pages,
+            pages_processed_query_fields=query_fields_pages,
+        ),
+    )
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize(
+    ("add_on_pages", "query_fields_pages"),
+    [(None, None), (6, None), (None, 2), (6, 2)],
+    ids=["no-add-ons", "add-ons", "query-fields", "both"],
+)
+def test_ocr_cost_bills_azure_document_intelligence_add_on_pages_at_their_cost_map_rates(
+    add_on_pages: int | None, query_fields_pages: int | None
+):
+    from litellm.cost.ocr.calculator import ocr_cost
+
+    rates: Final = litellm.get_model_info(AZURE_DI_LAYOUT_MODEL)
+    page_rate: Final = rates["ocr_cost_per_page"]
+    add_on_rate: Final = rates["ocr_add_on_cost_per_page"]
+    query_fields_rate: Final = rates["ocr_query_fields_cost_per_page"]
+    assert page_rate and add_on_rate and query_fields_rate
+
+    cost, _ = ocr_cost(
+        model=AZURE_DI_LAYOUT_MODEL,
+        custom_llm_provider="azure_ai",
+        response=_azure_di_response(AZURE_DI_LAYOUT_MODEL, add_on_pages, query_fields_pages),
+    )
+
+    assert cost == pytest.approx(
+        page_rate * 2 + add_on_rate * (add_on_pages or 0) + query_fields_rate * (query_fields_pages or 0)
+    )
+
+
+@pytest.mark.parametrize(
+    ("pricing", "expected"),
+    [
+        ({"ocr_add_on_cost_per_page": 0.5}, 0.5 * 6),
+        ({"ocr_query_fields_cost_per_page": 0.25}, 0.25 * 2),
+        ({"ocr_add_on_cost_per_page": 0.5, "ocr_query_fields_cost_per_page": 0.25}, 0.5 * 6 + 0.25 * 2),
+    ],
+    ids=["add-ons", "query-fields", "both"],
+)
+def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons(
+    pricing: OCRPricing, expected: float
+):
+    from litellm.cost.ocr.calculator import ocr_cost
+
+    assert UNMAPPED_OCR_MODEL not in litellm.model_cost
+    cost, _ = ocr_cost(
+        model=UNMAPPED_OCR_MODEL,
+        custom_llm_provider="azure_ai",
+        response=_azure_di_response(UNMAPPED_OCR_MODEL, add_on_pages=6, query_fields_pages=2),
+        model_info=pricing,
+    )
+    assert cost == pytest.approx(expected)
+
+
+def test_completion_cost_ocr_bills_add_on_pages_at_request_level_pricing():
+    logging_obj = _ocr_logging_obj({"ocr_cost_per_page": 0.01, "ocr_add_on_cost_per_page": 0.5})
+
+    cost = completion_cost(
+        completion_response=_azure_di_response(UNMAPPED_OCR_MODEL, add_on_pages=6, query_fields_pages=2),
+        model=UNMAPPED_OCR_MODEL,
+        custom_llm_provider="azure_ai",
+        call_type="ocr",
+        custom_pricing=True,
+        litellm_logging_obj=logging_obj,
+    )
+    assert cost == pytest.approx(0.01 * 2 + 0.5 * 6)
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+def test_completion_cost_ocr_deployment_add_on_override_keeps_mapped_query_fields_rate():
+    rates: Final = litellm.get_model_info(AZURE_DI_LAYOUT_MODEL)
+    logging_obj = _ocr_logging_obj({"metadata": {"model_info": {"ocr_add_on_cost_per_page": 0.5}}})
+
+    cost = completion_cost(
+        completion_response=_azure_di_response(AZURE_DI_LAYOUT_MODEL, add_on_pages=6, query_fields_pages=2),
+        model=AZURE_DI_LAYOUT_MODEL,
+        custom_llm_provider="azure_ai",
+        call_type="ocr",
+        custom_pricing=True,
+        litellm_logging_obj=logging_obj,
+    )
+    assert cost == pytest.approx(
+        rates["ocr_cost_per_page"] * 2 + 0.5 * 6 + rates["ocr_query_fields_cost_per_page"] * 2
+    )
 
 
 def test_completion_cost_prices_responses_websocket_turns_per_service_tier():
