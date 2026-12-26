@@ -269,6 +269,19 @@
     "api_base_env": "PRISM_API_BASE",
     "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
   },
+  "flatkey": {
+    "base_url": "https://router.flatkey.ai/v1",
+    "api_key_env": "FLATKEY_API_KEY",
+    "api_base_env": "FLATKEY_API_BASE",
+    "param_mappings": {
+      "max_completion_tokens": "max_tokens"
+    },
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true,
+      "supports_reasoning": true
+    }
+  },
   "hostinger_router": {
     "base_url": "https://router.hostinger.com/v1",
     "api_key_env": "HOSTINGER_ROUTER_API_KEY",
