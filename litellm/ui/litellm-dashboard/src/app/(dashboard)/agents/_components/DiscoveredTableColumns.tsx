@@ -80,7 +80,7 @@ function MatchCell({ agent, agentId, onOpenAgent }: AgentRow & Pick<ColumnDeps, 
   const { icon: Icon, className } = MATCH_ICON[match];
   const { agents } = agent.registration;
   const first = match === "matched" || match === "possible" ? agents[0] : undefined;
-  const id = first && agentId(first.name);
+  const id = first?.kind === "agent" ? agentId(first.name) : undefined;
   const names = agents
     .map(({ name, version }) => (version ? t("agents.discovery.versioned", { name, version }) : name))
     .join(t("agents.discovery.listSeparator"));
@@ -109,6 +109,11 @@ function MatchCell({ agent, agentId, onOpenAgent }: AgentRow & Pick<ColumnDeps, 
       <Icon aria-hidden="true" className={cn("size-3.5 shrink-0", className)} />
       {content()}
       {first && agents.length > 1 && <span className="text-muted-foreground">+{agents.length - 1}</span>}
+      {first?.kind === "model" && (
+        <Badge variant="outline" className="shrink-0 font-normal text-muted-foreground">
+          {t("agents.discovery.model")}
+        </Badge>
+      )}
       {match === "possible" && (
         <Badge variant="outline" className="shrink-0 font-normal text-muted-foreground">
           {t("agents.discovery.possible")}
@@ -132,7 +137,7 @@ function RowActions({ agent, source, agentId, onOpenAgent, onAdd }: AgentRow & O
   const { t } = useTranslation();
   const match = matchOf(agent);
   const first = match === "matched" ? agent.registration.agents[0] : undefined;
-  const openId = first && agentId(first.name);
+  const openId = first?.kind === "agent" ? agentId(first.name) : undefined;
   const target = source && isUnmatched(agent) ? { agent, source } : undefined;
   return (
     <div className="flex items-center justify-end gap-1">
