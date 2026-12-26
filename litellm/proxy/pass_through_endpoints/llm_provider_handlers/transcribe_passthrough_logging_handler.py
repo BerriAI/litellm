@@ -667,7 +667,8 @@ class TranscribePassthroughLoggingHandler:
             verbose_proxy_logger.error("%s left the model cost map, spend not recorded", TRANSCRIBE_PRICED_MODEL)
             return
         job_name: Final = request_body.get("TranscriptionJobName")
-        aws_region_name: Final = httpx_response.request.url.host.split(".")[1]
+        host_parts: Final = (httpx_response.request.url.host or "").split(".")
+        aws_region_name: Final = host_parts[1] if len(host_parts) > 1 else ""
         response_cost: Final = await self._job_pricer(
             job_name if isinstance(job_name, str) else "",
             aws_region_name,
