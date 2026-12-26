@@ -123,17 +123,17 @@ async def test_a_timed_out_deployment_gets_traffic_again_after_the_window_while_
     deployments: Final = [_deployment("healthy"), _deployment("recovered")]
     await _succeed(worker, "healthy", 1.0)
     await _time_out(worker, "recovered")
-    picks: Final[list[str]] = []
     windows_to_wait: Final = 5
     deadline: Final = asyncio.get_running_loop().time() + windows_to_wait * worker.routing_args.ttl
 
-    while "recovered" not in picks and asyncio.get_running_loop().time() < deadline:
+    while asyncio.get_running_loop().time() < deadline:
         await _succeed(worker, "healthy", 1.0)
         picked = await worker.async_get_available_deployments(_GROUP, deployments, messages=[])
-        picks.append(picked["model_info"]["id"])
+        if picked["model_info"]["id"] == "recovered":
+            return
         await asyncio.sleep(0.02)
 
-    assert "recovered" in picks, f"no traffic in {windows_to_wait} windows, {len(picks)} picks all went to healthy"
+    pytest.fail(f"no traffic to the recovered deployment in {windows_to_wait} windows")
 
 
 @pytest.mark.asyncio
