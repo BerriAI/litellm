@@ -886,11 +886,10 @@ async def cohere_proxy_route(
 
 def _fal_target(endpoint: str) -> httpx.URL:
     base_target_url: Final = fal_ai_queue_base()
-    encoded_endpoint: Final = httpx.URL(endpoint).path
-    normalized_endpoint: Final = encoded_endpoint if encoded_endpoint.startswith("/") else f"/{encoded_endpoint}"
+    endpoint_path: Final = httpx.URL("/" + endpoint.lstrip("/")).path
     base_url: Final = httpx.URL(base_target_url)
     return base_url.copy_with(
-        path=HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, normalized_endpoint),
+        path=HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, endpoint_path),
     )
 
 
