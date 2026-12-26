@@ -1,4 +1,5 @@
 import math
+import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Final, TypeAlias
 
@@ -8,6 +9,8 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
@@ -23,6 +26,7 @@ if TYPE_CHECKING:
 
 
 _TOKEN_COUNT_ADAPTER: Final[TypeAdapter[int | float]] = TypeAdapter(int | float)
+_LEGACY_MAI_IMAGE_1M_NAME: Final = re.compile(r"mai[-_]?image[-_]?2\.[56](?!\d)", re.IGNORECASE)
 
 
 def _token_count_or_none(value: object) -> int | float | None:
@@ -92,6 +96,7 @@ class AzureFoundryMAIImageGenerationConfig(BaseImageGenerationConfig):
     MAX_IMAGES_PER_REQUEST: Final = 1
     MIN_DIMENSION_PX: Final = 768
     MAX_TOTAL_PX: Final = 1_056_768
+    MAX_TOTAL_PX_2K: Final = 2048 * 2048
 
     @staticmethod
     def get_mai_image_generation_url(
@@ -291,6 +296,26 @@ class AzureFoundryMAIImageGenerationConfig(BaseImageGenerationConfig):
         optional_params["width"] = width
         optional_params["height"] = height
 
+    @classmethod
+    def _max_total_pixels(cls, model: str) -> int:
+        bare: Final = model.removeprefix("azure_ai/")
+        model_cost: Final = published()
+        rows: Final = (as_str_mapping(model_cost.get(key)) for key in (f"azure_ai/{bare}", model, bare))
+        declared: Final = next(
+            (
+                value
+                for row in rows
+                if row is not None
+                and isinstance((value := row.get("azure_ai_max_image_pixels")), int)
+                and not isinstance(value, bool)
+                and value > 0
+            ),
+            None,
+        )
+        if declared is not None:
+            return declared
+        return cls.MAX_TOTAL_PX if _LEGACY_MAI_IMAGE_1M_NAME.search(bare) else cls.MAX_TOTAL_PX_2K
+
     def _validate_dimensions(self, model: str, size: str, width: int, height: int) -> None:
         if width < self.MIN_DIMENSION_PX or height < self.MIN_DIMENSION_PX:
             raise self._unsupported(
@@ -298,11 +323,12 @@ class AzureFoundryMAIImageGenerationConfig(BaseImageGenerationConfig):
                 f"Unsupported size value: '{size}'. Azure AI MAI image models require width and "
                 f"height of at least {self.MIN_DIMENSION_PX} pixels.",
             )
-        if width * height > self.MAX_TOTAL_PX:
+        max_total_px: Final = self._max_total_pixels(model)
+        if width * height > max_total_px:
             raise self._unsupported(
                 model,
                 f"Unsupported size value: '{size}'. Azure AI MAI image models accept at most "
-                f"{self.MAX_TOTAL_PX} total pixels ({width}x{height} is {width * height}).",
+                f"{max_total_px} total pixels ({width}x{height} is {width * height}).",
             )
 
     def transform_image_generation_response(
