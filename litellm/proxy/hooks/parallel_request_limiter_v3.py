@@ -5,6 +5,7 @@ This is currently in development and not yet ready for production.
 """
 
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -450,19 +451,29 @@ def _route_key(params: Mapping[str, object]) -> str:
     return repr(tuple(params.get(field) for field in _ROUTE_FIELDS))
 
 
-def _params_return_every_output(params: Mapping[str, object], outputs: RequestedOutputs) -> bool:
+@dataclass(frozen=True, slots=True)
+class _Route:
+    key: str
+    params: Mapping[str, object] = field(compare=False)
+
+
+@functools.lru_cache(maxsize=4096)
+def _route_returns_every_output_cached(route: _Route, outputs: RequestedOutputs) -> bool:
     from litellm.types.router import LiteLLM_Params
 
-    litellm_params: Final = LiteLLM_Params.model_validate(params)
+    litellm_params: Final = LiteLLM_Params.model_validate(route.params)
     return _route_returns_every_output(litellm_params.model, litellm_params, outputs)
 
 
 def group_returns_every_output(
     router: "Router | None", model: str, team_id: str | None, outputs: RequestedOutputs
 ) -> bool:
+    from litellm.router_api import RoutingContext
     from litellm.types.router import GenericLiteLLMParams
 
-    if router is None:
+    if router is None or (
+        outputs == "choices" and forwards_every_choice(RoutingContext(router).default_litellm_params())
+    ):
         return True
     registry: Final = router.registry()
     listed: Final = registry.deployments(model, team_id=team_id) or ()
@@ -471,7 +482,7 @@ def group_returns_every_output(
     if not serving:
         return _route_returns_every_output(model, GenericLiteLLMParams(), outputs)
     routes: Final = MappingProxyType({_route_key(params): params for params in map(_route_params, serving)})
-    return any(_params_return_every_output(params, outputs) for params in routes.values())
+    return any(_route_returns_every_output_cached(_Route(key, params), outputs) for key, params in routes.items())
 
 
 def resolve_returned_outputs(

@@ -1103,6 +1103,13 @@ _MISTRAL: Final = {"litellm_params": {"model": "mistral/mistral-large-latest", "
             id="mistral-group-where-one-deployment-allows-n",
         ),
         pytest.param((_MISTRAL,), {}, {"allowed_openai_params": ["n"]}, 3, id="mistral-request-allows-n"),
+        pytest.param(
+            (_MISTRAL,),
+            {"default_litellm_params": {"allowed_openai_params": ["n"]}},
+            {},
+            3,
+            id="mistral-router-defaults-allow-n",
+        ),
         pytest.param((_CLAUDE,), {}, {"allowed_openai_params": "n"}, 3, id="request-allows-n-as-string"),
     ],
 )

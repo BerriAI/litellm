@@ -402,12 +402,32 @@ async def _with_outputs_a_reachable_route_returns(
     router_settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
+    served_model: Final = _served_model(model, valid_token, llm_router, router_settings)
     routed: Final = (
         request_body if router_settings is None else {**request_body, "router_settings_override": router_settings}
     )
-    if resolve_returned_outputs(llm_router, model, routed, valid_token.team_id, outputs):
+    if not isinstance(served_model, str) or resolve_returned_outputs(
+        llm_router, served_model, routed, valid_token.team_id, outputs
+    ):
         return tuple(reachable_bodies)
     return tuple(_with_one_output(body, outputs) for body in reachable_bodies)
+
+
+def _served_model(
+    model: str, valid_token: UserAPIKeyAuth, llm_router: Router | None, router_settings: Mapping[str, object] | None
+) -> object:
+    from litellm.proxy.common_utils.http_parsing_utils import resolve_inference_model
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target, pre_call_served_model
+    from litellm.proxy.proxy_server import general_settings_view, user_model_view
+
+    prepared: Final = resolve_inference_model(
+        caller_alias_target(model, valid_token, llm_router), general_settings_view(), user_model_view()
+    )
+    if not isinstance(prepared, str):
+        return prepared
+    return pre_call_served_model(
+        prepared, valid_token, router_settings.get("model_group_alias") if router_settings is not None else None
+    )
 
 
 def _asked_outputs(reachable_bodies: Sequence[Mapping[str, object]], route: str) -> RequestedOutputs | None:
@@ -510,11 +530,7 @@ async def _forwards_subscription_oauth(
     if route.startswith("/antigravity/code-assist/v1internal:"):
         return True
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
-    from litellm.proxy.litellm_pre_call_utils import (
-        caller_alias_target,
-        forwarded_request_anthropic_oauth_token,
-        pre_call_served_model,
-    )
+    from litellm.proxy.litellm_pre_call_utils import forwarded_request_anthropic_oauth_token
 
     if not any(is_anthropic_oauth_key(request.headers.get(name)) for name in ("authorization", "x-api-key")):
         return False
@@ -528,14 +544,7 @@ async def _forwards_subscription_oauth(
         return False
     if request_body.get("user_config") is not None:
         return False
-    from litellm.proxy.common_utils.http_parsing_utils import resolve_inference_model
-    from litellm.proxy.proxy_server import (
-        general_settings_view,
-        prisma_client,
-        proxy_config,
-        proxy_logging_obj,
-        user_model_view,
-    )
+    from litellm.proxy.proxy_server import general_settings_view, prisma_client, proxy_config, proxy_logging_obj
     from litellm.proxy.route_llm_request import router_settings_override_updates
 
     hierarchical_settings: Final = await proxy_config.get_hierarchical_router_settings(
@@ -563,16 +572,9 @@ async def _forwards_subscription_oauth(
     general_settings: Final = general_settings_view()
     if await forwarded_request_anthropic_oauth_token(request, general_settings) is None:
         return False
-    prepared_model: Final = resolve_inference_model(
-        caller_alias_target(model, valid_token, llm_router), general_settings, user_model_view()
-    )
-    if not isinstance(prepared_model, str):
+    served_model: Final = _served_model(model, valid_token, llm_router, hierarchical_settings)
+    if not isinstance(served_model, str):
         return False
-    served_model: Final = pre_call_served_model(
-        prepared_model,
-        valid_token,
-        hierarchical_settings.get("model_group_alias") if hierarchical_settings is not None else None,
-    )
     if llm_router is not None:
         deployments: Final = llm_router.registry().deployments(
             served_model, source="routable", request={"metadata": {"user_api_key_team_id": valid_token.team_id}}

@@ -1095,6 +1095,56 @@ async def test_a_budget_hold_counts_only_the_outputs_a_reachable_route_returns(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["generate_content", "chat"])
+@pytest.mark.parametrize(
+    ("target", "returned_outputs"),
+    [pytest.param("claude-group", 1, id="alias-to-claude"), pytest.param("gemini-group", 3, id="alias-to-gemini")],
+)
+async def test_a_budget_hold_judges_the_group_a_key_alias_sends_the_request_to(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    target: str,
+    returned_outputs: int,
+) -> None:
+    prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-group",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k", **prices},
+            },
+            {"model_name": "gemini-group", "litellm_params": {"model": "vertex_ai/gemini-3.8-flash", **prices}},
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    token: Final = _budgeted_token().model_copy(update={"aliases": {"gpt-4o": target}})
+    route: Final = "/v1beta/models/gpt-4o:generateContent" if shape == "generate_content" else "/v1/chat/completions"
+
+    async def reserved(count: int) -> float:
+        result: Final = await reserve_budget_for_request(
+            request_body=_many_outputs_body("gpt-4o", route, count),
+            route=route,
+            llm_router=router,
+            valid_token=token,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+        assert result is not None
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+        return result["reserved_cost"]
+
+    one_output: Final = await reserved(1)
+    one_more_output: Final = await reserved(2) - one_output
+
+    assert await reserved(3) - one_output == pytest.approx((returned_outputs - 1) * one_more_output)
+    assert (one_more_output > 0) is (returned_outputs > 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("deployment_fields", "request_fields"),
     [
