@@ -1005,3 +1005,24 @@ async def test_bedrock_routes_that_search_on_their_own_keep_web_search_options(m
     )
 
     assert converted is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    [("perplexity/sonar", "aiml"), ("sonar", "aihubmix"), ("gpt-4o-search-preview", "aihubmix")],
+)
+async def test_a_provider_with_no_listed_params_keeps_web_search_options_for_its_own_search(model: str, provider: str):
+    assert litellm.get_supported_openai_params(model=model, custom_llm_provider=provider) is None
+
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=[provider]).async_pre_call_deployment_hook(
+        {
+            "model": model,
+            "custom_llm_provider": provider,
+            "messages": NEWS_QUESTION,
+            "web_search_options": {"search_context_size": "low"},
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is None
