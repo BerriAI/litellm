@@ -58,6 +58,10 @@ Each subdirectory under `tests/e2e/` is one suite, scoped to an endpoint family 
 
 Except for the manual Atlassian checks below, every test under `tests/e2e/mcp/` must exercise the proxy against the real Datadog remote MCP server. Do not add a compose service, FastMCP fixture, mock upstream, or any other fake MCP host for this suite
 
+The real Slack MCP server is allowed too, only through `tests/e2e/mcp/slack_provider.py`, which compares Slack's own answer with the gateway's. A check that Slack itself could not answer twice, because it was down or changing, skips and says why. A missing credential fails
+
+The refusal check needs no Slack account and runs with the suite. The thread read is manual, like the Atlassian checks below. Set `E2E_MCP_SLACK_KEY`, `E2E_MCP_SLACK_SERVER_ID`, and `E2E_MCP_SLACK_ALIAS` for the gateway's Slack connection, `E2E_MCP_SLACK_TOKEN` to the token of the Slack user that connection signs in as, and `E2E_MCP_SLACK_CHANNEL_ID`, `E2E_MCP_SLACK_THREAD_TS`, and `E2E_MCP_SLACK_REPLY_MARKER` for a thread with a known reply. Run it with `E2E_MCP_HOSTED=1 E2E_FIXTURE_MODE=live python -m pytest --reruns 0 tests/e2e/mcp/test_slack_provider_e2e.py`
+
 - Register via `register_datadog_mcp` in `tests/e2e/mcp/datadog_mcp.py` (or extend that helper if you need a different `toolsets=` / `allowed_tools` slice of the same Datadog endpoint). That posts `/v1/mcp/server` with `url=datadog_mcp_url(...)` and static headers `DD-API-KEY` / `DD-APPLICATION-KEY` from the process env
 - Auth is Datadog's documented CI/header path, not a browser OAuth authorize/token dance. Hard-fail when `DD_API_KEY` or `DD_APP_KEY` is missing (`assert_dd_mcp_creds`). Never skip for a missing fake upstream
 - Prefer calling real Datadog tools that prove the product path (e.g. `search_datadog_logs` for list/call and permission denials). Seed a unique marker (`e2e-datadog-mcp-*`) in a chat completion when you need a log the tool can find. Dual-read with `dd_logs` from conftest when delivery matters
