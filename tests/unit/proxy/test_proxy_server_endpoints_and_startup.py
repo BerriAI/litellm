@@ -1017,6 +1017,90 @@ async def test_initialize_scheduled_jobs_loads_credentials_only_through_add_depl
         scheduler.shutdown(wait=False)
 
 
+def _openai_catalog_model_with_a_long_context_cache_read_rate() -> tuple[str, float]:
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    candidates: Final = (
+        (key, entry, entry.get("cache_read_input_token_cost"))
+        for key, entry in sorted(catalog.items())
+        if entry.get("litellm_provider") == "openai" and "/" not in key
+    )
+    found: Final = next(
+        (
+            (key, rate)
+            for key, entry, rate in candidates
+            if isinstance(rate, float)
+            and any(
+                re.fullmatch(r"cache_read_input_token_cost_above_\d+k_tokens", field) and value != rate
+                for field, value in entry.items()
+            )
+        ),
+        None,
+    )
+    if found is None:
+        pytest.skip("the loaded cost map has no openai model with a long-context cache read rate")
+    return found
+
+
+@pytest.mark.asyncio
+async def test_startup_warns_once_about_a_db_model_storing_the_cost_map_cache_read_rate(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+
+    key, short_prompt_rate = _openai_catalog_model_with_a_long_context_cache_read_rate()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": f"openai/{key}", "cache_read_input_token_cost": short_prompt_rate},
+                "model_info": {"id": model_id, "db_model": db_model},
+            }
+            for name, model_id, db_model in (
+                ("copied-in-db", "db-copied-cache-read", True),
+                ("copied-in-config", "config-copied-cache-read", False),
+            )
+        ],
+        model_group_alias={"copied-alias": "copied-in-db"},
+    )
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    scheduler: Final = AsyncIOScheduler()
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),
+            patch("litellm.proxy.proxy_server.llm_router", router),
+            patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
+            caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"),
+        ):
+            await ProxyStartupEvent.initialize_scheduled_background_jobs(
+                general_settings={},
+                prisma_client=MagicMock(),
+                proxy_budget_rescheduler_min_time=1,
+                proxy_budget_rescheduler_max_time=2,
+                proxy_batch_write_at=5,
+                proxy_logging_obj=mock_proxy_logging,
+            )
+    finally:
+        scheduler.shutdown(wait=False)
+
+    copied_price_warnings: Final = tuple(
+        message
+        for message in (record.getMessage() for record in caplog.records)
+        if '{"litellm_params": {"cache_read_input_token_cost": null}}' in message
+    )
+    assert len(copied_price_warnings) == 1
+    assert copied_price_warnings[0].count("(id db-copied-cache-read)") == 1
+    assert "'copied-in-db' (id db-copied-cache-read)" in copied_price_warnings[0]
+    assert "config-copied-cache-read" not in copied_price_warnings[0]
+
+
 @contextlib.asynccontextmanager
 async def _proxy_scheduler_on_a_host_in(monkeypatch: pytest.MonkeyPatch, zone: str) -> AsyncIterator[object]:
     from litellm.proxy.proxy_server import ProxyStartupEvent
