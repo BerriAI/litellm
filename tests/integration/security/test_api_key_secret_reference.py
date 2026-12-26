@@ -330,7 +330,11 @@ def _config(directory: Path, secrets: _Secrets, provider: str) -> Path:
             "disable_cooldowns": True,
         },
         "litellm_settings": {"check_provider_endpoint": True},
-        "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY", "allow_client_side_credentials": True},
+        "general_settings": {
+            "master_key": "os.environ/LITELLM_MASTER_KEY",
+            "allow_client_side_credentials": True,
+            "user_url_allowed_hosts": ["127.0.0.1"],
+        },
     }
     path: Final = directory / "api_key_secret_reference_config.yaml"
     path.write_text(yaml.safe_dump(configuration, sort_keys=False))

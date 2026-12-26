@@ -30,7 +30,11 @@ from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook i
 from litellm.litellm_core_utils.core_helpers import require_attributes, require_get
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy._types import *
-from litellm.proxy.auth.auth_utils import get_request_route, is_request_body_safe
+from litellm.proxy.auth.auth_utils import (
+    get_request_route,
+    is_request_body_safe,
+    validate_client_destination_urls,
+)
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
@@ -918,6 +922,10 @@ async def rag_ingest(
             raise HTTPException(status_code=400, detail={"error": str(e)})
 
         request_vector_store_mapping: Final = require_get(request_vector_store_config)
+        try:
+            await validate_client_destination_urls(request_vector_store_mapping)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail={"error": str(e)})
         requested_vector_store_id: Final = request_vector_store_mapping.get("vector_store_id")
         managed_store: Final = (
             resolved_stores.get(requested_vector_store_id) if isinstance(requested_vector_store_id, str) else None

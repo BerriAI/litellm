@@ -146,6 +146,7 @@ from litellm.proxy.auth.auth_utils import (
     request_dispatched_to_provider_pass_through,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
+    validate_client_destination_urls,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
@@ -3066,6 +3067,13 @@ async def run_centralized_common_checks(
             route=route,
             team_id=user_api_key_auth_obj.team_id,
             defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+        )
+    if not sub_call and RouteChecks.is_llm_api_route(route):
+        await validate_client_destination_urls(
+            request_fields_for_body_check(request, request_data),
+            llm_router=llm_router,
+            route=route,
+            team_id=user_api_key_auth_obj.team_id,
         )
 
     # Public routes (e.g. /health/liveness) are exempt from

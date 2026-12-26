@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import os
@@ -47,6 +48,7 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, r
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
+    OutboundDNSResolutionError,
     SSRFError,
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
@@ -309,54 +311,6 @@ def _check_valid_ip(
     return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
 
 
-def check_complete_credentials(request_body: dict) -> bool:
-    """
-    if 'api_base' in request body. Check if complete credentials given. Prevent malicious attacks.
-
-    Supplying an ``api_key`` is necessary but not sufficient: even with
-    credentials supplied, an ``api_base`` / ``base_url`` that resolves to a
-    private/internal/cloud-metadata address would still allow the proxy to
-    be used as an SSRF pivot. Validate any URL fields here so the gate
-    can't be bypassed with ``api_key=anything`` plus a malicious target.
-    """
-    given_model: str | None = None
-
-    given_model = request_body.get("model")
-    if given_model is None:
-        return False
-
-    if (
-        "sagemaker" in given_model
-        or "bedrock" in given_model
-        or "vertex_ai" in given_model
-        or "vertex_ai_beta" in given_model
-    ):
-        # complex credentials - easier to make a malicious request
-        return False
-
-    api_key_value: Final = request_body.get("api_key")
-    if not (api_key_value and isinstance(api_key_value, str) and api_key_value.strip()):
-        return False
-
-    # ``validate_url`` itself doesn't consult the toggle; ``safe_get`` /
-    # ``async_safe_get`` do. Mirror that here so admins who explicitly
-    # disabled URL validation (e.g. for an internal Ollama endpoint they
-    # accept the SSRF risk for) aren't blocked at the proxy boundary.
-    if getattr(litellm, "user_url_validation", False):
-        for url_field in ("api_base", "base_url"):
-            url_value = request_body.get(url_field)
-            if not url_value or not isinstance(url_value, str):
-                continue
-            try:
-                validate_url(url_value)
-            except SSRFError as e:
-                raise ValueError(
-                    f"Rejected request: client-side {url_field}={url_value!r} is rejected by the SSRF guard ({e})."
-                )
-
-    return True
-
-
 def check_regex_or_str_match(request_body_value: Any, regex_str: str) -> bool:
     """
     Check if request_body_value matches the regex_str or is equal to param
@@ -588,6 +542,11 @@ def _entra_params_owned_by_route(route: str | None) -> frozenset[str]:
 
 
 _NESTED_CONFIG_KEYS: Final[tuple[str, ...]] = ("litellm_embedding_config", "extra_body")
+_DESTINATION_URL_PARAMS: Final[tuple[str, ...]] = ("api_base", "base_url")
+_AWS_RESOURCE_NAME_PREFIX: Final = "arn:"
+_HTTP_SCHEME_FOR_CONNECTION_SCHEME: Final[Mapping[str, str]] = MappingProxyType(
+    {"http": "http", "https": "https", "ws": "http", "wss": "https"}
+)
 
 # Metadata containers that carry per-request configuration consumed by the
 # observability callbacks. The same banned-param list applies — a value
@@ -1379,6 +1338,133 @@ def _nested_configs(params: Mapping[str, object]) -> tuple[Mapping[str, object],
 def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
     entries: Final = _LIST_ENTRIES.validate_python(value) if isinstance(value, list) else ()
     return tuple(mapping for entry in entries if (mapping := _coerce_metadata_to_dict(entry)) is not None)
+
+
+@dataclass(frozen=True, slots=True)
+class _ClientDestination:
+    field: str
+    url: str
+    in_caller_router: bool
+
+
+async def validate_client_destination_urls(
+    *request_bodies: object,
+    llm_router: Router | None = None,
+    model: str | None = None,
+    route: str | None = None,
+    team_id: str | None = None,
+) -> tuple[str, ...]:
+    if not litellm.user_url_validation:
+        return ()
+    bodies: Final = tuple(body for body in map(_coerce_metadata_to_dict, request_bodies) if body is not None)
+    route_model: Final = _model_from_route_path(route) if route is not None else None
+    urls: Final = tuple(
+        dict.fromkeys(
+            chain.from_iterable(
+                _unpinned_destination_urls(body, model, route_model, llm_router, team_id) for body in bodies
+            )
+        )
+    )
+    await asyncio.gather(*(asyncio.to_thread(_reject_blocked_destination_url, field, url) for field, url in urls))
+    return tuple(url for _, url in urls)
+
+
+def _unpinned_destination_urls(
+    request_body: Mapping[str, object],
+    model: str | None,
+    route_model: str | None,
+    llm_router: Router | None,
+    team_id: str | None,
+) -> Iterator[tuple[str, str]]:
+    reachable_groups: Final = cache(
+        lambda: (
+            _resolve_opt_in_groups(
+                model or _model_name(request_body) or route_model or "",
+                (*request_fallback_model_names(request_body), *((route_model,) if route_model else ())),
+                llm_router,
+                team_id,
+            ).every
+        )
+    )
+    for destination in _client_destinations(request_body):
+        if not _api_base_pinned_by_every_reachable_group(destination, reachable_groups, llm_router, team_id):
+            yield destination.field, destination.url
+
+
+def _client_destinations(request_body: Mapping[str, object]) -> Iterator[_ClientDestination]:
+    for call_body in (request_body, *_dict_fallback_targets(request_body)):
+        yield from _destinations_in(call_body, in_caller_router=False)
+        for caller_params in _caller_router_params(call_body):
+            yield from _destinations_in(caller_params, in_caller_router=True)
+
+
+def _caller_router_params(call_body: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    deployments: Final = _user_config_litellm_params(call_body)
+    user_config: Final = _coerce_metadata_to_dict(call_body.get("user_config"))
+    router_configs: Final = deployments if user_config is None else (user_config, *deployments)
+    return (*deployments, *chain.from_iterable(map(_dict_fallback_targets, router_configs)))
+
+
+def _dict_fallback_targets(params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    return tuple(target for target in iter_request_fallback_targets(params) if isinstance(target, Mapping))
+
+
+def _model_name(params: Mapping[str, object]) -> str | None:
+    return model if isinstance(model := params.get("model"), str) and model else None
+
+
+def _destinations_in(params: Mapping[str, object], *, in_caller_router: bool) -> Iterator[_ClientDestination]:
+    for scope in (params, *_nested_configs(params)):
+        for field in _DESTINATION_URL_PARAMS:
+            if isinstance(url := scope.get(field), str) and url:
+                yield _ClientDestination(field, url, in_caller_router)
+
+
+def _api_base_pinned_by_every_reachable_group(
+    destination: _ClientDestination,
+    reachable_groups: Callable[[], tuple[str, ...]],
+    llm_router: Router | None,
+    team_id: str | None,
+) -> bool:
+    if destination.field != "api_base" or destination.in_caller_router or llm_router is None:
+        return False
+    groups: Final = reachable_groups()
+    return bool(groups) and all(
+        _every_deployment_regex_admits(group, destination.url, llm_router, team_id) for group in groups
+    )
+
+
+def _every_deployment_regex_admits(model_group: str, api_base: str, llm_router: Router, team_id: str | None) -> bool:
+    deployments: Final = _model_group_deployments(model_group, llm_router, team_id)
+    return bool(deployments) and all(
+        _regex_admits_api_base(api_base, deployment_clientside_auth_params(deployment["litellm_params"]))
+        for deployment in deployments
+    )
+
+
+def _regex_admits_api_base(api_base: str, opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS) -> bool:
+    return any(
+        isinstance(opt_in, dict) and check_regex_or_str_match(api_base, opt_in["api_base"]) for opt_in in opt_ins or ()
+    )
+
+
+def _reject_blocked_destination_url(field: str, url: str) -> None:
+    connectable_url: Final = _as_connectable_url(url)
+    if connectable_url is None:
+        return
+    try:
+        validate_url(connectable_url)
+    except OutboundDNSResolutionError:
+        return
+    except SSRFError as error:
+        raise ValueError(f"Rejected Request: {field}={url!r} is rejected by the SSRF guard ({error}).") from error
+
+
+def _as_connectable_url(api_base: str) -> str | None:
+    scheme, separator, rest = api_base.partition("://")
+    if not separator:
+        return None if api_base.startswith(_AWS_RESOURCE_NAME_PREFIX) else f"https://{api_base}"
+    return f"{_HTTP_SCHEME_FOR_CONNECTION_SCHEME.get(scheme.lower(), 'https')}://{rest}"
 
 
 def carries_client_side_overrides(request_body: object) -> bool:

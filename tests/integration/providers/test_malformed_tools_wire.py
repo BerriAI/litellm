@@ -1799,7 +1799,7 @@ def client_side(rig: _Rig, tmp_path_factory: pytest.TempPathFactory) -> Iterator
     directory: Final = tmp_path_factory.mktemp("malformed-tools-client-side")
     setup: Final = replace(
         _router_defaults({"additional_drop_params": "tools"}),
-        general=MappingProxyType({"allow_client_side_credentials": True}),
+        general=MappingProxyType({"allow_client_side_credentials": True, "user_url_allowed_hosts": ["127.0.0.1"]}),
     )
     with _owned_proxy(rig, directory, setup) as owned:
         yield owned
