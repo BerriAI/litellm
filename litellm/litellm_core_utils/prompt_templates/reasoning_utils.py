@@ -46,6 +46,33 @@ def extract_reasoning_content(message: Mapping[str, object]) -> tuple[str | None
 _extract_reasoning_content = extract_reasoning_content
 
 
+def flatten_content_parts(
+    message: Mapping[str, object],
+) -> tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]:
+    """Return the message with a content part list turned into string content, and the reference parts it cited."""
+    content: Final = as_object_list(message.get("content"))
+    if content is None:
+        return message, ()
+    parts: Final = tuple(part for item in content if (part := as_str_mapping(item)) is not None)
+    texts: Final = tuple(part.get("text") for part in parts if part.get("type") == "text")
+    reasoning: Final = "\n".join(filter(None, map(_readable_part_reasoning, parts)))
+    flattened: Final = {
+        **message,
+        "content": "".join(text for text in texts if isinstance(text, str)),
+        **({"reasoning_content": reasoning} if reasoning else {}),
+    }
+    return flattened, tuple(part for part in parts if part.get("type") == "reference")
+
+
+def _readable_part_reasoning(part: Mapping[str, object]) -> str:
+    if part.get("type") != "reasoning":
+        return _readable_thinking_text(part)
+    summaries: Final = as_object_list(part.get("summary")) or ()
+    return "".join(
+        text for summary in summaries if isinstance(text := (as_str_mapping(summary) or {}).get("text"), str)
+    )
+
+
 def _readable_thinking_text(block: Mapping[str, object]) -> str:
     """The text a chat model can read back, empty for redacted blocks and malformed ones."""
     if block.get("type") != "thinking":
