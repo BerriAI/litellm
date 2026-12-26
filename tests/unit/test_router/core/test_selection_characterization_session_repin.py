@@ -163,3 +163,45 @@ async def test_a_failover_success_repins_the_session_of_a_proxy_admin_calling_a_
     assert [await served_by() for _ in range(8)] == [other] * 8, (
         "the session stays on its replacement once the first deployment recovers"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["shared", "team"])
+async def test_a_failover_success_repins_a_session_across_the_shared_and_team_deployments_of_one_group(
+    make_core: MakeCore, host: ScriptedHost, first: str
+) -> None:
+    other: Final = "team" if first == "shared" else "shared"
+    core = make_core(
+        model_list=[
+            deployment("internal-g", "shared"),
+            deployment("internal-g", "team", model_info={"team_id": "team-1", "team_public_model_name": "g"}),
+        ],
+        optional_pre_call_checks=["session_affinity"],
+        session_affinity_repin_on_failover=True,
+        num_retries=1,
+    )
+    check: Final = _affinity_check(core)
+    first_group: Final = "internal-g" if first == "shared" else DeploymentAffinityCheck._team_pin_group("team-1", "g")  # pyright: ignore[reportPrivateUsage]  # the name the pin is stored under
+    await check.pins.set(
+        DeploymentAffinityCheck.get_session_affinity_cache_key(first_group, _SESSION, _CALLER),
+        {"model_id": first},
+        ttl=60,
+    )
+
+    async def served_by() -> str:
+        await core.acompletion(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # endpoint method
+            model="internal-g",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={**_METADATA, "user_api_key_team_id": "team-1"},
+        )
+        return host.deployments_called("acompletion")[-1]
+
+    host.answer(f"openai/{first}", rate_limit(), completion_response())
+    host.answer(f"openai/{other}", completion_response())
+    assert await served_by() == other, "the pinned deployment fails, so the other one serves the retry"
+
+    core.health().cooldowns.cooldown_store.evict_local(first)
+    host.answer(f"openai/{other}", *[completion_response()] * 8)
+    assert [await served_by() for _ in range(8)] == [other] * 8, (
+        "the session stays on its replacement once the first deployment recovers"
+    )

@@ -1745,18 +1745,22 @@ async def test_one_caller_keeps_a_separate_pin_per_team_for_the_same_public_name
 
 
 @pytest.mark.asyncio
-async def test_caller_affinity_holds_when_shared_and_team_deployments_serve_one_model_group():
+@pytest.mark.parametrize("pinned", ["shared", "team"])
+async def test_caller_affinity_holds_when_shared_and_team_deployments_serve_one_model_group(pinned: str):
+    deployments: Final = {
+        "shared": _mock_deployment("shared"),
+        "team": {
+            **_mock_deployment("team"),
+            "model_info": {"id": "team", "team_id": "team-1", "team_public_model_name": "public-g"},
+        },
+    }
+    other: Final = "team" if pinned == "shared" else "shared"
     router: Final = litellm.Router(
-        model_list=[
-            _mock_deployment("shared"),
-            {
-                **_mock_deployment("team"),
-                "model_info": {"id": "team", "team_id": "team-1", "team_public_model_name": "public-g"},
-            },
-        ],
+        model_list=[deployments[pinned]],
         optional_pre_call_checks=["deployment_affinity"],
     )
+    assert set(await _served_by(router, team_id="team-1")) == {pinned}
 
-    served: Final = await _served_by(router, team_id="team-1")
+    router.add_deployment(litellm.types.router.Deployment(**deployments[other]))
 
-    assert set(served) == {served[0]}
+    assert set(await _served_by(router, team_id="team-1")) == {pinned}
