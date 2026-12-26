@@ -11,6 +11,15 @@ import yaml
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.database import read_rows
 from integration._support.process import OwnedState, owned_proxy
+from integration.spend._background_responses import (
+    ONE_POLL_SECONDS,
+    PRICE,
+    PROMPT,
+    background_routes,
+    create_background_response,
+    managed_rows,
+    scripted_upstream,
+)
 from pydantic import JsonValue
 from redis import Redis
 
@@ -29,9 +38,7 @@ def test_updating_an_unattached_budget_persists_its_limits(gateway: Gateway) -> 
         budget: Final = gateway.post("/budget/new", {"max_budget": 10, "rpm_limit": 20})
         budget_id: Final = string_value(budget["budget_id"])
         scenario.cleanups.callback(gateway.post, "/budget/delete", {"id": budget_id})
-        updated: Final = gateway.post(
-            "/budget/update", {"budget_id": budget_id, "max_budget": 15, "rpm_limit": 30}
-        )
+        updated: Final = gateway.post("/budget/update", {"budget_id": budget_id, "max_budget": 15, "rpm_limit": 30})
         assert (updated["budget_id"], updated["max_budget"], updated["rpm_limit"]) == (budget_id, 15, 30)
         assert read_rows(
             'SELECT max_budget, rpm_limit FROM "LiteLLM_BudgetTable" WHERE budget_id=%s', (budget_id,)
@@ -225,9 +232,7 @@ def test_tags_created_while_earlier_requests_are_still_being_counted_start_from_
         candidate.post("/tag/delete", {"name": name})
 
     with (
-        owned_proxy(
-            gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.SHARED_WITH_WORKER
-        ) as candidate,
+        owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.SHARED_WITH_WORKER) as candidate,
         candidate.scenario() as scenario,
         ThreadPoolExecutor(max_workers=8) as pool,
     ):
@@ -690,3 +695,43 @@ def test_tag_partial_update_keeps_description_and_models(gateway: Gateway) -> No
             "description": object_value(tag_info)["description"],
             "models": object_value(tag_info)["models"],
         } == {"description": "description", "models": [model]}, info.text
+
+
+@pytest.mark.timeout(300)
+def test_a_tag_created_while_a_customer_organizations_background_response_runs_is_charged_when_it_finishes(
+    gateway: Gateway,
+) -> None:
+    tag: Final = f"tag-created-mid-job-{uuid.uuid4().hex}"
+    organization: Final = f"tag-mid-job-org-{uuid.uuid4().hex}"
+    with gateway.scenario() as scenario:
+        upstream: Final = scripted_upstream(scenario, background_routes("completed"))
+        key: Final = scenario.key(metadata={"customer_org_id": organization})
+        scenario.cleanups.callback(
+            gateway.request,
+            "DELETE",
+            f"/management/v1/customer_organizations/{organization}",
+            params={"cascade": "true"},
+        )
+        response_id: Final = create_background_response(
+            scenario,
+            key,
+            upstream.model,
+            body={
+                "model": upstream.model,
+                "input": PROMPT,
+                "background": True,
+                "store": False,
+                "litellm_metadata": {"tags": [tag]},
+            },
+            headers={"x-litellm-customer-org-alias": organization},
+        )
+        gateway.post("/tag/new", {"name": tag})
+        scenario.cleanups.callback(gateway.post, "/tag/delete", {"name": tag})
+        assert [row["status"] for row in managed_rows(response_id)] == ["queued"], (
+            "the tag must exist before the job ends"
+        )
+        eventually(
+            lambda: read_rows('SELECT spend FROM "LiteLLM_TagTable" WHERE tag_name=%s', (tag,)),
+            lambda rows: [float(row["spend"]) for row in rows] == [pytest.approx(PRICE)],
+            seconds=ONE_POLL_SECONDS + 70,
+        )
