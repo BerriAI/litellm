@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import litellm
+from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
@@ -3410,3 +3411,84 @@ def test_a_citation_for_text_closed_by_reasoning_opens_no_empty_message() -> Non
     completed: Final = next(event for event in events if event.type == "response.completed")
     assert streamed == ["message", "reasoning"]
     assert [item.type for item in completed.response.output] == streamed
+
+
+def _thinking_fragment_chunk(
+    fragment: dict[str, object], finish_reason: str | None = None, content: str = ""
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="claude-opus-5-6",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(role="assistant", content=content, thinking_blocks=[{"type": "thinking", **fragment}]),
+                finish_reason=finish_reason,
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_position_sent_after_its_thinking_block_ended_opens_no_empty_message(sync_mode: bool) -> None:
+    plan: Final = "I will check Linz first."
+    events: Final = await _collect_events(
+        _build_iterator(
+            [
+                _thinking_fragment_chunk({"thinking": "Which warehouse first?", "index": 0}),
+                _thinking_fragment_chunk({"thinking": "", "signature": "sig-over-nothing", "index": 0}),
+                _thinking_fragment_chunk({"thinking": "Linz or Graz? Linz.", "index": 1}),
+                _thinking_fragment_chunk({"thinking": "", "signature": "sig-over-the-plan", "index": 1}),
+                _chunk(plan),
+                _thinking_fragment_chunk({"thinking": "", "index": 1, "text_offset": len(plan)}, finish_reason="stop"),
+            ]
+        ),
+        sync_mode,
+    )
+
+    added: Final = [event.item.type for event in events if event.type == "response.output_item.added"]
+    messages: Final = [
+        event.item.content[0]["text"]
+        for event in events
+        if event.type == "response.output_item.done" and event.item.type == "message"
+    ]
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert (added, messages, [item.type for item in completed]) == (
+        ["reasoning", "message"],
+        [plan],
+        ["reasoning", "message"],
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_bedrock_thinking_that_opens_with_an_empty_piece_after_text_keeps_its_place(sync_mode: bool) -> None:
+    decoder: Final = AWSEventStreamDecoder(model="us.anthropic.claude-opus-5-6")
+    converse_events: Final = [
+        {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "Which warehouse first?"}}},
+        {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "sig-over-nothing"}}},
+        {"contentBlockIndex": 1, "delta": {"text": "I will check Linz first."}},
+        {"contentBlockIndex": 2, "delta": {"reasoningContent": {"text": ""}}},
+        {"contentBlockIndex": 2, "delta": {"reasoningContent": {"text": "Linz or Graz? Linz."}}},
+        {"contentBlockIndex": 2, "delta": {"reasoningContent": {"signature": "sig-over-the-plan"}}},
+        {"contentBlockIndex": 3, "delta": {"text": "Checking Linz now."}},
+        {"stopReason": "end_turn"},
+    ]
+
+    events: Final = await _collect_events(
+        _build_iterator([decoder.converse_chunk_parser(event) for event in converse_events]), sync_mode
+    )
+
+    assert [
+        json.loads(event.item.encrypted_content) if event.item.type == "reasoning" else event.item.content[0]["text"]
+        for event in events
+        if event.type == "response.output_item.done"
+    ] == [
+        [{"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"}],
+        "I will check Linz first.",
+        [{"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan", "text_offset": 0}],
+        "Checking Linz now.",
+    ], "a resend puts each thinking block back after the text it was signed over"

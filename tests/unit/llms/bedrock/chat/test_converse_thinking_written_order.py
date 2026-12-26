@@ -214,6 +214,22 @@ def test_stream_marks_first_fragment_of_thinking_written_after_text():
     assert offsets == [None, None, 4, None, 10]
 
 
+def test_stream_marks_the_first_fragment_with_content_when_thinking_opens_with_an_empty_piece():
+    decoder: Final = AWSEventStreamDecoder(model=MODEL)
+    events: Final = [
+        {"contentBlockIndex": 0, "delta": {"text": "Plan"}},
+        {"contentBlockIndex": 1, "delta": {"reasoningContent": {"text": ""}}},
+        {"contentBlockIndex": 1, "delta": {"reasoningContent": {"text": "t1"}}},
+        {"contentBlockIndex": 1, "delta": {"reasoningContent": {"signature": "s1"}}},
+    ]
+    fragments: Final = [
+        (block["thinking"], block.get("text_offset"))
+        for event in events
+        for block in decoder.converse_chunk_parser(event).choices[0].delta.get("thinking_blocks") or ()
+    ]
+    assert fragments == [("", None), ("t1", 4), ("", None)]
+
+
 def test_json_answer_drops_offsets_measured_on_the_text_it_replaced():
     answer: Final = {"answer": "Linz", "confidence": "low"}
     response_json: Final = {
