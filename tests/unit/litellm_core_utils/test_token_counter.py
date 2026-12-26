@@ -4638,6 +4638,23 @@ def test_a_failed_image_download_is_shared_only_while_failures_are_shared(monkey
     assert downloads.urls == [url, url]
 
 
+def test_a_failed_image_download_is_not_shared_with_a_later_batch_of_the_same_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: Final = _ImageDownloads(ConnectionError("unreachable"), _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        with image_download_failures_shared(), pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+        with image_download_failures_shared():
+            later_batch: Final = (get_image_dimensions(url), get_image_dimensions(url))
+
+    assert later_batch == ((512, 384), (512, 384))
+    assert downloads.urls == [url, url]
+
+
 def _size_in_thread(url: str) -> Future[tuple[int, int]]:
     outcome: Final[Future[tuple[int, int]]] = Future()
     context: Final = contextvars.copy_context()

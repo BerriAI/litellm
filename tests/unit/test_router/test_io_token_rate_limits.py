@@ -3190,6 +3190,57 @@ async def test_a_fallback_sizes_an_image_again_after_the_primary_could_not_downl
     assert image.call_count == 2
 
 
+def _weighted_deployment(
+    model_name: str, mock_response: str, weight: int, itpm: int | None = None
+) -> dict[str, object]:
+    itpm_params: Final = {} if itpm is None else {"itpm": itpm}
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": UNMAPPED_MODEL,
+            "api_key": "<API_KEY>",
+            "mock_response": mock_response,
+            "weight": weight,
+            **itpm_params,
+        },
+        "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_picks_by_the_image_it_downloads_again_after_the_primary_pick_could_not_download_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("primary", "litellm.InternalServerError", weight=1_000_000),
+            _weighted_deployment("primary", "litellm.InternalServerError", weight=1, itpm=1_000_000),
+            _weighted_deployment("next", "tight", weight=1_000_000, itpm=600),
+            _weighted_deployment("next", "roomy", weight=1, itpm=1_000_000),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        fallbacks=[{"primary": ["next"]}],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(
+            side_effect=[
+                httpx.Response(503, text="busy"),
+                httpx.Response(200, content=image_bytes),
+                httpx.Response(200, content=image_bytes),
+            ]
+        )
+        answer: Final = await router.acompletion(model="primary", messages=messages)
+
+    assert answer.choices[0].message.content == "roomy"
+    assert image.call_count == 2
+
+
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
     answer: Final = await router.acompletion(
         model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi", **extra

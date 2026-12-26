@@ -294,9 +294,15 @@ class _ImageSize:
     read_from_image: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _Sizing:
+    size: Future[_ImageSize]
+    batch: object | None
+
+
 _SIZED_IMAGE_TYPES: Final = frozenset({"png", "gif", "jpeg", "webp"})
 _image_sizes_this_call: Final[  # mutable-ok: call-scoped
-    contextvars.ContextVar[dict[str, Future[_ImageSize]] | None]
+    contextvars.ContextVar[dict[str, _Sizing] | None]
 ] = contextvars.ContextVar("image_sizes_this_call", default=None)
 
 
@@ -310,26 +316,28 @@ def image_urls_sized_once_per_call() -> Generator[None]:
         _image_sizes_this_call.reset(token)
 
 
-_unread_image_sizes_shared: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
-    "unread_image_sizes_shared", default=False
+_image_failure_sharing_batch: Final[contextvars.ContextVar[object | None]] = contextvars.ContextVar(
+    "image_failure_sharing_batch", default=None
 )
 
 
 @contextlib.contextmanager
 def image_download_failures_shared() -> Generator[None]:
-    token: Final = _unread_image_sizes_shared.set(True)
+    token: Final = _image_failure_sharing_batch.set(object())
     try:
         yield
     finally:
-        _unread_image_sizes_shared.reset(token)
+        _image_failure_sharing_batch.reset(token)
 
 
-def _not_read_from_an_image(sizing: Future[_ImageSize]) -> bool:
-    return sizing.done() and (sizing.exception() is not None or not sizing.result().read_from_image)
+def _not_read_from_an_image(size: Future[_ImageSize]) -> bool:
+    return size.done() and (size.exception() is not None or not size.result().read_from_image)
 
 
-def _reusable(sizing: Future[_ImageSize]) -> bool:
-    return _unread_image_sizes_shared.get() or not _not_read_from_an_image(sizing)
+def _reusable(sizing: _Sizing) -> bool:
+    return not _not_read_from_an_image(sizing.size) or (
+        sizing.batch is not None and sizing.batch is _image_failure_sharing_batch.get()
+    )
 
 
 def _url_image_dimensions(url: str) -> tuple[int, int]:
@@ -338,19 +346,19 @@ def _url_image_dimensions(url: str) -> tuple[int, int]:
         return _downloaded_image_size(url).dimensions
     known: Final = sizes.get(url)
     if known is not None and _reusable(known):
-        return known.result().dimensions
-    claim: Final[Future[_ImageSize]] = Future()
+        return known.size.result().dimensions
+    claim: Final = _Sizing(Future(), _image_failure_sharing_batch.get())
     if known is not None:
         sizes[url] = claim
     sizing: Final = sizes.setdefault(url, claim)
     if sizing is not claim:
-        return sizing.result().dimensions
+        return sizing.size.result().dimensions
     try:
         size: Final = _downloaded_image_size(url)
     except BaseException as error:
-        claim.set_exception(error)
+        claim.size.set_exception(error)
         raise
-    claim.set_result(size)
+    claim.size.set_result(size)
     return size.dimensions
 
 
