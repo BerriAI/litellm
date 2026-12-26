@@ -1981,18 +1981,23 @@ def test_the_check_flags_exactly_the_compressed_keys_postgres_rejects_at_the_ent
 
 @requires_db
 def test_a_scan_that_cannot_finish_in_time_is_reported_as_unverified_rather_than_passed(scratch_database: str) -> None:
-    with psycopg.connect(scratch_database, autocommit=True) as conn:
+    timeout_seconds: Final = 0.5
+    with (
+        psycopg.connect(scratch_database, autocommit=True) as conn,
+        psycopg.connect(scratch_database) as holding_the_table,
+    ):
         conn.execute('CREATE TABLE "preflight_slow" ("k" TEXT)')
-        conn.execute(
-            "INSERT INTO \"preflight_slow\" SELECT md5(i::text) || repeat('a', 1500) FROM generate_series(1, 200000) AS i"
-        )
+        conn.execute("INSERT INTO \"preflight_slow\" VALUES (repeat('a', 1500))")
+        holding_the_table.execute('LOCK TABLE "preflight_slow" IN ACCESS EXCLUSIVE MODE')
         (check,) = migration_data_checks.checks_for_index("preflight_slow", "preflight_slow_idx", ("k",))
-        findings: Final = migration_data_checks.find_blockers(conn, "public", (check,), timeout_seconds=0.01)
+        findings: Final = migration_data_checks.find_blockers(
+            conn, "public", (check,), timeout_seconds=timeout_seconds
+        )
         timeout_afterwards: Final = conn.execute("SHOW statement_timeout").fetchone()
 
-    assert findings == (migration_data_checks.CouldNotVerify(check, 0.01),)
+    assert findings == (migration_data_checks.CouldNotVerify(check, timeout_seconds),)
     assert timeout_afterwards == ("0",), "the check must hand the session back with the timeout it found"
-    assert "could not be checked within 0.01 s" in migration_data_checks.report(findings)
+    assert f"could not be checked within {timeout_seconds:g} s" in migration_data_checks.report(findings)
 
 
 CURRENT_RELEASE: Final = "99999999999999"
