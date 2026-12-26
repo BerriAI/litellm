@@ -4,7 +4,17 @@ from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
 from litellm.accounting.projection import Contribution, project
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES
 from litellm.repositories.accounting_delivery_repository import DeliveryProjection
+
+_DAILY_USAGE_TABLES: Final = frozenset(
+    (
+        *(table.name for table in DAILY_SPEND_TABLES.values()),
+        "LiteLLM_DailyModelUsage",
+        "LiteLLM_DailyGuardrailUsageUnits",
+    )
+)
+_LIFETIME_SPEND_TABLES: Final = frozenset(("LiteLLM_VerificationToken", "LiteLLM_TeamMembership"))
 
 
 def _destination(contribution: Contribution) -> tuple[str, tuple[tuple[str, str], ...], str]:
@@ -45,8 +55,18 @@ def _sum(contributions: tuple[Contribution, ...]) -> Contribution:
     return Contribution(first.table, first.key, increments, values)
 
 
-def project_deliveries(deliveries: Iterable[DeliveryProjection]) -> tuple[Contribution, ...]:
-    ordered: Final = sorted(chain.from_iterable(project(delivery.row) for delivery in deliveries), key=_destination)
+def project_deliveries(deliveries: Iterable[DeliveryProjection], *, backlog: bool = False) -> tuple[Contribution, ...]:
+    """`backlog` keeps daily usage and the two rows that hold a lifetime total, and drops every spend total and budget
+    window a budget is checked against, for requests that ran in budget periods that have since ended."""
+    projected: Final = chain.from_iterable(project(delivery.row) for delivery in deliveries)
+    ordered: Final = sorted(
+        (
+            item
+            for item in projected
+            if not backlog or item.table in _DAILY_USAGE_TABLES or item.table in _LIFETIME_SPEND_TABLES
+        ),
+        key=_destination,
+    )
     return tuple(_sum(tuple(group)) for _, group in groupby(ordered, key=_destination))
 
 

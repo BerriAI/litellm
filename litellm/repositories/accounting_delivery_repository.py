@@ -100,6 +100,7 @@ class DeliveryStorage(BaseModel):
 _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
+_ACTIVE: Final = TypeAdapter(dict[str, int])
 _LOCKS_TAKEN: Final = TypeAdapter(tuple[dict[str, str], ...])
 _TAKE_DRAIN_LOCK: Final = """INSERT INTO "LiteLLM_CronJob" AS lease (cronjob_id, pod_id, status, last_updated, ttl)
 VALUES ('accounting_delivery', $1, 'ACTIVE', (NOW() AT TIME ZONE 'UTC'),
@@ -146,6 +147,8 @@ FROM "LiteLLM_SpendLogDelivery"
 WHERE state IN ('pending', 'parked')"""
 _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
+_ACTIVE_QUERIES: Final = """SELECT COUNT(*) AS active FROM pg_stat_activity
+WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' AND backend_type = 'client backend'"""
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'parked', attempts = attempts + 1, last_error = 'UndecodablePayload'
 WHERE delivery_id = ANY($1::text[]) AND state = 'pending'"""
@@ -339,6 +342,12 @@ class AccountingDeliveryRepository:
     async def backlog(self) -> DeliveryBacklog:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
+
+    async def active_queries(self) -> int:
+        """How many statements other sessions are running on this database right now, lock waits included. Postgres
+        hides the state of sessions of another role from a role without pg_read_all_stats, so those are not counted."""
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            return _ACTIVE.validate_python((await transaction.query_raw(_ACTIVE_QUERIES))[0])["active"]
 
     async def storage(self) -> DeliveryStorage:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:

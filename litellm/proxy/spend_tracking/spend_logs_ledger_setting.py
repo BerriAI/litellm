@@ -1,6 +1,10 @@
 from collections.abc import Callable, Mapping
 from typing import Final
 
+from litellm.secret_managers.main import str_to_bool
+
+DRAIN_BACKLOG_ENV: Final = "LITELLM_ACCOUNTING_DELIVERY_DRAIN_BACKLOG"
+
 
 class _StartupSetting:
     __slots__ = ("captured", "is_captured")
@@ -66,8 +70,17 @@ def spend_logs_ledger_drains(live_settings: Mapping[str, object], *, behind_rust
     return spend_logs_ledger_enabled(live_settings) or behind_rust_gateway or _PROCESS.stored
 
 
+def drains_spend_logs_backlog(environ: Mapping[str, str]) -> bool:
+    """An operator turned on the drain of a leftover backlog: a process with it applies stored deliveries whatever the
+    setting says, and each one adds to daily usage only, never to a spend total or budget window a budget is checked
+    against."""
+    return str_to_bool(environ.get(DRAIN_BACKLOG_ENV)) is True
+
+
 __all__ = [
+    "DRAIN_BACKLOG_ENV",
     "capture_spend_logs_ledger_setting",
+    "drains_spend_logs_backlog",
     "note_spend_logs_delivery_stored",
     "spend_logs_ledger_drains",
     "spend_logs_ledger_enabled",

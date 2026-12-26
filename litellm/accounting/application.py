@@ -87,25 +87,30 @@ async def apply_deliveries(
     writer: "DBSpendUpdateWriter",
     proxy_logging_obj: "ProxyLogging",
     lock_timeout_ms: int | None = None,
+    backlog: bool = False,
 ) -> AppliedDeliveries:
+    from litellm.proxy.db.db_spend_update_writer import apply_lifetime_spend
     from litellm.proxy.guardrails.usage_tracking import UsageUnitIncrement, UsageUnitKey, upsert_usage_unit_row
 
-    contributions: Final = project_deliveries(deliveries)
+    contributions: Final = project_deliveries(deliveries, backlog=backlog)
     await apply_rollup_lock_timeout(transaction, lock_timeout_ms)
     updates: Final = entity_transactions(contributions)
-    await writer.apply_accounting_entities(
-        prisma_client,
-        proxy_logging_obj,
-        transaction,
-        {
-            **updates,
-            "tag_list_transactions": dict(
-                await _tag_spend_since_creation(
-                    transaction, deliveries, tuple(sorted(updates["tag_list_transactions"] or ()))
-                )
-            ),
-        },
-    )
+    if backlog:
+        await apply_lifetime_spend(transaction, updates)
+    else:
+        await writer.apply_accounting_entities(
+            prisma_client,
+            proxy_logging_obj,
+            transaction,
+            {
+                **updates,
+                "tag_list_transactions": dict(
+                    await _tag_spend_since_creation(
+                        transaction, deliveries, tuple(sorted(updates["tag_list_transactions"] or ()))
+                    )
+                ),
+            },
+        )
     for table in sorted(DAILY_SPEND_TABLES.values(), key=lambda item: item.name):
         rows = tuple(
             {**dict(item.key), **dict(item.values), **dict(item.increments)}
