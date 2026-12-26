@@ -178,10 +178,10 @@ class KeyQueryMaskTraceFilter:
 _PROCESSORS: Final = TypeAdapter(tuple[object, ...])
 
 
-def _registered_trace_processors(dd_global_tracer: object) -> tuple[object, ...]:
+def _registered_trace_processors(dd_global_tracer: object) -> tuple[object, ...] | None:
     registered: Final[object] = getattr(getattr(dd_global_tracer, "_span_aggregator", None), "user_processors", None)
     if not isinstance(registered, (list, tuple)):
-        return ()
+        return None
     return tuple(
         processor
         for processor in _PROCESSORS.validate_python(registered)
@@ -191,10 +191,11 @@ def _registered_trace_processors(dd_global_tracer: object) -> tuple[object, ...]
 
 def mask_key_queries_in_dd_traces() -> None:
     dd_global_tracer: Final[object] = getattr(importlib.import_module("ddtrace.trace"), "tracer", None)
-    if (
+    if not (
         has_attributes(dd_global_tracer, _TraceProcessorConfigurable, "configure", "enabled")
         and dd_global_tracer.enabled
     ):
-        dd_global_tracer.configure(
-            trace_processors=[KeyQueryMaskTraceFilter(), *_registered_trace_processors(dd_global_tracer)]
-        )
+        return
+    registered: Final = _registered_trace_processors(dd_global_tracer)
+    if registered is not None:
+        dd_global_tracer.configure(trace_processors=[KeyQueryMaskTraceFilter(), *registered])

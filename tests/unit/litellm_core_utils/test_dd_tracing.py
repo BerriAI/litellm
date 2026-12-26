@@ -221,6 +221,25 @@ def test_dd_tracer_startup_leaves_tracing_off_when_the_operator_disabled_it(monk
     assert dd_global_tracer.enabled is False
 
 
+def test_dd_tracer_startup_leaves_the_tracer_alone_when_ddtrace_hides_its_processors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ddtrace
+    from ddtrace.trace import tracer as dd_global_tracer
+
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    configured: Final[list[object]] = []
+    monkeypatch.setenv("USE_DDTRACE", "true")
+    monkeypatch.setenv("DD_TRACE_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(ddtrace, "patch_all", lambda **_: None)
+    monkeypatch.delattr(dd_global_tracer, "_span_aggregator")
+    monkeypatch.setattr(dd_global_tracer, "configure", lambda **kwargs: configured.append(kwargs))
+    ProxyStartupEvent.init_dd_tracer()
+
+    assert configured == []
+
+
 def test_dd_tracer_startup_keeps_the_trace_processors_already_registered(monkeypatch: pytest.MonkeyPatch) -> None:
     import ddtrace
     from ddtrace.trace import tracer as dd_global_tracer

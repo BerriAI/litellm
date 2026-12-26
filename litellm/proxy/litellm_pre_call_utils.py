@@ -106,6 +106,7 @@ from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
+    holds_a_key,
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
     redact_key_params_anywhere,
@@ -3776,7 +3777,13 @@ class GuardrailRequestContext(TypedDict):
 
 
 def _redacted_query_values(query: str) -> str:
-    return urlencode([(name, REDACTED_HEADER_VALUE) for name, _ in parse_qsl(query, keep_blank_values=True)], safe="*")
+    return urlencode(
+        [
+            (REDACTED_HEADER_VALUE if holds_a_key(name) else name, REDACTED_HEADER_VALUE)
+            for name, _ in parse_qsl(query, keep_blank_values=True)
+        ],
+        safe="*",
+    )
 
 
 def _url_with_redacted_query_values(request: HTTPConnection) -> str:

@@ -15664,3 +15664,23 @@ def test_guardrail_request_context_hides_every_query_value_whatever_the_path_hol
 
     assert context["url"] == f"http://localhost:4000{logged_path}?alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"
 
+
+@pytest.mark.parametrize("query", [f"key%3D{_QUERY_KEY}", f"ref%26key%3D{_QUERY_KEY}=1"])
+def test_guardrail_request_context_hides_a_key_sent_inside_a_param_name(query: str) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/v1beta/models/gemini-3.8-flash:generateContent",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": query.encode(),
+            "headers": [],
+        }
+    )
+
+    context: Final = guardrail_request_context(request, {}, UserAPIKeyAuth())
+
+    assert _QUERY_KEY not in context["url"]
+    assert context["url"].endswith(f"?{REDACTED_HEADER_VALUE}={REDACTED_HEADER_VALUE}")
+

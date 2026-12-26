@@ -130,15 +130,15 @@ def _is_key_pair(text: str) -> bool:
     return bool(equals) and name in _KEY_QUERY_NAMES
 
 
-def _holds_a_key(text: str) -> bool:
+def holds_a_key(text: str) -> bool:
     return any(_is_key_pair(piece) for piece in _URL_DELIMITERS.split(unquote_plus(text)))
 
 
 def _redacted_piece(piece: str) -> str:
-    if not _holds_a_key(piece):
+    if not holds_a_key(piece):
         return piece
     name, equals, _ = piece.partition("=")
-    if equals and not _holds_a_key(name):
+    if equals and not holds_a_key(name):
         return f"{name}={REDACTED_HEADER_VALUE}"
     return REDACTED_HEADER_VALUE
 
