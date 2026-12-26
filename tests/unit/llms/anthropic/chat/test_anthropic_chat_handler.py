@@ -5488,6 +5488,74 @@ def _sent_blocks_and_thinking(request: httpx.Request) -> tuple[list[str], object
     return _sent_assistant_block_types(request), json.loads(request.content).get("thinking")
 
 
+def _stream_ending_with(message_delta_usage: Mapping[str, object]) -> bytes:
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_routed_stream",
+                "type": "message",
+                "role": "assistant",
+                "model": "model-the-router-picked",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": message_delta_usage,
+        },
+        {"type": "message_stop"},
+    )
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("bill_provider_reported_cost", "message_delta_usage", "billed"),
+    [
+        pytest.param(True, {"output_tokens": 5, "cost": 0.0137}, 0.0137, id="opted-in"),
+        pytest.param(True, {"output_tokens": 5}, 10 * 1e-06 + 5 * 2e-06, id="opted-in-unreported"),
+        pytest.param(False, {"output_tokens": 5, "cost": 0.0137}, 10 * 1e-06 + 5 * 2e-06, id="not-opted-in"),
+    ],
+)
+async def test_streamed_anthropic_completion_bills_the_reported_usage_cost_over_deployment_prices_only_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    bill_provider_reported_cost: bool,
+    message_delta_usage: Mapping[str, object],
+    billed: float,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    request: Final = {
+        "model": "anthropic/model-the-router-picked",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "api_base": "http://gateway.test",
+        "api_key": "test-key",
+        "stream": True,
+        "input_cost_per_token": 1e-06,
+        "output_cost_per_token": 2e-06,
+        "bill_provider_reported_cost": bill_provider_reported_cost,
+    }
+    with respx.mock as upstream:
+        upstream.post("http://gateway.test/v1/messages").mock(
+            return_value=httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=_stream_ending_with(message_delta_usage)
+            )
+        )
+        stream: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+        _ = [chunk async for chunk in stream] if is_async else list(stream)
+
+    assert stream._hidden_params["response_cost"] == pytest.approx(billed)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(

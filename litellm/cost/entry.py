@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal
@@ -85,6 +84,9 @@ from litellm.cost.video.route import video_cost
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
+    billable_header_cost,
+    billed_usage_cost,
+    bills_provider_reported_cost,
     claude_subscription_covers_cost,
     claude_subscription_usage,
 )
@@ -215,10 +217,11 @@ def _cost_request(
     data_residency: str | None,
     vertex_location: str | None,
     provider_cost_is_overridden: bool,
+    bill_provider_reported_cost: bool,
 ) -> CostRequest:
     cost_per_token_usage_object: Final[Usage | None] = (
         without_provider_stated_cost(provider_usage_object)
-        if custom_pricing and provider_cost_is_overridden
+        if bill_provider_reported_cost or (custom_pricing and provider_cost_is_overridden)
         else provider_usage_object
     )
     explicit_tier: Final = normalize_service_tier(service_tier)
@@ -340,6 +343,7 @@ def _cost_request(
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
         caller_set_prices=caller_set_prices,
+        bills_provider_reported_cost=bill_provider_reported_cost,
         explicit_pricing=explicit_pricing,
         custom_priced_request_model=custom_priced_request_model,
         requested_model=model,
@@ -411,7 +415,8 @@ def completion_cost(
     `messages` / `prompt` and `completion`, and token counts are computed from the text. Prices come from
     `litellm.model_cost` unless `custom_cost_per_token` or `custom_cost_per_second` is given, or the provider
     stated the cost in the `llm_provider-x-litellm-response-cost` header, which is used as is unless the caller
-    set its own prices. A cache hit costs 0. `total_time`
+    set its own prices. A deployment that sets `bill_provider_reported_cost` bills a cost its provider reported,
+    in that header or in `usage.cost`, over its own prices. A cache hit costs 0. `total_time`
     is in milliseconds and only matters for per-second pricing such as Replicate and SageMaker.
 
     Raises if no candidate model name resolves to pricing. Register the model via `litellm.register_model`
@@ -422,6 +427,7 @@ def completion_cost(
     if call_is_covered_by_ptu(litellm_logging_obj, completion_response):
         return 0.0
 
+    bills_reported_cost: Final = bills_provider_reported_cost(getattr(litellm_logging_obj, "litellm_params", None))
     # A request price is a set of rates, so it still runs through the route below. It only stops the provider's total.
     provider_cost_is_overridden: Final = provider_stated_cost_is_overridden(
         custom_pricing=custom_pricing,
@@ -440,7 +446,7 @@ def completion_cost(
             claude_subscription_usage(details or {"custom_llm_provider": custom_llm_provider}, completion_response)
         ):
             return 0.0
-    if not provider_cost_is_overridden:
+    if bills_reported_cost or not provider_cost_is_overridden:
         stated_cost: Final = _header_stated_cost(
             completion_response=completion_response,
             model=model,
@@ -503,7 +509,10 @@ def completion_cost(
             return ws_tier_cost
 
     provider_usage_object: Final = get_usage_object(completion_response=completion_response)
-    if is_unbilled_anthropic_refusal(completion_response, model, routed_provider, provider_usage_object):
+    if is_unbilled_anthropic_refusal(completion_response, model, routed_provider, provider_usage_object) and not (
+        bills_reported_cost
+        and (billed_usage_cost(completion_response, routed_provider, bill_provider_reported_cost=True) or 0.0) > 0
+    ):
         return 0.0
 
     request: Final = _cost_request(
@@ -535,6 +544,7 @@ def completion_cost(
         data_residency=data_residency,
         vertex_location=vertex_location,
         provider_cost_is_overridden=provider_cost_is_overridden,
+        bill_provider_reported_cost=bills_reported_cost,
     )
     match cost_route(request.call_type):
         case A2ARoute():
@@ -580,17 +590,7 @@ def get_response_cost_from_hidden_params(
     if not isinstance(additional_headers, Mapping):
         return None
     headers: Final = _ADDITIONAL_HEADERS.validate_python(additional_headers)
-    return _billable_header_cost(headers.get("llm_provider-x-litellm-response-cost"))
-
-
-def _billable_header_cost(value: object) -> float | None:
-    if not isinstance(value, (str, int, float)):
-        return None
-    try:
-        cost: Final = float(value)
-    except ValueError:
-        return None
-    return cost if math.isfinite(cost) and cost >= 0 else None
+    return billable_header_cost(headers.get("llm_provider-x-litellm-response-cost"))
 
 
 def response_cost_calculator(

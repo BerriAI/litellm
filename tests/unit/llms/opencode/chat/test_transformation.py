@@ -951,7 +951,8 @@ async def test_responses_stream_bills_the_completed_events_list_cost(
     assert await logged_cost(cost_recorder) == pytest.approx(0.00412)
 
 
-def test_stream_chunk_builder_reads_list_cost_from_dict_chunks():
+@pytest.mark.parametrize("list_cost", (GO_REPORTED_USAGE["opencode"]["list_cost"], -0.5), ids=("positive", "negative"))
+def test_stream_chunk_builder_reads_list_cost_from_dict_chunks(list_cost: float):
     from litellm.litellm_core_utils.litellm_logging import Logging
 
     logging_obj = Logging(
@@ -971,12 +972,16 @@ def test_stream_chunk_builder_reads_list_cost_from_dict_chunks():
         "model": "glm-5.3",
         "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
     }
-    final_usage = {**chunk, "choices": [], "usage": dict(GO_REPORTED_USAGE)}
+    final_usage = {
+        **chunk,
+        "choices": [],
+        "usage": {**GO_REPORTED_USAGE, "opencode": {**GO_REPORTED_USAGE["opencode"], "list_cost": list_cost}},
+    }
 
     assembled = litellm.stream_chunk_builder(chunks=[chunk, final_usage], logging_obj=logging_obj)
 
     assert assembled is not None
-    assert assembled._hidden_params["response_cost"] == GO_REPORTED_USAGE["opencode"]["list_cost"]
+    assert assembled._hidden_params["response_cost"] == list_cost
 
 
 @pytest.mark.parametrize(("model", "cache_marks"), [("qwen3.8-flash", 0), ("minimax-m3", 0), ("claude-haiku-5-5", 4)])
@@ -1025,3 +1030,123 @@ def test_messages_route_sends_a_system_kwarg_unless_a_system_message_sets_the_pr
         )
 
     assert json.loads(route.calls.last.request.content)["system"] == sent_system
+
+
+def _go_reply(route: str, stream: bool, usage: Mapping[str, object]) -> httpx.Response:
+    model: Final = f"fixture-{route.split('/')[0]}"
+    if not stream:
+        return httpx.Response(200, json=go_priced_reply(route, model, usage))
+    events: Final = (
+        "\n\n".join(_messages_sse(False, usage)) + "\n\n"
+        if route == "messages"
+        else sse(
+            {"type": "response.output_text.delta", "delta": "hello", "item_id": "msg_test", "output_index": 0}
+            | {"content_index": 0, "sequence_number": 1},
+            {"type": "response.completed", "response": go_priced_reply(route, model, usage), "sequence_number": 2},
+        )
+        if route == "responses"
+        else sse(
+            {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1700000000, "model": model}
+            | {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}]},
+            {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1700000000, "model": model}
+            | {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, **usage}},
+        )
+    )
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("complete", "stream"))
+@pytest.mark.parametrize("route", ("chat/completions", "messages", "responses"))
+@pytest.mark.parametrize(
+    ("bill_provider_reported_cost", "usage", "billed"),
+    (
+        pytest.param(False, GO_REPORTED_USAGE, 0.00412, id="not-opted-in-bills-the-list-price"),
+        pytest.param(True, GO_REPORTED_USAGE, 0.0, id="opted-in-bills-the-prepaid-charge"),
+        pytest.param(True, {**GO_REPORTED_USAGE, "cost": 0.0137}, 0.0137, id="opted-in-bills-usage-cost"),
+        pytest.param(True, {"cost": 0.0137}, 0.0137, id="opted-in-without-a-list-price"),
+    ),
+)
+async def test_an_opted_in_go_deployment_bills_usage_cost_instead_of_the_list_price(
+    go_catalog: None,
+    cost_recorder: CostRecorder,
+    stream: bool,
+    route: str,
+    bill_provider_reported_cost: bool,
+    usage: Mapping[str, object],
+    billed: float,
+) -> None:
+    model: Final = f"opencode_go/fixture-{route.split('/')[0]}"
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(return_value=_go_reply(route, stream, usage))
+        if route == "responses":
+            result: object = await litellm.aresponses(
+                model=model,
+                api_key="fake-go-key",
+                input="hello",
+                stream=stream,
+                bill_provider_reported_cost=bill_provider_reported_cost,
+            )
+        else:
+            result = await litellm.acompletion(
+                model=model,
+                api_key="fake-go-key",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=stream,
+                bill_provider_reported_cost=bill_provider_reported_cost,
+                **({"stream_options": {"include_usage": True}} if stream else {}),
+            )
+        if stream:
+            _ = [piece async for piece in result]
+
+    assert await logged_cost(cost_recorder) == pytest.approx(billed)
+
+
+class _LoggedStatedCost(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stated: object = None
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, Mapping[str, Mapping[str, object]]],
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+    ) -> None:
+        headers: Final = TypeAdapter(Mapping[str, object]).validate_python(
+            kwargs["standard_logging_object"]["hidden_params"].get("additional_headers") or {}
+        )
+        self.stated = headers.get(RESPONSE_COST_HEADER)
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ("chat/completions", "messages", "responses"))
+async def test_an_opted_in_go_stream_logs_the_usage_cost_it_bills_as_its_stated_cost(
+    go_catalog: None, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    recorder: Final = _LoggedStatedCost()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    model: Final = f"opencode_go/fixture-{route.split('/')[0]}"
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(return_value=_go_reply(route, True, {**GO_REPORTED_USAGE, "cost": 0.0137}))
+        stream: Final = (
+            await litellm.aresponses(
+                model=model, api_key="fake-go-key", input="hello", stream=True, bill_provider_reported_cost=True
+            )
+            if route == "responses"
+            else await litellm.acompletion(
+                model=model,
+                api_key="fake-go-key",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=True,
+                stream_options={"include_usage": True},
+                bill_provider_reported_cost=True,
+            )
+        )
+        _ = [piece async for piece in stream]
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert recorder.stated == pytest.approx(0.0137)

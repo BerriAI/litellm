@@ -51,10 +51,13 @@ from litellm.exceptions import (
 )
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
+    RESPONSE_COST_HEADER,
     UPSTREAM_USAGE_COST,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
+    billable_header_cost,
+    bills_provider_reported_cost,
     callable_of,
     error_status_code,
     get_provider_response_headers_from_hidden_params,
@@ -123,7 +126,7 @@ from litellm.types.responses.streaming_websocket import (
     ResponsesWsTurnHistory,
     ResponsesWsTurnTokenReserver,
 )
-from litellm.types.utils import CallTypes, LlmProviders, ModelResponse
+from litellm.types.utils import CallTypes, LlmProviders, ModelResponse, Usage
 from litellm.utils import (
     async_post_call_success_deployment_hook,
     get_base_model_from_metadata,
@@ -739,7 +742,12 @@ class BaseResponsesAPIStreamingIterator:
             else event.model_copy(update={"response": billed_response})
         )
         self.completed_response = terminal_chunk
-        stamp_responses_usage_cost(billed_response, self.logging_obj, self._raw_response_headers)
+        stamp_responses_usage_cost(
+            billed_response,
+            self.logging_obj,
+            self._raw_response_headers,
+            stream_headers=self._hidden_params.get("additional_headers"),
+        )
 
         if chunk_type == ResponsesAPIStreamEvents.RESPONSE_FAILED:
             self._handle_logging_failed_response()
@@ -939,6 +947,9 @@ class BaseResponsesAPIStreamingIterator:
         validated_usage: Final = _usage_as_model(reported_usage)
         usage_obj: Final = validated_usage or self._filled_usage(reported_usage)
         if usage_obj is None:
+            reported_cost: Final = opted_in_header_cost(self.logging_obj, self._hidden_params.get("additional_headers"))
+            if reported_cost is not None:
+                self._record_failed_cost(Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0), reported_cost)
             return
         try:
             chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
@@ -953,6 +964,9 @@ class BaseResponsesAPIStreamingIterator:
             response_obj if validated_usage is not None else response_obj.model_copy(update={"usage": usage_obj})
         )
         failed_cost: Final = self.logging_obj.response_cost_calculator(result=priced) or 0.0
+        self._record_failed_cost(failed_usage, failed_cost)
+
+    def _record_failed_cost(self, failed_usage: Usage, failed_cost: float) -> None:
         if self._earlier_rounds_spend is None:
             self.logging_obj.model_call_details["combined_usage_object"] = failed_usage
             self.logging_obj.model_call_details["response_cost"] = failed_cost
@@ -1410,7 +1424,12 @@ class BaseResponsesAPIStreamingIterator:
                 **self._relayed_search_tool_usage(),
             }
         )
-        stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
+        stamp_responses_usage_cost(
+            partial,
+            self.logging_obj,
+            self._raw_response_headers,
+            stream_headers=self._hidden_params.get("additional_headers"),
+        )
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
     def _relayed_search_tool_usage(self) -> Mapping[str, ResponsesToolUsage]:
@@ -2460,14 +2479,26 @@ def _estimate_usage_safely(
         return None
 
 
+def opted_in_header_cost(logging_obj: LiteLLMLoggingObj, stream_headers: object) -> float | None:
+    """The response-cost header's cost for a deployment that bills its provider's reported cost: zero kept, a negative
+    or unreadable value refused."""
+    if not bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None)):
+        return None
+    return billable_header_cost((as_str_mapping(stream_headers) or EMPTY_MAPPING).get(RESPONSE_COST_HEADER))
+
+
 def stamp_responses_usage_cost(
     response_obj: ResponsesAPIResponse | None,
     logging_obj: LiteLLMLoggingObj | None,
     provider_headers: Mapping[str, str] | None = None,
+    *,
+    stream_headers: object = None,
 ) -> None:
     """The terminal response's ``usage.cost`` is the bill litellm writes to the spend row. It is priced on a copy
     shaped the way the success handler shapes the spend row's result (the reported ``usage.cost`` in the
-    response-cost header, the usage in chat shape), so the client and the row read the same number."""
+    response-cost header, the usage in chat shape), so the client and the row read the same number. A deployment
+    that bills its provider's reported cost is billed the stream's response-cost header first and its ``usage.cost``
+    after it, with the discount and margin a non-streaming response gets."""
     if response_obj is None:
         return
     usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response_obj, "usage", None))
@@ -2480,8 +2511,12 @@ def stamp_responses_usage_cost(
         update={"usage": ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)}
     )
     custom_llm_provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
-    reported: Final = provider_reported_usage_cost(usage_obj, custom_llm_provider)
-    if custom_llm_provider == LlmProviders.EMPIRIOLABS.value and reported is not None:
+    bills_reported_cost: Final = bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None))
+    header_cost: Final = opted_in_header_cost(logging_obj, stream_headers)
+    reported: Final = (
+        header_cost if bills_reported_cost else provider_reported_usage_cost(usage_obj, custom_llm_provider)
+    )
+    if custom_llm_provider == LlmProviders.EMPIRIOLABS.value and not bills_reported_cost and reported is not None:
         priced.hidden_params = {UPSTREAM_USAGE_COST: reported}
     else:
         priced.hidden_params = {"headers": {**provider_headers}} if provider_headers else {}
@@ -2495,6 +2530,7 @@ def stamp_responses_usage_cost(
     if (
         bill > 0
         or isinstance(usage_obj.cost, (int, float))
+        or header_cost == 0
         or (bill == 0 and logging_obj.is_usage_explicitly_free(priced))
     ):
         stamp_litellm_bill_on_usage(response_obj, usage_obj, float(bill), custom_llm_provider)
@@ -2532,7 +2568,12 @@ def build_synthetic_response_events(
     provider_headers: Mapping[str, str] | None = None,
 ) -> list[ResponsesAPIStreamingResponse]:
     openai_types: Final = get_openai_response_types()
-    stamp_responses_usage_cost(transformed, logging_obj, provider_headers)
+    stamp_responses_usage_cost(
+        transformed,
+        logging_obj,
+        provider_headers,
+        stream_headers=transformed.hidden_params.get("additional_headers"),
+    )
 
     events: Final[list[ResponsesAPIStreamingResponse]] = [
         _build_response_status_event(openai_types.ResponsesAPIStreamEvents.RESPONSE_CREATED, transformed),

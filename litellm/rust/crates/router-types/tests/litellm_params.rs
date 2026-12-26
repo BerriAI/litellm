@@ -101,6 +101,82 @@ fn params(value: Value) -> LitellmParams {
         ..LitellmParams::default()
     },
 )]
+#[case::billing_the_reported_cost(
+    json!({"model": "m", "bill_provider_reported_cost": true}),
+    LitellmParams {
+        model: "m".into(),
+        bill_provider_reported_cost: Some(true),
+        ..LitellmParams::default()
+    },
+)]
+#[case::billing_the_reported_cost_as_text(
+    json!({"model": "m", "bill_provider_reported_cost": "True"}),
+    LitellmParams {
+        model: "m".into(),
+        bill_provider_reported_cost: Some(true),
+        ..LitellmParams::default()
+    },
+)]
+#[case::billing_the_reported_cost_as_one(
+    json!({"model": "m", "bill_provider_reported_cost": 1}),
+    LitellmParams {
+        model: "m".into(),
+        bill_provider_reported_cost: Some(true),
+        ..LitellmParams::default()
+    },
+)]
+#[case::not_billing_the_reported_cost(
+    json!({"model": "m", "bill_provider_reported_cost": false}),
+    LitellmParams {
+        model: "m".into(),
+        bill_provider_reported_cost: Some(false),
+        ..LitellmParams::default()
+    },
+)]
+#[case::not_billing_the_reported_cost_as_text(
+    json!({"model": "m", "bill_provider_reported_cost": "false"}),
+    LitellmParams {
+        model: "m".into(),
+        bill_provider_reported_cost: Some(false),
+        ..LitellmParams::default()
+    },
+)]
+#[case::not_billing_the_reported_cost_as_zero(
+    json!({"model": "m", "bill_provider_reported_cost": 0}),
+    LitellmParams {
+        model: "m".into(),
+        bill_provider_reported_cost: Some(false),
+        ..LitellmParams::default()
+    },
+)]
+#[case::billing_the_reported_cost_left_null(
+    json!({"model": "m", "bill_provider_reported_cost": null}),
+    LitellmParams {
+        model: "m".into(),
+        bill_provider_reported_cost: None,
+        ..LitellmParams::default()
+    },
+)]
+#[case::billing_the_reported_cost_as_no_flag_word(
+    json!({"model": "m", "bill_provider_reported_cost": "maybe"}),
+    LitellmParams {
+        model: "m".into(),
+        bill_provider_reported_cost: None,
+        ..LitellmParams::default()
+    },
+)]
+#[case::billing_the_reported_cost_as_text_padded_with_spaces(
+    json!({"model": "m", "bill_provider_reported_cost": " true "}),
+    LitellmParams {
+        model: "m".into(),
+        bill_provider_reported_cost: Some(true),
+        ..LitellmParams::default()
+    },
+)]
+#[case::billing_the_reported_cost_left_out(
+    json!({"model": "m"}),
+    LitellmParams { model: "m".into(), ..LitellmParams::default() },
+)]
 fn deserializes_each_group_from_a_config_or_a_call(
     #[case] value: Value,
     #[case] expected: LitellmParams,

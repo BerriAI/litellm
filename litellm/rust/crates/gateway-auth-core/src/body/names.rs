@@ -103,6 +103,7 @@ const OVERRIDE_PARAMS: &[&str] = &[
     "riva_offline",
     "rust",
     "fireworks_forward_user_id",
+    "bill_provider_reported_cost",
     "model_list",
     "vertex_ai_credentials",
     "github_copilot_auth_type",
