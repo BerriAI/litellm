@@ -6,7 +6,15 @@ import type { components } from "@/lib/http/schema";
 export type PricingTier = components["schemas"]["PriceTier"];
 export type DeploymentPricing = components["schemas"]["DeploymentPricing"];
 
-export const SERVICE_TIERS = ["standard", "flex", "balanced", "priority", "ultrafast", "batches"] as const;
+export const SERVICE_TIERS = [
+  "standard",
+  "flex",
+  "balanced",
+  "priority",
+  "ultrafast",
+  "latency_optimized",
+  "batches",
+] as const;
 export type ServiceTier = (typeof SERVICE_TIERS)[number];
 
 export const SERVICE_TIER_LABELS: Readonly<Record<ServiceTier, ParseKeys>> = {
@@ -15,6 +23,7 @@ export const SERVICE_TIER_LABELS: Readonly<Record<ServiceTier, ParseKeys>> = {
   balanced: "deploymentPricing.tiers.balanced",
   priority: "deploymentPricing.tiers.priority",
   ultrafast: "deploymentPricing.tiers.ultrafast",
+  latency_optimized: "deploymentPricing.tiers.latencyOptimized",
   batches: "deploymentPricing.tiers.batches",
 };
 
@@ -39,7 +48,7 @@ export type CostKey =
     }
   | { readonly kind: "unknown"; readonly key: string };
 
-const TIER_SUFFIX = /^(.+)_(flex|balanced|priority|ultrafast|batches)$/;
+const TIER_SUFFIX = /^(.+)_(flex|balanced|priority|ultrafast|latency_optimized|batches)$/;
 const THRESHOLD_SUFFIX = /^(.+)_above_(\d+)k_tokens$/;
 const CACHE_DURATION_SUFFIX = /^(.+)_above_(\d+hr)$/;
 const DIRECT_PRICE = /^(input|output)_cost_per_(?:(text|image|audio|video|reasoning)_(?:per_)?)?([a-z]+)$/;

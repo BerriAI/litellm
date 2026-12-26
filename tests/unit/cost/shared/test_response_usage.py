@@ -96,7 +96,7 @@ def test_response_token_counts_replaces_an_unknown_usage_model_with_litellm_usag
 
 NOVA_PRO_PROFILE: Final = "us.amazon.nova-pro-v1:0"
 LLAMA_70B_PROFILE: Final = "us.meta.llama3-1-70b-instruct-v1:0"
-NOVA_PRO_BASE: Final = "amazon.nova-pro-v1:0"
+NOVA_LITE_PROFILE: Final = "us.amazon.nova-lite-v1:0"
 PROMPT_TOKENS: Final = 1_000
 CACHED_TOKENS: Final = 300
 COMPLETION_TOKENS: Final = 200
@@ -154,7 +154,7 @@ def _row_cost(key: str, rate_suffix: str, cached_tokens: int) -> float:
         pytest.param(
             NOVA_PRO_PROFILE, "optimized", None, "latency_optimized", 0, "_latency_optimized", id="requested-and-served"
         ),
-        pytest.param(NOVA_PRO_BASE, "optimized", None, None, 0, "", id="row-without-latency-prices"),
+        pytest.param(NOVA_LITE_PROFILE, "optimized", None, None, 0, "", id="row-without-latency-prices"),
     ],
 )
 def test_completion_cost_bills_the_latency_bedrock_served(
@@ -176,6 +176,24 @@ def test_completion_cost_bills_the_latency_bedrock_served(
     )
 
     assert cost == pytest.approx(_row_cost(key, rate_suffix, cached_tokens))
+
+
+@pytest.mark.parametrize(
+    "base_model", [NOVA_PRO_PROFILE, "amazon.nova-pro-v1:0", "meta.llama3-1-70b-instruct-v1:0"]
+)
+def test_an_application_inference_profile_bills_the_latency_price_of_its_base_model(
+    local_model_cost_map: None, base_model: str
+) -> None:
+    profile: Final = "arn:aws:bedrock:us-east-2:000000000000:application-inference-profile/latency-probe"
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_bedrock_response(profile, "optimized", None, 0),
+        model=f"bedrock/{profile}",
+        custom_llm_provider="bedrock",
+        base_model=f"bedrock/{base_model}",
+    )
+
+    assert cost == pytest.approx(_row_cost(base_model, "_latency_optimized", 0))
 
 
 @pytest.mark.parametrize(("service_tier", "rate_suffix"), [("default", ""), ("flex", "_flex")])

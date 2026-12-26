@@ -124,6 +124,11 @@ pub(crate) enum Repr {
     #[error("litellm bills some {provider} calls in Rust, which never reads this price")]
     #[strum_discriminants(strum(serialize = "unbilled_price"))]
     UnbilledPrice { provider: String },
+    #[error(
+        "only Bedrock serves latency-optimized calls, so litellm never bills this price on a {provider} row"
+    )]
+    #[strum_discriminants(strum(serialize = "unserved_tier"))]
+    UnservedTier { provider: String },
     #[error("has no rules")]
     #[strum_discriminants(strum(serialize = "no_fallback_rules"))]
     NoFallbackRules,
@@ -173,6 +178,7 @@ impl Error {
             Repr::MissingProvider
             | Repr::UnreadField
             | Repr::UnbilledPrice { .. }
+            | Repr::UnservedTier { .. }
             | Repr::NoFallbackRules => Rejects::Nothing,
         }
     }
@@ -209,6 +215,7 @@ impl Error {
             | Repr::MissingProvider
             | Repr::UnreadField
             | Repr::UnbilledPrice { .. }
+            | Repr::UnservedTier { .. }
             | Repr::NoFallbackRules => false,
         }
     }
@@ -245,6 +252,7 @@ impl Error {
             | Repr::MissingProvider
             | Repr::UnreadField
             | Repr::UnbilledPrice { .. }
+            | Repr::UnservedTier { .. }
             | Repr::NoFallbackRules => false,
         }
     }
@@ -436,6 +444,7 @@ mod tests {
     #[case::invalid_date(Repr::InvalidDate { cause: None }, Rejects::Row)]
     #[case::unread_field(Repr::UnreadField, Rejects::Nothing)]
     #[case::unbilled_price(Repr::UnbilledPrice { provider: "anthropic".into() }, Rejects::Nothing)]
+    #[case::unserved_tier(Repr::UnservedTier { provider: "openai".into() }, Rejects::Nothing)]
     #[case::no_fallback_rules(Repr::NoFallbackRules, Rejects::Nothing)]
     fn policy_classifies_each_error(#[case] error: Repr, #[case] expected: Rejects) {
         assert_eq!(Error::from(error).rejects(), expected);

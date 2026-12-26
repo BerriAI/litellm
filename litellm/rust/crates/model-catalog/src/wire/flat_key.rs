@@ -68,9 +68,13 @@ enum Above {
 }
 
 const LATENCY_OPTIMIZED_SUFFIX: &str = "_latency_optimized";
+const LATENCY_OPTIMIZED_PRICED_KEYS: [&str; 2] = ["input_cost_per_token", "output_cost_per_token"];
 
 fn split_tier(key: &str) -> (&str, Option<TierSuffix>) {
-    if let Some(head) = key.strip_suffix(LATENCY_OPTIMIZED_SUFFIX) {
+    if let Some(head) = key
+        .strip_suffix(LATENCY_OPTIMIZED_SUFFIX)
+        .filter(|head| LATENCY_OPTIMIZED_PRICED_KEYS.contains(head))
+    {
         return (
             head,
             Some(TierSuffix::Service(ServiceTier::LatencyOptimized)),
@@ -267,11 +271,11 @@ mod tests {
             Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
         )
     )]
-    #[case::band_and_latency_optimized(
-        "output_cost_per_token_above_200k_tokens_latency_optimized",
+    #[case::latency_optimized_output(
+        "output_cost_per_token_latency_optimized",
         key(
             TEXT_OUTPUT,
-            Band::over_prompt_tokens(200_000),
+            Band::Base,
             Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
         )
     )]
@@ -370,6 +374,10 @@ mod tests {
     #[case::unknown_feature("telepathy_cost_per_page")]
     #[case::empty("")]
     #[case::half_of_the_latency_tier("input_cost_per_token_optimized")]
+    #[case::latency_optimized_band("output_cost_per_token_above_200k_tokens_latency_optimized")]
+    #[case::latency_optimized_cache_write("cache_creation_input_token_cost_latency_optimized")]
+    #[case::latency_optimized_reasoning("output_cost_per_reasoning_token_latency_optimized")]
+    #[case::latency_optimized_image("output_cost_per_image_latency_optimized")]
     fn rejects_keys_outside_the_grammar(#[case] text: &str) {
         assert_eq!(FlatKey::parse(text), None);
     }

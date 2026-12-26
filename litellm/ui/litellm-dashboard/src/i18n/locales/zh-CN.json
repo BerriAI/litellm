@@ -22510,6 +22510,7 @@
       "balanced": "均衡",
       "priority": "优先级",
       "ultrafast": "极速",
+      "latencyOptimized": "延迟优化",
       "batches": "批处理"
     },
     "charges": {

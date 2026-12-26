@@ -101,7 +101,9 @@ def test_a_bedrock_service_tier_request_is_billed_at_the_tier_rate_aws_publishes
     [
         pytest.param("us.amazon.nova-pro-v1:0", "_latency_optimized", id="nova-pro-profile"),
         pytest.param("us.meta.llama3-1-70b-instruct-v1:0", "_latency_optimized", id="llama-70b-profile"),
-        pytest.param("amazon.nova-pro-v1:0", "", id="row-without-latency-prices"),
+        pytest.param("amazon.nova-pro-v1:0", "_latency_optimized", id="nova-pro-base-model"),
+        pytest.param("meta.llama3-1-70b-instruct-v1:0", "_latency_optimized", id="llama-70b-base-model"),
+        pytest.param("us.amazon.nova-lite-v1:0", "", id="row-without-latency-prices"),
     ],
 )
 def test_both_bedrock_pricers_bill_the_latency_optimized_tier_at_the_row_rates(

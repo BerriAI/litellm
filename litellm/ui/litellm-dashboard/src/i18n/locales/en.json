@@ -22922,6 +22922,7 @@
       "balanced": "Balanced",
       "priority": "Priority",
       "ultrafast": "Ultrafast",
+      "latencyOptimized": "Latency-optimized",
       "batches": "Batch"
     },
     "charges": {

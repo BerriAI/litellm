@@ -7,6 +7,7 @@ describe("parseCostKey", () => {
     ["input_cost_per_token", { charge: "input", modality: "", unit: "token", threshold: null, tier: "standard" }],
     ["output_cost_per_token_flex", { charge: "output", unit: "token", threshold: null, tier: "flex" }],
     ["input_cost_per_token_batches", { charge: "input", tier: "batches" }],
+    ["output_cost_per_token_latency_optimized", { charge: "output", unit: "token", tier: "latency_optimized" }],
     ["cache_read_input_token_cost", { charge: "cache_read", unit: "token", tier: "standard" }],
     ["explicit_cache_read_input_token_cost", { charge: "explicit_cache_read", unit: "token", tier: "standard" }],
     [
@@ -61,6 +62,7 @@ const CONTRACT_COSTS = {
   input_cost_per_token_above_200k_tokens: 5e-6,
   cache_read_input_token_cost_above_272k_tokens_priority: 1e-6,
   input_cost_per_token_batches: 1.25e-6,
+  input_cost_per_token_latency_optimized: 3e-6,
   output_cost_per_second: 0.001,
   input_cost_per_image: 0.002,
 };
@@ -69,7 +71,7 @@ describe("buildPricingTable", () => {
   const table = buildPricingTable(CONTRACT_COSTS);
 
   it("offers a column per service tier the deployment prices, in a fixed order", () => {
-    expect(table.tiers).toEqual(["standard", "flex", "priority", "batches"]);
+    expect(table.tiers).toEqual(["standard", "flex", "priority", "latency_optimized", "batches"]);
   });
 
   it("groups prices by context threshold, base prices first", () => {
@@ -78,7 +80,10 @@ describe("buildPricingTable", () => {
 
   it("puts every tier of one charge on one row, token prices scaled to 1M tokens", () => {
     expect(table.groups[0].rows).toEqual([
-      { label: "Input / 1M tokens", prices: { standard: "$2.50", flex: "$1.25", priority: "$5.00", batches: "$1.25" } },
+      {
+        label: "Input / 1M tokens",
+        prices: { standard: "$2.50", flex: "$1.25", priority: "$5.00", latency_optimized: "$3.00", batches: "$1.25" },
+      },
       { label: "Input / image", prices: { standard: "$0.002" } },
       { label: "Cache read / 1M tokens", prices: { standard: "$1.25" } },
       { label: "Cache write / 1M tokens", prices: { standard: "$3.00" } },
