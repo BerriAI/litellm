@@ -273,6 +273,8 @@
 {"path": "/fine_tuning/jobs", "methods": ["POST"], "category": "inference"},
 {"path": "/fine_tuning/jobs/{fine_tuning_job_id:path}", "methods": ["GET"], "category": "inference"},
 {"path": "/fine_tuning/jobs/{fine_tuning_job_id:path}/cancel", "methods": ["POST"], "category": "inference"},
+{"path": "/focus/dry-run", "methods": ["POST"], "category": "management"},
+{"path": "/focus/export", "methods": ["POST"], "category": "management"},
 {"path": "/gateway/daily/activity", "methods": ["GET"], "category": "management"},
 {"path": "/gateway/errors/activity", "methods": ["GET"], "category": "management"},
 {"path": "/gemini/{endpoint:path}", "methods": ["DELETE", "GET", "PATCH", "POST", "PUT"], "category": "inference"},
