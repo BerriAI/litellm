@@ -91,7 +91,8 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"|annotation_cost_per_page|citation_cost_per_token|code_interpreter_cost_per_session",
     r"|google_maps_grounding_cost_per_query|ocr_cost_per_credit|ocr_cost_per_page|cost_per_second",
     r"|browser_open_cost_per_request|cost_per_additional_result",
-    r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|latency_optimized|batches|decisions))?$",
+    r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
+    r"|^(input|output)_cost_per_token_latency_optimized$",
 );
 
 /// A leap day in a year that has none passes the pattern, and that entry is never applied.
@@ -312,6 +313,8 @@ mod tests {
     #[case::image_label("output_cost_per_image_0.5K")]
     #[case::resolution_tier("output_cost_per_second_4k_flex")]
     #[case::latency_optimized_tier("output_cost_per_token_latency_optimized")]
+    #[case::latency_optimized_cache_write("cache_creation_input_token_cost_latency_optimized")]
+    #[case::latency_optimized_band("input_cost_per_token_above_200k_tokens_latency_optimized")]
     #[case::feature_batch("annotation_cost_per_page_batches")]
     #[case::video_interval("input_cost_per_video_per_second_above_8s_interval")]
     #[case::explicit_cache_read("explicit_cache_read_input_token_cost")]

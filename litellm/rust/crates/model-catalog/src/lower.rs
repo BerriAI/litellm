@@ -121,8 +121,8 @@ fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
     })
 }
 
-/// A latency-optimized key inside a tier was unread before the tier existed, so it still leaves the row's
-/// flat prices standing
+/// Tiers never price a suffixed key, and a latency-optimized one in a tier was unread before that tier existed,
+/// so it leaves the row's flat prices standing as it did then
 fn is_latency_optimized(flat: &FlatKey) -> bool {
     flat.tier == Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
 }
@@ -1052,6 +1052,25 @@ mod tests {
                 (TEXT_INPUT, Standard, Band::Base, 8e-7),
                 (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
             ]
+        );
+    }
+
+    #[rstest]
+    fn a_tier_that_prices_output_only_at_latency_optimized_keeps_the_flat_output() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [
+                    {"range": [0, 256000], "input_cost_per_token": 1e-6, "output_cost_per_token_latency_optimized": 9e-6}
+                ]
+            }))
+            .into_iter()
+            .filter(|(meter, ..)| *meter == TEXT_OUTPUT)
+            .collect::<Vec<_>>(),
+            [(TEXT_OUTPUT, Standard, Band::Base, 3.2e-6)]
         );
     }
 
