@@ -8,10 +8,10 @@ import math
 import os
 import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
-from itertools import accumulate
+from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
@@ -320,10 +320,46 @@ class _LabeledMetric(Generic[_MetricT]):
             metric=self._metric, metric_name=self._metric_name, label_values=kept_values, limits=self._limits
         )
 
+    def kept_labelnames(self) -> tuple[str, ...]:
+        return tuple(name for name in self._original_labelnames if name not in self._excluded_labels)
+
+    def collect_gauge_series(self) -> frozenset[tuple[str, ...]]:
+        from prometheus_client import Gauge
+
+        kept_names: Final = self.kept_labelnames()
+        if not kept_names or not isinstance(self._metric, Gauge):
+            return frozenset()
+        return _collect_gauge_series(self._metric, kept_names)
+
+    def remove_kept_series(self, kept_values: tuple[str, ...]) -> None:
+        match self._tracker:
+            case SharedPrometheusSeriesAdmissions():
+                pass
+            case BoundedPrometheusSeriesTracker():
+                with self._tracker.lock:
+                    self._tracker.forget_series(self._metric_name, kept_values)
+                    try:
+                        self._metric.remove(*kept_values)
+                    except KeyError:
+                        pass
+            case _:
+                assert_never(self._tracker)
+
     def _kept_values(self, values: tuple[object, ...]) -> tuple[str, ...]:
         return tuple(
             str(value) for name, value in zip(self._original_labelnames, values) if name not in self._excluded_labels
         )
+
+
+def _collect_gauge_series(gauge: Gauge, labelnames: Sequence[str]) -> frozenset[tuple[str, ...]]:
+    if not labelnames:
+        return frozenset()
+    samples: Final = chain.from_iterable(family.samples for family in gauge.collect())
+    return frozenset(
+        tuple(sample.labels[name] for name in labelnames)
+        for sample in samples
+        if all(name in sample.labels for name in labelnames)
+    )
 
 
 _MetricLike: TypeAlias = "NoOpMetric | _LabeledMetric[_MetricT] | _MetricT"
@@ -814,6 +850,13 @@ def _latency_per_output_token(
     if output_tokens <= 1 or completion_start_time is None or not start_time <= completion_start_time < end_time:
         return None
     return (end_time - completion_start_time).total_seconds() / (output_tokens - 1)
+
+
+@dataclass(slots=True)
+class _ObservedKeyBudgetSeries:
+    remaining: frozenset[tuple[str, ...]] = frozenset()
+    max_budget: frozenset[tuple[str, ...]] = frozenset()
+    remaining_hours: frozenset[tuple[str, ...]] = frozenset()
 
 
 class PrometheusLogger(CustomLogger):
@@ -4946,7 +4989,7 @@ class PrometheusLogger(CustomLogger):
         data_fetch_function: Callable[..., Awaitable[tuple[Sequence[_BudgetRowT], int | None]]],
         set_metrics_function: Callable[[Sequence[_BudgetRowT]], Awaitable[None]],
         data_type: Literal["teams", "keys", "users", "orgs", "customers"],
-    ):
+    ) -> bool:
         """
         Generic method to initialize budget metrics for teams or API keys.
 
@@ -4958,7 +5001,7 @@ class PrometheusLogger(CustomLogger):
         from litellm.proxy.proxy_server import prisma_client
 
         if prisma_client is None:
-            return
+            return False
 
         try:
             page = 1
@@ -4981,6 +5024,9 @@ class PrometheusLogger(CustomLogger):
 
         except Exception as e:
             verbose_logger.exception("Error initializing %s budget metrics: %s", data_type, e)
+            return False
+        else:
+            return True
 
     async def _initialize_team_budget_metrics(self):
         """
@@ -5043,11 +5089,46 @@ class PrometheusLogger(CustomLogger):
                 total_count = len(keys)
             return keys, total_count
 
-        await self._initialize_budget_metrics(
+        prior_remaining: Final = self._snapshot_gauge_series(
+            self.litellm_remaining_api_key_budget_metric, "litellm_remaining_api_key_budget_metric"
+        )
+        prior_max: Final = self._snapshot_gauge_series(
+            self.litellm_api_key_max_budget_metric, "litellm_api_key_max_budget_metric"
+        )
+        prior_hours: Final = self._snapshot_gauge_series(
+            self.litellm_api_key_budget_remaining_hours_metric, "litellm_api_key_budget_remaining_hours_metric"
+        )
+        observed: Final = _ObservedKeyBudgetSeries()
+
+        async def set_key_metrics_page(
+            keys: Sequence[str | UserAPIKeyAuth | LiteLLM_DeletedVerificationToken],
+        ) -> None:
+            page_series: Final = tuple(
+                self._set_key_budget_metrics_with_series(key) for key in keys if isinstance(key, UserAPIKeyAuth)
+            )
+            observed.remaining = observed.remaining | frozenset(
+                series[0] for series in page_series if series[0] is not None
+            )
+            observed.max_budget = observed.max_budget | frozenset(
+                series[1] for series in page_series if series[1] is not None
+            )
+            observed.remaining_hours = observed.remaining_hours | frozenset(
+                series[2] for series in page_series if series[2] is not None
+            )
+
+        completed: Final = await self._initialize_budget_metrics(
             data_fetch_function=fetch_keys,
-            set_metrics_function=self._set_key_list_budget_metrics,
+            set_metrics_function=set_key_metrics_page,
             data_type="keys",
         )
+        if completed:
+            self._retract_stale_gauge_series(
+                self.litellm_remaining_api_key_budget_metric, prior_remaining, observed.remaining
+            )
+            self._retract_stale_gauge_series(self.litellm_api_key_max_budget_metric, prior_max, observed.max_budget)
+            self._retract_stale_gauge_series(
+                self.litellm_api_key_budget_remaining_hours_metric, prior_hours, observed.remaining_hours
+            )
 
     async def _initialize_user_budget_metrics(self):
         """
@@ -5604,6 +5685,60 @@ class PrometheusLogger(CustomLogger):
                 _labels,
             )
 
+    def _snapshot_gauge_series(
+        self, metric: _MetricLike[Gauge], metric_name: DEFINED_PROMETHEUS_METRICS
+    ) -> frozenset[tuple[str, ...]]:
+        from prometheus_client import Gauge
+
+        if os.environ.get("PROMETHEUS_MULTIPROC_DIR") or os.environ.get("prometheus_multiproc_dir"):
+            return frozenset()
+        if isinstance(metric, _LabeledMetric):
+            return metric.collect_gauge_series()
+        if isinstance(metric, Gauge):
+            return _collect_gauge_series(metric, self.get_labels_for_metric(metric_name=metric_name))
+        return frozenset()
+
+    def _gauge_series_key(
+        self,
+        metric: _MetricLike[Gauge],
+        metric_name: DEFINED_PROMETHEUS_METRICS,
+        labels: Mapping[str, str | None],
+    ) -> tuple[str, ...] | None:
+        labelnames: Final = (
+            metric.kept_labelnames()
+            if isinstance(metric, _LabeledMetric)
+            else tuple(self.get_labels_for_metric(metric_name=metric_name))
+        )
+        if not labelnames:
+            return None
+        return tuple(str(labels.get(name)) for name in labelnames)
+
+    @staticmethod
+    def _retract_stale_gauge_series(
+        metric: _MetricLike[Gauge],
+        prior_series: frozenset[tuple[str, ...]],
+        seen_series: frozenset[tuple[str, ...]],
+    ) -> None:
+        from prometheus_client import Gauge
+
+        if not prior_series or (
+            os.environ.get("PROMETHEUS_MULTIPROC_DIR") or os.environ.get("prometheus_multiproc_dir")
+        ):
+            return
+        stale_series: Final = prior_series - seen_series
+        if not stale_series:
+            return
+        if isinstance(metric, _LabeledMetric):
+            for label_values in stale_series:
+                metric.remove_kept_series(label_values)
+            return
+        if isinstance(metric, Gauge):
+            for label_values in stale_series:
+                try:
+                    metric.remove(*label_values)
+                except KeyError:
+                    pass
+
     def _set_key_budget_metrics(self, user_api_key_dict: UserAPIKeyAuth):
         """
         Set virtual key budget metrics
@@ -5612,32 +5747,62 @@ class PrometheusLogger(CustomLogger):
         - Max Budget
         - Budget Reset At
         """
+        self._set_key_budget_metrics_with_series(user_api_key_dict)
+
+    def _set_key_budget_gauge(
+        self,
+        metric: _MetricLike[Gauge],
+        metric_name: DEFINED_PROMETHEUS_METRICS,
+        enum_values: UserAPIKeyLabelValues,
+        value: float,
+    ) -> tuple[str, ...] | None:
+        labels: Final = prometheus_label_factory(
+            supported_enum_labels=self.get_labels_for_metric(metric_name=metric_name),
+            enum_values=enum_values,
+        )
+        child: Final = metric.labels(**labels)
+        if isinstance(child, NoOpMetric):
+            return None
+        child.set(value)
+        return self._gauge_series_key(metric, metric_name, labels)
+
+    def _set_key_budget_metrics_with_series(
+        self, user_api_key_dict: UserAPIKeyAuth
+    ) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None, tuple[str, ...] | None]:
         enum_values: Final = UserAPIKeyLabelValues(
             hashed_api_key=user_api_key_dict.token,
             api_key_alias=user_api_key_dict.key_alias or "",
         )
-        _labels = prometheus_label_factory(
-            supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_remaining_api_key_budget_metric"),
-            enum_values=enum_values,
-        )
-        self.litellm_remaining_api_key_budget_metric.labels(**_labels).set(
+        remaining_key: Final = self._set_key_budget_gauge(
+            self.litellm_remaining_api_key_budget_metric,
+            "litellm_remaining_api_key_budget_metric",
+            enum_values,
             self._safe_get_remaining_budget(
                 max_budget=user_api_key_dict.max_budget,
                 spend=user_api_key_dict.spend,
-            )
+            ),
         )
-
-        if user_api_key_dict.max_budget is not None:
-            _labels = prometheus_label_factory(
-                supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_api_key_max_budget_metric"),
-                enum_values=enum_values,
+        max_key: Final = (
+            self._set_key_budget_gauge(
+                self.litellm_api_key_max_budget_metric,
+                "litellm_api_key_max_budget_metric",
+                enum_values,
+                user_api_key_dict.max_budget,
             )
-            self.litellm_api_key_max_budget_metric.labels(**_labels).set(user_api_key_dict.max_budget)
-
-        if user_api_key_dict.budget_reset_at is not None:
-            self.litellm_api_key_budget_remaining_hours_metric.labels(**_labels).set(
-                self._get_remaining_hours_for_budget_reset(budget_reset_at=user_api_key_dict.budget_reset_at)
+            if user_api_key_dict.max_budget is not None
+            else None
+        )
+        hours_key: Final = (
+            self._set_key_budget_gauge(
+                self.litellm_api_key_budget_remaining_hours_metric,
+                "litellm_api_key_budget_remaining_hours_metric",
+                enum_values,
+                self._get_remaining_hours_for_budget_reset(budget_reset_at=user_api_key_dict.budget_reset_at),
             )
+            if user_api_key_dict.budget_reset_at is not None
+            else None
+        )
+        return remaining_key, max_key, hours_key
 
     async def _set_api_key_budget_metrics_after_api_request(
         self,
