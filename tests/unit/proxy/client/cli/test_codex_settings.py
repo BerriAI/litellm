@@ -19,8 +19,12 @@ from litellm.proxy.client.cli.commands.codex_settings import (
     _with,
     codex_configure_state_path,
     configure_codex_settings,
+    land_codex_settings,
     preflight_codex_settings,
+    read_codex_section,
+    stage_codex_settings,
     unconfigure_codex_settings,
+    with_codex_tables,
 )
 
 GATEWAY: Final = "https://gateway.example.com/team"
@@ -299,7 +303,7 @@ def test_version_probe_handles_missing_or_failed_executable(
     fake_codex_version: Callable[[str | None, int], Path], output: str | None, returncode: int
 ) -> None:
     fake_codex_version(output, returncode)
-    assert codex_settings_module._codex_version() is None
+    assert codex_settings_module.installed_codex_version() is None
 
 
 @pytest.mark.parametrize("output,returncode", [
@@ -339,3 +343,21 @@ def test_undo_does_not_require_codex_to_remain_installed(
     assert outcome.restored and not outcome.kept
     assert tomlkit.parse(path.read_text()) == tomlkit.parse(original)
     assert not codex_configure_state_path(path).exists()
+
+
+def test_a_section_write_that_cannot_land_leaves_the_settings_as_they_were_and_no_staged_copy(tmp_path: Path) -> None:
+    settings: Final = tmp_path / "codex-home" / "config.toml"
+    settings.parent.mkdir()
+    settings.write_text('model = "kept"\n')
+    document, _ = read_codex_section(settings, "mcp_servers")
+
+    def refuse(staged: str, target: str) -> None:
+        raise OSError("read-only file system")
+
+    updated: Final = with_codex_tables(document, "mcp_servers", {"docs": {"url": "https://x.example/mcp"}})
+
+    with pytest.raises(CodexSettingsError, match="Could not write Codex settings"):
+        land_codex_settings(settings, stage_codex_settings(settings, updated), commit=refuse)
+
+    assert settings.read_text() == 'model = "kept"\n'
+    assert list(settings.parent.iterdir()) == [settings]

@@ -49,7 +49,8 @@ from litellm.litellm_core_utils.cli_token_utils import (
     read_cli_token,
     save_cli_token,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, joined, length_of, require_get, subscript
+from litellm.litellm_core_utils.object_access import as_object_list, joined, length_of, require_get, subscript
+from litellm.proxy.client.mcp_headers import MCP_API_KEY_HEADER, MCP_HEADERS_FLAG
 
 from ..presentation import interactive_terminal
 from .claude_settings import (
@@ -1271,8 +1272,13 @@ def _renewing_login_command(ctx_obj: CliContextObj | None) -> str:
     is_flag=True,
     help="Print the token as the JSON headers Claude Code's `otelHeadersHelper` expects.",
 )
+@click.option(
+    MCP_HEADERS_FLAG,
+    is_flag=True,
+    help="Print the token as the JSON headers an MCP headers helper sends to the gateway's MCP servers.",
+)
 @click.pass_context
-def print_token(ctx: click.Context, otel_headers: bool = False):
+def print_token(ctx: click.Context, otel_headers: bool = False, mcp_headers: bool = False):
     """Print a valid API token for this proxy.
 
     Designed to be used as Claude Code's `apiKeyHelper`
@@ -1328,7 +1334,8 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
         click.echo(f"Key expired. Run '{_renewing_login_command(ctx_obj)}' again.", err=True)
         sys.exit(1)
 
-    click.echo(json.dumps({"Authorization": f"Bearer {api_key}"}) if otel_headers else api_key)
+    headers: Final = {MCP_API_KEY_HEADER if mcp_headers else "Authorization": f"Bearer {api_key}"}
+    click.echo(json.dumps(headers) if otel_headers or mcp_headers else api_key)
 
 
 @click.command(name="whoami")

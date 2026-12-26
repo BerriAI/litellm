@@ -1,7 +1,11 @@
+import sys
+from typing import Final
+from unittest.mock import patch
 
 import pytest
 
-
+import litellm.proxy.client
+import litellm.proxy.client.cli
 from litellm.proxy.client import ChatClient, Client, ModelsManagementClient
 from litellm.proxy.client.http_client import HTTPClient
 from litellm.proxy.client.keys import KeysManagementClient
@@ -107,3 +111,68 @@ def test_client_without_api_key():
     client = Client(base_url="http://localhost:4000")
 
     assert client.http._api_key is None
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ChatClient",
+        "Client",
+        "HealthManagementClient",
+        "ModelGroupsManagementClient",
+        "ModelsManagementClient",
+        "StreamError",
+        "UnauthorizedError",
+        "UsersManagementClient",
+    ],
+)
+def test_the_client_package_serves_each_public_name_from_the_module_that_defines_it(name: str):
+    exported = getattr(litellm.proxy.client, name)
+
+    assert exported.__name__ == name
+    assert exported is getattr(sys.modules[exported.__module__], name)
+    assert name in dir(litellm.proxy.client)
+
+
+def test_the_client_package_lists_its_dunders_its_public_names_and_its_submodules_and_none_of_its_helpers():
+    listed: Final = set(dir(litellm.proxy.client))
+    own_submodules: Final = {
+        name
+        for name in listed
+        if getattr(getattr(litellm.proxy.client, name), "__name__", None) == f"litellm.proxy.client.{name}"
+    }
+
+    assert {"__all__", "__file__", "__name__", "__path__", "__spec__"} <= listed
+    assert own_submodules >= {
+        "chat",
+        "cli",
+        "client",
+        "credentials",
+        "exceptions",
+        "health",
+        "http_client",
+        "keys",
+        "model_groups",
+        "models",
+        "teams",
+        "users",
+    }
+    assert {name for name in listed if not name.startswith("__")} == set(litellm.proxy.client.__all__) | own_submodules
+
+
+def test_a_name_a_caller_sets_on_the_client_package_is_listed_with_the_packages_own(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm.proxy.client, "set_by_a_caller", 1, raising=False)
+
+    assert "set_by_a_caller" in dir(litellm.proxy.client)
+
+
+def test_patching_a_public_name_of_the_client_package_replaces_it_and_then_restores_the_class():
+    with patch("litellm.proxy.client.Client") as replacement:
+        assert litellm.proxy.client.Client is replacement
+
+    assert litellm.proxy.client.Client is litellm.proxy.client.client.Client
+
+
+def test_the_client_package_reports_a_name_it_does_not_export_as_missing():
+    with pytest.raises(AttributeError, match="no attribute 'NoSuchClient'"):
+        _ = litellm.proxy.client.NoSuchClient

@@ -100,7 +100,7 @@ class KeyringApi(Protocol):
     def delete_password(self, service_name: str, username: str) -> None: ...
 
 
-def _keyring_disabled() -> bool:
+def keyring_disabled() -> bool:
     return os.getenv(DISABLE_KEYRING_ENV_VAR, "").strip().lower() in _DISABLED_VALUES
 
 
@@ -113,7 +113,7 @@ def _import_keyring() -> KeyringApi | None:
 
 
 def _keyring_api() -> KeyringApi | KeyringNotInstalled | KeyringDisabled:
-    if _keyring_disabled():
+    if keyring_disabled():
         return KeyringDisabled()
     api: Final = _import_keyring()
     return KeyringNotInstalled() if api is None else api

@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.private_json import (
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from .agents import CODEX_PROXY_PROVIDER, codex_proxy_provider
+from .claude_settings import installed_executable
 
 _PROVIDER_PATH: Final = f"model_providers.{CODEX_PROXY_PROVIDER}"
 _OWNED_PATHS: Final = ("model_provider", "model", "profile", _PROVIDER_PATH)
@@ -97,8 +98,12 @@ def _snapshot(document: TOMLDocument, path: str) -> str | None:
     return tomlkit.dumps(MappingProxyType({"value": values[key]}))
 
 
+def _canonical(document: TOMLDocument) -> str:
+    return json.dumps(document, sort_keys=True, default=str)
+
+
 def _fingerprint(value: str | None) -> str:
-    normalized: Final = "missing" if value is None else json.dumps(tomlkit.parse(value), sort_keys=True, default=str)
+    normalized: Final = "missing" if value is None else _canonical(tomlkit.parse(value))
     return hashlib.sha256(normalized.encode()).hexdigest()
 
 
@@ -141,18 +146,29 @@ def _receipt(settings_path: Path) -> _Receipt | None:
     return receipt
 
 
-def _codex_version() -> str | None:
+def installed_codex_version(resolve: Callable[[str], str | None] = installed_executable) -> str | None:
+    executable: Final = resolve("codex")
+    if executable is None:
+        return None
     try:
-        result: Final = subprocess.run(("codex", "--version"), capture_output=True, text=True, timeout=5, check=False)
+        result: Final = subprocess.run(
+            (executable, "--version"), capture_output=True, text=True, timeout=5, check=False
+        )
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     return result.stdout if result.returncode == 0 else None
 
 
-def require_safe_codex(*, version: Callable[[], str | None] = _codex_version) -> None:
+def codex_is_at_least(
+    minimum: tuple[int, int, int], *, version: Callable[[], str | None] = installed_codex_version
+) -> bool:
     output: Final = version()
     matched: Final = re.fullmatch(r"codex-cli (\d+)\.(\d+)\.(\d+)", output.strip()) if output is not None else None
-    if matched is not None and tuple(int(part) for part in matched.groups()) >= _MIN_CODEX_VERSION:
+    return matched is not None and tuple(int(part) for part in matched.groups()) >= minimum
+
+
+def require_safe_codex(*, version: Callable[[], str | None] = installed_codex_version) -> None:
+    if codex_is_at_least(_MIN_CODEX_VERSION, version=version):
         return
     raise CodexSettingsError(
         "Codex 0.129.0 or newer (stable) must be installed before saving a gateway key. "
@@ -183,6 +199,59 @@ def _commit(path: Path, staged: str | None, commit: Callable[[str, str], None]) 
         path.unlink(missing_ok=True)
     else:
         commit(staged, str(path))
+
+
+def read_codex_section(settings_path: Path, section: str) -> tuple[TOMLDocument, Mapping[str, object]]:
+    document: Final = _read(settings_path)
+    found: Final = _mapping(document).get(section)
+    parent: Final = _table(found)
+    if found is not None and parent is None:
+        raise CodexSettingsError(f"Codex {section} must be a TOML table; no settings were changed")
+    return document, (_mapping(parent) if parent is not None else _EMPTY)
+
+
+def _set_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapping[str, object]]) -> TOMLDocument:
+    existing: Final = document.as_string()
+    if section not in document:
+        appended: Final = tomlkit.dumps(MappingProxyType({section: dict(tables)})) + "\n"
+        return tomlkit.parse((existing + "\n" if existing.strip() else "") + appended)
+    updated: Final = tomlkit.parse(existing)
+    parent: Final = _table(_mapping(updated).get(section))
+    if parent is None:
+        return updated
+    for name, table in tables.items():
+        parent[name] = tomlkit.parse(tomlkit.dumps(MappingProxyType({"value": table})) + "\n").item("value")
+    return updated
+
+
+def with_codex_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapping[str, object]]) -> TOMLDocument:
+    """Refuses an inline or dotted-key `section`, whose text tomlkit writes reads back as something else."""
+    refusal: Final = (
+        f"Codex {section} is written in a form this cannot update in place; no settings were changed. "
+        f"Write each entry as its own [{section}.<name>] table, then retry."
+    )
+    try:
+        updated: Final = _set_tables(document, section, tables)
+        landed: Final = tomlkit.parse(updated.as_string())
+    except TOMLKitError as error:
+        raise CodexSettingsError(refusal) from error
+    if _canonical(landed) != _canonical(updated):
+        raise CodexSettingsError(refusal)
+    return updated
+
+
+def stage_codex_settings(settings_path: Path, document: TOMLDocument) -> str:
+    return _stage_settings(settings_path.resolve(), document)
+
+
+def land_codex_settings(
+    settings_path: Path, staged: str, commit: Callable[[str, str], None] = commit_staged_json
+) -> None:
+    try:
+        commit(staged, str(settings_path.resolve()))
+    except OSError as error:
+        discard_staged_json(staged)
+        raise CodexSettingsError(f"Could not write Codex settings at {settings_path}") from error
 
 
 def configure_codex_settings(

@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
     CredentialNotSaved,
     LoginRecordNotMoved,
     clear_cli_token,
+    cli_token_file_holds_secret,
     cli_token_lock,
     get_cli_token_file_path,
     get_litellm_gateway_api_key,
@@ -1447,3 +1448,17 @@ class TestIsCliTokenFreshWithExpiresAt:
         from litellm.litellm_core_utils.cli_token_utils import is_cli_token_fresh
 
         assert is_cli_token_fresh({"expires_at": "soon", "timestamp": time.time()}) is True
+
+
+@pytest.mark.parametrize("keychain_takes_it", [True, False])
+def test_the_token_file_holds_the_login_secret_only_when_no_keychain_took_it(
+    isolated_home: Path, keychain_takes_it: bool
+) -> None:
+    assert cli_token_file_holds_secret() is False
+
+    save_cli_token(
+        CliTokenRecord(base_url=SERVER, key="login-under-test", user_id="u-1", timestamp=1.0),
+        vault=FakeSecretVault(available=keychain_takes_it),
+    )
+
+    assert cli_token_file_holds_secret() is not keychain_takes_it
