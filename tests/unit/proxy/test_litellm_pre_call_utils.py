@@ -1459,31 +1459,43 @@ async def test_credential_fields_name_the_stripped_fields_the_caller_sent(
 @pytest.mark.parametrize(
     "sent, expected",
     [
-        ({}, None),
+        ({}, []),
         (
             {"api_base": "https://caller.example", "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "x"},
-            ({"endpoint": "https://caller.example", "aws_fields": ("aws_access_key_id", "aws_secret_access_key")},),
+            [("api_base", "https://caller.example", ("aws_access_key_id", "aws_secret_access_key"), True, False)],
         ),
         (
             {
                 "aws_bedrock_runtime_endpoint": " https://caller.example ",
+                "base_url": "https://ignored.example",
                 "fallbacks": [{"model": "b", "api_base": "https://fallback.example", "aws_session_token": "t"}],
             },
-            (
-                {"endpoint": "https://caller.example", "aws_fields": ()},
-                {"endpoint": "https://fallback.example", "aws_fields": ("aws_session_token",)},
-            ),
+            [
+                ("aws_bedrock_runtime_endpoint", "https://caller.example", (), False, False),
+                ("api_base", "https://fallback.example", ("aws_session_token",), False, True),
+            ],
         ),
-        ({"api_base": "", "base_url": None}, None),
+        ({"api_base": "", "aws_bedrock_runtime_endpoint": None}, []),
     ],
     ids=["no-endpoint", "api-base-with-a-key-pair", "runtime-endpoint-and-fallback-target", "blank-endpoints"],
 )
 async def test_the_proxy_records_each_endpoint_the_caller_sent_with_the_aws_fields_beside_it(
-    sent: dict[str, object], expected: tuple[dict[str, object], ...] | None
+    sent: dict[str, object], expected: list[tuple[str, str, tuple[str, ...], bool, bool]]
 ) -> None:
     updated: Final = await _request_data_added_by_the_proxy(sent, {}, {})
 
-    assert updated["proxy_server_request"].get("caller_endpoints") == expected
+    records: Final = updated["proxy_server_request"].get("caller_endpoints", ())
+    assert [
+        (
+            record["field"],
+            record["endpoint"],
+            record["aws_fields"],
+            record["aws_key_pair_sha256"] is not None,
+            record["aws_session_token_sha256"] is not None,
+        )
+        for record in records
+    ] == expected
+    assert "caller-key-id" not in json.dumps(records)
 
 
 

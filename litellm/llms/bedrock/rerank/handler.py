@@ -8,8 +8,10 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm.litellm_core_utils.clientside_credential_handler import (
     CallerEndpoint,
-    caller_endpoint,
+    caller_endpoint_records,
     is_blank_credential,
+    sent_aws_key_pair,
+    sent_aws_session_token,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
@@ -20,6 +22,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
 )
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.bedrock import BedrockPreparedRequest
 from litellm.types.rerank import RerankRequest
 from litellm.types.utils import RerankResponse
@@ -37,27 +40,41 @@ _CALLER_ENDPOINT_WITHOUT_OWN_KEYS: Final = (
     "with only its own aws_access_key_id and aws_secret_access_key (plus an optional aws_session_token), so the "
     "model's and the proxy's AWS credentials never sign a request to an endpoint the request chose."
 )
-_OWN_KEY_PAIR: Final = frozenset({"aws_access_key_id", "aws_secret_access_key"})
-_OWN_KEYS: Final = _OWN_KEY_PAIR | {"aws_session_token"}
+_OWN_KEYS: Final = frozenset({"aws_access_key_id", "aws_secret_access_key", "aws_session_token"})
 
 
-def _caller_key_pair(optional_params: Mapping[str, object], caller: CallerEndpoint) -> "Credentials | None":
+def _endpoint_source(api_base: str | None, runtime_endpoint: object) -> tuple[str, str] | None:
+    if isinstance(runtime_endpoint, str) and runtime_endpoint:
+        return "aws_bedrock_runtime_endpoint", runtime_endpoint
+    if get_secret_str("AWS_BEDROCK_RUNTIME_ENDPOINT") or not api_base:
+        return None
+    return "api_base", api_base
+
+
+def _caller_key_pair(
+    optional_params: Mapping[str, object], records: tuple[CallerEndpoint, ...]
+) -> "Credentials | None":
     from botocore.credentials import Credentials
 
-    sent: Final = frozenset(caller["aws_fields"])
-    if not _OWN_KEY_PAIR <= sent <= _OWN_KEYS or not is_blank_credential(
-        optional_params.get("litellm_credential_name")
-    ):
+    key_id: Final = optional_params.get("aws_access_key_id")
+    secret: Final = optional_params.get("aws_secret_access_key")
+    token: Final = optional_params.get("aws_session_token")
+    if not isinstance(key_id, str) or not isinstance(secret, str):
         return None
-    match (
-        optional_params.get("aws_access_key_id"),
-        optional_params.get("aws_secret_access_key"),
-        optional_params.get("aws_session_token") if "aws_session_token" in sent else None,
-    ):
-        case (str(key_id), str(secret), str() | None as token) if key_id.strip() and secret.strip():
-            return Credentials(access_key=key_id, secret_key=secret, token=token or None)
-        case _:
-            return None
+    if not is_blank_credential(optional_params.get("litellm_credential_name")):
+        return None
+    sent: Final = next(
+        (
+            record
+            for record in records
+            if frozenset(record["aws_fields"]) <= _OWN_KEYS and sent_aws_key_pair(record, key_id, secret)
+        ),
+        None,
+    )
+    if sent is None:
+        return None
+    caller_token: Final = token if isinstance(token, str) and sent_aws_session_token(sent, token) else None
+    return Credentials(access_key=key_id, secret_key=secret, token=caller_token)
 
 
 class BedrockRerankHandler(BaseAWSLLM):
@@ -177,9 +194,9 @@ class BedrockRerankHandler(BaseAWSLLM):
         return BedrockRerankConfig().transform_response(response_json)
 
     def _caller_signing_target(
-        self, model: str, optional_params: Mapping[str, object], caller: CallerEndpoint
+        self, model: str, optional_params: Mapping[str, object], records: tuple[CallerEndpoint, ...]
     ) -> Boto3CredentialsInfo:
-        credentials: Final = _caller_key_pair(optional_params, caller)
+        credentials: Final = _caller_key_pair(optional_params, records)
         if credentials is None:
             raise litellm.BadRequestError(
                 message=_CALLER_ENDPOINT_WITHOUT_OWN_KEYS, model=model, llm_provider="bedrock"
@@ -201,16 +218,15 @@ class BedrockRerankHandler(BaseAWSLLM):
         optional_params: dict[str, object],
         litellm_params: Mapping[str, object] | None = None,
     ) -> BedrockPreparedRequest:
-        runtime_endpoint: Final = optional_params.get("aws_bedrock_runtime_endpoint")
-        _, endpoint = self.get_runtime_endpoint(
-            api_base=api_base,
-            aws_bedrock_runtime_endpoint=runtime_endpoint if isinstance(runtime_endpoint, str) else None,
-            aws_region_name=self.get_aws_region_name(dict(optional_params), model),
+        source: Final = _endpoint_source(api_base, optional_params.get("aws_bedrock_runtime_endpoint"))
+        records: Final = (
+            caller_endpoint_records(as_str_mapping((litellm_params or {}).get("proxy_server_request")), *source)
+            if source is not None
+            else ()
         )
-        caller: Final = caller_endpoint(as_str_mapping((litellm_params or {}).get("proxy_server_request")), endpoint)
         boto3_credentials_info: Final = (
-            self._caller_signing_target(model, optional_params, caller)
-            if caller is not None
+            self._caller_signing_target(model, optional_params, records)
+            if records
             else self._get_boto_credentials_from_optional_params(optional_params, model, litellm_params=litellm_params)
         )
 

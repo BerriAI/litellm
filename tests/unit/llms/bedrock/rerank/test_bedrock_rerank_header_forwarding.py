@@ -605,6 +605,11 @@ def _signing_key_id(request: httpx.Request) -> str:
         _through_proxy({"aws_bedrock_runtime_endpoint": CALLER_HOST}),
         _through_proxy({"api_base": CALLER_HOST, "aws_bedrock_runtime_endpoint": ""}),
         _through_proxy({"api_base": CALLER_HOST}, {"model": "fallback", "api_base": "HTTPS://CALLER-CHOSEN.EXAMPLE/"}),
+        _through_proxy(
+            {"api_base": CALLER_HOST, "aws_access_key_id": "model-key-id", "aws_secret_access_key": "model-secret"},
+            {"api_base": CALLER_HOST},
+            {"model": "decoy", "api_base": CALLER_HOST, **CALLER_PAIR},
+        ),
     ],
     ids=[
         "no-credentials",
@@ -615,6 +620,7 @@ def _signing_key_id(request: httpx.Request) -> str:
         "caller-runtime-endpoint",
         "caller-blanks-the-runtime-endpoint",
         "fallback-target-endpoint",
+        "decoy-fallback-target-keys-beside-the-model-keys",
     ],
 )
 def test_a_caller_chosen_endpoint_without_only_the_callers_own_aws_key_pair_sends_nothing(proxy_aws_identity, call):
@@ -680,3 +686,14 @@ def test_an_endpoint_the_caller_did_not_choose_keeps_the_ambient_aws_identity(pr
     assert [str(request.url) for request in sent] == [expected_url]
     assert _signing_key_id(sent[0]) == PROXY_KEY_ID
     assert sent[0].headers["x-amz-security-token"] == PROXY_SESSION_TOKEN
+
+
+def test_a_caller_api_base_equal_to_the_operators_env_endpoint_keeps_the_ambient_aws_identity(
+    proxy_aws_identity, monkeypatch
+):
+    monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", CALLER_HOST)
+    sent: list[httpx.Request] = []
+
+    _assert_is_the_bedrock_ranking(_rerank(sent, **_through_proxy({"api_base": CALLER_HOST})))
+
+    assert _signing_key_id(sent[0]) == PROXY_KEY_ID
