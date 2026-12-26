@@ -41937,6 +41937,7 @@
         }
     },
     "gemini/gemini-omni-flash-preview": {
+        "supports_part_media_resolution": false,
         "input_cost_per_audio_token": 1.5e-06,
         "input_cost_per_token": 1.5e-06,
         "input_cost_per_audio_token_batches": 7.5e-07,
@@ -41987,7 +41988,7 @@
             "supports_function_call_id": true,
             "supports_integer_enums": true,
             "supports_media_in_tool_response": null,
-            "supports_part_media_resolution": null,
+            "supports_part_media_resolution": false,
             "supports_penalty_parameters": false,
             "supports_response_json_schema": true,
             "uses_thinking_level": true
@@ -43086,6 +43087,7 @@
         "supports_vision": true
     },
     "gemini/lyria-3-clip-preview": {
+        "supports_part_media_resolution": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -43110,6 +43112,7 @@
         "supports_web_search": false
     },
     "gemini/lyria-3-pro-preview": {
+        "supports_part_media_resolution": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -86985,6 +86988,7 @@
         "source": "https://deepinfra.com/tencent/Hy4-preview"
     },
     "gemini/gemini-omni-1.1-flash": {
+        "supports_part_media_resolution": false,
         "deprecation_date": "2026-12-10",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "input_cost_per_audio_token": 1.5e-06,
@@ -87035,7 +87039,7 @@
             "supports_function_call_id": true,
             "supports_integer_enums": true,
             "supports_media_in_tool_response": null,
-            "supports_part_media_resolution": null,
+            "supports_part_media_resolution": false,
             "supports_penalty_parameters": false,
             "supports_response_json_schema": true,
             "uses_thinking_level": true
@@ -91607,6 +91611,7 @@
         "output_cost_per_image": 0.08
     },
     "gemini/lyria-3.5": {
+        "supports_part_media_resolution": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -112087,6 +112092,7 @@
         }
     },
     "gemini/gemini-omni-1.2-flash": {
+        "supports_part_media_resolution": false,
         "input_cost_per_image_token": 1.5e-06,
         "input_cost_per_token": 1.5e-06,
         "cache_read_input_token_cost_batches": 0.0,
@@ -112135,7 +112141,7 @@
             "supports_function_call_id": true,
             "supports_integer_enums": true,
             "supports_media_in_tool_response": null,
-            "supports_part_media_resolution": null,
+            "supports_part_media_resolution": false,
             "supports_penalty_parameters": false,
             "supports_response_json_schema": true,
             "uses_thinking_level": true
@@ -154646,6 +154652,7 @@
         "supports_vision": true
     },
     "gemini/lyria-4": {
+        "supports_part_media_resolution": false,
         "input_cost_per_token": 0.0,
         "litellm_provider": "gemini",
         "max_input_tokens": 1048576,
