@@ -42800,11 +42800,11 @@ export interface components {
             client_secret?: string | null;
             /**
              * Compression Mode
-             * @description How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it saves little and, unlike per-message compression, leaves tool output at full size. In either mode Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way for the model to get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one replica by the `x-headroom-affinity` header LiteLLM sends.
+             * @description How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it saves little and, unlike per-message compression, leaves tool output at full size. In either mode Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way for the model to get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one replica by the `x-headroom-affinity` header LiteLLM sends. 'ccr' also summarizes tool output but leaves a marker the model can resolve with Headroom's `headroom_retrieve` tool; it needs `gateway_turn_redrive` and, with several Headroom replicas, the same per-session routing. A request that cannot be re-driven is compressed 'lossless' instead: a Responses API request, one with no session id, a pass-through request, and one another input check reads after Headroom.
              * @default lossless
              * @enum {string}
              */
-            compression_mode: "lossless" | "lossy_inline";
+            compression_mode: "lossless" | "lossy_inline" | "ccr";
             /**
              * Confidence Threshold
              * @description Only block or mask when detection confidence >= this value; below threshold, allow or log_only.
@@ -42973,6 +42973,12 @@ export interface components {
              * @default false
              */
             gateway_turn: boolean;
+            /**
+             * Gateway Turn Redrive
+             * @description Off by default. On a gateway turn, let Headroom ask LiteLLM to call the model again before the client gets an answer, for example when the model calls `headroom_retrieve` for content Headroom cut. LiteLLM sends Headroom the model's answer and runs the next call itself, up to `max_agentic_loops` rounds, and the client sees only the final answer. Covers /v1/messages and /v1/chat/completions requests that carry a session id; streamed ones only with `compression_mode: ccr`. A streamed /v1/messages turn keeps streaming until the model calls a tool, and the rest arrives once Headroom is done; a streamed chat completion Headroom may re-drive is answered in one piece. Needs headroom-ai 0.46.0 or later.
+             * @default false
+             */
+            gateway_turn_redrive: boolean;
             /**
              * Grounding Check
              * @description Enable grounding verification to ensure output is grounded in provided context.

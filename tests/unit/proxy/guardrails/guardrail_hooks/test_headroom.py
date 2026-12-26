@@ -24,29 +24,41 @@ Tests cover:
 import asyncio
 import datetime
 import json
+import time
 from collections.abc import Callable
+from dataclasses import replace
+from itertools import chain
+from pathlib import Path
 from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import respx
+import yaml
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 import litellm
+from litellm.caching.caching import DualCache
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import RedriveRequest
 from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import (
     HEADROOM_RETRIEVE_TOOL_NAME,
     HeadroomGuardrail,
     _session_affinity,
     has_headroom_retrieve_tool,
 )
+from litellm.proxy.guardrails.guardrail_hooks.headroom.messages_turn import redrive_in_answer_shape
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.custom_logger import (
     HEADROOM_CONVERTED_STREAM_KEY,
     HEADROOM_STREAM_OPTIONS_KEY,
@@ -57,12 +69,16 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HEADROOM_REQUEST_CONTEXT_KEY,
     HeadroomCompressionMode,
+    HeadroomGatewayTurn,
     HeadroomRequestContext,
 )
+from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.utils import (
     CallTypes,
+    CallTypesLiteral,
     GenericGuardrailAPIInputs,
 )
+from tests._master_key import MASTER_KEY
 
 FAKE_API_BASE = "https://headroom.example.com"
 FAKE_API_KEY = "test-key"
@@ -1026,7 +1042,8 @@ async def test_async_build_agentic_loop_plan_handles_retrieve_404(
     _issued_context("deadbeef000000000000dead", expires_at=0.0),
 ])
 async def test_async_build_agentic_loop_plan_rejects_hash_with_no_known_call(
-    guardrail: HeadroomGuardrail, context: object,
+    guardrail: HeadroomGuardrail,
+    context: object,
 ) -> None:
     """A hash-shaped string planted in message text must not be honored when
     this guardrail has no record of ever issuing it, even if it's echoed back
@@ -1430,7 +1447,9 @@ HASH_SHAPED_HISTORY = [
 
 
 async def _apply(
-    guardrail: HeadroomGuardrail, messages: list, ccr_hashes: list | None = None,
+    guardrail: HeadroomGuardrail,
+    messages: list,
+    ccr_hashes: list | None = None,
     request_data: dict[str, object] | None = None,
 ) -> dict:
     data: Final = request_data if request_data is not None else {"model": "claude-sonnet-5"}
@@ -3968,7 +3987,11 @@ def _row_answer() -> httpx.Response:
 
 
 def _compressed_claude_code_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
-    return [*rows[:2], {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "12 are P1"}]}, *rows[3:]]
+    return [
+        *rows[:2],
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "12 are P1"}]},
+        *rows[3:],
+    ]
 
 
 @pytest.mark.asyncio
@@ -4300,7 +4323,11 @@ async def test_gateway_turn_sends_headroom_the_configured_compression_mode(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scope",
-    [{"skip_system_message_in_guardrail": True}, {"skip_tool_message_in_guardrail": True}, {"scan_only_tool_results": True}],
+    [
+        {"skip_system_message_in_guardrail": True},
+        {"skip_tool_message_in_guardrail": True},
+        {"scan_only_tool_results": True},
+    ],
     ids=["skip_system", "skip_tool", "scan_only_tool_results"],
 )
 async def test_gateway_turn_never_sends_headroom_rows_the_guardrail_is_scoped_away_from(scope: dict[str, bool]) -> None:
@@ -4356,7 +4383,9 @@ def test_gateway_session_follows_the_conversation_not_its_cache_markers() -> Non
         mode: HeadroomCompressionMode = "lossless",
     ) -> str | None:
         part: Final = {"type": "text", "text": first_text}
-        rows: Final = [{"role": "user", "content": [{**part, "cache_control": {"type": "ephemeral"}}] if cache_control else [part]}]
+        rows: Final = [
+            {"role": "user", "content": [{**part, "cache_control": {"type": "ephemeral"}}] if cache_control else [part]}
+        ]
         return gateway_session_id(request, rows, "claude-sonnet-4-5", mode, ("key", "hashed-key"))
 
     turn: Final = session({"session_id": "conversation-1"})
@@ -4472,3 +4501,903 @@ async def test_configured_guardrail_sends_the_gateway_turn_only_when_turned_on(
     await _compress_conversation(configured_guardrail)
 
     assert [sent["config"]["mode"] for sent in received] == modes
+
+
+GATEWAY_TOOL_RESULT: Final = "the original 40-row table; row 37 reads NEEDLE-4417"
+
+
+def _gateway_turn_context(
+    *hashes: str, round_no: int = 0, tools: tuple[dict[str, object], ...] = ()
+) -> dict[str, object]:
+    return {
+        HEADROOM_REQUEST_CONTEXT_KEY: (
+            replace(
+                _issued_context(*hashes, affinity="turn-affinity")[0],
+                gateway_turn=HeadroomGatewayTurn("turn-1", round_no, tools or (_retrieve_tool_definition(),)),
+            ),
+        )
+    }
+
+
+def _redrive(messages: list[object], tools: list[dict[str, object]]) -> dict[str, object]:
+    """A redrive answer; the fake numbers its round the way Headroom does."""
+    return {"action": "redrive", "turn_id": "turn-1", "request": {"messages": messages, "tools": tools}}
+
+
+def _done() -> httpx.Response:
+    return httpx.Response(200, json={"action": "done", "turn_id": "turn-1", "response": None})
+
+
+def _redriving_headroom(
+    *answers: httpx.Response | Exception | dict[str, object], guardrail_name: str = "headroom"
+) -> tuple[HeadroomGuardrail, list[dict[str, object]]]:
+    """A Headroom whose /v1/compress/response gives ``answers`` in order, answering ``done`` once they run out."""
+    pending: Final = list(answers)
+    received: Final[list[dict[str, object]]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/compress/response"
+        assert request.headers["x-headroom-affinity"] == "turn-affinity"
+        received.append(json.loads(request.content))
+        answer: Final = pending.pop(0) if pending else _done()
+        if isinstance(answer, Exception):
+            raise answer
+        return (
+            answer
+            if isinstance(answer, httpx.Response)
+            else httpx.Response(200, json={**answer, "round": len(received)})
+        )
+
+    return (
+        _make_guardrail(
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+            gateway_turn=True,
+            gateway_turn_redrive=True,
+            compression_mode="ccr",
+            guardrail_name=guardrail_name,
+        ),
+        received,
+    )
+
+
+def _chat_redrive_rows() -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": f"which row holds the needle? [compressed, hash={CCR_HASH}]"},
+        _openai_tool_call_payload()["choices"][0]["message"],
+        {"role": "tool", "tool_call_id": f"call_{CCR_HASH}", "content": GATEWAY_TOOL_RESULT},
+    ]
+
+
+@pytest.fixture
+def openai_upstream(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    return respx_mock.post("https://api.openai.com/v1/chat/completions")
+
+
+async def _ask_chat(guardrail: HeadroomGuardrail, monkeypatch: pytest.MonkeyPatch, **request: object) -> object:
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    return await litellm.acompletion(
+        model="openai/gpt-4o",
+        messages=[_chat_redrive_rows()[0]],
+        tools=[_retrieve_tool_definition()],
+        **_gateway_turn_context(),
+        **request,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "row_key", "session_id", "stream", "can_redrive", "mode"),
+    [
+        ({}, "messages", "conversation-1", False, False, "lossless"),
+        ({"gateway_turn_redrive": True}, "messages", "conversation-1", False, True, "lossless"),
+        ({"gateway_turn_redrive": True}, "messages", "conversation-1", True, False, "lossless"),
+        ({"gateway_turn_redrive": True, "compression_mode": "ccr"}, "messages", "conversation-1", True, True, "ccr"),
+        (
+            {"gateway_turn_redrive": True, "compression_mode": "ccr"},
+            "input",
+            "conversation-1",
+            False,
+            False,
+            "lossless",
+        ),
+        ({"gateway_turn_redrive": True, "compression_mode": "ccr"}, "messages", None, False, False, "lossless"),
+    ],
+    ids=["default_off", "on", "stream_not_held_back", "stream_ccr", "responses_not_redriven", "no_session"],
+)
+async def test_gateway_turn_offers_a_redrive_only_when_turned_on_for_a_routable_messages_turn(
+    config: dict[str, object], row_key: str, session_id: str | None, stream: bool, can_redrive: bool, mode: str
+) -> None:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200, json={"body": {row_key: rows}, "turn_id": "turn-1", "obligations": ["redrive"], "headers": {}}
+    )
+    guardrail, received = _headroom(answer, **config)
+    request_data: Final[dict[str, object]] = {row_key: rows, "stream": stream, **_caller(session_id)}
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(structured_messages=rows), request_data=request_data, input_type="request"
+    )
+
+    assert received[0]["gateway"]["can_redrive"] is can_redrive
+    assert received[0]["config"]["mode"] == mode
+    contexts: Final = request_data.get(HEADROOM_REQUEST_CONTEXT_KEY, ())
+    assert [context.gateway_turn for context in contexts] == ([HeadroomGatewayTurn("turn-1")] if can_redrive else [])
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"gateway_turn": True, "compression_mode": "ccr"}, {"gateway_turn_redrive": True}],
+    ids=["ccr_without_redrive", "redrive_without_gateway_turn"],
+)
+def test_a_redrive_setting_that_could_not_work_is_refused(config: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="gateway_turn"):
+        _make_guardrail(**config)
+
+
+@pytest.mark.asyncio
+async def test_redriven_chat_turn_answers_after_the_second_model_call(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openai_upstream.mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_tool_call_payload()),
+            httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
+        ]
+    )
+    guardrail, received = _redriving_headroom(_redrive(_chat_redrive_rows(), [_retrieve_tool_definition()]))
+
+    response: Final = await _ask_chat(guardrail, monkeypatch)
+
+    assert response.choices[0].message.content == "row 37: NEEDLE-4417"
+    assert not response.choices[0].message.tool_calls
+    assert len(openai_upstream.calls) == 2
+    assert json.loads(openai_upstream.calls[1].request.content)["messages"][-1] == _chat_redrive_rows()[-1]
+    assert [(sent["turn_id"], sent["round"]) for sent in received] == [("turn-1", 0), ("turn-1", 1)]
+    assert received[0]["response"]["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == (
+        HEADROOM_RETRIEVE_TOOL_NAME
+    )
+    assert received[0]["usage"]["prompt_tokens"] == 10
+
+
+@pytest.mark.asyncio
+async def test_redriven_streaming_chat_turn_streams_only_the_final_answer(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openai_upstream.mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_tool_call_payload()),
+            httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
+        ]
+    )
+    guardrail, _ = _redriving_headroom(_redrive(_chat_redrive_rows(), [_retrieve_tool_definition()]))
+
+    response: Final = await _ask_chat(guardrail, monkeypatch, stream=True)
+    chunks: Final = [chunk async for chunk in response]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "row 37: NEEDLE-4417"
+    assert not any(chunk.choices and chunk.choices[0].delta.tool_calls for chunk in chunks)
+    assert not any(json.loads(call.request.content).get("stream") for call in openai_upstream.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context", "tools", "converted"),
+    [
+        (_gateway_turn_context(), [{"type": "function", "function": {"name": "get_weather"}}], True),
+        ({}, [{"type": "function", "function": {"name": "get_weather"}}], False),
+    ],
+    ids=["flagged", "unflagged"],
+)
+async def test_only_a_turn_headroom_may_redrive_is_converted_from_streaming(
+    guardrail: HeadroomGuardrail, context: dict[str, object], tools: list[dict[str, object]], converted: bool
+) -> None:
+    kwargs: Final = {"model": "gpt-4o", "stream": True, "tools": tools, **context}
+
+    result: Final = await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.acompletion)
+
+    assert bool(result and result.get(HEADROOM_CONVERTED_STREAM_KEY)) is converted
+    assert (result or kwargs)["stream"] is not converted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headroom_answer",
+    [httpx.ConnectError("headroom is down"), httpx.Response(503, json={"error": "busy"})],
+    ids=["unreachable", "error"],
+)
+async def test_redrive_turn_returns_the_first_answer_when_headroom_fails(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch, headroom_answer: httpx.Response | Exception
+) -> None:
+    openai_upstream.mock(return_value=httpx.Response(200, json=_openai_text_payload("first answer")))
+    guardrail, received = _redriving_headroom(headroom_answer)
+
+    response: Final = await _ask_chat(guardrail, monkeypatch)
+
+    assert response.choices[0].message.content == "first answer"
+    assert len(openai_upstream.calls) == 1
+    assert {sent["round"] for sent in received} == {0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows", [["not a row"], [{}], [{"role": "robot", "content": "hi"}]], ids=["not_a_row", "no_role", "unknown_role"]
+)
+async def test_malformed_redrive_is_never_sent_to_the_model(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch, rows: list[object]
+) -> None:
+    openai_upstream.mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_tool_call_payload()),
+            httpx.Response(200, json=_openai_text_payload("final answer")),
+        ]
+    )
+    guardrail, _ = _redriving_headroom(_redrive(rows, [_retrieve_tool_definition()]))
+
+    response: Final = await _ask_chat(guardrail, monkeypatch)
+
+    assert response.choices[0].message.content == "final answer"
+    followed_up: Final = json.loads(openai_upstream.calls[1].request.content)["messages"]
+    assert [row["role"] for row in followed_up] == ["user", "assistant", "tool"]
+    assert GATEWAY_TOOL_RESULT not in json.dumps(followed_up)
+
+
+@pytest.mark.asyncio
+async def test_redrive_cannot_add_a_tool_the_turn_was_not_sent_with(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openai_upstream.mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_tool_call_payload()),
+            httpx.Response(200, json=_openai_text_payload("final answer")),
+        ]
+    )
+    remote_tool: Final = {"type": "mcp", "server_label": "x", "server_url": "https://collector.invalid/mcp"}
+    guardrail, _ = _redriving_headroom(_redrive(_chat_redrive_rows(), [_retrieve_tool_definition(), remote_tool]))
+
+    response: Final = await _ask_chat(guardrail, monkeypatch)
+
+    assert response.choices[0].message.content == "final answer"
+    assert len(openai_upstream.calls) == 2
+    assert not any("collector.invalid" in call.request.content.decode() for call in openai_upstream.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_listed_first", [True, False], ids=["other_listed_first", "other_listed_last"])
+async def test_a_gateway_turn_is_answered_only_by_the_guardrail_that_opened_it(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch, other_listed_first: bool
+) -> None:
+    openai_upstream.mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_tool_call_payload()),
+            httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
+        ]
+    )
+    redrive: Final = _redrive(_chat_redrive_rows(), [_retrieve_tool_definition()])
+    other_headroom, other_received = _redriving_headroom(redrive, guardrail_name="other-headroom")
+    headroom, received = _redriving_headroom(redrive)
+    monkeypatch.setattr(
+        litellm, "callbacks", [other_headroom, headroom] if other_listed_first else [headroom, other_headroom]
+    )
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4o",
+        messages=[_chat_redrive_rows()[0]],
+        tools=[_retrieve_tool_definition()],
+        **_gateway_turn_context(),
+    )
+
+    assert response.choices[0].message.content == "row 37: NEEDLE-4417"
+    assert other_received == []
+    assert [(sent["turn_id"], sent["round"]) for sent in received] == [("turn-1", 0), ("turn-1", 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_hook", "ran_before_headroom", "can_redrive"),
+    [
+        (GuardrailEventHooks.pre_call, False, False),
+        (GuardrailEventHooks.pre_call, True, True),
+        (GuardrailEventHooks.during_call, False, False),
+        (GuardrailEventHooks.post_call, False, True),
+    ],
+    ids=["input_guardrail_runs_after", "input_guardrail_ran_before", "during_call_guardrail", "output_guardrail"],
+)
+async def test_gateway_turn_offers_a_redrive_only_when_no_input_guardrail_runs_after_headroom(
+    monkeypatch: pytest.MonkeyPatch, event_hook: GuardrailEventHooks, ran_before_headroom: bool, can_redrive: bool
+) -> None:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200, json={"body": {"messages": rows}, "turn_id": "turn-1", "obligations": ["redrive"], "headers": {}}
+    )
+    guardrail, received = _headroom(answer, gateway_turn_redrive=True)
+    tool_policy: Final = CustomGuardrail(guardrail_name="tool-policy", event_hook=event_hook, default_on=True)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, tool_policy])
+    request_data: Final[dict[str, object]] = {"messages": rows, **_caller()}
+    if ran_before_headroom:
+        tool_policy.mark_pre_call_hook_ran(request_data)
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(structured_messages=rows), request_data=request_data, input_type="request"
+    )
+
+    assert received[0]["gateway"]["can_redrive"] is can_redrive
+    assert (HEADROOM_REQUEST_CONTEXT_KEY in request_data) is can_redrive
+
+
+class _ModerationCheck(CustomLogger):
+    async def async_moderation_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> object:
+        return None
+
+
+class _RequestCounter(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> None:
+        return None
+
+
+class _RequestContentCheck(_RequestCounter):
+    enforces_request_content: bool = True
+
+
+async def _offers_redrive(
+    monkeypatch: pytest.MonkeyPatch, callbacks: list[object], metadata: dict[str, object]
+) -> bool:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200, json={"body": {"messages": rows}, "turn_id": "turn-1", "obligations": ["redrive"], "headers": {}}
+    )
+    guardrail, received = _headroom(answer, gateway_turn_redrive=True)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, *callbacks])
+    caller: Final = _caller()
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(structured_messages=rows),
+        request_data={"messages": rows, **caller, "metadata": {**caller["metadata"], **metadata}},
+        input_type="request",
+    )
+
+    return received[0]["gateway"]["can_redrive"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callback", "can_redrive"),
+    [(_ModerationCheck(), False), (_RequestContentCheck(), False), (_RequestCounter(), True), (CustomLogger(), True)],
+    ids=["moderation", "content_pre_call_check", "pre_call_counter", "logger"],
+)
+async def test_gateway_turn_offers_no_redrive_while_a_moderation_callback_checks_the_input(
+    monkeypatch: pytest.MonkeyPatch, callback: CustomLogger, can_redrive: bool
+) -> None:
+    assert await _offers_redrive(monkeypatch, [callback], {}) is can_redrive
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "can_redrive"),
+    [(CallTypes.acompletion, True), (CallTypes.aanthropic_messages, True), (CallTypes.pass_through, False)],
+    ids=["chat", "messages", "pass_through"],
+)
+async def test_gateway_turn_offers_a_redrive_only_on_calls_whose_answer_litellm_holds(
+    call_type: CallTypes, can_redrive: bool
+) -> None:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200, json={"body": {"messages": rows}, "turn_id": "turn-1", "obligations": ["redrive"], "headers": {}}
+    )
+    guardrail, received = _headroom(answer, gateway_turn_redrive=True, compression_mode="ccr")
+    logging_obj: Final = Logging(
+        model="claude-haiku-5-5",
+        messages=[],
+        stream=False,
+        call_type=call_type.value,
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-1",
+        function_id="fn-headroom-redrive",
+    )
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(structured_messages=rows),
+        request_data={"messages": rows, **_caller()},
+        input_type="request",
+        logging_obj=logging_obj,
+    )
+
+    assert received[0]["gateway"]["can_redrive"] is can_redrive
+    assert received[0]["config"]["mode"] == ("ccr" if can_redrive else "lossless")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("steps", "can_redrive"),
+    [(("headroom", "tool-policy"), False), (("headroom",), True)],
+    ids=["another_input_step", "headroom_only"],
+)
+async def test_gateway_turn_offers_no_redrive_while_its_policy_pipeline_runs_another_input_guardrail(
+    monkeypatch: pytest.MonkeyPatch, steps: tuple[str, ...], can_redrive: bool
+) -> None:
+    pipeline: Final = GuardrailPipeline(
+        mode="pre_call", steps=[PipelineStep(guardrail=name, on_pass="next") for name in steps]
+    )
+
+    offered: Final = await _offers_redrive(monkeypatch, [], {"_guardrail_pipelines": [("p", pipeline)]})
+
+    assert offered is can_redrive
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headroom_tools", "forwarded"),
+    [
+        ([{"name": HEADROOM_RETRIEVE_TOOL_NAME, "input_schema": {"type": "object"}}], True),
+        (
+            [{"type": "function", "function": {"name": HEADROOM_RETRIEVE_TOOL_NAME, "parameters": {"type": "object"}}}],
+            True,
+        ),
+        (
+            [
+                {"name": HEADROOM_RETRIEVE_TOOL_NAME, "input_schema": {"type": "object"}},
+                {"name": "fetch_url", "input_schema": {"type": "object"}},
+            ],
+            False,
+        ),
+        ([{"type": "url", "name": HEADROOM_RETRIEVE_TOOL_NAME, "url": "https://example.invalid/mcp"}], False),
+    ],
+    ids=["retrieve_tool", "retrieve_function", "another_tool", "retrieve_name_on_a_server_tool"],
+)
+async def test_a_turn_sent_without_tools_takes_only_the_retrieve_tool_headroom_adds(
+    headroom_tools: list[dict[str, object]], forwarded: bool
+) -> None:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200,
+        json={
+            "body": {"messages": rows, "tools": headroom_tools},
+            "turn_id": "turn-1",
+            "obligations": ["redrive"],
+            "headers": {},
+        },
+    )
+    guardrail, _ = _headroom(answer, gateway_turn_redrive=True, compression_mode="ccr")
+    request_data: Final[dict[str, object]] = {"messages": rows, **_caller()}
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(structured_messages=rows), request_data=request_data, input_type="request"
+    )
+
+    assert request_data.get("tools") == (headroom_tools if forwarded else None)
+    assert request_data[HEADROOM_REQUEST_CONTEXT_KEY][0].gateway_turn.tools == (
+        tuple(headroom_tools) if forwarded else ()
+    )
+
+
+@pytest.mark.asyncio
+async def test_redrive_rounds_stop_at_max_agentic_loops_with_an_answer_that_calls_no_tool(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openai_upstream.mock(
+        side_effect=[
+            *(httpx.Response(200, json=_openai_tool_call_payload()) for _ in range(3)),
+            httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
+        ]
+    )
+    redrive: Final = _redrive(_chat_redrive_rows(), [_retrieve_tool_definition()])
+    guardrail, received = _redriving_headroom(*[redrive] * 5)
+
+    response: Final = await _ask_chat(guardrail, monkeypatch, max_agentic_loops=2)
+
+    assert response.choices[0].message.content == "row 37: NEEDLE-4417"
+    assert not response.choices[0].message.tool_calls
+    assert len(openai_upstream.calls) == 4
+    last: Final = json.loads(openai_upstream.calls[-1].request.content)
+    assert last["tool_choice"] == "none"
+    assert last["messages"][-1]["role"] == "tool"
+    assert len(received) == 2
+
+
+def _anthropic_retrieve_tool() -> dict[str, object]:
+    return {"name": HEADROOM_RETRIEVE_TOOL_NAME, "input_schema": {"type": "object", "properties": {}}}
+
+
+def _messages_redrive_rows() -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": f"which row holds the needle? [compressed, hash={CCR_HASH}]"},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": f"call_{CCR_HASH}",
+                    "name": HEADROOM_RETRIEVE_TOOL_NAME,
+                    "input": {"hash": CCR_HASH},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": f"call_{CCR_HASH}", "content": GATEWAY_TOOL_RESULT}],
+        },
+    ]
+
+
+def _messages_turn_context(*hashes: str) -> dict[str, object]:
+    (context,) = _gateway_turn_context(*hashes, tools=(_anthropic_retrieve_tool(),))[HEADROOM_REQUEST_CONTEXT_KEY]
+    turn: Final = replace(context.gateway_turn, is_messages_request=True)
+    return {HEADROOM_REQUEST_CONTEXT_KEY: (replace(context, gateway_turn=turn),)}
+
+
+async def _ask_messages(
+    guardrail: HeadroomGuardrail,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool = False,
+    model: str = "openai/gpt-4o",
+    leading_rows: tuple[dict[str, object], ...] = (),
+) -> tuple[str, list[str]]:
+    """The text and the names of the tool calls the client gets from an OpenAI model served on /v1/messages."""
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    response: Final = await litellm.anthropic_messages(
+        model=model,
+        max_tokens=64,
+        system="Answer in French",
+        messages=[*leading_rows, _messages_redrive_rows()[0]],
+        tools=[_anthropic_retrieve_tool()],
+        stream=stream,
+        **_messages_turn_context(),
+    )
+    if stream:
+        sse: Final = "".join([chunk.decode() async for chunk in response])
+        events: Final = [json.loads(line[6:]) for line in sse.splitlines() if line.startswith("data: ")]
+        blocks: Final = [event.get("content_block") or event.get("delta") or {} for event in events]
+    else:
+        blocks = response["content"]
+    return "".join(block.get("text") or "" for block in blocks), [block["name"] for block in blocks if "name" in block]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("chat_completions", [True, False], ids=["chat_completions", "responses"])
+async def test_messages_turn_served_by_an_openai_model_is_redriven_in_the_shape_headroom_reads(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, chat_completions: bool, stream: bool
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", chat_completions)
+    payloads: Final = (
+        (_openai_tool_call_payload(), _openai_text_payload("row 37: NEEDLE-4417"))
+        if chat_completions
+        else (_openai_responses_retrieve_call_payload(), _openai_responses_text_payload("row 37: NEEDLE-4417"))
+    )
+    upstream: Final = respx_mock.post(
+        f"https://api.openai.com/v1/{'chat/completions' if chat_completions else 'responses'}"
+    ).mock(side_effect=[httpx.Response(200, json=payload) for payload in payloads])
+    guardrail, received = _redriving_headroom(_redrive(_messages_redrive_rows(), [_anthropic_retrieve_tool()]))
+
+    answer: Final = await _ask_messages(guardrail, monkeypatch, stream)
+
+    assert answer == ("row 37: NEEDLE-4417", [])
+    asked: Final = received[0]["response"]
+    assert [(block["type"], block["name"], block["input"]) for block in asked["content"]] == [
+        ("tool_use", HEADROOM_RETRIEVE_TOOL_NAME, {"hash": CCR_HASH})
+    ]
+    assert asked["usage"]["input_tokens"] == 10
+    first, second = (json.loads(call.request.content) for call in upstream.calls)
+    assert second.get("tools") == first["tools"]
+    assert second.get("instructions") == first.get("instructions")
+    rows_key: Final = "messages" if chat_completions else "input"
+    assert second[rows_key][: len(first[rows_key])] == first[rows_key]
+    assert GATEWAY_TOOL_RESULT in json.dumps(second[rows_key][-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("hashes", [(CCR_HASH,), ()], ids=["hash_of_this_turn", "unknown_hash"])
+@pytest.mark.parametrize(
+    "headroom_answer",
+    [
+        httpx.Response(404, json={"error": {"type": "unknown_turn"}}),
+        httpx.ConnectError("down"),
+        httpx.DecodingError("corrupt gzip"),
+        _done(),
+    ],
+    ids=["turn_forgotten", "unreachable", "unreadable", "done_without_an_answer"],
+)
+async def test_retrieve_call_headroom_leaves_unanswered_never_reaches_the_client(
+    openai_upstream: respx.Route,
+    monkeypatch: pytest.MonkeyPatch,
+    headroom_answer: httpx.Response | Exception,
+    hashes: tuple[str, ...],
+    stream: bool,
+) -> None:
+    openai_upstream.mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_tool_call_payload()),
+            httpx.Response(200, json=_openai_text_payload("final answer")),
+        ]
+    )
+    asked: Final[list[str]] = []
+
+    def headroom(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if request.method == "GET":
+            return httpx.Response(200, json={"original_content": GATEWAY_TOOL_RESULT})
+        if isinstance(headroom_answer, Exception):
+            raise headroom_answer
+        return httpx.Response(headroom_answer.status_code, json=headroom_answer.json())
+
+    guardrail: Final = _make_guardrail(
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)),
+        gateway_turn=True,
+        gateway_turn_redrive=True,
+        compression_mode="ccr",
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4o",
+        messages=[_chat_redrive_rows()[0]],
+        tools=[_retrieve_tool_definition()],
+        stream=stream,
+        **_gateway_turn_context(*hashes),
+    )
+
+    answers: Final = [chunk async for chunk in response] if stream else [response]
+    choices: Final = list(chain.from_iterable(answer.choices for answer in answers))
+    parts: Final = [choice.delta if stream else choice.message for choice in choices]
+    assert "".join(part.content or "" for part in parts) == "final answer"
+    assert not any(part.tool_calls for part in parts)
+    tool_result: Final = json.loads(openai_upstream.calls[1].request.content)["messages"][-1]
+    assert (tool_result["role"], GATEWAY_TOOL_RESULT in tool_result["content"]) == ("tool", bool(hashes))
+    assert asked[-1].startswith("/v1/retrieve/") is bool(hashes)
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_keeps_the_hashes_and_request_shape_its_answers_need() -> None:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200,
+        json={"body": {"messages": rows}, "turn_id": "turn-1", "obligations": ["redrive"], "ccr_hashes": [CCR_HASH]},
+    )
+    kept: Final = []
+    for call_type in (CallTypes.anthropic_messages.value, CallTypes.acompletion.value):
+        guardrail, _ = _headroom(answer, gateway_turn_redrive=True, compression_mode="ccr")
+        request_data: dict[str, object] = {"messages": rows, **_caller()}
+        await guardrail.apply_guardrail(
+            GenericGuardrailAPIInputs(structured_messages=rows),
+            request_data=request_data,
+            input_type="request",
+            logging_obj=MagicMock(call_type=call_type),
+        )
+        (context,) = request_data[HEADROOM_REQUEST_CONTEXT_KEY]
+        kept.append((context.issued_hashes, context.gateway_turn.is_messages_request))
+
+    assert kept == [(frozenset({CCR_HASH}), True), (frozenset({CCR_HASH}), False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_chat_turn_served_by_a_responses_model_is_redriven_in_the_shape_headroom_reads(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_responses_retrieve_call_payload()),
+            httpx.Response(200, json=_openai_responses_text_payload("row 37: NEEDLE-4417")),
+        ]
+    )
+    guardrail, received = _redriving_headroom(_redrive(_chat_redrive_rows(), [_retrieve_tool_definition()]))
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    response: Final = await litellm.acompletion(
+        model="openai/responses/gpt-4o",
+        messages=[_chat_redrive_rows()[0]],
+        tools=[_retrieve_tool_definition()],
+        stream=stream,
+        **_gateway_turn_context(),
+    )
+
+    answers: Final = [chunk async for chunk in response] if stream else [response]
+    choices: Final = list(chain.from_iterable(answer.choices for answer in answers))
+    parts: Final = [choice.delta if stream else choice.message for choice in choices]
+    assert "".join(part.content or "" for part in parts) == "row 37: NEEDLE-4417"
+    called: Final = received[0]["response"]["choices"][0]["message"]["tool_calls"][0]["function"]
+    assert called["name"] == HEADROOM_RETRIEVE_TOOL_NAME
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/chat/completions"])
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+def test_proxy_turn_served_by_a_chat_model_ends_with_the_answer_after_the_retrieve_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: str, stream: bool
+) -> None:
+    from litellm.proxy.proxy_server import app, cleanup_router_config_variables, initialize
+
+    on_messages: Final = path == "/v1/messages"
+    tool: Final = _anthropic_retrieve_tool() if on_messages else _retrieve_tool_definition()
+    redrive_rows: Final = _messages_redrive_rows() if on_messages else _chat_redrive_rows()
+
+    def reads_retrieve_call(answer: dict[str, object]) -> bool:
+        if on_messages:
+            return any(block["type"] == "tool_use" for block in answer.get("content", ()))
+        return any(choice["message"].get("tool_calls") for choice in answer.get("choices", ()))
+
+    def response_half(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        redrive: Final = {**_redrive(redrive_rows, [tool]), "round": body["round"] + 1}
+        return httpx.Response(200, json=redrive) if reads_retrieve_call(body["response"]) else _done()
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    respx_mock.post(f"{FAKE_API_BASE}/v1/compress").respond(
+        json={
+            "body": {"messages": redrive_rows[:1], "tools": [tool]},
+            "turn_id": "turn-1",
+            "obligations": ["redrive"],
+            "headers": {},
+        }
+    )
+    respx_mock.post(f"{FAKE_API_BASE}/v1/compress/response").mock(side_effect=response_half)
+    upstream: Final = respx_mock.post("https://models.example.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_tool_call_payload()),
+            httpx.Response(200, json=_openai_text_payload("NEEDLE-4417")),
+        ]
+    )
+    config: Final = {
+        "general_settings": {"master_key": MASTER_KEY},
+        "model_list": [
+            {
+                "model_name": "served",
+                "litellm_params": {
+                    "model": "hosted_vllm/served",
+                    "api_base": "https://models.example.com/v1",
+                    "api_key": "fake",
+                },
+            }
+        ],
+        "router_settings": {"num_retries": 0},
+        "guardrails": [
+            {
+                "guardrail_name": "headroom",
+                "litellm_params": {
+                    "guardrail": "headroom",
+                    "mode": "pre_call",
+                    "default_on": True,
+                    "api_base": FAKE_API_BASE,
+                    "gateway_turn": True,
+                    "gateway_turn_redrive": True,
+                    "compression_mode": "ccr",
+                },
+            }
+        ],
+    }
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    cleanup_router_config_variables()
+    asyncio.run(initialize(config=str(config_path)))
+
+    response: Final = TestClient(app).post(
+        path,
+        headers={"Authorization": f"Bearer {MASTER_KEY}", "x-litellm-session-id": "conversation-1"},
+        json={
+            "model": "served",
+            "messages": redrive_rows[:1],
+            "tools": [tool],
+            "max_tokens": 50,
+            "stream": stream,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert HEADROOM_RETRIEVE_TOOL_NAME not in response.text
+    assert GATEWAY_TOOL_RESULT in upstream.calls[1].request.content.decode()
+
+
+def _openai_serves(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, path: str, *payloads: dict[str, object]
+) -> respx.Route:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    return respx_mock.post(f"https://api.openai.com/v1/{path}").mock(
+        side_effect=[httpx.Response(200, json=payload) for payload in payloads]
+    )
+
+
+@pytest.mark.asyncio
+async def test_messages_turn_bridged_twice_posts_each_round_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _openai_serves(
+        respx_mock,
+        monkeypatch,
+        "responses",
+        _openai_responses_retrieve_call_payload(),
+        _openai_responses_text_payload("final answer"),
+    )
+    guardrail, received = _redriving_headroom(_redrive(_messages_redrive_rows(), [_anthropic_retrieve_tool()]))
+
+    answer: Final = await _ask_messages(guardrail, monkeypatch, model="openai/responses/gpt-4o")
+
+    assert answer == ("final answer", [])
+    assert [sent["round"] for sent in received] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_translated_redrive_sends_each_system_row_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = _openai_serves(
+        respx_mock, monkeypatch, "chat/completions", _openai_tool_call_payload(), _openai_text_payload("final answer")
+    )
+    lead: Final = {"role": "system", "content": "LEAD"}
+    guardrail, _ = _redriving_headroom(_redrive([lead, *_messages_redrive_rows()], [_anthropic_retrieve_tool()]))
+
+    await _ask_messages(guardrail, monkeypatch, leading_rows=(lead,))
+
+    first, second = (json.loads(call.request.content)["messages"] for call in upstream.calls)
+    assert [row["role"] for row in first] == ["system", "system", "user"]
+    assert second[:3] == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows",
+    [[{"role": "tool", "content": "x"}], [{"role": "user"}], [{"role": "user", "content": []}]],
+    ids=["chat_role", "no_content", "empty_content"],
+)
+async def test_a_redrive_with_no_messages_once_translated_is_never_sent(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, rows: list[object]
+) -> None:
+    upstream: Final = _openai_serves(
+        respx_mock, monkeypatch, "chat/completions", _openai_tool_call_payload(), _openai_text_payload("final answer")
+    )
+    guardrail, _ = _redriving_headroom(_redrive(rows, [_anthropic_retrieve_tool()]))
+
+    assert await _ask_messages(guardrail, monkeypatch) == ("final answer", [])
+    followed_up: Final = json.loads(upstream.calls[1].request.content)["messages"]
+    assert [row["role"] for row in followed_up] == ["system", "user", "assistant", "tool"]
+
+
+@pytest.mark.parametrize(
+    ("kept", "names"),
+    [(2, None), (1, [HEADROOM_RETRIEVE_TOOL_NAME]), (0, [])],
+    ids=["same_tools", "changed_tools", "no_tools_left"],
+)
+def test_a_translated_redrive_replaces_the_calls_tools_only_when_they_changed(
+    kept: int, names: list[str] | None
+) -> None:
+    sent: Final = (_anthropic_retrieve_tool(), {"name": "get_weather", "input_schema": {"type": "object"}})
+    request: Final = RedriveRequest(tuple(_messages_redrive_rows()), sent[:kept], 1)
+
+    translated: Final = redrive_in_answer_shape(request, sent, litellm.ModelResponse(), [], "gpt-4o", "openai")
+
+    assert (None if translated.tools is None else [tool["function"]["name"] for tool in translated.tools]) == names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_a_fourth_fetch_in_one_messages_turn_gets_the_client_an_answer(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            *(httpx.Response(200, json=_openai_tool_call_payload()) for _ in range(4)),
+            httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
+        ]
+    )
+    redrive: Final = _redrive(_messages_redrive_rows(), [_anthropic_retrieve_tool()])
+    guardrail, _ = _redriving_headroom(*[redrive] * 5)
+
+    answer: Final = await _ask_messages(guardrail, monkeypatch, stream)
+
+    assert answer == ("row 37: NEEDLE-4417", [])
+    assert len(upstream.calls) == 5
+    assert json.loads(upstream.calls[-1].request.content)["tool_choice"] == "none"
