@@ -67,6 +67,7 @@ from litellm.constants import (
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
     REDACTED_HEADER_VALUE,
+    RESPONSES_WS_UPSTREAM_MODEL_KEY,
 )
 from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.cost.realtime.calculator import (
@@ -4785,6 +4786,7 @@ class Logging(LiteLLMLoggingBaseClass):
             logging_result = ResponsesWebSocketTokenUsageProcessor.create_logging_object(
                 results=result,  # pyright: ignore[reportUnknownArgumentType]  # raw event dicts from the WS stream
                 litellm_model_name=self.routed_deployment_model(),
+                upstream_model=self.model_call_details.get(RESPONSES_WS_UPSTREAM_MODEL_KEY),
             )
 
         elif self.relays_llm_passthrough and isinstance(result, Response):

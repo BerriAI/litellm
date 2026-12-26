@@ -1736,6 +1736,32 @@ async def test_settling_from_the_deployment_bills_a_finished_response_once_from_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+async def test_the_billing_event_names_the_deployment_host_whichever_key_names_it(host_key: str) -> None:
+    from litellm.responses.utils import ResponsesAPIRequestUtils
+
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="openai", model_id="deployment-gateway", response_id="resp_upstream"
+    )
+    table: Final = _InMemoryManagedObjectTable(
+        rows=(_StoredResponse(id="job-gateway", unified_object_id=response_id, status="in_progress"),)
+    )
+    billed_logger: Final = _RecordingBilledLogger()
+    poller: Final = _poller_over(table, billed_logger)
+    poller.llm_router.registry.return_value.deployment.return_value = Deployment(
+        model_name="gpt-5.6",
+        litellm_params=LiteLLM_Params(model="openai/gpt-5.6", **{host_key: "https://gw.invalid/v1"}),
+        model_info=ModelInfo(id="deployment-gateway"),
+    )
+    poller.llm_router.aget_responses = AsyncMock(return_value=_terminal_response())
+
+    await poller.bill_from_deployment(response_id)
+
+    (billed,) = billed_logger.billed
+    assert billed.litellm_params.get("api_base") == "https://gw.invalid/v1"
+
+
+@pytest.mark.asyncio
 async def test_settling_from_the_deployment_leaves_a_running_response_for_the_poll():
     table: Final = _InMemoryManagedObjectTable(
         rows=(_StoredResponse(id="job-running", unified_object_id="resp_running", status="queued"),)

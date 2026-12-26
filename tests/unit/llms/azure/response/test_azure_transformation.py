@@ -269,6 +269,33 @@ def test_websocket_url_on_an_openai_v1_base_dials_v1_responses_once(api_base: st
     assert AzureOpenAIResponsesAPIConfig().get_websocket_url(api_base=api_base, litellm_params={}) == expected_url
 
 
+@pytest.mark.parametrize(
+    ("deployment_path", "query"),
+    [
+        ("/openai/deployments/gpt-6.1-sol", ""),
+        ("/openai/deployments/gpt-6.1-sol/", ""),
+        ("/openai/deployments/gpt-6.1-sol/chat/completions", "?api-version=2025-04-01-preview"),
+    ],
+)
+@pytest.mark.parametrize("api_version", [None, "2025-04-01-preview", "preview"])
+def test_a_deployment_scoped_base_reaches_the_resource_responses_routes(
+    deployment_path: str, query: str, api_version: str | None
+) -> None:
+    config: Final = AzureOpenAIResponsesAPIConfig()
+    resource: Final = "https://x.openai.azure.com"
+    scoped: Final = f"{resource}{deployment_path}{query}"
+    params: Final[dict[str, object]] = {} if api_version is None else {"api_version": api_version}
+
+    assert config.get_complete_url(api_base=scoped, litellm_params=params) == config.get_complete_url(
+        api_base=f"{resource}{query}", litellm_params=params
+    )
+    assert config.get_websocket_url(api_base=scoped, litellm_params=params) == config.get_websocket_url(
+        api_base=resource, litellm_params=params
+    )
+    assert config.compact_url(scoped) == config.compact_url(f"{resource}{query}")
+    assert "/deployments/" not in config.get_complete_url(api_base=scoped, litellm_params=params)
+
+
 @pytest.mark.serial
 @pytest.mark.parametrize(
     ("api_base", "api_version", "expected_url"),
@@ -1199,6 +1226,30 @@ def test_dated_ga_api_version_sends_responses_to_the_unset_api_version_url(
     assert text == "Done."
     assert route.call_count == 1
     assert route.calls[0].request.url == _unset_api_version_responses_url()
+
+
+@pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+@pytest.mark.parametrize(
+    ("base", "sent_model"),
+    [
+        (f"{_AZURE_RESOURCE}/openai/deployments/prod-sol", "prod-sol"),
+        (f"{_AZURE_RESOURCE}/openai/deployments/prod-sol/chat/completions", "prod-sol"),
+        (_AZURE_RESOURCE, "gpt-6.1-sol"),
+    ],
+)
+@pytest.mark.parametrize("operation", ["create", "compact"])
+def test_a_responses_call_names_the_deployment_its_base_names(
+    respx_mock: respx.MockRouter, host_key: str, base: str, sent_model: str, operation: str
+) -> None:
+    route: Final = respx_mock.post(host="example-resource.openai.azure.com").mock(
+        return_value=httpx.Response(200, json=_COMPLETED_RESPONSE)
+    )
+    call: Final = litellm.responses if operation == "create" else litellm.compact_responses
+    call(model="azure/gpt-6.1-sol", input="hi", api_key="azure-test-key", **{host_key: base})
+
+    sent: Final = route.calls[0].request
+    assert "/deployments/" not in sent.url.path
+    assert json.loads(sent.content)["model"] == sent_model
 
 
 _COMPLETED_RESPONSE_SSE: Final = "".join(

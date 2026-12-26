@@ -7680,24 +7680,24 @@ class TestWebSocketChunkTypes:
 
 class TestResponsesWebSocketCredentials:
     @staticmethod
-    async def _upstream_handshake_headers(**call_kwargs: object) -> Mapping[str, str]:
+    async def _upstream_handshake(**call_kwargs: object) -> tuple[str, Mapping[str, str]]:
         from asyncio import Future, get_running_loop
         from types import TracebackType
         from unittest.mock import AsyncMock, patch
 
         from litellm.responses import main as responses_main
 
-        captured_headers: Final[Future[Mapping[str, str]]] = get_running_loop().create_future()
+        captured_handshake: Final[Future[tuple[str, Mapping[str, str]]]] = get_running_loop().create_future()
 
         class FakeConnect:
             def __init__(
                 self,
-                _url: str,
+                url: str,
                 *,
                 additional_headers: Mapping[str, str],
                 **_kwargs: object,
             ) -> None:
-                captured_headers.set_result(dict(additional_headers))
+                captured_handshake.set_result((url, dict(additional_headers)))
 
             async def __aenter__(self) -> None:
                 raise RuntimeError("stop at upstream handshake")
@@ -7719,8 +7719,189 @@ class TestResponsesWebSocketCredentials:
                 **call_kwargs,
             )
 
-        assert captured_headers.done(), "the request never reached the native upstream websocket"
-        return captured_headers.result()
+        assert captured_handshake.done(), "the request never reached the native upstream websocket"
+        return captured_handshake.result()
+
+    @classmethod
+    async def _upstream_handshake_headers(cls, **call_kwargs: object) -> Mapping[str, str]:
+        _, headers = await cls._upstream_handshake(**call_kwargs)
+        return headers
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+    async def test_an_azure_base_naming_a_deployment_sends_websocket_turns_to_that_deployment(
+        self, monkeypatch: pytest.MonkeyPatch, host_key: str
+    ) -> None:
+        from types import TracebackType
+        from unittest.mock import AsyncMock, patch
+
+        from litellm.responses import main as responses_main
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        sent_frames: Final[list[str]] = []  # mutable-ok: records what the fake backend receives
+
+        class FakeBackend:
+            async def send(self, frame: str) -> None:
+                sent_frames.append(frame)
+
+            def __aiter__(self) -> "FakeBackend":
+                return self
+
+            async def __anext__(self) -> str:
+                raise StopAsyncIteration
+
+            async def recv(self) -> str:
+                raise StopAsyncIteration
+
+            async def close(self) -> None:
+                return None
+
+        class FakeConnect:
+            def __init__(self, _url: str, **_kwargs: object) -> None:
+                return None
+
+            async def __aenter__(self) -> FakeBackend:
+                return FakeBackend()
+
+            async def __aexit__(
+                self,
+                _exc_type: type[BaseException] | None,
+                _exc: BaseException | None,
+                _tb: TracebackType | None,
+            ) -> None:
+                return None
+
+        websocket: Final = MagicMock()
+        websocket.close = AsyncMock()
+        websocket.send_text = AsyncMock()
+        websocket.receive_text = AsyncMock(side_effect=RuntimeError("client closed"))
+        with patch("websockets.connect", FakeConnect):
+            await responses_main._aresponses_websocket.__wrapped__(
+                websocket=websocket,
+                litellm_logging_obj=MagicMock(),
+                model="azure/gpt-6.1-sol",
+                api_key="azure-key",
+                first_message=json.dumps({"type": "response.create", "model": "gpt-6.1-sol", "input": "hi"}),
+                **{host_key: "https://res.openai.azure.com/openai/deployments/prod-sol"},
+            )
+
+        assert [json.loads(frame)["model"] for frame in sent_frames] == ["prod-sol"]
+
+    @pytest.mark.asyncio
+    async def test_a_websocket_turn_on_an_azure_base_naming_a_deployment_bills_that_deployment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+        import time
+        from types import TracebackType
+        from unittest.mock import AsyncMock, patch
+
+        import websockets
+
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses import main as responses_main
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        usage: Final = {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500}
+        turn_done: Final = asyncio.Event()
+        costs: Final[list[float | None]] = []  # mutable-ok: records each logged turn's cost
+
+        class FakeBackend:
+            def __init__(self) -> None:
+                self.events: list[str] = [  # mutable-ok: the fake hands out its frames in order
+                    json.dumps({"type": "response.created", "response": {"id": "resp_1", "model": "gpt-4o"}}),
+                    json.dumps(
+                        {"type": "response.completed", "response": {"id": "resp_1", "model": "gpt-4o", "usage": usage}}
+                    ),
+                ]
+
+            async def send(self, frame: str) -> None:
+                return None
+
+            async def recv(self, decode: bool = True) -> str:
+                if self.events:
+                    return self.events.pop(0)
+                turn_done.set()
+                raise websockets.exceptions.ConnectionClosedOK(None, None)
+
+            async def close(self) -> None:
+                return None
+
+        class FakeConnect:
+            def __init__(self, _url: str, **_kwargs: object) -> None:
+                return None
+
+            async def __aenter__(self) -> FakeBackend:
+                return FakeBackend()
+
+            async def __aexit__(
+                self,
+                _exc_type: type[BaseException] | None,
+                _exc: BaseException | None,
+                _tb: TracebackType | None,
+            ) -> None:
+                return None
+
+        async def client_waits_for_the_turn() -> str:
+            await turn_done.wait()
+            raise RuntimeError("client closed")
+
+        dispatch_success: Final = Logging.dispatch_success_handlers
+
+        async def record_the_turn_cost(logging_obj: Logging, result: object = None, **kwargs: object) -> None:
+            await dispatch_success(logging_obj, result, **kwargs)
+            costs.append(logging_obj._response_cost_calculator(result=logging_obj.normalize_logging_result(result)))
+
+        monkeypatch.setattr(Logging, "dispatch_success_handlers", record_the_turn_cost)
+        websocket: Final = MagicMock()
+        websocket.close = AsyncMock()
+        websocket.send_text = AsyncMock()
+        websocket.receive_text = client_waits_for_the_turn
+        with patch("websockets.connect", FakeConnect):
+            await responses_main._aresponses_websocket.__wrapped__(
+                websocket=websocket,
+                litellm_logging_obj=Logging(
+                    model="azure/gpt-4o-mini",
+                    messages=[],
+                    stream=True,
+                    call_type="_aresponses_websocket",
+                    start_time=time.time(),
+                    litellm_call_id="ws-billing",
+                    function_id="ws-billing",
+                ),
+                model="azure/gpt-4o-mini",
+                api_key="azure-key",
+                api_base="https://res.openai.azure.com/openai/deployments/gpt-4o",
+                first_message=json.dumps({"type": "response.create", "input": "hi"}),
+            )
+        for _ in range(50):
+            if costs:
+                break
+            await asyncio.sleep(0.05)
+
+        served: Final = litellm.model_cost["azure/gpt-4o"]
+        assert costs == [
+            pytest.approx(
+                usage["input_tokens"] * served["input_cost_per_token"]
+                + usage["output_tokens"] * served["output_cost_per_token"]
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_deployment_set_with_base_url_only_opens_its_websocket_on_that_host(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+            monkeypatch.delenv(name, raising=False)
+
+        url, headers = await self._upstream_handshake(
+            model="openai/gpt-6-astra", api_key="gateway-key", base_url="https://gateway.invalid/v1"
+        )
+
+        assert (httpx.URL(url).host, httpx.URL(url).path) == ("gateway.invalid", "/v1/responses")
+        assert headers["Authorization"] == "Bearer gateway-key"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

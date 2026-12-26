@@ -3456,6 +3456,25 @@ async def test_messages_drops_a_refused_reasoning_mode_and_keeps_the_effort_unde
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+async def test_messages_leaves_the_reasoning_mode_to_a_gateway_under_drop_params_whichever_key_names_it(
+    host_key: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    gateway: Final = "https://gateway.invalid/v1"
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        upstream_url=f"{gateway}/responses",
+        drop_params=True,
+        reasoning_effort=REFUSED_REASONING,
+        **{host_key: gateway},
+    )
+
+    assert body["reasoning"] == REFUSED_REASONING
+
+
+@pytest.mark.asyncio
 async def test_messages_leaves_a_refused_reasoning_mode_to_openai_without_drop_params(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):

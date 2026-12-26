@@ -16,6 +16,7 @@ from typing_extensions import assert_never
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params, str_param
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import with_base_url_as_api_base
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     ReasoningSource,
     extra_body_sets_reasoning,
@@ -89,7 +90,9 @@ class _CountCredential:
 
 
 def _count_credential(deployment: Mapping[str, object] | None, model_label: str) -> _CountCredential | OpenAIError:
-    litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    litellm_params: Final = with_base_url_as_api_base(
+        as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    )
     api_base: Final = litellm_params.get("api_base")
     api_key: Final = litellm_params.get("api_key")
     credentials: Final = get_openai_credentials(
@@ -113,7 +116,9 @@ def _count_credential(deployment: Mapping[str, object] | None, model_label: str)
 
 
 def _generation_kwargs(deployment: Mapping[str, object] | None) -> Mapping[str, object]:
-    litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    litellm_params: Final = with_base_url_as_api_base(
+        as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    )
     return {
         **litellm_params,
         "custom_llm_provider": LlmProviders.OPENAI.value,
