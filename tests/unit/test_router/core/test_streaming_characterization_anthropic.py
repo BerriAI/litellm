@@ -18,6 +18,7 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.llms.anthropic.messages.native.streaming_iterator import closing_superseded_attempt
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.utils import ProxyLogging
@@ -1183,6 +1184,37 @@ async def test_no_frame_reaches_the_client_when_the_context_window_fallback_send
     with pytest.raises(litellm.InternalServerError, match="Overloaded"):
         await anext(aiter(stream))
     assert host.deployments_called() == ["a", "b"]
+
+
+async def test_a_context_window_fallback_that_sends_an_error_frame_before_content_is_closed_as_a_failed_attempt(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    closed_as_superseded: list[bool] = []
+
+    class FallbackStream:
+        def __init__(self) -> None:
+            self._frames: Final = iter((RETRY_MESSAGE_START, error_frame()))
+
+        def __aiter__(self) -> "FallbackStream":
+            return self
+
+        async def __anext__(self) -> bytes:
+            for frame in self._frames:
+                return frame
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            closed_as_superseded.append(closing_superseded_attempt())
+
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", lambda **_request: FallbackStream())  # kwargs-ok: the host passes the request kwargs
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream = await open_stream(core)
+    with pytest.raises(litellm.InternalServerError, match="Overloaded"):
+        await anext(aiter(stream))
+    assert closed_as_superseded[:1] == [True], (
+        f"the fallback's end-of-stream logging records a success unless it is closed as superseded: {closed_as_superseded}"
+    )
 
 
 async def test_the_provider_error_behind_a_bridged_error_frame_surfaces_when_the_context_window_fallback_fails(
