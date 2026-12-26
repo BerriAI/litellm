@@ -3880,3 +3880,37 @@ def test_azure_hosts_username_and_password_win_over_the_hosts_own_api_key(
     sent: Final = route.calls.last.request.headers
     assert sent["authorization"] == "Bearer host-token"
     assert "api-key" not in sent
+
+
+@pytest.mark.parametrize(("call", "route_path", "upstream_body"), _DEPLOYMENT_CALLS.values(), ids=_DEPLOYMENT_CALLS.keys())
+def test_azure_call_api_key_wins_over_the_deployments_username_and_password(
+    no_host_azure_credentials,
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[str, str, Mapping[str, object]], object],
+    route_path: str,
+    upstream_body: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(
+        "litellm.llms.azure.common_utils.get_azure_ad_token_from_username_password",
+        lambda **kwargs: lambda: f"token-for-{kwargs['azure_username']}",
+    )
+    host: Final = f"{uuid.uuid4().hex}.openai.azure.com"
+    route: Final = respx_mock.post(host=host, path=route_path).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    call(
+        f"https://{host}",
+        "2025-04-01-preview",
+        {
+            "api_key": "caller-key",
+            "azure_username": "deployment-user",
+            "azure_password": "deployment-password",
+            "client_id": "deployment-app",
+        },
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert sent["api-key"] == "caller-key"
+    assert sent.get("authorization") != "Bearer token-for-deployment-user"

@@ -817,12 +817,6 @@ def _with_call_options(
     return client.with_options(timeout=timeout, max_retries=max_retries)
 
 
-class _AzureUsernamePassword(NamedTuple):
-    username: str | None
-    password: str | None
-    set_by_deployment: bool
-
-
 class BaseAzureLLM(BaseOpenAILLM):
     @staticmethod
     def _try_get_default_azure_credential_provider(
@@ -1013,10 +1007,8 @@ class BaseAzureLLM(BaseOpenAILLM):
         tenant_id: Final = self._resolve_env_var(litellm_params, "tenant_id", "AZURE_TENANT_ID")
         client_id: Final = self._resolve_env_var(litellm_params, "client_id", "AZURE_CLIENT_ID")
         client_secret: Final = self._resolve_env_var(litellm_params, "client_secret", "AZURE_CLIENT_SECRET")
-        username_password: Final = self._resolve_username_password(litellm_params)
-        mints_username_password_token: Final = not has_static_azure_ad_token and (
-            username_password.set_by_deployment or not _is_call_azure_api_key(api_key)
-        )
+        azure_username: Final = self._resolve_env_var(litellm_params, "azure_username", "AZURE_USERNAME")
+        azure_password: Final = self._resolve_env_var(litellm_params, "azure_password", "AZURE_PASSWORD")
         scope = self._resolve_env_var(litellm_params, "azure_scope", "AZURE_SCOPE")
         if scope is None:
             scope = "https://cognitiveservices.azure.com/.default"
@@ -1032,16 +1024,17 @@ class BaseAzureLLM(BaseOpenAILLM):
                 scope=scope,
             )
         if (
-            mints_username_password_token
+            not has_static_azure_ad_token
             and azure_ad_token_provider is None
-            and username_password.username
-            and username_password.password
+            and azure_username
+            and azure_password
             and client_id
+            and not _is_call_azure_api_key(api_key)
         ):
             verbose_logger.debug("Using Azure Username and Password for Azure Auth")
             azure_ad_token_provider = get_azure_ad_token_from_username_password(
-                azure_username=username_password.username,
-                azure_password=username_password.password,
+                azure_username=azure_username,
+                azure_password=azure_password,
                 client_id=client_id,
                 scope=scope,
             )
@@ -1351,13 +1344,6 @@ class BaseAzureLLM(BaseOpenAILLM):
         if param_value is not None:
             return param_value
         return os.getenv(env_var_key)
-
-    def _resolve_username_password(self, litellm_params: Mapping[str, str | None]) -> _AzureUsernamePassword:
-        return _AzureUsernamePassword(
-            username=self._resolve_env_var(litellm_params, "azure_username", "AZURE_USERNAME"),
-            password=self._resolve_env_var(litellm_params, "azure_password", "AZURE_PASSWORD"),
-            set_by_deployment=bool(litellm_params.get("azure_username") and litellm_params.get("azure_password")),
-        )
 
 
 class AzureCredentials(NamedTuple):
