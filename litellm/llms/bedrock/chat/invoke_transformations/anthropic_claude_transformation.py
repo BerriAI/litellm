@@ -44,6 +44,7 @@ from litellm.llms.bedrock.common_utils import (
     normalize_custom_field_on_tools,
     normalize_tool_input_schema_types_for_bedrock_invoke,
     strip_bedrock_routing_prefix,
+    strip_unsupported_bedrock_invoke_cache_control,
     strip_unsupported_bedrock_invoke_output_config_keys,
     tools_without_eager_input_streaming,
 )
@@ -263,6 +264,8 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         )
 
         self._convert_document_url_sources_to_base64(_anthropic_request)
+        # Invoke only: Mantle builds on the same base but is Bedrock's Messages API
+        strip_unsupported_bedrock_invoke_cache_control(_anthropic_request, model=model)  # pyright: ignore[reportUnknownArgumentType]  # built by the base signature's bare dict transform
         beta_list: Final = self._compute_bedrock_invoke_beta_headers(
             model=model,
             messages=messages,
