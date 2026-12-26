@@ -347,7 +347,7 @@ _PARAM_HELP: Final = (
     "A number, true/false, or JSON list or object is sent as that type unless the parameter takes text. "
     "A JSON list or object still goes out parsed for a chat parameter that also takes one, like tool_choice. "
     "Digits with a leading zero, like 0042, stay text, "
-    """and so does any value in JSON quotes, like -p guardrailVersion='"1"'"""
+    """and so does any value in double quotes, which are removed, like -p guardrailVersion='"1"'"""
 )
 _ADD_PARAM_HELP: Final = f"-p model=<provider>/<model>, the upstream model, is required. {_PARAM_HELP}"
 
@@ -357,15 +357,7 @@ FiniteJsonValue = TypeAliasType(
     "list[FiniteJsonValue] | dict[str, FiniteJsonValue] | str | bool | int | Annotated[float, AllowInfNan(False)] | None",
 )
 _JSON: Final = TypeAdapter[JsonValue](FiniteJsonValue)
-_TEXT: Final = TypeAdapter[str](str)
 _SECRETS: Final = SensitiveDataMasker()
-
-
-def _quoted_text(value: str) -> str:
-    try:
-        return _TEXT.validate_json(value)
-    except ValidationError:
-        return value[1:-1]
 
 
 def _json_container(value: str) -> JsonValue | None:
@@ -407,7 +399,7 @@ def _undeclared_value(value: str) -> JsonValue:
 def _typed_param_value(name: str, value: str) -> JsonValue:
     """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
     if len(value) > 1 and value.startswith('"') and value.endswith('"'):
-        return _quoted_text(value)
+        return value[1:-1]
     if value.strip() == "null":
         raise click.UsageError(
             f"--param {name}=null sends nothing the proxy stores, so leave it out, "
@@ -422,7 +414,7 @@ def _typed_param_value(name: str, value: str) -> JsonValue:
         return value if _admits_text(declared.annotation) else _container_or_text(value)
     chat_params: Final = _chat_params()
     if name not in chat_params:
-        return value if _SECRETS.is_sensitive_key(name) and _json_container(value) is None else _undeclared_value(value)
+        return value if _SECRETS.is_sensitive_key(name) else _undeclared_value(value)
     annotation: Final = chat_params[name]
     kind: Final = _scalar_type(annotation)
     if kind is None:

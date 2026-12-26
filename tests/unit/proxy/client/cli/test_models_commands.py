@@ -714,7 +714,7 @@ def test_models_add_sends_a_quoted_null_as_text(mock_client, cli_runner):
     assert mock_client.return_value.models.new.call_args.kwargs["model_params"]["custom_meta"] == "null"
 
 
-def test_models_add_keeps_a_secret_named_param_as_text_so_the_proxy_encrypts_it(mock_client, cli_runner):
+def test_models_add_keeps_a_secret_named_param_as_text_so_the_proxy_encrypts_and_masks_it(mock_client, cli_runner):
     mock_client.return_value.models.new.return_value = {}
 
     result = cli_runner.invoke(
@@ -741,19 +741,18 @@ def test_models_add_keeps_a_secret_named_param_as_text_so_the_proxy_encrypts_it(
     assert {name: value for name, value in sent.items() if name != "model"} == {
         "token": "123456",
         "client_secret": "true",
-        "watsonx_credentials": {"url": "https://watsonx.example"},
+        "watsonx_credentials": '{"url": "https://watsonx.example"}',
         "seconds": 8,
     }
 
 
-def test_models_add_decodes_a_json_quoted_value(mock_client, cli_runner):
+def test_models_add_keeps_a_double_quoted_value_as_typed_without_its_quotes(mock_client, cli_runner):
     mock_client.return_value.models.new.return_value = {}
 
     result = cli_runner.invoke(
         cli,
-        ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", 'note="a\\nb"', "-p", 'odd="a"b"'],
+        ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", 'path="C:\\temp\\new"'],
     )
 
     assert result.exit_code == 0, result.output
-    sent = mock_client.return_value.models.new.call_args.kwargs["model_params"]
-    assert (sent["note"], sent["odd"]) == ("a\nb", 'a"b')
+    assert mock_client.return_value.models.new.call_args.kwargs["model_params"]["path"] == "C:\\temp\\new"
