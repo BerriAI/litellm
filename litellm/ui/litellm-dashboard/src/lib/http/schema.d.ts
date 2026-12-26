@@ -91600,6 +91600,10 @@ export interface operations {
                 sort_order?: string;
                 /** @description Filter users by organization membership. Comma-separated list of org IDs. */
                 organization_ids?: string | null;
+                /** @description Compare max_budget with budget_value: above (gt), below (lt) or equal (eq). */
+                budget_op?: ("gt" | "lt" | "eq") | null;
+                /** @description Budget amount in USD. Unlimited budgets are excluded. */
+                budget_value?: number | null;
             };
             header?: never;
             path?: never;

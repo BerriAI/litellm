@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
+from typing import Annotated, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -2775,6 +2775,14 @@ async def get_users(
         default=None,
         description="Filter users by organization membership. Comma-separated list of org IDs.",
     ),
+    budget_op: Annotated[
+        Literal["gt", "lt", "eq"] | None,
+        fastapi.Query(description="Compare max_budget with budget_value: above (gt), below (lt) or equal (eq)."),
+    ] = None,
+    budget_value: Annotated[
+        float | None,
+        fastapi.Query(ge=0, allow_inf_nan=False, description="Budget amount in USD. Unlimited budgets are excluded."),
+    ] = None,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
@@ -2832,6 +2840,11 @@ async def get_users(
 
     # Build where conditions based on provided parameters
     where_conditions: dict[str, object] = {}
+
+    if (budget_op is None) != (budget_value is None):
+        raise HTTPException(status_code=400, detail="budget_op and budget_value must be provided together")
+    if budget_op is not None and budget_value is not None:
+        where_conditions["max_budget"] = {"equals" if budget_op == "eq" else budget_op: budget_value}
 
     if role:
         where_conditions["user_role"] = role
@@ -2900,6 +2913,8 @@ async def get_users(
             sso_user_ids=sso_user_ids,
             organization_ids=organization_ids,
             search=search,
+            budget_op=budget_op,
+            budget_value=budget_value,
         )
         if computed_sort
         else ()
