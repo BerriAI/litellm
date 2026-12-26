@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
+from pydantic import JsonValue
 
 import litellm
 import litellm.types.utils
@@ -29,6 +30,195 @@ from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import (
 )
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import AllMessageValues
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_input", "submitted", "sanitized", "expected"),
+    (
+        ("Hello Alice", "Hello Alice", "Hello [NAME]", "Hello [NAME]"),
+        (
+            [
+                {"role": "user", "content": "Hello Alice", "type": "message"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Hello Alice"},
+                        {"type": "input_image", "image_url": "https://example.test/image.png"},
+                        {"type": "input_text", "text": "Goodbye Bob"},
+                    ],
+                },
+            ],
+            "Hello Alice\nHello Alice\nGoodbye Bob",
+            "Hello [NAME]\nHello [NAME]\nGoodbye [NAME]",
+            [
+                {"role": "user", "content": "Hello [NAME]", "type": "message"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Hello [NAME]"},
+                        {"type": "input_image", "image_url": "https://example.test/image.png"},
+                        {"type": "input_text", "text": "Goodbye [NAME]"},
+                    ],
+                },
+            ],
+        ),
+    ),
+    ids=("string", "items_and_text_parts"),
+)
+async def test_model_armor_masks_responses_input_without_changing_its_shape(
+    request_input: JsonValue, submitted: str, sanitized: str, expected: JsonValue
+) -> None:
+    def sanitize(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(":sanitizeUserPrompt")
+        assert json.loads(request.content) == {"userPromptData": {"text": submitted}}
+        return httpx.Response(
+            200,
+            json={
+                "sanitizationResult": {
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {"matchState": "MATCH_FOUND", "data": {"text": sanitized}}
+                            }
+                        }
+                    }
+                }
+            },
+        )
+
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        mask_request_content=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(sanitize)),
+        access_token_provider=_async_token_provider,
+    )
+    data: Final = {"input": request_input, "model": "test-model"}
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="aresponses"
+    )
+    assert data["input"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_input_text", (False, True), ids=("image_only", "preferred_input"))
+@pytest.mark.parametrize("blocked", (False, True), ids=("mask", "block"))
+async def test_model_armor_responses_mixed_body_text_selection(has_input_text: bool, blocked: bool) -> None:
+    image_input: Final = [
+        {"role": "user", "content": [{"type": "input_image", "image_url": "https://example.test/image.png"}]}
+    ]
+    messages: Final = [
+        {"role": "user", "content": "An earlier turn"},
+        {"role": "assistant", "content": "An earlier reply"},
+        {"role": "user", "content": "Hello Alice"},
+    ]
+    request_input: Final = "Hello Bob" if has_input_text else image_input
+    submitted: Final = "Hello Bob" if has_input_text else "Hello Alice"
+    sanitized: Final = "Hello [NAME]"
+    scans: Final[list[JsonValue]] = []
+
+    def sanitize(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(":sanitizeUserPrompt")
+        scans.append(json.loads(request.content))
+        filter_result: Final = (
+            {"raiFilterResult": {"matchState": "MATCH_FOUND"}}
+            if blocked
+            else {"sdpFilterResult": {"deidentifyResult": {"matchState": "MATCH_FOUND", "data": {"text": sanitized}}}}
+        )
+        return httpx.Response(200, json={"sanitizationResult": {"filterResults": {"result": filter_result}}})
+
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        mask_request_content=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(sanitize)),
+        access_token_provider=_async_token_provider,
+    )
+    data: Final = {"input": request_input, "messages": messages, "model": "test-model"}
+    auth: Final = UserAPIKeyAuth()
+    cache: Final = DualCache()
+    if blocked:
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses")
+        assert exc_info.value.status_code == 400
+    else:
+        await guardrail.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses")
+        assert data["input"] == (sanitized if has_input_text else image_input)
+        assert data["messages"] == (
+            messages if has_input_text else [*messages[:-1], {"role": "user", "content": sanitized}]
+        )
+
+    assert scans == [{"userPromptData": {"text": submitted}}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_kind", "blocked"),
+    (("image", False), ("image", True), ("file", False), ("unsupported_file", False), ("text", False)),
+)
+async def test_model_armor_responses_mixed_body_file_selection(input_kind: str, blocked: bool) -> None:
+    legacy_bytes: Final = base64.b64encode(b"Legacy document").decode()
+    responses_bytes: Final = base64.b64encode(b"Responses document").decode()
+    inputs: Final[dict[str, JsonValue]] = {
+        "image": [{"content": [{"type": "input_image", "image_url": "https://example.test/image.png"}]}],
+        "file": [{"type": "input_file", "file_data": f"data:text/plain;base64,{responses_bytes}"}],
+        "unsupported_file": [{"type": "input_file", "file_data": f"data:image/png;base64,{responses_bytes}"}],
+        "text": "Summarize the response",
+    }
+    fallback_text: Final = "Summarize the document"
+    messages: Final = [
+        {"role": "user", "content": [{"type": "file", "file": {"file_data": f"data:text/plain;base64,{legacy_bytes}"}}]},
+        {"role": "assistant", "content": "Ready"},
+        {"role": "user", "content": fallback_text},
+    ]
+    scans: Final[list[JsonValue]] = []
+
+    def sanitize(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(":sanitizeUserPrompt")
+        payload: Final = json.loads(request.content)
+        scans.append(payload)
+        result: Final = (
+            {"raiFilterResult": {"matchState": "MATCH_FOUND"}} if blocked and "byteItem" in payload["userPromptData"] else {}
+        )
+        return httpx.Response(200, json={"sanitizationResult": {"filterResults": {"result": result}}})
+
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(sanitize)),
+        access_token_provider=_async_token_provider,
+    )
+    data: Final = {"input": inputs[input_kind], "messages": messages, "model": "test-model"}
+    if blocked:
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "aresponses")
+        assert exc_info.value.status_code == 400
+    else:
+        await guardrail.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "aresponses")
+
+    legacy_scan: Final = {"userPromptData": {"byteItem": {"byteDataType": "TXT", "byteData": legacy_bytes}}}
+    responses_scan: Final = {"userPromptData": {"byteItem": {"byteDataType": "TXT", "byteData": responses_bytes}}}
+    fallback_scan: Final = {"userPromptData": {"text": fallback_text}}
+    expected: Final = {
+        "image": [legacy_scan] if blocked else [legacy_scan, fallback_scan],
+        "file": [responses_scan, fallback_scan],
+        "unsupported_file": [fallback_scan],
+        "text": [{"userPromptData": {"text": "Summarize the response"}}],
+    }
+    assert scans == expected[input_kind]
 
 
 @pytest.mark.asyncio
@@ -2458,6 +2648,68 @@ def _file_message(file_data_b64: str, mime: str = "application/pdf", filename: s
             }
         ],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", (False, True), ids=("clean", "flagged"))
+async def test_pre_call_scans_file_only_responses_input(blocked: bool) -> None:
+    guardrail: Final = _make_guardrail()
+    pdf_b64: Final = base64.b64encode(PDF_BYTES).decode()
+    request_input: Final = [
+        {"role": "user", "content": [{"type": "input_file", "file_data": pdf_b64, "filename": "doc.pdf"}]}
+    ]
+    data: Final = {"input": request_input, "metadata": {"guardrails": ["model-armor-test"]}}
+    auth: Final = UserAPIKeyAuth()
+    cache: Final = MagicMock(spec=DualCache)
+    with patch.object(guardrail.async_handler, "post", AsyncMock(return_value=_armor_response(blocked))) as post:
+        if blocked:
+            with pytest.raises(HTTPException) as exc_info:
+                await guardrail.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses")
+            assert exc_info.value.status_code == 400
+            assert "Content blocked by Model Armor" in str(exc_info.value.detail)
+        else:
+            result: Final = await guardrail.async_pre_call_hook(
+                user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses"
+            )
+            assert result == data
+            assert data["input"] == request_input
+
+    assert _byte_items_sent(post) == [{"byteDataType": "PDF", "byteData": pdf_b64}]
+    assert "model-armor-test" in data["metadata"]["applied_guardrails"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, reference", (("file_id", "file-abc123"), ("file_url", "https://example.test/doc.pdf")))
+@pytest.mark.parametrize(
+    "fail_on_error, skip_unscannable, blocked",
+    ((True, False, True), (False, False, False), (True, True, False)),
+    ids=("default", "fail-open", "skip-unscannable"),
+)
+async def test_pre_call_applies_chat_file_reference_policy_to_responses(
+    field: str, reference: str, fail_on_error: bool, skip_unscannable: bool, blocked: bool
+) -> None:
+    guardrail: Final = _make_guardrail(fail_on_error=fail_on_error, skip_unscannable_attachments=skip_unscannable)
+    data: Final = {
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_file", field: reference}]}
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+    auth: Final = UserAPIKeyAuth()
+    cache: Final = MagicMock(spec=DualCache)
+    with patch.object(guardrail.async_handler, "post", AsyncMock()) as post:
+        if blocked:
+            with pytest.raises(HTTPException) as exc_info:
+                await guardrail.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses")
+            assert exc_info.value.status_code == 400
+            assert "could not scan an attachment" in str(exc_info.value.detail)
+        else:
+            result: Final = await guardrail.async_pre_call_hook(
+                user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses"
+            )
+            assert result == data
+
+    post.assert_not_awaited()
 
 
 @pytest.mark.asyncio

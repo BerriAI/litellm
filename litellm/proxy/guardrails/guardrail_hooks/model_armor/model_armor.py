@@ -26,6 +26,8 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
@@ -50,7 +52,9 @@ from litellm.proxy.guardrails.anthropic_sse import (
 )
 from litellm.proxy.guardrails.guardrail_hooks.model_armor.file_scanning import (
     MODEL_ARMOR_MAX_FILE_SIZE_BYTES,
+    FileScanPlan,
     plan_file_scans,
+    plan_responses_file_scans,
 )
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
 from litellm.types.llms.openai import (
@@ -76,6 +80,76 @@ from litellm.types.utils import (
 GUARDRAIL_NAME: Final = "model_armor"
 _RESPONSE_JSON: Final = TypeAdapter(object)
 _FILTER_RESULT_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+def _responses_message_text_fields(item: object) -> Iterable[tuple[int | None, str]]:
+    message: Final = as_str_mapping(item)
+    if message is None or message.get("type") not in (None, "message"):
+        return
+    content: Final = message.get("content")
+    if isinstance(content, str) and content.strip():
+        yield None, content
+    yield from (
+        (index, text)
+        for index, block in enumerate(as_object_list(content) or ())
+        if (part := as_str_mapping(block)) is not None
+        and part.get("type") == "input_text"
+        and isinstance(text := part.get("text"), str)
+        and text.strip()
+    )
+
+
+def _replace_responses_message_text(
+    item: object, item_index: int, rewrites: Mapping[tuple[int, int | None], str]
+) -> object:
+    message: Final = as_str_mapping(item)
+    if message is None:
+        return item
+    content: Final = rewrites.get((item_index, None))
+    if content is not None:
+        return {**message, "content": content}
+    parts: Final = as_object_list(message.get("content"))
+    if parts is None:
+        return item
+    return {
+        **message,
+        "content": [
+            {**(as_str_mapping(part) or {}), "text": rewrites[key]}
+            if (key := (item_index, index)) in rewrites
+            else part
+            for index, part in enumerate(parts)
+        ],
+    }
+
+
+def _responses_text_targets(items: Sequence[object]) -> Iterable[tuple[int, int | None, str]]:
+    for index, item in enumerate(items):
+        yield from ((index, part_index, text) for part_index, text in _responses_message_text_fields(item))
+
+
+def _rewrite_responses_input(
+    original: object, targets: Sequence[tuple[int, int | None, str]], sanitized: str
+) -> str | Sequence[object] | None:
+    if isinstance(original, str):
+        return sanitized
+    items: Final = as_object_list(original)
+    if items is None:
+        return None
+    texts: Final = tuple(text for _, _, text in targets)
+    parts: Final = (sanitized,) if len(texts) == 1 else _split_redaction(texts, sanitized)
+    if parts is None:
+        return None
+    rewrites: Final = {(index, part_index): text for (index, part_index, _), text in zip(targets, parts)}
+    return [_replace_responses_message_text(item, index, rewrites) for index, item in enumerate(items)]
+
+
+def _split_redaction(texts: Sequence[str], sanitized: str) -> Sequence[str] | None:
+    lines: Final = sanitized.split("\n")
+    counts: Final = tuple(text.count("\n") + 1 for text in texts)
+    if len(lines) != sum(counts):
+        return None
+    return tuple("\n".join(lines[start : start + count]) for start, count in zip(accumulate(counts, initial=0), counts))
 
 
 def _first_difference(original: Iterable[str], redacted: Iterable[str], default: int) -> int:
@@ -91,12 +165,8 @@ def _changed_line_indexes(original: Sequence[str], redacted: Sequence[str]) -> r
 
 
 def _redaction_by_text(texts: Sequence[str], redaction: str) -> Mapping[str, str] | None:
-    lines: Final = redaction.split("\n")
-    counts: Final = tuple(text.count("\n") + 1 for text in texts)
-    if len(lines) != sum(counts):
-        return None
-    starts: Final = accumulate(counts, initial=0)
-    return {text: "\n".join(lines[start : start + count]) for text, start, count in zip(texts, starts, counts)}
+    parts: Final = _split_redaction(texts, redaction)
+    return dict(zip(texts, parts)) if parts is not None else None
 
 
 def _texts_changed_by(texts: Sequence[str], redacted: str) -> frozenset[str]:
@@ -675,7 +745,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             detail={"error": f"Model Armor could not scan an attachment and blocked the request: {reason}"},
         )
 
-    async def _scan_request_files(self, messages: Sequence[AllMessageValues], data: dict[str, object]) -> None:
+    async def _scan_request_files(
+        self,
+        messages: Sequence[AllMessageValues],
+        data: dict[str, object],
+        responses_plan: FileScanPlan | None = None,
+    ) -> None:
         """Submit inline document/file attachments to Model Armor and block on any findings.
 
         Each attachment is sent through the byte API and a MATCH_FOUND raises a 400 before the
@@ -693,7 +768,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             add_guardrail_to_applied_guardrails_header,
         )
 
-        plan: Final = plan_file_scans(messages)
+        plan: Final = responses_plan if responses_plan is not None else plan_file_scans(messages)
         attachments: Final = plan.attachments
         skip_unscannable: Final = bool(self.optional_params.get("skip_unscannable_attachments", False))
         if skip_unscannable and plan.unscannable_count > 0:
@@ -794,19 +869,32 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
-        messages: Final = data.get("messages")
-        if not messages:
-            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
-            return data
-
-        # Extract content from messages using helper from common_utils
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             get_last_user_message,
         )
 
-        await self._scan_request_files(messages=messages, data=data)
+        is_responses: Final = call_type == CallTypes.aresponses.value
+        responses_input: Final = _REQUEST_FIELDS.validate_python(data).get("input") if is_responses else None
+        responses_items: Final = as_object_list(responses_input) or ()
+        targets: Final = tuple(_responses_text_targets(responses_items))
+        messages: Final = data.get("messages")
+        if not is_responses and not messages:
+            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
+            return data
+        responses_text: Final = (
+            responses_input if isinstance(responses_input, str) else "\n".join(text for _, _, text in targets)
+        )
+        use_responses_text: Final = is_responses and bool(responses_text.strip())
+        use_messages: Final = not use_responses_text and (not is_responses or isinstance(messages, list))
+        responses_plan: Final = plan_responses_file_scans(responses_items) if is_responses else None
+        await self._scan_request_files(
+            messages=messages if use_messages and responses_plan is None and messages else (),
+            data=data,
+            responses_plan=responses_plan,
+        )
 
-        content: Final = get_last_user_message(messages)
+        messages_text: Final = get_last_user_message(messages) if use_messages and messages else None
+        content: Final = responses_text if use_responses_text else messages_text
         if not content:
             return data
 
@@ -823,7 +911,23 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             #   race-conditions between concurrent requests which share the same guardrail instance.
             #   This ensures each request logs its own Model Armor response instead of a potentially stale value
             #   overwritten by another coroutine.
-            blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
+            sanitized_content: Final = (
+                self._get_sanitized_content(armor_response) if self.mask_request_content else None
+            )
+            replacement: Final = sanitized_content if sanitized_content != content else None
+            rewritten_input: Final = (
+                _rewrite_responses_input(responses_input, targets, replacement)
+                if use_responses_text and replacement
+                else None
+            )
+            blocked: Final = self._should_block_content(
+                armor_response, allow_sanitization=self.mask_request_content
+            ) or (
+                use_responses_text
+                and self.mask_request_content
+                and self._has_deidentify_match(armor_response)
+                and rewritten_input is None
+            )
             if isinstance(data, dict):
                 _, metadata = get_or_create_metadata_bucket(data)  # ensures metadata exists and is unique per request
                 # Accumulate so a prior file scan on the same request is not overwritten by this text scan.
@@ -850,16 +954,15 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
 
-            # If mask_request_content is enabled, update messages with sanitized content
-            if self.mask_request_content:
-                sanitized_content: Final = self._get_sanitized_content(armor_response)
-                if sanitized_content and sanitized_content != content:
-                    # Use the helper to set the last user message with sanitized content
-                    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-                        set_last_user_message,
-                    )
+            if rewritten_input is not None:
+                data["input"] = rewritten_input  # rebind-ok: pre-call hooks update the request before dispatch
+            if use_messages and messages and replacement:
+                # Use the helper to set the last user message with sanitized content
+                from litellm.litellm_core_utils.prompt_templates.common_utils import (
+                    set_last_user_message,
+                )
 
-                    data["messages"] = set_last_user_message(messages, sanitized_content)
+                data["messages"] = set_last_user_message(messages, replacement)
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)
