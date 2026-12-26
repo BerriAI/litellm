@@ -167,6 +167,12 @@ describe("MCPServerEdit for a role", () => {
       sends: ["fetch"],
     },
     {
+      name: "keeps a tool it did not touch spelled the way it was saved",
+      saved: ["srv_alias-search"],
+      act: () => toggle("fetch"),
+      sends: ["srv_alias-search", "fetch"],
+    },
+    {
       name: "keeps a tool switched off and then on again",
       act: async () => {
         await toggle("search");

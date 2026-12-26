@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Wrench, CircleCheck, Search, Pencil } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -13,7 +13,7 @@ import { cn } from "@/lib/cva.config";
 import McpCrudPermissionPanel from "@/components/mcp_tools/McpCrudPermissionPanel";
 import { TOOL_DISPLAY_NAME_PATTERN } from "./utils";
 import { useCanEdit } from "./LockableSection";
-import { bareSavedToolNames } from "./savedToolNames";
+import { bareSavedToolNames, savedSpellingsOf } from "./savedToolNames";
 
 interface KeyTool {
   name: string;
@@ -184,7 +184,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   formValues,
   allowedTools: savedAllowedTools,
   existingAllowedTools,
-  onAllowedToolsChange,
+  onAllowedToolsChange: saveAllowedTools,
   toolNameToDisplayName,
   toolNameToDescription,
   onToolNameToDisplayNameChange,
@@ -219,16 +219,22 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   const isLoadingTools = externalIsLoading ?? false;
   const toolsError = externalError ?? null;
   const canFetchTools = externalCanFetch ?? false;
+  const listedNames = useMemo(() => (externalTools ?? []).map((tool: ToolEntry) => tool.name), [externalTools]);
   const allowedTools = useMemo(
     () =>
       keepsUnlisted
-        ? bareSavedToolNames(
-            savedAllowedTools,
-            (externalTools ?? []).map((tool: ToolEntry) => tool.name),
-            serverPrefixes ?? NO_PREFIXES,
-          )
+        ? bareSavedToolNames(savedAllowedTools, listedNames, serverPrefixes ?? NO_PREFIXES)
         : savedAllowedTools,
-    [keepsUnlisted, savedAllowedTools, serverPrefixes, externalTools],
+    [keepsUnlisted, savedAllowedTools, serverPrefixes, listedNames],
+  );
+  const onAllowedToolsChange = useCallback(
+    (selected: string[]) =>
+      saveAllowedTools(
+        keepsUnlisted
+          ? savedSpellingsOf(selected, savedAllowedTools, listedNames, serverPrefixes ?? NO_PREFIXES)
+          : selected,
+      ),
+    [keepsUnlisted, saveAllowedTools, savedAllowedTools, serverPrefixes, listedNames],
   );
 
   // Fuzzy-match curated key tool names against actual loaded tool names
