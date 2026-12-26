@@ -40,8 +40,10 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     patch,
     pytest,
 )
+import asyncio
 from typing import Final, Literal
 
+import httpx
 from typing_extensions import ReadOnly, TypedDict
 
 from openai.types.responses import ResponseFunctionWebSearch
@@ -980,6 +982,151 @@ class TestCiscoAIDefenseRedactionEdgeCases:
             f"{response_shape} output arguments still contain the original "
             f"unsafe payload after redact: {args!r}"
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("typed", (False, True), ids=("dict-item", "typed-item"))
+    @pytest.mark.parametrize(
+        ("message", "tool_input", "redacted_message", "redacted_input", "message_action"),
+        (
+            ("ssn 123-45-6789.", "ls -la\n", "ssn [REDACTED].", "ls -la\n", "redact"),
+            ("Running it.", "echo 123-45-6789", "Running it.", "echo [REDACTED]", "allow"),
+            ("ssn 123-45-6789.", "echo 123-45-6789", "ssn [REDACTED].", "echo [REDACTED]", "redact"),
+            ("Running it.", "ls -la\n", "Running it.", "ls -la\n", "allow"),
+        ),
+        ids=("message", "input", "both", "neither"),
+    )
+    async def test_redact_keeps_message_text_and_custom_tool_input_apart(
+        self, typed: bool, message: str, tool_input: str, redacted_message: str, redacted_input: str, message_action: str
+    ) -> None:
+        from litellm.types.llms.openai import ResponsesAPIResponse
+        from litellm.types.responses.main import CustomToolCallOutputItem
+
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
+        call: Final = {
+            "type": "custom_tool_call",
+            "id": "ctc_1",
+            "call_id": "call_1",
+            "name": "exec",
+            "input": tool_input,
+            "status": "completed",
+        }
+        text_item: Final = {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": message, "annotations": []}],
+        }
+        clean_call: Final = {**call, "id": "ctc_2", "call_id": "call_2", "input": "pwd"}
+
+        def inspect(**kwargs: object) -> object:
+            text: Final = kwargs["json"]["messages"][-1]["content"]
+            if "123-45-6789" not in text:
+                return _safe_response()
+            return _redact_response(sanitized_text=text.replace("123-45-6789", "[REDACTED]"))
+
+        data: Final = {"input": [{"role": "user", "content": "run it"}]}
+        response: Final = ResponsesAPIResponse(id="resp_1", created_at=0, output=[text_item, call, clean_call])
+        if typed:
+            response.output[1] = CustomToolCallOutputItem(**call)
+        with _patch_inspection_post(g, AsyncMock(side_effect=lambda *_args, **kwargs: inspect(**kwargs))):
+            result: Final = await g.async_post_call_success_hook(
+                data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
+            )
+
+        output: Final = result.model_dump()["output"]
+        assert output[0]["content"][0]["text"] == redacted_message
+        assert [item["input"] for item in output[1:]] == [redacted_input, "pwd"]
+        assert data["metadata"]["cisco_ai_defense_chat_output_action"] == message_action
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback", ("block", "allow"))
+    @pytest.mark.parametrize(
+        ("inputs", "error", "statuses"),
+        (
+            (("clean a", "redact 123-45-6789", "clean b"), None, ("success", "guardrail_intervened", "success")),
+            (("clean a", "block one", "clean b"), (400, "one"), ("success", "guardrail_intervened", "success")),
+            (("clean a", "block one", "block two"), (400, "one"), ("success", *("guardrail_intervened",) * 2)),
+            (("clean a", "outage", "clean b"), (503, None), ("success", "guardrail_failed_to_respond", "success")),
+            (
+                ("outage", "clean a", "block one"),
+                (503, None),
+                ("guardrail_failed_to_respond", "success", "guardrail_intervened"),
+            ),
+        ),
+        ids=("redact", "one-block", "two-blocks", "outage", "outage-then-block"),
+    )
+    async def test_custom_tool_scans_overlap_and_settle_in_output_order(
+        self, fallback: str, inputs: tuple[str, ...], error: tuple[int, str | None] | None, statuses: tuple[str, ...]
+    ) -> None:
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="block", fallback_on_error=fallback)
+        arrived: Final = {text: asyncio.Event() for text in inputs}
+        answered: Final = {text: asyncio.Event() for text in inputs}
+
+        async def inspect(*_args: object, **kwargs: object) -> object:
+            text: Final = kwargs["json"]["messages"][-1]["content"]
+            arrived[text].set()
+            for other in inputs:
+                await arrived[other].wait()
+            for later in inputs[inputs.index(text) + 1 :]:
+                await answered[later].wait()
+            answered[text].set()
+            if text == "outage":
+                raise httpx.ConnectError("down")
+            if text.startswith("block"):
+                return _mock_inspect_response(
+                    {"is_safe": False, "action": "block", "event_id": text.split()[1]}
+                )
+            if text.startswith("redact"):
+                return _redact_response(sanitized_text="redact [REDACTED]")
+            return _safe_response()
+
+        response: Final = ResponsesAPIResponse(
+            id="resp_1",
+            created_at=0,
+            output=[
+                {"type": "custom_tool_call", "id": f"ctc_{i}", "call_id": f"call_{i}", "name": "exec", "input": text}
+                for i, text in enumerate(inputs)
+            ],
+        )
+        data: Final = {"input": "run it"}
+
+        async def run() -> tuple[int, str | None] | None:
+            try:
+                await g.async_post_call_success_hook(data=data, user_api_key_dict=UserAPIKeyAuth(), response=response)
+            except HTTPException as raised:
+                return raised.status_code, raised.detail.get("event_id")
+            return None
+
+        with _patch_inspection_post(g, AsyncMock(side_effect=inspect)):
+            outcome: Final = await asyncio.wait_for(run(), timeout=5)
+
+        blocked_later: Final = next(((400, text.split()[1]) for text in inputs if text.startswith("block")), None)
+        assert outcome == (blocked_later if error and error[0] == 503 and fallback == "allow" else error)
+        rows: Final = data["metadata"]["standard_logging_guardrail_information"]
+        assert tuple(row["guardrail_status"] for row in rows) == statuses
+        assert [item["input"] for item in response.model_dump()["output"]] == [
+            text.replace("123-45-6789", "[REDACTED]") for text in inputs
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply",
+        (
+            {"output": [{"type": "custom_tool_call", "name": "exec", "input": "ls -la"}]},
+            ModelResponse(choices=[], output=7),
+        ),
+        ids=("pass-through", "chat-with-extra-output"),
+    )
+    async def test_reply_outside_the_responses_api_is_returned_without_a_tool_scan(self, reply: object) -> None:
+        g: Final = _make_guardrail(event_hook="post_call")
+        post_mock: Final = AsyncMock(return_value=_safe_response())
+        with _patch_inspection_post(g, post_mock):
+            await g.async_post_call_success_hook(data={}, user_api_key_dict=UserAPIKeyAuth(), response=reply)
+
+        assert post_mock.await_count == 0
 
     @pytest.mark.asyncio
     async def test_redact_applies_to_all_choices_for_n_gt_1(self):
