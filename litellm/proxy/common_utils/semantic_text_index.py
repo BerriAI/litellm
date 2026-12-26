@@ -6,6 +6,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import reduce
 from itertools import chain, islice
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
@@ -109,6 +110,47 @@ def _deployment_tags(deployments: Sequence[Mapping[str, object]]) -> frozenset[s
     return frozenset(tag for tag in tags if isinstance(tag, str))
 
 
+def _configured_fallbacks(router: Router) -> list[dict[str, list[str]]]:  # mutable-ok: fallback_chain's input shape
+    """The router's `fallbacks` setting with every target reduced to the group it names."""
+    from litellm.router_api import fallback_target_name
+
+    configured: Final = router.settings().as_dict().get("fallbacks")
+    entries: Final = (as_str_mapping(entry) for entry in (_TAGS.validate_python(configured) if configured else ()))
+    return [
+        {
+            group: [
+                name
+                for name in map(fallback_target_name, _TAGS.validate_python(targets) if targets else ())
+                if name is not None
+            ]
+            for group, targets in entry.items()
+        }
+        for entry in entries
+        if entry
+    ]
+
+
+def _reachable_groups(router: Router, name: str, seen: frozenset[str]) -> frozenset[str]:
+    from litellm.router_api import fallback_chain
+
+    if name in seen:
+        return seen
+    targets: Final = fallback_chain(_configured_fallbacks(router), name)[0] or ()
+    following: Final = (router.registry().resolve(name, kind="alias"), *targets)
+    return reduce(
+        lambda reached, group: _reachable_groups(router, group, reached),
+        (group for group in following if isinstance(group, str)),
+        seen | {name},
+    )
+
+
+def _reachable_deployments(router: Router, model: str, team_id: str | None) -> tuple[Mapping[str, object], ...]:
+    """The deployments an embedding call for `model` can reach: its own, its alias target's (which may match only a
+    wildcard deployment), and those of every group the router falls back to from them."""
+    groups: Final = _reachable_groups(router, model, frozenset())
+    return tuple(chain.from_iterable(router.registry().deployments(group, team_id=team_id) or () for group in groups))
+
+
 def _routing_tags_after_hooks(
     metadata: Mapping[str, object],
     inherited: tuple[object, ...] | None,
@@ -116,8 +158,7 @@ def _routing_tags_after_hooks(
     deployment_tags: frozenset[str],
 ) -> dict[str, object]:  # mutable-ok: router mutates it
     """Spend tags only label the call. The caller's `&tag` and `!tag` policy routes, and so does a tag a pre-call
-    hook added when it is a constraint or a deployment carries it. Any deployment counts, since the model can be an
-    alias, match a wildcard, or fall back to another group."""
+    hook added when it is a constraint or a deployment the call can reach carries it."""
     tags: Final = metadata.get("tags")
     if inherited is None and not isinstance(tags, list):
         return dict(metadata)
@@ -179,7 +220,7 @@ def router_embedder(
                 processed.metadata,
                 key_tags,
                 router.settings().tag_routing_prefix or "",
-                _deployment_tags(router.registry().deployments(team_id=user_api_key_dict.team_id) or ()),
+                _deployment_tags(_reachable_deployments(router, processed.model, user_api_key_dict.team_id)),
             ),
             **routing,
         )

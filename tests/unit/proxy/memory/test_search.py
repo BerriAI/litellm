@@ -273,6 +273,35 @@ async def test_a_hook_tag_picks_the_backup_deployment_after_the_main_model_fails
     assert served == {(1.0, 0.0)}, "the hook's tag must still pick the backup group's deployment after a fallback"
 
 
+@pytest.mark.asyncio
+async def test_a_hook_tag_only_an_unrelated_model_carries_only_labels_the_embedding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RouteToHookTag()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "<API_KEY>",
+                    "mock_response": [0.0, 1.0],
+                },
+            },
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>", "tags": ["hook-pool"]},
+            },
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release"]})
+    embedder: Final = router_embedder(router, "embed", caller, ProxyLogging(UserApiKeyCache()))
+
+    assert await embedder(("note",)) == ((0.0, 1.0),), "a tag no reachable deployment carries must not refuse the call"
+
+
 class _AddPrefixedTag(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         return {**data, "metadata": {**data["metadata"], "tags": [*data["metadata"]["tags"], "route:tenant-private"]}}
