@@ -1,16 +1,17 @@
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final, Literal
 
 import httpx
 import pytest
+import yaml
 from pydantic import JsonValue, TypeAdapter
 
-from tests.integration._support.database import read_rows
 from tests.integration._support.client import (
     JSON_OBJECT,
     Gateway,
@@ -19,7 +20,9 @@ from tests.integration._support.client import (
     object_value,
     string_value,
 )
+from tests.integration._support.database import read_rows
 from tests.integration._support.openai_wire import chat_reply
+from tests.integration._support.process import owned_proxy
 from tests.integration._support.wire import Reply, Request, wire_server
 
 UNREACHABLE_API_BASE: Final = "http://127.0.0.1:9/v1"
@@ -30,6 +33,7 @@ SLOW_UPSTREAM_SECONDS: Final = 3
 HELD_REPLY_SECONDS: Final = 30
 END_USER_ROW_SECONDS: Final = 70
 CUSTOM_FALLBACK_TEXT: Final = "custom fallback prompt"
+FILTERED_WORD: Final = "pineapple"
 Caller = Literal["virtual-key", "master-key"]
 JSON_OBJECTS: Final = TypeAdapter(list[dict[str, JsonValue]])
 
@@ -196,6 +200,56 @@ def test_client_fallback_with_custom_messages_sends_them_to_the_fallback(gateway
         assert denied.status_code == 403, denied.text
         assert fallback in denied.text
         assert wire.drain() == ()
+
+
+@pytest.fixture(scope="module")
+def filtered_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("fallback-entry-content-filter")
+    stock: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    config: Final = directory / "fallback-entry-content-filter.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                **stock,
+                "guardrails": [
+                    {
+                        "guardrail_name": f"fallback-entry-filter-{uuid.uuid4().hex}",
+                        "litellm_params": {
+                            "guardrail": "litellm_content_filter",
+                            "mode": "pre_call",
+                            "default_on": True,
+                            "blocked_words": [{"keyword": FILTERED_WORD, "action": "BLOCK"}],
+                        },
+                    }
+                ],
+            }
+        )
+    )
+    with owned_proxy(session_gateway, directory, {}, config=config) as proxy:
+        yield proxy
+
+
+def test_a_pre_call_filter_refuses_client_fallback_messages_it_blocks_and_passes_clean_ones(
+    filtered_gateway: Gateway,
+) -> None:
+    clean: Final = _messages(CUSTOM_FALLBACK_TEXT)
+    with filtered_gateway.scenario() as scenario, wire_server(_fallback_reply) as wire:
+        primary: Final = scenario.model(api_base=UNREACHABLE_API_BASE)
+        fallback: Final = scenario.model(api_base=wire.url)
+        key: Final = scenario.key(models=[primary, fallback])
+        blocked: Final = _chat(
+            filtered_gateway,
+            {"model": primary, "fallbacks": [{"model": fallback, "messages": _messages(f"say {FILTERED_WORD}")}]},
+            key=key,
+        )
+        assert blocked.status_code == 400, blocked.text
+        served: Final = _chat(
+            filtered_gateway, {"model": primary, "fallbacks": [{"model": fallback, "messages": clean}]}, key=key
+        )
+        assert served.status_code == 200, served.text
+        assert _content(served) == "served by fallback"
+        forwarded: Final = [JSON_OBJECT.validate_json(request.body)["messages"] for request in wire.drain()]
+        assert forwarded == [clean]
 
 
 def test_rate_limited_deployment_is_retried_and_reports_retry_counts(gateway: Gateway) -> None:
