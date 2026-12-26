@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final
@@ -45,6 +45,7 @@ from litellm.proxy._types import (
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
     Member,
+    ModelRoutesReload,
     ProxyException,
 )
 from litellm.proxy.management.teams.authz import TeamAccess
@@ -105,7 +106,7 @@ def test_check_team_project_limits_budget_exceeds_team():
         max_budget=150.0,  # exceeds team's 100.0
     )
 
-    with pytest.raises(Exception, match='Project max_budget') as exc_info:
+    with pytest.raises(Exception, match="Project max_budget") as exc_info:
         _check_team_project_limits(team_object=team, data=data)
 
     assert "exceeds team's max_budget" in str(exc_info.value.detail)
@@ -180,7 +181,7 @@ def test_check_team_project_limits_tpm_exceeds_team():
         tpm_limit=20000,  # exceeds team's 10000
     )
 
-    with pytest.raises(Exception, match='Project tpm_limit') as exc_info:
+    with pytest.raises(Exception, match="Project tpm_limit") as exc_info:
         _check_team_project_limits(team_object=team, data=data)
 
     assert "exceeds team's tpm_limit" in str(exc_info.value.detail)
@@ -206,7 +207,7 @@ def test_check_team_project_limits_negative_budget():
         max_budget=-10.0,
     )
 
-    with pytest.raises(Exception, match='max_budget cannot be negative\\. Received') as exc_info:
+    with pytest.raises(Exception, match="max_budget cannot be negative\\. Received") as exc_info:
         _check_team_project_limits(team_object=team, data=data)
 
     assert "cannot be negative" in str(exc_info.value.detail)
@@ -233,7 +234,7 @@ def test_check_team_project_limits_soft_budget_gte_max():
         soft_budget=100.0,  # equal to max, should fail
     )
 
-    with pytest.raises(Exception, match='must be strictly lower than max_budget') as exc_info:
+    with pytest.raises(Exception, match="must be strictly lower than max_budget") as exc_info:
         _check_team_project_limits(team_object=team, data=data)
 
     assert "must be strictly lower" in str(exc_info.value.detail)
@@ -246,10 +247,7 @@ def test_project_model_access_denied_error_type():
     from litellm.proxy._types import ProxyErrorTypes
 
     assert hasattr(ProxyErrorTypes, "project_model_access_denied")
-    assert (
-        ProxyErrorTypes.project_model_access_denied.value
-        == "project_model_access_denied"
-    )
+    assert ProxyErrorTypes.project_model_access_denied.value == "project_model_access_denied"
 
     # Test the classmethod resolves correctly
     result = ProxyErrorTypes.get_model_access_error_type_for_object("project")
@@ -374,9 +372,7 @@ async def test_list_projects_returns_timestamps():
     fake_project.updated_at = now
 
     mock_prisma = MagicMock()
-    mock_prisma.db.litellm_projecttable.find_many = AsyncMock(
-        return_value=[fake_project]
-    )
+    mock_prisma.db.litellm_projecttable.find_many = AsyncMock(return_value=[fake_project])
 
     with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
         response = await list_projects(
@@ -426,9 +422,7 @@ async def test_update_project_invalidates_cached_project_object(monkeypatch):
     mock_prisma = MagicMock()
     mock_prisma.jsonify_object = lambda data: data
 
-    seeded = await get_project_object(
-        project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache
-    )
+    seeded = await get_project_object(project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache)
     assert seeded is not None and seeded.models == []
 
     updated_models = ["gemini-2.5-flash-image", "gemini-3.1-flash-lite-preview"]
@@ -487,9 +481,7 @@ async def test_delete_project_invalidates_cached_project_object(monkeypatch):
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_projecttable.find_unique = AsyncMock(return_value=row)
 
-    seeded = await get_project_object(
-        project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache
-    )
+    seeded = await get_project_object(project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache)
     assert seeded is not None
 
     mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
@@ -578,9 +570,7 @@ async def test_project_eviction_publishes_cross_worker_invalidation(monkeypatch)
         "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
         new=AsyncMock(),
     ) as mock_publish:
-        await delete_cached_project_object(
-            project_id=project_id, user_api_key_cache=UserApiKeyCache()
-        )
+        await delete_cached_project_object(project_id=project_id, user_api_key_cache=UserApiKeyCache())
 
     assert mock_publish.await_args_list == [
         mock.call(cache_key=AuthObject.project(project_id).key),
@@ -671,6 +661,28 @@ def test_enforce_project_model_quota_negative_rejected():
     )
     with pytest.raises(HTTPException):
         _raise_on_missing_project_model_quota(data)
+
+
+@pytest.mark.parametrize("malformed", ["120", ["clip-studio"], 120], ids=["string", "list", "number"])
+def test_project_quota_check_rejects_a_per_model_limit_that_is_not_an_object(malformed: object) -> None:
+    from litellm.proxy.management_helpers.model_quota_policy import parse_model_quota_setting, router_model_routes
+    from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
+        _raise_on_missing_project_model_quota,
+    )
+
+    data: Final = NewProjectRequest(
+        team_id="test-team", models=["clip-studio"], metadata={"model_rpm_limit": malformed}
+    )
+
+    with pytest.raises(HTTPException) as error:
+        _raise_on_missing_project_model_quota(
+            data,
+            policy=parse_model_quota_setting(_CUSTOMER_QUOTA_POLICY),
+            route_of=router_model_routes(_clip_studio_router("runwayml/gen4_turbo"), "test-team"),
+        )
+
+    assert error.value.status_code == 400
+    assert "model_rpm_limit must map each model name to its limit" in str(error.value.detail)
 
 
 def test_update_quota_adds_model_without_quota_rejected():
@@ -1557,7 +1569,9 @@ def test_quota_policy_team_model_beside_a_shared_one_needs_both_routes_limits():
     assert error is not None and "media-latest (model_tpm_limit)" in error
 
 
-@pytest.mark.parametrize("setting", [True, "true", "false", 1, ["rpm"], {"enabled": True}, {"provider": {"runwayml": []}}])
+@pytest.mark.parametrize(
+    "setting", [True, "true", "false", 1, ["rpm"], {"enabled": True}, {"provider": {"runwayml": []}}]
+)
 def test_quota_setting_truthy_non_policy_value_still_requires_both_limits(setting: object):
     error: Final = _quota_error(["runway-gen4-turbo"], setting=setting)
     assert error is not None
@@ -1789,9 +1803,11 @@ def test_team_model_write_adds_only_the_limits_its_new_route_requires(
         ]
     )
 
+    stored_params: Final = None if replaced_id is None else dict(team_routes)[replaced_id]
+
     assert policy is not None
     assert limits_added_by_team_write(
-        policy, router, "media-team", public_name, replaced_id, written_params, public_name
+        policy, router, "media-team", public_name, replaced_id, written_params, stored_params, public_name
     ) == frozenset(added)
 
 
@@ -1873,6 +1889,7 @@ def test_team_pattern_write_reads_each_served_name_by_the_model_it_calls(model: 
         "video-*",
         None,
         {"model": "vertex_ai/*", "vertex_project": "qa-project"},
+        None,
         model,
     ) == frozenset(added)
 
@@ -1894,6 +1911,233 @@ async def test_new_project_quota_policy_reads_providers_from_router_deployments(
     )
     assert "runway-gen4-turbo" not in str(exc_info.value.message)
     assert "jev-latest" not in str(exc_info.value.message)
+
+
+def _clip_studio_router(route: str) -> "litellm.Router":
+    return litellm.Router(model_list=[{"model_name": "clip-studio", "litellm_params": {"model": route}}])
+
+
+async def _create_clip_studio_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    _enforced_new_project_mocks(
+        monkeypatch,
+        team_models=["clip-studio"],
+        llm_router=_clip_studio_router("runwayml/gen4_turbo"),
+        quota_setting=_CUSTOMER_QUOTA_POLICY,
+    )
+    await _run_new_project(NewProjectRequest(team_id="test-team", models=["clip-studio"]))
+
+
+async def _add_clip_studio_to_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma: Final = _project_update_mocks(monkeypatch, {})
+    prisma.db.litellm_projecttable.find_unique.return_value.team_id = "test-team"
+    prisma.db.litellm_teamtable.find_unique = mock.AsyncMock(return_value=LiteLLM_TeamTable(team_id="test-team"))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _clip_studio_router("runwayml/gen4_turbo"))
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"enforce_project_model_quota": _CUSTOMER_QUOTA_POLICY}
+    )
+    await _run_project_update(f"project-{uuid.uuid4()}", models=["clip-studio"])
+
+
+async def _move_clip_studio_project_to_another_team(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma: Final = _project_update_mocks(monkeypatch, {})
+    prisma.db.litellm_projecttable.find_unique.return_value.team_id = "team-a"
+    prisma.db.litellm_projecttable.find_unique.return_value.models = ["clip-studio"]
+    prisma.db.litellm_teamtable.find_unique = mock.AsyncMock(return_value=LiteLLM_TeamTable(team_id="test-team"))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _clip_studio_router("runwayml/gen4_turbo"))
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"enforce_project_model_quota": _CUSTOMER_QUOTA_POLICY}
+    )
+    await _run_project_update(f"project-{uuid.uuid4()}", team_id="test-team")
+
+
+def _model_reload_returns(
+    monkeypatch: pytest.MonkeyPatch, outcome: ModelRoutesReload, router_in_db: "litellm.Router | None" = None
+) -> None:
+    async def reload_models(prisma_client: object, proxy_logging_obj: object, requested_at: float) -> ModelRoutesReload:
+        if router_in_db is not None:
+            monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router_in_db)
+        return outcome
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(litellm.proxy.proxy_server.proxy_config, "reconcile_db_models", reload_models)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write_project",
+    [_create_clip_studio_project, _add_clip_studio_to_project, _move_clip_studio_project_to_another_team],
+    ids=["create", "update", "team-move"],
+)
+async def test_project_quota_check_reads_the_route_another_worker_just_wrote(
+    monkeypatch: pytest.MonkeyPatch, write_project: Callable[[pytest.MonkeyPatch], Awaitable[None]]
+) -> None:
+    _model_reload_returns(
+        monkeypatch, ModelRoutesReload(routes_current=True), _clip_studio_router("vertex_ai/gemini-3.8-flash")
+    )
+
+    with pytest.raises(ProxyException) as exc_info:
+        await write_project(monkeypatch)
+
+    assert exc_info.value.code == "400"
+    assert "clip-studio (model_rpm_limit and model_tpm_limit)" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write_project",
+    [_create_clip_studio_project, _add_clip_studio_to_project, _move_clip_studio_project_to_another_team],
+    ids=["create", "update", "team-move"],
+)
+async def test_project_quota_check_reads_this_workers_routes_when_the_model_reload_fails(
+    monkeypatch: pytest.MonkeyPatch, write_project: Callable[[pytest.MonkeyPatch], Awaitable[None]]
+) -> None:
+    _model_reload_returns(
+        monkeypatch, ModelRoutesReload(routes_current=False), _clip_studio_router("vertex_ai/gemini-3.8-flash")
+    )
+
+    with pytest.raises(ProxyException) as exc_info:
+        await write_project(monkeypatch)
+
+    assert exc_info.value.code == "400"
+    assert "clip-studio (model_rpm_limit and model_tpm_limit)" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+async def test_project_update_that_changes_no_model_or_limit_reloads_no_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prisma: Final = _project_update_mocks(monkeypatch, {}, team_id="test-team")
+    prisma.db.litellm_projecttable.find_unique.return_value.models = ["clip-studio"]
+    prisma.db.litellm_teamtable.find_unique = mock.AsyncMock(return_value=LiteLLM_TeamTable(team_id="test-team"))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _clip_studio_router("runwayml/gen4_turbo"))
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"enforce_project_model_quota": _CUSTOMER_QUOTA_POLICY}
+    )
+    reload_models: Final = mock.AsyncMock(return_value=ModelRoutesReload(routes_current=True))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(litellm.proxy.proxy_server.proxy_config, "reconcile_db_models", reload_models)
+
+    await _run_project_update(f"project-{uuid.uuid4()}", description="renamed")
+
+    assert reload_models.await_count == 0
+    prisma.db.litellm_projecttable.update.assert_awaited_once()
+
+
+async def _create_project_listing_no_models(monkeypatch: pytest.MonkeyPatch) -> str:
+    _enforced_new_project_mocks(
+        monkeypatch,
+        team_models=["clip-studio"],
+        llm_router=_clip_studio_router("runwayml/gen4_turbo"),
+        quota_setting=_CUSTOMER_QUOTA_POLICY,
+    )
+    prisma: Final = mock.MagicMock()
+    prisma.db.litellm_projecttable.find_unique = mock.AsyncMock(return_value=mock.MagicMock())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", prisma)
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_new_project(NewProjectRequest(team_id="test-team", project_id="taken-id", models=[]))
+    return exc_info.value.message
+
+
+async def _create_project_under_a_policy_that_exempts_nothing(monkeypatch: pytest.MonkeyPatch) -> str:
+    _enforced_new_project_mocks(
+        monkeypatch,
+        team_models=["clip-studio"],
+        llm_router=_clip_studio_router("runwayml/gen4_turbo"),
+        quota_setting={"providers": {"vertex_ai": ["rpm", "tpm"]}},
+    )
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_new_project(NewProjectRequest(team_id="test-team", models=["clip-studio"]))
+    return exc_info.value.message
+
+
+async def _create_project_that_limits_clip_studio(monkeypatch: pytest.MonkeyPatch) -> str:
+    _enforced_new_project_mocks(
+        monkeypatch,
+        team_models=["clip-studio"],
+        llm_router=_clip_studio_router("runwayml/gen4_turbo"),
+        quota_setting=_CUSTOMER_QUOTA_POLICY,
+    )
+    prisma: Final = mock.MagicMock()
+    prisma.db.litellm_projecttable.find_unique = mock.AsyncMock(return_value=mock.MagicMock())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", prisma)
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_new_project(
+            NewProjectRequest(
+                team_id="test-team",
+                project_id="taken-id",
+                models=["clip-studio"],
+                model_rpm_limit={"clip-studio": 5},
+                model_tpm_limit={"clip-studio": 100},
+            )
+        )
+    return exc_info.value.message
+
+
+async def _update_project_that_limits_clip_studio(monkeypatch: pytest.MonkeyPatch, **fields: object) -> str:
+    prisma: Final = _project_update_mocks(
+        monkeypatch, {"model_rpm_limit": {"clip-studio": 5}, "model_tpm_limit": {"clip-studio": 100}}
+    )
+    prisma.db.litellm_projecttable.find_unique.return_value.team_id = "test-team"
+    prisma.db.litellm_projecttable.find_unique.return_value.models = ["clip-studio"]
+    prisma.db.litellm_teamtable.find_unique = mock.AsyncMock(return_value=LiteLLM_TeamTable(team_id="test-team"))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _clip_studio_router("runwayml/gen4_turbo"))
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"enforce_project_model_quota": _CUSTOMER_QUOTA_POLICY}
+    )
+    await _run_project_update(f"project-{uuid.uuid4()}", **fields)
+    return "saved" if prisma.db.litellm_projecttable.update.await_count == 1 else "not saved"
+
+
+async def _block_project_that_limits_clip_studio(monkeypatch: pytest.MonkeyPatch) -> str:
+    return await _update_project_that_limits_clip_studio(monkeypatch, blocked=True)
+
+
+async def _raise_one_limit_of_a_project_that_limits_clip_studio(monkeypatch: pytest.MonkeyPatch) -> str:
+    return await _update_project_that_limits_clip_studio(monkeypatch, model_rpm_limit={"clip-studio": 10})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("write_project", "expected_outcome"),
+    [
+        (_create_project_listing_no_models, "already exists"),
+        (_create_project_under_a_policy_that_exempts_nothing, "clip-studio (model_rpm_limit and model_tpm_limit)"),
+        (_create_project_that_limits_clip_studio, "already exists"),
+        (_block_project_that_limits_clip_studio, "saved"),
+        (_raise_one_limit_of_a_project_that_limits_clip_studio, "saved"),
+    ],
+    ids=[
+        "create-without-models",
+        "policy-exempts-nothing",
+        "create-setting-both-limits",
+        "block-a-project-setting-both-limits",
+        "raise-one-limit-of-a-project-setting-both-limits",
+    ],
+)
+async def test_project_write_with_no_route_to_judge_succeeds_while_the_model_reload_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    write_project: Callable[[pytest.MonkeyPatch], Awaitable[str]],
+    expected_outcome: str,
+) -> None:
+    _model_reload_returns(monkeypatch, ModelRoutesReload(routes_current=False))
+
+    assert expected_outcome in await write_project(monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_project_quota_check_reads_the_first_router_built_from_the_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    _enforced_new_project_mocks(
+        monkeypatch, team_models=["clip-studio"], llm_router=None, quota_setting=_CUSTOMER_QUOTA_POLICY
+    )
+    _model_reload_returns(
+        monkeypatch, ModelRoutesReload(routes_current=True), _clip_studio_router("vertex_ai/gemini-3.8-flash")
+    )
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_new_project(NewProjectRequest(team_id="test-team", models=["clip-studio"]))
+
+    assert exc_info.value.code == "400"
+    assert "clip-studio (model_rpm_limit and model_tpm_limit)" in str(exc_info.value.message)
 
 
 @pytest.mark.asyncio

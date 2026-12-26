@@ -181,6 +181,15 @@ class ReconcileOutcome(NamedTuple):
     live_after: frozenset[str] | None
 
 
+class ModelRoutesReload(NamedTuple):
+    routes_current: bool
+
+
+class DbModelsReload(NamedTuple):
+    started_at: float
+    outcome: ModelRoutesReload
+
+
 class SupportedDBObjectType(str, enum.Enum):
     """
     Supported database object types for fine-grained DB storage control.

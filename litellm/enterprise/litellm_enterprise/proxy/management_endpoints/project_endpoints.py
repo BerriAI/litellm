@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING, Final, Protocol, cast
 from fastapi import APIRouter, Depends, HTTPException, Request
 from litellm_enterprise.proxy.management_endpoints.project_model_quota import (
     describe_missing_quota,
+    malformed_limit_fields,
     missing_project_model_quota,
+    models_short_of_a_limit,
 )
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import LiteralString
@@ -30,6 +32,7 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import delete_cached_project_object
 from litellm.proxy.auth.auth_utils import BatchLimitRequest, enforce_batch_limits_are_admin_only
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.registry_read_through import model_router_reconciled_with_db
 from litellm.proxy.common_utils.timezone_utils import budget_duration_error, get_budget_reset_time, keeps_budget_reset
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN, TeamAccess, is_team_admin, is_team_member
@@ -44,6 +47,7 @@ from litellm.proxy.management_helpers.model_quota_policy import (
     REQUIRE_BOTH_LIMITS,
     ModelQuotaPolicy,
     RouteOf,
+    exempts_any_route,
     no_route,
     parse_model_quota_setting,
     router_model_routes,
@@ -359,6 +363,30 @@ def _raise_on_project_models_expanding_at_request_time(
     )
 
 
+async def _router_for_quota_check(
+    policy: ModelQuotaPolicy, llm_router: "Router | None", models: Sequence[str], metadata: Mapping[str, object]
+) -> "Router | None":
+    if not models_short_of_a_limit(models, metadata) or not exempts_any_route(policy):
+        return llm_router
+    return await model_router_reconciled_with_db()
+
+
+def _update_changes_project_quota(data: UpdateProjectRequest, existing_project: object) -> bool:
+    return (
+        data.models is not None
+        or data.metadata is not None
+        or (data.team_id is not None and data.team_id != getattr(existing_project, "team_id", None))
+    )
+
+
+def _models_after_update(data: UpdateProjectRequest, existing_project: object) -> list[str]:
+    return data.models if data.models is not None else (getattr(existing_project, "models", None) or [])
+
+
+def _metadata_after_update(data: UpdateProjectRequest, existing_project: object) -> Mapping[str, object]:
+    return data.metadata if data.metadata is not None else (getattr(existing_project, "metadata", None) or {})
+
+
 def _project_model_quota_policy(general_settings: Mapping[str, object]) -> ModelQuotaPolicy | None:
     try:
         return parse_model_quota_setting(general_settings.get(ENFORCE_PROJECT_MODEL_QUOTA_SETTING))
@@ -367,6 +395,16 @@ def _project_model_quota_policy(general_settings: Mapping[str, object]) -> Model
             status_code=500,
             detail={"error": f"general_settings.{ENFORCE_PROJECT_MODEL_QUOTA_SETTING} is invalid: {e}"},
         ) from e
+
+
+def _raise_on_malformed_limits(metadata: Mapping[str, object]) -> None:
+    malformed: Final = malformed_limit_fields(metadata)
+    if not malformed:
+        return
+    raise HTTPException(
+        status_code=400,
+        detail={"error": f"{' and '.join(malformed)} must map each model name to its limit."},
+    )
 
 
 def _raise_on_missing_project_model_quota(
@@ -381,10 +419,8 @@ def _raise_on_missing_project_model_quota(
     model's `set_model_info` validator, so they are read from there.
     """
     _raise_on_project_models_expanding_at_request_time(data.models, access_group_names)
-    metadata = data.metadata or {}
-    missing: Final = missing_project_model_quota(
-        data.models or (), metadata.get("model_rpm_limit"), metadata.get("model_tpm_limit"), policy, route_of
-    )
+    _raise_on_malformed_limits(data.metadata or {})
+    missing: Final = missing_project_model_quota(data.models or (), data.metadata or {}, policy, route_of)
     if not missing:
         return
     raise HTTPException(
@@ -409,18 +445,11 @@ def _raise_on_missing_project_model_quota_on_update(
     models/quota keeps the existing values, while one that adds a model or clears a
     model's quota must leave every resulting model with the limits it needs.
     """
-    resulting_models = data.models if data.models is not None else (getattr(existing_project, "models", None) or [])
-    resulting_metadata = (
-        data.metadata if data.metadata is not None else (getattr(existing_project, "metadata", None) or {})
-    )
+    resulting_models = _models_after_update(data, existing_project)
+    resulting_metadata = _metadata_after_update(data, existing_project)
     _raise_on_project_models_expanding_at_request_time(resulting_models, access_group_names)
-    missing: Final = missing_project_model_quota(
-        resulting_models,
-        resulting_metadata.get("model_rpm_limit"),
-        resulting_metadata.get("model_tpm_limit"),
-        policy,
-        route_of,
-    )
+    _raise_on_malformed_limits(resulting_metadata)
+    missing: Final = missing_project_model_quota(resulting_models, resulting_metadata, policy, route_of)
     if not missing:
         return
     raise HTTPException(
@@ -788,11 +817,14 @@ async def new_project(
 
         quota_policy: Final = _project_model_quota_policy(general_settings_view())
         if quota_policy is not None:
+            quota_router: Final = await _router_for_quota_check(
+                quota_policy, llm_router, data.models or (), data.metadata or {}
+            )
             _raise_on_missing_project_model_quota(
                 data,
-                _router_access_group_names(llm_router),
+                _router_access_group_names(quota_router),
                 quota_policy,
-                router_model_routes(llm_router, data.team_id),
+                router_model_routes(quota_router, data.team_id),
             )
 
         # Generate project_id if not provided
@@ -1050,12 +1082,22 @@ async def update_project(
 
         quota_policy: Final = _project_model_quota_policy(general_settings_view())
         if quota_policy is not None:
+            quota_router: Final = (
+                await _router_for_quota_check(
+                    quota_policy,
+                    llm_router,
+                    _models_after_update(merged_request, existing_project),
+                    _metadata_after_update(merged_request, existing_project),
+                )
+                if _update_changes_project_quota(data, existing_project)
+                else llm_router
+            )
             _raise_on_missing_project_model_quota_on_update(
                 merged_request,
                 existing_project,
-                _router_access_group_names(llm_router),
+                _router_access_group_names(quota_router),
                 quota_policy,
-                router_model_routes(llm_router, target_team_id),
+                router_model_routes(quota_router, target_team_id),
             )
 
         # Prepare update data

@@ -14,6 +14,7 @@ import asyncio
 import datetime
 import itertools
 import json
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
@@ -107,6 +108,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 )
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
+from litellm.proxy.common_utils.registry_read_through import model_router_reconciled_with_db
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.management.teams.authz import TEAM_ADMIN_ONLY, is_team_admin
@@ -140,6 +142,7 @@ from litellm.proxy.management_helpers.auto_router_permissions import (
 from litellm.proxy.management_helpers.model_allowlist_rename_sync import sync_model_allowlists_for_renamed_model
 from litellm.proxy.management_helpers.model_quota_policy import (
     ENFORCE_PROJECT_MODEL_QUOTA_SETTING,
+    EVERY_LIMIT,
     ModelQuotaPolicy,
     QuotaLimit,
     deployment_route,
@@ -198,6 +201,7 @@ from litellm.router_strategy.complexity_router import (
     normalize_classification_prompt,
 )
 from litellm.router_strategy.complexity_router.config import resolve_complexity_router_config_write
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AwsSessionTag
 from litellm.types.proxy.control_plane.fleet_models import (
@@ -1168,6 +1172,16 @@ def _written_routing_params(
     return _merged_litellm_params(incoming, existing, _ROUTING_KEYS)
 
 
+def _routing_value(value: object) -> object:
+    return get_secret_str(value) if isinstance(value, str) and value.startswith("os.environ/") else value
+
+
+def _resolved_routing_params(params: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    if params is None:
+        return None
+    return MappingProxyType({key: _routing_value(value) for key, value in params.items()})
+
+
 def _quota_policy(general_settings: Mapping[str, object], setting: str) -> ModelQuotaPolicy | None:
     try:
         return parse_model_quota_setting(general_settings.get(setting))
@@ -1249,15 +1263,10 @@ def _project_limit(metadata: object, limits_key: str, model: str) -> object:
     return limits.get(model) if is_str_keyed_mapping(limits) else None
 
 
-def _projects_short_on(
-    projects: Sequence["prisma_models.LiteLLM_ProjectTable"], model: str, added: frozenset[QuotaLimit]
-) -> tuple[str, ...]:
-    return tuple(
-        project.project_alias or project.project_id
-        for project in projects
-        if model in project.models
-        and unmet_limits(
-            added,
+def _project_lacks(project: "prisma_models.LiteLLM_ProjectTable", model: str, limits: frozenset[QuotaLimit]) -> bool:
+    return bool(
+        unmet_limits(
+            limits,
             MappingProxyType(
                 {
                     "rpm": _project_limit(project.metadata, "model_rpm_limit", model),
@@ -1268,31 +1277,53 @@ def _projects_short_on(
     )
 
 
+def _projects_short_on(
+    projects: Sequence["prisma_models.LiteLLM_ProjectTable"], model: str, added: frozenset[QuotaLimit]
+) -> tuple[str, ...]:
+    return tuple(
+        project.project_alias or project.project_id
+        for project in projects
+        if model in project.models and _project_lacks(project, model, added)
+    )
+
+
+def _models_short_in(project: "prisma_models.LiteLLM_ProjectTable") -> tuple[str, ...]:
+    return tuple(model for model in project.models if _project_lacks(project, model, EVERY_LIMIT))
+
+
 async def _raise_if_team_write_leaves_projects_short(
     *,
     prisma_client: PrismaClient,
     general_settings: Mapping[str, object],
-    llm_router: Router | None,
     team_id: str | None,
     public_name: str,
     replaced_id: str | None,
     written_params: Mapping[str, object] | None,
+    stored_params: Mapping[str, object] | None = None,
+    requested_at: float | None = None,
 ) -> None:
     if team_id is None:
         return
     policy: Final = _quota_policy(general_settings, ENFORCE_PROJECT_MODEL_QUOTA_SETTING)
     if policy is None or not exempts_any_route(policy):
         return
+    from litellm.proxy import proxy_server
+
     projects: Final = await ProjectRepository(prisma_client).table.find_many(where={"team_id": team_id})
-    listed: Final = frozenset(itertools.chain.from_iterable(project.models for project in projects))
+    listed: Final = frozenset(itertools.chain.from_iterable(_models_short_in(project) for project in projects))
+    if not any(team_write_serves(proxy_server.llm_router, team_id, public_name, model) for model in listed):
+        return
+    llm_router: Final = await model_router_reconciled_with_db(requested_at)
     served: Final = sorted(model for model in listed if team_write_serves(llm_router, team_id, public_name, model))
+    written: Final = _resolved_routing_params(written_params)
+    stored: Final = _resolved_routing_params(stored_params)
     shortfall: Final = next(
         (
             (model, added, short)
             for model in served
             if (
                 added := limits_added_by_team_write(
-                    policy, llm_router, team_id, public_name, replaced_id, written_params, model
+                    policy, llm_router, team_id, public_name, replaced_id, written, stored, model
                 )
             )
             and (short := _projects_short_on(projects, model, added))
@@ -1319,7 +1350,6 @@ async def _raise_if_team_update_leaves_projects_short(
     *,
     prisma_client: PrismaClient,
     general_settings: Mapping[str, object],
-    llm_router: Router | None,
     existing: Deployment,
     written_team_id: str | None,
     written_name: str,
@@ -1329,25 +1359,30 @@ async def _raise_if_team_update_leaves_projects_short(
     if written_team_id is None and existing.model_info.team_id is None:
         return
     stored_name: Final = existing.model_info.team_public_model_name or existing.model_name
+    stored_params: Final = _written_routing_params(None, existing.litellm_params)
+    keeps_its_name: Final = (written_team_id, written_name) == (existing.model_info.team_id, stored_name)
+    requested_at: Final = time.monotonic()
     await _raise_if_team_write_leaves_projects_short(
         prisma_client=prisma_client,
         general_settings=general_settings,
-        llm_router=llm_router,
         team_id=written_team_id,
         public_name=written_name,
         replaced_id=existing.model_info.id,
         written_params=_written_routing_params(incoming_params, remaining_params),
+        stored_params=stored_params if keeps_its_name else None,
+        requested_at=requested_at,
     )
-    if (written_team_id, written_name) == (existing.model_info.team_id, stored_name):
+    if keeps_its_name:
         return
     await _raise_if_team_write_leaves_projects_short(
         prisma_client=prisma_client,
         general_settings=general_settings,
-        llm_router=llm_router,
         team_id=existing.model_info.team_id,
         public_name=stored_name,
         replaced_id=existing.model_info.id,
         written_params=None,
+        stored_params=stored_params,
+        requested_at=requested_at,
     )
 
 
@@ -2134,7 +2169,6 @@ async def _patch_model_once(
         await _raise_if_team_update_leaves_projects_short(
             prisma_client=prisma_client,
             general_settings=general_settings_view(),
-            llm_router=llm_router,
             existing=db_model,
             written_team_id=written_team_id,
             written_name=written_name,
@@ -3380,11 +3414,11 @@ async def delete_model(
         await _raise_if_team_write_leaves_projects_short(
             prisma_client=prisma_client,
             general_settings=general_settings_view(),
-            llm_router=llm_router,
             team_id=model_params.model_info.team_id,
             public_name=model_params.model_info.team_public_model_name or model_params.model_name,
             replaced_id=model_params.model_info.id,
             written_params=None,
+            stored_params=_written_routing_params(None, model_params.litellm_params),
         )
 
         # update DB
@@ -3548,7 +3582,6 @@ async def add_new_model(
     from litellm.proxy.proxy_server import (
         general_settings,
         general_settings_view,
-        llm_router,
         premium_user,
         prisma_client,
         proxy_config,
@@ -3619,7 +3652,6 @@ async def add_new_model(
         await _raise_if_team_write_leaves_projects_short(
             prisma_client=prisma_client,
             general_settings=general_settings_view(),
-            llm_router=llm_router,
             team_id=model_params.model_info.team_id,
             public_name=model_params.model_name,
             replaced_id=None,
