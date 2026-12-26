@@ -25,6 +25,7 @@ describe("getChatRoutes under server_root_path", () => {
 
     const routes = getChatRoutes();
     expect(routes.chats).toBe("/gw/ui/chat");
+    expect(getChatRoutes(true).chats).toBe("/gw/ui/conversations");
     expect(routes.models).toBe("/gw/ui/chat/models");
     expect(routes.integrations).toBe("/gw/ui/chat/integrations");
     expect(routes.credentials).toBe("/gw/ui/chat/credentials");

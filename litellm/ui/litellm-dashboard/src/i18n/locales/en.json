@@ -39,7 +39,10 @@
     "noBackends": "No models or agents available",
     "models": "Models",
     "agents": "A2A agents",
-    "start": "Start chat"
+    "start": "Start chat",
+    "manageIntegrations": "Manage integrations",
+    "connectServer": "Connect {{name}}",
+    "disconnectServer": "Disconnect {{name}}"
   },
   "lensCollection": {
     "messageContent": "Include prompts and responses",

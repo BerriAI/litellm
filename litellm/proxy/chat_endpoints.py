@@ -1,15 +1,17 @@
+import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
-from typing import Annotated, Final, TypeAlias
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Annotated, Final, TypeAlias
 
 import anyio
 from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import JsonValue, TypeAdapter
 
-from litellm.chat import A2AChat, Chat, ChatTool, ChatToolset, MCPTool
+from litellm.chat import A2AChat, Chat, ChatTool, ChatToolset, MCPAuthorizationRequired, MCPTool
 from litellm.chat.adapters.vercel_ai import ChatRouterBackend, create_chat_router
 from litellm.chat.models import Record
 from litellm.chat.tools import ChatCompletionToolParam
@@ -33,6 +35,10 @@ from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import new_chat_ui_enabled
 from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from litellm.types.utils import ModelResponseStream
+
+if TYPE_CHECKING:
+    from litellm.proxy.mcp_server.db import OAuthCredentialPayload
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 CHAT_PREFIX: Final = "/v1/litellm-chat"
 _Auth: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]  # pyright: ignore[reportArgumentType]  # The proxy exposes its decorated auth dependency here.
@@ -177,6 +183,66 @@ class _ChatMCPServer(Record):
     id: str
     name: str
     logo_url: str | None = None
+    requires_user_oauth: bool = False
+    oauth_connected: bool = False
+
+
+def _mcp_session_auth(auth: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return auth.dashboard_session_origin or auth
+
+
+def _mcp_list_request(request: Request) -> Request:
+    return Request({**request.scope, "method": "GET", "path": _MCP_LIST_ROUTE, "route": None, "query_string": b""})
+
+
+def _requires_user_oauth(server: "MCPServer") -> bool:
+    return server.needs_user_oauth_token and not server.delegate_auth_to_upstream
+
+
+def _credential_expired(cred: "OAuthCredentialPayload") -> bool:
+    expires_at: Final = cred.get("expires_at")
+    if not isinstance(expires_at, str) or not expires_at:
+        return False
+    try:
+        expiry: Final = datetime.fromisoformat(expires_at)
+    except ValueError:
+        return False
+    aware_expiry: Final = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry
+    return aware_expiry < datetime.now(timezone.utc)
+
+
+async def _is_oauth_server_connected(
+    user_id: str,
+    server: "MCPServer",
+    cred: "OAuthCredentialPayload | None",
+) -> bool:
+    from litellm.proxy.mcp_server.db import credential_satisfies_binding
+
+    if cred is None or _credential_expired(cred):
+        return False
+    return await credential_satisfies_binding(user_id, server, cred)
+
+
+async def _connected_oauth_server_ids(servers: Sequence["MCPServer"], auth: UserAPIKeyAuth) -> frozenset[str]:
+    from litellm.proxy import proxy_server as proxy
+    from litellm.proxy.mcp_server.db import list_user_oauth_credentials
+
+    oauth_servers: Final = tuple(server for server in servers if _requires_user_oauth(server))
+    user_id: Final = auth.user_id
+    if not oauth_servers or not user_id or proxy.prisma_client is None:
+        return frozenset()
+    creds_by_server: Final = {
+        server_id: cred
+        for cred in await list_user_oauth_credentials(proxy.prisma_client, user_id)
+        if isinstance((server_id := cred.get("server_id")), str)
+    }
+    checks: Final = await asyncio.gather(
+        *(
+            _is_oauth_server_connected(user_id, server, creds_by_server.get(server.server_id))
+            for server in oauth_servers
+        )
+    )
+    return frozenset(server.server_id for server, ok in zip(oauth_servers, checks, strict=True) if ok)
 
 
 async def _chat_mcp_servers(request: Request, auth: UserAPIKeyAuth) -> Mapping[str, _ChatMCPServer]:
@@ -184,22 +250,29 @@ async def _chat_mcp_servers(request: Request, auth: UserAPIKeyAuth) -> Mapping[s
 
     if not mcp.MCP_AVAILABLE:
         return {}
-    native_request: Final = Request(
-        {**request.scope, "method": "GET", "path": _MCP_LIST_ROUTE, "route": None, "query_string": b""}
-    )
-    RouteChecks.should_call_route(_MCP_LIST_ROUTE, auth, native_request)
-    await _authorize_native_role(_MCP_LIST_ROUTE, native_request, auth)
-    mcp.reject_disallowed_mcp_client(request.headers, auth)
+    mcp_auth: Final = _mcp_session_auth(auth)
+    native_request: Final = _mcp_list_request(request)
+    RouteChecks.should_call_route(_MCP_LIST_ROUTE, mcp_auth, native_request)
+    await _authorize_native_role(_MCP_LIST_ROUTE, native_request, mcp_auth)
+    mcp.reject_disallowed_mcp_client(request.headers, mcp_auth)
     async with mcp.global_mcp_server_manager.catalog.operation():
-        ids, _ = await mcp.permitted_mcp_server_ids(request, await mcp.acting_user_auth(auth))
+        acting: Final = await mcp.acting_user_auth(mcp_auth)
+        ids, _ = await mcp.permitted_mcp_server_ids(native_request, acting)
+        resolved: Final = tuple(
+            server
+            for server_id in ids
+            if (server := mcp.global_mcp_server_manager.get_mcp_server_by_id(server_id)) is not None
+        )
+        connected_ids: Final = await _connected_oauth_server_ids(resolved, acting)
         return {
             server.server_id: _ChatMCPServer(
                 id=server.server_id,
                 name=server.alias or server.server_name or server.name,
                 logo_url=(server.mcp_info or {}).get("logo_url"),
+                requires_user_oauth=_requires_user_oauth(server),
+                oauth_connected=server.server_id in connected_ids,
             )
-            for server_id in ids
-            if (server := mcp.global_mcp_server_manager.get_mcp_server_by_id(server_id)) is not None
+            for server in resolved
         }
 
 
@@ -207,21 +280,27 @@ async def _registered_toolsets(
     request: Request, auth: UserAPIKeyAuth, server_ids: tuple[str, ...]
 ) -> tuple[ChatToolset, ...]:
     from litellm.proxy.mcp_server import rest_endpoints as mcp
+    from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
 
-    servers: Final = await _chat_mcp_servers(request, auth)
+    mcp_auth: Final = _mcp_session_auth(auth)
+    servers: Final = await _chat_mcp_servers(request, mcp_auth)
     if any(server_id not in servers for server_id in server_ids):
         raise HTTPException(403, "MCP server unavailable")
-    RouteChecks.should_call_route(_MCP_CALL_ROUTE, auth, request)
-    await _authorize_native_role(_MCP_CALL_ROUTE, request, auth)
+    RouteChecks.should_call_route(_MCP_CALL_ROUTE, mcp_auth, request)
+    await _authorize_native_role(_MCP_CALL_ROUTE, request, mcp_auth)
 
     def toolset(server_id: str) -> ChatToolset:
+        server: Final = servers[server_id]
+
         async def call(name: str, arguments: Mapping[str, JsonValue]) -> object:
             payload: Final = {"name": name, "server_id": server_id, "arguments": dict(arguments)}
             # Paid calls need separate native budget admission before they can run inside a model turn.
             if not is_zero_cost_mcp_tool_call(_MCP_CALL_ROUTE, payload):
                 raise HTTPException(403, "Metered MCP tools are not supported in Chat")
-            native_auth: Final = auth.model_copy(update={"request_route": _MCP_CALL_ROUTE, "budget_reservation": None})
+            native_auth: Final = mcp_auth.model_copy(
+                update={"request_route": _MCP_CALL_ROUTE, "budget_reservation": None}
+            )
             return await mcp.call_tool_rest_api(
                 _request_with_body(request, payload, route=_MCP_CALL_ROUTE), native_auth
             )
@@ -229,19 +308,29 @@ async def _registered_toolsets(
         async def load() -> Sequence[ChatTool]:
             from mcp.types import Tool
 
-            listed: Final = await mcp.list_tool_rest_api(
-                request,
-                server_id=server_id,
-                mcp_server_name=None,
-                toolset_name=None,
-                include_disabled_tools=False,
-                user_api_key_dict=auth,
-            )
+            auth_message: Final = f"Connect {server.name} in Integrations before using its tools."
+            try:
+                listed: Final = await mcp.list_tool_rest_api(
+                    _mcp_list_request(request),
+                    server_id=server_id,
+                    mcp_server_name=None,
+                    toolset_name=None,
+                    include_disabled_tools=False,
+                    user_api_key_dict=mcp_auth,
+                )
+            except MCPUpstreamAuthError as exc:
+                raise MCPAuthorizationRequired(auth_message) from exc
+            except HTTPException as exc:
+                if exc.status_code == 401:
+                    raise MCPAuthorizationRequired(auth_message) from exc
+                raise
             if listed.get("error") is not None:
+                if server.requires_user_oauth and not server.oauth_connected:
+                    raise MCPAuthorizationRequired(auth_message)
                 raise RuntimeError("MCP catalog unavailable")
             definitions: Final = TypeAdapter(tuple[Tool, ...]).validate_python(listed.get("tools"))
             return tuple(
-                MCPTool(servers[server_id].name, tool.name, tool.description or "", tool.input_schema, call, server_id)
+                MCPTool(server.name, tool.name, tool.description or "", tool.input_schema, call, server_id)
                 for tool in definitions
                 if tool.name not in VIRTUAL_TOOL_NAMES
             )

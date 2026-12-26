@@ -59302,6 +59302,16 @@ export interface components {
             logo_url?: string | null;
             /** Name */
             name: string;
+            /**
+             * Oauth Connected
+             * @default false
+             */
+            oauth_connected: boolean;
+            /**
+             * Requires User Oauth
+             * @default false
+             */
+            requires_user_oauth: boolean;
         };
         /** _IncomingMessage */
         _IncomingMessage: {

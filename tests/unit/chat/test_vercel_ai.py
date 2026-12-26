@@ -363,3 +363,40 @@ def test_message_limit_counts_all_text_parts_and_skips_discarded_history(
     assert accepted.status_code == 200, accepted.text
     authorize.assert_awaited_once_with("owner", "default")
     assert completion.call_args.kwargs["messages"] == [{"role": "user", "content": "Hello"}]
+
+
+def test_mcp_authorization_required_surfaces_actionable_error_without_masking() -> None:
+    from litellm.chat import ChatTool, MCPAuthorizationRequired
+
+    class _UnauthorizedToolset:
+        async def tools(self) -> tuple[ChatTool, ...]:
+            raise MCPAuthorizationRequired("Connect Jira in Integrations before using its tools.")
+
+    class _BrokenToolset:
+        async def tools(self) -> tuple[ChatTool, ...]:
+            raise RuntimeError("secret upstream traceback")
+
+    store: Final = InMemoryChatStore()
+    chat: Final = Chat(default_model="default", store=store)
+    saved: Final = asyncio.run(chat.create_conversation(owner="owner"))
+
+    async def resolve_mcp(server_ids: tuple[str, ...]) -> tuple[_UnauthorizedToolset | _BrokenToolset, ...]:
+        return (_UnauthorizedToolset(),) if server_ids == ("oauth",) else (_BrokenToolset(),)
+
+    runtime: Final = ChatRouterBackend(store, chat, AsyncMock(return_value=None), resolve_mcp=resolve_mcp)
+    app: Final = FastAPI()
+    app.include_router(create_chat_router(principal=lambda: "owner", backend=lambda: runtime))
+    message: Final = {"id": "prompt", "role": "user", "parts": [{"type": "text", "text": "Hi"}]}
+    with TestClient(app) as client:
+        auth_error: Final = client.post(
+            "/vercel-ai/chat",
+            json={"id": saved.id, "model": "default", "mcp_server_ids": ["oauth"], "message": message},
+        )
+        generic_error: Final = client.post(
+            "/vercel-ai/chat",
+            json={"id": saved.id, "model": "default", "mcp_server_ids": ["broken"], "message": message},
+        )
+
+    assert "Connect Jira in Integrations before using its tools." in auth_error.text
+    assert "The chat turn failed." in generic_error.text
+    assert "secret upstream traceback" not in generic_error.text
