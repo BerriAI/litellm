@@ -407,7 +407,13 @@ def _typed_param_value(name: str, value: str) -> JsonValue:
         return value if _admits_text(declared.annotation) else _container_or_text(value)
     chat_params: Final = _chat_params()
     if name not in chat_params:
-        return _undeclared_value(value)
+        undeclared: Final = _undeclared_value(value)
+        if undeclared is None:
+            raise click.UsageError(
+                f"--param {name}=null sends nothing the proxy stores, so leave it out, "
+                f"or send the text null with -p {name}='\"null\"'"
+            )
+        return undeclared
     annotation: Final = chat_params[name]
     kind: Final = _scalar_type(annotation)
     if kind is None:

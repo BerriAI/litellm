@@ -650,8 +650,6 @@ def test_models_json_params_go_out_parsed_unless_the_param_takes_only_text_or_is
             "-p",
             "thinking=true",
             "-p",
-            "custom_null=null",
-            "-p",
             "custom_number=1e5",
         ],
     )
@@ -665,7 +663,6 @@ def test_models_json_params_go_out_parsed_unless_the_param_takes_only_text_or_is
         "vertex_credentials": '{"type": "service_account"}',
         "api_key": '{"secret_name": "openai"}',
         "thinking": True,
-        "custom_null": None,
         "custom_number": 100000.0,
     }
 
@@ -688,3 +685,31 @@ def test_models_add_help_says_the_upstream_model_param_is_required(cli_runner):
 
     assert result.exit_code == 0, result.output
     assert "-p model=<provider>/<model>" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize(
+    ("command", "sender"),
+    [
+        (["add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol"], "new"),
+        (["update", "model-123"], "update"),
+    ],
+)
+def test_models_commands_refuse_a_bare_null_for_a_param_litellm_does_not_declare(
+    mock_client, cli_runner, command, sender
+):
+    result = cli_runner.invoke(cli, ["models", *command, "-p", "custom_meta=null"])
+
+    assert result.exit_code == 2, result.output
+    assert "--param custom_meta=null sends nothing the proxy stores" in result.output
+    getattr(mock_client.return_value.models, sender).assert_not_called()
+
+
+def test_models_add_sends_a_quoted_null_as_text(mock_client, cli_runner):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", 'custom_meta="null"']
+    )
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.return_value.models.new.call_args.kwargs["model_params"]["custom_meta"] == "null"
