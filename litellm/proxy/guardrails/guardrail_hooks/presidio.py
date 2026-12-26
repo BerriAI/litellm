@@ -348,6 +348,7 @@ _JSON_ESCAPED_CHARS: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", 
 _WHITESPACE_ESCAPE: Final = re.compile(r"\\(?:[ntrfv]|x0[9a-dA-D]|u000[9a-dA-D])")
 _ESCAPE_RUN: Final = re.compile(f"(?:{_WHITESPACE_ESCAPE.pattern})+")
 _VALUE_START: Final = re.compile(r"[(+]|[^\W_a-z]")
+_WHITESPACE_ESCAPED_CHARS: Final = MappingProxyType({"n": "\n", "t": "\t", "r": "\r", "f": "\f", "v": "\v"})
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
 
 
@@ -675,8 +676,38 @@ def _is_before_a_value(escapes: re.Match[str]) -> bool:
     return _VALUE_START.match(escapes.string, escapes.end()) is not None
 
 
-def _as_line_break(escape: re.Match[str]) -> str:
-    return " \n" + " " * (len(escape[0]) - 2)
+def _escaped_character(escape: re.Match[str]) -> str:
+    code: Final = escape[0][1:]
+    return _WHITESPACE_ESCAPED_CHARS.get(code) or chr(int(code[1:], 16))
+
+
+@dataclass(frozen=True, slots=True)
+class _EscapesDecoded:
+    text: str
+    escape_offsets: tuple[int, ...]
+    lengths_dropped_through: tuple[int, ...]
+
+    def original_offset(self, offset: int) -> int:
+        escapes_before: Final = bisect_left(self.escape_offsets, offset)
+        return offset + (self.lengths_dropped_through[escapes_before - 1] if escapes_before else 0)
+
+    def at_original_offsets(self, item: PresidioAnalyzeResponseItem) -> PresidioAnalyzeResponseItem:
+        return item | {
+            "start": self.original_offset(item.get("start") or 0),
+            "end": self.original_offset(item.get("end") or 0),
+        }
+
+
+def _escapes_decoded(text: str) -> _EscapesDecoded:
+    escapes: Final = tuple(_WHITESPACE_ESCAPE.finditer(text))
+    lengths_dropped_through: Final = tuple(accumulate(len(escape[0]) - 1 for escape in escapes))
+    return _EscapesDecoded(
+        text=_WHITESPACE_ESCAPE.sub(_escaped_character, text),
+        escape_offsets=tuple(
+            escape.start() - dropped for escape, dropped in zip(escapes, (0, *lengths_dropped_through))
+        ),
+        lengths_dropped_through=lengths_dropped_through,
+    )
 
 
 def _moved_past_its_escapes(
@@ -982,9 +1013,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         right after a literal whitespace escape such as ``\\n``, ``\\t`` or
         ``\\x0a``. When such an escape comes right before a character a value
         can start with (a digit, an uppercase or non-ASCII letter, ``(`` or
-        ``+``), the text is analyzed again with every whitespace escape as a
-        space and a line break, so a detected name stops at one as it would at
-        a real line break. The detections of that reading that start right
+        ``+``), the text is analyzed again with every whitespace escape decoded
+        to the character it stands for, as a shell or JSON reader would, and
+        that reading's offsets are mapped back. Its detections that start right
         after such a run of escapes, end right before one, or reach across one
         are added after the first reading's. A first-reading detection that
         starts inside such a run starts after it instead, and of the detections
@@ -1022,9 +1053,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if not runs:
             return await self._analyze_text_once(text, presidio_config, request_data)
         found: Final = await self._analyze_text_once(text, presidio_config, request_data)
-        found_with_line_breaks: Final = await self._analyze_text_once(
-            _WHITESPACE_ESCAPE.sub(_as_line_break, text), presidio_config, request_data
-        )
+        decoded: Final = _escapes_decoded(text)
+        found_in_decoded: Final = await self._analyze_text_once(decoded.text, presidio_config, request_data)
+        found_with_line_breaks: Final = tuple(map(decoded.at_original_offsets, found_in_decoded))
         run_starts: Final = tuple(run_start for run_start, _ in runs)
         run_ends: Final = tuple(run_end for _, run_end in runs)
         run_start_set: Final = frozenset(run_starts)

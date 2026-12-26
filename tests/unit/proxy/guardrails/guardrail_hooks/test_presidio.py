@@ -3944,9 +3944,9 @@ async def test_a_value_both_readings_find_is_reported_once_with_its_higher_score
 
 
 @pytest.mark.asyncio
-async def test_a_run_of_escapes_before_a_phone_is_blanked_whole_so_its_context_word_stays_next_to_it():
+async def test_a_run_of_escapes_before_a_phone_is_read_whole_so_its_context_word_stays_next_to_it():
     async with _guardrail_over_regex_presidio(
-        PiiEntityType.PHONE_NUMBER, re.compile(r"(?<=Phone:\s{4})\d{3}-\d{3}-\d{4}"), PiiAction.MASK
+        PiiEntityType.PHONE_NUMBER, re.compile(r"(?<=Phone:\r\n)\d{3}-\d{3}-\d{4}"), PiiAction.MASK
     ) as guardrail:
         masked: Final = await guardrail.check_pii(
             text=f"Phone:\\r\\n{_PHONE}", output_parse_pii=False, presidio_config=None, request_data={}
@@ -4213,7 +4213,7 @@ async def test_an_escape_before_a_lowercase_letter_is_read_as_part_of_the_word()
 @pytest.mark.asyncio
 async def test_a_detection_the_spaced_reading_finds_away_from_an_escape_is_not_added():
     async with _guardrail_over_regex_presidio(
-        PiiEntityType.PERSON, re.compile("Email(?=:  )"), PiiAction.MASK
+        PiiEntityType.PERSON, re.compile("Email(?=:\n)"), PiiAction.MASK
     ) as guardrail:
         masked: Final = await guardrail.check_pii(
             text="Email:\\nJohn", output_parse_pii=False, presidio_config=None, request_data={}
