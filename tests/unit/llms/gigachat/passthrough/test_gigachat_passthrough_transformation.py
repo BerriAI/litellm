@@ -185,8 +185,8 @@ class TestGigaChatPassthroughConfig:
         )
 
         assert isinstance(complete_url, httpx.URL)
-        assert "gigachat.devices.sberbank.ru" in str(complete_url)
-        assert base_target_url == "https://gigachat.devices.sberbank.ru/api/v1"
+        assert str(complete_url) == "https://api.giga.chat/v1/models"
+        assert base_target_url == "https://api.giga.chat/v1"
 
     def test_get_complete_url_no_api_base_raises(self):
         """Test that exception is raised when no api_base can be resolved."""
@@ -459,7 +459,7 @@ class TestGigaChatPassthroughConfig:
         """Test get_api_base falls back to GIGACHAT_BASE_URL."""
         mock_get_secret.return_value = None
         result = GigaChatPassthroughConfig.get_api_base(api_base=None)
-        assert result == "https://gigachat.devices.sberbank.ru/api/v1"
+        assert result == "https://api.giga.chat/v1"
 
     @patch(  # test-quality-ok: patching litellm internal for unit test isolation
         "litellm.llms.gigachat.passthrough.transformation.get_secret_str"

@@ -59,7 +59,7 @@ class GigaChatEmbeddingConfig(BaseEmbeddingConfig):
     """
     Configuration class for GigaChat Embeddings API.
 
-    GigaChat embeddings endpoint: POST /api/v1/embeddings
+    GigaChat embeddings endpoint: POST /v1/embeddings
     """
 
     def __init__(self) -> None:

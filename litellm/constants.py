@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.env_utils import (
     get_env_int_or_none,
 )
 
+GIGACHAT_BASE_URL: Final = "https://api.giga.chat/v1"
 MICROSOFT_GRAPH_BETA_BASE: Final = "https://graph.microsoft.com/beta"
 PREFIX_BLOCK_HASHES_BLOCK_SIZE: Final = get_env_int_in_range(
     "LITELLM_PREFIX_BLOCK_HASHES_BLOCK_SIZE", 512, minimum=1, maximum=sys.maxsize

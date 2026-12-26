@@ -207,3 +207,20 @@ class TestGigachatApiBaseResolvesProvider:
         assert dynamic_api_key == "gigachat-key-from-env"
         assert returned_api_base == "https://gigachat.devices.sberbank.ru/api/v1"
         assert model == "GigaChat-2"
+
+
+    def test_gigachat_prefixed_model_uses_current_default_api_base(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("GIGACHAT_API_BASE", raising=False)
+        monkeypatch.delenv("GIGACHAT_API_KEY", raising=False)
+
+        assert get_llm_provider(model="gigachat/GigaChat-2") == (
+            "GigaChat-2",
+            "gigachat",
+            None,
+            "https://api.giga.chat/v1",
+        ), (
+            "GigaChat REST migration, 2026-12-04: "
+            "https://developers.sber.ru/docs/ru/gigachat/api/reference/rest/gigachat-api"
+        )

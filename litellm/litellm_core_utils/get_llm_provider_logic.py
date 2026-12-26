@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.constants import (
+    GIGACHAT_BASE_URL,
     NADIR_DEFAULT_API_BASE,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     REPLICATE_MODEL_NAME_WITH_ID_LENGTH,
@@ -1045,7 +1046,7 @@ def _get_openai_compatible_provider_info(
         api_base = api_base or get_secret_str("MANUS_API_BASE") or "https://api.manus.im"
         dynamic_api_key = api_key or get_secret_str("MANUS_API_KEY")
     elif custom_llm_provider == "gigachat":
-        api_base = api_base or get_secret_str("GIGACHAT_API_BASE") or "https://gigachat.devices.sberbank.ru/api/v1"
+        api_base = api_base or get_secret_str("GIGACHAT_API_BASE") or GIGACHAT_BASE_URL
         dynamic_api_key = api_key or get_secret_str("GIGACHAT_API_KEY")
 
     if api_base is not None and not isinstance(api_base, str):
