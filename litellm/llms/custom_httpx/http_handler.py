@@ -501,6 +501,20 @@ def _prepare_request_data_and_content(
     return request_data, _repair_surrogates(request_content) if isinstance(request_content, str) else request_content
 
 
+def _rewind_files(files: RequestFiles | None) -> None:
+    """Rewind any file-like objects in files to the beginning for retrying requests."""
+    if not files:
+        return
+    items = files.values() if isinstance(files, Mapping) else (item[1] for item in files if len(item) > 1)
+    for item in items:
+        target = item[1] if isinstance(item, tuple) and len(item) > 1 else item
+        if hasattr(target, "seek") and callable(target.seek):
+            try:
+                target.seek(0)
+            except Exception:
+                pass
+
+
 # Cache for SSL contexts to avoid creating duplicate contexts with the same configuration
 _ssl_context_cache: Final[dict[tuple[str | None, str | None, str | None, bool], ssl.SSLContext]] = {}
 _rsa_key_exchange_and_chacha20_excluded: Final = threading.Event()
@@ -1307,6 +1321,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
+                _rewind_files(files)
                 retried: Final = await self.single_connection_request(
                     url=url,
                     method="POST",
@@ -1318,6 +1333,7 @@ class AsyncHTTPHandler:
                     stream=stream,
                     content=content,
                     follow_redirects=follow_redirects,
+                    files=files,
                 )
             except BaseException:
                 await _close_retry_client(new_client)
@@ -1526,6 +1542,7 @@ class AsyncHTTPHandler:
         stream: bool = False,
         content: _RequestContent | None = None,
         follow_redirects: bool | None = None,
+        files: RequestFiles | None = None,
     ):
         """
         Making request for a single connection client.
@@ -1545,6 +1562,7 @@ class AsyncHTTPHandler:
             params=params,
             headers=await _with_refreshed_bearer(headers, url, self.token_exchange_engine),
             content=request_content,
+            files=files,
         )
         response: Final = await client.send(req, stream=stream, follow_redirects=_follow_redirects)
         try:
