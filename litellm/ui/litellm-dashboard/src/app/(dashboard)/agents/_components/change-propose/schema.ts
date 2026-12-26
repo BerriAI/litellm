@@ -15,7 +15,6 @@ const fields = {
   forward: edit,
 };
 
-/** Only what the member changed themselves. A field left alone stays undefined and follows the agent. */
 export const proposalEditsSchema = z.object(fields);
 
 export type ProposalEdits = z.infer<typeof proposalEditsSchema>;
