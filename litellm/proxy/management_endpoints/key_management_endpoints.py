@@ -256,6 +256,7 @@ from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
+from litellm.repositories.metadata_rebase import rebase_metadata_update, without_unchanged_metadata
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -3423,6 +3424,14 @@ async def _write_guarded_project_assignment(
     )
 
 
+async def _rebase_key_update(
+    tx: _KeyUpdateTx, hashed_token: str, existing_key_row: LiteLLM_VerificationToken, data: Mapping[str, object]
+) -> Mapping[str, object]:
+    table: Final = "LiteLLM_VerificationToken"
+    rebased: Final = await rebase_budget_limits_update(tx, table, hashed_token, existing_key_row.budget_limits, data)
+    return await rebase_metadata_update(tx, table, hashed_token, existing_key_row.metadata, rebased)
+
+
 async def _update_key_row_assigning_project(
     prisma_client: PrismaClient,
     key: str,
@@ -3445,11 +3454,10 @@ async def _update_key_row_assigning_project(
             table=tx.litellm_verificationtoken,
             hashed_token=hashed_token,
             existing_key_row=existing_key_row,
-            data=await rebase_budget_limits_update(
+            data=await _rebase_key_update(
                 tx,
-                "LiteLLM_VerificationToken",
                 hashed_token,
-                existing_key_row.budget_limits,
+                existing_key_row,
                 with_settings_updated_at(
                     prisma_client.jsonify_object(MappingProxyType({**update_values, "token": hashed_token}))
                 ),
@@ -3495,11 +3503,10 @@ async def _update_key_row_with_soft_budget(
             changed_by=changed_by,
         )
         include_object_permission: Final[prisma.types.LiteLLM_VerificationTokenInclude] = {"object_permission": True}
-        update_payload: Final = await rebase_budget_limits_update(
+        update_payload: Final = await _rebase_key_update(
             tx,
-            "LiteLLM_VerificationToken",
             hashed_token,
-            existing_key_row.budget_limits,
+            existing_key_row,
             with_settings_updated_at(
                 prisma_client.jsonify_object(MappingProxyType({**update_values, "token": hashed_token}))
             ),
@@ -3561,10 +3568,11 @@ async def _write_key_update_in_tx(
         if soft_budget_change is None
         else await _key_row_after_soft_budget_write(tx, data, existing_key_row, soft_budget_change)
     )
-    rebased: Final = await rebase_budget_limits_update(
-        tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, key_row
-    )
+    rebased: Final = await _rebase_key_update(tx, hashed_token, existing_key_row, key_row)
     return await tx.litellm_verificationtoken.update(where={"token": hashed_token}, data=rebased, include=include)
+
+
+_KEY_FIELDS_WRITTEN_UNDER_LOCK: Final = frozenset({"budget_limits", "budget_duration", "metadata"})
 
 
 async def _write_key_update(
@@ -3574,7 +3582,7 @@ async def _write_key_update(
     existing_key_row: LiteLLM_VerificationToken,
     include: Mapping[str, object] | None = None,
 ) -> "prisma_models.LiteLLM_VerificationToken | None":
-    if "budget_limits" not in data and "budget_duration" not in data:
+    if not data.keys() & _KEY_FIELDS_WRITTEN_UNDER_LOCK:
         return await VerificationTokenRepository(prisma_client).table.update(
             where={"token": hashed_token}, data=data, include=include
         )
@@ -3594,17 +3602,18 @@ async def _update_key_row(
     update_values: Mapping[str, object],
     existing_key_row: LiteLLM_VerificationToken,
 ) -> _KeyUpdateResult | None:
-    if "budget_limits" in update_values or "budget_duration" in update_values:
+    changed_values: Final = without_unchanged_metadata(existing_key_row.metadata, update_values)
+    if changed_values.keys() & _KEY_FIELDS_WRITTEN_UNDER_LOCK:
         hashed_token: Final = hash_token_if_needed(key)
         updated: Final = await _write_key_update(
             prisma_client,
             hashed_token,
-            with_settings_updated_at(prisma_client.jsonify_object({**update_values, "token": hashed_token})),
+            with_settings_updated_at(prisma_client.jsonify_object({**changed_values, "token": hashed_token})),
             existing_key_row,
             include={"object_permission": True},
         )
         return {"token": hashed_token, "data": updated.model_dump() if updated is not None else {}}
-    key_update_data: Final = MappingProxyType({**update_values, "token": key})
+    key_update_data: Final = MappingProxyType({**changed_values, "token": key})
     response: Final = await prisma_client.update_data(token=key, data=key_update_data)
     if response is None:
         return None

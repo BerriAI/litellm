@@ -8111,7 +8111,7 @@ def _written_key_row(prisma: AsyncMock) -> Mapping[str, object]:
     assert isinstance(written["settings_updated_at"], datetime)
     return {
         **{key: value for key, value in written.items() if key != "settings_updated_at"},
-        "metadata": json.loads(written["metadata"]),
+        **({"metadata": json.loads(written["metadata"])} if "metadata" in written else {}),
     }
 
 
@@ -8168,7 +8168,7 @@ async def test_bulk_update_keys_applies_owner_and_period_changes_without_overwri
 ) -> None:
     written: Final = _written_key_row(await _bulk_update_one_key(monkeypatch, item_payload))
 
-    assert written == {"token": _BULK_UPDATE_TOKEN, "metadata": {"purpose": "unchanged"}, **expected_changes}
+    assert written == {"token": _BULK_UPDATE_TOKEN, **expected_changes}
 
 
 @pytest.mark.asyncio
@@ -8181,7 +8181,6 @@ async def test_bulk_update_keys_new_period_reschedules_the_budget_without_changi
     assert {field: value for field, value in written.items() if field != "budget_reset_at"} == {
         "token": _BULK_UPDATE_TOKEN,
         "budget_duration": "7d",
-        "metadata": {"purpose": "unchanged"},
     }
 
 
@@ -19675,7 +19674,7 @@ async def test_team_admin_can_edit_the_cache_policy_on_their_own_team_key(
     existing: Final = LiteLLM_VerificationToken(
         token=token, user_id="alice", created_by="alice", team_id=team_id
     )
-    prisma_client: Final = _wire_update_key_fn(monkeypatch, existing)
+    key_write: Final = _key_write_under_lock(_wire_update_key_fn(monkeypatch, existing), existing, existing)
     request: Final = MagicMock(query_params={})
     metadata: Final = {"cache_params": {"enabled": False}}
 
@@ -19686,7 +19685,7 @@ async def test_team_admin_can_edit_the_cache_policy_on_their_own_team_key(
         litellm_changed_by=None,
     )
 
-    assert prisma_client.update_data.call_args.kwargs["data"]["metadata"] == metadata
+    assert json.loads(key_write.call_args.kwargs["data"]["metadata"]) == metadata
 
 
 @pytest.mark.asyncio
@@ -20472,6 +20471,19 @@ def _estimate_key_row(token: str, metadata: dict):
         "max_budget": 10.0,
     }
     return existing_key
+
+
+def _key_write_under_lock(prisma_client: MagicMock, existing_key: LiteLLM_VerificationToken, updated: object) -> AsyncMock:
+    key_write: Final = AsyncMock(return_value=updated)
+    transaction: Final = SimpleNamespace(
+        query_raw=AsyncMock(return_value=[{"metadata": existing_key.metadata}]),
+        litellm_verificationtoken=SimpleNamespace(update=key_write),
+    )
+    prisma_client.jsonify_object = lambda data: dict(data)
+    prisma_client.tx = MagicMock()
+    prisma_client.tx.return_value.__aenter__ = AsyncMock(return_value=transaction)
+    prisma_client.tx.return_value.__aexit__ = AsyncMock(return_value=False)
+    return key_write
 
 
 def _wire_update_key_fn(
@@ -24159,7 +24171,7 @@ async def test_bulk_key_update_rejects_project_team_change_and_allows_other_fiel
         "team_id": _OWNERSHIP_PROJECT_TEAM,
         "project_id": _OWNED_PROJECT,
     }
-    mock_prisma_client.update_data = AsyncMock(return_value={"data": updated_key})
+    key_write: Final = _key_write_under_lock(mock_prisma_client, existing_key_row, updated_key)
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", MagicMock())
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock())
 
@@ -24222,8 +24234,8 @@ async def test_bulk_key_update_rejects_project_team_change_and_allows_other_fiel
     assert existing_permission.model_dump() == permission_before
     permission_upsert.assert_not_awaited()
     budget_update.assert_not_awaited()
-    mock_prisma_client.tx.assert_not_called()
-    mock_prisma_client.update_data.assert_awaited_once()
+    key_write.assert_awaited_once()
+    mock_prisma_client.update_data.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
