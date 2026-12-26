@@ -323,6 +323,7 @@ describe("provider_info_helpers", () => {
         Providers.PG_VECTOR,
         Providers.PREDIBASE,
         Providers.Sail,
+        Providers.SPARKRAY,
         Providers.StreamLake,
         Providers.WANDB,
         Providers.ZAI,
@@ -488,6 +489,10 @@ describe("provider_info_helpers", () => {
 
     it("shows a Cysuo model example when the catalog is unavailable", () => {
       expect(getPlaceholder("CYSUO")).toBe("cysuo/deepseek-v4.1-flash-1017");
+    });
+
+    it("shows a SparkRay model example when the catalog is unavailable", () => {
+      expect(getPlaceholder("SPARKRAY")).toBe("sparkray/deepseek/v4.1-flash/chat");
     });
 
     it("should return a perplexity_orchestrator/ placeholder for the Perplexity Orchestrator provider", () => {

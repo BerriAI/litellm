@@ -549,7 +549,7 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "ollama", "ollama_chat", "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail",
     "perplexity", "perplexity_orchestrator", "petals",
     "pinstripes", "poe", "prism", "publicai", "qwen_ai_platform", "qwencloud", "refuseless", "reka", "resetdata", "sail",
-    "sambanova", "sarvam", "scaleway", "scx-ai", "snowflake", "streamlake", "synthetic", "tencent", "tensormesh",
+    "sambanova", "sarvam", "scaleway", "scx-ai", "snowflake", "sparkray", "streamlake", "synthetic", "tencent", "tensormesh",
     "text-completion-codestral", "text-completion-inception", "text-completion-openai", "together_ai", "v0",
     "vercel_ai_gateway", "vispark", "volcengine", "wally", "wandb", "xai", "xiaomi_mimo", "xinference", "zai",
     "zerogpu",
@@ -615,7 +615,7 @@ EMBEDDING_ROUTES: Final = MappingProxyType(
                 "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai", "litellm_proxy",
                 "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
                 "openai_like", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform", "qwencloud", "sambanova",
-                "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine", "voyage", "wandb",
+                "snowflake", "sparkray", "together_ai", "triton", "vercel_ai_gateway", "volcengine", "voyage", "wandb",
                 "xinference",
             )
         },
