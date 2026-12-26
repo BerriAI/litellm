@@ -10,8 +10,13 @@ from pydantic import TypeAdapter, ValidationError
 from litellm._logging import verbose_proxy_logger
 from litellm.models.agent_session import SessionStanding
 from litellm.models.service import PersonServices, StoredService
+from litellm.proxy.agent_sessions.errors import SessionRefusal
+from litellm.proxy.agent_sessions.gate import AdmittedSession
 from litellm.types.proxy.services import (
+    SERVICE_DEFINITION,
     SERVICE_PATH_PREFIX,
+    HttpService,
+    PostgresService,
     ServiceAccess,
     ServiceDefinition,
     ServiceListing,
@@ -20,6 +25,7 @@ from litellm.types.proxy.services import (
 
 ConnectUrl: TypeAlias = Callable[[str], str]
 
+_NOT_GIVEN: Final = SessionRefusal("service_not_in_session", "Not given to this run, or no such service")
 _CONFIG: Final = TypeAdapter(tuple[ServiceDefinition, ...])
 
 
@@ -46,7 +52,7 @@ def parse_config_services(raw: object) -> Mapping[str, Service]:
 def read_stored_service(row: StoredService) -> Service | None:
     try:
         described: Final = {**row.settings, **row.model_dump(exclude={"service_id", "settings"})}
-        return Service(row.service_id, ServiceDefinition.model_validate(described))
+        return Service(row.service_id, SERVICE_DEFINITION.validate_python(described))
     except ValidationError as error:
         verbose_proxy_logger.error(
             "Stored service %s is not usable: %s fields are wrong", row.name, error.error_count()
@@ -81,6 +87,12 @@ def reachable_services(person: PersonServices, configured: Mapping[str, Service]
     given: Final = frozenset(person.team_services)
     names: Final = given & frozenset(person.person_services) if person.person_services else given
     return _known_services(names, person.stored_services, configured)
+
+
+def given_service(session: AdmittedSession, configured: Mapping[str, Service], name: str) -> Service | SessionRefusal:
+    """The service a session calls by name, of any type, when it still has it."""
+    grant: Final = session.grant
+    return usable_services(session.standing, configured, grant.user_id, grant.services).get(name) or _NOT_GIVEN
 
 
 def _known_services(
@@ -123,6 +135,18 @@ def service_access(
     )
 
 
+def service_url(service: ServiceDefinition) -> str:
+    match service:
+        case HttpService(url=url):
+            return url
+        case PostgresService(host=host, database=database):
+            return f"postgres://{host}/{database}"
+
+
+def other_hosts(service: ServiceDefinition) -> tuple[str, ...]:
+    return service.extra_hosts if isinstance(service, HttpService) else ()
+
+
 def service_listing(service: Service, connected: Collection[str], connect_url: ConnectUrl) -> ServiceListing:
     definition: Final = service.definition
     access: Final = service_access(definition.name, service, connected, connect_url)
@@ -131,8 +155,9 @@ def service_listing(service: Service, connected: Collection[str], connect_url: C
         base_url=access.base_url,
         status=access.status,
         connect_url=access.connect_url,
-        url=definition.url,
-        extra_hosts=definition.extra_hosts,
-        allow=definition.allow,
+        type=definition.type,
+        url=service_url(definition),
+        extra_hosts=other_hosts(definition),
+        allow=definition.allow if isinstance(definition, HttpService) else (),
         how_to_use=definition.how_to_use,
     )

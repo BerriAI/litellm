@@ -28,6 +28,7 @@ SessionErrorCode: TypeAlias = Literal[
     "credential_unavailable",
     "api_unreachable",
     "api_timeout",
+    "too_many_connections",
 ]
 
 _STATUS: Final[Mapping[SessionErrorCode, int]] = MappingProxyType(
@@ -49,6 +50,7 @@ _STATUS: Final[Mapping[SessionErrorCode, int]] = MappingProxyType(
         "credential_unavailable": 503,
         "api_unreachable": 502,
         "api_timeout": 504,
+        "too_many_connections": 429,
     }
 )
 

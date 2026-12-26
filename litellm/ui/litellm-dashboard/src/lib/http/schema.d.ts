@@ -1241,6 +1241,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/apis/": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * WebSocket: connect_to_service
+         * @description WebSocket connection endpoint
+         */
+        get: operations["websocket_connect_to_service"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/apis/{service}": {
         parameters: {
             query?: never;
@@ -25482,7 +25502,7 @@ export interface paths {
         put?: never;
         /**
          * Create Service
-         * @description Add an API that agent sessions can be given. Grant it with `services` in the `object_permission` of an agent
+         * @description Add an API or a database that agent sessions can be given. Grant it with `services` in the `object_permission` of an agent
          *     and a team, or with `access_service_names` in an access group.
          */
         post: operations["create_service_v1_services_post"];
@@ -35811,7 +35831,7 @@ export interface components {
              * Services
              * @description APIs that agent sessions can call at /apis/{name}, with a key that LiteLLM adds on the way
              */
-            services?: components["schemas"]["ServiceDefinition"][] | null;
+            services?: (components["schemas"]["HttpService"] | components["schemas"]["PostgresService"])[] | null;
             /**
              * Worker Registry
              * @description Global Control Plane: the independent proxy instances this instance's admin UI manages. Setting it makes this a control plane, which serves the UI and does not route LLM requests. Enterprise-only
@@ -37031,6 +37051,13 @@ export interface components {
              * @default 0
              */
             total_tokens: number;
+        };
+        /** DatabaseLogin */
+        DatabaseLogin: {
+            /** Password Ref */
+            password_ref: string;
+            /** Username Ref */
+            username_ref: string;
         };
         /** Date */
         Date: {
@@ -39418,6 +39445,58 @@ export interface components {
              * @description The name of the secret that holds the key. Left out when each person connects their own
              */
             ref?: string | null;
+        };
+        /** HttpService */
+        HttpService: {
+            /**
+             * Allow
+             * @default [
+             *       {
+             *         "methods": [
+             *           "GET",
+             *           "HEAD"
+             *         ],
+             *         "paths": [
+             *           "/*"
+             *         ]
+             *       }
+             *     ]
+             */
+            allow: components["schemas"]["ServiceRule"][];
+            /** Auth */
+            auth: (components["schemas"]["HeaderPlacement"] | components["schemas"]["BasicPlacement"] | components["schemas"]["QueryPlacement"])[];
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Extra Hosts
+             * @description Other hosts of the same API. A request picks one with the x-litellm-service-host header
+             * @default []
+             */
+            extra_hosts: string[];
+            /**
+             * How To Use
+             * @default
+             */
+            how_to_use: string;
+            /** Name */
+            name: string;
+            /**
+             * Source
+             * @description Where the key is. `default` for one everyone shares, in the proxy's own secret manager, or the name of a manager in `secret_managers`. `user` when each person connects theirs
+             * @default default
+             */
+            source: string;
+            /**
+             * Type
+             * @default http
+             * @constant
+             */
+            type: "http";
+            /** Url */
+            url: string;
         };
         /** HttpxBlobType */
         HttpxBlobType: {
@@ -49220,6 +49299,55 @@ export interface components {
              */
             version_status: string;
         };
+        /**
+         * PostgresService
+         * @description A Postgres database. What an agent may do in it is up to the rights of the account LiteLLM logs in with.
+         */
+        PostgresService: {
+            auth: components["schemas"]["DatabaseLogin"];
+            /**
+             * Ca Cert
+             * @description The authority that signed the database's certificate, as PEM text. Left out when this machine already trusts it
+             */
+            ca_cert?: string | null;
+            /** Database */
+            database: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Host
+             * @description Host name, with a port unless it is 5432
+             */
+            host: string;
+            /**
+             * How To Use
+             * @default
+             */
+            how_to_use: string;
+            /** Name */
+            name: string;
+            /**
+             * Source
+             * @description Where the key is. `default` for one everyone shares, in the proxy's own secret manager, or the name of a manager in `secret_managers`. `user` when each person connects theirs
+             * @default default
+             */
+            source: string;
+            /**
+             * Tls
+             * @description `off` only for a database on a trusted network
+             * @default required
+             * @enum {string}
+             */
+            tls: "required" | "off";
+            /**
+             * Type
+             * @constant
+             */
+            type: "postgres";
+        };
         /** PriceTier */
         PriceTier: {
             /** Costs */
@@ -53206,58 +53334,6 @@ export interface components {
             /** Name */
             name: string;
         };
-        /** ServiceDefinition */
-        ServiceDefinition: {
-            /**
-             * Allow
-             * @default [
-             *       {
-             *         "methods": [
-             *           "GET",
-             *           "HEAD"
-             *         ],
-             *         "paths": [
-             *           "/*"
-             *         ]
-             *       }
-             *     ]
-             */
-            allow: components["schemas"]["ServiceRule"][];
-            /** Auth */
-            auth: (components["schemas"]["HeaderPlacement"] | components["schemas"]["BasicPlacement"] | components["schemas"]["QueryPlacement"])[];
-            /**
-             * Enabled
-             * @default true
-             */
-            enabled: boolean;
-            /**
-             * Extra Hosts
-             * @description Other hosts of the same API. A request picks one with the x-litellm-service-host header
-             * @default []
-             */
-            extra_hosts: string[];
-            /**
-             * How To Use
-             * @default
-             */
-            how_to_use: string;
-            /** Name */
-            name: string;
-            /**
-             * Source
-             * @description Where the key is. `default` for one everyone shares, in the proxy's own secret manager, or the name of a manager in `secret_managers`. `user` when each person connects theirs
-             * @default default
-             */
-            source: string;
-            /**
-             * Type
-             * @default http
-             * @constant
-             */
-            type: "http";
-            /** Url */
-            url: string;
-        };
         /** ServiceListing */
         ServiceListing: {
             /** Allow */
@@ -53280,6 +53356,12 @@ export interface components {
              * @enum {string}
              */
             status: "ready" | "not_connected" | "not_allowed";
+            /**
+             * Type
+             * @description How to reach it. `http` takes requests under `base_url`. `postgres` takes a WebSocket at `base_url` with `/connect` added, which carries one client connection to the database
+             * @enum {string}
+             */
+            type: "http" | "postgres";
             /** Url */
             url: string;
         };
@@ -62764,6 +62846,24 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    websocket_connect_to_service: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description WebSocket Protocol Switched */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -99309,7 +99409,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ServiceDefinition"];
+                "application/json": components["schemas"]["HttpService"] | components["schemas"]["PostgresService"];
             };
         };
         responses: {
@@ -99319,7 +99419,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ServiceDefinition"];
+                    "application/json": components["schemas"]["HttpService"] | components["schemas"]["PostgresService"];
                 };
             };
             /** @description Validation Error */
@@ -99350,7 +99450,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ServiceDefinition"];
+                    "application/json": components["schemas"]["HttpService"] | components["schemas"]["PostgresService"];
                 };
             };
             /** @description Validation Error */
@@ -99375,7 +99475,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ServiceDefinition"];
+                "application/json": components["schemas"]["HttpService"] | components["schemas"]["PostgresService"];
             };
         };
         responses: {
@@ -99385,7 +99485,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ServiceDefinition"];
+                    "application/json": components["schemas"]["HttpService"] | components["schemas"]["PostgresService"];
                 };
             };
             /** @description Validation Error */

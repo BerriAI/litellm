@@ -27,6 +27,7 @@ rustls.workspace = true
 litellm-secret-value.workspace = true
 litellm-db.workspace = true
 litellm-db-resolve.workspace = true
+litellm-postgres-tunnel.workspace = true
 litellm-repositories.workspace = true
 litellm-spend-log-writer.workspace = true
 fancy-regex.workspace = true
@@ -98,7 +99,7 @@ serde_json.workspace = true
 strum.workspace = true
 veil.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "rt", "sync"] }
 
 [dev-dependencies]
 tracing.workspace = true

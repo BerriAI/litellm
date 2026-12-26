@@ -13,9 +13,9 @@ from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.proxy.services import (
     BasicPlacement,
     HeaderPlacement,
+    HttpService,
     Placement,
     QueryPlacement,
-    ServiceDefinition,
     placement_target,
 )
 
@@ -85,11 +85,11 @@ def _named_by_connection(headers: RawHeaders) -> frozenset[str]:
     return frozenset(name.strip().lower() for name in listed.decode("latin-1").split(","))
 
 
-def _targets(service: ServiceDefinition, kind: str) -> frozenset[str]:
+def _targets(service: HttpService, kind: str) -> frozenset[str]:
     return frozenset(name for place, name in map(placement_target, service.auth) if place == kind)
 
 
-def clean_request_headers(headers: RawHeaders, service: ServiceDefinition, key_header: str | None) -> RawHeaders:
+def clean_request_headers(headers: RawHeaders, service: HttpService, key_header: str | None) -> RawHeaders:
     """The caller's headers without any login, routing, or method override of theirs."""
     dropped: Final = (
         _DROPPED
@@ -106,7 +106,7 @@ def clean_request_headers(headers: RawHeaders, service: ServiceDefinition, key_h
     )
 
 
-def clean_query(query: str, service: ServiceDefinition) -> str:
+def clean_query(query: str, service: HttpService) -> str:
     """The caller's query byte for byte, without a parameter that holds a key's place or a session token."""
     names: Final = _targets(service, "query")
 

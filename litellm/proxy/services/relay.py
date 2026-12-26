@@ -14,15 +14,14 @@ from litellm.proxy.agent_sessions.errors import SessionRefusal, refusal_status
 from litellm.proxy.agent_sessions.gate import AdmittedSession
 from litellm.proxy.services.approvals import Approvals
 from litellm.proxy.services.call_log import ServiceCall
-from litellm.proxy.services.catalog import Service, usable_services
+from litellm.proxy.services.catalog import Service, base_url, given_service
 from litellm.proxy.services.connections import connect_url
 from litellm.proxy.services.keys import ServiceKeys
 from litellm.proxy.services.outgoing import outgoing_call, requested_path
 from litellm.proxy.services.paths import ServicePath
 from litellm.proxy.services.placement import hide_session_tokens
 from litellm.proxy.services.sending import send_call
-
-_NOT_GIVEN: Final = SessionRefusal("service_not_in_session", "Not given to this run, or no such service")
+from litellm.types.proxy.services import HttpService
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,17 +61,23 @@ class ServiceRelay:
         key_header: str | None,
     ) -> Response | SessionRefusal:
         grant: Final = session.grant
-        service: Final = usable_services(session.standing, self.configured(), grant.user_id, grant.services).get(name)
-        if service is None:
-            return _NOT_GIVEN
+        service: Final = given_service(session, self.configured(), name)
+        if isinstance(service, SessionRefusal):
+            return service
+        definition: Final = service.definition
+        if not isinstance(definition, HttpService):
+            return SessionRefusal(
+                "request_not_allowed",
+                f"{name} is a database, not an HTTP API. A client connects over a WebSocket at {base_url(name)}/connect",
+            )
         if isinstance(path, SessionRefusal):
             return path
         call: Final = await outgoing_call(
-            request, service, path, for_a_person=grant.user_id is not None, key_header=key_header
+            request, definition, path, for_a_person=grant.user_id is not None, key_header=key_header
         )
         if isinstance(call, SessionRefusal):
             return call
-        keys: Final = await self.keys.place(service, grant.user_id)
+        keys: Final = await self.keys.place(service, definition, grant.user_id)
         if isinstance(keys, SessionRefusal):
             connects: Final = keys.code == "credential_not_connected"
             return replace(keys, connect_url=connect_url(request, name)) if connects else keys

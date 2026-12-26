@@ -1,11 +1,23 @@
-"""An API that agent sessions reach through LiteLLM, which adds the key on the way."""
+"""What agent sessions reach through LiteLLM, which adds the key or the login on the way: HTTP APIs and databases."""
 
 import re
 from typing import Annotated, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    SecretStr,
+    StringConstraints,
+    Tag,
+    TypeAdapter,
+    model_validator,
+)
 
+from litellm.litellm_core_utils.untyped import is_mapping
 from litellm.types.secret_managers.named import DEFAULT_MANAGER, SecretManagerName
 
 SERVICE_PATH_PREFIX: Final = "/apis"
@@ -107,41 +119,100 @@ class ServiceRule(BaseModel):
 _READ_ONLY: Final = (ServiceRule(methods=("GET", "HEAD"), paths=("/*",)),)
 
 
-class ServiceDefinition(BaseModel):
+class _Service(BaseModel):
+    """What every type of service has."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    type: Literal["http"] = "http"
     name: ServiceName
+    source: SecretManagerName = Field(
+        default=DEFAULT_MANAGER,
+        description="Where the key is. `default` for one everyone shares, in the proxy's own secret manager, or the "
+        "name of a manager in `secret_managers`. `user` when each person connects theirs",
+    )
+    how_to_use: str = Field(default="", max_length=4000)
+    enabled: bool = True
+
+
+class HttpService(_Service):
+    type: Literal["http"] = "http"
     url: Annotated[str, AfterValidator(_checked_url)]
     extra_hosts: tuple[Annotated[str, AfterValidator(_checked_host)], ...] = Field(
         default=(),
         description=f"Other hosts of the same API. A request picks one with the {SERVICE_HOST_HEADER} header",
     )
     allow: tuple[ServiceRule, ...] = Field(default=_READ_ONLY, min_length=1)
-    source: SecretManagerName = Field(
-        default=DEFAULT_MANAGER,
-        description="Where the key is. `default` for one everyone shares, in the proxy's own secret manager, or the "
-        "name of a manager in `secret_managers`. `user` when each person connects theirs",
-    )
     auth: tuple[Placement, ...] = Field(min_length=1, max_length=8)
-    how_to_use: str = Field(default="", max_length=4000)
-    enabled: bool = True
 
     @model_validator(mode="after")
-    def _one_key_per_place(self) -> "ServiceDefinition":
+    def _one_key_per_place(self) -> "HttpService":
         places: Final = tuple(placement_target(placement) for placement in self.auth)
         if len(frozenset(places)) != len(places):
             raise ValueError("two keys can't go to the same place")
         return self
 
     @model_validator(mode="after")
-    def _one_key_from_one_owner(self) -> "ServiceDefinition":
+    def _one_key_from_one_owner(self) -> "HttpService":
         named: Final = tuple(placement.ref is not None for placement in self.auth)
         if self.source == "user" and (any(named) or len(named) != 1):
             raise ValueError("a service with source user has one place for the key, without a ref")
         if self.source != "user" and not all(named):
             raise ValueError("every place for a key needs a ref, unless source is user")
         return self
+
+
+class DatabaseLogin(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    username_ref: SecretRef
+    password_ref: SecretRef
+
+
+class PostgresService(_Service):
+    """A Postgres database. What an agent may do in it is up to the rights of the account LiteLLM logs in with."""
+
+    type: Literal["postgres"]
+    host: Annotated[str, AfterValidator(_checked_host)] = Field(description="Host name, with a port unless it is 5432")
+    database: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+$", max_length=63)]
+    tls: Literal["required", "off"] = Field(
+        default="required", description="`off` only for a database on a trusted network"
+    )
+    ca_cert: str | None = Field(
+        default=None,
+        description="The authority that signed the database's certificate, as PEM text. Left out when this machine "
+        "already trusts it",
+    )
+    auth: DatabaseLogin
+
+    @model_validator(mode="after")
+    def _shared_login(self) -> "PostgresService":
+        if self.source == "user":
+            raise ValueError("a database has one login that everyone shares, so its source can't be user")
+        return self
+
+    @property
+    def address(self) -> tuple[str, int]:
+        parts: Final = urlsplit(f"//{self.host}")
+        return parts.hostname or "", parts.port or 5432
+
+
+def _service_type(described: object) -> str:
+    named: Final[object] = described.get("type", "http") if is_mapping(described) else getattr(described, "type", None)
+    return named if isinstance(named, str) else ""
+
+
+ServiceDefinition: TypeAlias = Annotated[
+    Annotated[HttpService, Tag("http")] | Annotated[PostgresService, Tag("postgres")], Discriminator(_service_type)
+]
+SERVICE_DEFINITION: Final[TypeAdapter[ServiceDefinition]] = TypeAdapter(ServiceDefinition)
+
+
+def secret_refs(service: ServiceDefinition) -> tuple[str, ...]:
+    match service:
+        case HttpService(auth=places):
+            return tuple(place.ref for place in places if place.ref is not None)
+        case PostgresService(auth=login):
+            return login.username_ref, login.password_ref
 
 
 def placement_target(placement: HeaderPlacement | BasicPlacement | QueryPlacement) -> tuple[str, str]:
@@ -172,6 +243,10 @@ class ServiceAccess(BaseModel):
 
 
 class ServiceListing(ServiceAccess):
+    type: Literal["http", "postgres"] = Field(
+        description="How to reach it. `http` takes requests under `base_url`. `postgres` takes a WebSocket at "
+        "`base_url` with `/connect` added, which carries one client connection to the database",
+    )
     url: str
     extra_hosts: tuple[str, ...]
     allow: tuple[ServiceRule, ...]
