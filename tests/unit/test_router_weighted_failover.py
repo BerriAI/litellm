@@ -569,6 +569,74 @@ async def test_weighted_failover_moves_every_endpoint_to_another_deployment(
     assert keys_called == ["bad", "good"]
 
 
+_SYNC_ENDPOINTS: Final = [
+    ("text_completion", litellm, "openai/gpt-6-luna", {"prompt": "hi"}),
+    ("embedding", litellm, "openai/text-embedding-3-small", {"input": ["hi"]}),
+    ("image_generation", litellm, "openai/gpt-image-2.5-flare", {"prompt": "a cat"}),
+    ("responses", litellm, "openai/gpt-6-luna", {"input": "hi"}),
+    ("generate_content", litellm.google_genai, "gemini/gemini-3.8-flash", {"contents": []}),
+    ("generate_content_stream", litellm.google_genai, "gemini/gemini-3.8-flash", {"contents": []}),
+]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "module", "model", "arguments"), _SYNC_ENDPOINTS, ids=[e[0] for e in _SYNC_ENDPOINTS]
+)
+def test_weighted_failover_moves_a_sync_call_to_another_deployment(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, module: object, model: str, arguments: dict[str, object]
+) -> None:
+    keys_called: Final[list[object]] = []
+    answer: Final = object()
+
+    def provider(**kwargs: object) -> object:
+        keys_called.append(kwargs.get("api_key"))
+        if kwargs.get("api_key") == "bad":
+            raise litellm.InternalServerError(message="A is down", llm_provider="openai", model=model)
+        return answer
+
+    monkeypatch.setattr(module, endpoint, provider)
+    router: Final = _two_deployment_router(model)
+
+    response: Final = getattr(router, endpoint)(model="test-model", **arguments)
+
+    assert response is answer
+    assert keys_called == ["bad", "good"]
+
+
+def test_sync_completion_stream_fails_over_to_another_deployment() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_key": "bad",
+                    "mock_response": Exception("region-A down"),
+                    "weight": 1,
+                },
+                "model_info": {"id": "A"},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_key": "good",
+                    "mock_response": "ok from B",
+                    "weight": 0,
+                },
+                "model_info": {"id": "B"},
+            },
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        enable_weighted_failover=True,
+    )
+
+    stream: Final = router.completion(model="test-model", messages=[{"role": "user", "content": "hi"}], stream=True)
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in stream) == "ok from B"
+
+
 @pytest.mark.asyncio
 async def test_weighted_failover_skips_the_failed_deployment_for_clientside_credentials(
     monkeypatch: pytest.MonkeyPatch,
