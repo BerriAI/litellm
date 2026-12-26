@@ -18,6 +18,7 @@ pub struct SignedRequest<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
     pub status: u16,
+    pub bucket_region: Option<String>,
     pub body: Bytes,
 }
 
@@ -82,12 +83,18 @@ pub async fn send(
     }
     let mut response = with_read_timeout(request.read_timeout, builder.send()).await?;
     let status = response.status().as_u16();
+    let bucket_region = response
+        .headers()
+        .get("x-amz-bucket-region")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let mut body = Vec::new();
     while let Some(chunk) = with_read_timeout(request.read_timeout, response.chunk()).await? {
         body.extend_from_slice(&chunk);
     }
     Ok(Reply {
         status,
+        bucket_region,
         body: Bytes::from(body),
     })
 }
