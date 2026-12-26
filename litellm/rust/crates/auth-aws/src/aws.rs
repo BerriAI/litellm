@@ -458,10 +458,7 @@ impl AwsAuthService {
             | AwsAuthFlow::SessionToken { .. }
             | AwsAuthFlow::StaticKeys { .. } => None,
         };
-        let environment_keys = EnvironmentKeys {
-            access_key_id: env_lookup(AWS_ACCESS_KEY_ID).is_some(),
-            secret_access_key: env_lookup(AWS_SECRET_ACCESS_KEY).is_some(),
-        };
+        let environment_keys = EnvironmentKeys::read(env_lookup);
         match (self.fresh_credentials(&resolved, &flow).await, selection) {
             (Err(error @ Error::Credentials { .. }), Some(selection)) => {
                 Err(named_credential_failure(
@@ -580,10 +577,26 @@ impl ProfileSelection {
     }
 }
 
+/// Which halves of the environment's static key pair are set, blank counting as unset the way
+/// aws-config's environment provider (`err_if_blank`) and botocore's (`if access_key:`) read them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EnvironmentKeys {
     access_key_id: bool,
     secret_access_key: bool,
+}
+
+impl EnvironmentKeys {
+    fn read(env_lookup: &(dyn Fn(&str) -> Option<String> + Sync)) -> Self {
+        let set = |name: &str| env_lookup(name).is_some_and(|value| !value.trim().is_empty());
+        Self {
+            access_key_id: set(AWS_ACCESS_KEY_ID),
+            secret_access_key: set(AWS_SECRET_ACCESS_KEY),
+        }
+    }
+
+    fn lack_the_secret(self) -> bool {
+        self.access_key_id && !self.secret_access_key
+    }
 }
 
 /// Where aws-config loads a profile's own credentials from, in the order its `base_provider`
@@ -619,13 +632,15 @@ impl ProfileSource {
 }
 
 /// The failure behind a credential load that the caller has to fix, named from what the profile
-/// configures and from typed evidence in the failure, as botocore names it: half of an environment
-/// key pair, a named profile no file defines, an SSO login that is missing or expired, half of a
-/// profile's static key pair, a named profile with no credential source at all, and a default chain
-/// or role source that found no credentials (including an instance metadata service that is not
-/// AWS's). An STS answer, an unreachable or timed out endpoint, any other SSO portal or IMDS answer
-/// and every other source keep their own error, and the default chain names only what its profile
-/// provider raised, since a later provider (container, IMDS) may be the one that failed.
+/// configures and from typed evidence in the failure, as botocore names it. Before any provider
+/// runs, botocore stops on an `AWS_PROFILE` no file defines and on an `AWS_ACCESS_KEY_ID` without
+/// its secret, so those are named whatever the default chain then did. Otherwise an STS answer or
+/// an unreachable or timed out endpoint keeps its error, and the rest is named from the profile
+/// (`named_profile_failure`) or as no credentials at all: an empty default chain, an instance
+/// metadata service that is not AWS's, or a role source that found nothing, the last two only when
+/// the default chain reached them on its own rather than through a source its profile configures.
+/// A selected role profile leaves the default chain empty only when its source walk found nothing,
+/// which botocore stops on as a configuration loop, so that keeps its error.
 async fn named_credential_failure(
     error: Error,
     selection: ProfileSelection,
@@ -633,47 +648,86 @@ async fn named_credential_failure(
     fs: &Fs,
     env: &Env,
 ) -> Error {
-    let error = match selection.reads_the_default_chain() {
-        true => match partial_environment_keys(error, environment_keys) {
-            named @ Error::PartialEnvironmentKeys { .. } => return named,
-            error => error,
-        },
-        false => error,
-    };
-    if reached_a_credential_service(&error) || error.is_empty_default_chain() {
-        return error;
-    }
-    let error = match aws_config::profile::load(
+    let profiles = aws_config::profile::load(
         fs,
         env,
         &aws_runtime::env_config::file::EnvConfigFiles::default(),
         None,
     )
     .await
-    {
-        Ok(profiles) => match named_profile_failure(error, &selection, &profiles, env) {
-            Ok(named) => return named,
-            Err(error) => error,
-        },
-        Err(_) => error,
-    };
-    match selection {
-        ProfileSelection::DefaultChain | ProfileSelection::RoleSource
-            if instance_metadata_is_not_aws(&error) =>
+    .ok();
+    let chain_profile = env
+        .get("AWS_PROFILE")
+        .ok()
+        .filter(|name| !name.trim().is_empty());
+    if selection.reads_the_default_chain() {
+        if let (Some(name), Some(profiles)) = (&chain_profile, &profiles)
+            && profiles.get_profile(name).is_none()
         {
-            Error::NoCredentialsFound {
+            return Error::SelectedProfileNotFound {
+                profile: name.clone(),
                 source: litellm_error::Source::new(error),
-            }
+            };
         }
-        ProfileSelection::RoleSource if source_chain_found_nothing(&error) => {
-            Error::NoCredentialsFound {
+        if environment_keys.lack_the_secret() {
+            return Error::PartialEnvironmentKeys {
                 source: litellm_error::Source::new(error),
-            }
+            };
         }
-        ProfileSelection::Named(_)
-        | ProfileSelection::DefaultChain
-        | ProfileSelection::RoleSource => error,
     }
+    if reached_a_credential_service(&error) {
+        return error;
+    }
+    let selected = match &selection {
+        ProfileSelection::Named(name) => name.clone(),
+        ProfileSelection::DefaultChain | ProfileSelection::RoleSource => {
+            chain_profile.unwrap_or_else(|| "default".to_owned())
+        }
+    };
+    let selects_a_role = profiles
+        .as_ref()
+        .and_then(|profiles| profiles.get_profile(&selected))
+        .is_some_and(|profile| profile.get("role_arn").is_some());
+    if error.is_empty_default_chain() {
+        return match selects_a_role {
+            true => error,
+            false => Error::NoCredentialsFound {
+                source: litellm_error::Source::new(error),
+            },
+        };
+    }
+    let Some(profiles) = profiles else {
+        return error;
+    };
+    let error = match named_profile_failure(error, &selection, &profiles, &selected) {
+        Ok(named) => return named,
+        Err(error) => error,
+    };
+    let chain_found_nothing = match &selection {
+        ProfileSelection::Named(_) => false,
+        ProfileSelection::DefaultChain => instance_metadata_is_not_aws(&error),
+        ProfileSelection::RoleSource => {
+            instance_metadata_is_not_aws(&error) || source_chain_found_nothing(&error)
+        }
+    };
+    let profile_configures_a_source = profiles
+        .get_profile(&selected)
+        .is_some_and(configures_a_credential_source);
+    match chain_found_nothing && !profile_configures_a_source {
+        true => Error::NoCredentialsFound {
+            source: litellm_error::Source::new(error),
+        },
+        false => error,
+    }
+}
+
+fn configures_a_credential_source(profile: &aws_config::profile::Profile) -> bool {
+    profile.get("role_arn").is_some()
+        || ProfileSource::of(profile)
+            != ProfileSource::StaticKeys {
+                access_key_id: false,
+                secret_access_key: false,
+            }
 }
 
 /// The selected profile's failure the caller has to fix, or the error back when the profile, or
@@ -682,19 +736,14 @@ fn named_profile_failure(
     error: Error,
     selection: &ProfileSelection,
     profiles: &aws_config::profile::ProfileSet,
-    env: &Env,
+    selected: &str,
 ) -> Result<Error, Error> {
     let named = match selection {
         ProfileSelection::Named(name) => Some(name.as_str()),
         ProfileSelection::DefaultChain | ProfileSelection::RoleSource => None,
     };
-    let selected = match (named, env.get("AWS_PROFILE")) {
-        (Some(name), _) => name.to_owned(),
-        (None, Ok(name)) => name,
-        (None, Err(_)) => "default".to_owned(),
-    };
-    let Some(base) = credential_profile(profiles, &selected) else {
-        return match (named, profiles.get_profile(&selected)) {
+    let Some(base) = credential_profile(profiles, selected) else {
+        return match (named, profiles.get_profile(selected)) {
             (Some(name), None) => Ok(Error::ProfileNotFound {
                 profile: name.to_owned(),
             }),
@@ -739,8 +788,9 @@ fn named_profile_failure(
 /// The profile whose own source holds the credentials behind `name`, walked the way aws-config's
 /// `build_provider_chain` walks it: a role profile hands over to its `source_profile` (itself for a
 /// self reference), a source profile with both static keys ends the walk with keys that cannot
-/// fail, and a `credential_source`, a missing source profile or a loop past `SOURCE_PROFILE_HOPS`
-/// profiles leave nothing to name.
+/// fail, and a `credential_source`, a missing source profile, a loop past `SOURCE_PROFILE_HOPS`
+/// profiles or a self reference without a static key (botocore's `InfiniteLoopConfigError`) leave
+/// nothing to name.
 fn credential_profile<'a>(
     profiles: &'a aws_config::profile::ProfileSet,
     name: &str,
@@ -761,7 +811,9 @@ fn credential_profile<'a>(
             current.get("source_profile"),
             current.get("credential_source"),
         ) {
-            (Some(source), None) if source == current.name() => return Some(current),
+            (Some(source), None) if source == current.name() => {
+                return has_a_static_key(current).then_some(current);
+            }
             (Some(source), None)
                 if !visited.contains(&source) && visited.len() < SOURCE_PROFILE_HOPS =>
             {
@@ -771,6 +823,10 @@ fn credential_profile<'a>(
             _ => return None,
         }
     }
+}
+
+fn has_a_static_key(profile: &aws_config::profile::Profile) -> bool {
+    profile.get("aws_access_key_id").is_some() || profile.get("aws_secret_access_key").is_some()
 }
 
 fn instance_metadata_is_not_aws(error: &Error) -> bool {
@@ -830,22 +886,6 @@ fn any_cause<T: std::error::Error + 'static>(
             })
             .is_some_and(&test)
     })
-}
-
-fn partial_environment_keys(error: Error, keys: EnvironmentKeys) -> Error {
-    match (keys.access_key_id, keys.secret_access_key) {
-        (true, false) => Error::PartialEnvironmentKeys {
-            set: AWS_ACCESS_KEY_ID,
-            missing: AWS_SECRET_ACCESS_KEY,
-            source: litellm_error::Source::new(error),
-        },
-        (false, true) => Error::PartialEnvironmentKeys {
-            set: AWS_SECRET_ACCESS_KEY,
-            missing: AWS_ACCESS_KEY_ID,
-            source: litellm_error::Source::new(error),
-        },
-        (true, true) | (false, false) => error,
-    }
 }
 
 fn names_the_environment(
@@ -1849,6 +1889,22 @@ role_arn = arn:aws:iam::123456789012:role/litellm-qa
 credential_source = Ec2InstanceMetadata
 aws_access_key_id = litellm-qa-access-key-id
 region = us-east-1
+
+[profile role-imds-source]
+role_arn = arn:aws:iam::123456789012:role/litellm-qa
+credential_source = Ec2InstanceMetadata
+region = us-east-1
+
+[profile role-self-source]
+role_arn = arn:aws:iam::123456789012:role/litellm-qa
+source_profile = role-self-source
+region = us-east-1
+
+[profile role-self-source-partial-keys]
+role_arn = arn:aws:iam::123456789012:role/litellm-qa
+source_profile = role-self-source-partial-keys
+aws_access_key_id = litellm-qa-access-key-id
+region = us-east-1
 ";
 
     const DEFAULT_SSO_PROFILE: &str = "[default]
@@ -2010,6 +2066,10 @@ region = us-east-1
         "sso-with-stray-key",
         "the AWS profile sso-with-stray-key uses AWS SSO and has no valid login, run `aws sso login --profile sso-with-stray-key`"
     )]
+    #[case::role_sourcing_its_own_partial_keys(
+        "role-self-source-partial-keys",
+        "the AWS profile role-self-source-partial-keys sets aws_access_key_id without aws_secret_access_key, set both keys or neither"
+    )]
     #[tokio::test]
     async fn a_profile_failure_the_caller_must_fix_is_named_with_its_fix(
         profile_dir: tempfile::TempDir,
@@ -2033,6 +2093,7 @@ region = us-east-1
     #[case::credential_process("credential-process")]
     #[case::role_whose_source_profile_has_no_credentials("assumed-role")]
     #[case::source_profile_loop("loop-a")]
+    #[case::role_sourcing_itself_without_keys("role-self-source")]
     #[case::credential_process_ahead_of_a_stray_key("process-with-stray-key")]
     #[case::role_whose_source_runs_a_credential_process("role-process-source")]
     #[tokio::test]
@@ -2148,8 +2209,16 @@ region = us-east-1
             "container credentials endpoint answered 403"
         )),
         Some("absent"),
-        None
+        Some("the AWS profile absent that AWS_PROFILE selects is not in the AWS config or credentials files")
     )]
+    #[case::empty_chain_behind_a_missing_profile(
+        empty_default_chain(),
+        Some("absent"),
+        Some(
+            "the AWS profile absent that AWS_PROFILE selects is not in the AWS config or credentials files"
+        )
+    )]
+    #[case::empty_chain(empty_default_chain(), Some("region-only"), Some(NO_CREDENTIALS_FOUND))]
     #[case::container_failure_with_no_default_profile(
         Error::credentials(CredentialFlow::DefaultChain)(CredentialsError::provider_error(
             "container credentials endpoint answered 500"
@@ -2213,6 +2282,7 @@ region = us-east-1
                 )
             ))
         )),
+        "sso-session",
         true
     )]
     #[case::source_chain_found_nothing(
@@ -2221,7 +2291,17 @@ region = us-east-1
                 "no providers in chain provided credentials"
             ))
         )),
+        "region-only",
         true
+    )]
+    #[case::source_profile_s_own_source_found_nothing(
+        Error::credentials(CredentialFlow::AssumeRole)(CredentialsError::provider_error(
+            role_source_failure(CredentialsError::not_loaded(
+                "no providers in chain provided credentials"
+            ))
+        )),
+        "role-imds-source",
+        false
     )]
     #[case::sts_refused(
         Error::credentials(CredentialFlow::AssumeRole)(CredentialsError::provider_error(
@@ -2237,6 +2317,7 @@ region = us-east-1
                 )
             )
         )),
+        "sso-session",
         false
     )]
     #[case::sts_unreachable(
@@ -2246,44 +2327,75 @@ region = us-east-1
                 aws_smithy_runtime_api::client::orchestrator::HttpResponse,
             >::dispatch_failure(unreachable_endpoint())
         )),
+        "sso-session",
         false
     )]
     #[tokio::test]
     async fn a_role_is_named_after_its_source_profile_only_when_sts_was_not_reached(
         profile_dir: tempfile::TempDir,
         #[case] failure: Error,
+        #[case] aws_profile: &str,
         #[case] renamed: bool,
     ) {
         let named = named_for(
             failure.clone(),
             ProfileSelection::RoleSource,
             NO_ENVIRONMENT_KEYS,
-            &profile_env(&profile_dir, Some("sso-session")),
+            &profile_env(&profile_dir, Some(aws_profile)),
         )
         .await;
         assert_eq!(named != failure, renamed);
         assert_eq!(named.is_unusable_caller_credentials(), renamed);
     }
 
+    const NO_CREDENTIALS_FOUND: &str = "no AWS credentials were found, none are set for the call, in the environment or in the AWS config files, and no container or instance metadata endpoint supplied any";
+
+    fn container_outage() -> Error {
+        Error::credentials(CredentialFlow::DefaultChain)(CredentialsError::provider_error(
+            "container credentials endpoint answered 500",
+        ))
+    }
+
+    fn empty_default_chain() -> Error {
+        Error::credentials(CredentialFlow::DefaultChain)(CredentialsError::not_loaded(
+            "no providers in chain provided credentials",
+        ))
+    }
+
     #[rstest::rstest]
-    #[case::access_key_only(
+    #[case::access_key_only_empty_chain(
         EnvironmentKeys { access_key_id: true, secret_access_key: false },
+        empty_default_chain(),
         Some("the environment sets AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY, set both or neither")
     )]
-    #[case::secret_only(
-        EnvironmentKeys { access_key_id: false, secret_access_key: true },
-        Some("the environment sets AWS_SECRET_ACCESS_KEY without AWS_ACCESS_KEY_ID, set both or neither")
+    #[case::access_key_only_container_outage(
+        EnvironmentKeys { access_key_id: true, secret_access_key: false },
+        container_outage(),
+        Some("the environment sets AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY, set both or neither")
     )]
-    #[case::neither(NO_ENVIRONMENT_KEYS, None)]
+    #[case::secret_only_empty_chain(
+        EnvironmentKeys { access_key_id: false, secret_access_key: true },
+        empty_default_chain(),
+        Some(NO_CREDENTIALS_FOUND)
+    )]
+    #[case::secret_only_container_outage(
+        EnvironmentKeys { access_key_id: false, secret_access_key: true },
+        container_outage(),
+        None
+    )]
+    #[case::neither_empty_chain(
+        NO_ENVIRONMENT_KEYS,
+        empty_default_chain(),
+        Some(NO_CREDENTIALS_FOUND)
+    )]
+    #[case::neither_container_outage(NO_ENVIRONMENT_KEYS, container_outage(), None)]
     #[tokio::test]
-    async fn an_empty_default_chain_names_half_of_an_environment_key_pair(
+    async fn only_an_access_key_without_its_secret_names_the_environment(
         profile_dir: tempfile::TempDir,
         #[case] environment_keys: EnvironmentKeys,
+        #[case] failure: Error,
         #[case] message: Option<&str>,
     ) {
-        let failure = Error::credentials(CredentialFlow::DefaultChain)(
-            CredentialsError::not_loaded("no providers in chain provided credentials"),
-        );
         let named = named_for(
             failure.clone(),
             ProfileSelection::DefaultChain,
@@ -2295,7 +2407,52 @@ region = us-east-1
             Some(message) => assert_eq!(named.to_string(), message),
             None => assert_eq!(named, failure),
         }
-        assert!(named.is_unusable_caller_credentials());
+    }
+
+    #[rstest::rstest]
+    #[case::access_key_without_secret(&[("AWS_ACCESS_KEY_ID", "key")], true)]
+    #[case::access_key_with_blank_secret(&[("AWS_ACCESS_KEY_ID", "key"), ("AWS_SECRET_ACCESS_KEY", " ")], true)]
+    #[case::blank_access_key(&[("AWS_ACCESS_KEY_ID", "")], false)]
+    #[case::blank_access_key_with_secret(&[("AWS_ACCESS_KEY_ID", " "), ("AWS_SECRET_ACCESS_KEY", "secret")], false)]
+    #[case::secret_only(&[("AWS_SECRET_ACCESS_KEY", "secret")], false)]
+    #[case::both(&[("AWS_ACCESS_KEY_ID", "key"), ("AWS_SECRET_ACCESS_KEY", "secret")], false)]
+    fn a_blank_environment_key_counts_as_unset(
+        #[case] variables: &'static [(&'static str, &'static str)],
+        #[case] lacks_the_secret: bool,
+    ) {
+        let lookup = |name: &str| {
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        assert_eq!(
+            EnvironmentKeys::read(&lookup).lack_the_secret(),
+            lacks_the_secret
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::container_outage(container_outage())]
+    #[case::empty_chain(empty_default_chain())]
+    #[tokio::test]
+    async fn an_aws_profile_no_file_defines_is_named_whatever_the_chain_did(
+        profile_dir: tempfile::TempDir,
+        #[case] failure: Error,
+        #[values(ProfileSelection::DefaultChain, ProfileSelection::RoleSource)]
+        selection: ProfileSelection,
+    ) {
+        let named = named_for(
+            failure,
+            selection,
+            NO_ENVIRONMENT_KEYS,
+            &profile_env(&profile_dir, Some("absent")),
+        )
+        .await;
+        assert_eq!(
+            named.to_string(),
+            "the AWS profile absent that AWS_PROFILE selects is not in the AWS config or credentials files"
+        );
     }
 
     #[rstest::rstest]
@@ -2369,24 +2526,43 @@ region = us-east-1
         #[case] renamed: bool,
         #[values(ProfileSelection::DefaultChain, ProfileSelection::RoleSource)]
         selection: ProfileSelection,
+        #[values(None, Some("region-only"))] aws_profile: Option<&str>,
     ) {
         let failure = instance_metadata_failure(status).await;
         let named = named_for(
             failure.clone(),
             selection,
             NO_ENVIRONMENT_KEYS,
-            &profile_env(&profile_dir, None),
+            &profile_env(&profile_dir, aws_profile),
         )
         .await;
         assert_eq!(named != failure, renamed);
         assert_eq!(named.is_unusable_caller_credentials(), renamed);
         if renamed {
-            assert!(
-                named
-                    .to_string()
-                    .starts_with("no AWS credentials were found")
-            );
+            assert_eq!(named.to_string(), NO_CREDENTIALS_FOUND);
         }
+    }
+
+    #[rstest::rstest]
+    #[case::role_credential_source("role-imds-source")]
+    #[case::role_credential_source_with_stray_key("role-imds-source-with-stray-key")]
+    #[case::credential_source_with_stray_key("imds-source-with-stray-key")]
+    #[tokio::test]
+    async fn an_instance_metadata_failure_a_selected_profile_asked_for_keeps_its_error(
+        profile_dir: tempfile::TempDir,
+        #[case] aws_profile: &str,
+        #[values(ProfileSelection::DefaultChain, ProfileSelection::RoleSource)]
+        selection: ProfileSelection,
+    ) {
+        let failure = instance_metadata_failure(405).await;
+        let named = named_for(
+            failure.clone(),
+            selection,
+            NO_ENVIRONMENT_KEYS,
+            &profile_env(&profile_dir, Some(aws_profile)),
+        )
+        .await;
+        assert_eq!(named, failure);
     }
 
     #[rstest::rstest]
@@ -4071,5 +4247,32 @@ region = us-east-1
         .unwrap();
 
         assert_eq!(signed.strip_prefix("https://"), Some(expected));
+    }
+
+    #[rstest::rstest]
+    #[case::default_chain_empty(ProfileSelection::DefaultChain, empty_default_chain())]
+    #[case::role_source_found_nothing(
+        ProfileSelection::RoleSource,
+        Error::credentials(CredentialFlow::AssumeRole)(CredentialsError::provider_error(
+            role_source_failure(CredentialsError::not_loaded(
+                "no providers in chain provided credentials"
+            ))
+        ))
+    )]
+    #[tokio::test]
+    async fn an_aws_profile_role_sourcing_itself_without_keys_keeps_its_error(
+        profile_dir: tempfile::TempDir,
+        #[case] selection: ProfileSelection,
+        #[case] failure: Error,
+    ) {
+        let named = named_for(
+            failure.clone(),
+            selection,
+            NO_ENVIRONMENT_KEYS,
+            &profile_env(&profile_dir, Some("role-self-source")),
+        )
+        .await;
+        assert_eq!(named, failure);
+        assert!(!named.is_unusable_caller_credentials());
     }
 }

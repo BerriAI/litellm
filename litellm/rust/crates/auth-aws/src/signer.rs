@@ -303,6 +303,7 @@ impl RequestSigner for SigV4Signer {
             | Error::PartialProfileKeys { .. }
             | Error::PartialEnvironmentKeys { .. }
             | Error::NoCredentialsFound { .. }
+            | Error::SelectedProfileNotFound { .. }
             | Error::ProfileWithoutCredentials { .. }
             | Error::WebIdentityTokenReference
             | Error::MissingWebIdentityToken
