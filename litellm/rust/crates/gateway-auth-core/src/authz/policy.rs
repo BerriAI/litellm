@@ -21,6 +21,8 @@ pub(crate) struct Target<'a> {
     pub(crate) forwarded_routes: ForwardedRoutes<'a>,
     /// `RouteChecks.is_auth_enforced_pass_through_route(route, method)`
     pub(crate) auth_enforced_pass_through: bool,
+    /// `RouteChecks.open_pass_through_routes(route, request)`
+    pub(crate) open_pass_through_routes: ForwardedRoutes<'a>,
 }
 
 impl<'a> From<&JwtRequest<'a>> for Target<'a> {
@@ -31,6 +33,7 @@ impl<'a> From<&JwtRequest<'a>> for Target<'a> {
             model: request.model,
             forwarded_routes: request.forwarded_routes,
             auth_enforced_pass_through: request.auth_enforced_pass_through,
+            open_pass_through_routes: request.open_pass_through_routes,
         }
     }
 }
@@ -76,6 +79,7 @@ impl<'a> RoutePolicy<'a> {
                 forwarded_routes: target.forwarded_routes,
                 jwt_team_allowed_routes: Some(self.jwt.team_routes()),
             },
+            open_pass_through_routes: target.open_pass_through_routes,
         }
     }
 

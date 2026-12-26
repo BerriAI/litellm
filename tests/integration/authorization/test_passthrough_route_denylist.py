@@ -331,3 +331,18 @@ def test_non_admin_setting_allowed_routes_on_regenerate_is_refused_before_the_ke
 
         assert response.status_code == 403, response.text
         assert "allowed_passthrough_routes" in response.text, response.text
+
+
+@pytest.mark.parametrize("deny_on", ["key", "team"])
+@pytest.mark.parametrize("route", ["/anthropic/v1/other", "/anthropic/v1/x/%2e%2e/other", "/anthropic/v1/%256fther"])
+def test_builtin_provider_route_is_refused_for_a_denied_caller(
+    gateway: Gateway, scenario: Scenario, deny_on: Owner, route: str
+) -> None:
+    key: Final = _key_with_routes(scenario, "key", deny_on, [], ["/anthropic/v1/other"])
+    _assert_denied(_call(gateway, route, key), "/anthropic/v1/other")
+
+
+def test_root_deny_entry_leaves_native_routes_open(gateway: Gateway, scenario: Scenario) -> None:
+    key: Final = scenario.key(denied_passthrough_routes=["/"])
+    _assert_denied(_call(gateway, "/anthropic/v1/other", key), "/")
+    assert gateway.request("GET", "/v1/models", key=key).status_code == 200

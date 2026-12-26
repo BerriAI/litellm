@@ -15,7 +15,7 @@ use crate::{
         Caller, CallerKind, Principal,
         jwt::{
             AgentMode, AutoRegisteredJwt, ClaimIdentity, JwtIdentity, JwtMapping, JwtOutcome,
-            Provisioning, Team, TeamSettings, UserInfo, agent, caller, claims, org,
+            Provisioning, Team, TeamSettings, User, UserInfo, agent, caller, claims, org,
             team::{self, Joined},
             user::{self, ResolvedUser},
         },
@@ -345,6 +345,13 @@ async fn resolve_jwt_principal<H: AuthHost>(
         }
         user => user,
     };
+    let refuse_unless_admin = |denial: Option<TeamDenial>| match denial {
+        Some(denial) if !is_proxy_admin(&caller, user.as_ref()) => Err(denial),
+        _ => Ok(()),
+    };
+    if selected_team_id.is_none() {
+        refuse_unless_admin(claimed.denial.clone())?;
+    }
     let user_teams = user
         .as_ref()
         .map(|user| user.teams.as_slice())
@@ -352,7 +359,10 @@ async fn resolve_jwt_principal<H: AuthHost>(
 
     let (team_id, team, membership) = match selected_team_id {
         None if claimed.db_fallback => {
-            let found = team::db_team_fallback(
+            let team::Selection {
+                team: found,
+                denial,
+            } = team::db_team_fallback(
                 host,
                 user_teams,
                 user_id.as_deref(),
@@ -362,6 +372,7 @@ async fn resolve_jwt_principal<H: AuthHost>(
                 team_settings,
             )
             .await?;
+            refuse_unless_admin(denial)?;
             if let Some(found) = &found {
                 policy.team(Some(&found.team.team_id), Some(&found.team), &target)?;
             }
@@ -432,6 +443,13 @@ async fn bind_team_member<H: AuthHost>(
     }
 }
 
+fn is_proxy_admin<R: Rows>(caller: &Caller<R>, user: Option<&User<R::User>>) -> bool {
+    caller.agent.is_none()
+        && user.is_some_and(|user| {
+            user.user_role.as_deref() == Some(<&str>::from(LitellmRole::ProxyAdmin))
+        })
+}
+
 fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> Authorized<R> {
     let Principal {
         caller,
@@ -449,10 +467,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
         grants,
         join_withheld,
     } = principal;
-    let is_proxy_admin = caller.agent.is_none()
-        && user.as_ref().is_some_and(|user| {
-            user.user_role.as_deref() == Some(<&str>::from(LitellmRole::ProxyAdmin))
-        });
+    let is_proxy_admin = is_proxy_admin(&caller, user.as_ref());
     let user_email = user
         .as_ref()
         .and_then(|user| user.user_email.clone().filter(|text| !text.is_empty()))
@@ -1609,6 +1624,118 @@ mod tests {
                 .as_ref()
                 .map(|identity| identity.team_id.as_deref()),
             expected.as_ref().map(|team| *team)
+        );
+    }
+
+    const OPEN_PASS_THROUGH: &str = "/anthropic/v1/messages";
+
+    fn denied_by_team() -> Error {
+        JwtDenial::Team(TeamDenial::PassthroughRouteDenied {
+            route: OPEN_PASS_THROUGH.to_owned(),
+            denied_route: Some("/anthropic".to_owned()),
+        })
+        .into()
+    }
+
+    /// Runs an open pass-through route that team `t1` denies, or a native route `t1`'s unreadable deny
+    /// list cannot reach. A team that is
+    /// picked while it denies the route is refused by `RouteChecks`, not here.
+    async fn authorize_open_pass_through(
+        claims: Value,
+        role: &str,
+        user_teams: &[&str],
+        dispatched: bool,
+        listed: bool,
+    ) -> Result<Option<String>, Error> {
+        let denying = PassthroughGrants {
+            allowed: None,
+            denied: Some(match dispatched {
+                true => RouteList::Valid(["/anthropic".to_owned()].into()),
+                false => RouteList::Malformed,
+            }),
+        };
+        let host = ScriptedHost {
+            teams: HashMap::from([
+                ("t1", team_with("t1", denying)),
+                ("t2", team("t2")),
+                ("t3", team("t3")),
+            ]),
+            users: HashMap::from([("u1", user("u1", role, user_teams))]),
+            ..host(claims)
+        };
+        let listed_route = if listed { OPEN_PASS_THROUGH } else { CHAT };
+        let settings = settings(JwtAuthSettings {
+            team_ids_jwt_field: Some("groups".into()),
+            team_allowed_routes: Box::new([listed_route.to_owned()]),
+            fallback_to_db_teams: true,
+            ..config()
+        });
+        let forwarded = [OPEN_PASS_THROUGH.to_owned()];
+        let request = JwtRequest {
+            forwarded_routes: ForwardedRoutes(&forwarded),
+            open_pass_through_routes: ForwardedRoutes(if dispatched { &forwarded } else { &[] }),
+            ..request(OPEN_PASS_THROUGH)
+        };
+        authorize_with(&host, request, &settings, None)
+            .await
+            .map(|identity| identity.team_id)
+    }
+
+    #[rstest]
+    #[case::an_undenying_team_is_preferred(&["t1", "t2"], true, Some("t2"))]
+    #[case::the_only_team_is_kept(&["t1"], true, Some("t1"))]
+    #[case::an_unlisted_route_with_an_undenying_team_needs_none(&["t1", "t2"], false, None)]
+    #[tokio::test]
+    async fn an_open_pass_through_route_prefers_a_team_that_does_not_deny_it(
+        #[case] teams: &[&str],
+        #[case] listed: bool,
+        #[case] expected: Option<&str>,
+        #[values(true, false)] claimed: bool,
+        #[values("internal_user", "proxy_admin")] role: &str,
+    ) {
+        let (claims, user_teams) = match claimed {
+            true => (json!({"sub": "u1", "groups": teams}), &[][..]),
+            false => (json!({"sub": "u1"}), teams),
+        };
+        assert_eq!(
+            authorize_open_pass_through(claims, role, user_teams, true, listed).await,
+            Ok(expected.map(str::to_owned))
+        );
+    }
+
+    #[rstest]
+    #[case::denied("internal_user", true, &[], Err(denied_by_team()))]
+    #[case::the_users_own_team_does_not_stand_in("internal_user", true, &["t3"], Err(denied_by_team()))]
+    #[case::a_proxy_admin_is_exempt("proxy_admin", true, &[], Ok(None))]
+    #[case::a_native_route_is_not_denied("internal_user", false, &[], Ok(None))]
+    #[tokio::test]
+    async fn an_unlisted_open_pass_through_route_every_claimed_team_denies(
+        #[case] role: &str,
+        #[case] dispatched: bool,
+        #[case] user_teams: &[&str],
+        #[case] expected: Result<Option<String>, Error>,
+    ) {
+        let claims = json!({"sub": "u1", "groups": ["t1"]});
+        assert_eq!(
+            authorize_open_pass_through(claims, role, user_teams, dispatched, false).await,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::denied("internal_user", true, Err(denied_by_team()))]
+    #[case::a_proxy_admin_is_exempt("proxy_admin", true, Ok(None))]
+    #[case::a_native_route_is_not_denied("internal_user", false, Ok(None))]
+    #[tokio::test]
+    async fn an_unlisted_open_pass_through_route_every_member_team_denies(
+        #[case] role: &str,
+        #[case] dispatched: bool,
+        #[case] expected: Result<Option<String>, Error>,
+    ) {
+        let claims = json!({"sub": "u1"});
+        assert_eq!(
+            authorize_open_pass_through(claims, role, &["t1"], dispatched, false).await,
+            expected
         );
     }
 

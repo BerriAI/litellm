@@ -1028,7 +1028,7 @@ from litellm.proxy.plugin_routes import (
 )
 from litellm.proxy.realtime_endpoints.live_delegation import authorize_live_delegation, live_client_frame
 from litellm.proxy.realtime_endpoints.sideband import SESSION_NOT_ADMITTED_CODE
-from litellm.proxy.route_metadata import RouteCategory, include_router, route_category
+from litellm.proxy.route_metadata import RouteCategory, include_router, provider_pass_through, route_category
 from litellm.proxy.spend_tracking.spend_event_producer import (
     CollectorSettings,
     SpendEventProducer,
@@ -15954,6 +15954,7 @@ async def audio_transcriptions(
 
 
 @app.websocket("/vertex_ai/live")
+@provider_pass_through
 async def vertex_ai_live_passthrough_endpoint(
     websocket: WebSocket,
     model: str | None = fastapi.Query(

@@ -5,13 +5,15 @@ Routers get a default category when they are included, and a route that differs 
 
 from collections.abc import Iterable, Sequence
 from enum import Enum
-from typing import Final
+from typing import Final, TypeVar
 
 from fastapi import APIRouter, FastAPI, params
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, APIWebSocketRoute
 from starlette.routing import BaseRoute
 
 ROUTE_CATEGORY_KEY: Final = "x-litellm-route-category"
+PROVIDER_PASS_THROUGH_MARKER: Final = "__litellm_provider_pass_through__"
+_Endpoint = TypeVar("_Endpoint")
 
 
 class RouteCategory(str, Enum):
@@ -57,3 +59,14 @@ def include_router(
     before: Final = frozenset(map(id, app.router.routes))
     app.include_router(router, prefix=prefix, dependencies=dependencies)
     mark_routes((route for route in app.router.routes if id(route) not in before), category)
+
+
+def provider_pass_through(endpoint: _Endpoint) -> _Endpoint:
+    setattr(endpoint, PROVIDER_PASS_THROUGH_MARKER, True)
+    return endpoint
+
+
+def mark_provider_pass_through(router: APIRouter) -> None:
+    for route in router.routes:
+        if isinstance(route, (APIRoute, APIWebSocketRoute)):
+            _ = provider_pass_through(route.endpoint)
