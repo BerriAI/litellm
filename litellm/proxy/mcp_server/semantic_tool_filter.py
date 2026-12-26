@@ -6,10 +6,11 @@ Filters MCP tools semantically for /chat/completions and /responses endpoints.
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import ContextWindowExceededError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.faults import iter_exception_tree
@@ -18,11 +19,20 @@ from litellm.router_api import RoutingContext
 
 if TYPE_CHECKING:
     from mcp.types import Tool as MCPTool
-    from semantic_router.routers import SemanticRouter
 
     from litellm.router import Router
 
 _Tool = TypeVar("_Tool")
+
+
+class _ToolRouter(Protocol):
+    top_k: int
+
+    async def aadd(self, routes: Sequence[object]) -> None: ...
+
+    async def adelete(self, route_name: str) -> None: ...
+
+    async def acall(self, text: str, limit: int, route_filter: Sequence[str]) -> object: ...
 
 
 class SemanticToolFilterContextWindowError(Exception):
@@ -78,7 +88,7 @@ class SemanticMCPToolFilter:
         self.similarity_threshold = similarity_threshold
         self.embedding_model = embedding_model
         self.router_instance = litellm_router_instance
-        self.tool_router: SemanticRouter | None = None
+        self.tool_router: _ToolRouter | None = None
         self.context_window_error: str | None = None
         self._tool_map: dict[str, object] = {}  # MCPTool objects or OpenAI function dicts
         self._index_sync_lock = asyncio.Lock()
@@ -98,15 +108,19 @@ class SemanticMCPToolFilter:
                 self.tool_router = None
                 return
 
-            # Fetch tools from all servers in parallel
+            server_ids: Final = list(registry)
+            listings: Final = await asyncio.gather(
+                *(global_mcp_server_manager.get_tools_for_server(server_id) for server_id in server_ids),
+                return_exceptions=True,
+            )
             all_tools: Final[list[MCPTool]] = []
-            for server_id, server in registry.items():
-                try:
-                    tools = await global_mcp_server_manager.get_tools_for_server(server_id)
-                    all_tools.extend(tools)
-                except Exception as e:
-                    verbose_logger.warning("Failed to fetch tools from server %s: %s", server_id, e)
+            for server_id, listing in zip(server_ids, listings, strict=True):
+                if isinstance(listing, Exception):
+                    verbose_logger.warning("Failed to fetch tools from server %s: %s", server_id, listing)
                     continue
+                if isinstance(listing, BaseException):
+                    raise listing
+                all_tools.extend(listing)
 
             if not all_tools:
                 verbose_logger.warning("No MCP tools found in registry")
@@ -114,72 +128,43 @@ class SemanticMCPToolFilter:
                 return
 
             verbose_logger.info("Fetched %s tools from %s MCP servers", len(all_tools), len(registry))
-            self._build_router(all_tools)
+            await self._build_router(all_tools)
 
         except Exception as e:
             verbose_logger.error("Failed to build router from MCP registry: %s", e)
             self.tool_router = None
             raise
 
-    def extract_tool_info(self, tool) -> tuple[str, str]:
+    def extract_tool_info(self, tool: object) -> tuple[str, str]:
         """Extract name and description from MCP tool or OpenAI function dict."""
-        name: str
-        description: str
+        mapping: Final = as_str_mapping(tool)
+        if mapping is not None:
+            mapped_name: Final = str(mapping.get("name", ""))
+            mapped_description: Final = mapping.get("description")
+            return mapped_name, mapped_description if isinstance(mapped_description, str) else mapped_name
 
-        if isinstance(tool, dict):
-            # OpenAI function format
-            name = tool.get("name", "")
-            description = tool.get("description", name)
-        else:
-            # MCPTool object
-            name = str(tool.name)
-            description = str(tool.description) if tool.description else str(tool.name)
-
-        return name, description
+        raw_name: Final[object] = getattr(tool, "name", "")
+        name: Final = str(raw_name)
+        description: Final[object] = getattr(tool, "description", None)
+        return name, str(description) if description else name
 
     _extract_tool_info = extract_tool_info
 
-    def _build_router(self, tools: Sequence[object]) -> None:
+    async def _build_router(self, tools: Sequence[object]) -> None:
         """Build semantic router with tools (MCPTool objects or OpenAI function dicts)."""
-        from semantic_router.routers import SemanticRouter
-        from semantic_router.routers.base import Route
-
-        from litellm.router_strategy.auto_router.litellm_encoder import (
-            LiteLLMRouterEncoder,
-        )
-
         if not tools:
             self.tool_router = None
             return
 
         try:
             self.context_window_error = None
-            # Convert tools to routes
-            routes: Final = []
-            self._tool_map = {}
+            tool_map: Final = {self.extract_tool_info(tool)[0]: tool for tool in tools}
+            routes: Final = [self._route_for(name, tool) for name, tool in tool_map.items()]
 
-            for tool in tools:
-                name, description = self.extract_tool_info(tool)
-                self._tool_map[name] = tool
-
-                routes.append(
-                    Route(
-                        name=name,
-                        description=description,
-                        utterances=[description],
-                        score_threshold=self.similarity_threshold,
-                    )
-                )
-
-            self.tool_router = SemanticRouter(
-                routes=routes,
-                encoder=LiteLLMRouterEncoder(
-                    ctx=RoutingContext(self.router_instance),
-                    model_name=self.embedding_model,
-                    score_threshold=self.similarity_threshold,
-                ),
-                auto_sync="local",
-            )
+            router: Final = await self._new_router()
+            await router.aadd(routes)
+            self.tool_router = router
+            self._tool_map = tool_map
 
             verbose_logger.info("Built semantic router with %s tools", len(routes))
 
@@ -191,16 +176,56 @@ class SemanticMCPToolFilter:
                 return
             raise
 
+    async def _new_router(self) -> _ToolRouter:
+        from semantic_router.index.local import LocalIndex
+        from semantic_router.routers import SemanticRouter
+
+        from litellm.router_strategy.auto_router.litellm_encoder import (
+            LiteLLMRouterEncoder,
+        )
+
+        encoder: Final = LiteLLMRouterEncoder(
+            ctx=RoutingContext(self.router_instance),
+            model_name=self.embedding_model,
+            score_threshold=self.similarity_threshold,
+        )
+        # semantic-router fills a missing index dimension with a blocking encoder(["test"]) call, so probe it async
+        dimensions: Final = len((await encoder.acall(["test"]))[0])
+        return SemanticRouter(
+            routes=[],
+            encoder=encoder,
+            index=LocalIndex(dimensions=dimensions),
+            auto_sync="local",
+            top_k=self.top_k,
+            init_async_index=True,
+        )
+
+    def _route_for(self, name: str, tool: object) -> object:
+        from semantic_router.routers.base import Route
+
+        description: Final = self.extract_tool_info(tool)[1]
+        return Route(
+            name=name,
+            description=description,
+            utterances=[description],
+            score_threshold=self.similarity_threshold,
+        )
+
+    def _needs_indexing(self, name: str, description: str) -> bool:
+        """A tool needs (re)embedding when it is new or its upstream description changed since it was indexed."""
+        indexed: Final = self._tool_map.get(name)
+        return bool(name) and (indexed is None or self.extract_tool_info(indexed)[1] != description)
+
     def _has_tools_missing_from_index(self, tools: Sequence[object]) -> bool:
-        """Allocation-free check for any named tool not yet in the semantic index."""
-        return any(name and name not in self._tool_map for name in (self.extract_tool_info(t)[0] for t in tools))
+        """Allocation-free check for any named tool that is new or stale in the semantic index."""
+        return any(self._needs_indexing(*self.extract_tool_info(t)) for t in tools)
 
     def _tools_missing_from_index(self, tools: Sequence[object]) -> Mapping[str, object]:
-        """Map name -> tool for every named tool not yet in the semantic index."""
+        """Map name -> tool for every named tool that is new or stale in the semantic index."""
         return {
             name: tool
-            for name, tool in ((self.extract_tool_info(t)[0], t) for t in tools)
-            if name and name not in self._tool_map
+            for name, description, tool in ((*self.extract_tool_info(t), t) for t in tools)
+            if self._needs_indexing(name, description)
         }
 
     async def _ensure_tools_indexed(self, available_tools: Sequence[object]) -> None:
@@ -219,13 +244,6 @@ class SemanticMCPToolFilter:
         is scoped to the requesting call, so one request's oversized tool
         description cannot poison the filter for other users on the worker.
         """
-        from semantic_router.routers import SemanticRouter
-        from semantic_router.routers.base import Route
-
-        from litellm.router_strategy.auto_router.litellm_encoder import (
-            LiteLLMRouterEncoder,
-        )
-
         if not self._has_tools_missing_from_index(available_tools):
             return
 
@@ -234,28 +252,15 @@ class SemanticMCPToolFilter:
             if not missing:
                 return
 
-            descriptions: Final = {name: self.extract_tool_info(tool)[1] for name, tool in missing.items()}
-            routes: Final = [
-                Route(
-                    name=name,
-                    description=description,
-                    utterances=[description],
-                    score_threshold=self.similarity_threshold,
-                )
-                for name, description in descriptions.items()
-            ]
+            routes: Final = [self._route_for(name, tool) for name, tool in missing.items()]
+            stale: Final = [name for name in missing if name in self._tool_map]
+            for name in stale:
+                del self._tool_map[name]
+                if self.tool_router is not None:
+                    await self.tool_router.adelete(name)
 
             if self.tool_router is None:
-                router: Final = SemanticRouter(
-                    routes=[],
-                    encoder=LiteLLMRouterEncoder(
-                        ctx=RoutingContext(self.router_instance),
-                        model_name=self.embedding_model,
-                        score_threshold=self.similarity_threshold,
-                    ),
-                    auto_sync="local",
-                    top_k=self.top_k,
-                )
+                router: Final = await self._new_router()
                 await router.aadd(routes)
                 self.tool_router = router
             else:
@@ -263,7 +268,9 @@ class SemanticMCPToolFilter:
 
             self._tool_map.update(missing)
             verbose_logger.info(
-                "Semantic tool filter indexed %s request-time tools missing from the startup index", len(routes)
+                "Semantic tool filter indexed %s request-time tools (%s re-embedded after a description change)",
+                len(routes),
+                len(stale),
             )
 
     async def filter_tools(
@@ -314,7 +321,7 @@ class SemanticMCPToolFilter:
 
             limit: Final = top_k or self.top_k
             self.tool_router.top_k = max(self.tool_router.top_k, limit)
-            matches: Final = self.tool_router(text=query, limit=limit, route_filter=available_names)
+            matches: Final = await self.tool_router.acall(text=query, limit=limit, route_filter=available_names)
             matched_tool_names: Final = self._extract_tool_names_from_matches(matches)
 
             if not matched_tool_names:
