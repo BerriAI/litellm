@@ -220,12 +220,14 @@ def _text_filter_finds_every_text_hit(hits: tuple[BedrockKBRetrievalResult, ...]
 
 _FILLED_STORES: Final[set[str]] = set()  # mutable-ok: per-process memory of stores a text-only follow-up filled
 _PROBED_AT: Final[dict[str, float]] = {}  # mutable-ok: when this process last sent each store's first follow-up
-_PROBE_AGAIN_AFTER_SECONDS: Final = 60
+_PROBE_AGAIN_AFTER_SECONDS: Final = 10
 
 
 def _may_follow_up(store: str) -> bool:
+    if store in _FILLED_STORES:
+        return False
     probed_at: Final = _PROBED_AT.get(store)
-    return store in _FILLED_STORES or probed_at is None or time.monotonic() - probed_at > _PROBE_AGAIN_AFTER_SECONDS
+    return probed_at is None or time.monotonic() - probed_at > _PROBE_AGAIN_AFTER_SECONDS
 
 
 def _text_hits_filter(sent_filter: object) -> Mapping[str, object]:

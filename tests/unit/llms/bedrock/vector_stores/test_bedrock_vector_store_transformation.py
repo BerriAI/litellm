@@ -1497,3 +1497,31 @@ async def test_searches_already_in_flight_on_an_unproven_store_send_one_follow_u
     assert ["text at rank 3", "text at rank 4"] in pages
     assert all(page in ([], ["text at rank 3", "text at rank 4"]) for page in pages)
     assert len(knowledge_base.searches) == len(pages) + 1
+
+
+class _LaterFirstPagesArriveAfterTheFill:
+    def __init__(self, knowledge_base: _MultimodalKnowledgeBase) -> None:
+        self.knowledge_base: Final = knowledge_base
+        self.knowledge_base_id: Final = knowledge_base.knowledge_base_id
+        self.unfiltered_requests: Final[list[httpx.Request]] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        search: Final = json.loads(request.read()).get("retrievalConfiguration", {}).get("vectorSearchConfiguration", {})
+        if search.get("filter") is None:
+            self.unfiltered_requests.append(request)
+            if len(self.unfiltered_requests) > 1:
+                await asyncio.sleep(0.5)
+        return self.knowledge_base(request)
+
+
+@pytest.mark.asyncio
+async def test_searches_sent_before_a_store_fills_return_their_short_page_without_a_follow_up() -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IIITT")
+    transport: Final = _LaterFirstPagesArriveAfterTheFill(knowledge_base)
+
+    pages: Final = await asyncio.gather(
+        *(_search_multimodal_knowledge_base(True, transport, max_num_results=2) for _ in range(4))
+    )
+
+    assert sorted(pages) == [[], [], [], ["text at rank 3", "text at rank 4"]]
+    assert len(knowledge_base.searches) == len(pages) + 1
