@@ -5154,6 +5154,33 @@ _OVERSIZED_TOOL_DESCRIPTION = "look up the answer in the knowledge base. " * 40
 
 
 @pytest.mark.asyncio
+async def test_aanthropic_messages_enforces_context_window_with_schema_tokens():
+    messages: Final = [{"role": "user", "content": "hi"}]
+    schema: Final = {"type": "object", "properties": {"values": {"type": "array"}}}
+    small_tools: Final = [{"name": "lookup", "input_schema": schema}]
+    example: Final = {"values": ["A detailed example value that contributes tokens to the schema. " * 40]}
+    large_tools: Final = [{"name": "lookup", "input_schema": {**schema, "examples": [example]}}]
+    max_input_tokens: Final = litellm.token_counter(messages=messages, tools=small_tools)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "small-ctx",
+                "litellm_params": {"model": "anthropic/claude-3-5-haiku-20241022", "mock_response": "hi"},
+                "model_info": {"max_input_tokens": max_input_tokens},
+            }
+        ],
+        enable_pre_call_checks=True,
+    )
+
+    assert (
+        await router.aanthropic_messages(model="small-ctx", messages=messages, max_tokens=5, tools=small_tools)
+        is not None
+    )
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await router.aanthropic_messages(model="small-ctx", messages=messages, max_tokens=5, tools=large_tools)
+
+
+@pytest.mark.asyncio
 async def test_aanthropic_messages_enforces_context_window_with_system_and_tools():
     """
     End-to-end router regression for /v1/messages: a request whose only oversized
