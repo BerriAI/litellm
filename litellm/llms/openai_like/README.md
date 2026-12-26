@@ -75,6 +75,10 @@ That's it! The provider will be automatically loaded and available.
     // starts_background_runs marks a /v1/responses provider that answers a
     // background: true request with a queued run instead of the reply, so chat
     // completions bridged to it refuse background unless the call streams
+    // web_search_options_as_tool sends web_search_options as a
+    // {"type": "web_search"} tool next to the request's function tools
+    // web_search_sources_as_annotations turns each message.web_search source
+    // the answer cites as [n] or [n](url) into a url_citation annotation
     // rejects_native_responses_websocket marks a /v1/responses provider that
     // refuses OpenAI's native WebSocket handshake, so a Responses WebSocket
     // session runs through LiteLLM's HTTP bridge instead
@@ -164,6 +168,20 @@ When some models are served at a different base URL than the rest, list them und
     "base_url": "https://api.example.com/v2",
     "model_base_urls": {
       "legacy-model": "https://api.example.com/v1"
+    }
+  }
+}
+```
+
+When the provider's `api_base_env` or a deployment's `api_base` names a host shared with non-chat routes, list the path each chat model needs under `model_api_paths`. LiteLLM adds it to whichever base wins, unless that base already ends with it, so `https://api.example.com` and `https://api.example.com/v1` both resolve to `https://api.example.com/v1`:
+
+```json
+{
+  "your_provider": {
+    "base_url": "https://api.example.com",
+    "api_base_env": "YOUR_PROVIDER_API_BASE",
+    "model_api_paths": {
+      "chat-model": "v1"
     }
   }
 }
