@@ -158,28 +158,26 @@ def _sent_body(model: str, request_mock: respx.Route, effort: str, drop_params: 
     return body
 
 
-def _flash_effort_levels() -> tuple[str, ...]:
-    levels: Final = litellm.get_model_info("MiniMax-M3.1-Flash", custom_llm_provider="minimax")[
-        "reasoning_effort_levels"
-    ]
+def _effort_levels(model: str) -> tuple[str, ...]:
+    levels: Final = litellm.get_model_info(model, custom_llm_provider="minimax")["reasoning_effort_levels"]
     assert levels
     return tuple(levels)
 
 
-def test_minimax_flash_forwards_every_declared_reasoning_effort(minimax_request_mock: respx.Route) -> None:
+@pytest.mark.parametrize("model", ("MiniMax-M3.1-Flash", "MiniMax-M4"))
+def test_minimax_forwards_every_declared_reasoning_effort(minimax_request_mock: respx.Route, model: str) -> None:
     """Issue #49574: reasoning_effort sent to MiniMax-M3.1-Flash was stripped before the upstream call."""
-    levels: Final = _flash_effort_levels()
-    sent: Final = tuple(
-        _sent_body("MiniMax-M3.1-Flash", minimax_request_mock, effort)["reasoning_effort"] for effort in levels
-    )
+    levels: Final = _effort_levels(model)
+    sent: Final = tuple(_sent_body(model, minimax_request_mock, effort)["reasoning_effort"] for effort in levels)
     assert sent == levels
     assert minimax_request_mock.call_count == len(levels)
 
 
-def test_minimax_flash_cost_map_entry_is_a_priced_reasoning_model(local_model_cost_map: None) -> None:
+@pytest.mark.parametrize("model", ("MiniMax-M3.1-Flash", "MiniMax-M4"))
+def test_minimax_cost_map_entry_is_a_priced_reasoning_model(local_model_cost_map: None, model: str) -> None:
     repo_root: Final = Path(litellm.__file__).parent.parent
     entries: Final = tuple(
-        json.loads(path.read_text())["minimax/MiniMax-M3.1-Flash"]
+        json.loads(path.read_text())[f"minimax/{model}"]
         for path in (
             repo_root / "model_prices_and_context_window.json",
             repo_root / "litellm/model_prices_and_context_window_backup.json",
@@ -187,9 +185,9 @@ def test_minimax_flash_cost_map_entry_is_a_priced_reasoning_model(local_model_co
     )
     assert entries[0] == entries[1]
 
-    info: Final = litellm.get_model_info("MiniMax-M3.1-Flash", custom_llm_provider="minimax")
+    info: Final = litellm.get_model_info(model, custom_llm_provider="minimax")
     assert info["supports_reasoning"] is True
-    assert set(_flash_effort_levels()) <= set(get_args(REASONING_EFFORT))
+    assert set(_effort_levels(model)) <= set(get_args(REASONING_EFFORT))
     assert 0 < info["cache_read_input_token_cost"] < info["input_cost_per_token"] < info["output_cost_per_token"]
 
 
