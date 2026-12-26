@@ -1,9 +1,11 @@
 import re
 import unicodedata
 from collections.abc import Mapping
+from functools import cache
 from typing import Final
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.bedrock import AwsSessionTag
 
@@ -50,3 +52,19 @@ def resolve_bedrock_session_identity(
     names: Final = (_identity_value(identity, field) for field in litellm.bedrock_session_name_fields or ())
     name: Final = next((value for value in names if value is not None and _SESSION_NAME.fullmatch(value)), None)
     return tags, session_name if session_name is not None else name
+
+
+def warn_identity_tags_not_applied(role: str) -> None:
+    fields: Final = tuple(litellm.bedrock_session_tag_fields or ())
+    if fields:
+        _warn_identity_tags_not_applied(role, fields)
+
+
+@cache
+def _warn_identity_tags_not_applied(role: str, fields: tuple[str, ...]) -> None:
+    verbose_logger.warning(
+        "bedrock_session_tag_fields %s are not applied to role %s: STS AssumeRoleWithWebIdentity takes no Tags "
+        "parameter, so caller tags only reach AWS on deployments that assume the role with AssumeRole.",
+        list(fields),
+        role,
+    )

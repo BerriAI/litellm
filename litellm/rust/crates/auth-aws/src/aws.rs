@@ -827,7 +827,7 @@ impl ProvideCredentials for WebIdentityProvider {
             if !self.unapplied_tag_keys.is_empty() {
                 tracing::warn!(
                     "aws_session_tags {:?} are not applied to role {}: STS AssumeRoleWithWebIdentity takes no Tags \
-                     parameter, so these credentials carry no session tags. Put the tags in the web identity \
+                     parameter, so these credentials carry none of them. Put the tags in the web identity \
                      token's https://aws.amazon.com/tags claim instead.",
                     self.unapplied_tag_keys,
                     self.role

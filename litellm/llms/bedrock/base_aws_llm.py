@@ -38,7 +38,7 @@ from litellm.litellm_core_utils.aws_partition import (
 )
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
-from litellm.llms.bedrock.session_identity import resolve_bedrock_session_identity
+from litellm.llms.bedrock.session_identity import resolve_bedrock_session_identity, warn_identity_tags_not_applied
 from litellm.llms.bedrock.web_identity_session_policy import (
     BEDROCK_SESSION_POLICY,
     WebIdentitySessionPolicy,
@@ -466,6 +466,8 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             aws_role_name,
             identity_name,
         ):
+            if litellm_params is not None and aws_role_name is not None:
+                warn_identity_tags_not_applied(aws_role_name)
             return self._get_or_set_cached_credentials(
                 {**args, "web_identity_session_policy": self._effective_web_identity_session_policy_document},
                 lambda: self._auth_with_web_identity_token(
@@ -1131,7 +1133,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         if aws_session_tags:
             verbose_logger.warning(
                 "aws_session_tags %s are not applied to role %s: STS AssumeRoleWithWebIdentity takes no Tags "
-                "parameter, so these credentials carry no session tags. Put the tags in the web identity token's "
+                "parameter, so these credentials carry none of them. Put the tags in the web identity token's "
                 "https://aws.amazon.com/tags claim instead.",
                 [tag["Key"] for tag in aws_session_tags],
                 aws_role_name,

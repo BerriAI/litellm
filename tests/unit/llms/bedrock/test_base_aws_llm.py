@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
 import time
+import uuid
 
 import boto3
 import httpx
@@ -2679,6 +2680,46 @@ def test_web_identity_login_warns_that_session_tags_are_not_sent(
     ]
     assert len(unapplied) == expected_warnings
     assert all(_TAGGED_ROLE_ARN in message and "'env'" in message and "'team'" in message for message in unapplied)
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "expected_warnings"),
+    [({"metadata": {"user_api_key_team_id": "team-growth"}}, 1), (None, 0)],
+    ids=["bedrock-request", "non-bedrock-caller"],
+)
+def test_web_identity_login_warns_once_that_identity_tags_are_not_sent(
+    litellm_params, expected_warnings, caplog, monkeypatch
+):
+    """bedrock_session_tag_fields never reach AssumeRoleWithWebIdentity, so a Bedrock web identity deployment reports
+    it once per role instead of dropping the caller tags silently."""
+    monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id"])
+    monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
+    role = f"arn:aws:iam::123456789012:role/identity-tags-{uuid.uuid4().hex}"
+    sts = MagicMock()
+    sts.assume_role_with_web_identity.return_value = {
+        "Credentials": {"AccessKeyId": "ASIAWEBIDENTITY", "SecretAccessKey": "secret", "SessionToken": "token"},
+        "PackedPolicySize": 1,
+    }
+
+    with patch("boto3.client", return_value=sts), caplog.at_level("WARNING", logger="LiteLLM"):
+        for session_name in ("first-session", "second-session"):
+            BaseAWSLLM().get_credentials(
+                aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+                aws_role_name=role,
+                aws_session_name=session_name,
+                aws_region_name="us-east-1",
+                litellm_params=litellm_params,
+            )
+
+    assert sts.assume_role_with_web_identity.call_count == 2
+    assert all("Tags" not in call.kwargs for call in sts.assume_role_with_web_identity.call_args_list)
+    unapplied = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and "bedrock_session_tag_fields" in record.getMessage()
+    ]
+    assert len(unapplied) == expected_warnings
+    assert all(role in message and "user_api_key_team_id" in message for message in unapplied)
 
 
 def test_get_credentials_canonicalizes_session_tag_order_for_the_cache():

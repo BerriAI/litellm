@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::LazyLock,
+    sync::{LazyLock, Mutex},
 };
 
 use fancy_regex::Regex;
@@ -41,15 +41,38 @@ fn identity<'a>(params: &'a SessionIdentity, field: &str) -> Option<&'a str> {
         })
 }
 
+static UNAPPLIED_TAG_FIELDS_WARNED: LazyLock<Mutex<HashSet<(String, Vec<String>)>>> =
+    LazyLock::new(Mutex::default);
+
+fn warn_identity_tags_not_applied(role: &str, fields: &[String]) {
+    let first = UNAPPLIED_TAG_FIELDS_WARNED
+        .lock()
+        .map(|mut warned| warned.insert((role.to_owned(), fields.to_vec())))
+        .unwrap_or(true);
+    if first {
+        tracing::warn!(
+            "bedrock_session_tag_fields {fields:?} are not applied to role {role}: STS AssumeRoleWithWebIdentity \
+             takes no Tags parameter, so caller tags only reach AWS on deployments that assume the role with \
+             AssumeRole."
+        );
+    }
+}
+
 pub fn session_identity(
     aws: &AwsParams,
     params: &SessionIdentity,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> AwsParams {
-    if (aws.aws_role_name.is_none() && env("AWS_ROLE_NAME").is_none())
-        || aws.aws_web_identity_token.is_some()
-        || env("AWS_WEB_IDENTITY_TOKEN").is_some()
+    let role = aws.aws_role_name.clone().or_else(|| env("AWS_ROLE_NAME"));
+    let web_identity =
+        aws.aws_web_identity_token.is_some() || env("AWS_WEB_IDENTITY_TOKEN").is_some();
+    let session_name_set = aws.aws_session_name.is_some() || env("AWS_SESSION_NAME").is_some();
+    if let Some(role) = role.as_deref().filter(|_| web_identity && session_name_set)
+        && !params.tag_fields.is_empty()
     {
+        warn_identity_tags_not_applied(role, &params.tag_fields);
+    }
+    if role.is_none() || web_identity {
         return aws.clone();
     }
     let mut tags = aws.aws_session_tags.clone().unwrap_or_default();
@@ -228,6 +251,71 @@ mod tests {
         assert_eq!(
             (resolved.aws_session_tags, resolved.aws_session_name),
             (None, None)
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Warnings(std::sync::Arc<Mutex<Vec<String>>>);
+
+    impl litellm_tracing::Sink for Warnings {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+            *metadata.level() == litellm_tracing::Level::WARN
+        }
+
+        fn emit(&self, record: &litellm_tracing::Record) {
+            self.0.lock().unwrap().push(record.message.clone());
+        }
+    }
+
+    #[rstest]
+    #[case::web_identity(Some("oidc/file/var/run/secrets/token"), "web-identity", 1, None)]
+    #[case::assume_role(None, "assume-role", 0, Some(vec![AwsSessionTag {
+        key: "user_api_key_team_id".into(),
+        value: "team-growth".into(),
+    }]))]
+    fn identity_tags_skipped_on_web_identity_warn_once_per_role(
+        #[case] token: Option<&str>,
+        #[case] role_suffix: &str,
+        #[case] expected_warnings: usize,
+        #[case] expected_tags: Option<Vec<AwsSessionTag>>,
+    ) {
+        let role = format!("arn:aws:iam::123456789012:role/identity-tags-{role_suffix}");
+        let aws = AwsParams {
+            aws_role_name: Some(role.clone()),
+            aws_web_identity_token: token.map(str::to_owned),
+            aws_session_name: Some("web-identity-session".into()),
+            ..Default::default()
+        };
+        let identity = SessionIdentity {
+            tag_fields: vec!["user_api_key_team_id".into()],
+            metadata: [("user_api_key_team_id".into(), "team-growth".into())].into(),
+            ..Default::default()
+        };
+        let warnings = Warnings::default();
+
+        let resolved = litellm_tracing::Logger::new(warnings.clone()).scope(|| {
+            [
+                session_identity(&aws, &identity, &|_| None),
+                session_identity(&aws, &identity, &|_| None),
+            ]
+        });
+
+        assert!(
+            resolved
+                .iter()
+                .all(|params| params.aws_session_tags == expected_tags)
+        );
+        let logged = warnings.0.lock().unwrap().clone();
+        let unapplied: Vec<&String> = logged
+            .iter()
+            .filter(|line| line.contains("bedrock_session_tag_fields"))
+            .collect();
+        assert_eq!(unapplied.len(), expected_warnings, "{logged:?}");
+        assert!(
+            unapplied
+                .iter()
+                .all(|line| line.contains(&role) && line.contains("\"user_api_key_team_id\"")),
+            "{logged:?}"
         );
     }
 
