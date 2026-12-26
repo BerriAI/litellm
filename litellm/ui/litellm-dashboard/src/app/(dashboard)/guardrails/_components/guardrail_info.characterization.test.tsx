@@ -397,7 +397,10 @@ describe("GuardrailInfoView update payload characterization", () => {
     expect(lastPayload()).toEqual({ guardrail_name: "Renamed Guardrail" });
   });
 
-  it("keeps edits made before Cancel when the editor is reopened", async () => {
+  it("restores the saved name and PII selections on Cancel and skips an unchanged save", async () => {
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
+      guardrail({ guardrail: "presidio", pii_entities_config: { EMAIL_ADDRESS: "MASK" } }),
+    );
     const user = userEvent.setup({ delay: null });
     renderView();
     await openEditor(user);
@@ -405,9 +408,13 @@ describe("GuardrailInfoView update payload characterization", () => {
     const nameInput = screen.getByLabelText("Guardrail Name");
     await user.clear(nameInput);
     await user.type(nameInput, "Draft Name");
+    await user.click(screen.getByText("Unselect All"));
     await user.click(screen.getByText("Cancel"));
 
     await user.click(await screen.findByText("Edit Settings"));
-    expect(await screen.findByLabelText("Guardrail Name")).toHaveValue("Draft Name");
+    expect(await screen.findByLabelText("Guardrail Name")).toHaveValue("Test Guardrail");
+    await saveChanges(user);
+    await screen.findByText("Edit Settings");
+    expect(networking.updateGuardrailCall).not.toHaveBeenCalled();
   });
 });

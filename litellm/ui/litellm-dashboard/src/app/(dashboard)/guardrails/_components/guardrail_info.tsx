@@ -166,39 +166,22 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     [],
   );
 
+  const resetPiiConfig = (config: Record<string, unknown>) => {
+    setSelectedPiiEntities(Object.keys(config));
+    setSelectedPiiActions(
+      Object.fromEntries(
+        Object.entries(config).map(([key, value]) => [key, typeof value === "string" ? value : "MASK"]),
+      ),
+    );
+  };
+
   const fetchGuardrailInfo = async () => {
     try {
       setLoading(true);
       if (!accessToken) return;
       const response = await getGuardrailInfo(accessToken, guardrailId);
       setGuardrailData(response);
-
-      // Initialize PII configuration from guardrail data
-      if (response.litellm_params?.pii_entities_config) {
-        const piiConfig = response.litellm_params.pii_entities_config;
-
-        // Clear previous selections
-        setSelectedPiiEntities([]);
-        setSelectedPiiActions({});
-
-        // Only if there are entities configured
-        if (Object.keys(piiConfig).length > 0) {
-          const entities: string[] = [],
-            actions: { [key: string]: string } = {};
-
-          Object.entries(piiConfig).forEach(([entity, action]: [string, any]) => {
-            entities.push(entity);
-            actions[entity] = typeof action === "string" ? action : "MASK";
-          });
-
-          setSelectedPiiEntities(entities);
-          setSelectedPiiActions(actions);
-        }
-      } else {
-        // Clear selections if no PII config exists
-        setSelectedPiiEntities([]);
-        setSelectedPiiActions({});
-      }
+      resetPiiConfig(response.litellm_params?.pii_entities_config ?? {});
     } catch (error) {
       toast.fromError(t("guardrails.info.toasts.loadFailed"));
       console.error("Error fetching guardrail info:", error);
@@ -716,6 +699,8 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                             type="button"
                             variant="outline"
                             onClick={() => {
+                              form.reset(guardrailInfoToFormValues(guardrailData));
+                              resetPiiConfig(guardrailData.litellm_params?.pii_entities_config ?? {});
                               setIsEditing(false);
                               setHasUnsavedContentFilterChanges(false);
                               resetToolPermissionEditor();
