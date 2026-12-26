@@ -464,3 +464,14 @@ def test_reject_server_owned_wif_params_names_each_openai_field(param_name: str)
 def test_reject_server_owned_wif_params_catches_the_array_form_key(param_name: str):
     with pytest.raises(ValueError, match=param_name):
         reject_server_owned_wif_params({f"{param_name}[]": "client-supplied"})
+
+
+@pytest.mark.parametrize("deployment_id", [" spaced-id ", "spaced-id ", " spaced-id", "\tspaced-id", "spaced\nid"])
+def test_model_info_rejects_an_id_that_cannot_be_sent_as_a_header(deployment_id: str):
+    with pytest.raises(ValidationError, match="x-litellm-model-id"):
+        ModelInfo(id=deployment_id)
+
+
+def test_model_info_keeps_a_plain_deployment_id():
+    assert ModelInfo(id="spaced-id").id == "spaced-id"
+    assert ModelInfo(id="deployment with spaces inside").id == "deployment with spaces inside"
