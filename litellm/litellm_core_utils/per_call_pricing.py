@@ -138,7 +138,9 @@ def per_call_model_info(
     row: Final = _catalog_row(model, custom_llm_provider) or unmapped
     merged: Final = (
         {
-            **without_cache_thresholds_the_entry_replaces(row, registered),
+            **without_cache_thresholds_the_entry_replaces(
+                litellm.utils.without_overridden_price_variants(row, registered), registered
+            ),
             **{key: value for key, value in registered.items() if value is not None},
         }
         if registered
@@ -192,14 +194,19 @@ def _priced_for_mode(
     mode: Literal["chat", "embedding", "decisions"],
 ) -> Mapping[str, object]:
     """A Decisions call takes the cost map's ``_decisions`` rate for each field a Router deployment does not price
-    itself, then the deployment's own ``_decisions`` rates, which its registered entry also inherits for a direction it
-    leaves unpriced."""
+    itself, never a rate variant of a direction the deployment prices flat, then the deployment's own ``_decisions``
+    rates, which its registered entry also inherits for a direction it leaves unpriced."""
     if mode != "decisions":
         return row
     deployment: Final = registered or {}
-    inherited: Final = {
-        field: rate for field, rate in decisions_pricing_fields(catalog or {}).items() if deployment.get(field) is None
-    }
+    inherited: Final = litellm.utils.without_overridden_price_variants(
+        {
+            field: rate
+            for field, rate in decisions_pricing_fields(catalog or {}).items()
+            if deployment.get(field) is None
+        },
+        deployment,
+    )
     return {**row, **inherited, **decisions_pricing_fields(deployment)}
 
 

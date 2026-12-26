@@ -16542,6 +16542,44 @@ def test_a_priced_chat_call_whose_metadata_has_a_key_that_is_not_text_is_answere
 
     assert response.choices[0].message.content == "ok"
 
+
+def test_a_deployment_input_price_bills_a_long_chat_prompt_when_the_request_prices_only_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "acme-long-context",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "input_cost_per_token_above_200k_tokens": 3e-06,
+            "output_cost_per_token_above_200k_tokens": 4e-06,
+        },
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "long",
+                "litellm_params": {
+                    "model": "openai/acme-long-context",
+                    "api_key": "fake-key",
+                    "input_cost_per_token": 0.0005,
+                },
+            }
+        ]
+    )
+
+    response: Final = router.completion(
+        model="long",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response=_long_prompt_answer(),
+        output_cost_per_token=0.002,
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(_LONG_PROMPT_TOKENS * 0.0005 + 10 * 0.002)
+
 class _PreCallParamsRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
