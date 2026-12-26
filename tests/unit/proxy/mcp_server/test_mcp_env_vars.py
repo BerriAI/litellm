@@ -692,7 +692,7 @@ async def test_load_user_env_vars_caches_within_ttl(env_vars_salt_key, monkeypat
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
-    mgr_mod._user_env_vars_cache.clear()
+    mgr_mod.user_env_vars_cache.flush_cache()
 
     row = MagicMock()
     row.values_b64 = _encrypted_user_env_blob({"TOKEN": "t0p"})
@@ -710,7 +710,7 @@ async def test_load_user_env_vars_caches_within_ttl(env_vars_salt_key, monkeypat
     assert first == {"TOKEN": "t0p"} == second
     assert prisma.db.litellm_mcpuserenvvars.find_unique.await_count == 1
 
-    mgr_mod._user_env_vars_cache.clear()
+    mgr_mod.user_env_vars_cache.flush_cache()
 
 
 @pytest.mark.asyncio
@@ -725,7 +725,7 @@ async def test_load_user_env_vars_force_refresh_bypasses_cache(env_vars_salt_key
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
-    mgr_mod._user_env_vars_cache.clear()
+    mgr_mod.user_env_vars_cache.flush_cache()
 
     old_row = MagicMock()
     old_row.values_b64 = _encrypted_user_env_blob({"TOKEN": "old"})
@@ -747,7 +747,7 @@ async def test_load_user_env_vars_force_refresh_bypasses_cache(env_vars_salt_key
     assert await manager._load_user_env_vars(server, fake_auth, force_refresh=True) == {"TOKEN": "new"}
     assert prisma.db.litellm_mcpuserenvvars.find_unique.await_count == 2
 
-    mgr_mod._user_env_vars_cache.clear()
+    mgr_mod.user_env_vars_cache.flush_cache()
 
 
 @pytest.mark.asyncio
@@ -763,7 +763,7 @@ async def test_load_user_env_vars_invalidation_forces_refetch(env_vars_salt_key,
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
-    mgr_mod._user_env_vars_cache.clear()
+    mgr_mod.user_env_vars_cache.flush_cache()
 
     old_row = MagicMock()
     old_row.values_b64 = _encrypted_user_env_blob({"TOKEN": "old"})
@@ -784,7 +784,7 @@ async def test_load_user_env_vars_invalidation_forces_refetch(env_vars_salt_key,
     assert await manager._load_user_env_vars(server, fake_auth) == {"TOKEN": "new"}
     assert prisma.db.litellm_mcpuserenvvars.find_unique.await_count == 2
 
-    mgr_mod._user_env_vars_cache.clear()
+    mgr_mod.user_env_vars_cache.flush_cache()
 
 
 # ── DB helpers: per-user env vars ─────────────────────────────────────────

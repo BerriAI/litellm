@@ -357,3 +357,59 @@ def test_concurrent_stores_of_different_variables_do_not_lose_an_update(gateway:
         with ThreadPoolExecutor(max_workers=2) as pool:
             for _ in range(5):
                 race_once(pool)
+
+
+@pytest.mark.parametrize("delete_mode", ["user_delete", "bulk_delete", "scim_delete"])
+def test_deleting_user_removes_mcp_user_env_vars_and_evicts_peer_cache(
+    gateway: Gateway, peer: Gateway, delete_mode: str
+) -> None:
+    with mcp_peer() as upstream, gateway.scenario() as scenario:
+        identity: Final = register_user_var_server(scenario, upstream, TOKEN)
+        user_id: Final = f"lit12289-env-{delete_mode}-{uuid.uuid4().hex[:8]}"
+        created: Final = gateway.request("POST", "/user/new", {"user_id": user_id})
+        assert created.status_code == 200, created.text
+        key_resp: Final = gateway.request(
+            "POST", "/key/generate", {"user_id": user_id, "object_permission": grants(identity)}
+        )
+        assert key_resp.status_code == 200, key_resp.text
+        key: Final = str(key_resp.json()["key"])
+        wait_for_tools(peer, key, identity)
+
+        secret_value: Final = f"deleted-user-secret-{uuid.uuid4().hex[:8]}"
+        assert set_names(store(gateway, key, identity, {TOKEN: secret_value})) == {TOKEN: True}
+        warmed_headers: Final = add_upstream_headers(peer, upstream, key, identity, a=1)
+        assert warmed_headers[b"authorization"] == f"Bearer {secret_value}".encode()
+
+        if delete_mode == "user_delete":
+            deleted = gateway.request("POST", "/user/delete", {"user_ids": [user_id]})
+            assert deleted.status_code == 200, deleted.text
+        elif delete_mode == "bulk_delete":
+            deleted = gateway.request("POST", "/management/v1/users/bulk_delete", {"user_ids": [user_id]})
+            assert deleted.status_code == 200, deleted.text
+        else:
+            deleted = gateway.request("DELETE", f"/scim/v2/Users/{user_id}")
+            assert deleted.status_code == 204, deleted.text
+
+        remaining: Final = read_rows(
+            'SELECT id FROM "LiteLLM_MCPUserEnvVars" WHERE user_id = %s',
+            (user_id,),
+        )
+        assert remaining == [], f"expected LiteLLM_MCPUserEnvVars deleted after {delete_mode}, found {remaining}"
+
+        recreated: Final = gateway.request("POST", "/user/new", {"user_id": user_id})
+        assert recreated.status_code == 200, recreated.text
+        try:
+            new_key_resp: Final = gateway.request(
+                "POST", "/key/generate", {"user_id": user_id, "object_permission": grants(identity)}
+            )
+            assert new_key_resp.status_code == 200, new_key_resp.text
+            new_key: Final = str(new_key_resp.json()["key"])
+            assert set_names(env_status(peer, new_key, identity)) == {TOKEN: False}
+            upstream.drain()
+            response: Final = call_tool(peer, new_key, identity, "add", {"a": 1, "b": 2})
+            assert response.status_code == 412, response.text
+            assert response.json()["detail"]["error"] == "missing_user_env_vars", response.text
+            assert upstream.drain() == ()
+        finally:
+            gateway.request("POST", "/user/delete", {"user_ids": [user_id]})
+

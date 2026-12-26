@@ -319,6 +319,11 @@ async def reload_active_user_by_id(user_id: str) -> "_KeyResolutionFailure | Non
     return loaded if isinstance(loaded, str) else None
 
 
+async def reload_active_user_created_at(user_id: str) -> "_KeyResolutionFailure | datetime | None":
+    loaded: Final = await load_active_user_by_id(user_id)
+    return loaded if isinstance(loaded, str) else loaded.created_at
+
+
 _reload_active_user_by_id: Final = reload_active_user_by_id
 
 
