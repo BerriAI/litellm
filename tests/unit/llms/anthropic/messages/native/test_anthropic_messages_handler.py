@@ -5171,11 +5171,12 @@ async def test_emulated_deferred_tools_stream_the_loaded_tool_call_under_its_own
     "model_info, search_result",
     [
         ({"deferred_tools": "passthrough"}, "Loaded tool mcp__weather__get_forecast.Tool loaded."),
-        ({"deferred_tools": "drop"}, "Tool loaded."),
+        ({"deferred_tools": "drop"}, "Loaded tool mcp__weather__get_forecast.\nTool loaded."),
+        ({}, "Loaded tool mcp__weather__get_forecast.\nTool loaded."),
     ],
-    ids=["passthrough", "drop"],
+    ids=["passthrough", "drop", "default"],
 )
-async def test_a_chat_backend_reads_which_tools_a_passthrough_tool_search_loaded(
+async def test_a_chat_backend_reads_which_tools_a_tool_search_loaded(
     model_info: Mapping[str, object], search_result: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -5188,6 +5189,48 @@ async def test_a_chat_backend_reads_which_tools_a_passthrough_tool_search_loaded
     assert len(search_results) == 1
     content: Final = search_results[0]["content"]
     assert (content if isinstance(content, str) else "".join(part["text"] for part in content)) == search_result
+
+
+@pytest.mark.asyncio
+async def test_a_loaded_tool_with_a_long_name_is_named_as_the_chat_backend_sees_it_declared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    long_name: Final = f"mcp__weather__{'forecast_' * 8}"
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        upstream: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_dispatcher_chat_completion()))
+        await litellm.anthropic.messages.acreate(
+            max_tokens=100,
+            messages=[
+                {"role": "user", "content": "What is the forecast for Paris?"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "toolu_search", "name": "ToolSearch", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_search",
+                            "content": [{"type": "tool_reference", "tool_name": long_name}],
+                        }
+                    ],
+                },
+            ],
+            model="hosted_vllm/deepseek",
+            api_base="http://vllm.test/v1",
+            api_key="vllm-key",
+            tools=[{**_FORECAST_TOOL, "name": long_name}],
+        )
+        body: Final = json.loads(upstream.calls[0].request.content)
+
+    (declared,) = (tool["function"]["name"] for tool in body["tools"])
+    (search_result,) = (message["content"] for message in body["messages"] if message["role"] == "tool")
+    assert declared != long_name
+    assert search_result == f"Loaded tool {declared}."
 
 
 @pytest.mark.asyncio

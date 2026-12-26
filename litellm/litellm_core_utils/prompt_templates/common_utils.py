@@ -200,6 +200,7 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
     split_media_for_tpm as split_media_for_tpm,  # noqa: PLC0414  # public compatibility re-export
 )
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.types.llms.anthropic import ANTHROPIC_UNRENDERED_BLOCK_TYPES
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -1911,31 +1912,44 @@ def _tool_message_carries_tool_reference(message: AllMessageValues) -> bool:
     return isinstance(content, list) and any(_is_tool_reference_part(part) for part in content)
 
 
-def _drop_tool_reference_parts(message: AllMessageValues) -> AllMessageValues:
+def _tool_reference_as_text(part: object) -> object | None:
+    if not _is_tool_reference_part(part):
+        return part
+    name: Final = (as_str_mapping(part) or {}).get("tool_name")
+    if not isinstance(name, str) or not name:
+        return None
+    return ChatCompletionTextObject(type="text", text=f"Loaded tool {truncate_tool_name(name)}.")
+
+
+def _plain_text(part: object) -> str | None:
+    fields: Final = as_str_mapping(part) or {}
+    text: Final = fields.get("text")
+    return text if fields.keys() == {"type", "text"} and isinstance(text, str) else None
+
+
+def _tool_references_as_text(message: AllMessageValues) -> AllMessageValues:
     if not _tool_message_carries_tool_reference(message):
         return message
-    content = cast(list, message.get("content"))  # cast-ok: shape checked by _tool_message_carries_tool_reference
-    remaining_parts = [part for part in content if not _is_tool_reference_part(part)]
-    new_content = remaining_parts if remaining_parts else ""
-    rewritten = {**message, "content": new_content}
+    rendered: Final = map(_tool_reference_as_text, as_object_list(message.get("content")) or ())
+    parts: Final = tuple(part for part in rendered if part is not None)
+    texts: Final = tuple(text for text in map(_plain_text, parts) if text is not None)
+    rewritten: Final = {**message, "content": "\n".join(texts) if len(texts) == len(parts) else list(parts)}
     return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps keys like cache_control
 
 
-def drop_tool_reference_parts_from_tool_messages(
+def tool_references_as_text_in_tool_messages(
     messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
 ) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
     """
-    Remove tool_reference content parts from role:"tool" messages.
+    Replace tool_reference content parts in role:"tool" messages with "Loaded tool <name>." text.
 
-    The OpenAI chat spec only accepts text in tool messages, so a tool_reference
-    part carried through the Anthropic adapter makes strict providers reject the
-    request. The reference names an already-declared tool rather than carrying
-    content, so it is dropped; a reference-only result keeps its tool message with
-    empty text so the preceding tool_call stays answered.
+    The OpenAI chat spec only accepts text in tool messages, so strict providers reject a
+    tool_reference part, and a model that never sees the names concludes its tool search found
+    nothing. Names over OpenAI's length limit take the short form the tools list declares.
     """
     if not any(_tool_message_carries_tool_reference(message) for message in messages):
         return messages
-    return [_drop_tool_reference_parts(message) for message in messages]
+    return [_tool_references_as_text(message) for message in messages]
 
 
 def _is_reasoning_only_assistant_message(message: Mapping[str, object]) -> bool:
