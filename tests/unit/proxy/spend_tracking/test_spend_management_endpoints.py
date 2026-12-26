@@ -3668,7 +3668,7 @@ async def test_ui_view_spend_logs_search_keeps_non_admin_scope(client, monkeypat
     monkeypatch.setitem(app.dependency_overrides, get_log_team_lookup, lambda: AsyncMock(return_value=()))
     ownership_check = AsyncMock()
     monkeypatch.setattr(
-        "litellm.proxy.spend_tracking.spend_management_endpoints._assert_user_can_view_request_id",
+        "litellm.proxy.spend_tracking.spend_management_endpoints._assert_user_can_view_id_lookup",
         ownership_check,
     )
     app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
