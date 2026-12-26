@@ -3815,3 +3815,51 @@ def test_text_conversation_item_on_a_live_translate_model_is_refused() -> None:
         GeminiRealtimeConfig().transform_realtime_request(
             item_create, _LIVE_TRANSLATE_MODEL, session_configuration_request=None
         )
+
+
+_TURN_USAGE: Final = {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42}
+_AUDIO_CHUNK: Final = {
+    "modelTurn": {
+        "parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": base64.b64encode(b"\0\0" * 8).decode()}}]
+    }
+}
+
+
+def _done_events(frames: Sequence[list[OpenAIRealtimeEvents]]) -> list[OpenAIRealtimeEvents]:
+    return [event for frame in frames for event in frame if event.get("type") == "response.done"]
+
+
+def test_gemini_turn_complete_on_the_last_model_turn_chunk_ends_the_response() -> None:
+    """Gemini can send turnComplete in the same serverContent as the last modelTurn chunk.
+    The chunk is mapped as a delta, so the turn must still be closed with response.done,
+    and the next answer must open a new response (#61222)."""
+    frames: Final = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            {"serverContent": _AUDIO_CHUNK},
+            {"serverContent": {**_AUDIO_CHUNK, "turnComplete": True}, "usageMetadata": _TURN_USAGE},
+            {"serverContent": _AUDIO_CHUNK},
+        ],
+    )
+    done: Final = _done_events(frames)
+    assert len(done) == 1
+    assert done[0]["response"]["usage"]["total_tokens"] == 42
+    assert frames[1][-1]["type"] == "response.done"
+    created: Final = [event for event in frames[2] if event.get("type") == "response.created"]
+    assert len(created) == 1
+    assert created[0]["response"]["id"] != done[0]["response"]["id"]
+
+
+def test_gemini_usage_on_a_delta_frame_is_billed_on_the_following_response_done() -> None:
+    """usageMetadata sent alongside an audio delta must be kept for the bare turnComplete
+    that follows, instead of reporting 0 tokens (#61222)."""
+    frames: Final = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            {"serverContent": _AUDIO_CHUNK, "usageMetadata": _TURN_USAGE},
+            {"serverContent": {"turnComplete": True}},
+        ],
+    )
+    done: Final = _done_events(frames)
+    assert len(done) == 1
+    assert done[0]["response"]["usage"]["total_tokens"] == 42
