@@ -811,16 +811,25 @@ def transform_openai_input_gemini_embed_content_requests(
     items: Final = inputs_per_embedding(input)
     if not items:
         raise _invalid_input("Embedding input must not be empty")
-    return tuple(
+    extra_requests, extra_body = split_request_extra_body(extra_body_fields(optional_params), "requests")
+    item_extra_bodies: Final = over_extra_body_items(
+        [extra_body] * len(items),
+        [
+            _STRING_KEYED_FIELDS.validate_python(extra) if isinstance(extra, Mapping) else {}
+            for _, extra in zip(items, itertools.chain(extra_requests, itertools.repeat(None)))
+        ],
+    )
+    requests: Final = [
         transform_openai_input_gemini_embed_content(
             input=item,
             model=model,
-            optional_params=optional_params,
+            optional_params={**optional_params, "extra_body": item_extra_body},
             resolved_files=resolved_files,
             drop_params=drop_params,
         )
-        for item in items
-    )
+        for item, item_extra_body in zip(items, item_extra_bodies)
+    ]
+    return tuple(over_extra_body_items(item_extra_bodies, requests))
 
 
 _Modality: TypeAlias = Literal["text", "image", "audio", "video", "other"]

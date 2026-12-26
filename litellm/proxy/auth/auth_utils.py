@@ -3217,7 +3217,9 @@ _HandlerModelKind: TypeAlias = Literal["completion", "image_generation", "image_
 _MODEL_REQUEST_DATA: Final = TypeAdapter(Mapping[str, object])
 _HANDLER_MODEL_ROUTES: Final[tuple[tuple[re.Pattern[str], str, _HandlerModelKind], ...]] = (
     (
-        re.compile(r"^(?:/v1beta|/v1)?/models/(.*):(?:generateContent|streamGenerateContent)$"),
+        re.compile(
+            r"^(?:/v1beta|/v1)?/models/(.*):(?:generateContent|streamGenerateContent|embedContent|batchEmbedContents)$"
+        ),
         "model_name",
         "completion",
     ),
@@ -3229,7 +3231,7 @@ _HANDLER_MODEL_ROUTES: Final[tuple[tuple[re.Pattern[str], str, _HandlerModelKind
 
 GOOGLE_NATIVE_MODEL_PATH_PARAM: Final = "model_name"
 _GOOGLE_NATIVE_MODEL_ROUTE: Final = re.compile(
-    r"^(?:/v1beta|/v1)?/models/.*:(?:generateContent|streamGenerateContent|countTokens)$"
+    r"^(?:/v1beta|/v1)?/models/.*:(?:generateContent|streamGenerateContent|countTokens|embedContent|batchEmbedContents)$"
 )
 
 
