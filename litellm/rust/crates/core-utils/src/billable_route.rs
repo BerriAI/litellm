@@ -154,6 +154,9 @@ const GEMINI_BATCH_METHODS: [&str; 2] = ["batchGenerateContent", "asyncBatchEmbe
 /// before it forwards, so a path with any of them may reach somewhere other than it reads. Such a
 /// path is never read as a management call, and it counts.
 const REINTERPRETED: [char; 4] = ['%', '?', '#', '\\'];
+/// `/openai_passthrough/{endpoint:path}` is registered ahead of `/{provider}/v1/files` and
+/// `/{provider}/v1/batches`, so its file and batch calls are pass-through calls, read like any other.
+const PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES: &str = "openai_passthrough";
 const NATIVE_BATCH_CANCEL_PREFIX: &str = "v1/batches/";
 const NATIVE_BATCH_CANCEL_SUFFIX: &str = "/cancel";
 
@@ -191,6 +194,7 @@ fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(provider, route)| {
             !provider.is_empty()
+                && provider != PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES
                 && (route == "v1/files"
                     || route == "v1/batches"
                     || route
@@ -607,6 +611,14 @@ mod tests {
     #[case::file_api_with_an_encoded_resource_name_counts(
         "/anthropic/v1/%66iles",
         Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::inference_through_an_openai_passthrough_cancel_shape(
+        "/openai_passthrough/v1/batches/b/../../responses?/cancel",
+        Some((Category::Llm, "/openai_passthrough"))
+    )]
+    #[case::openai_passthrough_batch_cancel_with_a_plain_id(
+        "/openai_passthrough/v1/batches/batch_abc/cancel",
+        None
     )]
     #[case::model_alias_named_batch(
         "/bedrock/model/team/batch/claude/converse",
