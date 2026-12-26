@@ -41,6 +41,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    PROXY_BATCH_POLLING_ENABLED,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
@@ -1136,6 +1137,8 @@ _UntrackedResponseTracker: TypeAlias = Callable[[ResponsesAPIResponse], Awaitabl
 
 
 class _BackgroundCostCheck(Protocol):
+    async def is_tracked(self, response_id: str) -> bool: ...
+
     async def bill_from_deployment(
         self, response_id: str, track_untracked: _UntrackedResponseTracker | None = None
     ) -> _BilledCharge | None: ...
@@ -1298,6 +1301,17 @@ def _streamed_background_data_generator(
             request_tags=request_tags,
         )
 
+    async def track_unfinished(unfinished: object) -> bool:
+        """Whether the cost poll will bill this job or a read already has. With the poll off nothing but a read
+        would, so the job is not left to it."""
+        cost_check: Final = _background_cost_check()
+        if not isinstance(unfinished, ResponsesAPIResponse) or cost_check is None or not PROXY_BATCH_POLLING_ENABLED:
+            return False
+        return await track_untracked(unfinished.id, unfinished) or await cost_check.is_tracked(unfinished.id)
+
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    if isinstance(logging_obj, LiteLLMLoggingObj):
+        logging_obj.settle_unfinished_background_response = track_unfinished
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )

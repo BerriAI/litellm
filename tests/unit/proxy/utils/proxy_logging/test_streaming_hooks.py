@@ -801,7 +801,12 @@ async def test_chat_stream_guardrail_block_after_stream_end_logs_failure_not_suc
 
 
 def _native_responses_stream(
-    logging_obj: LiteLLMLoggingObj, model: str, deltas: tuple[str, ...]
+    logging_obj: LiteLLMLoggingObj,
+    model: str,
+    deltas: tuple[str, ...],
+    *,
+    request_background: bool = False,
+    created_background: bool = False,
 ) -> ResponsesAPIStreamingIterator:
     response: Final = {
         "id": "resp_refused",
@@ -810,6 +815,7 @@ def _native_responses_stream(
         "status": "in_progress",
         "model": model,
         "output": [],
+        **({"background": True} if created_background else {}),
     }
     events: Final = (
         {"type": "response.created", "sequence_number": 0, "response": response},
@@ -836,7 +842,12 @@ def _native_responses_stream(
         responses_api_provider_config=OpenAIResponsesAPIConfig(),
         logging_obj=logging_obj,
         custom_llm_provider="openai",
-        request_data={"model": model, "input": "Name some fruit", "stream": True},
+        request_data={
+            "model": model,
+            "input": "Name some fruit",
+            "stream": True,
+            **({"background": True} if request_background else {}),
+        },
     )
 
 
@@ -925,6 +936,119 @@ async def test_responses_stream_refused_mid_stream_bills_the_text_the_provider_a
     assert failures[0]["completion_tokens"] == streamed_tokens
     provider_cost: Final = failures[0]["prompt_tokens"] * 0.001 + streamed_tokens * 0.01
     assert failures[0]["response_cost"] == pytest.approx(provider_cost * (1 + margin))
+
+
+async def _tracked(_response: object) -> bool:
+    return True
+
+
+async def _untracked(_response: object) -> bool:
+    return False
+
+
+async def _tracking_fails(_response: object) -> bool:
+    raise RuntimeError("database is down")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_background", "created_background", "settle", "billed_output_tokens"),
+    [
+        (True, True, _tracked, 0),
+        (False, True, _tracked, 0),
+        (True, True, _untracked, 2),
+        (True, True, _tracking_fails, 2),
+        (True, True, None, 2),
+        (True, False, _tracked, 2),
+    ],
+    ids=[
+        "tracked_job",
+        "tracked_job_only_the_provider_reports",
+        "job_not_tracked",
+        "tracking_fails",
+        "nothing_tracks_jobs",
+        "provider_ran_it_in_the_foreground",
+    ],
+)
+async def test_background_responses_stream_refused_mid_stream_bills_at_refusal_unless_the_job_is_tracked_for_billing(
+    proxy_logging,
+    make_user_api_key_auth,
+    monkeypatch,
+    request_background,
+    created_background,
+    settle,
+    billed_output_tokens,
+):
+    """A refused background job keeps running. Tracked, its read or the cost poll bills all of it, so the
+    refusal bills nothing. Untracked, the refusal bills what was streamed, so a caller who never reads it
+    back still pays."""
+    model: Final = "responses-model-refused-background-stream"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.01,
+        },
+    )
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=model,
+        messages=[{"role": "user", "content": "Name some fruit"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="refused-background-responses-stream",
+        function_id="refused-background-responses-stream",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.litellm_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.settle_unfinished_background_response = settle
+    failures: Final[list[dict[str, object]]] = []
+
+    class _FailureRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            failures.append(kwargs["standard_logging_object"])
+
+    refusal: Final = HTTPException(status_code=400, detail="blocked")
+    monkeypatch.setattr(litellm, "callbacks", [_refusing_after(3, refusal)])
+    logging_obj.dynamic_async_failure_callbacks = [_FailureRecorder()]
+    proxy_logging.alert_types = []
+    request_data: Final[dict[str, object]] = {
+        "metadata": {},
+        "litellm_logging_obj": logging_obj,
+        **({"background": True} if request_background else {}),
+    }
+    user_api_key_dict: Final = make_user_api_key_auth(request_route="/v1/responses")
+
+    with pytest.raises(HTTPException) as raised:
+        async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=_native_responses_stream(
+                logging_obj,
+                model,
+                ("apple", " banana", " cherry"),
+                request_background=request_background,
+                created_background=created_background,
+            ),
+            user_api_key_dict=user_api_key_dict,
+            request_data=request_data,
+        ):
+            pass
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data,
+        original_exception=raised.value,
+        user_api_key_dict=user_api_key_dict,
+        route="/v1/responses",
+    )
+
+    assert len(failures) == 1, failures
+    assert failures[0]["completion_tokens"] == billed_output_tokens
+    assert (failures[0]["prompt_tokens"] > 0) == (billed_output_tokens > 0)
+    assert failures[0]["response_cost"] == pytest.approx(
+        failures[0]["prompt_tokens"] * 0.001 + billed_output_tokens * 0.01
+    )
 
 
 @pytest.mark.asyncio
