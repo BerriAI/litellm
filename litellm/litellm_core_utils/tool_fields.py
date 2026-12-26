@@ -89,8 +89,9 @@ _DROP_PARAM_ENTRIES: Final[TypeAdapter[Sequence[object]]] = TypeAdapter(
 _MALFORMED_DROP_PARAM_NAMES_MESSAGE: Final = (
     'additional_drop_params must be a list of parameter names, such as ["temperature"].'
 )
+_SHOWN_DROP_PARAMS_LIMIT: Final = 200
 _IGNORED_DROP_PARAMS_WARNING: Final = (
-    "Ignoring %s in the additional_drop_params configured for model=%s, which takes a list of parameter names."
+    "Ignoring %s in the additional_drop_params for model=%s, which takes a list of parameter names."
 )
 
 
@@ -422,7 +423,10 @@ def _warn_once_about_ignored_drop_params(shown: str, model: str) -> None:
 
 
 def _warn_about_ignored_drop_params(ignored: tuple[object, ...], model: object) -> None:
-    _warn_once_about_ignored_drop_params(_one_log_line(", ".join(map(repr, ignored))), _one_log_line(str(model)))
+    _warn_once_about_ignored_drop_params(
+        _one_log_line(", ".join(map(repr, ignored)))[:_SHOWN_DROP_PARAMS_LIMIT],
+        _one_log_line(str(model))[:_SHOWN_DROP_PARAMS_LIMIT],
+    )
 
 
 def _with_a_configured_drop_list_the_call_can_read(kwargs: Mapping[str, object]) -> Mapping[str, object]:

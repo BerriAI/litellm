@@ -292,7 +292,7 @@ async def _sent_and_drop_list_warnings(kwargs: Mapping[str, object]) -> tuple[Ma
 
 def _ignored_warning(shown: str) -> str:
     return (
-        f"Ignoring {shown} in the additional_drop_params configured for model=configured, "
+        f"Ignoring {shown} in the additional_drop_params for model=configured, "
         "which takes a list of parameter names."
     )
 
@@ -355,6 +355,17 @@ async def test_a_configured_drop_list_warns_once_per_model_and_value() -> None:
 
     assert (first[1], repeat[1], other[1]) == ((_ignored_warning("5"),), (), (_ignored_warning("None"),))
     assert repeat[0]["additional_drop_params"] == ["temperature"]
+
+
+@pytest.mark.asyncio
+async def test_a_large_ignored_drop_list_entry_shows_at_most_200_characters() -> None:
+    _, warnings = await _sent_and_drop_list_warnings(
+        {**_proxy_request("configured"), "additional_drop_params": ["temperature", "x" * 5000, 5]}
+    )
+
+    (warning,) = warnings
+    assert len(warning) < 400
+    assert "Ignoring 5" in warning
 
 
 @pytest.mark.asyncio
