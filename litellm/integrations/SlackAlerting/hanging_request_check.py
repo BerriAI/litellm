@@ -70,12 +70,11 @@ class AlertingHangingRequestCheck:
             return
 
         model: Final = request_data.get("model", "")
-        sent_api_base: Final = (
+        api_base: Final = (
             litellm.get_api_base(model=model, optional_params=request_data["deployment"].get("litellm_params", {}))
             if isinstance(request_data.get("deployment", None), dict)
             else None
         )
-        api_base: Final = None if sent_api_base is None else mask_api_base_credentials(sent_api_base)
 
         hanging_request_data: Final = HangingRequestData(
             request_id=request_data.get("litellm_call_id", ""),
@@ -183,8 +182,10 @@ class AlertingHangingRequestCheck:
         ################
         # Send the Alert on Slack
         ################
+        sent_api_base: Final = hanging_request_data.api_base
+        shown_api_base: Final = None if sent_api_base is None else mask_api_base_credentials(sent_api_base)
         request_info: Final = f"""Request Model: `{hanging_request_data.model}`
-API Base: `{hanging_request_data.api_base}`
+API Base: `{shown_api_base}`
 Key Alias: `{hanging_request_data.key_alias}`
 Team Alias: `{hanging_request_data.team_alias}`"""
 

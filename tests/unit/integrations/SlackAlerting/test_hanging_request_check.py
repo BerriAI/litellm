@@ -23,6 +23,7 @@ from litellm.types.utils import CallTypes
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.integrations.slack_alerting import (
     MAX_OLDEST_HANGING_REQUESTS_TO_CHECK,
+    AlertTypeConfig,
     HangingRequestData,
 )
 
@@ -616,3 +617,37 @@ async def test_hanging_alert_shows_the_deployment_api_base_without_its_userinfo(
     assert [("API Base: `https://*****@host.test/v1`" in alert, url_password in alert) for alert in alerts] == [
         (True, False)
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_request_digest_keeps_deployments_differing_only_by_credentials_apart(alerting_proxy):
+    url_password: Final = "pass" + "word-" + "x" * 8
+    slack: Final = alerting_proxy.logger.slack_alerting_instance
+    slack.alert_type_config["llm_requests_hanging"] = AlertTypeConfig(digest=True, digest_interval=0)
+    for request_id, team in (("stuck-1", "team-a"), ("stuck-2", "team-b"), ("stuck-3", "team-a")):
+        await alerting_proxy.logger.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            data={
+                "litellm_call_id": request_id,
+                "model": "hang-test",
+                "messages": [],
+                "metadata": {},
+                "deployment": {
+                    "litellm_params": {
+                        "model": "openai/gpt-5.6",
+                        "api_base": f"https://{team}:{url_password}@gateway.test/v1",
+                    }
+                },
+            },
+            call_type="completion",
+        )
+        await _hang_at_start(alerting_proxy, request_id)
+    await alerting_proxy.tick_at(slack.alerting_threshold)
+
+    digested: Final = sorted((entry["api_base"], entry["count"]) for entry in slack.digest_buckets.values())
+    await slack._flush_digest_buckets()
+    texts: Final = [item["payload"]["text"] for item in slack.log_queue]
+    assert (digested, [url_password in text for text in texts]) == (
+        [("https://*****@gateway.test/v1", 1), ("https://*****@gateway.test/v1", 2)],
+        [False, False],
+    )

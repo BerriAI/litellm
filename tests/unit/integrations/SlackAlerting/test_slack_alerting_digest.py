@@ -58,22 +58,33 @@ class TestDigestMode(unittest.IsolatedAsyncioTestCase):
         bucket = list(self.slack_alerting.digest_buckets.values())[0]
         self.assertEqual(bucket["count"], 5)
 
-    async def test_a_digest_keeps_the_api_base_without_its_userinfo(self):
+    async def test_a_slow_response_digest_keeps_deployments_differing_only_by_credentials_apart(self):
         url_password = "pass" + "word-" + "x" * 8
-        for user in ("team-a", "team-b", "team-a"):
-            await self.slack_alerting.send_alert(
-                message="`Requests are hanging`",
-                level="Medium",
-                alert_type=AlertType.llm_requests_hanging,
-                alerting_metadata={},
-                request_model="gpt-4",
-                api_base=f"https://{user}:{url_password}@host.test/v1",
-            )
-
-        self.assertEqual(
-            sorted((entry["api_base"], entry["count"]) for entry in self.slack_alerting.digest_buckets.values()),
-            [("https://*****@host.test/v1", 1), ("https://*****@host.test/v1", 2)],
+        slack_alerting = SlackAlerting(
+            alerting=["slack"],
+            alert_types=[AlertType.llm_too_slow],
+            alerting_threshold=1,
+            alert_type_config={"llm_too_slow": {"digest": True, "digest_interval": 0}},
         )
+        slack_alerting.periodic_started = True
+        started = datetime(2026, 1, 1)
+        for team in ("team-a", "team-b", "team-a"):
+            await slack_alerting.response_taking_too_long_callback(
+                {
+                    "model": "openai/gpt-5.6",
+                    "messages": "hi",
+                    "litellm_params": {"api_base": f"https://{team}:{url_password}@gateway.test/v1"},
+                },
+                None,
+                started,
+                started + timedelta(seconds=5),
+            )
+        digested = sorted((entry["api_base"], entry["count"]) for entry in slack_alerting.digest_buckets.values())
+        await slack_alerting._flush_digest_buckets()
+        texts = [item["payload"]["text"] for item in slack_alerting.log_queue]
+
+        self.assertEqual(digested, [("https://*****@gateway.test/v1", 1), ("https://*****@gateway.test/v1", 2)])
+        self.assertEqual([url_password in text for text in texts], [False, False])
 
     async def test_different_models_get_separate_digests(self):
         """Different models should produce separate digest entries."""

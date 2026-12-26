@@ -350,7 +350,7 @@ class SlackAlerting(CustomBatchLogger):
             time_difference_float: Final = time_difference.total_seconds()
             litellm_params: Final = kwargs.get("litellm_params", {})
             model: Final = kwargs.get("model", "")
-            api_base: Final = _masked_api_base(litellm.get_api_base(model=model, optional_params=litellm_params))
+            api_base: Final = litellm.get_api_base(model=model, optional_params=litellm_params)
             messages = kwargs.get("messages", None)
             # if messages does not exist fallback to "input"
             if messages is None:
@@ -417,7 +417,7 @@ class SlackAlerting(CustomBatchLogger):
         )
         if litellm.turn_off_message_logging or litellm.redact_messages_in_exceptions:
             messages = "Message not logged. litellm.redact_messages_in_exceptions=True"
-        request_info = f"\nRequest Model: `{model}`\nAPI Base: `{api_base}`\nMessages: `{messages}`"
+        request_info = f"\nRequest Model: `{model}`\nAPI Base: `{_masked_api_base(api_base)}`\nMessages: `{messages}`"
         slow_message = f"`Responses are slow - {round(time_difference_float, 2)}s response time > Alerting threshold: {self.alerting_threshold}s`"
         alerting_metadata: dict[str, object] = {}
         if time_difference_float > self.alerting_threshold:
