@@ -3902,14 +3902,16 @@ def test_completion_keeps_vector_store_routing_keys_out_of_provider_requests(
     ),
 )
 @pytest.mark.parametrize("extra_body", ('{"top_k": 5}', "", ["top_k", 5], 5, False))
+@pytest.mark.parametrize("stream", (False, True), ids=("whole", "streamed"))
 def test_a_non_object_extra_body_answers_400_naming_it_before_any_provider_call(
-    model: str, provider_kwargs: Mapping[str, str], extra_body: object, respx_mock: respx.MockRouter
+    model: str, provider_kwargs: Mapping[str, str], extra_body: object, stream: bool, respx_mock: respx.MockRouter
 ) -> None:
     with pytest.raises(litellm.BadRequestError) as raised:
         litellm.completion(
             model=model,
             messages=[{"role": "user", "content": "Say hi"}],
             max_tokens=16,
+            stream=stream,
             extra_body=extra_body,
             **provider_kwargs,
         )
@@ -3917,6 +3919,27 @@ def test_a_non_object_extra_body_answers_400_naming_it_before_any_provider_call(
     assert raised.value.status_code == 400
     assert f"Invalid type for 'extra_body': expected an object, got {type(extra_body).__name__}" in str(raised.value)
     assert not respx_mock.calls
+
+
+class _EchoExtraBody(litellm.CustomLLM):
+    def completion(self, *args: object, **kwargs: object) -> litellm.ModelResponse:
+        optional_params: Final = kwargs.get("optional_params")
+        extra_body: Final = optional_params.get("extra_body") if isinstance(optional_params, Mapping) else None
+        return litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": repr(extra_body)}}])
+
+
+@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', "", ["top_k", 5]))
+def test_a_custom_handler_still_receives_a_non_object_extra_body_as_sent(
+    extra_body: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "echo-extra-body", "custom_handler": _EchoExtraBody()}]
+    )
+    response: Final = litellm.completion(
+        model="echo-extra-body/m", messages=[{"role": "user", "content": "Say hi"}], extra_body=extra_body
+    )
+
+    assert response.choices[0].message.content == repr(extra_body)
 
 
 _OPENAI_REPLY: Final = {
@@ -4042,6 +4065,17 @@ def test_a_string_extra_body_on_an_openai_compatible_embedding_answers_400_befor
     assert raised.value.status_code == 400
     assert "Invalid type for 'extra_body': expected an object, got str" in str(raised.value)
     assert not respx_mock.calls
+
+
+@pytest.mark.parametrize("empty", ("", False, 0))
+def test_an_empty_extra_body_on_an_openai_compatible_embedding_is_still_ignored(
+    empty: object, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/embeddings").respond(200, json=_EMBEDDING_REPLY)
+
+    litellm.embedding(model="openai/text-embedding-3-small", input=["hi"], api_key="test-key", extra_body=empty)
+
+    assert set(json.loads(upstream.calls.last.request.content)) <= {"model", "input", "encoding_format"}
 
 
 def test_a_string_extra_body_on_an_openai_compatible_embedding_is_dropped_under_drop_params(

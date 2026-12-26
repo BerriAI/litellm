@@ -164,7 +164,10 @@ def object_extra_body(
     from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 
     raise MalformedRequestFieldError(
-        message=f"{invalid_type_message('extra_body', extra_body, expected='an object')}. {DROP_UNSUPPORTED_PARAMS_HINT}",
+        message=(
+            f"{invalid_type_message('extra_body', extra_body, expected='an object')}. "
+            f"Send it as a JSON object. {DROP_UNSUPPORTED_PARAMS_HINT}"
+        ),
         model=None,
         llm_provider=custom_llm_provider,
         body={"type": "invalid_request_error", "param": "extra_body"},
