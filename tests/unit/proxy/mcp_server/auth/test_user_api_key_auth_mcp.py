@@ -22,6 +22,7 @@ from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.proxy._types import (
     UI_TEAM_ID,
     LiteLLM_ObjectPermissionTable,
+    LiteLLM_OrganizationTable,
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -47,6 +48,210 @@ from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.agents import AgentCaller
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("credential", "visible_servers"),
+    [
+        ("direct-jwt", ["granted"]),
+        ("model-rule", ["granted"]),
+        ("mcp-rule", ["granted"]),
+        ("mcp-rule-without-user-grant", ["other"]),
+        ("virtual-key", []),
+        ("acting-team", []),
+        ("credential-scope", []),
+    ],
+)
+async def test_only_unbound_direct_jwt_uses_user_mcp_permission_as_a_grant(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    credential: str,
+    visible_servers: list[str],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    has_user_grant: Final = credential != "mcp-rule-without-user-grant"
+    user: Final = LiteLLM_UserTable(
+        user_id="human",
+        user_role="proxy_admin" if has_user_grant else "internal_user",
+        object_permission_id="policy" if has_user_grant else None,
+    )
+    policy: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_servers=["granted"], mcp_tool_permissions={"granted": ["read"]}
+    )
+    rust_auth_stores.user.rows[user.user_id] = user.model_dump()
+    rust_auth_stores.object_permission.reader[policy.object_permission_id] = policy
+    rust_auth_stores.object_permission.writer[policy.object_permission_id] = policy
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    caller: Final = UserAPIKeyAuth(
+        user_id=user.user_id,
+        user_role=user.user_role,
+        jwt_claims={"sub": user.user_id},
+        team_id="team" if credential == "acting-team" else None,
+        object_permission=(
+            LiteLLM_ObjectPermissionTable(object_permission_id="credential-policy", mcp_servers=[])
+            if credential == "credential-scope"
+            else None
+        ),
+    ).model_copy(update={"via_virtual_key": credential == "virtual-key"})
+    if credential in ("model-rule", "mcp-rule", "mcp-rule-without-user-grant"):
+        group: Final = LiteLLM_AccessGroupTable(
+            access_group_id="rule-group",
+            access_group_name="Rule group",
+            access_model_names=["model"] if credential == "model-rule" else [],
+            access_mcp_server_ids=[] if credential == "model-rule" else ["other"],
+            mcp_tool_permissions=None if credential == "model-rule" else {"other": ["read"]},
+        )
+        rust_auth_stores.access_group.reader[group.access_group_id] = group
+        caller.apply_access_group_rule_grants((group.access_group_id,))
+    manager: Final = MCPServerManager()
+    manager.registry.update(
+        {
+            name: MCPServer(server_id=name, name=name, server_name=name, transport="http")
+            for name in ("granted", "other")
+        }
+    )
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+
+    listed: Final = [
+        server for server in await manager.get_all_allowed_mcp_servers(caller) if server.server_id in manager.registry
+    ]
+    assert [server.server_id for server in listed] == visible_servers
+    tools: Final = {
+        server.server_id: await MCPRequestHandler.get_allowed_tools_for_server(server.server_id, caller)
+        for server in listed
+    }
+    assert tools == {server_id: ["read"] for server_id in visible_servers}
+
+
+@pytest.mark.asyncio
+async def test_direct_jwt_toolset_lookup_failure_denies_tools_after_server_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    user: Final = LiteLLM_UserTable(user_id="human", user_role="internal_user", object_permission_id="policy")
+    policy: Final = LiteLLM_ObjectPermissionTable(object_permission_id="policy", mcp_toolsets=["read-only"])
+    rust_auth_stores.user.rows[user.user_id] = user.model_dump()
+    rust_auth_stores.object_permission.writer[policy.object_permission_id] = policy
+    row: Final = SimpleNamespace(
+        model_dump=lambda: {
+            "toolset_id": "read-only",
+            "toolset_name": "Read only",
+            "tools": [{"server_id": "granted", "tool_name": "read"}],
+        }
+    )
+    toolsets: Final = SimpleNamespace(find_many=AsyncMock(return_value=[row]))
+    client: Final = SimpleNamespace(writer_db=SimpleNamespace(litellm_mcptoolsettable=toolsets))
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    manager: Final = MCPServerManager()
+    manager.registry["granted"] = MCPServer(
+        server_id="granted", name="granted", server_name="granted", transport="http"
+    )
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    caller: Final = UserAPIKeyAuth(user_id=user.user_id, user_role=user.user_role, jwt_claims={"sub": user.user_id})
+    caller.requires_fresh_policy = True
+
+    listed: Final = await manager.get_all_allowed_mcp_servers(caller)
+    assert {server.server_id for server in listed if not server.allow_all_keys} == {"granted"}
+    assert await MCPRequestHandler.get_allowed_tools_for_server("granted", caller) == ["read"]
+
+    toolsets.find_many.side_effect = RuntimeError("toolset database read unavailable")
+    assert await MCPRequestHandler.get_allowed_tools_for_server("granted", caller) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("org_claim", "org_unavailable", "visible", "tools"),
+    [
+        (None, False, {"shared"}, ["read"]),
+        ("claimed-org", False, set(), ["read"]),
+        ("home-org", True, set(), []),
+    ],
+)
+async def test_direct_jwt_mcp_grants_respect_owning_and_claimed_organizations(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    org_claim: str | None,
+    org_unavailable: bool,
+    visible: set[str],
+    tools: list[str],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTAuthBuilderResult
+    from litellm.proxy.auth.jwt import auth_from_result
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    user: Final = LiteLLM_UserTable(
+        user_id="human", user_role="internal_user", organization_id="home-org", object_permission_id="user-policy"
+    )
+    rust_auth_stores.user.rows[user.user_id] = user.model_dump()
+    for policy in (
+        LiteLLM_ObjectPermissionTable(
+            object_permission_id="user-policy",
+            mcp_servers=["shared", "user-only"],
+            mcp_tool_permissions={"shared": ["read", "write"]},
+        ),
+        LiteLLM_ObjectPermissionTable(object_permission_id="home-policy", mcp_tool_permissions={"shared": ["read"]}),
+        LiteLLM_ObjectPermissionTable(object_permission_id="claimed-policy", mcp_servers=["user-only"]),
+    ):
+        rust_auth_stores.object_permission.reader[policy.object_permission_id] = policy
+    rust_auth_stores.organization.rows["home-org"] = (
+        RuntimeError("organization lookup unavailable")
+        if org_unavailable
+        else LiteLLM_OrganizationTable(
+            organization_id="home-org",
+            object_permission_id="home-policy",
+            budget_id="budget",
+            created_by="creator",
+            updated_by="creator",
+        )
+    )
+    rust_auth_stores.organization.rows["claimed-org"] = LiteLLM_OrganizationTable(
+        organization_id="claimed-org",
+        object_permission_id="claimed-policy",
+        budget_id="budget",
+        created_by="creator",
+        updated_by="creator",
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    manager: Final = MCPServerManager()
+    manager.registry.update(
+        {
+            name: MCPServer(server_id=name, name=name, server_name=name, transport="http")
+            for name in ("shared", "user-only")
+        }
+    )
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    caller: Final = auth_from_result(
+        JWTAuthBuilderResult(
+            is_proxy_admin=False,
+            team_object=None,
+            user_object=user,
+            end_user_object=None,
+            org_object=None,
+            token="jwt",
+            team_id=None,
+            user_id=user.user_id,
+            user_email=None,
+            end_user_id=None,
+            org_id=org_claim,
+            team_membership=None,
+            jwt_claims={"sub": user.user_id},
+            agent_id=None,
+        )
+    )
+
+    listed: Final = await manager.get_all_allowed_mcp_servers(caller)
+    assert {server.server_id for server in listed if server.server_id in manager.registry} == visible
+    assert await MCPRequestHandler.get_allowed_tools_for_server("shared", caller) == tools
 
 
 @pytest.mark.asyncio
