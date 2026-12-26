@@ -10,7 +10,7 @@ Each test asserts what the Python core does today; oddities are named in the tes
 import asyncio
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
 import pytest
@@ -534,10 +534,17 @@ _PROXY_DEFAULT_TAGS: Final = {"metadata": {"tags": ["proxy-default"]}}
         ({"tags": "caller"}, ["proxy-default"]),
     ],
 )
+@pytest.mark.parametrize("default_tags", [["proxy-default"], ("proxy-default",)])
 async def test_default_metadata_tags_follow_the_request_tags(
-    make_core: MakeCore, host: ScriptedHost, request_metadata: Mapping[str, object], sent_tags: object
+    make_core: MakeCore,
+    host: ScriptedHost,
+    request_metadata: Mapping[str, object],
+    sent_tags: object,
+    default_tags: Sequence[str],
 ) -> None:
-    core: Final = make_core(model_list=[deployment("g", "d1")], default_litellm_params=_PROXY_DEFAULT_TAGS)
+    core: Final = make_core(
+        model_list=[deployment("g", "d1")], default_litellm_params={"metadata": {"tags": default_tags}}
+    )
     await core.acompletion(model="g", messages=MESSAGES, metadata=dict(request_metadata))  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
     assert _metadata(host.calls[0].kwargs)["tags"] == sent_tags
 

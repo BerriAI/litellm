@@ -272,6 +272,7 @@ def _wire_team_delete_tx(
         litellm_verificationtoken=SimpleNamespace(find_many=keys_on_teams, delete_many=AsyncMock(return_value=0)),
         litellm_deletedverificationtoken=SimpleNamespace(create_many=AsyncMock()),
         litellm_jwtkeymapping=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        litellm_usertable=prisma_client.db.litellm_usertable,
         litellm_teammembership=prisma_client.db.litellm_teammembership,
         litellm_deletedteamtable=prisma_client.db.litellm_deletedteamtable,
         query_raw=AsyncMock(return_value=[]),

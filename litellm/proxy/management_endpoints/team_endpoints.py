@@ -5421,6 +5421,9 @@ async def delete_validated_team_rows(
             await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
         team_tx: Final = _team_delete_tx(tx)
         locked: Final = await _locked_teams_tx(team_ids=team_ids, tx=team_tx)
+        rostered_per_team: Final = await _resolve_deleted_team_member_user_ids(
+            teams=locked, users=UserRepository(_TeamTransactionClient(tx))
+        )
         member_keys, jwt_mapping_cache_keys = await _delete_roster_member_keys_tx(
             locked=locked,
             tx=tx,
@@ -5435,7 +5438,6 @@ async def delete_validated_team_rows(
         if before_commit is not None:
             await before_commit(tx, _locked_roster_user_ids(locked))
 
-    rostered_per_team: Final = await _resolve_deleted_team_member_user_ids(teams=locked, prisma_client=prisma_client)
     member_ids_per_team: Final = _members_per_deleted_team(rostered_per_team, detached_per_team)
 
     # Evict AFTER the rows are gone. Both writers of these keys (`_cache_team_object` and
@@ -5690,17 +5692,20 @@ def member_cache_keys(team_id: str, user_ids: Sequence[str]) -> Iterator[str]:
         yield AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id).key
 
 
+@dataclass(frozen=True, slots=True)
+class _TeamTransactionClient:
+    db: "Prisma"
+
+
 async def _resolve_deleted_team_member_user_ids(
     teams: Sequence[LiteLLM_TeamTable],
-    prisma_client: PrismaClient,
+    users: UserRepository,
 ) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    resolved: Final = await asyncio.gather(
-        *(_deleted_team_member_user_ids(team=team, prisma_client=prisma_client) for team in teams)
-    )
+    resolved: Final = await asyncio.gather(*(_deleted_team_member_user_ids(team=team, users=users) for team in teams))
     return tuple(zip((team.team_id for team in teams), resolved))
 
 
-async def _deleted_team_member_user_ids(team: LiteLLM_TeamTable, prisma_client: PrismaClient) -> tuple[str, ...]:
+async def _deleted_team_member_user_ids(team: LiteLLM_TeamTable, users: UserRepository) -> tuple[str, ...]:
     roster_user_ids: Final = frozenset(
         member.user_id for member in team.members_with_roles if member.user_id is not None
     )
@@ -5713,7 +5718,7 @@ async def _deleted_team_member_user_ids(team: LiteLLM_TeamTable, prisma_client: 
         return tuple(sorted(roster_user_ids))
     # One case-insensitive lookup for the whole roster. A per-email fan-out would size the
     # query count by team membership, the same shape as the P2028 fan-out this path removed.
-    email_only_users: Final = await UserRepository(prisma_client).find_by_emails(sorted(email_only_member_emails))
+    email_only_users: Final = await users.find_by_emails(sorted(email_only_member_emails))
     return tuple(sorted(roster_user_ids.union(user.user_id for user in email_only_users)))
 
 
