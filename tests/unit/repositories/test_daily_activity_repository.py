@@ -617,6 +617,21 @@ async def test_empty_report_keeps_independent_query_events_when_guardrail_read_f
 
 
 @pytest.mark.asyncio
+async def test_report_snapshot_opens_its_snapshot_without_set_transaction() -> None:
+    transaction: Final = MagicMock()
+    transaction.query_raw = AsyncMock(return_value=None)
+    transaction.execute_raw = AsyncMock(return_value=0)
+    client: Final = MagicMock()
+    client.read_db.tx.return_value.__aenter__.return_value = transaction
+    repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
+
+    await repository.report_snapshot(_scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False)
+
+    statements: Final = tuple(call.args[0] for call in transaction.execute_raw.await_args_list)
+    assert statements[:2] == ("ROLLBACK", "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+
+
+@pytest.mark.asyncio
 async def test_aggregated_normalizes_a_null_raw_query_result() -> None:
     database = _FakeDatabase((None,))
     repository, _ = _repository(database)

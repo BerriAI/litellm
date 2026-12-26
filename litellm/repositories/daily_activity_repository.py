@@ -419,7 +419,9 @@ class DailyActivityRepository:
             timeout=timedelta(minutes=5),
         ) as transaction:
             async with db_span("daily_activity_transaction", None):
-                await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                # Prisma sends DEALLOCATE ALL after BEGIN in pgbouncer mode, and Postgres then refuses SET TRANSACTION.
+                await transaction.execute_raw("ROLLBACK")
+                await transaction.execute_raw("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             groups: Final = await _pack_rollups(
                 transaction, build_aggregated_sql(scope, api_key_limit=api_key_limit), _GROUPING_ADAPTER
             )
