@@ -258,6 +258,47 @@ def _collapse_single_text_block(message: Mapping[str, object]) -> Mapping[str, o
             return message
 
 
+_TOOL_CALL_ENTRIES: Final = TypeAdapter(tuple[object, ...])
+
+
+def _mapping_view(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, BaseModel):
+        return as_str_mapping(value.model_dump(exclude_none=True))
+    return as_str_mapping(value)
+
+
+def _tool_call_entries(value: object) -> tuple[object, ...]:
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        return ()
+    return _TOOL_CALL_ENTRIES.validate_python(value)
+
+
+def _is_empty_tool_call_arguments(arguments: object) -> bool:
+    return arguments is None or (isinstance(arguments, str) and not arguments.strip())
+
+
+def _tool_call_with_non_empty_arguments(tool_call: object) -> object:
+    fields: Final = _mapping_view(tool_call)
+    if fields is None:
+        return tool_call
+    function: Final = _mapping_view(fields.get("function"))
+    if function is None:
+        return tool_call
+    if not _is_empty_tool_call_arguments(function.get("arguments")):
+        return tool_call
+    return {**fields, "function": {**function, "arguments": "{}"}}
+
+
+def _normalize_empty_tool_call_arguments(message: Mapping[str, object]) -> Mapping[str, object]:
+    tool_calls: Final = _tool_call_entries(message.get("tool_calls"))
+    if not tool_calls:
+        return message
+    normalized: Final = tuple(_tool_call_with_non_empty_arguments(tool_call) for tool_call in tool_calls)
+    if all(updated is original for updated, original in zip(normalized, tool_calls, strict=True)):
+        return message
+    return {**message, "tool_calls": list(normalized)}
+
+
 def _without_text_cache_control(block: object) -> object:
     match block:
         case {"type": "text", "text": str() as text, "cache_control": object() as cache_control} if block == {
@@ -926,6 +967,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         - 'name' in user message.
         - the `prefix` prefill flag Mistral and DeepSeek read, which Claude does not need to continue an assistant turn.
         - non-Claude json_object "json" checks read only string content, so a single text block is sent as a string.
+        - empty or missing `function.arguments` on replayed `tool_calls`, which must be a valid JSON string (`"{}"`).
 
         Hosted FMAPI reasoning models replay prior assistant reasoning as a public `reasoning` content block.
         Claude, Gemini, and OpenAI partner models 400 on unsigned replayed reasoning and text-only models 400 on
@@ -950,7 +992,11 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             _sanitize_empty_content(cast(dict[str, object], _message))
             if _is_bare_assistant_message(_message):
                 continue
-            new_messages.append(_collapse_single_text_block(_message) if "claude" not in model else _message)
+            new_messages.append(
+                _normalize_empty_tool_call_arguments(
+                    _collapse_single_text_block(_message) if "claude" not in model else _message
+                )
+            )
 
         if "claude" not in model:
             new_messages = _split_parallel_tool_calls(
