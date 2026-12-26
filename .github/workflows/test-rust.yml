@@ -1,6 +1,8 @@
 name: LiteLLM Rust
 
 on:
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: "5 8-20/3 * * 1-6"
       timezone: America/Los_Angeles
@@ -50,7 +52,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name || 'code' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
