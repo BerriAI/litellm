@@ -472,5 +472,10 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "cosmosin": {
+    "base_url": "https://api.cosmosin.io/v1",
+    "api_key_env": "COSMOS_API_KEY",
+    "supported_endpoints": ["/v1/chat/completions"]
   }
 }

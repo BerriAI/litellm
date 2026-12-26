@@ -22,6 +22,21 @@ sys.path.insert(0, workspace_path)
 class TestJSONProviderLoader:
     """Test JSON provider loading and configuration"""
 
+    def test_cosmosin_chat_provider(self):
+        import litellm
+        from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+        config = JSONProviderRegistry.get("cosmosin")
+        assert config is not None
+        assert config.api_key_env == "COSMOS_API_KEY"
+        assert config.base_url == "https://api.cosmosin.io/v1"
+        assert list(config.supported_endpoints) == ["/v1/chat/completions"]
+
+        model, provider, _, _ = litellm.get_llm_provider(
+            model="cosmosin/deepseek-v4-flash"
+        )
+        assert (model, provider) == ("deepseek-v4-flash", "cosmosin")
+
     def test_load_json_providers(self):
         """Test that JSON providers load correctly"""
         from litellm.llms.openai_like.json_loader import JSONProviderRegistry
