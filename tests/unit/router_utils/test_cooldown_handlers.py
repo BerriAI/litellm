@@ -3663,7 +3663,7 @@ def test_a_blank_caller_key_header_counts_because_it_replaces_the_deployment_key
     assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is True
 
 
-def test_a_blank_deployment_header_is_not_a_configured_credential() -> None:
+def test_a_blank_deployment_header_still_overrides_a_caller_headers_entry() -> None:
     deployment: Final = Deployment(
         model_name="shared-model",
         litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key", "extra_headers": {"Authorization": ""}},
@@ -3671,6 +3671,17 @@ def test_a_blank_deployment_header_is_not_a_configured_credential() -> None:
     details: Final = {"litellm_params": {"headers": {"Authorization": ""}}, "call_type": "acompletion"}
 
     assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is False
+
+
+@pytest.mark.parametrize("field", ["extra_headers", "headers"])
+def test_a_blank_router_default_header_is_the_deployment_own_credential(field: str) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"}
+    )
+    router_defaults: Final = {field: {"x-api-key": ""}}
+    details: Final = {"litellm_params": {field: {"x-api-key": ""}}, "call_type": "aanthropic_messages"}
+
+    assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is False
 
 
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(

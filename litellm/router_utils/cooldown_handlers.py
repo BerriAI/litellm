@@ -1118,7 +1118,7 @@ def _caller_credential_headers(
         else _NO_HEADERS
     )
     scoped: Final = tuple(
-        _sent_credential_headers(entry.get("extra_headers"))
+        _credential_headers(entry.get("extra_headers"))
         for entry in _provider_specific_entries(
             call_params.get("provider_specific_header") if call_type in _PROVIDER_SPECIFIC_HEADER_CALL_TYPES else None
         )
@@ -1126,11 +1126,11 @@ def _caller_credential_headers(
     )
     headers_field: Final = tuple(
         header
-        for header in _sent_credential_headers(call_params.get("headers")).items()
+        for header in _credential_headers(call_params.get("headers")).items()
         if header[0] not in deployment_header_names
     )
     sent: Final = itertools.chain(
-        _sent_credential_headers(call_params.get("extra_headers")).items(),
+        _credential_headers(call_params.get("extra_headers")).items(),
         headers_field,
         itertools.chain.from_iterable(headers.items() for headers in scoped),
     )
@@ -1182,11 +1182,7 @@ def _credential_header_mappings(sources: Sequence[Mapping[str, object]]) -> tupl
 
 
 def _credential_headers(headers: object) -> Mapping[str, str]:
-    return MappingProxyType({name: value for name, value in _sent_credential_headers(headers).items() if value.strip()})
-
-
-def _sent_credential_headers(headers: object) -> Mapping[str, str]:
-    """A caller's blank value still replaces the deployment's on the wire, so it counts here."""
+    """A blank value still replaces any other value of that header on the wire, so it is kept on both sides."""
     mapping: Final = as_str_mapping(headers)
     if mapping is None:
         return MappingProxyType({})
@@ -1250,9 +1246,7 @@ def _is_claude_oauth_token(api_key: object) -> bool:
 
 def _deployment_extra_header_names(deployment: Deployment) -> frozenset[str]:
     """The headers the deployment's own ``extra_headers`` set, which litellm applies over a caller's ``headers``."""
-    return frozenset(
-        _sent_credential_headers(deployment.litellm_params.model_dump(exclude_none=True).get("extra_headers"))
-    )
+    return frozenset(_credential_headers(deployment.litellm_params.model_dump(exclude_none=True).get("extra_headers")))
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:
