@@ -165,6 +165,17 @@ describe("topAgents", () => {
     expect(topAgents([row("User-Agent: Agents/Python 0.4.2", 14, 10)])[0]).toMatchObject({ id: "openai-agents" });
   });
 
+  it("files the LiteLLM VS Code extension as its own agent and keeps the LiteLLM SDK separate", () => {
+    const agents = topAgents([
+      row("User-Agent: litellm-vscode/2.0.0", 3, 300),
+      row("User-Agent: litellm/1.80.0", 1, 100),
+    ]);
+    expect(agents.map(({ id, label, kind, requests }) => ({ id, label, kind, requests }))).toEqual([
+      { id: "litellm-vscode", label: "LiteLLM VS Code", kind: "agent", requests: 1 },
+      { id: "litellm", label: "LiteLLM SDK", kind: "sdk", requests: 1 },
+    ]);
+  });
+
   it("keeps unrecognised clients under their own name with no logo", () => {
     const [agent] = topAgents([row("User-Agent: SpeechCoach/2.0", 1, 5)]);
     expect(agent).toMatchObject({ id: "ua:speechcoach", label: "SpeechCoach", logo: null });

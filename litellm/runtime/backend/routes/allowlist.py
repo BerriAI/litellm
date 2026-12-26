@@ -93,6 +93,7 @@ BACKEND_PATH_PREFIXES: tuple[str, ...] = (
     "/v1/logs",
     "/global/",
     "/user_agent",
+    "/vscode-copilot/",
     "/usage/",
     "/daily/",
     # Deployment-wide gateway request and error counts. Scoped to the analytics reads rather

@@ -9791,6 +9791,7 @@
       "accessGroups": "Manage access groups for role-based permissions",
       "budgets": "Set and monitor spending budgets",
       "modelHubTable": "Explore available AI models and providers",
+      "vscodeCopilot": "Roll out the LiteLLM VS Code extension and see who is connected and what it costs",
       "caching": "Configure response caching and coordination Redis settings",
       "transformRequest": "Set up request transformation rules",
       "costTracking": "Track and analyze API costs",
@@ -17382,6 +17383,7 @@
         "aider": "AI pair programming in the terminal",
         "openaiAgents": "OpenAI Agents SDK",
         "githubActions": "CI workflows",
+        "litellmVscode": "LiteLLM's VS Code extension",
         "litellmSdk": "litellm Python SDK",
         "openaiSdk": "OpenAI client library",
         "anthropicSdk": "Anthropic client library",
@@ -23523,6 +23525,98 @@
       "infrastructure": "One place, your infrastructure",
       "findProblems": "Find what needs fixing",
       "nextRun": "Insights for the next run"
+    }
+  },
+  "vscodeCopilot": {
+    "description": "Put every developer's Copilot Chat in VS Code behind the gateway, then see who is connected and what it cost",
+    "period": "{{start}} to {{end}}",
+    "tabs": {
+      "rollout": "Rollout",
+      "developers": "Developers",
+      "spend": "Spend by team"
+    },
+    "rollout": {
+      "settingsTitle": "Rollout settings",
+      "settingsDescription": "Choose what every developer's VS Code is allowed to do",
+      "gatewayUrl": "Gateway URL",
+      "gatewayUrlHint": "The address every developer's VS Code sends requests to",
+      "organization": "Organization",
+      "organizationHint": "Optional. Shown in the extension's status bar tooltip as who set these settings",
+      "signIn": "Sign-in",
+      "signInHint": "No virtual keys are handed out",
+      "signInKeyHint": "Each developer pastes a virtual key",
+      "signInSso": "SSO",
+      "signInKey": "Virtual key",
+      "lockConnection": "Models come from the gateway only",
+      "lockConnectionHint": "Developers cannot add their own endpoints or keys",
+      "hideModels": "Hide models that bypass the gateway",
+      "hideModelsHint": "Applied through your GitHub Copilot organization policy or VS Code's enterprise policies, not by this file",
+      "connectSeat": "Connect each developer's Copilot seat",
+      "connectSeatHint": "Needed when the gateway serves models on each developer's own GitHub Copilot seat",
+      "policyTitle": "Managed policy",
+      "policyDescription": "Push this policy with Intune, Jamf, or Group Policy to the place each operating system reads it from",
+      "copy": "Copy policy for MDM",
+      "copied": "Copied",
+      "download": "Download {{file}}",
+      "locationsTitle": "Where the policy goes",
+      "windowsNote": "On Windows the policy is a registry value that holds the same JSON. To set it from an elevated PowerShell, save the JSON as vscode-policy.json and run",
+      "windowsCommands": "PowerShell commands for Windows",
+      "copyWindowsCommands": "Copy PowerShell commands",
+      "gatewayUrlInvalid": "Enter an http or https URL. The extension refuses a policy without one"
+    },
+    "developers": {
+      "stats": {
+        "developers": "developers used the extension",
+        "connected": "connected",
+        "needAttention": "need attention",
+        "requests": "requests"
+      },
+      "filters": {
+        "all": "All"
+      },
+      "columns": {
+        "developer": "Developer",
+        "team": "Team",
+        "extension": "Extension",
+        "status": "Status",
+        "reason": "What is wrong",
+        "lastRequest": "Last request"
+      },
+      "status": {
+        "connected": "Connected",
+        "seatNotConnected": "Seat not connected",
+        "failing": "Failing"
+      },
+      "reason": {
+        "failing_one": "The only request on {{date}} (UTC) failed",
+        "failing_other": "All {{count}} requests on {{date}} (UTC) failed",
+        "seatNotConnected": "GitHub Copilot seat not connected"
+      },
+      "showing": "Showing {{shown}} of {{total}}",
+      "seeSpend": "See spend by team",
+      "search": "Search developers",
+      "noMatch": "No developers match",
+      "empty": "No developer has used the extension in this period",
+      "loadError": "Could not load developers"
+    },
+    "spend": {
+      "export": "Export CSV",
+      "stats": {
+        "spend": "spend through the gateway",
+        "requests": "requests",
+        "teams": "teams"
+      },
+      "columns": {
+        "team": "Team",
+        "developers": "Developers",
+        "requests": "Requests",
+        "spend": "Spend",
+        "share": "Share of spend"
+      },
+      "total": "Total",
+      "noTeam": "No team",
+      "empty": "No spend from the extension in this period",
+      "loadError": "Could not load team spend"
     }
   },
   "lensSpendInsights": {

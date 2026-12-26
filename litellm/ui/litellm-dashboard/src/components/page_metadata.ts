@@ -36,6 +36,7 @@ export const pageDescriptions: Record<string, ParseKeys> = {
   "access-groups": "shell.pageDescriptions.accessGroups",
   budgets: "shell.pageDescriptions.budgets",
   "model-hub-table": "shell.pageDescriptions.modelHubTable",
+  "vscode-copilot": "shell.pageDescriptions.vscodeCopilot",
   caching: "shell.pageDescriptions.caching",
   "transform-request": "shell.pageDescriptions.transformRequest",
   "cost-tracking": "shell.pageDescriptions.costTracking",
