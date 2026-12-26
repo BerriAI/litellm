@@ -9748,6 +9748,7 @@ def test_a_logged_value_too_long_to_scan_is_masked_only_when_it_holds_a_marker(
     }
 
     key_inside_oversized: Final = "a" * 100_000 + " " + "-".join(("sk", uuid.uuid4().hex))
+    basic_key: Final = "-".join(("sk", uuid.uuid4().hex))
     encoded_key_inside_long: Final = "a" * 9000 + "%20" + "".join(
         f"%{byte:02X}" for byte in "-".join(("sk", uuid.uuid4().hex)).encode()
     )
@@ -9756,6 +9757,8 @@ def test_a_logged_value_too_long_to_scan_is_masked_only_when_it_holds_a_marker(
         "x-big-with-key": key_inside_oversized,
         "x-long-with-encoded-key": encoded_key_inside_long,
         "x-long-encoded-plain": "a" * 9000 + "%20done",
+        "x-long-basic-with-key": "Basic " + base64.b64encode(f"user:{'a' * 7000} {basic_key}".encode()).decode(),
+        "x-long-basic-plain": "Basic " + base64.b64encode(f"team:{'a' * 7000}".encode()).decode(),
         "x-plain": "kept",
     }
     oversized: Final = {name: redact_credential_headers({name: value})[name] for name, value in long_values.items()}
@@ -9766,6 +9769,8 @@ def test_a_logged_value_too_long_to_scan_is_masked_only_when_it_holds_a_marker(
         "x-big-with-key": "***REDACTED***",
         "x-long-with-encoded-key": "***REDACTED***",
         "x-long-encoded-plain": "a" * 9000 + "%20done",
+        "x-long-basic-with-key": "***REDACTED***",
+        "x-long-basic-plain": long_values["x-long-basic-plain"],
         "x-plain": "kept",
     }
     assert set(many_jwts.values()) == {"***REDACTED***"}
@@ -9791,7 +9796,6 @@ def test_logged_values_past_the_request_scan_budget_are_masked_only_when_they_ho
             "x-late-key": late_key,
             "x-late-basic": late_basic,
             "x-late-encoded": late_encoded,
-            "x-late-plain-basic": "Basic " + base64.b64encode(b"team:plain-words").decode(),
         }
     )
 
@@ -9801,10 +9805,9 @@ def test_logged_values_past_the_request_scan_budget_are_masked_only_when_they_ho
     assert redacted["x-late-key"] == "***REDACTED***"
     assert redacted["x-late-basic"] == "***REDACTED***"
     assert redacted["x-late-encoded"] == "***REDACTED***"
-    assert redacted["x-late-plain-basic"] == "Basic " + base64.b64encode(b"team:plain-words").decode()
 
 
-def test_percent_encoded_values_past_the_request_scan_budget_are_masked_without_decoding(
+def test_percent_encoded_and_basic_values_past_the_request_scan_budget_are_masked_without_decoding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy import proxy_server
@@ -9814,12 +9817,35 @@ def test_percent_encoded_values_past_the_request_scan_budget_are_masked_without_
     large_plain_values: Final = {f"x-note-{index}": "a" * 8000 for index in range(20)}
 
     redacted: Final = redact_credential_headers(
-        {**large_plain_values, "x-litellm-disable-callbacks": "langfuse", "x-progress": "100% done"}
+        {
+            **large_plain_values,
+            "x-litellm-disable-callbacks": "langfuse",
+            "x-progress": "100% done",
+            "x-auth-hint": "Basic " + base64.b64encode(b"team:plain-words").decode(),
+        }
     )
 
     assert redacted["x-note-19"] == "a" * 8000
     assert redacted["x-litellm-disable-callbacks"] == "langfuse"
     assert redacted["x-progress"] == "***REDACTED***"
+    assert redacted["x-auth-hint"] == "***REDACTED***"
+
+
+@pytest.mark.parametrize("past_budget, expected", [(0, "decoded and kept"), (1, "masked")])
+def test_a_long_percent_value_is_decoded_up_to_64_kb_of_headers_and_masked_past_it(
+    past_budget: int, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    long_percent_value: Final = "a" * 8995 + "%20done"
+    padding: Final = "a" * (65_536 - len(long_percent_value) + past_budget)
+
+    redacted: Final = redact_credential_headers({"x-pad": padding, "x-long": long_percent_value})
+
+    assert redacted["x-pad"] == padding
+    assert redacted["x-long"] == (long_percent_value if expected == "decoded and kept" else "***REDACTED***")
 
 
 def test_logged_headers_full_of_percent_escapes_cost_no_more_than_plain_headers_of_that_size(
