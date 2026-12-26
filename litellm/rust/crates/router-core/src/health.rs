@@ -141,7 +141,7 @@ pub fn deployment_allowed_fails(
 
 /// What the cooldown rules need to know about the deployment's group.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct GroupShape {
+pub struct GroupShape<'a> {
     /// The deployment is the only one in its model group that could take the failed call.
     pub single_deployment: bool,
     /// The requested group has a fallback configured.
@@ -150,14 +150,20 @@ pub struct GroupShape {
     /// serves the group's other calls: its cooldown covers only batch and file calls
     /// ([`batch_cooldown_id`]), so those move on and the other calls keep their only deployment.
     pub batch_calls_only: bool,
+    /// The other deployments of the group that could take the failed call. `None` when a fallback,
+    /// a routing group or a team name gives the call somewhere else to go.
+    pub siblings: Option<&'a [String]>,
+    /// The failed call was a batch or file call, which cooldowns of only those calls also stop.
+    pub batch_call: bool,
 }
 
-impl GroupShape {
+impl<'a> GroupShape<'a> {
     /// The shape of a failed call, `batch_call` when it was a batch or file call: `alone` says
     /// whether the deployment was the only one that could take a call of the kind it is given.
     pub(crate) fn of_failure(
         batch_call: bool,
         has_fallback_group: bool,
+        siblings: Option<&'a [String]>,
         alone: impl Fn(bool) -> bool,
     ) -> Self {
         let alone_outside_batches = alone(false);
@@ -170,6 +176,8 @@ impl GroupShape {
             single_deployment,
             has_fallback_group,
             batch_calls_only: alone_outside_batches && !single_deployment,
+            siblings,
+            batch_call,
         }
     }
 }
@@ -301,7 +309,7 @@ fn skips_cooldown_logic(
 pub(crate) fn cooldown_rule(
     settings: &Settings,
     deployment: &Deployment,
-    shape: GroupShape,
+    shape: GroupShape<'_>,
     failure: &AttemptError,
     cooldown: Duration,
 ) -> CooldownRule {
@@ -521,7 +529,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
         &self,
         settings: &Settings,
         deployment: &Deployment,
-        shape: GroupShape,
+        shape: GroupShape<'_>,
         call_cooldown: Option<f64>,
         failure: &AttemptError,
     ) -> Result<Option<Duration>, Error> {
@@ -540,7 +548,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
         &self,
         settings: &Settings,
         deployment: &Deployment,
-        shape: GroupShape,
+        shape: GroupShape<'_>,
         failure: &AttemptError,
         cooldown: Duration,
     ) -> Result<Option<Duration>, Error> {
@@ -552,6 +560,9 @@ impl<'a, C: RouterCache> Health<'a, C> {
             } => {
                 let outcomes = self.outcomes_this_minute(&deployment.id).await?;
                 CooldownRule::ratio_cools(status, single_deployment, outcomes)
+                    && (status == 429
+                        || CooldownRule::ratio_cools(status, true, outcomes)
+                        || !self.siblings_are_out(shape).await?)
             }
             // `should_cooldown_based_on_allowed_fails_policy`: count this failure, then compare.
             CooldownRule::Counter {
@@ -577,6 +588,26 @@ impl<'a, C: RouterCache> Health<'a, C> {
         };
         self.add_cooldown(&id, failure, cooldown).await?;
         Ok(Some(cooldown))
+    }
+
+    /// Whether no sibling can take the call, which leaves the deployment as good as alone. A dead
+    /// sibling is briefly routable between two cooldowns, so one that failed most of its calls
+    /// this minute is out too.
+    async fn siblings_are_out(&self, shape: GroupShape<'_>) -> Result<bool, Error> {
+        let Some(siblings) = shape.siblings else {
+            return Ok(false);
+        };
+        let cooling = self.cooling(siblings, shape.batch_call).await?;
+        for sibling in siblings {
+            if cooling.iter().any(|(id, _)| id == sibling) {
+                continue;
+            }
+            let Outcomes { successes, fails } = self.outcomes_this_minute(sibling).await?;
+            if fails as f64 <= (successes + fails) as f64 * FAILURE_THRESHOLD_PERCENT {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Count a success, and the tokens and request against the deployment's per-minute usage
@@ -979,20 +1010,26 @@ mod tests {
         )
     }
 
-    const ALONE: GroupShape = GroupShape {
+    const ALONE: GroupShape<'static> = GroupShape {
         single_deployment: true,
         has_fallback_group: false,
         batch_calls_only: false,
+        siblings: None,
+        batch_call: false,
     };
-    const ALONE_WITH_A_FALLBACK: GroupShape = GroupShape {
+    const ALONE_WITH_A_FALLBACK: GroupShape<'static> = GroupShape {
         single_deployment: true,
         has_fallback_group: true,
         batch_calls_only: false,
+        siblings: None,
+        batch_call: false,
     };
-    const AMONG_OTHERS: GroupShape = GroupShape {
+    const AMONG_OTHERS: GroupShape<'static> = GroupShape {
         single_deployment: false,
         has_fallback_group: false,
         batch_calls_only: false,
+        siblings: None,
+        batch_call: false,
     };
 
     fn ratio(status: u16, single_deployment: bool) -> CooldownRule {
@@ -1130,7 +1167,7 @@ mod tests {
     fn the_cooldown_rule_follows_where_allowed_fails_is_written(
         #[case] settings: Settings,
         #[case] info: serde_json::Value,
-        #[case] shape: GroupShape,
+        #[case] shape: GroupShape<'_>,
         #[case] failure: AttemptError,
         #[case] expected: CooldownRule,
     ) {
@@ -1263,6 +1300,116 @@ mod tests {
         assert_eq!(cooled, (false, false, false, false, true));
     }
 
+    /// A deployment that fails most of its calls keeps serving when no sibling can take them.
+    #[rstest]
+    #[case::sibling_cooling(503, 2, Some((0, 1, true)), false)]
+    #[case::sibling_between_two_cooldowns(503, 2, Some((0, 5, false)), false)]
+    #[case::sibling_back_after_answering_earlier(503, 2, Some((2, 5, false)), false)]
+    #[case::neither_answers(503, 0, Some((0, 5, false)), false)]
+    #[case::sibling_answers(503, 2, Some((5, 2, false)), true)]
+    #[case::sibling_not_tried_yet(503, 2, Some((0, 0, false)), true)]
+    #[case::no_answer_counted_yet(503, 0, Some((0, 1, true)), false)]
+    #[case::rate_limited(429, 2, Some((0, 1, true)), true)]
+    #[case::credentials_rejected(401, 2, Some((0, 1, true)), true)]
+    #[case::the_call_can_go_elsewhere(503, 2, None, true)]
+    #[tokio::test]
+    async fn the_failure_ratio_spares_the_last_deployment_of_a_group(
+        #[case] status: u16,
+        #[case] successes: u64,
+        #[case] sibling: Option<(u64, u64, bool)>,
+        #[case] cools: bool,
+    ) {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let full = Deployment::from_spec(deployment("full", serde_json::json!({}))).unwrap();
+        let siblings: Vec<String> = sibling.iter().map(|_| "sibling".to_owned()).collect();
+        let shape = GroupShape {
+            siblings: sibling.is_some().then_some(siblings.as_slice()),
+            ..AMONG_OTHERS
+        };
+        let failure = failed(FailureKind::Other, status);
+        if let Some((sibling_successes, sibling_fails, cooling)) = sibling {
+            for _ in 0..sibling_successes {
+                health.count_success("sibling").await.unwrap();
+            }
+            for _ in 0..sibling_fails {
+                health.count_failure("sibling").await.unwrap();
+            }
+            if cooling {
+                health
+                    .add_cooldown("sibling", &failure, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            }
+        }
+        for _ in 0..successes {
+            health.count_success("full").await.unwrap();
+        }
+        for _ in 0..4 {
+            health.count_failure("full").await.unwrap();
+        }
+        let cooled = health
+            .record_failure(&defaults(), &full, shape, None, &failure)
+            .await
+            .unwrap()
+            .is_some();
+        assert_eq!(cooled, cools);
+    }
+
+    /// A cooldown covering only batch calls takes a sibling out for those calls alone.
+    #[rstest]
+    #[case::batch_call(true, false)]
+    #[case::other_call(false, true)]
+    #[tokio::test]
+    async fn a_batch_cooldown_takes_a_sibling_out_for_batch_calls_only(
+        #[case] batch_call: bool,
+        #[case] cools: bool,
+    ) {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let full = Deployment::from_spec(deployment("full", serde_json::json!({}))).unwrap();
+        let failure = failed(FailureKind::Other, 503);
+        health
+            .add_cooldown(
+                &batch_cooldown_id("sibling"),
+                &failure,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            health.count_success("full").await.unwrap();
+        }
+        for _ in 0..4 {
+            health.count_failure("full").await.unwrap();
+        }
+        let siblings = ["sibling".to_owned()];
+        let shape = GroupShape {
+            siblings: Some(&siblings),
+            batch_call,
+            ..AMONG_OTHERS
+        };
+        let cooled = health
+            .record_failure(&defaults(), &full, shape, None, &failure)
+            .await
+            .unwrap()
+            .is_some();
+        assert_eq!(cooled, cools);
+    }
+
+    #[test]
+    fn a_blocked_deployment_is_no_sibling() {
+        let group: Vec<Arc<Deployment>> = [
+            ("full", serde_json::json!({})),
+            ("open", serde_json::json!({})),
+            ("blocked", serde_json::json!({"blocked": true})),
+        ]
+        .into_iter()
+        .map(|(id, info)| Arc::new(Deployment::from_spec(deployment(id, info)).unwrap()))
+        .collect();
+        assert_eq!(group[0].siblings_in(&group, false), ["open"]);
+    }
+
     /// What a failure counted, read back as the next count under the router's key, the
     /// deployment's `generic` key and the key of the failure's class.
     #[rstest]
@@ -1284,7 +1431,7 @@ mod tests {
     async fn a_failure_counts_under_the_key_of_the_rule_it_follows(
         #[case] settings: Settings,
         #[case] info: serde_json::Value,
-        #[case] shape: GroupShape,
+        #[case] shape: GroupShape<'_>,
         #[case] next_counts: [f64; 3],
     ) {
         let cache = InMemoryRouterCache::default();
