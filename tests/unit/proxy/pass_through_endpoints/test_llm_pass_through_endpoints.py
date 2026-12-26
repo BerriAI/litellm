@@ -6,6 +6,7 @@ import itertools
 import json
 import logging
 import os
+import queue
 import re
 import traceback
 import uuid
@@ -58,7 +59,6 @@ from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, Pro
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
-    _fal_target,
     _join_url_paths,
     _proxy_general_settings,
     anthropic_proxy_route,
@@ -68,7 +68,6 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     bedrock_passthrough_error_response,
     bedrock_proxy_route,
     cursor_proxy_route,
-    fal_ai_proxy_route,
     get_azure_ai_search_index_from_endpoint,
     get_vertex_base_url,
     gigachat_proxy_route,
@@ -98,6 +97,7 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import (
 from litellm.proxy.pass_through_endpoints.background_response_settlement import (
     PrismaBackgroundResponseSettlementStore,
 )
+from litellm.proxy.pass_through_endpoints.providers.fal_ai import fal_ai_target
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
 from litellm.proxy.utils import ProxyLogging, hash_token
@@ -12173,37 +12173,46 @@ class TestFalAIPassthroughRoute:
             assert response.json() == {"status": "COMPLETED"}
             assert route.calls.last.request.headers["authorization"] == "Key fal-test-key"
 
-    def test_honours_fal_ai_queue_api_base_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("FAL_AI_API_KEY", "fal-test-key")
+    def test_honours_fal_ai_queue_api_base_override(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("FAL_AI_QUEUE_API_BASE", "https://queue.example/base")
-        endpoint_func = AsyncMock(return_value={"ok": True})
-        create_route = Mock(return_value=endpoint_func)
-        monkeypatch.setattr(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            create_route,
-        )
-        request = MagicMock(spec=Request)
-        request.method = "POST"
-        request.query_params = {}
-        request.json = AsyncMock(return_value={})
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.post(
+                "https://queue.example/base/fal-ai/trellis", headers={"authorization": "Key fal-test-key"}
+            ).mock(return_value=httpx.Response(200, json={"request_id": "req-1"}))
+            response: Final = client.post("/fal_ai/fal-ai/trellis", json={})
 
-        result = asyncio.run(
-            fal_ai_proxy_route(
-                endpoint="fal-ai/trellis",
-                request=request,
-                fastapi_response=MagicMock(spec=Response),
-                user_api_key_dict=UserAPIKeyAuth(api_key="virtual-key"),
+            assert (response.status_code, response.json()) == (200, {"request_id": "req-1"})
+
+    def test_a_job_result_is_relayed_whole_so_its_bill_can_be_settled(self, client: TestClient) -> None:
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.get("https://queue.fal.run/fal-ai/trellis-2/requests/req-1").mock(
+                return_value=httpx.Response(200, json={"images": []})
             )
-        )
+            response: Final = client.get("/fal_ai/fal-ai/trellis-2/requests/req-1")
 
-        assert result == {"ok": True}
-        create_route.assert_called_once_with(
-            endpoint="fal-ai/trellis",
-            target="https://queue.example/base/fal-ai/trellis",
-            custom_headers={"Authorization": "Key fal-test-key"},
-            custom_llm_provider="fal_ai",
-            is_streaming_request=False,
+            assert (response.status_code, response.json()) == (200, {"images": []})
+            assert "content-length" in response.headers
+
+    def test_submit_is_logged_with_fals_price(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        logged: Final = queue.SimpleQueue[tuple[object, object]]()
+
+        class Logs(CustomLogger):
+            async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+                logged.put((kwargs["custom_llm_provider"], kwargs["response_cost"]))
+
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "fal_ai/fal-ai/test-flat-video",
+            {"litellm_provider": "fal_ai", "mode": "video_generation", "output_cost_per_video": 0.37},
         )
+        monkeypatch.setattr(litellm, "_async_success_callback", [*litellm._async_success_callback, Logs()])
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.post("https://queue.fal.run/fal-ai/test-flat-video").mock(
+                return_value=httpx.Response(200, json={"request_id": "req-flat"})
+            )
+            client.post("/fal_ai/fal-ai/test-flat-video", json={"prompt": "A lake"})
+
+        assert logged.get(timeout=20) == ("fal_ai", 0.37)
 
     def test_submit_to_unpriced_endpoint_returns_400_without_upstream_call(self, client: TestClient) -> None:
         with respx.mock(assert_all_called=False) as upstream:
@@ -12416,17 +12425,17 @@ class TestFalAIPassthroughRoute:
 class TestFalTargetSelection:
     def test_endpoint_targets_queue_base(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("FAL_AI_QUEUE_API_BASE", raising=False)
-        assert str(_fal_target("fal-ai/trellis-2")) == "https://queue.fal.run/fal-ai/trellis-2"
+        assert str(fal_ai_target("fal-ai/trellis-2")) == "https://queue.fal.run/fal-ai/trellis-2"
 
     def test_status_path_targets_queue_base(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("FAL_AI_QUEUE_API_BASE", raising=False)
-        assert str(_fal_target("fal-ai/trellis-2/requests/req-1/status")) == (
+        assert str(fal_ai_target("fal-ai/trellis-2/requests/req-1/status")) == (
             "https://queue.fal.run/fal-ai/trellis-2/requests/req-1/status"
         )
 
     def test_queue_base_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("FAL_AI_QUEUE_API_BASE", "https://queue.example/base")
-        assert str(_fal_target("fal-ai/trellis-2")) == "https://queue.example/base/fal-ai/trellis-2"
+        assert str(fal_ai_target("fal-ai/trellis-2")) == "https://queue.example/base/fal-ai/trellis-2"
 
     @pytest.mark.parametrize("queue_base", ("https://queue.fal.run", "https://queue.example/base"))
     @pytest.mark.parametrize(
@@ -12446,7 +12455,7 @@ class TestFalTargetSelection:
         self, monkeypatch: pytest.MonkeyPatch, queue_base: str, endpoint: str
     ) -> None:
         monkeypatch.setenv("FAL_AI_QUEUE_API_BASE", queue_base)
-        sent: Final = str(_fal_target(endpoint)).removeprefix(f"{queue_base}/")
+        sent: Final = str(fal_ai_target(endpoint)).removeprefix(f"{queue_base}/")
 
         assert f"fal_ai/{sent}" in fal_ai_models_in_route(f"/fal_ai/{endpoint}")
 

@@ -7,14 +7,18 @@ from itertools import chain, islice
 from typing import Final
 
 import httpx
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import EMPTY_MAPPING
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_model_from_request, get_request_route
 from litellm.proxy.auth.requested_model import EACH, MAX_LOGGED_MODELS, LoggedModel, model_names, models_named_at
-from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_parsed_body
+from litellm.proxy.common_utils.http_parsing_utils import (
+    read_request_body,  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict, narrowed at the call
+    safe_get_request_parsed_body,
+)
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     HttpPassThroughEndpointHelpers,
     create_pass_through_route,
@@ -24,10 +28,26 @@ from litellm.types.utils import LlmProviders
 
 
 @dataclass(frozen=True, slots=True)
+class IncomingRequest:
+    endpoint: str
+    """The path after the route's prefix."""
+    api_key: str | None = field(repr=False)
+    """The provider's key, which the proxy holds."""
+    body: Mapping[str, object] = field(repr=False)
+    """What the caller submitted, which can still change before it is sent."""
+
+
+@dataclass(frozen=True, slots=True)
 class BuiltRequest:
     url: httpx.URL
     headers: Mapping[str, str] = field(repr=False)
     stream: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Refused:
+    status_code: int
+    detail: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,8 +62,7 @@ class ProviderPassThrough:
     """Whose key the proxy sends, and whose rules price and log the request."""
     models: tuple[InBody, ...]
     """Where the provider reads a model from the request."""
-    build: Callable[[str, str | None], BuiltRequest]
-    """From the endpoint after the route's prefix and the provider's key."""
+    build: Callable[[IncomingRequest], BuiltRequest | Refused]
 
 
 async def check_and_send(
@@ -54,9 +73,11 @@ async def check_and_send(
     fastapi_response: Response,
     caller: UserAPIKeyAuth,
 ) -> object:
-    built: Final = entry.build(
-        endpoint, credentials.get_credentials(custom_llm_provider=entry.provider.value, region_name=None)
-    )
+    api_key: Final = credentials.get_credentials(custom_llm_provider=entry.provider.value, region_name=None)
+    body: Final = as_str_mapping(await read_request_body(request)) or EMPTY_MAPPING
+    built: Final = entry.build(IncomingRequest(endpoint=endpoint, api_key=api_key, body=body))
+    if isinstance(built, Refused):
+        raise HTTPException(status_code=built.status_code, detail=built.detail)
     send: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(built.url),
