@@ -9,6 +9,7 @@ Validates:
   WebSocket pair (no real network calls)
 """
 
+import asyncio
 import base64
 import json
 from typing import Final
@@ -16,6 +17,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import websockets.exceptions  # registers websockets.exceptions on the websockets namespace
+from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
@@ -1056,3 +1059,68 @@ def test_vertex_session_ignores_thinking_levels_listed_only_for_google_ai_studio
     )
 
     assert "thinkingConfig" not in json.loads(messages[0])["setup"]["generationConfig"]
+
+
+class _LiveTranslateGenerationConfig(TypedDict):
+    translationConfig: ReadOnly[dict[str, str]]
+
+
+class _LiveTranslateSetup(TypedDict):
+    model: ReadOnly[str]
+    generationConfig: ReadOnly[_LiveTranslateGenerationConfig]
+
+
+class _LiveTranslateSetupFrame(TypedDict):
+    setup: ReadOnly[_LiveTranslateSetup]
+
+
+_LIVE_SETUP_FRAME: Final = TypeAdapter(_LiveTranslateSetupFrame)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer_setup", [False, True])
+async def test_vertex_live_translate_setup_carries_the_client_translation_config(
+    monkeypatch: pytest.MonkeyPatch, defer_setup: bool
+) -> None:
+    from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
+
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", defer_setup, raising=False)
+    session_update: Final = json.dumps(
+        {"type": "session.update", "session": {"translation_config": {"target_language_code": "es"}}}
+    )
+    client_messages: Final = iter((session_update, _audio_append_message(4800)))
+    setup_sent: Final = asyncio.Event()
+
+    async def receive_until_setup_is_sent() -> str:
+        message: Final = next(client_messages, None)
+        if message is not None:
+            return message
+        await setup_sent.wait()
+        raise websockets.exceptions.ConnectionClosedOK(None, None)
+
+    client_ws: Final = MagicMock()
+    client_ws.receive_text = AsyncMock(side_effect=receive_until_setup_is_sent)
+    client_ws.send_text = AsyncMock()
+    backend_frames: Final[list[str]] = []
+
+    def record_backend_frame(frame: str) -> None:
+        backend_frames.append(frame)
+        if "setup" in json.loads(frame):
+            setup_sent.set()
+
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock(side_effect=record_backend_frame)
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        MagicMock(),
+        provider_config=VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global"),
+        model="gemini-4-live-translate",
+        lazy_setup_content_grace_seconds=0,
+    )
+
+    await asyncio.wait_for(streaming.client_ack_messages(), timeout=5)
+
+    setup: Final = _LIVE_SETUP_FRAME.validate_json(backend_frames[0])["setup"]
+    assert setup["model"] == "projects/my-proj/locations/global/publishers/google/models/gemini-4-live-translate"
+    assert setup["generationConfig"]["translationConfig"] == {"targetLanguageCode": "es"}

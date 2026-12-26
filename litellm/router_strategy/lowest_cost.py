@@ -53,7 +53,7 @@ class LowestCostLoggingHandler(CustomLogger):
     def log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ):
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or kwargs.get("cache_hit") is True:
             return
         try:
             """
@@ -132,7 +132,7 @@ class LowestCostLoggingHandler(CustomLogger):
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ):
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or kwargs.get("cache_hit") is True:
             return
         try:
             """

@@ -5,7 +5,7 @@ import json
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -410,6 +410,10 @@ def _with_delta_images(choice: "StreamingChoices", images: tuple[ImageURLListIte
 def _candidate_finish_fields(candidate: Candidates) -> Mapping[str, str] | None:
     reason: Final = candidate.get("finishReason")
     return MappingProxyType({"native_finish_reason": reason}) if reason is not None else None
+
+
+def _char_offset(utf8_text: bytes, byte_offset: int) -> int:
+    return len(utf8_text[:byte_offset].decode(errors="ignore")) + max(0, byte_offset - len(utf8_text))
 
 
 def _candidate_parts(candidate: Candidates) -> Sequence[HttpxPartType]:
@@ -2181,25 +2185,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 )
 
     @staticmethod
-    def _validate_thinking_level_conflicts(
-        optional_params: dict,
-    ) -> None:
-        """
-        Validate that thinking_level and thinking_budget are not both specified.
-        Called when setting thinking_level.
-        """
-        if "thinkingConfig" in optional_params:
-            existing_config: Final = optional_params["thinkingConfig"]
-            if "thinkingBudget" in existing_config:
-                raise litellm.utils.UnsupportedParamsError(
-                    message=(
-                        "Cannot specify both `thinking_level` and `thinking_budget` in the same request. "
-                        "For Gemini 3 models, use `thinking_level` instead of `thinking_budget`."
-                    ),
-                    status_code=400,
-                )
-
-    @staticmethod
     def _thinking_asks_for_thoughts(thinking_param: Mapping[str, object]) -> bool:
         display: Final = thinking_param.get("display")
         return isinstance(thinking_param.get("summary"), str) or (display is not None and display != "omitted")
@@ -2786,16 +2771,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         }
 
     _GEMINI_FINISH_REASON_KEYS: Final[frozenset[str]] = frozenset(get_args(GeminiFinishReason))
-
-    @staticmethod
-    def get_finish_reason_mapping() -> dict[str, OpenAIChatCompletionFinishReason]:
-        """
-        Return Dictionary of Gemini/Vertex AI finish reasons and their
-        OpenAI-compatible mappings.
-        """
-        from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
-
-        return {k: v for k, v in _FINISH_REASON_MAP.items() if k in VertexGeminiConfig._GEMINI_FINISH_REASON_KEYS}
 
     def translate_exception_str(self, exception_string: str):
         if (
@@ -3614,9 +3589,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     ) -> list[ChatCompletionAnnotation]:
         """
         Convert Vertex AI grounding metadata to OpenAI-style annotations.
+
+        Gemini counts segment offsets in UTF-8 bytes of the answer, OpenAI annotations count characters.
         """
 
         annotations: Final[list[ChatCompletionAnnotation]] = []
+        utf8_text: Final = None if content_text is None else content_text.encode()
 
         for metadata in grounding_metadata:
             # Extract groundingSupports - these map text segments to sources
@@ -3642,15 +3620,15 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # Get the chunk indices for this support
                 chunk_indices = support.get("groundingChunkIndices", [])
 
-                if start_index is not None and end_index is not None and chunk_indices:
+                if isinstance(start_index, int) and isinstance(end_index, int) and chunk_indices:
                     for chunk_index in chunk_indices:
                         if chunk_index not in chunk_to_uri_map:
                             continue
                         uri_info = chunk_to_uri_map[chunk_index]
 
                         url_citation: ChatCompletionAnnotationURLCitation = {
-                            "start_index": start_index,
-                            "end_index": end_index,
+                            "start_index": start_index if utf8_text is None else _char_offset(utf8_text, start_index),
+                            "end_index": end_index if utf8_text is None else _char_offset(utf8_text, end_index),
                             "url": uri_info["url"],
                             "title": uri_info["title"],
                         }
@@ -3672,6 +3650,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         wraps_raw_audio_as_wav: bool = False,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[list[dict[str, object]], list[dict[str, object]], list, list, int]:
         """
         Helper method to process candidates and extract metadata
@@ -3765,7 +3744,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 if candidate_grounding_metadata:
                     annotations = VertexGeminiConfig._convert_grounding_metadata_to_annotations(
                         grounding_metadata=candidate_grounding_metadata,
-                        content_text=content,
+                        content_text="".join((*streamed_answers.get(candidate.get("index", idx), ()), content or "")),
                     )
                     if annotations:
                         chat_completion_message["annotations"] = annotations
@@ -3879,6 +3858,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         *,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[  # mutable-ok: mirrors override contract
         list[dict[str, object]],
         list[dict[str, object]],
@@ -3894,6 +3874,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             thought_signature_in_tool_call_id,
             keeps_requested_audio_format,
             streamed_function_calls=streamed_function_calls,
+            streamed_answers=streamed_answers,
         )
 
     def transform_response(
@@ -5103,6 +5084,9 @@ class ModelResponseIterator:
         self._web_search_calls_by_choice: Mapping[int, Mapping[str, ResponseFunctionWebSearch]] = MappingProxyType({})
         self._answer_offset: int = 0
         self._hop_answer_bytes: int = 0
+        self._streamed_answers: Final[  # mutable-ok: appending keeps the work per chunk constant on long answers
+            defaultdict[int, list[str]]
+        ] = defaultdict(list)
         self._held_thought_images: Mapping[int, tuple[ImageURLListItem, ...]] = MappingProxyType({})
         self._image_settled_indexes: frozenset[int] = frozenset()
 
@@ -5172,7 +5156,11 @@ class ModelResponseIterator:
             thought_signature_in_tool_call_id=self.thought_signature_in_tool_call_id,
             keeps_requested_audio_format=self._keeps_requested_audio_format,
             streamed_function_calls=streamed.fragments,
+            streamed_answers=self._streamed_answers,
         )
+        for choice in model_response.choices:
+            if choice.delta.content:
+                self._streamed_answers[choice.index].append(choice.delta.content)
 
         # Track whether tool_calls have been seen across streaming chunks.
         # Gemini sends tool_calls and finishReason in separate chunks,
@@ -5267,6 +5255,18 @@ class ModelResponseIterator:
         if "usageMetadata" not in processed_chunk:
             return None
 
+        usage_metadata: Final = processed_chunk["usageMetadata"]
+        traffic_type: Final = usage_metadata.get("trafficType")
+        if traffic_type:
+            model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
+
+        service_tier: Final = _response_service_tier(self.response_headers.get("x-gemini-service-tier"), traffic_type)
+        if service_tier:
+            setattr(model_response, "service_tier", service_tier)
+
+        if usage_metadata.keys().isdisjoint(UsageMetadata.__optional_keys__):
+            return None
+
         usage: Final = VertexGeminiConfig.calculate_usage(
             completion_response=processed_chunk,
             cache_creation_tokens=_cache_creation_tokens(self.logging_obj),
@@ -5275,14 +5275,6 @@ class ModelResponseIterator:
         VertexGeminiConfig.set_grounding_usage_counters(
             usage, self._grounding_through_this_hop(grounding_metadata), self._search_tool_call_queries
         )
-
-        traffic_type: Final = processed_chunk.get("usageMetadata", {}).get("trafficType")
-        if traffic_type:
-            model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
-
-        service_tier: Final = _response_service_tier(self.response_headers.get("x-gemini-service-tier"), traffic_type)
-        if service_tier:
-            setattr(model_response, "service_tier", service_tier)
 
         return usage
 
@@ -5645,6 +5637,8 @@ class ModelResponseIterator:
                 return self.chunk_parser(chunk=decoded)
 
     def _common_chunk_parsing_logic(self, chunk: str) -> Optional["ModelResponseStream"]:
+        if chunk.startswith(":") and not self._json_buffer:
+            return None
         try:
             chunk = litellm.CustomStreamWrapper.strip_sse_data_from_chunk(chunk) or ""
             if len(chunk) > 0:

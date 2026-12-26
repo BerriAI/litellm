@@ -10,12 +10,6 @@ class AnthropicProviderCostMapConfig(BaseProviderCostMapConfig):
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
     """
 
-    supports_mid_conversation_system: StrictBool | None = True
-    supports_prompt_caching: StrictBool | None = True
-    supports_response_schema: StrictBool | None = True
-    supports_tool_choice: StrictBool | None = True
-    supports_tool_search: StrictBool | None = True
-
     supports_compaction: StrictBool | None = None
     supports_fast_mode: StrictBool | None = None
     supports_speed: StrictBool | None = None

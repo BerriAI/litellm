@@ -3,8 +3,9 @@ import os
 import queue
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal
@@ -13,11 +14,12 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import psycopg
 import pytest
+import yaml
 from integration._support.client import Gateway, Scenario, eventually, until_asserted
 from integration._support.database import read_rows, write_rows
 from integration._support.mcp import McpPeer, call_tool, mcp_peer, register_mcp, tool_names
 from integration._support.oauth_server import oauth_server
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedState, owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import TypeAdapter
 
@@ -284,8 +286,17 @@ def test_callback_forwards_the_code_only_for_the_sealed_issuer_and_relays_idp_er
         ), missing.text
 
 
+@contextmanager
+def _discovery_proxy(gateway: Gateway, directory: Path, wire: Wire, *, on_startup: bool = False) -> Iterator[Gateway]:
+    config: Final = directory / "proxy.yaml"
+    config.write_text(yaml.safe_dump({"litellm_settings": {"user_url_allowed_hosts": [urlsplit(wire.url).netloc]}}))
+    overrides: Final = {"LITELLM_MCP_OAUTH_DISCOVERY_ON_STARTUP": "true"} if on_startup else {}
+    with owned_proxy(gateway, directory, overrides, config=config, state=OwnedState.PRIVATE) as proxy:
+        yield proxy
+
+
 def test_callback_refuses_a_response_without_iss_when_the_authorization_server_advertises_iss_support(
-    gateway: Gateway,
+    session_gateway: Gateway, tmp_path: Path
 ) -> None:
     wire_holder: Final[list[Wire]] = []
 
@@ -313,7 +324,12 @@ def test_callback_refuses_a_response_without_iss_when_the_authorization_server_a
             )
         return Reply(status=404, body=json.dumps({"error": "not_found"}).encode())
 
-    with wire_server(respond) as wire, mcp_peer() as peer, gateway.scenario() as scenario:
+    with (
+        wire_server(respond) as wire,
+        _discovery_proxy(session_gateway, tmp_path, wire) as gateway,
+        mcp_peer() as peer,
+        gateway.scenario() as scenario,
+    ):
         wire_holder.append(wire)
         alias: Final = "rt5" + uuid.uuid4().hex[:10]
         identity: Final = register_mcp(
@@ -379,8 +395,9 @@ def test_callback_refuses_a_response_without_iss_when_the_authorization_server_a
 
 @pytest.mark.covers("other.mcp.oauth.discovery_cannot_erase_configured_authorization_endpoint")
 def test_partial_discovery_and_unrelated_edit_keep_actual_authorization_destination(
-    gateway: Gateway, tmp_path: Path
+    session_gateway: Gateway, tmp_path: Path
 ) -> None:
+
     def discovery(request: Request) -> Reply:
         if request.target.startswith("/configured-authorize"):
             return Reply(body=b'{"synthetic_authorization_endpoint":true}')
@@ -410,10 +427,9 @@ def test_partial_discovery_and_unrelated_edit_keep_actual_authorization_destinat
 
     with (
         wire_server(discovery) as wire,
-        owned_proxy(gateway, tmp_path, {"LITELLM_MCP_OAUTH_DISCOVERY_ON_STARTUP": "true"}) as candidate,
-        candidate.scenario() as scenario,
+        _discovery_proxy(session_gateway, tmp_path, wire, on_startup=True) as gateway,
+        gateway.scenario() as scenario,
     ):
-        gateway = candidate
         alias: Final = "integration" + uuid.uuid4().hex
         endpoint: Final = wire.url + "/configured-authorize"
         identity: Final = register_mcp(
@@ -434,7 +450,7 @@ def test_partial_discovery_and_unrelated_edit_keep_actual_authorization_destinat
 
         assert eventually(observed, bool, seconds=10)
         for generation in range(2):
-            rows: Final = read_rows(
+            rows: Final = gateway.rows(
                 'SELECT authorization_url FROM "LiteLLM_MCPServerTable" WHERE server_id=%s', (identity,)
             )
             assert rows == [{"authorization_url": endpoint}]
@@ -564,11 +580,14 @@ def test_peer_worker_stops_advertising_the_old_idp_after_a_save_on_another_worke
         _eventually_advertises(peer, alias, wire.url + "/idp-after")
 
 
-def test_metadata_fetched_before_a_save_cannot_repopulate_the_cache_after_it(gateway: Gateway) -> None:
+def test_metadata_fetched_before_a_save_cannot_repopulate_the_cache_after_it(
+    session_gateway: Gateway, tmp_path: Path
+) -> None:
     moved: Final = threading.Event()
     hold: Final = _Hold()
     with (
         wire_server(_idp_upstream(lambda: wire.url, moved, hold)) as wire,
+        _discovery_proxy(session_gateway, tmp_path, wire) as gateway,
         gateway.scenario() as scenario,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):

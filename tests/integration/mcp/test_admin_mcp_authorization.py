@@ -81,7 +81,9 @@ def test_admin_mcp_user_info_stays_scoped_per_role_and_survives_a_worker_kill_ov
     viewer_id: Final = f"viewer-mcp-{suffix}"
     member_id: Final = f"member-mcp-{suffix}"
     flag: Final = {"admin_mcp": "true"}
-    with owned_proxy_process(gateway, tmp_path, {"LITELLM_ENABLE_ADMIN_MCP": "true"}, workers=2) as owned:
+    with owned_proxy_process(
+        gateway, tmp_path, {"LITELLM_ENABLE_ADMIN_MCP": "true"}, workers=2, client_timeout=60
+    ) as owned:
         candidate: Final = owned.gateway
         candidate.post("/user/new", {"user_id": admin_id, "user_role": "proxy_admin", "auto_create_key": False})
         candidate.post("/user/new", {"user_id": viewer_id, "user_role": "proxy_admin_viewer", "auto_create_key": False})

@@ -29,9 +29,9 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import COMBINED_USAGE_BILLING_KWARGS, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.ptu_pricing import AZURE_SPILLOVER_FROM_HEADER, AZURE_SPILLOVER_HEADER
-from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
+from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS, spend_row_litellm_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_json_structure
 from litellm.litellm_core_utils.secret_redaction import (
     _token_redactor,  # pyright: ignore[reportPrivateUsage]  # the row builder shares the process's compiled token redactor
@@ -104,6 +104,7 @@ _PAYLOAD_METADATA_KEYS: Final = frozenset(
     {
         "user_api_key_hash",
         "user_api_key_alias",
+        "user_api_key_user_id",
         "user_api_key_end_user_id",
         "is_silent_experiment",
         "applied_guardrails",
@@ -271,7 +272,7 @@ def _usage(
 
 def _final_usage(kwargs: Mapping[str, object], usage: Mapping[str, object]) -> Mapping[str, object]:
     combined: Final = kwargs.get("combined_usage_object")
-    replaced: Final = not usage or "continued_partial_usage" in kwargs or "failed_attempts_billed_on_success" in kwargs
+    replaced: Final = not usage or not COMBINED_USAGE_BILLING_KWARGS.isdisjoint(kwargs)
     if replaced and isinstance(combined, litellm.Usage):
         return combined.model_dump()
     return usage
@@ -388,7 +389,11 @@ def spend_log_row_input(
         "metadata": _metadata(metadata),
         "litellm_params": {
             **_projected(litellm_params, _LITELLM_PARAMS_KEYS),
-            **(_proxy_server_request(litellm_params) if stores_prompts else {}),
+            **(
+                _proxy_server_request(spend_row_litellm_params(litellm_params, call_type, dynamic_params))
+                if stores_prompts
+                else {}
+            ),
             **_request_metadata(litellm_params),
         },
         "kwargs": {

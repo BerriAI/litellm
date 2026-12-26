@@ -22,15 +22,20 @@ from litellm.types.utils import EmbeddingResponse, Usage
 
 from ..common_utils import SagemakerError
 from .cohere_transformation import SagemakerCohereEmbeddingConfig
+from .jumpstart_transformation import SagemakerJumpStartEmbeddingConfig
 from .openai_transformation import SagemakerOpenAIEmbeddingConfig
 
 OPENAI_COMPATIBLE_ROUTE: Final = "openai/"
+JUMPSTART_ROUTE: Final = "jumpstart/"
+ROUTES: Final = (OPENAI_COMPATIBLE_ROUTE, JUMPSTART_ROUTE)
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _model_specific_config(model: str) -> BaseEmbeddingConfig | None:
     if model.startswith(OPENAI_COMPATIBLE_ROUTE):
         return SagemakerOpenAIEmbeddingConfig()
+    if model.startswith(JUMPSTART_ROUTE):
+        return SagemakerJumpStartEmbeddingConfig()
     model_lower: Final = model.lower()
     if "voyage" in model_lower:
         return VoyageEmbeddingConfig(forwards_float_encoding_format=True)
@@ -54,7 +59,8 @@ class SagemakerEmbeddingConfig(BaseEmbeddingConfig):
 
         Args:
             model: The model name, optionally prefixed with the `openai/` route for
-                endpoints whose container serves the OpenAI embeddings API
+                endpoints whose container serves the OpenAI embeddings API, or the `jumpstart/`
+                route for JumpStart Hugging Face sentence-similarity containers
 
         Returns:
             Appropriate embedding config instance
@@ -64,7 +70,7 @@ class SagemakerEmbeddingConfig(BaseEmbeddingConfig):
 
     @staticmethod
     def get_endpoint_name(model: str) -> str:
-        return model.removeprefix(OPENAI_COMPATIBLE_ROUTE)
+        return next((model.removeprefix(route) for route in ROUTES if model.startswith(route)), model)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         specific_config: Final = _model_specific_config(model)

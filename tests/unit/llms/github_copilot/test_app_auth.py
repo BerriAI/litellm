@@ -763,14 +763,20 @@ async def test_router_isolates_two_apps_and_rejects_credential_switching(
         assert response._hidden_params["model_id"] == name
         assert upstream.calls.last.request.headers["authorization"] == f"Bearer {token}"
     assert app_a.call_count == app_b.call_count == 1
-    for override in ("service-b", None):
-        with pytest.raises(BadRequestError, match="litellm_credential_name cannot be overridden"):
-            await router.acompletion(
-                model="service-a",
-                messages=[{"role": "user", "content": "hi"}],
-                litellm_credential_name=override,
-            )
-    assert upstream.call_count == 3
+    with pytest.raises(BadRequestError, match="litellm_credential_name cannot be overridden"):
+        await router.acompletion(
+            model="service-a",
+            messages=[{"role": "user", "content": "hi"}],
+            litellm_credential_name="service-b",
+        )
+    blank_name: Final = await router.acompletion(
+        model="service-a", messages=[{"role": "user", "content": "hi"}], litellm_credential_name=None
+    )
+    app_a_token: Final = "token-a"
+    assert blank_name._hidden_params["model_id"] == "service-a"
+    assert upstream.calls.last.request.headers["authorization"] == f"Bearer {app_a_token}"
+    assert upstream.call_count == 4
+    assert app_b.call_count == 1
 
 
 @pytest.mark.parametrize(

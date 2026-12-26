@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Final
 
 import httpx
@@ -1266,7 +1266,11 @@ async def test_listing_fine_tuning_jobs_does_not_keep_its_deployment_busy(
     assert _router_pick(router) == _called_deployment(route)
 
 
-TEXT_GROUP: Final = "openai/least-busy-text-group"
+class _InlineExecutor:
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        future: Final = Future[object]()
+        future.set_result(fn(*args, **kwargs))
+        return future
 
 
 @pytest.mark.parametrize("call_identity", _CALL_IDENTITIES)
@@ -1274,24 +1278,27 @@ def test_a_sync_text_completion_does_not_keep_its_deployment_busy(
     call_identity: dict[str, str], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    route: Final = respx_mock.post("https://api.openai.com/v1/completions").mock(
+    monkeypatch.setattr("litellm.utils.executor", _InlineExecutor())
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
         return_value=httpx.Response(
             200,
             json={
-                "id": "cmpl-least-busy",
-                "object": "text_completion",
+                "id": "chatcmpl-least-busy",
+                "object": "chat.completion",
                 "created": 1,
-                "model": "least-busy-text-group",
-                "choices": [{"text": "ok", "index": 0, "finish_reason": "stop", "logprobs": None}],
+                "model": "gpt-4.1-mini",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
             },
         )
     )
-    router: Final = _least_busy_router(TEXT_GROUP)
+    router: Final = _least_busy_router()
 
-    router.text_completion(model=TEXT_GROUP, prompt="Say ok", **call_identity)
+    router.text_completion(model=ROUTER_GROUP, prompt="Say ok", **call_identity)
 
-    assert _router_pick(router, TEXT_GROUP) == _called_deployment(route)
+    assert _router_pick(router) == _called_deployment(route)
 
 
 @pytest.mark.parametrize("call_identity", _CALL_IDENTITIES)
