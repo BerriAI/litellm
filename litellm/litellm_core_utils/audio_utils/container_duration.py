@@ -16,11 +16,14 @@ _BLOCKS: Final = frozenset({b"\xa1", b"\xa3"})
 _WEBM_PARENTS: Final = frozenset({_SEGMENT, _INFO, _CLUSTER, _BLOCK_GROUP})
 _DEFAULT_TIMESTAMP_SCALE_NS: Final = 1_000_000
 _MAX_WEBM_ELEMENTS: Final = 1_000_000
+_MAX_MP4_BOXES: Final = 10_000
 
 
 def _mp4_box(content: bytes, box_type: bytes, start: int, end: int) -> tuple[int, int] | None:
     offset = start  # rebind-ok: walks boxes whose sizes are only known as each one is read
-    while offset + 8 <= end:
+    for _ in range(_MAX_MP4_BOXES):
+        if offset + 8 > end:
+            return None
         size = int.from_bytes(content[offset : offset + 4], "big")
         header = 16 if size == 1 else 8
         length = (

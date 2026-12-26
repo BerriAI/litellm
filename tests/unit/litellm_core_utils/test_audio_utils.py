@@ -517,6 +517,7 @@ def test_duration_is_read_from_containers_libsndfile_cannot_open(audio: bytes, s
 @pytest.mark.parametrize(
     "audio",
     [
+        pytest.param(_mp4_box(b"ftyp", b"") + _mp4_box(b"free", b"") * 10_000 + _m4a(1000, 6000), id="mp4-too-many-boxes"),
         pytest.param(_m4a(1000, 0), id="m4a-without-a-length"),
         pytest.param(_m4a(0, 6500), id="m4a-without-a-timescale"),
         pytest.param(_m4a(1000, 6500)[:-90], id="m4a-cut-off"),
