@@ -29,8 +29,13 @@ from typing_extensions import TypedDict, Unpack
 import litellm
 from litellm._internal_context import nested_failure_spares_request_span, without_request_parent_otel_span
 from litellm._logging import verbose_logger
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
+from litellm.integrations.otel.emitter import (
+    SpanEmitter,
+    record_exception_without_prompt_text,
+    stamp_error,
+)
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.model.baggage import promoted_baggage
 from litellm.integrations.otel.model.config import (
@@ -59,6 +64,7 @@ from litellm.integrations.otel.model.payloads import (
     SpanError,
     is_mcp_list_tools,
     is_mcp_tool_call,
+    without_prompt_text,
 )
 from litellm.integrations.otel.model.semconv import Error
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
@@ -123,7 +129,6 @@ def _span_error_from_exception(
     *,
     status_code: int | None = None,
     traceback_str: str | None = None,
-    capture_content: bool = False,
 ) -> SpanError:
     """A ``SpanError`` for a proxy-level failure that never produced a
     ``StandardLoggingPayload`` (auth / validation / malformed-body rejections),
@@ -141,18 +146,15 @@ def _span_error_from_exception(
     )
     provider_fields: Final = info.get("provider_specific_fields")
     serialized_provider_fields: Final = (
-        json.dumps(
-            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
-            default=str,
-        )
+        json.dumps(redact_prompt_fields_from_provider_error(provider_fields, REDACTED_BY_LITELLM), default=str)
         if provider_fields
         else None
     )
     return SpanError(
         error_type=info.get("error_class") or info.get("error_code") or None,
-        message=info.get("error_message") or None,
+        message=without_prompt_text(info.get("error_message") or "") or None,
         code=str(status_code) if status_code is not None else (info.get("error_code") or None),
-        stack_trace=info.get("traceback") or None,
+        stack_trace=without_prompt_text(info.get("traceback") or "") or None,
         llm_provider=info.get("llm_provider") or None,
         provider_specific_fields=serialized_provider_fields,
     )
@@ -904,7 +906,7 @@ class OpenTelemetryV2(CustomLogger):
             return
         span: Final = self._emitter.start_span(SpanRole.SERVICE, name, parent_context=parent_context, links=links)
         with (
-            use_span(span, end_on_exit=True),
+            use_span(span, end_on_exit=True, record_exception=False, set_status_on_exception=False),
             active_phase(span),
             post_response_root(span) if links else nullcontext(),
         ):
@@ -914,10 +916,11 @@ class OpenTelemetryV2(CustomLogger):
                 if is_recordable_span(span):
                     stamp_error(
                         span,
-                        _span_error_from_exception(exc, capture_content=self._capture_span_content()),
+                        _span_error_from_exception(exc),
                         record_event=False,
                         set_status=False,
                     )
+                    record_exception_without_prompt_text(span, exc)
                 raise
 
     def add_phase_event(self, name: str, attributes: Mapping[str, str | int] | None = None) -> None:
@@ -969,9 +972,7 @@ class OpenTelemetryV2(CustomLogger):
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
         stamp_error(
             span,
-            _span_error_from_exception(
-                exception, status_code=status_code, capture_content=self._capture_span_content()
-            ),
+            _span_error_from_exception(exception, status_code=status_code),
             record_event=not already_stamped,
         )
 
@@ -999,9 +1000,7 @@ class OpenTelemetryV2(CustomLogger):
             return
         stamp_error(
             span,
-            _span_error_from_exception(
-                original_exception, traceback_str=traceback_str, capture_content=self._capture_span_content()
-            ),
+            _span_error_from_exception(original_exception, traceback_str=traceback_str),
         )
         return
 

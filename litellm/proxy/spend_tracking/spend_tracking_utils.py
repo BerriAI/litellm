@@ -61,6 +61,10 @@ from litellm.litellm_core_utils.litellm_logging import (
     request_model_access_groups_from_litellm_params,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
+from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
+from litellm.litellm_core_utils.provider_error_fields import (
+    redact_prompt_leaks_in_error_string as _redact_prompt_leaks_in_error_string,
+)
 from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
@@ -1090,148 +1094,6 @@ def _sanitize_request_body_for_spend_logs_payload(
     return {k: _stored_value(k, v) for k, v in request_body.items() if k not in _SENSITIVE_REQUEST_BODY_KEYS}
 
 
-# Quoted-key form: ``"input"`` / ``'messages'`` / ``"prompt"`` followed by
-# ``:``. Covers JSON bodies and Python dict-reprs in provider error strings.
-# ``prompt`` is included for ``/v1/completions``-style payloads where the user
-# input lives under a top-level ``prompt`` key rather than ``messages``.
-_ERROR_MESSAGE_PROMPT_LEAK_KEYS: Final = ("input", "messages", "prompt")
-
-
-# Assignment-style keys: Pydantic v2 validation errors render the offending
-# value as ``input_value=<repr>`` inside ``[type=..., input_value=...,
-# input_type=...]``. The same prompt body that would appear under an
-# ``"input"`` JSON key is echoed here as a Python repr, so we redact it
-# under the same store_prompts_in_spend_logs gate.
-_ERROR_MESSAGE_ASSIGN_LEAK_KEYS: Final = ("input_value",)
-
-
-_SENSITIVE_KEY_START_PATTERN: Final = re.compile(
-    r"(?:"
-    r"['\"](?:" + "|".join(_ERROR_MESSAGE_PROMPT_LEAK_KEYS) + r")['\"]\s*:\s*"
-    r"|"
-    r"\b(?:" + "|".join(_ERROR_MESSAGE_ASSIGN_LEAK_KEYS) + r")\s*=\s*"
-    r")"
-)
-
-
-def _scan_quoted_string_end(text: str, start: int, quote: str) -> int:
-    """
-    Given ``text[start] == quote`` (``'`` or ``"``), return the index just
-    past the matching close quote, honoring backslash escapes. Returns
-    ``-1`` if unterminated.
-    """
-    n: Final = len(text)
-    i = start + 1
-    while i < n:
-        c = text[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c == quote:
-            return i + 1
-        i += 1
-    return -1
-
-
-def _scan_balanced_value_end(text: str, start: int) -> int:
-    """
-    Given ``text[start]`` is ``[``, ``{``, ``'`` or ``"``, return the index
-    just past the matching close, accounting for nested brackets and
-    quoted strings (with escape sequences). Returns ``-1`` if the
-    structure is unterminated.
-
-    Implemented iteratively (no self-recursion): the bracket scanner
-    inlines a quote-skip helper rather than re-entering itself, since
-    JSON-style values cannot contain another bracket *as a first char*
-    inside a quoted string — only the quote-skip case can occur.
-    """
-    n: Final = len(text)
-    if start >= n:
-        return -1
-    first: Final = text[start]
-    if first in ("'", '"'):
-        return _scan_quoted_string_end(text, start, first)
-    if first == "[":
-        close = "]"
-    elif first == "{":
-        close = "}"
-    else:
-        return -1
-    depth = 0
-    i = start
-    while i < n:
-        c = text[i]
-        if c in ("'", '"'):
-            end = _scan_quoted_string_end(text, i, c)
-            if end == -1:
-                return -1
-            i = end
-            continue
-        if c == first:
-            depth += 1
-        elif c == close:
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    return -1
-
-
-def _redact_prompt_leaks_in_error_string(text: str) -> str:
-    """
-    Strip echoed request input from provider error strings.
-
-    Provider validation errors (e.g. OpenAI ``RateLimitError`` carrying 178
-    pydantic validation errors, each with its own ``'input': [...]`` field)
-    embed the full request body in their message. When prompts must not be
-    stored in spend logs, that echo is a back-door leak.
-
-    Two leak shapes are handled:
-
-    - Quoted-key form — ``"<key>": <value>`` where ``key`` is ``input``,
-      ``messages`` or ``prompt`` (covers JSON bodies, Python dict-reprs,
-      and ``/v1/completions`` payloads).
-    - Assignment form — ``input_value=<value>`` from Pydantic v2 validation
-      errors, which render the offending value as a Python repr inside
-      ``[type=..., input_value=..., input_type=...]``.
-
-    The value scan understands nested ``[]`` / ``{}`` and quoted strings,
-    so multi-modal payloads (``'messages': [{'content': [{...}]}]``) and
-    user text containing brackets (``"secret[123"``) are handled correctly.
-    """
-    if not text:
-        return text
-    redaction: Final = f'"{REDACTED_BY_LITELM_STRING}"'
-    out: Final[list[str]] = []
-    n: Final = len(text)
-    pos = 0
-    while pos < n:
-        m = _SENSITIVE_KEY_START_PATTERN.search(text, pos)
-        if not m:
-            out.append(text[pos:])
-            break
-        out.append(text[pos : m.end()])
-        v_start = m.end()
-        if v_start >= n:
-            break
-        first = text[v_start]
-        if first in ("[", "{", "'", '"'):
-            v_end = _scan_balanced_value_end(text, v_start)
-            if v_end == -1:
-                # Unterminated value — redact through the rest of the string
-                # so a malformed leak can't slip past.
-                out.append(redaction)
-                pos = n
-                break
-            out.append(redaction)
-            pos = v_end
-        else:
-            # Unquoted scalar (number, null, bare identifier) — not a leak
-            # carrier, leave intact and resume after the key match.
-            pos = v_start
-    return "".join(out)
-
-
 def _sanitize_guardrail_information_for_spend_logs(
     guardrail_information: list[StandardLoggingGuardrailInformation] | None,
     metadata: Mapping[str, object] | None = None,
@@ -1334,7 +1196,7 @@ def sanitize_error_information_for_spend_logs(
     - Always: cap ``error_message`` and ``traceback`` with the existing
       ``MAX_STRING_LENGTH_PROMPT_IN_DB`` DB-storage safeguard.
     - When ``store_prompts_in_spend_logs`` is False: additionally redact
-      ``'input'`` / ``'messages'`` / ``'prompt'`` values *and* Pydantic v2
+      the value after every quoted prompt-bearing key *and* Pydantic v2
       ``input_value=...`` assignments inside both ``error_message`` and
       ``traceback`` so prompts cannot leak through either field.
 
@@ -1358,8 +1220,6 @@ def sanitize_error_information_for_spend_logs(
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
         provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
         if isinstance(provider_fields, Mapping):
-            from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
-
             sanitized["provider_specific_fields"] = _map_nested_error_strings(
                 _OBJECT_MAPPING.validate_python(provider_fields),
                 _redact_prompt_leaks_in_error_string,

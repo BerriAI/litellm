@@ -493,7 +493,7 @@ def _redacted_provider_error_attribute(value: AttributeValue) -> str | None:
         parsed: Final[object] = json.loads(value)
     except ValueError:
         return None
-    redacted: Final = redact_prompt_fields_from_provider_error(parsed)
+    redacted: Final = redact_prompt_fields_from_provider_error(parsed, REDACTED_BY_LITELLM)
     if not isinstance(redacted, Mapping):
         return None
     return json.dumps(redacted, default=str)

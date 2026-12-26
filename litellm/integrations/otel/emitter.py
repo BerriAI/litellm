@@ -27,6 +27,8 @@ from litellm.integrations.otel.model.payloads import (
     MCPToolCallSpanData,
     ServiceSpanData,
     SpanError,
+    exception_event_without_prompt_text,
+    without_prompt_text,
 )
 from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteLLMError
 from litellm.integrations.otel.model.spans import (
@@ -159,6 +161,11 @@ def stamp_error(
             {ExceptionEvent.TYPE: error_type, ExceptionEvent.MESSAGE: message},
         )
     return error_type, message
+
+
+def record_exception_without_prompt_text(span: Span, exception: BaseException) -> None:
+    span.record_exception(exception, attributes=exception_event_without_prompt_text(exception))
+    span.set_status(Status(StatusCode.ERROR, without_prompt_text(f"{type(exception).__name__}: {exception}")))
 
 
 class SpanEmitter:

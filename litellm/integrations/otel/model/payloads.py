@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -14,6 +15,7 @@ from openai.types.responses.response_function_web_search import ResponseFunction
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel.model.metadata import (
     RequestContext,
     RequestIdentity,
@@ -21,6 +23,7 @@ from litellm.integrations.otel.model.metadata import (
     exported_request_metadata,
 )
 from litellm.integrations.otel.model.semconv import (
+    ExceptionEvent,
     GenAIOperation,
     GenAIOutputType,
     MCPMethod,
@@ -39,7 +42,10 @@ from litellm.integrations.otel.model.utils import (
 )
 from litellm.integrations.otel.routing import RoutingAttributeValue, routing_decision_attributes
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, iter_items, json_contains, require_get
-from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
+from litellm.litellm_core_utils.provider_error_fields import (
+    redact_prompt_fields_from_provider_error,
+    redact_prompt_leaks_in_error_string,
+)
 from litellm.types.llms.anthropic import claude_hosted_web_tool_call
 from litellm.types.logged_response import (
     LoggedChatResponse,
@@ -1074,6 +1080,19 @@ def _responses_finish_reason(response: Mapping[str, object], has_tool_calls: boo
     return "content_filter" if reason == "content_filter" else "length"
 
 
+def without_prompt_text(text: str) -> str:
+    return redact_prompt_leaks_in_error_string(text, REDACTED_BY_LITELLM)
+
+
+def exception_event_without_prompt_text(exception: BaseException) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            ExceptionEvent.MESSAGE: without_prompt_text(str(exception)),
+            ExceptionEvent.STACKTRACE: without_prompt_text("".join(traceback.format_exception(exception))),
+        }
+    )
+
+
 def _parse_error(payload: StandardLoggingPayload, *, capture_content: bool = False) -> SpanError | None:
     """A ``SpanError`` for a failed request, or ``None`` on success."""
     if payload.get("status") != "failure":
@@ -1082,7 +1101,9 @@ def _parse_error(payload: StandardLoggingPayload, *, capture_content: bool = Fal
     provider_fields: Final = info.get("provider_specific_fields")
     serialized_provider_fields: Final = (
         json.dumps(
-            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
+            provider_fields
+            if capture_content
+            else redact_prompt_fields_from_provider_error(provider_fields, REDACTED_BY_LITELLM),
             default=str,
         )
         if provider_fields

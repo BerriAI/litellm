@@ -3,11 +3,13 @@ import datetime
 import itertools
 import json
 import threading
+import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from datetime import timezone
 from decimal import Decimal
 from enum import Enum
+from functools import reduce
 from types import MappingProxyType
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -39,6 +41,10 @@ from litellm.constants import (
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
 from litellm.litellm_core_utils.redact_messages import KEEP_MCP_TOOL_ARGUMENTS
+from litellm.litellm_core_utils.routing_common_utils import (
+    format_fallback_outcome_message,
+    truncate_fallback_error_detail,
+)
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.proxy._types import (
@@ -93,7 +99,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.router import FallbackSkipReason, GenericLiteLLMParams, SkippedFallbackTarget
 from litellm.types.utils import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
     LiteLLMBatch,
@@ -5005,6 +5011,308 @@ def test_redact_prompt_leaks_combined_quoted_key_and_pydantic_assignment():
     assert "leak-via-json" not in redacted
     assert "leak-via-pydantic" not in redacted
     assert redacted.count(REDACTED_BY_LITELM_STRING) >= 2
+
+
+@pytest.mark.parametrize(
+    ("error_text", "redacted"),
+    [
+        (
+            'Error code: 400 - {"Input": "a", "CONTENTS": [{"parts": ["b"]}], \'system\': \'c\', "Flagged_Input": "d", "model": "m"}',
+            'Error code: 400 - {"Input": "REDACTED_BY_LITELM", "CONTENTS": "REDACTED_BY_LITELM", '
+            '\'system\': "REDACTED_BY_LITELM", "Flagged_Input": "REDACTED_BY_LITELM", "model": "m"}',
+        ),
+        (
+            "Input should be <Roles.system: 'system'>, <Roles.user: 'user'> or <Roles.assistant: 'assistant'>",
+            "Input should be <Roles.system: 'system'>, <Roles.user: 'user'> or <Roles.assistant: 'assistant'>",
+        ),
+        (
+            r'{"error": "upstream said {\"input\": \"secret\", \"messages\": [{\"content\": \"a ] \\\" {\"}], '
+            r"\'system\': \'s\', \"model\": \"m\"}" + '"}',
+            r'{"error": "upstream said {\"input\": \"REDACTED_BY_LITELM\", \"messages\": \"REDACTED_BY_LITELM\", '
+            r"\'system\': \'REDACTED_BY_LITELM\', \"model\": \"m\"}" + '"}',
+        ),
+        (
+            "1 validation error, INPUT_VALUE='secret', xinput_value='kept'",
+            "1 validation error, INPUT_VALUE=\"REDACTED_BY_LITELM\", xinput_value='kept'",
+        ),
+        (
+            r'{"error": "{\"input\\\": \": \"v\"}"}',
+            r'{"error": "{\"input\\\": \": \"v\"}"}',
+        ),
+        (r'upstream said "input": \"secret\"', r'upstream said "input": \"REDACTED_BY_LITELM\"'),
+        ("{'input': 'don't leak this', 'x': 1}", "{'input': \"REDACTED_BY_LITELM\", 'x': 1}"),
+        ('{"input"\x1c: "secret prompt"}', '{"input"\x1c: "REDACTED_BY_LITELM"}'),
+        (
+            r"""Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "Return JSON like {\\"k\\": """
+            r"""\\"v\\"} secret tail"}]}'}}}""",
+            r"""Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "REDACTED_BY_LITELM"}]}'}}}""",
+        ),
+        (
+            r"""Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "My TV is 55\\" wide, what """
+            r"""fits? secret"}]}'}}}""",
+            r"""Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "REDACTED_BY_LITELM"}]}'}}}""",
+        ),
+        (
+            r"""{'raw': '{"input": "data {\\"a\\": \\"b\\"}, {\\"c\\": \\"secret\\"}", "model": "m"}'}""",
+            r"""{'raw': '{"input": "REDACTED_BY_LITELM", "model": "m"}'}""",
+        ),
+        (
+            r'{"input": "secret prompt ending in \\", "Messages": ["secret"], "model": "m"}',
+            '{"input": "REDACTED_BY_LITELM", "Messages": "REDACTED_BY_LITELM", "model": "m"}',
+        ),
+    ],
+    ids=[
+        "every_prompt_key_in_any_case",
+        "enum_values_named_like_keys",
+        "escaped_json_body",
+        "input_value_in_any_case",
+        "escaped_key_text_holding_a_quote_and_colon",
+        "escaped_value_after_a_plain_key",
+        "repr_string_holding_an_apostrophe",
+        "control_character_before_the_colon",
+        "python_repr_of_a_json_body_whose_prompt_holds_json",
+        "python_repr_of_a_json_body_whose_prompt_holds_a_quote",
+        "python_repr_of_a_json_body_whose_prompt_holds_json_objects_and_a_comma",
+        "top_level_value_ending_in_a_backslash_before_another_key",
+    ],
+)
+def test_redact_prompt_leaks_redacts_the_value_after_every_prompt_key(error_text: str, redacted: str) -> None:
+    assert _redact_prompt_leaks_in_error_string(error_text) == redacted
+
+
+def _in_json_string(text: str) -> str:
+    return json.dumps({"error": text})
+
+
+def _in_python_repr(text: str) -> str:
+    return str({"raw": text})
+
+
+@pytest.mark.parametrize(
+    "wrappers",
+    [
+        (),
+        (_in_json_string,),
+        (_in_json_string, _in_json_string),
+        (_in_json_string, _in_json_string, _in_json_string),
+        (_in_json_string, _in_python_repr),
+    ],
+    ids=["plain", "escaped_once", "escaped_twice", "escaped_three_times", "python_repr_of_escaped"],
+)
+def test_redact_prompt_leaks_keeps_an_escaped_json_body_valid_at_every_depth(
+    wrappers: tuple[Callable[[str], str], ...],
+) -> None:
+    body: Final = {
+        "messages": [{"role": "user", "content": 'secret "quoted" ] \\" prompt ending in \\'}],
+        "Input": "secret",
+        "model": "m",
+    }
+    kept: Final = {"messages": REDACTED_BY_LITELM_STRING, "Input": REDACTED_BY_LITELM_STRING, "model": "m"}
+
+    def wrapped(text: str) -> str:
+        return reduce(lambda inner, wrap: wrap(inner), wrappers, text)
+
+    assert _redact_prompt_leaks_in_error_string(wrapped(json.dumps(body))) == wrapped(json.dumps(kept))
+
+
+NO_FALLBACK_LINE: Final = format_fallback_outcome_message("m", None, "")
+TRUNCATED_ECHO: Final = truncate_fallback_error_detail('{"input": "' + "secret " * 400)
+TRUNCATION_NOTE: Final = TRUNCATED_ECHO[TRUNCATED_ECHO.rindex("... [truncated ") :]
+
+
+def _skipped_fallbacks(per_reason: int) -> tuple[SkippedFallbackTarget, ...]:
+    return tuple(
+        SkippedFallbackTarget(f"{reason.value}-4.{index}", reason)
+        for reason, index in itertools.product(FallbackSkipReason, range(per_reason))
+    )
+
+
+def _outcome_after_skips(detail: str, skipped: tuple[SkippedFallbackTarget, ...]) -> str:
+    return format_fallback_outcome_message("m", ["f", *(target.target for target in skipped)], detail, skipped=skipped)
+
+
+QUOTED_NOTE_ECHO: Final = truncate_fallback_error_detail(
+    '{"input": "pasted ... [truncated 9 characters] Fallback to secret-a ' + "secret " * 400
+)
+
+
+def _chained_traceback(cause_message: str) -> str:
+    error: Final = RuntimeError("fallback also failed")
+    error.__cause__ = ValueError(cause_message)
+    return "".join(traceback.format_exception(error))
+
+
+@pytest.mark.parametrize(
+    ("error_text", "redacted"),
+    [
+        (
+            '{"input": "secret prompt cut' + NO_FALLBACK_LINE,
+            '{"input": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"error": "{\\"input\\": \\"secret prompt cut' + NO_FALLBACK_LINE,
+            '{"error": "{\\"input\\": \\"REDACTED_BY_LITELM\\"' + NO_FALLBACK_LINE,
+        ),
+        (
+            "{'system': 'line one secret\r\nline two secret's end" + NO_FALLBACK_LINE,
+            "{'system': \"REDACTED_BY_LITELM\"" + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"messages": [{"role": "user", "content": "line one secret\nline two secret' + NO_FALLBACK_LINE,
+            '{"messages": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"error": "{\\"messages\\": [{\\"content\\": \\"secret prompt\\"},' + NO_FALLBACK_LINE,
+            '{"error": "{\\"messages\\": \\"REDACTED_BY_LITELM\\"' + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"messages": [{"content": "secret prompt"}, {"content": "secret prompt"},' + NO_FALLBACK_LINE,
+            '{"messages": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
+        ),
+        ('{"input": "line one secret\nline two secret', '{"input": "REDACTED_BY_LITELM"'),
+        (
+            '{"messages": [\n  {"content": "secret prompt"},\n  {"content": "secret prompt"',
+            '{"messages": "REDACTED_BY_LITELM"',
+        ),
+        (
+            '{"input": "secret prompt cut' + format_fallback_outcome_message("m", ["f"], '{"input": "secret prompt"}'),
+            '{"input": "REDACTED_BY_LITELM"'
+            + format_fallback_outcome_message("m", ["f"], '{"input": "REDACTED_BY_LITELM"}'),
+        ),
+        (
+            _chained_traceback('{"input": "secret prompt cut\nsecond line secret'),
+            _chained_traceback('{"input": "REDACTED_BY_LITELM"'),
+        ),
+        (
+            format_fallback_outcome_message("m", ["f"], TRUNCATED_ECHO),
+            format_fallback_outcome_message("m", ["f"], '{"input": "REDACTED_BY_LITELM"' + TRUNCATION_NOTE),
+        ),
+        (
+            '{"input": "it says ... [truncated 5 characters] here", "model": "m"}',
+            '{"input": "REDACTED_BY_LITELM", "model": "m"}',
+        ),
+        (
+            '{"input": "pasted ... [truncated 120 characters] then secret tail' + NO_FALLBACK_LINE,
+            '{"input": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"input": "pasted ... [truncated 120 characters] then secret tail',
+            '{"input": "REDACTED_BY_LITELM"',
+        ),
+        (
+            _outcome_after_skips(TRUNCATED_ECHO, _skipped_fallbacks(1)),
+            _outcome_after_skips('{"input": "REDACTED_BY_LITELM"' + TRUNCATION_NOTE, _skipped_fallbacks(1)),
+        ),
+        (
+            _outcome_after_skips(TRUNCATED_ECHO, _skipped_fallbacks(2)),
+            _outcome_after_skips('{"input": "REDACTED_BY_LITELM"' + TRUNCATION_NOTE, _skipped_fallbacks(2)),
+        ),
+        (
+            '{"input": "pasted ... [truncated 9 characters] Fallback to x was skipped because it cannot serve this call '
+            "type. then secret tail",
+            '{"input": "REDACTED_BY_LITELM"',
+        ),
+        (
+            _outcome_after_skips(QUOTED_NOTE_ECHO, _skipped_fallbacks(1)),
+            _outcome_after_skips(
+                '{"input": "REDACTED_BY_LITELM"' + QUOTED_NOTE_ECHO[QUOTED_NOTE_ECHO.rindex("... [truncated ") :],
+                _skipped_fallbacks(1),
+            ),
+        ),
+        (
+            '{"input": "x ... [truncated 9 characters] Fallback to y was skipped because it cannot serve this call type. '
+            "secret tail Fallback to z was skipped because it cannot serve this call type.",
+            '{"input": "REDACTED_BY_LITELM"',
+        ),
+    ],
+    ids=[
+        "string_before_the_router_line",
+        "escaped_string_before_the_router_line",
+        "multi_line_repr_string_before_the_router_line",
+        "array_cut_inside_a_multi_line_string",
+        "escaped_array_cut_between_items",
+        "array_cut_between_items_before_the_router_line",
+        "multi_line_string_with_no_litellm_line_runs_to_the_end",
+        "pretty_printed_array_cut_between_items_runs_to_the_end",
+        "string_before_a_later_echoed_key",
+        "string_before_a_chained_traceback",
+        "string_before_the_router_truncation_note",
+        "complete_string_quoting_the_truncation_note",
+        "cut_string_quoting_the_truncation_note_before_the_router_line",
+        "cut_string_quoting_the_truncation_note_runs_to_the_end",
+        "string_before_the_router_truncation_note_and_one_skipped_fallback_per_reason",
+        "string_before_the_router_truncation_note_and_two_skipped_fallbacks_per_reason",
+        "cut_string_quoting_the_truncation_note_and_a_skip_sentence_runs_to_the_end",
+        "string_quoting_the_truncation_note_before_the_router_note_and_a_skipped_fallback",
+        "cut_string_with_words_between_quoted_skip_sentences_runs_to_the_end",
+    ],
+)
+def test_redact_prompt_leaks_ends_a_cut_off_value_where_litellm_adds_text(error_text: str, redacted: str) -> None:
+    assert _redact_prompt_leaks_in_error_string(error_text) == redacted
+
+
+@pytest.mark.parametrize(
+    ("error_text", "redacted"),
+    [
+        ('{"input": "line one secret\nline two secret"}', '{"input": "REDACTED_BY_LITELM"}'),
+        (
+            "{'messages': [{'content': 'line one secret\r\nline two secret'}]}",
+            "{'messages': \"REDACTED_BY_LITELM\"}",
+        ),
+        (
+            '{"error": "{\\"input\\": \\"line one secret\nline two secret\\"}"}',
+            '{"error": "{\\"input\\": \\"REDACTED_BY_LITELM\\"}"}',
+        ),
+        (
+            'Error: "input": "line one secret\nline two secret" was rejected',
+            'Error: "input": "REDACTED_BY_LITELM" was rejected',
+        ),
+    ],
+    ids=["json_string", "repr_string_in_a_list", "escaped_string", "plain_text"],
+)
+def test_redact_prompt_leaks_redacts_a_quoted_value_across_line_breaks_to_its_closing_quote(
+    error_text: str, redacted: str
+) -> None:
+    assert _redact_prompt_leaks_in_error_string(error_text) == redacted
+
+
+def test_redact_prompt_leaks_redacts_the_content_of_an_object_repr() -> None:
+    error_text: Final = "1 validation error\n  input_value=Message(role='user', content='secret prompt', Contents = 'x')"
+
+    assert _redact_prompt_leaks_in_error_string(error_text) == (
+        "1 validation error\n  input_value=Message(role='user', content=\"REDACTED_BY_LITELM\", "
+        'Contents = "REDACTED_BY_LITELM")'
+    )
+
+
+def test_sanitize_error_information_redacts_every_prompt_key_in_error_text() -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import sanitize_error_information_for_spend_logs
+
+    echoed: Final = (
+        "MistralException - Input should be <Roles.system: 'system'> or <Roles.user: 'user'> "
+        "{'Contents': [{'parts': ['secret prompt']}], 'system': 'secret system', \"flagged_input\": \"secret prompt\"}"
+    )
+    kept: Final = (
+        "MistralException - Input should be <Roles.system: 'system'> or <Roles.user: 'user'> "
+        "{'Contents': \"REDACTED_BY_LITELM\", 'system': \"REDACTED_BY_LITELM\", \"flagged_input\": \"REDACTED_BY_LITELM\"}"
+    )
+    error_info: Final[StandardLoggingPayloadErrorInformation] = {
+        "error_code": "422",
+        "error_class": "UnprocessableEntityError",
+        "llm_provider": "mistral",
+        "traceback": f"Traceback (most recent call last):\nUnprocessableEntityError: {echoed}",
+        "error_message": echoed,
+        "provider_specific_fields": {"body": json.dumps({"detail": json.dumps({"input": "secret prompt"})})},
+    }
+
+    sanitized: Final = sanitize_error_information_for_spend_logs(error_information=error_info, no_log=True)
+
+    assert sanitized is not None
+    assert sanitized["error_message"] == kept
+    assert sanitized["traceback"] == f"Traceback (most recent call last):\nUnprocessableEntityError: {kept}"
+    assert sanitized["provider_specific_fields"] == {
+        "body": json.dumps({"detail": json.dumps({"input": REDACTED_BY_LITELM_STRING})})
+    }
 
 
 @patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")
@@ -10228,6 +10536,12 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
                 "content_filter_result": {"jailbreak": {"filtered": True, "detected": True}},
             },
             "input": [{"content": "private user prompt"}],
+            "request": json.dumps({"instructions": "secret system instruction", "content": "encoded user text"}),
+            "metadata": {
+                "raw": '{"detail":[{"Input":{"role":"narrator","content":"echoed prompt"}}],"code":422}',
+                "flagged_input": "flagged prompt",
+            },
+            "upstream": "Provider returned error - {'system': 'echoed system', 'code': 422}",
         },
     }
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_requester_ip_address_logging": True})
@@ -10245,6 +10559,12 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
     assert innererror["content_filter_result"] == {"jailbreak": {"filtered": True, "detected": True}}
     assert "203.0.113.42" not in str(innererror["origin"])
     assert provider_fields["input"] == "REDACTED_BY_LITELM"
+    assert provider_fields["request"] == '{"instructions": "REDACTED_BY_LITELM", "content": "REDACTED_BY_LITELM"}'
+    assert provider_fields["metadata"] == {
+        "raw": '{"detail":[{"Input":"REDACTED_BY_LITELM"}],"code":422}',
+        "flagged_input": "REDACTED_BY_LITELM",
+    }
+    assert provider_fields["upstream"] == "Provider returned error - {'system': \"REDACTED_BY_LITELM\", 'code': 422}"
 
 
 _FIELD_TEST_STARTED: Final = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)

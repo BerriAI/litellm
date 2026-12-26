@@ -10,6 +10,7 @@ import ast
 import asyncio
 import contextlib
 import contextvars
+import json
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -40,6 +41,7 @@ from litellm._internal_context import (  # noqa: E402
 )
 from litellm.constants import (  # noqa: E402
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    REDACTED_BY_LITELLM,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.integrations.otel import (  # noqa: E402
@@ -1660,6 +1662,152 @@ def test_record_error_attributes_on_span_does_not_duplicate_an_already_stamped_e
     assert [e.name for e in span.events] == ["exception"]
     assert span.attributes["litellm.provider.error.code"] == "400"
     assert span.status.status_code is StatusCode.ERROR
+
+
+def _proxy_exc_echoing_prompt():
+    from litellm.proxy._types import ProxyException
+
+    return ProxyException(
+        message="Filtered",
+        type="invalid_request_error",
+        param=None,
+        code=400,
+        provider_specific_fields={"innererror": {"code": "ContentFiltered"}, "input": [{"content": "secret prompt"}]},
+    )
+
+
+def _stored_provider_fields(span):
+    return json.loads(str(span.attributes["litellm.provider.error.provider_specific_fields"]))
+
+
+def test_failure_hook_redacts_prompts_in_provider_fields_while_capturing_content():
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    logger, exporter = _logger_capturing()
+    server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    asyncio.run(
+        logger.async_post_call_failure_hook(
+            request_data={}, original_exception=_proxy_exc_echoing_prompt(), user_api_key_dict=UserAPIKeyAuth()
+        )
+    )
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    assert _stored_provider_fields(span) == {"innererror": {"code": "ContentFiltered"}, "input": "redacted-by-litellm"}
+
+
+def test_record_error_attributes_on_span_redacts_prompts_in_provider_fields_while_capturing_content():
+    logger, exporter = _logger_capturing()
+    server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    logger.record_error_attributes_on_span(server, _proxy_exc_echoing_prompt(), 400)
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    assert _stored_provider_fields(span) == {"innererror": {"code": "ContentFiltered"}, "input": "redacted-by-litellm"}
+
+
+_ECHOED_PROMPT: Final = "summarize my medical history"
+_PROMPT_ECHO_ERROR: Final = f"Invalid request body {{'messages': [{{'role': 'user', 'content': '{_ECHOED_PROMPT}'}}]}}"
+_PROMPT_ECHO_TRACEBACK: Final = f'Traceback (most recent call last):\nBadRequestError: {{"input": "{_ECHOED_PROMPT}"}}\n'
+_REDACTED_PROMPT_ECHO_ERROR: Final = f"Invalid request body {{'messages': \"{REDACTED_BY_LITELLM}\"}}"
+_REDACTED_PROMPT_ECHO_TRACEBACK: Final = (
+    f'Traceback (most recent call last):\nBadRequestError: {{"input": "{REDACTED_BY_LITELLM}"}}\n'
+)
+
+
+def _bad_request_echoing_prompt():
+    from litellm.exceptions import BadRequestError
+
+    return BadRequestError(message=_PROMPT_ECHO_ERROR, model="gpt-4o", llm_provider="openai")
+
+
+def _error_texts(span: ReadableSpan) -> tuple[str, ...]:
+    (event,) = [event for event in span.events if event.name == "exception"]
+    return (
+        str(span.attributes["error.message"]),
+        str((event.attributes or {})["exception.message"]),
+        str(span.status.description),
+    )
+
+
+def test_failure_hook_redacts_prompts_echoed_in_the_exception_while_capturing_content():
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    logger, exporter = _logger_capturing()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    asyncio.run(
+        logger.async_post_call_failure_hook(
+            request_data={},
+            original_exception=_bad_request_echoing_prompt(),
+            user_api_key_dict=UserAPIKeyAuth(),
+            traceback_str=_PROMPT_ECHO_TRACEBACK,
+        )
+    )
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    texts: Final = (*_error_texts(span), str(span.attributes["litellm.provider.error.stack_trace"]))
+
+    assert [_ECHOED_PROMPT in text for text in texts] == [False] * len(texts)
+    assert [REDACTED_BY_LITELLM in text for text in texts] == [True] * len(texts)
+    assert span.attributes["error.type"] == "BadRequestError"
+    assert span.attributes["litellm.provider.error.code"] == "400"
+
+
+def test_record_error_attributes_on_span_redacts_prompts_echoed_in_the_exception_while_capturing_content():
+    logger, exporter = _logger_capturing()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    logger.record_error_attributes_on_span(server, _bad_request_echoing_prompt(), 400)
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    texts: Final = _error_texts(span)
+
+    assert [_ECHOED_PROMPT in text for text in texts] == [False] * len(texts)
+    assert [REDACTED_BY_LITELLM in text for text in texts] == [True] * len(texts)
+    assert span.attributes["error.type"] == "BadRequestError"
+
+
+def test_start_phase_span_redacts_prompts_echoed_in_the_exception_while_capturing_content():
+    logger, exporter = _logger_capturing()
+    with contextlib.suppress(Exception):
+        with logger.start_phase_span("auth /chat/completions"):
+            raise _bad_request_echoing_prompt()
+    (span,) = exporter.get_finished_spans()
+    (event,) = [event for event in span.events if event.name == "exception"]
+    texts: Final = (*_error_texts(span), str((event.attributes or {})["exception.stacktrace"]))
+
+    assert [_ECHOED_PROMPT in text for text in texts] == [False] * len(texts)
+    assert [REDACTED_BY_LITELLM in text for text in texts] == [True] * len(texts)
+    assert (event.attributes or {})["exception.type"] == "litellm.exceptions.BadRequestError"
+    assert span.status.status_code is StatusCode.ERROR
+
+
+@pytest.mark.parametrize(
+    ("error_message", "traceback_text", "keeps_prompt"),
+    [
+        (_PROMPT_ECHO_ERROR, _PROMPT_ECHO_TRACEBACK, True),
+        (_REDACTED_PROMPT_ECHO_ERROR, _REDACTED_PROMPT_ECHO_TRACEBACK, False),
+    ],
+    ids=["message_logging_on", "message_logging_off"],
+)
+def test_llm_call_span_error_text_follows_the_payload_redaction(
+    error_message: str, traceback_text: str, keeps_prompt: bool
+) -> None:
+    logger, exporter = _logger_capturing()
+    payload: Final = _payload(
+        status="failure",
+        error_information={
+            "error_class": "BadRequestError",
+            "error_code": "400",
+            "error_message": error_message,
+            "traceback": traceback_text,
+        },
+    )
+    _emit_llm(logger, _kwargs(payload=payload), fail=True)
+    (span,) = exporter.get_finished_spans()
+    texts: Final = (*_error_texts(span), str(span.attributes["litellm.provider.error.stack_trace"]))
+
+    assert [_ECHOED_PROMPT in text for text in texts] == [keeps_prompt] * len(texts)
+    assert [REDACTED_BY_LITELLM in text for text in texts] == [not keeps_prompt] * len(texts)
 
 
 def test_record_error_attributes_on_span_ignores_below_400_and_missing_span():

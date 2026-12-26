@@ -21671,3 +21671,68 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+_ECHOED_PROVIDER_BODY: Final = (
+    '{"detail":[{"type":"union_tag_invalid","input":{"role":"narrator","content":"secret prompt"}}]}'
+)
+_REDACTED_PROVIDER_BODY: Final = '{"detail":[{"type":"union_tag_invalid","input":"redacted-by-litellm"}]}'
+
+
+@pytest.mark.parametrize(
+    ("turn_off_message_logging", "expected_input", "expected_body"),
+    [
+        (True, "redacted-by-litellm", _REDACTED_PROVIDER_BODY),
+        (False, [{"content": "secret prompt"}], _ECHOED_PROVIDER_BODY),
+    ],
+)
+def test_failure_standard_logging_payload_redacts_provider_specific_fields_when_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch,
+    turn_off_message_logging: bool,
+    expected_input: object,
+    expected_body: str,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
+
+    now: Final = datetime.datetime.now()
+    monkeypatch.setattr(litellm, "turn_off_message_logging", turn_off_message_logging)
+    logging_obj: Final = Logging(
+        model="openrouter/mistralai/mistral-small",
+        messages=[{"role": "narrator", "content": "secret prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=now,
+        litellm_call_id="call-redact-failure",
+        function_id="fn-redact-failure",
+    )
+    echoed_error: Final = f"Provider returned error - {_ECHOED_PROVIDER_BODY}"
+    exc: Final = litellm.BadRequestError(
+        message=echoed_error,
+        model="mistralai/mistral-small",
+        llm_provider="openrouter",
+    )
+    exc.body = {
+        "message": "Provider returned error",
+        "code": 422,
+        "metadata": {"raw": _ECHOED_PROVIDER_BODY, "provider_name": "Mistral"},
+        "input": [{"content": "secret prompt"}],
+    }
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"model": "openrouter/mistralai/mistral-small", "litellm_params": {"metadata": {}}},
+        init_response_obj=None,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="failure",
+        error_str=echoed_error,
+        original_exception=exc,
+    )
+    assert payload is not None
+    error_info: Final = payload["error_information"]
+    assert isinstance(error_info, Mapping)
+    provider_fields: Final = error_info.get("provider_specific_fields")
+    assert isinstance(provider_fields, Mapping)
+    assert provider_fields["metadata"] == {"raw": expected_body, "provider_name": "Mistral"}
+    assert provider_fields["input"] == expected_input
+    assert payload["error_str"] == f"Provider returned error - {expected_body}"
+    assert str(error_info.get("error_message")).endswith(f"Provider returned error - {expected_body}")

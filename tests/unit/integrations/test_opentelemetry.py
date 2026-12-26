@@ -6006,6 +6006,44 @@ class TestOpenTelemetryFailureHookStampsServerSpan(unittest.TestCase):
         assert "http.response.status_code" not in span.attributes
         assert span.attributes["error.code"] == "ContextWindowExceeded"
 
+    def _exception_echoing_prompt(self):
+        from litellm.proxy._types import ProxyException
+
+        return ProxyException(
+            message="Filtered",
+            type="invalid_request_error",
+            param=None,
+            code=400,
+            provider_specific_fields={
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "secret prompt"}],
+            },
+        )
+
+    def _stored_provider_fields(self, span):
+        from litellm.integrations._types.open_inference import ErrorAttributes
+
+        return json.loads(span.attributes[ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS])
+
+    def test_server_span_redacts_prompts_in_provider_fields_while_spans_capture_content(self):
+        stored = self._stored_provider_fields(self._run_hook(self._exception_echoing_prompt()))
+        assert stored == {"innererror": {"code": "ContentFiltered"}, "input": "redacted-by-litellm"}
+
+    def test_client_exception_stamp_redacts_prompts_in_provider_fields(self):
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        server_span = provider.get_tracer(__name__).start_span("Received Proxy Server Request")
+
+        OpenTelemetry().record_error_attributes_on_span(server_span, self._exception_echoing_prompt(), 400)
+        server_span.end()
+
+        (span,) = exporter.get_finished_spans()
+        assert self._stored_provider_fields(span) == {
+            "innererror": {"code": "ContentFiltered"},
+            "input": "redacted-by-litellm",
+        }
+
     def test_no_parent_span_is_noop(self):
         otel = OpenTelemetry()
         otel.tracer = MagicMock()
@@ -6109,6 +6147,167 @@ def test_error_status_is_cut_to_the_span_attribute_length_limit(
     provider: Final = TracerProvider(span_limits=SpanLimits(max_attribute_length=limit))
 
     assert _error_status_descriptions(fail, provider) == {expected_description[:limit]}
+
+
+_ECHOED_PROMPT: Final = "summarize my medical history"
+_PROMPT_ECHO_ERROR: Final = f"Invalid request body {{'messages': [{{'role': 'user', 'content': '{_ECHOED_PROMPT}'}}]}}"
+_PROMPT_ECHO_TRACEBACK: Final = f'Traceback (most recent call last):\nBadRequestError: {{"input": "{_ECHOED_PROMPT}"}}\n'
+
+
+def _prompt_echo_exception() -> litellm.BadRequestError:
+    return litellm.BadRequestError(message=_PROMPT_ECHO_ERROR, model="gpt-4o", llm_provider="openai")
+
+
+def _spans_by_name(record: Callable[[OpenTelemetry], None]) -> Mapping[str, ReadableSpan]:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    record(OpenTelemetry(tracer_provider=provider))
+    return {span.name: span for span in exporter.get_finished_spans()}
+
+
+def _exception_event(span: ReadableSpan) -> Mapping[str, object]:
+    (event,) = [event for event in span.events if event.name == "exception"]
+    return event.attributes or {}
+
+
+def _exception_with_the_prompt_only_in_its_cause() -> litellm.BadRequestError:
+    try:
+        raise litellm.BadRequestError(message="Invalid request", model="gpt-4o", llm_provider="openai") from ValueError(
+            _PROMPT_ECHO_ERROR
+        )
+    except litellm.BadRequestError as wrapped:
+        return wrapped
+
+
+def _fail_request(
+    otel: OpenTelemetry, exception: BaseException, error_message: str, turn_off_message_logging: bool
+) -> None:
+    otel._handle_failure(
+        {
+            "model": "gpt-4o",
+            "messages": [],
+            "optional_params": {},
+            "litellm_params": {"custom_llm_provider": "openai"},
+            "standard_callback_dynamic_params": {"turn_off_message_logging": turn_off_message_logging},
+            "standard_logging_object": {
+                "id": "test-id",
+                "call_type": "completion",
+                "metadata": {},
+                "error_information": {"error_class": "BadRequestError", "error_message": error_message},
+            },
+            "exception": exception,
+        },
+        None,
+        _FIXED_START,
+        _FIXED_START + timedelta(seconds=1),
+    )
+
+
+@pytest.mark.parametrize(
+    ("exception", "payload_error_message", "turn_off_message_logging", "keeps_prompt"),
+    [
+        (_prompt_echo_exception(), _PROMPT_ECHO_ERROR, False, True),
+        (_prompt_echo_exception(), f"Invalid request body {{'messages': \"{REDACTED_BY_LITELLM}\"}}", True, False),
+        (_exception_with_the_prompt_only_in_its_cause(), "Invalid request", True, False),
+    ],
+    ids=["message_logging_on", "message_logging_off", "message_logging_off_prompt_only_in_the_cause"],
+)
+def test_request_span_exception_event_follows_the_payload_redaction(
+    exception: BaseException, payload_error_message: str, turn_off_message_logging: bool, keeps_prompt: bool
+) -> None:
+    spans: Final = _spans_by_name(
+        lambda otel: _fail_request(otel, exception, payload_error_message, turn_off_message_logging)
+    )
+    event: Final = _exception_event(spans[LITELLM_REQUEST_SPAN_NAME])
+    stack_trace: Final = str(event["exception.stacktrace"])
+
+    assert event["exception.type"] == "litellm.exceptions.BadRequestError"
+    assert [_ECHOED_PROMPT in text for text in (str(event["exception.message"]), stack_trace)] == [
+        keeps_prompt and exception.__cause__ is None,
+        keeps_prompt,
+    ]
+    assert (REDACTED_BY_LITELLM in stack_trace) is not keeps_prompt
+
+
+def _fail_proxy_request_echoing_prompt(otel: OpenTelemetry) -> None:
+    asyncio.run(
+        otel.async_post_call_failure_hook(
+            request_data={},
+            original_exception=_prompt_echo_exception(),
+            user_api_key_dict=UserAPIKeyAuth(parent_otel_span=otel.tracer.start_span("Received Proxy Server Request")),
+            traceback_str=_PROMPT_ECHO_TRACEBACK,
+        )
+    )
+
+
+def _fail_management_request_echoing_prompt(otel: OpenTelemetry) -> None:
+    asyncio.run(
+        otel.async_management_endpoint_failure_hook(
+            logging_payload=ManagementEndpointLoggingPayload(
+                route="/key/generate",
+                request_data={},
+                exception=_prompt_echo_exception(),
+                start_time=_FIXED_START,
+                end_time=_FIXED_START,
+            ),
+            parent_otel_span=otel.tracer.start_span("Received Proxy Server Request"),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("fail", "failure_span_name"),
+    [
+        (_fail_proxy_request_echoing_prompt, "Failed Proxy Server Request"),
+        (_fail_management_request_echoing_prompt, "/key/generate"),
+    ],
+    ids=["proxy_request", "management_request"],
+)
+def test_proxy_server_spans_redact_prompts_echoed_in_the_exception_while_capturing_content(
+    fail: Callable[[OpenTelemetry], None], failure_span_name: str
+) -> None:
+    spans: Final = _spans_by_name(fail)
+    server: Final = spans["Received Proxy Server Request"]
+    failure: Final = spans[failure_span_name]
+    event: Final = _exception_event(server)
+    texts: Final = (
+        str(event["exception.message"]),
+        str(event["exception.stacktrace"]),
+        str(server.attributes["error.message"]),
+        str(server.status.description),
+        str(failure.attributes["exception"]),
+        str(failure.status.description),
+    )
+
+    assert [_ECHOED_PROMPT in text for text in texts] == [False] * len(texts)
+    assert [REDACTED_BY_LITELLM in text for text in texts] == [True] * len(texts)
+    assert event["exception.type"] == "litellm.exceptions.BadRequestError"
+    assert server.attributes["error.type"] == "BadRequestError"
+    assert server.attributes["error.code"] == "400"
+
+
+def test_proxy_request_span_redacts_prompts_echoed_in_the_traceback() -> None:
+    server: Final = _spans_by_name(_fail_proxy_request_echoing_prompt)["Received Proxy Server Request"]
+    stack_trace: Final = str(server.attributes["error.stack_trace"])
+
+    assert _ECHOED_PROMPT not in stack_trace
+    assert f'BadRequestError: {{"input": "{REDACTED_BY_LITELLM}"}}' in stack_trace
+
+
+def test_client_error_stamp_redacts_prompts_echoed_in_the_exception() -> None:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    server_span: Final = provider.get_tracer(__name__).start_span("Received Proxy Server Request")
+
+    description: Final = OpenTelemetry().record_error_attributes_on_span(server_span, _prompt_echo_exception(), 400)
+    server_span.end()
+
+    (span,) = exporter.get_finished_spans()
+    texts: Final = (str(description), str(span.attributes["error.message"]))
+    assert [_ECHOED_PROMPT in text for text in texts] == [False, False]
+    assert [REDACTED_BY_LITELLM in text for text in texts] == [True, True]
 
 
 class TestOpenTelemetrySetProxyRequestRouteAttributes(unittest.TestCase):
@@ -8286,7 +8485,7 @@ class TestOpentelemetryUnitTests:
         otel_integration._record_exception_on_span(span=mock_span, kwargs=kwargs)
 
         # Assert: span.record_exception should be called with the exception
-        mock_span.record_exception.assert_called_once_with(test_exception)
+        mock_span.record_exception.assert_called_once_with(test_exception, attributes=None)
 
         # Assert: Error attributes should be set using ErrorAttributes constants
         expected_calls = [
@@ -8342,7 +8541,7 @@ class TestOpentelemetryUnitTests:
         otel_integration._record_exception_on_span(span=mock_span, kwargs=kwargs)
 
         # Assert: span.record_exception should be called
-        mock_span.record_exception.assert_called_once_with(test_exception)
+        mock_span.record_exception.assert_called_once_with(test_exception, attributes=None)
 
         # Assert: error.message should be set from error_str using ErrorAttributes constant
         mock_span.set_attribute.assert_called_with(ErrorAttributes.ERROR_MESSAGE, "Fallback error message")

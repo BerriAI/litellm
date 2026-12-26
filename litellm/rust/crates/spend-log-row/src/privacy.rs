@@ -424,6 +424,7 @@ pub(crate) const PROMPT_BEARING_PROVIDER_ERROR_KEYS: &[&str] = &[
     "system",
     "instructions",
     "content",
+    "flagged_input",
 ];
 
 pub(crate) fn map_nested_error_strings(
@@ -614,6 +615,24 @@ mod tests {
                     text("private user prompt"),
                 )])]),
             ),
+            (
+                text("request"),
+                text(r#"{"instructions": "secret system instruction", "meta": {"note": "kept"}}"#),
+            ),
+            (text("raw"), text(r#"{"note": "no prompt here"}"#)),
+            (text("flagged_input"), text("flagged prompt")),
+            (
+                text("upstream"),
+                text(
+                    r#"{"detail":[{"type":"union_tag_invalid","Input":{"role":"narrator","content":"secret"}}]}"#,
+                ),
+            ),
+            (
+                text("message"),
+                text(
+                    "Provider returned error - {'messages': [{'role': 'narrator', 'content': 'secret'}], 'model': 'm'}",
+                ),
+            ),
         ]);
         let error_information = Value::Dict(vec![
             (text("error_code"), text("400")),
@@ -628,6 +647,32 @@ mod tests {
         let stored_entries = entries(stored_fields).expect("provider_specific_fields is dict");
 
         assert_eq!(lookup(stored_entries, "input"), Some(&text(REDACTED)));
+        assert_eq!(
+            lookup(stored_entries, "flagged_input"),
+            Some(&text(REDACTED))
+        );
+        assert_eq!(
+            lookup(stored_entries, "request"),
+            Some(&text(&format!(
+                r#"{{"instructions": "{REDACTED}", "meta": {{"note": "kept"}}}}"#
+            )))
+        );
+        assert_eq!(
+            lookup(stored_entries, "raw"),
+            Some(&text(r#"{"note": "no prompt here"}"#))
+        );
+        assert_eq!(
+            lookup(stored_entries, "upstream"),
+            Some(&text(&format!(
+                r#"{{"detail":[{{"type":"union_tag_invalid","Input":"{REDACTED}"}}]}}"#
+            )))
+        );
+        assert_eq!(
+            lookup(stored_entries, "message"),
+            Some(&text(&format!(
+                r#"Provider returned error - {{'messages': "{REDACTED}", 'model': 'm'}}"#
+            )))
+        );
         let inner = lookup(stored_entries, "innererror")
             .and_then(entries)
             .expect("innererror preserved");
