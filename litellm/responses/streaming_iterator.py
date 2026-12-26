@@ -91,6 +91,7 @@ from litellm.litellm_core_utils.socket_logging import (
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
+from litellm.llms.base_llm.responses.codex_compat import is_codex_responses_lite_metadata_key
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
 from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
@@ -3459,12 +3460,13 @@ def _replayable_input_items(items: Sequence[object], model: str, custom_llm_prov
     )
 
 
-def _restored_container_fields(
-    container: Mapping[str, object], model: str, custom_llm_provider: str | None
+def _upstream_container_fields(
+    container: Mapping[str, object], model: str, custom_llm_provider: str | None, keeps_responses_lite: bool
 ) -> Mapping[str, object]:
     input_items: Final = container.get("input")
     previous_response_id: Final = container.get("previous_response_id")
-    restored: Final = {
+    client_metadata: Final = container.get("client_metadata")
+    upstream: Final = {
         "input": (
             _replayable_input_items(input_items, model, custom_llm_provider)
             if _is_json_array(input_items)
@@ -3475,24 +3477,36 @@ def _restored_container_fields(
             if isinstance(previous_response_id, str)
             else previous_response_id
         ),
+        "client_metadata": (
+            {key: value for key, value in client_metadata.items() if not is_codex_responses_lite_metadata_key(key)}
+            if _is_json_object(client_metadata) and not keeps_responses_lite
+            else client_metadata
+        ),
     }
-    return MappingProxyType({key: value for key, value in restored.items() if value != container.get(key)})
+    return MappingProxyType({key: value for key, value in upstream.items() if value != container.get(key)})
 
 
-def _restore_wrapped_ids_in_response_create(
-    msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None
+def _frame_model(msg_obj: Mapping[str, object]) -> object:
+    nested: Final = msg_obj.get("response")
+    return nested.get("model", msg_obj.get("model")) if _is_json_object(nested) else msg_obj.get("model")
+
+
+def _upstream_response_create(
+    msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None, keeps_responses_lite: bool
 ) -> dict[str, object] | None:
     nested: Final = msg_obj.get("response")
     nested_fields: Final = (
-        _restored_container_fields(nested, model, custom_llm_provider) if _is_json_object(nested) else EMPTY_MAPPING
+        _upstream_container_fields(nested, model, custom_llm_provider, keeps_responses_lite)
+        if _is_json_object(nested)
+        else EMPTY_MAPPING
     )
-    top_fields: Final = _restored_container_fields(msg_obj, model, custom_llm_provider)
+    top_fields: Final = _upstream_container_fields(msg_obj, model, custom_llm_provider, keeps_responses_lite)
     if not nested_fields and not top_fields:
         return None
-    restored_nested: Final = (
+    upstream_nested: Final = (
         {"response": {**nested, **nested_fields}} if _is_json_object(nested) and nested_fields else EMPTY_MAPPING
     )
-    return {**msg_obj, **top_fields, **restored_nested}
+    return {**msg_obj, **top_fields, **upstream_nested}
 
 
 class ResponsesWebSocketStreaming:
@@ -3553,6 +3567,7 @@ class ResponsesWebSocketStreaming:
         # Model name authorized at connection time; enforced on every
         # response.create frame to prevent deployment-substitution attacks.
         self.authorized_model: str | None = authorized_model
+        self._opening_model: Final = _frame_model(_json_object_or_none(first_message) or EMPTY_MAPPING)
         self.request_defaults: ResponsesWebSocketRequestDefaults | None = request_defaults
         self.turn_admission: ResponsesWsTurnAdmission | None = turn_admission
         self.turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = turn_usage_recorder
@@ -3877,6 +3892,13 @@ class ResponsesWebSocketStreaming:
             modified = True
         return modified
 
+    def _resends_opening_model_elsewhere(self, client_model: object) -> bool:
+        return (
+            bool(self.authorized_model)
+            and client_model != self.authorized_model
+            and (self._opening_model is None or client_model == self._opening_model)
+        )
+
     def _with_request_defaults(self, msg_obj: dict[str, object]) -> dict[str, object]:
         if self.request_defaults is None:
             return msg_obj
@@ -3905,6 +3927,9 @@ class ResponsesWebSocketStreaming:
           win, ``extra_body`` entries override.
         - Overwrites any ``model`` field with the connection-authorized model
           to prevent deployment-substitution attacks (always applied).
+        - Drops Codex's Responses-Lite marker from ``client_metadata`` when
+          the frame names the socket's opening model and the gateway sends
+          the turn to another model.
         - Walks the ``input`` and ``instructions`` fields, calls ``check_pii``
           on every text block, and stores the resulting ``pii_tokens`` map in
           ``self.request_data["metadata"]`` for later unmasking.
@@ -3919,16 +3944,21 @@ class ResponsesWebSocketStreaming:
         if parsed.get("type") != "response.create":
             return message
 
+        named_model: Final = _frame_model(parsed)
+        client_model: Final = self._opening_model if named_model is None else named_model
         authorized_obj: Final = self._with_request_defaults(parsed)
         defaults_applied: Final = authorized_obj != parsed
 
         # Always enforce the authorized model, even when PII masking is off.
         model_modified: Final = self._enforce_authorized_model(authorized_obj)
-        restored_obj: Final = _restore_wrapped_ids_in_response_create(
-            authorized_obj, self.authorized_model or "", self.custom_llm_provider
+        upstream_obj: Final = _upstream_response_create(
+            authorized_obj,
+            self.authorized_model or "",
+            self.custom_llm_provider,
+            keeps_responses_lite=not self._resends_opening_model_elsewhere(client_model),
         )
-        msg_obj: Final = authorized_obj if restored_obj is None else restored_obj
-        frame_modified: Final = model_modified or restored_obj is not None or defaults_applied
+        msg_obj: Final = authorized_obj if upstream_obj is None else upstream_obj
+        frame_modified: Final = model_modified or upstream_obj is not None or defaults_applied
 
         if not self.guardrail_callbacks:
             return json.dumps(msg_obj) if frame_modified else message
