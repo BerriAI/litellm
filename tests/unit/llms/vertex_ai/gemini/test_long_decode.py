@@ -300,6 +300,10 @@ def _bytes_at(answer: str, span: Mapping[str, object]) -> str:
     return answer.encode()[span.get("startIndex", 0) : span["endIndex"]].decode()
 
 
+def _characters_at(answer: str, annotations: Sequence[Mapping[str, Mapping[str, int]]]) -> list[str]:
+    return [answer[a["url_citation"]["start_index"] : a["url_citation"]["end_index"]] for a in annotations]
+
+
 @pytest.mark.parametrize("citation_key", ["citations", "citationSources"])
 @pytest.mark.asyncio
 async def test_unary_long_decode_keeps_every_hops_citations_and_points_them_into_the_whole_answer(citation_key: str):
@@ -320,6 +324,7 @@ async def test_unary_long_decode_keeps_every_hops_citations_and_points_them_into
     assert answer == HOP_1_GROUNDED + HOP_1_CITED + HOP_2_GROUNDED
     assert [_bytes_at(answer, span) for span in supported] == [span["text"] for span in supported]
     assert [span["text"] for span in supported] == [HOP_1_GROUNDED, HOP_2_GROUNDED]
+    assert HOP_2_GROUNDED in _characters_at(answer, response.choices[0].message.annotations)
     assert [_bytes_at(answer, span) for span in cited] == [HOP_1_CITED.strip(), "1826"]
     assert response.vertex_ai_url_context_metadata == [URL_CONTEXT]
 
@@ -974,6 +979,10 @@ async def test_streaming_long_decode_points_every_hops_citations_into_the_whole_
     assert answer == HOP_1_GROUNDED + HOP_1_CITED + HOP_2_GROUNDED
     assert [span["text"] for span in supported] == [HOP_1_GROUNDED, HOP_2_GROUNDED]
     assert [_bytes_at(answer, span) for span in supported] == [HOP_1_GROUNDED, HOP_2_GROUNDED]
+    assert HOP_2_GROUNDED in _characters_at(
+        answer,
+        list(chain.from_iterable(getattr(c.choices[0].delta, "annotations", None) or () for c in chunks if c.choices)),
+    )
     assert [_bytes_at(answer, span) for span in cited] == [HOP_1_CITED.strip(), "1826"]
 
 

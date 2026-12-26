@@ -501,7 +501,7 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
+_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit"})
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 
 
@@ -4576,14 +4576,23 @@ class Logging(LiteLLMLoggingBaseClass):
             sum(cost for _, cost in served_rounds),
         )
 
-    def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
-        """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
+    def record_assembled_response_for_failure(self, assembled: ModelResponse, *, bill: float | None = None) -> None:
+        """Bill a streamed response on the failure log when a post-call hook rejects it, at bill when litellm already
+        priced it, since pricing it again would add the configured margin and discount a second time."""
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
             self.record_partial_usage_for_failure(
                 usage_with_service_tier(usage, served_service_tier(assembled, None)),
-                self.response_cost_calculator(result=assembled) or 0.0,
+                self._failure_bill(assembled, bill),
             )
+
+    def _failure_bill(self, assembled: ModelResponse, bill: float | None) -> float:
+        if self._served_from_cache():
+            return 0.0
+        return bill if bill is not None else self.response_cost_calculator(result=assembled) or 0.0
+
+    def _served_from_cache(self) -> bool:
+        return self.caching_details is not None and self.caching_details.get("cache_hit") is True
 
     async def dispatch_failure_handlers(
         self,
