@@ -68,6 +68,16 @@ def check_environment_is_base_only() -> str:
     return f"no extras-only packages present ({', '.join(EXTRAS_ONLY_MODULES)}){from_dependencies}"
 
 
+def check_cli_startup() -> str:
+    from importlib.metadata import distribution
+
+    scripts: Final = distribution("litellm").entry_points.select(group="console_scripts")
+    for name in ("lite", "litellm", "litellm-proxy"):
+        _require(callable(scripts[name].load()), f"{name} entry point is not callable")
+        _require("litellm" not in sys.modules, f"loading {name} initialized the SDK")
+    return "all three CLI entry points load without importing litellm"
+
+
 def check_import() -> str:
     from importlib.metadata import distributions as installed_distributions
     from importlib.metadata import version
@@ -275,7 +285,8 @@ def main() -> int:
         _require(present == (profile != "core"), f"{profile}: unexpected presence of {module}: {present}")
     _require(importlib.util.find_spec("jsonschema") is not None, "jsonschema must remain mandatory")
     print(f"{profile} SDK smoke check on {sys.executable}")
-    for label, check in CHECKS:
+    checks: Final = (("CLI startup", check_cli_startup), *CHECKS) if profile == "legacy" else CHECKS
+    for label, check in checks:
         passed, detail = _run(check)
         if not passed:
             print(f"FAIL  {label}:\n{detail}")
@@ -285,7 +296,7 @@ def main() -> int:
             return 1
         print(f"PASS  {label}: {detail}")
 
-    print(f"\nall {len(CHECKS)} checks passed")
+    print(f"\nall {len(checks)} checks passed")
     return 0
 
 
