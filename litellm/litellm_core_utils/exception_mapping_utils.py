@@ -1546,6 +1546,30 @@ def _map_sagemaker_exception(
 _VERTEX_403_STATUS_CODE_PATTERN: Final = re.compile(r"(?<![0-9A-Za-z])403(?![0-9A-Za-z])")
 
 
+# google.cloud.aiplatform.PrivateEndpoint.predict reports a network endpoint's HTTP error only in this RuntimeError text.
+_PRIVATE_ENDPOINT_NOT_FOUND: Final = re.compile(r"^404 - Failed to make request, see response: ")
+
+
+def private_endpoint_not_found_error(error: RuntimeError, model: str) -> NotFoundError | None:
+    if _PRIVATE_ENDPOINT_NOT_FOUND.match(str(error)) is None:
+        return None
+    rendered: Final = redact_secret_string(str(error)) if _ENABLE_SECRET_REDACTION else str(error)
+    return NotFoundError(message=f"Vertex_aiException - {rendered}", model=model, llm_provider="vertex_ai")
+
+
+def google_not_found_error(error: object, model: str, llm_provider: str) -> NotFoundError | None:
+    try:
+        from google.api_core.exceptions import NotFound
+    except ImportError:
+        return None
+    if not isinstance(error, NotFound):
+        return None
+    rendered: Final = redact_secret_string(str(error)) if _ENABLE_SECRET_REDACTION else str(error)
+    return NotFoundError(
+        message=f"{llm_provider.capitalize()}Exception - {rendered}", model=model, llm_provider=llm_provider
+    )
+
+
 def _map_vertex_exception(
     *,
     model: str,
@@ -3061,6 +3085,17 @@ def exception_type(
             ################################################################################
             #################### Start of Provider Exception mapping ####################
             ################################################################################
+
+            if isinstance(original_exception, Exception) and custom_llm_provider in (
+                LlmProviders.VERTEX_AI,
+                LlmProviders.VERTEX_AI_BETA,
+                LlmProviders.GEMINI,
+            ):
+                google_not_found: Final = google_not_found_error(
+                    original_exception, f"{model}", f"{custom_llm_provider}"
+                )
+                if google_not_found is not None:
+                    raise google_not_found
 
             # The text of a twice-rejected request echoes the caller, so it must not pick the error class.
             echoes_the_request: Final = isinstance(original_exception, OpenAIRejectedResendError)
