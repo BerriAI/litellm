@@ -20,10 +20,12 @@ from typing import TYPE_CHECKING, Final, cast
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.router_api import deployment_usable_by_team
 from litellm.rust_bridge import _rust
+from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -194,9 +196,19 @@ def _anthropic_names(llm_router: Router, registry_version: int) -> Mapping[str, 
         ),
         key=lambda pair: pair[0],
     )
-    return MappingProxyType(
+    index: Final = MappingProxyType(
         {name: tuple(entry for _, entry in group) for name, group in groupby(named, key=lambda pair: pair[0])}
     )
+    for name in (name for name in index if _wildcard_serves_a_known_model(llm_router, name, None)):
+        verbose_proxy_logger.warning(
+            "anthropic_model_name %r is ignored: a wildcard route already serves it as a known model", name
+        )
+    return index
+
+
+def _wildcard_serves_a_known_model(llm_router: Router, name: str, team_id: str | None) -> bool:
+    served: Final = llm_router.registry().names(name, kind="wildcard", team_id=team_id)
+    return any(not isinstance(lookup_catalog_model_info(model, None), ModelInfoLookupMiss) for model in served)
 
 
 def is_configured_anthropic_name(llm_router: Router, name: str) -> bool:
@@ -236,18 +248,22 @@ class ClaudeCodeRoutingNames:
             and bool(self.llm_router.registry().names(name, kind="route_candidates", team_id=self.team_id))
         )
 
-    def _names_exactly(self, name: str) -> bool:
+    def _holds_name(self, name: str) -> bool:
+        """A model, deployment id, or alias already named `name`, or a wildcard route that serves it as a model the
+        cost map knows, keeps `name` from an `anthropic_model_name`."""
         if self._aliased_or_deployment_id(name):
             return True
         if self.llm_router is None:
             return False
         registry: Final = self.llm_router.registry()
-        return name in registry.names(kind="group_set") or (
-            self.team_id is not None and name in registry.names(kind="team_public", team_id=self.team_id)
+        return (
+            name in registry.names(kind="group_set")
+            or (self.team_id is not None and name in registry.names(kind="team_public", team_id=self.team_id))
+            or _wildcard_serves_a_known_model(self.llm_router, name, self.team_id)
         )
 
     def owns_as_anthropic_name(self, name: object) -> bool:
-        return isinstance(name, str) and (self._names_exactly(name) or self._anthropic_target(name) is not None)
+        return isinstance(name, str) and (self._holds_name(name) or self._anthropic_target(name) is not None)
 
     def _anthropic_target(self, name: str) -> str | None:
         if self.llm_router is None:
@@ -260,7 +276,7 @@ class ClaudeCodeRoutingNames:
 
     def anthropic_group(self, name: str) -> str | None:
         target: Final = self._anthropic_target(name)
-        return None if target is None or self._names_exactly(name) else target
+        return None if target is None or self._holds_name(name) else target
 
     def _alias_targets(self, name: str) -> tuple[str, ...]:
         router_aliases: Final[object] = None if self.llm_router is None else self.llm_router.registry().aliases()
@@ -269,7 +285,7 @@ class ClaudeCodeRoutingNames:
         return tuple(target for target in targets if target is not None)
 
     def _reaches(self, name: str, group: str) -> bool:
-        if not self._names_exactly(name):
+        if not self._holds_name(name):
             return self._anthropic_target(name) == group
         targets: Final = self._alias_targets(name)
         return bool(targets) and all(target == group for target in targets)

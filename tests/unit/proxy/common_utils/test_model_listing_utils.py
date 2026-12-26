@@ -1,5 +1,7 @@
 """Model identity survives Claude Code presentation, filtering and configured alias precedence."""
 
+import logging
+
 import pytest
 
 import litellm
@@ -337,6 +339,29 @@ def test_a_wildcard_route_that_matches_an_anthropic_name_does_not_take_it(patter
     assert view[SONNET_EU] == "claude-sonnet-5-6-eu[1m]"
     assert claude_code_requested_group("claude-sonnet-5-6-eu", router, None) == SONNET_EU
     assert claude_code_requested_group(view[SONNET_EU], router, None) == SONNET_EU
+
+
+def _known_claude_model() -> str:
+    return next(
+        name
+        for name, row in litellm.model_cost.items()
+        if name.startswith("claude-") and row.get("litellm_provider") == "anthropic"
+    )
+
+
+def test_an_anthropic_name_a_wildcard_route_serves_as_a_known_model_stays_with_that_route(caplog):
+    known = _known_claude_model()
+    router = Router(
+        model_list=[_deployment(SONNET_EU, known), _deployment("claude-*", model="anthropic/claude-*")]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        listed = ClaudeCodeRoutingNames(router).listed_anthropic_names(((SONNET_EU, SONNET_EU),))
+
+    assert listed == {}
+    assert claude_code_requested_group(known, router, None) != SONNET_EU
+    assert claude_code_requested_group(known + "[1m]", router, None) != SONNET_EU
+    assert any(known in record.getMessage() for record in caplog.records)
 
 
 def test_a_wildcard_route_does_not_take_the_claude_code_spelling_of_a_non_claude_anthropic_name():
