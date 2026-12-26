@@ -187,6 +187,17 @@ describe("provider_info_helpers", () => {
       expect(fromEnumKey.logo).toBe(providerLogoMap[Providers.SCX_AI]);
     });
 
+    it("should map sidehop slug and SIDEHOP enum key to the Sidehop display name and logo", () => {
+      const fromSlug = getProviderLogoAndName("sidehop");
+      expect(fromSlug.displayName).toBe(Providers.SIDEHOP);
+      expect(fromSlug.logo).toBe(providerLogoMap[Providers.SIDEHOP]);
+      expect(fromSlug.logo).toBeTruthy();
+
+      const fromEnumKey = getProviderLogoAndName("SIDEHOP");
+      expect(fromEnumKey.displayName).toBe(Providers.SIDEHOP);
+      expect(fromEnumKey.logo).toBe(providerLogoMap[Providers.SIDEHOP]);
+    });
+
     it("should map bedrock_mantle slug to Bedrock Mantle display name and logo", () => {
       const result = getProviderLogoAndName("bedrock_mantle");
       expect(result.displayName).toBe(Providers.BedrockMantle);
@@ -387,6 +398,10 @@ describe("provider_info_helpers", () => {
 
     it("should return an scx-ai model placeholder for SCX_AI provider", () => {
       expect(getPlaceholder(Providers.SCX_AI)).toBe("scx-ai/GLM-5.2");
+    });
+
+    it("should return a sidehop model placeholder for SIDEHOP provider", () => {
+      expect(getPlaceholder(Providers.SIDEHOP)).toBe("sidehop/glm-5.3");
     });
 
     it("should return an edenai model placeholder for EDENAI provider", () => {
