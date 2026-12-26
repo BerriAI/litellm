@@ -12988,6 +12988,9 @@ class ProviderConfigManager:
         from litellm.llms.tavily.search.transformation import TavilySearchConfig
         from litellm.llms.tinyfish.search.transformation import TinyfishSearchConfig
         from litellm.llms.webiq.search.transformation import WebIQSearchConfig
+        from litellm.llms.wikivectors.search.transformation import (
+            WikiVectorsSearchConfig,
+        )
         from litellm.llms.xai.search.transformation import XAISearchConfig
         from litellm.llms.you_com.search.transformation import YouComSearchConfig
 
@@ -13016,6 +13019,7 @@ class ProviderConfigManager:
             SearchProviders.WEBIQ: WebIQSearchConfig,
             SearchProviders.DEEPSEEK: DeepSeekSearchConfig,
             SearchProviders.XAI: XAISearchConfig,
+            SearchProviders.WIKIVECTORS: WikiVectorsSearchConfig,
             SearchProviders.LITELLM_PROXY: LiteLLMProxySearchConfig,
         }
         config_class: Final = PROVIDER_TO_CONFIG_MAP.get(provider, None)
