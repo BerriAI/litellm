@@ -1103,6 +1103,7 @@ async def test_a_route_left_whole_is_still_compressed_once_its_request_overflows
     forwarded: Final = _MESSAGES.validate_python(sent["messages"])
     assert _LONG_SESSION[2] not in forwarded, "the long tool result was sent whole"
     assert token_counter(model="gpt-4o", messages=forwarded) < 2000
+    assert "tools" not in sent, "a route that cannot answer a read-back was offered the retrieval tool"
 
 
 @pytest.mark.asyncio
