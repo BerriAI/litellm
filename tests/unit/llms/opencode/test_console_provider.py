@@ -488,24 +488,18 @@ def test_console_model_discovery(opencode_catalog: None) -> None:
 
 
 @pytest.mark.asyncio
-async def test_opencode_go_systemone_uses_go_decisions_endpoint(
+async def test_opencode_go_systemone_uses_go_systemone_endpoint(
     opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OPENCODE_API_KEY", "console-key")
     with respx.mock(using="httpx") as transport:
-        route: Final = transport.post("https://opencode.ai/inference/go/openai/v1/decisions").mock(
+        route: Final = transport.post("https://opencode.ai/inference/go/systemone/v1/systemone").mock(
             return_value=httpx.Response(
                 200,
                 json={
                     "model": "jev-fixture",
-                    "answers": [{"type": "predicate", "name": "is_defect", "probability": 0.9}],
-                    "usage": {
-                        "input_tokens": 10,
-                        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-                        "output_tokens": 1,
-                        "output_tokens_details": {"reasoning_tokens": 0},
-                        "total_tokens": 11,
-                    },
+                    "answers": {"is_defect": {"type": "noul", "noul": 0.9}},
+                    "usage": {"input_tokens": 10, "output_tokens": 1},
                 },
             )
         )
@@ -1294,3 +1288,110 @@ def test_gemini_format_chat_sends_gemini_only_params_inside_generation_config(
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["generationConfig"]["top_k"] == 5
     assert sent.keys() <= {"contents", "generationConfig", "system_instruction", "tools", "toolConfig"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "expected_url", "expected_cost"),
+    [
+        ("opencode", "https://opencode.ai/inference/systemone/v1/systemone", 0.00042),
+        ("opencode_go", "https://opencode.ai/inference/go/systemone/v1/systemone", 0.00084),
+    ],
+)
+async def test_systemone_sends_the_callers_body_to_the_native_route_and_reports_provider_cost(
+    opencode_catalog: None,
+    cost_recorder: CostRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    expected_url: str,
+    expected_cost: float,
+) -> None:
+    monkeypatch.setenv("OPENCODE_API_KEY", "console-key")
+    monkeypatch.setenv("OPENCODE_GO_API_BASE" if provider == "opencode" else "OPENCODE_API_BASE", "https://other.example")
+    state: Final = [
+        {"type": "input_text", "text": "Check."},
+        {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+    ]
+    questions: Final = {
+        "has_tone": {"type": "noul", "instructions": "Is there an audible tone?"},
+        "color": {"type": "choice", "instructions": "Which color?", "criteria": {"blue": "blue", "red": "red"}},
+    }
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post(expected_url).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "jev-fixture",
+                    "answers": {
+                        "has_tone": {"type": "noul", "noul": 0.8, "confidence": 0.8},
+                        "color": {"type": "choice", "choice": "blue", "probabilities": {"blue": 0.7, "red": 0.3}},
+                    },
+                    "usage": {
+                        "input_tokens": 112,
+                        "output_tokens": 0,
+                        "cost": 0.00042,
+                        "opencode": {"billing_source": "balance", "list_cost": 0.00084},
+                    },
+                },
+            )
+        )
+        response: Final = await litellm.asystemone(
+            model=f"{provider}/jev-fixture",
+            state=state,
+            questions=questions,
+            litellm_session_id="derived-session",
+        )
+        await litellm.asystemone(model=f"{provider}/jev-fixture", state=state, questions=questions)
+    first, second = (call.request for call in route.calls)
+    assert json.loads(first.content) == {"model": "jev-fixture", "state": state, "questions": questions}
+    assert first.headers["authorization"] == "Bearer console-key"
+    assert first.headers["x-opencode-session"] == "derived-session"
+    assert "x-opencode-session" not in second.headers
+    answers: Final = response.model_dump()["answers"]
+    assert answers["has_tone"]["confidence"] == 0.8
+    assert answers["color"]["probabilities"] == {"blue": 0.7, "red": 0.3}
+    assert response._hidden_params["additional_headers"][RESPONSE_COST_HEADER] == pytest.approx(expected_cost)
+    assert await logged_cost(cost_recorder) == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize(
+    ("config", "api_base", "expected"),
+    [
+        (
+            OpenCodeDecisionsConfig(),
+            "https://opencode.ai/inference/systemone/v1",
+            "https://opencode.ai/inference/systemone/v1/systemone",
+        ),
+        (
+            OpenCodeDecisionsConfig(),
+            "https://opencode.ai/inference/systemone/v1/systemone",
+            "https://opencode.ai/inference/systemone/v1/systemone",
+        ),
+        (
+            OpenCodeDecisionsConfig(),
+            "https://opencode.ai/inference/openai/v1/decisions",
+            "https://opencode.ai/inference/systemone/v1/systemone",
+        ),
+        (
+            OpenCodeDecisionsConfig(),
+            "https://opencode.ai/inference/us/openai/v1",
+            "https://opencode.ai/inference/us/systemone/v1/systemone",
+        ),
+        (OpenCodeDecisionsConfig(), "https://gateway.example", "https://gateway.example/inference/systemone/v1/systemone"),
+        (OpenCodeDecisionsConfig(), "https://gateway.example/custom/v1", "https://gateway.example/custom/v1/systemone"),
+        (
+            OpenCodeGoDecisionsConfig(),
+            "https://opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai/inference/go/systemone/v1/systemone",
+        ),
+        (
+            OpenCodeGoDecisionsConfig(),
+            "https://gateway.example",
+            "https://gateway.example/inference/go/systemone/v1/systemone",
+        ),
+    ],
+)
+def test_systemone_normalizes_the_configured_api_base_to_the_systemone_route(
+    config: OpenCodeDecisionsConfig, api_base: str, expected: str
+) -> None:
+    assert config.systemone_config().get_complete_url(api_base, "m") == expected

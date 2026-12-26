@@ -8,13 +8,13 @@ import httpx
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
+from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 from litellm.llms.openai.decisions.transformation import OpenAIDecisionsConfig
 from litellm.llms.opencode.common_utils import (
     OPENCODE_GO_PROVIDER,
     OPENCODE_PROVIDER,
     opencode_reported_cost,
 )
-from litellm.secret_managers.main import get_secret_str
 from litellm.types.decisions import DecisionsIRRequest, DecisionsIRResponse
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
@@ -24,9 +24,11 @@ _OPENCODE_FAMILY_PATH: Final = re.compile(
 )
 
 
-class OpenCodeDecisionsConfig(OpenAIDecisionsConfig):
+class _OpenCodeHop(BaseDecisionsConfig):
     llm_provider: ClassVar[str] = OPENCODE_PROVIDER
-    path = "/v1/decisions"
+    family: ClassVar[str]
+    api_key_env = ("OPENCODE_API_KEY",)
+    api_base_env = ("OPENCODE_API_BASE",)
 
     def get_default_api_base(self) -> str | None:
         return "https://opencode.ai"
@@ -35,23 +37,21 @@ class OpenCodeDecisionsConfig(OpenAIDecisionsConfig):
         normalized: Final = api_base if "://" in api_base else f"https://{api_base}"
         parsed: Final = urlparse(normalized)
         path: Final = parsed.path.rstrip("/")
-        family_path: Final = (
-            "/inference/go/openai" if self.llm_provider == OPENCODE_GO_PROVIDER else "/inference/openai"
-        )
+        service: Final = "/inference/go" if self.llm_provider == OPENCODE_GO_PROVIDER else "/inference"
         origin: Final = f"{parsed.scheme or 'https'}://{parsed.netloc}"
         if not path:
-            return f"{origin}{family_path}"
+            return f"{origin}{service}/{self.family}"
         opencode_path: Final = (
             _OPENCODE_FAMILY_PATH.fullmatch(path) if (parsed.hostname or "").lower() == "opencode.ai" else None
         )
-        return f"{origin}{opencode_path['service']}/openai" if opencode_path else f"{origin}{path}"
+        return f"{origin}{opencode_path['service']}/{self.family}" if opencode_path else f"{origin}{path}"
 
     def resolve_api_base(self, api_base: str | None) -> str | None:
-        resolved: Final = api_base or get_secret_str("OPENCODE_API_BASE") or self.get_default_api_base()
+        resolved: Final = BaseDecisionsConfig.resolve_api_base(self, api_base)
         return None if resolved is None else self._family_base(resolved)
 
     def resolve_api_key(self, api_key: str | None) -> str | None:
-        return api_key or get_secret_str("OPENCODE_API_KEY")
+        return BaseDecisionsConfig.resolve_api_key(self, api_key)
 
     def resolve_credential(
         self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]
@@ -92,12 +92,31 @@ class OpenCodeDecisionsConfig(OpenAIDecisionsConfig):
         return response.reported_cost
 
 
-class OpenCodeGoDecisionsConfig(OpenCodeDecisionsConfig):
+class _OpenCodeGoHop(_OpenCodeHop):
     llm_provider: ClassVar[str] = OPENCODE_GO_PROVIDER
+    api_key_env = ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY")
+    api_base_env = ("OPENCODE_GO_API_BASE",)
 
-    def resolve_api_base(self, api_base: str | None) -> str | None:
-        resolved: Final = api_base or get_secret_str("OPENCODE_GO_API_BASE") or self.get_default_api_base()
-        return None if resolved is None else self._family_base(resolved)
 
-    def resolve_api_key(self, api_key: str | None) -> str | None:
-        return api_key or get_secret_str("OPENCODE_GO_API_KEY") or get_secret_str("OPENCODE_API_KEY")
+class OpenCodeSystemOneConfig(_OpenCodeHop):
+    family: ClassVar[str] = "systemone"
+    path = "/v1/systemone"
+    supports_images = True
+    confidence_optional = True
+
+
+class OpenCodeGoSystemOneConfig(_OpenCodeGoHop, OpenCodeSystemOneConfig):
+    pass
+
+
+class OpenCodeDecisionsConfig(_OpenCodeHop, OpenAIDecisionsConfig):
+    family: ClassVar[str] = "openai"
+    path = "/v1/decisions"
+
+    def systemone_config(self) -> BaseDecisionsConfig:
+        return OpenCodeSystemOneConfig()
+
+
+class OpenCodeGoDecisionsConfig(_OpenCodeGoHop, OpenCodeDecisionsConfig):
+    def systemone_config(self) -> BaseDecisionsConfig:
+        return OpenCodeGoSystemOneConfig()
