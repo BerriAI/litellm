@@ -19,6 +19,7 @@ import deepinfraLogo from "../../public/assets/logos/deepinfra.png";
 import opencodeLogo from "../../public/assets/moyai/logos/opencode.svg";
 import deepseekLogo from "../../public/assets/logos/deepseek.svg";
 import edenaiLogo from "../../public/assets/logos/edenai.svg";
+import deapiLogo from "../../public/assets/logos/deapi.svg";
 import eevoLogo from "../../public/assets/logos/eevo.png";
 import elevenlabsLogo from "../../public/assets/logos/elevenlabs.png";
 import falAiLogo from "../../public/assets/logos/fal_ai.jpg";
@@ -124,6 +125,7 @@ export enum Providers {
   DOCKER_MODEL_RUNNER = "Docker Model Runner",
   DOTPROMPT = "Dotprompt",
   EDENAI = "Eden AI",
+  DEAPI = "deAPI",
   Eevo = "Eevo",
   ElevenLabs = "ElevenLabs",
   EMPIRIOLABS = "EmpirioLabs AI",
@@ -267,6 +269,7 @@ export const provider_map: Record<string, string> = {
   DOCKER_MODEL_RUNNER: "docker_model_runner",
   DOTPROMPT: "dotprompt",
   EDENAI: "edenai",
+  DEAPI: "deapi",
   Eevo: "eevo",
   ElevenLabs: "elevenlabs",
   EMPIRIOLABS: "empiriolabs",
@@ -410,6 +413,7 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.Deepgram]: deepgramLogo.src,
   [Providers.DeepInfra]: deepinfraLogo.src,
   [Providers.EDENAI]: edenaiLogo.src,
+  [Providers.DEAPI]: deapiLogo.src,
   [Providers.Eevo]: eevoLogo.src,
   [Providers.ElevenLabs]: elevenlabsLogo.src,
   [Providers.FalAI]: falAiLogo.src,
@@ -533,6 +537,7 @@ const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.CYSUO]: "cysuo/deepseek-v4.1-flash-1017",
   [Providers.DeepInfra]: "deepinfra/<any-model-on-deepinfra>",
   [Providers.EDENAI]: "edenai/openai/gpt-mini-latest",
+  [Providers.DEAPI]: "deapi/deepseek-v4.1-flash",
   [Providers.Eevo]: "eevo/eevo-1",
   [Providers.EMPIRIOLABS]: "empiriolabs/aplomb-1",
   [Providers.FalAI]: "fal_ai/fal-ai/flux-pro/v1.1-ultra",

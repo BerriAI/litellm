@@ -17100,7 +17100,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
         return "with_provider_config"
     if custom_llm_provider == "hosted_vllm":
         return "with_provider_config"
-    if custom_llm_provider == "edenai":
+    if custom_llm_provider in ("edenai", "deapi"):
         return "with_provider_config"
     if custom_llm_provider == "fal_ai":
         return "with_provider_config"
