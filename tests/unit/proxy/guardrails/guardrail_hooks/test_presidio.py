@@ -3986,6 +3986,41 @@ async def test_a_name_found_after_an_escape_stops_at_the_next_escape():
 
 
 @pytest.mark.asyncio
+async def test_a_name_after_an_escape_is_found_whole_when_another_escape_follows_it():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r"\bJohn(?: Smith(?=\s))?"), PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text="printf 'Signed:\\nJohn Smith\\n'", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert masked == "printf 'Signed:\\n<PERSON>\\n'"
+
+
+@pytest.mark.asyncio
+async def test_a_value_several_detections_share_after_an_escape_is_masked_in_place_in_a_chunked_text():
+    patterns: Final = (re.compile(r"[a-z][0-9]{6}"), re.compile(r"[0-9]{6}"), re.compile(r"\b[0-9]{6}\b"))
+    scores: Final = MappingProxyType({pattern.pattern: score for pattern, score in zip(patterns, (0.3, 0.5, 0.9))})
+    async with TestServer(
+        _regex_presidio_app(PiiEntityType.US_SSN, *patterns, score=lambda match: scores[match.re.pattern])
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.US_SSN: PiiAction.MASK},
+            presidio_analyze_chunk_size_bytes=64,
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="x" * 60 + " Employee:\\n123456 joined", output_parse_pii=False, presidio_config=None, request_data={}
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "x" * 60 + " Employee:\\n<US_SSN> joined"
+
+
+@pytest.mark.asyncio
 async def test_detections_keep_the_first_readings_order_with_the_added_ones_after():
     scores: Final = MappingProxyType({"415": 0.9, "650": 0.5})
     async with TestServer(

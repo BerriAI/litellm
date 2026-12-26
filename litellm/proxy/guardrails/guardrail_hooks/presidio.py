@@ -679,10 +679,6 @@ def _as_line_break(escape: re.Match[str]) -> str:
     return " \n" + " " * (len(escape[0]) - 2)
 
 
-def _as_line_breaks_before_a_value(escapes: re.Match[str]) -> str:
-    return _WHITESPACE_ESCAPE.sub(_as_line_break, escapes[0]) if _is_before_a_value(escapes) else escapes[0]
-
-
 def _moved_past_its_escape(
     item: PresidioAnalyzeResponseItem, escape_ends: frozenset[int]
 ) -> PresidioAnalyzeResponseItem:
@@ -692,13 +688,14 @@ def _moved_past_its_escape(
     return item | {"start": start + 1}
 
 
-def _inside_one_of(item: PresidioAnalyzeResponseItem, others: Sequence[PresidioAnalyzeResponseItem]) -> bool:
+def _strictly_inside_one_of(item: PresidioAnalyzeResponseItem, others: Sequence[PresidioAnalyzeResponseItem]) -> bool:
     start: Final = item.get("start") or 0
     end: Final = item.get("end") or 0
     return any(
         other.get("entity_type") == item.get("entity_type")
         and (other.get("start") or 0) <= start
         and end <= (other.get("end") or 0)
+        and _detection_span(other) != _detection_span(item)
         for other in others
     )
 
@@ -968,14 +965,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         right after a literal whitespace escape such as ``\\n``, ``\\t`` or
         ``\\x0a``. When such an escape comes right before a character a value
         can start with (a digit, an uppercase or non-ASCII letter, ``(`` or
-        ``+``), the text is analyzed again with each escape in such a run as a
-        space and a line break, so a detected name stops at it as it would at a
-        real line break. The detections of that reading that start right after
-        such a run are added after the first reading's, unless one of the first
-        reading's covers it, and a first-reading detection that starts on the
-        escape's last character starts after it instead. A lowercase letter
-        after the escape reads as the rest of a word, as in ``\\rho`` or
-        ``C:\\Users\\nancy``, so it is left to the first reading.
+        ``+``), the text is analyzed again with every whitespace escape as a
+        space and a line break, so a detected name stops at one as it would at
+        a real line break. Only the detections of that reading that start right
+        after such a run are added, after the first reading's and unless one of
+        the first reading's covers it, and a first-reading detection that starts
+        on the escape's last character starts after it instead. A lowercase
+        letter after the escape reads as the rest of a word, as in ``\\rho`` or
+        ``C:\\Users\\nancy``, so nothing starting there is added.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -1008,16 +1005,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return await self._analyze_text_once(text, presidio_config, request_data)
         found: Final = await self._analyze_text_once(text, presidio_config, request_data)
         found_with_line_breaks: Final = await self._analyze_text_once(
-            _ESCAPE_RUN.sub(_as_line_breaks_before_a_value, text), presidio_config, request_data
+            _WHITESPACE_ESCAPE.sub(_as_line_break, text), presidio_config, request_data
         )
         first: Final = tuple(_moved_past_its_escape(item, escape_ends) for item in found)
-        added: Final = MappingProxyType(
-            {_detection_span(item): item for item in found_with_line_breaks if item.get("start") in escape_ends}
+        added: Final = (item for item in found_with_line_breaks if item.get("start") in escape_ends)
+        candidates: Final = (*first, *(item for item in added if not _strictly_inside_one_of(item, first)))
+        best_by_span: Final = MappingProxyType(
+            {_detection_span(item): item for item in sorted(candidates, key=_detection_score)}
         )
-        return [
-            *(max(item, added.get(_detection_span(item), item), key=_detection_score) for item in first),
-            *(item for item in added.values() if not _inside_one_of(item, first)),
-        ]
+        return [best_by_span[span] for span in dict.fromkeys(map(_detection_span, candidates))]
 
     async def _analyze_text_once(
         self,
