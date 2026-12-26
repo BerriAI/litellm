@@ -79,6 +79,11 @@ REQUEST_LOG_INDEXES: Final = (
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_session_id_idx", '("session_id")'),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_startTime_request_id_idx", '("startTime", "request_id")'),
     RequestLogIndex(
+        "LiteLLM_SpendLogs",
+        "LiteLLM_SpendLogs_session_scan_idx",
+        '("startTime", "session_id", "request_id", "api_key", "user", "team_id")',
+    ),
+    RequestLogIndex(
         "LiteLLM_SpendLogToolIndex",
         "LiteLLM_SpendLogToolIndex_tool_name_start_time_idx",
         '("tool_name", "start_time")',

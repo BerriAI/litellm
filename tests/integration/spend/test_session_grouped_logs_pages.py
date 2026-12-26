@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
 import pytest
+from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES, RequestLogIndex
 from prisma import Prisma
 from psycopg import sql
 from pydantic import BaseModel, ConfigDict, Field
@@ -298,8 +299,11 @@ def _calls(calls: tuple[_Call, ...]) -> tuple[sql.SQL, tuple[object, ...]]:
 
 
 @asynccontextmanager
-async def _spend_logs_copy(insert: sql.SQL, args: tuple[object, ...]) -> AsyncIterator[Prisma]:
-    """A private schema holding a copy of the migrated `LiteLLM_SpendLogs` with its indexes, seeded by `insert`."""
+async def _spend_logs_copy(
+    insert: sql.SQL, args: tuple[object, ...], indexes: tuple[RequestLogIndex, ...] = ()
+) -> AsyncIterator[Prisma]:
+    """A private schema holding a copy of the migrated `LiteLLM_SpendLogs` with its indexes plus `indexes`, seeded by
+    `insert` and vacuumed so an index-only scan reads no table page."""
     schema: Final = f"integration_{uuid.uuid4().hex}"
     url: Final = os.environ["DATABASE_URL"]
     table: Final = sql.Identifier(schema, "LiteLLM_SpendLogs")
@@ -308,7 +312,9 @@ async def _spend_logs_copy(insert: sql.SQL, args: tuple[object, ...]) -> AsyncIt
         try:
             setup.execute(sql.SQL('CREATE TABLE {} (LIKE "LiteLLM_SpendLogs" INCLUDING ALL)').format(table))
             setup.execute(insert.format(table=table), args)
-            setup.execute(sql.SQL("ANALYZE {}").format(table))
+            for index in indexes:
+                setup.execute(sql.SQL("CREATE INDEX ON {} {}").format(table, sql.SQL(index.definition)))
+            setup.execute(sql.SQL("VACUUM ANALYZE {}").format(table))
             parsed: Final = urlsplit(url)
             query: Final = urlencode({**dict(parse_qsl(parsed.query)), "schema": schema})
             database: Final = Prisma(datasource={"url": urlunsplit(parsed._replace(query=query))})
@@ -324,9 +330,11 @@ async def _spend_logs_copy(insert: sql.SQL, args: tuple[object, ...]) -> AsyncIt
 class _PlanNode(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    node_type: str = Field(alias="Node Type")
     relation_name: str | None = Field(default=None, alias="Relation Name")
     actual_rows: float = Field(alias="Actual Rows")
     rows_removed_by_filter: float = Field(default=0, alias="Rows Removed by Filter")
+    heap_fetches: int = Field(default=0, alias="Heap Fetches")
     actual_loops: int = Field(alias="Actual Loops")
     plans: tuple["_PlanNode", ...] = Field(default=(), alias="Plans")
 
@@ -337,6 +345,17 @@ class _PlanNode(BaseModel):
             else 0
         )
         return round(own) + sum(child.spend_log_rows_scanned() for child in self.plans)
+
+    def spend_log_table_rows_read(self) -> int:
+        """The rows read from the table itself rather than answered from an index alone."""
+        own: Final = (
+            0
+            if self.relation_name != "LiteLLM_SpendLogs"
+            else self.heap_fetches
+            if self.node_type == "Index Only Scan"
+            else round((self.actual_rows + self.rows_removed_by_filter) * self.actual_loops)
+        )
+        return own + sum(child.spend_log_table_rows_read() for child in self.plans)
 
 
 class _Explained(BaseModel):
@@ -351,6 +370,7 @@ class _ExplainedReads:
     def __init__(self, database: Prisma) -> None:
         self.database: Final = database
         self.rows_scanned: tuple[int, ...] = ()
+        self.table_rows_read: tuple[int, ...] = ()
 
     @asynccontextmanager
     async def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AsyncIterator["_ExplainedReads"]:
@@ -360,6 +380,7 @@ class _ExplainedReads:
                 yield reads
             finally:
                 self.rows_scanned = (*self.rows_scanned, *reads.rows_scanned)
+                self.table_rows_read = (*self.table_rows_read, *reads.table_rows_read)
 
     async def execute_raw(self, query: str, *args: object) -> int:
         return await self.database.execute_raw(query, *args)
@@ -368,6 +389,7 @@ class _ExplainedReads:
         explained: Final = await self.database.query_raw(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}", *args)
         plan: Final = _Explained.model_validate(explained[0]["QUERY PLAN"][0]).plan
         self.rows_scanned = (*self.rows_scanned, plan.spend_log_rows_scanned())
+        self.table_rows_read = (*self.table_rows_read, plan.spend_log_table_rows_read())
         return await self.database.query_raw(query, *args)
 
 
@@ -425,6 +447,48 @@ async def test_a_page_cut_inside_a_tie_reads_on_until_the_tie_is_whole() -> None
         )
         assert tuple(session.key for session in session_page.sessions) == ("s29", "s28", "s27", "s26", "s25")
         assert reads.rows_scanned == (12, 24, 48)
+
+
+def _sessions_of_many_owners() -> tuple[sql.SQL, tuple[object, ...]]:
+    """`_generated_sessions(10)` spread over 50 users, each with its own key, in 5 teams."""
+    return sql.SQL(
+        'INSERT INTO {table} (request_id, call_type, api_key, "user", team_id, "startTime", "endTime", session_id) '
+        "SELECT 'r' || n, 'acompletion', 'key-' || owner, 'user-' || owner, 'team-' || owner %% 5, moment, moment, "
+        "'s' || (n - 1) / 10 FROM generate_series(1, %s) n, "
+        "LATERAL (SELECT ((n - 1) / 10) %% 50 AS owner, %s::timestamp + n * INTERVAL '1 second' AS moment) seeded"
+    ), (_COPIED_ROWS, _COPY_START.replace(tzinfo=None))
+
+
+_SPEND_LOG_JOB_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_SpendLogs")
+
+
+async def test_a_members_session_page_reads_no_table_row_once_the_migration_job_built_its_indexes() -> None:
+    async with _spend_logs_copy(*_sessions_of_many_owners(), indexes=_SPEND_LOG_JOB_INDEXES) as database:
+        reads: Final = _ExplainedReads(database)
+        session_page: Final = await read_session_page(
+            reads,
+            where_clause=f'{_COPY_WINDOW} AND ("user" = $3 OR team_id = ANY($4::text[]))',
+            params=(*_COPY_WINDOW_PARAMS, "user-7", ["team-3"]),
+            page=1,
+            page_size=10,
+            status=None,
+            sort_desc=True,
+            session_cursor=None,
+            cap=100,
+        )
+        assert tuple(session.key for session in session_page.sessions) == (
+            "s1998",
+            "s1993",
+            "s1988",
+            "s1983",
+            "s1978",
+            "s1973",
+            "s1968",
+            "s1963",
+            "s1958",
+            "s1957",
+        )
+        assert reads.table_rows_read == (0,) * len(reads.table_rows_read)
 
 
 @dataclass(frozen=True, slots=True)

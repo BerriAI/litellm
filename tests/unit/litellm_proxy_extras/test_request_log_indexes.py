@@ -28,14 +28,14 @@ CALL_ID_INDEX: Final = RequestLogIndex(
 
 
 def _prisma_indexes_of(schema: str, model: str) -> frozenset[str]:
-    """The index names Prisma derives for a model's @@index declarations: <model>_<columns joined by _>_idx."""
+    """The index names of a model's @@index declarations: the `map:` name, else the one Prisma derives,
+    <model>_<columns joined by _>_idx."""
     body: Final = re.search(rf"model {model} \{{(.*?)\n\}}", schema, re.DOTALL)
     assert body is not None, model
-    declarations: Final[tuple[str, ...]] = tuple(
-        match.group(1) for match in re.finditer(r"@@index\(\[([^\]]+)\]\)", body.group(1))
-    )
+    declarations: Final = tuple(re.finditer(r'@@index\(\[([^\]]+)\](?:,\s*map:\s*"([^"]+)")?\)', body.group(1)))
     return frozenset(
-        f"{model}_{'_'.join(column.strip() for column in columns.split(','))}_idx" for columns in declarations
+        match.group(2) or f"{model}_{'_'.join(column.strip() for column in match.group(1).split(','))}_idx"
+        for match in declarations
     )
 
 
