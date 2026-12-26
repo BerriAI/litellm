@@ -16526,7 +16526,8 @@ export interface paths {
          * @description ADMIN ONLY / MASTER KEY Only Endpoint
          *
          *     Schedule periodic reload of the model cost map.
-         *     This will create a background job that reloads the model cost map every specified hours.
+         *     This will create a background job that reloads the model cost map every specified hours or minutes.
+         *     Give exactly one of `hours` and `minutes`.
          */
         post: operations["schedule_model_cost_map_reload_schedule_model_cost_map_reload_post"];
         /**
@@ -84726,8 +84727,9 @@ export interface operations {
     };
     schedule_model_cost_map_reload_schedule_model_cost_map_reload_post: {
         parameters: {
-            query: {
-                hours: number;
+            query?: {
+                hours?: number | null;
+                minutes?: number | null;
             };
             header?: never;
             path?: never;

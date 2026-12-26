@@ -35,7 +35,6 @@ _VOLATILE = VOLATILE_KEYS | frozenset({"timestamp"})
 _SERVED_ETAG = 'W/"cost-map-etag"'
 _ROOT_COST_MAP = Path(__file__).resolve().parents[4] / "model_prices_and_context_window.json"
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -366,6 +365,73 @@ def test_schedule_model_cost_map_reload_happy(
     assert set(upsert_data["create"]) == {"param_name", "param_value"}
 
 
+@pytest.mark.parametrize(
+    "query, message, stored",
+    [
+        ("minutes=15", "every 15 minutes", {"interval_hours": 1, "interval_minutes": 15}),
+        ("minutes=90", "every 90 minutes", {"interval_hours": 2, "interval_minutes": 90}),
+        ("hours=1", "every 1 hours", {"interval_hours": 1}),
+        (
+            "minutes=1439999999999",
+            "every 1439999999999 minutes",
+            {"interval_hours": 24000000000, "interval_minutes": 1439999999999},
+        ),
+        ("hours=23999999999", "every 23999999999 hours", {"interval_hours": 23999999999}),
+    ],
+)
+def test_schedule_model_cost_map_reload_stores_minutes_or_hours(
+    client, auth_as, monkeypatch, mock_prisma, query, message, stored
+):
+    """minutes are stored beside the whole hours a pod from before minutes existed reloads by; hours store and
+    answer what they did before minutes existed. The answer echoes what was stored."""
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _attach_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post(f"/schedule/model_cost_map_reload?{query}")
+    assert response.status_code == 200, response.text
+    assert normalize(response.json(), volatile=_VOLATILE) == {
+        "message": f"Model cost map reload scheduled for {message}",
+        "status": "success",
+        **stored,
+        "timestamp": "<VOLATILE>",
+    }
+    upsert_data = table.upsert.await_args.kwargs["data"]
+    assert json.loads(upsert_data["update"]["param_value"]) == stored
+    assert json.loads(upsert_data["create"]["param_value"]) == stored
+
+
+@pytest.mark.parametrize(
+    "query, detail",
+    [
+        ("minutes=0", "Minutes must be greater than 0"),
+        ("minutes=1440000000000", "Minutes must be at most 1439999999999"),
+        ("hours=24000000000", "Hours must be at most 23999999999"),
+        ("hours=1&minutes=15", "Give exactly one of hours and minutes"),
+        ("", "Give exactly one of hours and minutes"),
+    ],
+)
+def test_schedule_model_cost_map_reload_refuses_a_bad_interval(
+    client, auth_as, monkeypatch, mock_prisma, query, detail
+):
+    """Exactly one of hours and minutes, above 0 and no longer than the longest ``timedelta`` a pod polls with; a
+    refused interval writes nothing."""
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _attach_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post(f"/schedule/model_cost_map_reload?{query}")
+    assert response.status_code == 400, response.text
+    assert detail in response.json().get("detail", "")
+    assert table.upsert.await_count == 0
+
+
 def test_schedule_model_cost_map_reload_invalid_hours(
     client, auth_as, monkeypatch, mock_prisma
 ):
@@ -621,6 +687,7 @@ def test_get_model_cost_map_reload_status_no_db_not_scheduled(
     assert normalize(response.json()) == {
         "scheduled": False,
         "interval_hours": None,
+        "interval_minutes": None,
         "last_run": None,
         "next_run": None,
         **get_model_cost_map_provenance(),
@@ -648,6 +715,7 @@ def test_get_model_cost_map_reload_status_scheduled(
     assert normalize(response.json()) == {
         "scheduled": True,
         "interval_hours": 12,
+        "interval_minutes": None,
         "last_run": None,
         "next_run": None,
         **get_model_cost_map_provenance(),
@@ -677,8 +745,42 @@ def test_get_model_cost_map_reload_status_reports_persisted_last_run(
     assert normalize(response.json()) == {
         "scheduled": True,
         "interval_hours": 6,
+        "interval_minutes": None,
         "last_run": "2024-01-01T06:00:00+00:00",
         "next_run": "2024-01-01T12:00:00+00:00",
+        **get_model_cost_map_provenance(),
+    }
+
+
+def test_get_model_cost_map_reload_status_reports_an_interval_in_minutes(
+    client, auth_as, monkeypatch, mock_prisma
+):
+    """A schedule set in minutes reports its minutes, the whole hours stored beside them, and a next run that
+    many minutes after the last."""
+    from datetime import datetime, timezone
+
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _attach_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        assert client.post("/schedule/model_cost_map_reload?minutes=15").status_code == 200
+    config_row = MagicMock()
+    config_row.param_value = table.upsert.await_args.kwargs["data"]["create"]["param_value"]
+    config_row.reload_revision = 0
+    config_row.last_run_at = datetime(2024, 1, 1, 6, 0, 0, tzinfo=timezone.utc)
+    table.find_unique = AsyncMock(return_value=config_row)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/schedule/model_cost_map_reload/status")
+    assert response.status_code == 200
+    assert normalize(response.json()) == {
+        "scheduled": True,
+        "interval_hours": 1,
+        "interval_minutes": 15,
+        "last_run": "2024-01-01T06:00:00+00:00",
+        "next_run": "2024-01-01T06:15:00+00:00",
         **get_model_cost_map_provenance(),
     }
 
@@ -706,6 +808,7 @@ def test_get_model_cost_map_reload_status_no_config_not_scheduled(
     assert normalize(response.json()) == {
         "scheduled": False,
         "interval_hours": None,
+        "interval_minutes": None,
         "last_run": None,
         "next_run": None,
         **get_model_cost_map_provenance(),

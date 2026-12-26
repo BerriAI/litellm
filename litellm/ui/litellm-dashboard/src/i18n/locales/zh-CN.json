@@ -21767,6 +21767,7 @@
     },
     "schedule": {
       "scheduledEvery": "每 {{hours}} 小时运行一次",
+      "scheduledEveryMinutes": "每 {{minutes}} 分钟运行一次",
       "noneScheduled": "未设置定期重新加载",
       "lastRun": "上次运行：",
       "nextRun": "下次运行：",

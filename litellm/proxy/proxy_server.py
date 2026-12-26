@@ -24669,14 +24669,16 @@ async def reload_model_cost_map(
     include_in_schema=False,
 )
 async def schedule_model_cost_map_reload(
-    hours: int,
+    hours: int | None = None,
+    minutes: int | None = None,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
     ADMIN ONLY / MASTER KEY Only Endpoint
 
     Schedule periodic reload of the model cost map.
-    This will create a background job that reloads the model cost map every specified hours.
+    This will create a background job that reloads the model cost map every specified hours or minutes.
+    Give exactly one of `hours` and `minutes`.
     """
     # Check if user is admin
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
@@ -24685,22 +24687,34 @@ async def schedule_model_cost_map_reload(
             detail=f"Access denied. Admin role required. Current role: {user_api_key_dict.user_role}",
         )
 
-    if hours <= 0:
+    if (hours is None) == (minutes is None):
+        raise HTTPException(status_code=400, detail="Give exactly one of hours and minutes")
+    if hours is not None and hours <= 0:
         raise HTTPException(status_code=400, detail="Hours must be greater than 0")
+    if minutes is not None and minutes <= 0:
+        raise HTTPException(status_code=400, detail="Minutes must be greater than 0")
+    longest_minutes: Final = timedelta.max // timedelta(minutes=1)
+    if hours is not None and hours > longest_minutes // 60:
+        raise HTTPException(status_code=400, detail=f"Hours must be at most {longest_minutes // 60}")
+    if minutes is not None and minutes > longest_minutes:
+        raise HTTPException(status_code=400, detail=f"Minutes must be at most {longest_minutes}")
+    every: Final = f"{hours} hours" if hours is not None else f"{minutes} minutes"
 
     try:
         global prisma_client
         if prisma_client is None:
             raise HTTPException(status_code=500, detail="Database connection not available")
 
-        await write_reload_interval(prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, hours)
+        stored: Final = await write_reload_interval(
+            prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, interval_hours=hours, interval_minutes=minutes
+        )
 
-        verbose_proxy_logger.info("Model cost map reload scheduled for every %s hours", hours)
+        verbose_proxy_logger.info("Model cost map reload scheduled for every %s", every)
 
         return {
-            "message": f"Model cost map reload scheduled for every {hours} hours",
+            "message": f"Model cost map reload scheduled for every {every}",
             "status": "success",
-            "interval_hours": hours,
+            **stored,
             "timestamp": utc_now().isoformat(),
         }
     except HTTPException:

@@ -3,7 +3,7 @@ Persistence for the admin-configured periodic model cost map reload schedule sto
 ``LiteLLM_Config``.
 
 Field ownership is split by writer so concurrent writers never overwrite each other:
-the schedule endpoints own the ``param_value`` JSON (``interval_hours``), while the
+the schedule endpoints own the ``param_value`` JSON (``interval_hours`` and ``interval_minutes``), while the
 reload job and the manual reload endpoints own the dedicated ``last_run_at`` /
 ``reload_revision`` columns. ``last_run_at`` lives in the row rather than process memory
 so the Admin UI still reports the last execution after a restart and across pods.
@@ -15,6 +15,7 @@ whether that request predates the prices it fetched at import. Interval reloads 
 per-pod, driven by when that pod's own copy of the data was loaded.
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -22,11 +23,11 @@ from typing import (
     TYPE_CHECKING,
     Final,
     Protocol,
-    TypedDict,
     cast,  # noqa: TID251  # prisma table access is untyped (PrismaWrapper.__getattr__)
 )
 
 from pydantic import ConfigDict, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -75,6 +76,7 @@ def _config_table(prisma_client: PrismaClient) -> _ConfigTable:
 @dataclass(frozen=True, slots=True)
 class ReloadSchedule:
     interval_hours: int | None = None
+    interval_minutes: int | None = None
     reload_revision: int = 0
     last_run_at: datetime | None = None
 
@@ -82,6 +84,7 @@ class ReloadSchedule:
 class ReloadScheduleStatus(TypedDict):
     scheduled: bool
     interval_hours: int | None
+    interval_minutes: ReadOnly[int | None]
     last_run: str | None
     next_run: str | None
 
@@ -90,22 +93,23 @@ class _IntervalConfig(LiteLLMBaseModel):
     model_config = ConfigDict(strict=True)
 
     interval_hours: int | None = None
+    interval_minutes: int | None = None
 
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _parse_interval_hours(param_value: object) -> int | None:
+def _parse_interval(param_value: object) -> _IntervalConfig:
     """``param_value`` is written as serialized JSON, and a raw row read can hand it back
     either decoded or still as a string depending on the driver, so accept both rather than
     reading a string as no schedule at all. Mirrors ``ConfigRepository.get_param``"""
     try:
         if isinstance(param_value, str):
-            return _IntervalConfig.model_validate_json(param_value).interval_hours
-        return _IntervalConfig.model_validate(param_value).interval_hours
+            return _IntervalConfig.model_validate_json(param_value)
+        return _IntervalConfig.model_validate(param_value)
     except ValidationError:
-        return None
+        return _IntervalConfig()
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -115,26 +119,46 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 
 def parse_reload_schedule(row: "LiteLLM_Config") -> ReloadSchedule:
+    interval: Final = _parse_interval(row.param_value)
     return ReloadSchedule(
-        interval_hours=_parse_interval_hours(row.param_value),
+        interval_hours=interval.interval_hours,
+        interval_minutes=interval.interval_minutes,
         reload_revision=int(row.reload_revision or 0),
         last_run_at=_as_utc(row.last_run_at),
     )
 
 
+def _reload_interval(schedule: ReloadSchedule) -> timedelta | None:
+    """Minutes win over the whole hours stored beside them, which are only a rounded-up fallback for pods from
+    before minutes existed"""
+    if schedule.interval_minutes is not None:
+        return timedelta(minutes=schedule.interval_minutes)
+    if schedule.interval_hours is not None:
+        return timedelta(hours=schedule.interval_hours)
+    return None
+
+
 def next_run_at(schedule: ReloadSchedule) -> datetime | None:
-    if schedule.interval_hours is None or schedule.last_run_at is None:
+    interval: Final = _reload_interval(schedule)
+    if interval is None or schedule.last_run_at is None:
         return None
-    return schedule.last_run_at + timedelta(hours=schedule.interval_hours)
+    return schedule.last_run_at + interval
 
 
 def reload_schedule_status(schedule: ReloadSchedule | None) -> ReloadScheduleStatus:
     if schedule is None:
-        return {"scheduled": False, "interval_hours": None, "last_run": None, "next_run": None}
+        return {
+            "scheduled": False,
+            "interval_hours": None,
+            "interval_minutes": None,
+            "last_run": None,
+            "next_run": None,
+        }
     next_run = next_run_at(schedule)
     return {
-        "scheduled": schedule.interval_hours is not None,
+        "scheduled": _reload_interval(schedule) is not None,
         "interval_hours": schedule.interval_hours,
+        "interval_minutes": schedule.interval_minutes,
         "last_run": schedule.last_run_at.isoformat() if schedule.last_run_at is not None else None,
         "next_run": next_run.isoformat() if next_run is not None else None,
     }
@@ -159,19 +183,20 @@ def pod_reload_is_due(
     if schedule.reload_revision != pod_applied_revision:
         verbose_proxy_logger.info("%s reload triggered by manual reload request", description)
         return True
-    if schedule.interval_hours is None:
+    interval: Final = _reload_interval(schedule)
+    if interval is None:
         return False
     if schedule.last_run_at is None:
         verbose_proxy_logger.info("%s reload triggered - schedule has never run", description)
         return True
-    hours_since_data_loaded = (current_time - pod_data_loaded_at).total_seconds() / 3600
-    if hours_since_data_loaded < schedule.interval_hours:
+    data_age: Final = current_time - pod_data_loaded_at
+    if data_age < interval:
         return False
     verbose_proxy_logger.info(
-        "%s reload triggered by interval. Hours since data loaded: %.2f, Interval: %s",
+        "%s reload triggered by interval. Data age: %s, Interval: %s",
         description,
-        hours_since_data_loaded,
-        schedule.interval_hours,
+        data_age,
+        interval,
     )
     return True
 
@@ -192,9 +217,22 @@ async def read_reload_schedule(prisma_client: PrismaClient, param_name: str) -> 
     return parse_reload_schedule(row)
 
 
-async def write_reload_interval(prisma_client: PrismaClient, param_name: str, interval_hours: int) -> None:
-    """Admin-owned write: replaces ``param_value`` without touching the job-owned columns"""
-    param_value = safe_dumps({"interval_hours": interval_hours})
+async def write_reload_interval(
+    prisma_client: PrismaClient,
+    param_name: str,
+    interval_hours: int | None = None,
+    *,
+    interval_minutes: int | None = None,
+) -> Mapping[str, int | None]:
+    """Admin-owned write: replaces ``param_value`` without touching the job-owned columns, and returns what it
+    stored. Minutes are stored beside their whole hours rounded up, because a pod from before minutes existed
+    reads only the hours and would otherwise see no schedule"""
+    interval: Final = (
+        {"interval_hours": math.ceil(interval_minutes / 60), "interval_minutes": interval_minutes}
+        if interval_minutes is not None
+        else {"interval_hours": interval_hours}
+    )
+    param_value: Final = safe_dumps(interval)
     await _config_table(prisma_client).upsert(
         where={"param_name": param_name},
         data={
@@ -203,6 +241,7 @@ async def write_reload_interval(prisma_client: PrismaClient, param_name: str, in
         },
     )
     await evict_config_param(param_name)
+    return interval
 
 
 async def clear_reload_interval(prisma_client: PrismaClient, param_name: str) -> None:

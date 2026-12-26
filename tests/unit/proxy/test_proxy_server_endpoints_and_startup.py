@@ -5751,6 +5751,37 @@ class TestPriceDataReloadIntegration:
         finally:
             publish(original_model_cost)
 
+    @pytest.mark.parametrize("data_age_minutes, reloads", [(16, True), (14, False)])
+    def test_periodic_reload_compares_pod_data_age_with_an_interval_in_minutes(self, data_age_minutes, reloads):
+        """A schedule in minutes reloads a pod whose copy is older than the interval and leaves a younger one,
+        whatever whole hours are stored beside the minutes"""
+        from litellm.proxy.proxy_server import ProxyConfig
+
+        proxy_config = ProxyConfig()
+        frozen_now = datetime(2024, 1, 1, 7, 0, tzinfo=timezone.utc)
+        mock_prisma = MagicMock()
+        mock_prisma.db.litellm_config.find_unique = AsyncMock(
+            return_value=_reload_schedule_row(
+                {"interval_hours": 1, "interval_minutes": 15},
+                last_run_at=frozen_now - timedelta(minutes=1),
+            )
+        )
+        mock_prisma.db.litellm_config.update_many = AsyncMock(return_value=None)
+        proxy_config.model_cost_map_loaded_at = frozen_now - timedelta(minutes=data_age_minutes)
+
+        with (
+            patch(
+                "litellm.litellm_core_utils.get_model_cost_map.refetch_model_cost_map", new_callable=AsyncMock
+            ) as mock_get_map,
+            patch("litellm.proxy.proxy_server.utc_now", return_value=frozen_now),
+        ):
+            mock_get_map.return_value = ModelCostMapReloaded(model_count=1)
+
+            asyncio.run(proxy_config._check_and_reload_model_cost_map(mock_prisma))
+
+        assert mock_get_map.called is reloads
+        assert (proxy_config.model_cost_map_loaded_at == frozen_now) is reloads
+
     def test_every_pod_applies_a_manual_revision_exactly_once(self):
         """The fleet property: no pod clears the revision, so each one reloads on the tick
         after it is published and then stops, whatever order the pods poll in"""

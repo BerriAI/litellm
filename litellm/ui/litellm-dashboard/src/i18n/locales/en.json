@@ -22179,6 +22179,7 @@
     },
     "schedule": {
       "scheduledEvery": "Scheduled every {{hours}} hours",
+      "scheduledEveryMinutes": "Scheduled every {{minutes}} minutes",
       "noneScheduled": "No periodic reload scheduled",
       "lastRun": "Last run:",
       "nextRun": "Next run:",
