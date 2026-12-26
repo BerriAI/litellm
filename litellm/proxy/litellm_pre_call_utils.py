@@ -2389,7 +2389,7 @@ def _carries_a_caller_header(headers: object) -> bool:
     return any(name.lower() not in _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH for name in _request_fields(headers))
 
 
-def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
+def caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     """Names of the request fields through which the caller can change how the provider authenticates the call:
     ``api_key``, ``organization``, and ``headers``, ``extra_headers`` or a ``provider_specific_header`` entry's
     ``extra_headers`` that carry any header besides the key and user details the proxy adds under
@@ -4011,7 +4011,7 @@ async def add_litellm_data_to_request(
 
     ## Forward any LLM API Provider specific headers in extra_headers
     used_client_oauth_token: Final = add_provider_specific_headers_to_request(data=data, headers=_headers)
-    caller_fields: Final = _caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
+    caller_fields: Final = caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
     data["proxy_server_request"]["caller_credential_fields"] = caller_fields  # rebind-ok: data is an out-param
 
     ## Cache Controls

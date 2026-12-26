@@ -873,6 +873,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     SCHEDULER_PRIORITY_HEADER,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
+    caller_credential_fields,
     drop_client_set_user_api_key_fields,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
@@ -21807,6 +21808,7 @@ async def async_queue_request(
             "method": request.method,
             "headers": safe_get_request_headers(request).copy(),
             "body": copy.copy(data),  # use copy instead of deepcopy
+            "caller_credential_fields": caller_credential_fields(data),
         }
 
         data["model"] = (
