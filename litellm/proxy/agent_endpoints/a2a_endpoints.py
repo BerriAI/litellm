@@ -36,6 +36,13 @@ from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequest
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.a2a.agent_card import point_agent_card_at_proxy
+from litellm.proxy.a2a.context_scope import (
+    ContextScopeRefusal,
+    named_task_ids,
+    owns_task,
+    scope_context,
+    unscope_context_ids,
+)
 from litellm.proxy.a2a.version_convert import (
     A2AVersion,
     normalize_agent_card,
@@ -420,7 +427,7 @@ def _jsonrpc_body(response: _JsonRpcResponse) -> dict[str, object]:
 
 async def _forward_jsonrpc(
     agent_url: object,
-    body: dict[str, object],
+    body: Mapping[str, object],
     extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -440,6 +447,35 @@ async def _forward_jsonrpc(
     if not resp.is_success and "error" not in result:
         resp.raise_for_status()
     return result
+
+
+async def _foreign_task_refusal(
+    agent_url: object,
+    params: object,
+    method: str | None,
+    principal: str | None,
+    request_id: str | int | None,
+    extra_headers: Mapping[str, str] | None,
+) -> JSONResponse | None:
+    task_ids: Final = named_task_ids(params, method)
+    if principal is None or not task_ids or not isinstance(agent_url, str):
+        return None
+    for task_id in task_ids:
+        if not owns_task(await _agent_task(agent_url, task_id, request_id, extra_headers), principal):
+            return _jsonrpc_error(request_id, -32001, "Task not found", 404)
+    return None
+
+
+async def _agent_task(
+    agent_url: str, task_id: str, request_id: str | int | None, extra_headers: Mapping[str, str] | None
+) -> object:
+    lookup: Final[Mapping[str, object]] = {"jsonrpc": "2.0", "id": request_id, "params": {"id": task_id}}
+    legacy: Final = await _forward_jsonrpc(agent_url, {**lookup, "method": "tasks/get"}, extra_headers=extra_headers)
+    if "result" in legacy:
+        return legacy["result"]
+    # An A2A 1.0 agent may only know the method by its 1.0 name.
+    current: Final = await _forward_jsonrpc(agent_url, {**lookup, "method": "GetTask"}, extra_headers=extra_headers)
+    return current.get("result")
 
 
 async def _a2a_sse_event_source(
@@ -543,6 +579,7 @@ async def _forward_jsonrpc_sse(
     user_api_key_dict: UserAPIKeyAuth | None = None,
     request_data: dict[str, object] | None = None,
     served_version: A2AVersion = "0.3",
+    context_principal: str | None = None,
 ) -> StreamingResponse:
     event_source: Final = _a2a_sse_event_source(
         agent_url,
@@ -551,6 +588,9 @@ async def _forward_jsonrpc_sse(
         extra_headers=extra_headers,
         served_version=served_version,
     )
+
+    def _serialize_chunk(chunk: object) -> str:
+        return _sse_event(unscope_context_ids(chunk, context_principal))
 
     def _serialize_error(proxy_exc: object) -> str:
         return (
@@ -581,14 +621,14 @@ async def _forward_jsonrpc_sse(
             user_api_key_dict=user_api_key_dict,
             request_data=request_data,
             proxy_logging_obj=proxy_logging_obj,
-            serialize_chunk=_sse_event,
+            serialize_chunk=_serialize_chunk,
             serialize_error=_serialize_error,
         )
     else:
 
         async def _passthrough() -> AsyncGenerator[str, None]:
             async for chunk in event_source:
-                yield _sse_event(chunk)
+                yield _serialize_chunk(chunk)
 
         generator = _passthrough()
 
@@ -610,6 +650,7 @@ async def _handle_stream_message(
     request_data: dict[str, object] | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     served_version: A2AVersion = "0.3",
+    context_principal: str | None = None,
 ) -> StreamingResponse:
     """Handle message/stream method via SDK functions.
 
@@ -663,7 +704,7 @@ async def _handle_stream_message(
         obj = _to_jsonrpc_object(chunk)
         if isinstance(obj, dict):
             obj = normalize_stream_event(obj, served_version, request_id=request_id)
-        return _sse_event(obj)
+        return _sse_event(unscope_context_ids(obj, context_principal))
 
     async def stream_response():
         try:
@@ -974,6 +1015,14 @@ async def invoke_agent_a2a(
             if session_principal:
                 litellm_params = {**litellm_params, A2A_USER_API_KEY_HASH_PARAM: session_principal}
 
+        context_scope: Final = scope_context(litellm_params, user_api_key_dict, params, method=method)
+        if isinstance(context_scope, ContextScopeRefusal):
+            return _jsonrpc_error(
+                request_id, context_scope.jsonrpc_code, context_scope.message, context_scope.http_status
+            )
+        context_principal: Final = context_scope.principal
+        forwarded_params: Final = context_scope.params
+
         # URL is required unless using completion bridge with a provider that derives endpoint from model
         # (e.g., bedrock/agentcore derives endpoint from ARN in model string)
         if not agent_url and not custom_llm_provider:
@@ -1084,6 +1133,24 @@ async def invoke_agent_a2a(
                 _existing_guardrails = [_existing_guardrails]
             data["guardrails"] = _existing_guardrails + [g for g in _agent_guardrails if g not in _existing_guardrails]
 
+        foreign_task: Final = await _foreign_task_refusal(
+            agent_url,
+            normalize_request_params(forwarded_params, served_version, method=method)
+            if is_str_keyed_dict(forwarded_params) and method
+            else forwarded_params,
+            method,
+            context_principal,
+            request_id,
+            agent_extra_headers,
+        )
+        if foreign_task is not None:
+            await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict in sig
+                user_api_key_dict=user_api_key_auth_for_call,
+                original_exception=HTTPException(status_code=404, detail="Task not found"),
+                request_data=data,
+            )
+            return foreign_task
+
         # Route through SDK functions
         if method == "message/send":
             from litellm.a2a_protocol import asend_message
@@ -1099,7 +1166,7 @@ async def invoke_agent_a2a(
             from a2a.compat.v0_3.types import SendMessageRequest
 
             try:
-                message_send_params: Final = _build_message_send_params(_DECODED_JSON.validate_python(params))
+                message_send_params: Final = _build_message_send_params(_DECODED_JSON.validate_python(forwarded_params))
             except (ValidationError, ValueError) as e:
                 return _jsonrpc_error(request_id, -32602, f"Invalid params: {e}")
 
@@ -1142,10 +1209,9 @@ async def invoke_agent_a2a(
                 else {}
             )
             return JSONResponse(
-                content=normalize_jsonrpc_response(
-                    response_dict,
-                    served_version,
-                    method="message/send",
+                content=unscope_context_ids(
+                    normalize_jsonrpc_response(response_dict, served_version, method="message/send"),
+                    context_principal,
                 )
             )
 
@@ -1153,7 +1219,7 @@ async def invoke_agent_a2a(
             return await _handle_stream_message(
                 api_base=agent_url,
                 request_id=request_id if request_id is not None else "",
-                params=params,
+                params=forwarded_params,
                 litellm_params=forwarded_litellm_params,
                 agent_id=agent.agent_id,
                 metadata=data.get("metadata", {}),
@@ -1164,6 +1230,7 @@ async def invoke_agent_a2a(
                 request_data=data,
                 proxy_logging_obj=proxy_logging_obj,
                 served_version=served_version,
+                context_principal=context_principal,
             )
         elif method in {
             "tasks/get",
@@ -1178,8 +1245,8 @@ async def invoke_agent_a2a(
             task_url: Final[object] = agent_url
             if not task_url:
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
-            if is_str_keyed_dict(params):
-                params = normalize_request_params(params, served_version, method=method)
+            if is_str_keyed_dict(forwarded_params):
+                params = normalize_request_params(forwarded_params, served_version, method=method)
             if method == "tasks/pushNotificationConfig/set":
                 if not is_str_keyed_dict(params):
                     raise HTTPException(
@@ -1232,8 +1299,11 @@ async def invoke_agent_a2a(
                 response=response,
             )
             return JSONResponse(
-                content=(
-                    response.model_dump(mode="json", exclude_none=True) if hasattr(response, "model_dump") else response
+                content=unscope_context_ids(
+                    response.model_dump(mode="json", exclude_none=True)
+                    if hasattr(response, "model_dump")
+                    else response,
+                    context_principal,
                 )
             )
 
@@ -1258,6 +1328,7 @@ async def invoke_agent_a2a(
                 user_api_key_dict=user_api_key_auth_for_call,
                 request_data=data,
                 served_version=served_version,
+                context_principal=context_principal,
             )
 
         else:
