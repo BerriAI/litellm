@@ -1,12 +1,13 @@
 import threading
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Generic, TypeVar
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, RootModel
 
 from litellm.constants import DEFER_PYDANTIC_BUILD
 
 _SCHEMA_BUILD_LOCK: Final = threading.RLock()
+_RootT = TypeVar("_RootT")
 
 
 class LiteLLMBaseModel(BaseModel):
@@ -42,3 +43,38 @@ class LiteLLMBaseModel(BaseModel):
         model = type(self)
         if not model.__pydantic_complete__:
             model.model_rebuild(raise_errors=False)
+
+    def __setstate__(self, state: Mapping[str, object]) -> None:
+        if not type(self).__pydantic_complete__:
+            type(self).model_rebuild(raise_errors=False)
+        super().__setstate__({**state})
+
+
+class LiteLLMRootModel(RootModel[_RootT], Generic[_RootT]):  # frozen-ok: Interactions roots are mutable public types
+    model_config = ConfigDict(defer_build=DEFER_PYDANTIC_BUILD)
+
+    @classmethod
+    def model_rebuild(
+        cls,
+        *,
+        force: bool = False,
+        raise_errors: bool = True,
+        _parent_namespace_depth: int = 2,
+        _types_namespace: Mapping[str, object] | None = None,
+    ) -> bool | None:
+        with _SCHEMA_BUILD_LOCK:
+            return super().model_rebuild(
+                force=force,
+                raise_errors=raise_errors,
+                _parent_namespace_depth=0,
+                _types_namespace=_types_namespace,
+            )
+
+    def model_post_init(self, context: object, /) -> None:
+        if not type(self).__pydantic_complete__:
+            type(self).model_rebuild(raise_errors=False)
+
+    def __setstate__(self, state: Mapping[str, object]) -> None:
+        if not type(self).__pydantic_complete__:
+            type(self).model_rebuild(raise_errors=False)
+        super().__setstate__({**state})

@@ -72,6 +72,12 @@ That's it! The provider will be automatically loaded and available.
     // round_reasoning_effort_to_declared_levels sends reasoning_effort as the
     // nearest level in the model's reasoning_effort_levels cost map row, and
     // drops a level the row does not declare under drop_params
+    // starts_background_runs marks a /v1/responses provider that answers a
+    // background: true request with a queued run instead of the reply, so chat
+    // completions bridged to it refuse background unless the call streams
+    // rejects_native_responses_websocket marks a /v1/responses provider that
+    // refuses OpenAI's native WebSocket handshake, so a Responses WebSocket
+    // session runs through LiteLLM's HTTP bridge instead
     "special_handling": {
       "convert_content_list_to_string": true
     },

@@ -1,4 +1,9 @@
-import { ProxyModel, useAllProxyModels } from "@/app/(dashboard)/hooks/models/useModels";
+import {
+  ModelAccessGroupMembers,
+  ProxyModel,
+  useAllProxyModels,
+  useModelAccessGroupMembers,
+} from "@/app/(dashboard)/hooks/models/useModels";
 import { useOrganization } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { useTeam } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
@@ -22,7 +27,7 @@ import { useTranslation } from "react-i18next";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { Team } from "@/components/key_team_helpers/key_list";
-import { splitWildcardModels } from "./modelUtils";
+import { filterTeamModelsByOrganization, splitWildcardModels } from "./modelUtils";
 
 const MODEL_SELECT_ALL_PROXY_MODELS_SPECIAL_VALUE = {
   labelKey: "modelSelect.specialOptions.allProxyModels",
@@ -73,6 +78,7 @@ type FilterContextArgs = {
   allProxyModels: string[];
   organizationID?: string;
   organizationModels?: string[];
+  accessGroupMembers?: ModelAccessGroupMembers;
   userModels?: string[];
   options?: ModelSelectProps["options"];
 };
@@ -91,10 +97,15 @@ const contextFilters: Record<ModelSelectProps["context"], (args: FilterContextAr
     return [];
   },
 
-  team: ({ allProxyModels, organizationID, organizationModels }) => {
+  team: ({ allProxyModels, organizationID, organizationModels, accessGroupMembers }) => {
     if (organizationModels === undefined) return organizationID ? [] : allProxyModels;
     if (isUncappedModelCeiling(organizationModels)) return allProxyModels;
-    return allProxyModels.filter((model) => organizationModels.includes(model));
+    return filterTeamModelsByOrganization(
+      allProxyModels,
+      organizationModels,
+      accessGroupMembers?.membersByGroup,
+      accessGroupMembers?.deployedModelNames,
+    );
   },
 
   organization: ({ allProxyModels }) => {
@@ -109,7 +120,11 @@ const contextFilters: Record<ModelSelectProps["context"], (args: FilterContextAr
 const filterModels = (
   allProxyModels: ProxyModel[],
   ctx: ModelSelectProps,
-  extra: { organizationModels?: string[]; userModels?: string[] },
+  extra: {
+    organizationModels?: string[];
+    accessGroupMembers?: ModelAccessGroupMembers;
+    userModels?: string[];
+  },
 ): string[] => {
   const deduplicatedProxyModels = Array.from(new Map(allProxyModels.map((m) => [m.id, m])).values()).map(
     (model) => model.id,
@@ -129,11 +144,11 @@ const filterModels = (
 };
 
 const isOfferedListKnown = (
-  proxyModelsLoaded: boolean,
+  sourcesLoaded: boolean,
   context: ModelSelectProps["context"],
   organizationID: string | undefined,
   organizationModels: string[] | undefined,
-) => proxyModelsLoaded && !(context === "team" && organizationID !== undefined && organizationModels === undefined);
+) => sourcesLoaded && !(context === "team" && organizationID !== undefined && organizationModels === undefined);
 
 const unavailableGroups = (
   selectedOptions: ModelOption[],
@@ -157,13 +172,24 @@ export const ModelSelect = (props: ModelSelectProps) => {
   const { data: organization, isLoading: isLoadingOrganization } = useOrganization(organizationID);
   const { data: currentUser, isLoading: isCurrentUserLoading } = useCurrentUser();
 
-  const isSpecialOption = (value: string) => MODEL_SENTINEL_OPTIONS.some((sv) => sv.value === value);
-  const hasSpecialOptionSelected = value.some(isSpecialOption);
-  const isTeamPending = isLoadingTeam || isAwaitingOrganizationModels(team, isFetchingTeam);
-  const isLoading = isLoadingAllProxyModels || isTeamPending || isLoadingOrganization || isCurrentUserLoading;
   // The org's ceiling rides on /team/info, which a team admin may read; /organization/info 403s for them.
   const organizationModels = team?.organization_models ?? organization?.models;
   const organizationHasAllProxyModels = organizationModels !== undefined && isUncappedModelCeiling(organizationModels);
+  const isCappedOrgCeiling = organizationModels !== undefined && !organizationHasAllProxyModels;
+  const needsAccessGroupExpansion = context === "team" && !showAllProxyModelsOverride && isCappedOrgCeiling;
+  const { data: accessGroupMembers, isLoading: isLoadingAccessGroupMembers } = useModelAccessGroupMembers({
+    enabled: needsAccessGroupExpansion,
+  });
+
+  const isSpecialOption = (value: string) => MODEL_SENTINEL_OPTIONS.some((sv) => sv.value === value);
+  const hasSpecialOptionSelected = value.some(isSpecialOption);
+  const isTeamPending = isLoadingTeam || isAwaitingOrganizationModels(team, isFetchingTeam);
+  const isLoading =
+    isLoadingAllProxyModels ||
+    isTeamPending ||
+    isLoadingOrganization ||
+    isCurrentUserLoading ||
+    (needsAccessGroupExpansion && isLoadingAccessGroupMembers);
   const shouldShowAllProxyModels =
     showAllProxyModelsOverride || (organizationHasAllProxyModels && includeSpecialOptions) || context === "global";
 
@@ -181,6 +207,7 @@ export const ModelSelect = (props: ModelSelectProps) => {
 
   const filteredModels = filterModels(allProxyModels?.data ?? [], props, {
     organizationModels,
+    accessGroupMembers,
     userModels: currentUser?.models,
   });
 
@@ -249,11 +276,17 @@ export const ModelSelect = (props: ModelSelectProps) => {
     return sentinel === undefined ? undefined : { label: t(sentinel.labelKey), value: sentinel.value };
   };
   const selectedOptions = value.map((v) => offeredByValue.get(v) ?? sentinelOption(v) ?? { label: v, value: v });
+  const accessGroupMembersKnown = !needsAccessGroupExpansion || accessGroupMembers !== undefined;
   const groups: ModelOptionGroup[] = [
     ...unavailableGroups(
       selectedOptions,
       offeredByValue,
-      isOfferedListKnown(allProxyModels !== undefined, context, organizationID, organizationModels),
+      isOfferedListKnown(
+        allProxyModels !== undefined && accessGroupMembersKnown,
+        context,
+        organizationID,
+        organizationModels,
+      ),
       t,
     ),
     ...offeredGroups,

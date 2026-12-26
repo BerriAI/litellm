@@ -73,7 +73,7 @@ async fn a_post_declaration_waits_for_flush_post_and_flush_pre_leaves_it_alone(
         request
             .post(&client)
             .add(commands::incr_by_float("spend", Amount::Float(2.5), TTL))
-            .settled(),
+            .await_reply(),
     );
     request.flush_pre().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -105,7 +105,7 @@ async fn flush_post_returns_after_the_follow_ups_of_the_ops_it_sent(
             .add(commands::incr_by_float("spend", Amount::Float(2.5), TTL));
     let (mirror, mut mirrored) = oneshot::channel();
     request.spawn(async move {
-        mirror.send(total.settled().await.unwrap()).unwrap();
+        mirror.send(total.await_reply().await.unwrap()).unwrap();
     });
 
     request.flush_post().await;
@@ -129,7 +129,7 @@ async fn a_post_batch_nobody_flushes_goes_out_at_the_deadline(
         .post(&client)
         .add(commands::incr_by_float("b", Amount::Int(2), TTL));
     let settled = tokio::time::timeout(Duration::from_secs(5), async {
-        (first.settled().await, second.settled().await)
+        (first.await_reply().await, second.await_reply().await)
     })
     .await
     .unwrap();
@@ -157,7 +157,7 @@ async fn a_post_declaration_from_a_thread_without_a_runtime_goes_out_at_the_dead
     })
     .join()
     .expect("a Python thread has no Tokio context, and declaring there must not panic");
-    let total = tokio::time::timeout(Duration::from_secs(5), declared.settled())
+    let total = tokio::time::timeout(Duration::from_secs(5), declared.await_reply())
         .await
         .unwrap();
 
@@ -184,11 +184,11 @@ async fn a_post_declaration_after_a_flush_arms_a_new_deadline(
         .add(commands::incr_by_float("a", Amount::Int(1), TTL));
     tokio::time::sleep(Duration::from_millis(200)).await;
     let flushed_before_its_deadline = trips.seen().len() > 1;
-    let late = tokio::time::timeout(Duration::from_secs(5), late.settled())
+    let late = tokio::time::timeout(Duration::from_secs(5), late.await_reply())
         .await
         .unwrap();
 
-    assert_eq!(early.settled().await.unwrap(), 1.0);
+    assert_eq!(early.await_reply().await.unwrap(), 1.0);
     assert!(!flushed_before_its_deadline);
     assert_eq!(late.unwrap(), 2.0);
 }
@@ -201,11 +201,11 @@ async fn the_deadline_flush_runs_under_the_tag_given_when_its_first_op_is_declar
     let deployment = RedisDeployment::start(topology).await.unwrap();
     let (client, tags) = connect_tagged(&deployment);
     let caller = Arc::new(Mutex::new("the request before it has a span"));
-    let asked = caller.clone();
-    let request = RequestRedis::hosted(
+    let tag_source = caller.clone();
+    let request = RequestRedis::for_host(
         Handle::current(),
         Duration::from_millis(100),
-        Arc::new(move || Some(Arc::new(*asked.lock().unwrap()) as CallTag)),
+        Arc::new(move || Some(Arc::new(*tag_source.lock().unwrap()) as CallTag)),
         PostCallDrain::default(),
     );
     *caller.lock().unwrap() = "post_call_redis_batch";
@@ -216,7 +216,7 @@ async fn the_deadline_flush_runs_under_the_tag_given_when_its_first_op_is_declar
             .add(commands::incr_by_float("a", Amount::Int(1), TTL))
     })
     .await;
-    tokio::time::timeout(Duration::from_secs(5), declared.settled())
+    tokio::time::timeout(Duration::from_secs(5), declared.await_reply())
         .await
         .unwrap()
         .unwrap();
@@ -256,7 +256,7 @@ async fn the_drain_sends_every_post_batch_still_waiting_including_one_declared_a
     let (client, trips) = connect_observed(&deployment);
     let drain = PostCallDrain::default();
     let hosted = || {
-        RequestRedis::hosted(
+        RequestRedis::for_host(
             Handle::current(),
             LONG_DEADLINE,
             Arc::new(|| None),
@@ -287,8 +287,8 @@ async fn the_drain_sends_every_post_batch_still_waiting_including_one_declared_a
         sent_by_the_drain,
         [increments(topology, 1), increments(topology, 1)].concat()
     );
-    assert_eq!(late.settled().await.unwrap(), 3.0);
-    assert_eq!(waiting_total.settled().await.unwrap(), 3.0);
+    assert_eq!(late.await_reply().await.unwrap(), 3.0);
+    assert_eq!(waiting_total.await_reply().await.unwrap(), 3.0);
 }
 
 #[rstest]
@@ -299,7 +299,7 @@ async fn a_drain_that_overlaps_a_flush_waits_for_its_writes_and_follow_ups(
     let deployment = RedisDeployment::start(topology).await.unwrap();
     let client = connect(&deployment);
     let drain = PostCallDrain::default();
-    let request = RequestRedis::hosted(
+    let request = RequestRedis::for_host(
         Handle::current(),
         LONG_DEADLINE,
         Arc::new(|| None),

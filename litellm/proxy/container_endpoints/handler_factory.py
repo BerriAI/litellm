@@ -12,13 +12,13 @@ from types import MappingProxyType
 from typing import Final
 
 from fastapi import APIRouter, Depends, Request, Response
-from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 
 from litellm.llms.custom_httpx.container_handler import EndpointsConfig
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_headers,
     get_custom_llm_provider_from_request_query,
@@ -37,25 +37,6 @@ def _load_endpoints_config() -> EndpointsConfig:
     config_path: Final = Path(__file__).parent.parent.parent / "containers" / "endpoints.json"
     with open(config_path) as f:
         return _ENDPOINTS_CONFIG.validate_python(json.load(f))
-
-
-def get_all_route_types() -> list[str]:
-    """Get all async route types for registration in route_llm_request.py"""
-    config: Final = _load_endpoints_config()
-    return [endpoint["async_name"] for endpoint in config["endpoints"]]
-
-
-def _get_container_provider_config(custom_llm_provider: str):
-    """Get the container provider config for the given provider."""
-    if custom_llm_provider == "openai":
-        from litellm.llms.openai.containers.transformation import OpenAIContainerConfig
-
-        return OpenAIContainerConfig()
-    elif custom_llm_provider in ("azure", "azure_text"):
-        from litellm.llms.azure.containers.transformation import AzureContainerConfig
-
-        return AzureContainerConfig()
-    raise ValueError(f"Container API not supported for provider: {custom_llm_provider}")
 
 
 def _create_handler_for_path_params(
@@ -477,7 +458,7 @@ def register_container_file_endpoints(router: APIRouter) -> None:
             query_param_names=endpoint_config.get("query_params", ()),
         )
 
-        # For binary endpoints, don't use ORJSONResponse
+        # For binary endpoints, don't use MeteorJSONResponse
         if returns_binary:
             # Register both /v1/... and /... paths without JSON response class
             router.api_route(
@@ -499,7 +480,7 @@ def register_container_file_endpoints(router: APIRouter) -> None:
                 f"/v1{path}",
                 methods=[method],
                 dependencies=[Depends(user_api_key_auth)],
-                response_class=ORJSONResponse,
+                response_class=MeteorJSONResponse,
                 tags=["containers"],
             )(handler)
 
@@ -507,6 +488,6 @@ def register_container_file_endpoints(router: APIRouter) -> None:
                 path,
                 methods=[method],
                 dependencies=[Depends(user_api_key_auth)],
-                response_class=ORJSONResponse,
+                response_class=MeteorJSONResponse,
                 tags=["containers"],
             )(handler)

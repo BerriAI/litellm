@@ -13,6 +13,7 @@ import litellm.proxy.common_utils.cache_invalidation_pubsub as pubsub_module
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.management_helpers.access_group_team_sync import USER_IDS_ADVISORY_LOCK_SQL
 from litellm.proxy.management_helpers.team_roster_sync import (
     MembersMissing,
     RosterDelta,
@@ -112,6 +113,19 @@ class _Rows:
         self._ran("find_unique")
         return next((_Record.model_validate(r) for r in self.rows if _matches(r, where)), None)
 
+    async def create(self, data: Mapping[str, object]) -> _Record:
+        self._ran("create")
+        self.rows.append(dict(data))
+        return _Record.model_validate(data)
+
+    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> _Record | None:
+        self._ran("update")
+        row: Final = next((r for r in self.rows if _matches(r, where)), None)
+        if row is None:
+            return None
+        row.update(data)
+        return _Record.model_validate(row)
+
     async def delete_many(self, where: Mapping[str, object]) -> int:
         self._ran("delete_many")
         before = len(self.rows)
@@ -141,6 +155,15 @@ class _UserTable:
     ) -> list[_UserRow]:
         self.ledger.statements.append("usertable.find_many")
         return [u for u in self.rows.values() if _matches(u.model_dump(), where)]
+
+    def deactivate(self, user_id: str) -> list[dict[str, object]]:
+        self.ledger.statements.append("usertable.deactivate")
+        user: Final = self.rows.get(user_id)
+        if user is None:
+            return []
+        metadata: Final = {**(user.model_dump().get("metadata") or {}), "scim_active": False}
+        self.rows[user_id] = user.model_copy(update={"metadata": metadata})
+        return [{"metadata": metadata}]
 
     async def update_many(self, where: Mapping[str, object], data: Mapping[str, Mapping[str, Sequence[str]]]) -> int:
         self.ledger.statements.append("usertable.update_many")
@@ -205,6 +228,11 @@ class _Db:
         self.litellm_verificationtoken = _Rows("verificationtoken", ledger, tokens)
         self.litellm_deletedverificationtoken = _Rows("deletedverificationtoken", ledger)
         self.litellm_budgettable = _Rows("budgettable", ledger, budgets)
+        self.litellm_auditlog = _Rows("auditlog", ledger)
+
+    async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
+        assert """|| '{"scim_active": false}'::jsonb""" in sql
+        return self.litellm_usertable.deactivate(str(args[0]))
 
     @asynccontextmanager
     async def tx(self):
@@ -233,6 +261,8 @@ class _Tx:
         if "SELECT members_with_roles" in sql:
             team: Final = self.litellm_teamtable.rows.get(str(args[0]))
             return [{"members_with_roles": [member.model_dump() for member in team.members_with_roles]}] if team else []
+        if sql == USER_IDS_ADVISORY_LOCK_SQL:
+            return [{"locked": False}]
         if "pg_advisory_xact_lock" in sql:
             assert args == (TEAM,)
             return [{"locked": False}]
@@ -421,8 +451,49 @@ async def test_a_plan_matching_the_roster_only_takes_the_lock_and_leaves_the_cac
 
     assert isinstance(outcome, RosterSync)
     assert (outcome.added, outcome.removed) == (frozenset(), frozenset())
-    assert prisma.ledger.statements == ["query_raw", "teamtable.find_unique"]
+    assert prisma.ledger.statements == ["query_raw", "teamtable.find_unique", "usertable.find_many"]
     assert cache.get_cache(AuthObject.team(TEAM)) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "plan",
+    [RosterTarget(member_ids=frozenset({"alice", "bob"})), RosterDelta(add=frozenset({"bob"}), remove=frozenset())],
+)
+async def test_a_roster_member_the_plan_names_gets_the_team_back_on_their_user_row(plan: RosterPlan):
+    prisma = _FakePrisma(
+        users=[_user("alice", TEAM), _user("bob", "t2")],
+        teams=[_team(_member("alice", role="admin"), _member("bob"))],
+        memberships=[(TEAM, "alice"), (TEAM, "bob")],
+    )
+    cache = _cache_with(AuthObject.user("alice"), AuthObject.user("bob"))
+
+    outcome = await _sync(prisma, plan, cache)
+
+    assert isinstance(outcome, RosterSync)
+    assert (outcome.added, outcome.removed, outcome.restored) == (frozenset(), frozenset(), frozenset({"bob"}))
+    assert (_teams_of(prisma, "alice"), _teams_of(prisma, "bob")) == ([TEAM], ["t2", TEAM])
+    assert _roster(prisma) == [("alice", "admin"), ("bob", "user")]
+    assert (cache.get_cache(AuthObject.user("alice")), cache.get_cache(AuthObject.user("bob"))) == (
+        {"cache_key": AuthObject.user("alice").key},
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_roster_member_the_target_drops_is_removed_without_getting_the_team_back():
+    prisma = _FakePrisma(
+        users=[_user("alice", TEAM), _user("bob"), _user("carol")],
+        teams=[_team(_member("alice"), _member("bob"), _member("carol"))],
+        memberships=[(TEAM, "alice"), (TEAM, "bob"), (TEAM, "carol")],
+    )
+
+    outcome = await _sync(prisma, RosterTarget(member_ids=frozenset({"alice", "carol"})))
+
+    assert isinstance(outcome, RosterSync)
+    assert (outcome.added, outcome.removed, outcome.restored) == (frozenset(), frozenset({"bob"}), frozenset({"carol"}))
+    assert (_teams_of(prisma, "alice"), _teams_of(prisma, "bob"), _teams_of(prisma, "carol")) == ([TEAM], [], [TEAM])
+    assert _roster(prisma) == [("alice", "user"), ("carol", "user")]
 
 
 @pytest.mark.asyncio
@@ -518,6 +589,21 @@ async def test_an_unknown_member_answers_members_missing_and_leaves_the_roster_a
     assert _roster(prisma) == [("alice", "user")]
     assert _memberships(prisma) == [(TEAM, "alice")]
     assert _teams_of(prisma, "alice") == [TEAM]
+    assert _writes(prisma) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_member_answers_members_missing_without_restoring_a_retained_member():
+    prisma = _FakePrisma(
+        users=[_user("alice")],
+        teams=[_team(_member("alice"))],
+        memberships=[(TEAM, "alice")],
+    )
+
+    outcome = await _sync(prisma, RosterTarget(member_ids=frozenset({"alice", "ghost"})))
+
+    assert outcome == MembersMissing(team_id=TEAM, user_ids=("ghost",))
+    assert _teams_of(prisma, "alice") == []
     assert _writes(prisma) == []
 
 

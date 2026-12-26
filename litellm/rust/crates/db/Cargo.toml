@@ -8,9 +8,11 @@ include = ["Cargo.toml", "src/**"]
 
 [dependencies]
 futures-util.workspace = true
+litellm-call-scope.workspace = true
 litellm-circuit-breaker.workspace = true
 litellm-error.workspace = true
 litellm-secret-value.workspace = true
+rustls.workspace = true
 serde.workspace = true
 sqlx.workspace = true
 sqlx-core.workspace = true
@@ -20,5 +22,5 @@ tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 
 [dev-dependencies]
 rstest.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 url.workspace = true

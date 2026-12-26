@@ -5,13 +5,18 @@ Handles cost tracking and logging for Vertex AI Live API WebSocket passthrough e
 Supports different modalities: text, audio, video, and web search.
 """
 
+from base64 import b64decode
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
+from functools import reduce
 from itertools import chain, pairwise
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
+from litellm.cost_calculator import billed_flat_cost
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.vertex_ai.gemini.grounding_requests import GroundingRequests, calculate_grounding_requests
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.base_passthrough_logging_handler import (
@@ -24,10 +29,12 @@ from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     CostBreakdown,
     LlmProviders,
+    ModelInfo,
     ModelResponse,
     PromptTokensDetailsWrapper,
     Usage,
 )
+from litellm.utils import ModelInfoLookupMiss, lookup_model_info_for_registration
 
 _NO_GROUNDING: Final = GroundingRequests(web_search_requests=None, google_maps_grounding_requests=None)
 
@@ -84,6 +91,144 @@ def _session_grounding_requests(websocket_messages: Sequence[object]) -> Groundi
     return GroundingRequests(
         web_search_requests=web_search_requests or None,
         google_maps_grounding_requests=google_maps_grounding_requests or None,
+    )
+
+
+FORWARDED_LIVE_AUDIO_KWARG: Final = "vertex_ai_live_forwarded_audio"
+LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: Final = "vertex_ai_live_transcription_usage_status"
+LIVE_TRANSCRIPTION_UNAVAILABLE_REASON_KEY: Final = "vertex_ai_live_transcription_usage_unavailable_reason"
+LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY: Final = "vertex_ai_live_transcription_forwarded_audio_seconds"
+_PCM16_BYTES_PER_SAMPLE: Final = 2
+_URL_SAFE_TO_STANDARD_BASE64: Final = str.maketrans("-_", "+/")
+
+
+@dataclass(frozen=True, slots=True)
+class MeasuredLiveAudio:
+    seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class UnmeasurableLiveAudio:
+    pass
+
+
+ForwardedLiveAudio: TypeAlias = MeasuredLiveAudio | UnmeasurableLiveAudio
+NO_FORWARDED_LIVE_AUDIO: Final = MeasuredLiveAudio(seconds=0.0)
+_UNMEASURABLE_LIVE_AUDIO: Final = UnmeasurableLiveAudio()
+
+
+def combined_live_audio(total: ForwardedLiveAudio, more: ForwardedLiveAudio) -> ForwardedLiveAudio:
+    match total, more:
+        case MeasuredLiveAudio(seconds=total_seconds), MeasuredLiveAudio(seconds=more_seconds):
+            return MeasuredLiveAudio(seconds=total_seconds + more_seconds)
+        case _:
+            return _UNMEASURABLE_LIVE_AUDIO
+
+
+def _field(message: Mapping[str, object], camel_name: str, snake_name: str) -> object:
+    return message.get(camel_name, message.get(snake_name))
+
+
+def _pcm16_sample_rate(mime_type: str) -> int | None:
+    """Live reads ``audio/pcm;rate=N`` as 16-bit mono PCM at N Hz. Without a declared rate the duration is unknown."""
+    media_type, *parameters = (part.strip().lower() for part in mime_type.split(";"))
+    if media_type != "audio/pcm" or len(parameters) != 1:
+        return None
+    name, _, rate = parameters[0].partition("=")
+    digits: Final = rate.strip()
+    if name.strip() != "rate" or not (digits.isascii() and digits.isdecimal()) or len(digits) > 6:
+        return None
+    return int(digits) or None
+
+
+def _blob_audio(blob: object) -> ForwardedLiveAudio:
+    fields: Final = as_str_mapping(blob)
+    if fields is None:
+        return _UNMEASURABLE_LIVE_AUDIO
+    mime_type: Final = _field(fields, "mimeType", "mime_type")
+    if isinstance(mime_type, str) and not mime_type.strip().lower().startswith("audio/"):
+        return NO_FORWARDED_LIVE_AUDIO
+    sample_rate: Final = _pcm16_sample_rate(mime_type) if isinstance(mime_type, str) else None
+    data: Final = fields.get("data")
+    if sample_rate is None or not isinstance(data, str):
+        return _UNMEASURABLE_LIVE_AUDIO
+    try:
+        byte_count: Final = len(b64decode(data.translate(_URL_SAFE_TO_STANDARD_BASE64), validate=True))
+    except ValueError:
+        return _UNMEASURABLE_LIVE_AUDIO
+    return MeasuredLiveAudio(seconds=(byte_count // _PCM16_BYTES_PER_SAMPLE) / sample_rate)
+
+
+def _mappings(value: object) -> tuple[Mapping[str, object], ...]:
+    return tuple(mapping for item in as_object_list(value) or () if (mapping := as_str_mapping(item)) is not None)
+
+
+def _inline_data(parts: Sequence[Mapping[str, object]]) -> tuple[object, ...]:
+    return tuple(blob for part in parts if (blob := _field(part, "inlineData", "inline_data")) is not None)
+
+
+def _audio_blobs(message: Mapping[str, object]) -> tuple[object, ...]:
+    realtime_input: Final = as_str_mapping(_field(message, "realtimeInput", "realtime_input")) or {}
+    realtime_audio: Final = realtime_input.get("audio")
+    client_content: Final = as_str_mapping(_field(message, "clientContent", "client_content")) or {}
+    turn_parts: Final = tuple(
+        chain.from_iterable(_mappings(turn.get("parts")) for turn in _mappings(client_content.get("turns")))
+    )
+    return (
+        *(() if realtime_audio is None else (realtime_audio,)),
+        *(as_object_list(_field(realtime_input, "mediaChunks", "media_chunks")) or ()),
+        *_inline_data(turn_parts),
+    )
+
+
+def live_audio_of_client_frame(frame: str | bytes) -> ForwardedLiveAudio:
+    """The audio a ``realtimeInput`` or ``clientContent`` client frame carries, read from its declared PCM format
+    and never kept. Metering must never interrupt the relay, so any failure reads as unmeasurable audio"""
+    try:
+        message: Final = loads_json_object(frame)
+        return (
+            NO_FORWARDED_LIVE_AUDIO
+            if message is None
+            else reduce(combined_live_audio, map(_blob_audio, _audio_blobs(message)), NO_FORWARDED_LIVE_AUDIO)
+        )
+    except Exception:  # noqa: BLE001  # an observer of forwarded frames must not close the socket it observes
+        return _UNMEASURABLE_LIVE_AUDIO
+
+
+def _forwarded_audio_seconds(forwarded_audio: object) -> float | str:
+    """The forwarded seconds, or why there are none to price"""
+    match forwarded_audio:
+        case MeasuredLiveAudio(seconds=seconds) if seconds > 0:
+            return seconds
+        case MeasuredLiveAudio():
+            return "no_forwarded_audio"
+        case UnmeasurableLiveAudio():
+            return "unmeasurable_audio"
+        case _:
+            return "audio_not_metered"
+
+
+def _with_spend_logs_metadata(litellm_params: object, fields: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = as_str_mapping(litellm_params) or {}
+    buckets: Final = tuple(
+        bucket for bucket in ("litellm_metadata", "metadata") if isinstance(params.get(bucket), dict)
+    ) or ("metadata",)
+    return {
+        **params,
+        **{bucket: _bucket_with_spend_logs_metadata(params.get(bucket), fields) for bucket in buckets},
+    }
+
+
+def _bucket_with_spend_logs_metadata(bucket: object, fields: Mapping[str, object]) -> Mapping[str, object]:
+    metadata: Final = as_str_mapping(bucket) or {}
+    spend_logs_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
+    return {**metadata, "spend_logs_metadata": {**fields, **spend_logs_metadata}}
+
+
+def _record_transcription_usage(logging_obj: LiteLLMLoggingObj, fields: Mapping[str, object]) -> None:
+    """Stamped where SpendLogs and the standard logging payload read ``spend_logs_metadata`` from"""
+    logging_obj.model_call_details["litellm_params"] = _with_spend_logs_metadata(  # rebind-ok: logging reads it
+        logging_obj.model_call_details.get("litellm_params"), fields
     )
 
 
@@ -360,6 +505,51 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
         )
         return total_cost
 
+    def _record_transcription_without_usage(
+        self,
+        forwarded_audio: object,
+        model_info: ModelInfo,
+        model: str,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> None:
+        """Charge a transcription session the provider reported no usage for by the PCM audio forwarded to it, and
+        record either that duration or why the usage is unavailable. The cost rides on the logging object, as for
+        every pass-through whose body stays the generic response, so the logged result is unchanged"""
+        seconds: Final = _forwarded_audio_seconds(forwarded_audio)
+        cost_per_second: Final = model_info.get("input_cost_per_second")
+        if isinstance(seconds, str) or cost_per_second is None:
+            _record_transcription_usage(
+                logging_obj,
+                {
+                    LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "unavailable",
+                    LIVE_TRANSCRIPTION_UNAVAILABLE_REASON_KEY: seconds
+                    if isinstance(seconds, str)
+                    else "no_per_second_price",
+                },
+            )
+            return
+        logging_obj.model_call_details["response_cost"] = billed_flat_cost(  # rebind-ok: success logging reads it
+            base_cost=seconds * cost_per_second,
+            custom_llm_provider=self.llm_provider_name.value,
+            model=model,
+            litellm_logging_obj=logging_obj,
+        )
+        _record_transcription_usage(
+            logging_obj,
+            {
+                LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "forwarded_audio_duration",
+                LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY: seconds,
+            },
+        )
+
+    def _record_session_without_usage(
+        self, forwarded_audio: object, model: str, logging_obj: LiteLLMLoggingObj
+    ) -> None:
+        model_info: Final = lookup_model_info_for_registration(model, self.llm_provider_name.value)
+        if isinstance(model_info, ModelInfoLookupMiss) or model_info.get("mode") != "audio_transcription":
+            return
+        self._record_transcription_without_usage(forwarded_audio, model_info, model, logging_obj)
+
     def vertex_ai_live_passthrough_handler(
         self,
         websocket_messages: Sequence[object],
@@ -385,13 +575,15 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
         Returns:
             Dictionary containing the result and kwargs for logging
         """
+        forwarded_audio: Final = kwargs.get(FORWARDED_LIVE_AUDIO_KWARG)
+        logged_kwargs: Final = {key: value for key, value in kwargs.items() if key != FORWARDED_LIVE_AUDIO_KWARG}
         try:
             # Extract model from request body or kwargs
-            requested_model: Final = kwargs.get("model")
+            requested_model: Final = logged_kwargs.get("model")
             model: Final = (
                 requested_model if isinstance(requested_model, str) else "gemini-2.0-flash-live-preview-04-09"
             )
-            custom_llm_provider: Final = kwargs.get("custom_llm_provider", "vertex_ai")
+            custom_llm_provider: Final = logged_kwargs.get("custom_llm_provider", "vertex_ai")
             verbose_proxy_logger.debug(
                 "Vertex AI Live API model: %s, custom_llm_provider: %s", model, custom_llm_provider
             )
@@ -400,9 +592,10 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
 
             if usage is None:
                 verbose_proxy_logger.warning("No usage metadata found in Vertex AI Live API WebSocket messages")
+                self._record_session_without_usage(forwarded_audio, model, logging_obj)
                 return {
                     "result": None,
-                    "kwargs": kwargs,
+                    "kwargs": logged_kwargs,
                 }
 
             response_cost: Final = self._session_cost(websocket_messages, model, logging_obj)
@@ -418,9 +611,6 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
             )
             if response_cost is not None:
                 litellm_model_response._hidden_params["response_cost"] = response_cost  # pyright: ignore[reportPrivateUsage]  # the logger reads the cost off the response's hidden params; the constructor's hidden_params kwarg is reset by pydantic
-
-            kwargs["model"] = model
-            kwargs["custom_llm_provider"] = custom_llm_provider
 
             # Safely log the model name: only allow known safe formats, redact otherwise.
             import re
@@ -439,12 +629,12 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
 
             return {
                 "result": litellm_model_response,
-                "kwargs": kwargs,
+                "kwargs": {**logged_kwargs, "model": model, "custom_llm_provider": custom_llm_provider},
             }
 
         except Exception as e:
             verbose_proxy_logger.error("Error in Vertex AI Live API passthrough handler: %s", e)
             return {
                 "result": None,
-                "kwargs": kwargs,
+                "kwargs": logged_kwargs,
             }

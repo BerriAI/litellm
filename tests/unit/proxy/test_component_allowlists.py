@@ -6,36 +6,26 @@ components by trimming the route table inside a wrapped lifespan context:
   gateway.main  -> only paths matched by gateway/routes/allowlist.py
   litellm.runtime.backend.main  -> only paths matched by litellm/runtime/backend/routes/allowlist.py
 
-If either allowlist drops a path that was reachable on the monolithic app,
-clients hitting that path on the corresponding pod get a 404. This test
-guarantees that the union of the two trimmed route sets equals the full set
-of routes on the proxy app — i.e. no endpoint is dropped on the floor.
-
-The union-coverage test reproduces the same predicate that ``gateway/main.py``
-and ``litellm/runtime/backend/main.py`` use, without importing them. The component modules wrap
-the shared ``app.router.lifespan_context``; importing them in the test process
-would chain wrappers and corrupt the snapshot. The gateway Mount tests below
-import the real ``gateway.main._is_gateway_route`` instead, undoing both of the
-module's import-time side effects: the lifespan wrapper is restored right after
-the import, and the DATABASE_* env vars are popped for its duration because
-``gateway.main`` runs ``DatabaseURLSettings.from_env().apply_to_env()`` at
-import (which raises on a non-postgres ``DATABASE_URL`` scheme and can mint an
-RDS IAM token when ``IAM_TOKEN_DB_AUTH`` is set).
+The tests use the real component lifespans. Importing a component wraps the
+shared proxy lifespan and assembles its database configuration, so the imports
+below temporarily clear the database environment and restore the lifespan.
 """
 
 import os
 import sys
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from functools import partial
+from itertools import chain
 from typing import Final, Literal, NoReturn
 
 import pytest
 from fastapi import FastAPI, HTTPException
+from fastapi.routing import APIRoute
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import Mount, Route
+from starlette.routing import BaseRoute, Mount, Route
 from starlette.testclient import TestClient
 from starlette.types import Lifespan
 
@@ -65,8 +55,8 @@ if _REPO_ROOT not in sys.path:
 
 from gateway.routes.allowlist import GATEWAY_MOUNT_PATHS
 from litellm.integrations.lens.proxy import tracing_endpoints
-from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app
-from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features
+from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
+from litellm.proxy._lazy_features import LazyFeature, _lazy_routes, attach_lazy_features
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.proxy_server import app
@@ -196,6 +186,52 @@ def test_composed_lifespan_propagates_lifecycle_failures(
     assert events == (["startup"] if phase == "startup" else ["startup", "serving", "shutdown"])
 
 
+def test_backend_serves_the_signed_in_artifact_list_and_uploads(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.artifacts.endpoints import router
+    from tests.unit.proxy.artifacts.fakes import fake_prisma
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
+    monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma())
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    application: Final = FastAPI()
+    application.include_router(router)
+    application.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="owner")
+    application.router.lifespan_context = partial(_backend_lifespan, lifespan=application.router.lifespan_context)
+
+    with TestClient(application) as client:
+        response: Final = client.get("/artifact/list", params={"scope": "library"})
+        upload: Final = client.post("/public/artifact/upload", params={"upload_id": "0" * 32})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["artifacts"] == []
+    assert upload.status_code == 503 and "Redis" in upload.json()["detail"]
+
+
+def test_public_artifact_upload_answers_404_before_redis_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.artifacts.endpoints import router
+    from tests.unit.proxy.artifacts.fakes import fake_prisma
+
+    redis: Final = Mock(spec_set=["async_register_script"])
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": False})
+    monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma())
+    application: Final = FastAPI()
+    application.include_router(router)
+    application.router.lifespan_context = partial(_backend_lifespan, lifespan=application.router.lifespan_context)
+
+    for cache in (None, redis):
+        monkeypatch.setattr(proxy_server, "redis_usage_cache", cache)
+        with TestClient(application) as client:
+            upload: Final = client.post("/public/artifact/upload", params={"upload_id": "0" * 32})
+        assert upload.status_code == 404, upload.text
+        assert upload.json() == {"detail": "Artifact not found"}
+
+    redis.async_register_script.assert_not_called()
+
+
 @pytest.mark.parametrize("component_lifespan", (_gateway_lifespan, _backend_lifespan), ids=("gateway", "backend"))
 @pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
 def test_otlp_upload_routes_authenticate_and_answer_on_each_component(
@@ -267,18 +303,8 @@ def test_backend_keeps_swagger_mount():
 
 def test_backend_drops_non_allowlisted_mounts():
     """Verify that Mounts NOT in BACKEND_MOUNT_PATHS would be dropped from backend."""
-    all_mounts = {
-        getattr(r, "path")
-        for r in app.router.routes
-        if isinstance(r, Mount) and getattr(r, "path", None) is not None
-    }
-    non_backend_mounts = all_mounts - BACKEND_MOUNT_PATHS
-
-    assert len(non_backend_mounts) > 0, \
-        "Expected at least one non-backend Mount (e.g., /ui, /_next) to verify filtering logic"
-    for mount_path in non_backend_mounts:
-        assert mount_path not in BACKEND_MOUNT_PATHS, \
-            f"Mount {mount_path} should not be in BACKEND_MOUNT_PATHS"
+    for path in ("/ui", "/_next", "/litellm-asset-prefix/_next"):
+        assert not _is_backend_route(Mount(path, app=make_asgi_app())), f"Mount {path} must not be served by the backend"
 
 
 def test_gateway_mount_paths_defined():
@@ -314,13 +340,13 @@ def test_backend_serves_metrics_after_startup_when_enabled(enabled: bool) -> Non
     @asynccontextmanager
     async def lifespan(application: Starlette) -> AsyncGenerator[None, None]:
         if enabled:
-            application.mount("/metrics", make_metrics_asgi_app(registry))
+            mount_metrics_app(application, make_metrics_asgi_app(registry))
         yield
 
     application: Final = FastAPI(lifespan=partial(_backend_lifespan, lifespan=lifespan))
-    with TestClient(application) as client:
+    with TestClient(application, follow_redirects=False) as client:
         response: Final = client.get("/metrics")
-        assert response.status_code == (200 if enabled else 404), response.text
+        assert response.status_code == (200 if enabled else 404), f"{response.status_code} {dict(response.headers)}"
         if enabled:
             assert "litellm_postgres_failed_requests_total 2.0\n" in response.text
 
@@ -409,6 +435,42 @@ def test_gateway_serves_the_eu_jev_decision_route_and_no_other_eu_jev_path(path:
         return None
 
     assert _is_gateway_route(Route(path, endpoint, methods=["POST"])) is served
+
+
+def _http_operations(routes: Sequence[BaseRoute]) -> Iterator[tuple[str, str]]:
+    for route in routes:
+        if isinstance(route, APIRoute):
+            for method in route.methods:
+                yield method, route.path
+
+
+@pytest.mark.asyncio
+async def test_registered_http_routes_survive_split_startup() -> None:
+    on_demand: Final = frozenset(map(id, chain.from_iterable(_lazy_routes(app).values())))
+    routes: Final = tuple(route for route in app.routes if isinstance(route, APIRoute) and id(route) not in on_demand)
+    registered: Final = frozenset(_http_operations(routes))
+    backend: Final = FastAPI(routes=list(routes))
+    gateway: Final = FastAPI(routes=list(routes))
+    async with (
+        _backend_lifespan(backend, lifespan=backend.router.lifespan_context),
+        _gateway_lifespan(gateway, lifespan=gateway.router.lifespan_context),
+    ):
+        unassigned: Final = registered.difference(_http_operations(backend.routes), _http_operations(gateway.routes))
+
+    known_chat_gaps: Final = frozenset((
+        ("GET", "/v1/litellm-chat/a2a-agents"),
+        ("GET", "/v1/litellm-chat/mcp-servers"),
+        ("GET", "/v1/litellm-chat/conversations"),
+        ("POST", "/v1/litellm-chat/conversations"),
+        ("GET", "/v1/litellm-chat/conversations/{chat_id}"),
+        ("PATCH", "/v1/litellm-chat/conversations/{chat_id}"),
+        ("DELETE", "/v1/litellm-chat/conversations/{chat_id}"),
+        ("POST", "/v1/litellm-chat/vercel-ai/chat"),
+    ))
+    assert unassigned == registered & known_chat_gaps, (
+        f"HTTP routes lost during split startup: {sorted(unassigned - known_chat_gaps)}. "
+        f"Remove restored Chat routes from the exceptions: {sorted((registered & known_chat_gaps) - unassigned)}."
+    )
 
 
 def test_every_app_mount_is_assigned_to_a_component():

@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -28,17 +29,17 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import COMBINED_USAGE_BILLING_KWARGS, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.ptu_pricing import AZURE_SPILLOVER_FROM_HEADER, AZURE_SPILLOVER_HEADER
-from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
+from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS, spend_row_litellm_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_json_structure
 from litellm.litellm_core_utils.secret_redaction import (
     _token_redactor,  # pyright: ignore[reportPrivateUsage]  # the row builder shares the process's compiled token redactor
 )
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsPayload
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
-from litellm.rust_bridge import _native
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_drains, spend_logs_ledger_enabled
+from litellm.rust_bridge import _rust
 from litellm.types.proxy.spend_log_rows import LedgerColumns, NativeSpendLogRow
 from litellm.types.utils import LiteLLMBatch, batch_chat_usage
 
@@ -103,6 +104,7 @@ _PAYLOAD_METADATA_KEYS: Final = frozenset(
     {
         "user_api_key_hash",
         "user_api_key_alias",
+        "user_api_key_user_id",
         "user_api_key_end_user_id",
         "is_silent_experiment",
         "applied_guardrails",
@@ -115,6 +117,7 @@ _PAYLOAD_METADATA_KEYS: Final = frozenset(
 _HIDDEN_PARAMS_KEYS: Final = frozenset(
     {
         "litellm_overhead_time_ms",
+        "model_id",
         "upstream_provider",
         "batch_models",
         "batch_successful_requests",
@@ -269,7 +272,7 @@ def _usage(
 
 def _final_usage(kwargs: Mapping[str, object], usage: Mapping[str, object]) -> Mapping[str, object]:
     combined: Final = kwargs.get("combined_usage_object")
-    replaced: Final = not usage or "continued_partial_usage" in kwargs or "failed_attempts_billed_on_success" in kwargs
+    replaced: Final = not usage or not COMBINED_USAGE_BILLING_KWARGS.isdisjoint(kwargs)
     if replaced and isinstance(combined, litellm.Usage):
         return combined.model_dump()
     return usage
@@ -323,6 +326,7 @@ def spend_log_row_input(
         _snapshotless_cost_breakdown,  # pyright: ignore[reportPrivateUsage]  # validated against the CostBreakdown type
         _string_or_empty,  # pyright: ignore[reportPrivateUsage]  # the router lookup key is read the logging payload's way
         get_spend_logs_id,
+        is_no_log_call,
         should_store_prompts_and_responses_in_spend_logs,
     )
 
@@ -345,7 +349,7 @@ def spend_log_row_input(
     payload_metadata: Final = _str_mapping(payload.get("metadata")) if payload is not None else None
     hidden_params: Final = _str_mapping(payload.get("hidden_params")) if payload is not None else None
     dynamic_params: Final = _str_mapping(kwargs.get("standard_callback_dynamic_params"))
-    stores_prompts: Final = should_store_prompts_and_responses_in_spend_logs(metadata)
+    stores_prompts: Final = not is_no_log_call(kwargs) and should_store_prompts_and_responses_in_spend_logs(metadata)
 
     model_group: Final = _string_or_empty(metadata.get("model_group")) or (
         _string_or_empty(payload.get("model_group")) if payload is not None else ""
@@ -385,7 +389,11 @@ def spend_log_row_input(
         "metadata": _metadata(metadata),
         "litellm_params": {
             **_projected(litellm_params, _LITELLM_PARAMS_KEYS),
-            **(_proxy_server_request(litellm_params) if stores_prompts else {}),
+            **(
+                _proxy_server_request(spend_row_litellm_params(litellm_params, call_type, dynamic_params))
+                if stores_prompts
+                else {}
+            ),
             **_request_metadata(litellm_params),
         },
         "kwargs": {
@@ -518,19 +526,16 @@ def uses_spend_logs_ledger() -> bool:
     return spend_logs_ledger_enabled(general_settings_view())
 
 
+def drains_spend_logs_ledger() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+    from litellm.proxy.rust_forward.mode import served_behind_rust_gateway
+
+    return spend_logs_ledger_drains(general_settings_view(), behind_rust_gateway=served_behind_rust_gateway(os.environ))
+
+
 @lru_cache(maxsize=8)
-def _row_builder(config: SpendLogRowConfig) -> _native.RustSpendLogRowBuilder:
-    return _native.RustSpendLogRowBuilder(
-        token_redactor=_token_redactor(),
-        latest_turn_only=config.latest_turn_only,
-        redact_tokens=config.redact_tokens,
-        drop_requester_ip_address=config.drop_requester_ip_address,
-        omit_missing_session_id=config.omit_missing_session_id,
-        max_string_length_prompt_in_db=config.max_string_length_prompt_in_db,
-        disable_end_user_cost_tracking=config.disable_end_user_cost_tracking,
-        request_correlation_in_logs=config.request_correlation_in_logs,
-        turn_off_message_logging=config.turn_off_message_logging,
-    )
+def _row_builder(config: SpendLogRowConfig) -> _rust.RustSpendLogRowBuilder:
+    return _rust.RustSpendLogRowBuilder(token_redactor=_token_redactor(), config=config._asdict())
 
 
 def spendlogs_payload_rust(
@@ -549,7 +554,7 @@ def ledger_columns(payload: SpendLogsPayload, ledger: LedgerRowInput) -> LedgerC
         _savings_or_zero,  # pyright: ignore[reportPrivateUsage]  # savings pricing stays in Python and feeds the Rust row
     )
 
-    return _native.RustSpendLogRowBuilder.ledger_columns(
+    return _rust.RustSpendLogRowBuilder.ledger_columns(
         {key: _iso_text(value) for key, value in payload.items()},
         billable_cost=ledger.billable_cost,
         org_id=None,

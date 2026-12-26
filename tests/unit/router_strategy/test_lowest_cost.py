@@ -1,11 +1,13 @@
 import asyncio, copy, importlib, os, time
 from datetime import datetime
+from typing import Final
 
 import pytest
 
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.router_strategy.lowest_cost import LowestCostLoggingHandler
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
@@ -74,6 +76,70 @@ async def test_log_success_event_keeps_cost_bookkeeping_out_of_the_latency_routi
     assert _recorded_minute_counters(cache) == {"tpm": 12, "rpm": 1}
 
 
+_LOGGED_USAGE_OF_A_FAILED_ATTEMPT_READING_45_FROM_CACHE = {
+    "metadata": {"usage_object": {"prompt_tokens_details": {"cached_tokens": 45}}}
+}
+
+
+def _chat_response_reading_30_of_50_tokens_from_cache() -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        model="gpt-5.5",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        usage=litellm.Usage(
+            prompt_tokens=45,
+            completion_tokens=5,
+            total_tokens=50,
+            prompt_tokens_details={"cached_tokens": 30},
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("deployment_setting", "parallel_call_metadata", "minute_tokens"),
+    [
+        pytest.param({}, {}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, {}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, {}, 20, id="false-leaves-cache-reads-out"),
+        pytest.param(
+            {},
+            {"tpm_counts_cached_tokens": False, "model_info": {"id": "parallel", "tpm_counts_cached_tokens": False}},
+            50,
+            id="unset-counts-cache-reads-when-shared-metadata-names-a-parallel-deployment-that-excludes-them",
+        ),
+    ],
+)
+async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_cost_routing_tpm(
+    deployment_setting: dict[str, bool],
+    parallel_call_metadata: dict[str, object],
+    minute_tokens: int,
+    use_async: bool,
+):
+    cache = DualCache()
+    handler = LowestCostLoggingHandler(router_cache=cache)
+    call_args = {
+        "kwargs": {
+            "standard_logging_object": _LOGGED_USAGE_OF_A_FAILED_ATTEMPT_READING_45_FROM_CACHE,
+            "litellm_params": {
+                **KWARGS["litellm_params"],
+                "metadata": {**KWARGS["litellm_params"]["metadata"], **parallel_call_metadata},
+                "model_info": {**KWARGS["litellm_params"]["model_info"], **deployment_setting},
+            },
+        },
+        "response_obj": _chat_response_reading_30_of_50_tokens_from_cache(),
+        "start_time": datetime(2026, 1, 1, 12, 0, 0),
+        "end_time": datetime(2026, 1, 1, 12, 0, 2),
+    }
+
+    if use_async:
+        await handler.async_log_success_event(**call_args)
+    else:
+        handler.log_success_event(**call_args)
+
+    assert _recorded_minute_counters(cache) == {"tpm": minute_tokens, "rpm": 1}
+
+
 @pytest.mark.asyncio
 async def test_async_get_available_deployments_applies_rpm_limit_from_the_cost_entry():
     cache = DualCache()
@@ -104,6 +170,60 @@ async def test_async_log_success_event_counts_a_response_with_no_completion_toke
     )
 
     assert _recorded_minute_counters(cache) == {"tpm": 12, "rpm": 1}
+
+
+def _chat_response_with_fifteen_tokens() -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        model="gpt-5.5",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_log_success_event_counts_no_tpm_or_rpm_for_a_response_cache_hit(use_async: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    end: Final = datetime(2026, 1, 1, 12, 0, 2)
+
+    for kwargs in (KWARGS, {**KWARGS, "cache_hit": True}, {**KWARGS, "cache_hit": True}):
+        if use_async:
+            await handler.async_log_success_event(kwargs, _chat_response_with_fifteen_tokens(), start, end)
+        else:
+            handler.log_success_event(kwargs, _chat_response_with_fifteen_tokens(), start, end)
+
+    assert _recorded_minute_counters(cache) == {"tpm": 15, "rpm": 1}
+
+
+def test_request_supplied_cache_hit_still_counts_the_provider_call() -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    end: Final = datetime(2026, 1, 1, 12, 0, 2)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.5",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=start,
+        litellm_call_id="request-supplied-cache-hit",
+        function_id="request-supplied-cache-hit",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.5",
+        optional_params={"cache_hit": True},
+        custom_llm_provider="openai",
+        litellm_params=KWARGS["litellm_params"],
+    )
+    response: Final = _chat_response_with_fifteen_tokens()
+    logging_obj.prepare_response_cost(response, end)
+
+    logging_obj._success_handler_helper_fn(result=response, start_time=start, end_time=end)
+    handler.log_success_event(logging_obj.model_call_details, response, start, end)
+
+    assert _recorded_minute_counters(cache) == {"tpm": 15, "rpm": 1}
 
 
 @pytest.fixture()

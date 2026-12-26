@@ -4,6 +4,39 @@ Modern Email Templates for LiteLLM Email Service with professional styling
 
 from typing import Final
 
+USER_INVITATION_MESSAGE: Final = """                <p>LiteLLM allows you to call 100+ LLM providers in the OpenAI API format. Get started by accepting your invitation.</p>"""
+
+USER_INVITATION_INSTRUCTIONS: Final = """            <div class="quickstart">
+                <p>Here's a quickstart guide to get you started:</p>
+            </div>
+            
+            <div class="divider"></div>
+            
+            <a href="https://docs.litellm.ai/docs/proxy/user_keys" class="link-with-arrow">
+                Make your first LLM request →
+                <span class="arrow"></span>
+            </a>
+            
+            <p>Making LLM requests with OpenAI SDK, Langchain, LlamaIndex, and more.</p>
+            
+            <div class="divider"></div>
+            
+            <a href="https://docs.litellm.ai/docs/supported_endpoints" class="link-with-arrow">
+                Supported Endpoints →
+                <span class="arrow"></span>
+            </a>
+            
+            <p>View all supported LLM endpoints on LiteLLM (/chat/completions, /embeddings, /responses etc.)</p>
+            
+            <div class="divider"></div>
+            
+            <a href="https://docs.litellm.ai/docs/pass_through/vertex_ai" class="link-with-arrow">
+                Passthrough Endpoints →
+                <span class="arrow"></span>
+            </a>
+            
+            <p>We support calling VertexAI, Anthropic, and other providers in their native API format.</p>"""
+
 USER_INVITATION_EMAIL_TEMPLATE: Final = """
 <!DOCTYPE html>
 <html lang="en">
@@ -127,43 +160,14 @@ USER_INVITATION_EMAIL_TEMPLATE: Final = """
             </div>
             
             <div class="intro-text">
-                <p>LiteLLM allows you to call 100+ LLM providers in the OpenAI API format. Get started by accepting your invitation.</p>
+{message}
             </div>
 
             <div class="btn-container">
                 <a href="{invitation_link}" class="btn">Accept Invitation</a>
             </div>
             
-            <div class="quickstart">
-                <p>Here's a quickstart guide to get you started:</p>
-            </div>
-            
-            <div class="divider"></div>
-            
-            <a href="https://docs.litellm.ai/docs/proxy/user_keys" class="link-with-arrow">
-                Make your first LLM request →
-                <span class="arrow"></span>
-            </a>
-            
-            <p>Making LLM requests with OpenAI SDK, Langchain, LlamaIndex, and more.</p>
-            
-            <div class="divider"></div>
-            
-            <a href="https://docs.litellm.ai/docs/supported_endpoints" class="link-with-arrow">
-                Supported Endpoints →
-                <span class="arrow"></span>
-            </a>
-            
-            <p>View all supported LLM endpoints on LiteLLM (/chat/completions, /embeddings, /responses etc.)</p>
-            
-            <div class="divider"></div>
-            
-            <a href="https://docs.litellm.ai/docs/pass_through/vertex_ai" class="link-with-arrow">
-                Passthrough Endpoints →
-                <span class="arrow"></span>
-            </a>
-            
-            <p>We support calling VertexAI, Anthropic, and other providers in their native API format.</p>
+{instructions}
             
             <div class="divider"></div>
             
