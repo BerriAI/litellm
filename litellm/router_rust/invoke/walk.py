@@ -161,6 +161,7 @@ class WalkMetadata:
 
     __slots__ = (
         "_attempted",
+        "_attempted_fallbacks",
         "_crumbs",
         "_failed_hops",
         "_field",
@@ -188,6 +189,8 @@ class WalkMetadata:
         self._params_base_model: Final = params_base_model
         self._scopes: Final[dict[int, _Scope]] = {0: _Scope(root, {})}  # mutable-ok: filled as the walk hops
         self._attempted: AttemptedFallbackTargets | None = None
+        initial_fallbacks: Final = root.get("attempted_fallbacks")
+        self._attempted_fallbacks: int = initial_fallbacks if type(initial_fallbacks) is int else 0
         self._crumbs: Final[dict[int, _Crumb]] = {}  # mutable-ok: filled as attempts fail
         self._failed_hops: tuple[Mapping[str, object], ...] = ()
         # A call whose retry and fallback wrappers stamp the request itself; a stream's recovery
@@ -264,6 +267,11 @@ class WalkMetadata:
             self._attempted = AttemptedFallbackTargets()
         return self._attempted
 
+    @property
+    def attempted_fallbacks(self) -> int:
+        """Total fallback hops attempted in this walk (including any carried from a re-entrant hop)."""
+        return self._attempted_fallbacks
+
     def hop(self, event: Mapping[str, object]) -> None:
         """A ``fallback`` event: the new level copies its parent's metadata and kwargs."""
         parent: Final = self._scope(event.get("parent"))
@@ -278,7 +286,8 @@ class WalkMetadata:
         metadata["original_model_group"] = original
         # A dict target's non-string `model` is what `kwargs["model"]` holds on the hop.
         metadata["model_group"] = event["unroutable"] if "unroutable" in event else event.get("to")
-        metadata["attempted_fallbacks"] = event.get("depth")
+        self._attempted_fallbacks += 1
+        metadata["attempted_fallbacks"] = self._attempted_fallbacks
         kwargs: Final = {
             **parent.kwargs,
             "fallback_depth": event.get("depth"),

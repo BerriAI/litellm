@@ -6441,7 +6441,10 @@ class _Driver:
                 max_retries=max_retries if isinstance(max_retries, int) and retries > 0 else None,
             )
         fallbacks: Final = step.get("attempted_fallbacks")
-        attempted: Final = fallbacks if isinstance(fallbacks, int) else 0
+        step_fallbacks: Final = fallbacks if isinstance(fallbacks, int) else 0
+        attempted: Final = (
+            max(step_fallbacks, self._walk.attempted_fallbacks) if self._plan.stamps_walk else step_fallbacks
+        )
         return add_fallback_headers_to_response(
             response=self.outcomes.add_headers(response, attempted), attempted_fallbacks=attempted
         )
