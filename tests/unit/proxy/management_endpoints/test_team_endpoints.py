@@ -21234,3 +21234,100 @@ async def test_org_throughput_check_counts_the_updated_team_once(
 
     with nullcontext() if should_allow else pytest.raises(HTTPException, match="greater than organization TPM limit"):
         await _check_org_team_limits(org_table=org_table, data=request_data, prisma_client=prisma_client)
+
+
+def _two_teams_sharing_a_model_name() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{owner}", "team_id": owner, "access_groups": [group]},
+            }
+            for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ]
+    )
+
+
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True)])
+def test_moving_a_team_into_an_org_reads_only_that_teams_deployments(team_id: str, allowed: bool) -> None:
+    router: Final = _two_teams_sharing_a_model_name()
+    team: Final = LiteLLM_TeamTable(team_id=team_id, models=["dup-name"])
+    organization: Final = LiteLLM_OrganizationTableWithMembers(
+        organization_id="org-my-tag",
+        budget_id="org-budget",
+        models=["my-tag"],
+        created_by="admin",
+        updated_by="admin",
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+
+    def move() -> bool:
+        return validate_team_org_change(team=team, organization=organization, llm_router=router, is_proxy_admin=True)
+
+    if allowed:
+        assert move() is True
+        return
+    with pytest.raises(ProxyException) as denied:
+        move()
+    assert denied.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", [NewTeamRequest, UpdateTeamRequest])
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True), ("team-new", False)])
+async def test_org_team_model_limit_reads_only_that_teams_deployments(
+    request_type: type[NewTeamRequest] | type[UpdateTeamRequest], team_id: str, allowed: bool
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-my-tag", budget_id="org-budget", models=["my-tag"], created_by="admin", updated_by="admin"
+    )
+    check: Final = _check_org_team_limits(
+        org_table=org_table,
+        data=request_type(team_id=team_id, organization_id=org_table.organization_id, models=["dup-name"]),
+        prisma_client=MagicMock(),
+        llm_router=_two_teams_sharing_a_model_name(),
+    )
+    if allowed:
+        await check
+        return
+    with pytest.raises(HTTPException) as denied:
+        await check
+    assert denied.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_all_team_models_on_an_org_list_still_admits_no_team_model() -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "shared-global", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"}}]
+    )
+    organization: Final = LiteLLM_OrganizationTableWithMembers(
+        organization_id="org-sentinel",
+        budget_id="org-budget",
+        models=["all-team-models"],
+        created_by="admin",
+        updated_by="admin",
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+    with pytest.raises(ProxyException) as move_denied:
+        validate_team_org_change(
+            team=LiteLLM_TeamTable(team_id="team-y", models=["shared-global"]),
+            organization=organization,
+            llm_router=router,
+            is_proxy_admin=True,
+        )
+    assert move_denied.value.code == "403"
+    with pytest.raises(HTTPException) as create_denied:
+        await _check_org_team_limits(
+            org_table=organization,
+            data=NewTeamRequest(team_id="team-y", organization_id="org-sentinel", models=["shared-global"]),
+            prisma_client=MagicMock(),
+            llm_router=router,
+        )
+    assert create_denied.value.status_code == 400

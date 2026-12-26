@@ -5192,6 +5192,8 @@ def check_model_access_helper(
     models: list[str],
     team_model_aliases: dict[str, str] | None = None,
     team_id: str | None = None,
+    *,
+    expand_all_team_models: bool = True,
 ) -> bool:
     ## check if model in allowed model names
     from collections import defaultdict
@@ -5204,7 +5206,7 @@ def check_model_access_helper(
     models = _resolve_all_team_model_sentinel_for_auth_check(
         models=models,
         llm_router=llm_router,
-        team_id=team_id,
+        team_id=team_id if expand_all_team_models else None,
     )
 
     if len(access_groups) > 0 and llm_router is not None:  # check if token contains any model access groups
@@ -5366,6 +5368,8 @@ def _can_object_call_model(
         )
     )
 
+    models_scoped_under_team: Final = object_type not in ("customer", "org", "user")
+
     ## check model access for alias + underlying model - allow if either is in allowed models
     for m in potential_models:
         if check_model_access_helper(
@@ -5374,10 +5378,17 @@ def _can_object_call_model(
             models=models,
             team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
+            expand_all_team_models=models_scoped_under_team,
         ):
             return True
     if any(
-        check_model_access_helper(model=name, llm_router=llm_router, models=models, team_id=team_id)
+        check_model_access_helper(
+            model=name,
+            llm_router=llm_router,
+            models=models,
+            team_id=team_id,
+            expand_all_team_models=models_scoped_under_team,
+        )
         for name in owning_team_names
     ):
         return True
@@ -5584,6 +5595,7 @@ async def _check_agent_caller_model_access(
         llm_router=llm_router,
         user_object=caller_user,
         key_model_aliases=caller_key_model_aliases,
+        team_id=valid_token.team_id,
     )
 
 
@@ -5964,7 +5976,7 @@ async def _can_key_call_resolved_model(
 
     check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     if valid_token.customer_hierarchy is not None:
-        check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router)
+        check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router, valid_token.team_id)
     if not _key_inherits_team_models(valid_token):
         await can_key_call_model(
             model=model,
@@ -6085,16 +6097,15 @@ def can_org_access_model(
     org_object: LiteLLM_OrganizationTable | None,
     llm_router: Router | None,
     team_model_aliases: dict[str, str] | None = None,
+    team_id: str | None = None,
 ) -> Literal[True]:
-    """
-    Returns True if the team can access a specific model.
-
-    """
+    """Returns True if the org allows the model as served by `team_id`, the team acting under the org."""
     return can_object_call_model(
         model=model,
         llm_router=llm_router,
         models=org_object.models if org_object else [],
         team_model_aliases=team_model_aliases,
+        team_id=team_id,
         object_type="org",
     )
 
@@ -6285,6 +6296,7 @@ def _can_customer_scope_call_model(
             model=team_target,
             llm_router=llm_router,
             models=list(models),
+            team_id=team_id,
             key_model_aliases=key_model_aliases,
             object_type="customer",
         )
@@ -6348,6 +6360,7 @@ async def can_user_call_model(
     llm_router: Router | None,
     user_object: LiteLLM_UserTable | None,
     key_model_aliases: Mapping[str, str] | None = None,
+    team_id: str | None = None,
 ) -> Literal[True]:
     from litellm.proxy.auth.resolvers.grants import (
         RestrictedModelGrant,
@@ -6388,6 +6401,7 @@ async def can_user_call_model(
                 model=model,
                 llm_router=llm_router,
                 models=list(models),
+                team_id=team_id,
                 key_model_aliases=key_model_aliases,
                 object_type="user",
             )

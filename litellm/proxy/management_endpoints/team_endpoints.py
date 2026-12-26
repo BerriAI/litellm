@@ -1426,6 +1426,8 @@ async def _check_org_team_limits(
                             model=m,
                             llm_router=llm_router,
                             models=org_table.models,
+                            team_id=data.team_id,
+                            expand_all_team_models=False,
                         )
                     except re.error:
                         is_allowed = False
@@ -2689,6 +2691,7 @@ def validate_team_org_change(
                     model=model,
                     org_object=organization,
                     llm_router=llm_router,
+                    team_id=team.team_id,
                 )
 
     # Check if the team's budget is less than the org's max_budget
