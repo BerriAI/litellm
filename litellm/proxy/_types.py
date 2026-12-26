@@ -880,6 +880,7 @@ class LiteLLMRoutes(enum.Enum):
             "/public/artifact/upload",
             "/public/litellm_model_cost_map",
             "/moyai/connect/exchange",
+            "/version",
         )
     )
 
