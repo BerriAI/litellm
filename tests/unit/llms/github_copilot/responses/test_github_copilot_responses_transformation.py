@@ -457,6 +457,18 @@ class TestGithubCopilotResponsesAPIRouting:
         )
         assert config is None
 
+    @pytest.mark.parametrize("model", ["github_copilot/grok-4.7", "github_copilot/grok-latest"])
+    def test_grok_4_7_dispatches_to_native_responses(self, model: str):
+        config = ProviderConfigManager.get_provider_responses_api_config(
+            model=model,
+            provider=LlmProviders.GITHUB_COPILOT,
+        )
+        assert isinstance(config, GithubCopilotResponsesAPIConfig), (
+            f"{model} must use Copilot's /responses endpoint. A user reported Copilot rejecting it on "
+            "/chat/completions with unsupported_api_for_model on 2026-12-22 "
+            "(https://github.com/BerriAI/litellm/issues/60581)"
+        )
+
     def test_returns_config_when_model_is_none(self):
         """Follow-up GET/DELETE operations pass model=None and keep the native
         config path (no per-model lookup is possible)."""
