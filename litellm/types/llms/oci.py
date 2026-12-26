@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Literal
 
-from pydantic import SerializeAsAny
+from pydantic import ConfigDict, SerializeAsAny
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -86,6 +86,12 @@ class OCIMessage(LiteLLMBaseModel):
 # --- Request Payload Models ---
 
 
+class OCIStreamOptions(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    isIncludeUsage: bool
+
+
 class OCIChatRequestPayload(LiteLLMBaseModel):
     """Internal 'chatRequest' payload for the OCI API."""
 
@@ -111,6 +117,7 @@ class OCIChatRequestPayload(LiteLLMBaseModel):
     toolChoice: str | dict[str, object] | None = None
     logitBias: dict[str, object] | None = None
     logProbs: int | None = None
+    streamOptions: OCIStreamOptions | None = None
 
 
 class OCIServingMode(LiteLLMBaseModel):
@@ -203,6 +210,7 @@ class OCIStreamChunk(LiteLLMBaseModel):
     message: OCIStreamDelta | None = None
     pad: str | None = None
     index: int | None = None
+    usage: OCIResponseUsage | None = None
 
 
 # --- Cohere-Specific Models ---

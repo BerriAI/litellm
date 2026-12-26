@@ -26,6 +26,7 @@ from litellm.types.llms.oci import (
     OCIImageContentPart,
     OCIImageUrl,
     OCIMessage,
+    OCIResponseUsage,
     OCIRoles,
     OCIStreamChunk,
     OCITextContentPart,
@@ -308,6 +309,27 @@ def adapt_tools_to_openai_standard(
 # ---------------------------------------------------------------------------
 
 
+def usage_from_oci_usage(oci_usage: OCIResponseUsage) -> Usage:
+    reasoning_tokens: Final = (
+        oci_usage.completionTokensDetails.reasoningTokens if oci_usage.completionTokensDetails else None
+    )
+    cached_tokens: Final = oci_usage.promptTokensDetails.cachedTokens if oci_usage.promptTokensDetails else None
+    visible_tokens: Final = oci_usage.completionTokens or 0
+    reasoning_outside_completion: Final = (
+        reasoning_tokens is not None
+        and oci_usage.totalTokens == oci_usage.promptTokens + visible_tokens + reasoning_tokens
+    )
+    return Usage(
+        prompt_tokens=oci_usage.promptTokens,
+        completion_tokens=visible_tokens + (reasoning_tokens or 0) if reasoning_outside_completion else visible_tokens,
+        total_tokens=oci_usage.totalTokens,
+        reasoning_tokens=reasoning_tokens,
+        prompt_tokens_details=(
+            PromptTokensDetailsWrapper(cached_tokens=cached_tokens) if cached_tokens is not None else None
+        ),
+    )
+
+
 def handle_generic_response(
     json_data: dict,
     model: str,
@@ -353,25 +375,7 @@ def handle_generic_response(
 
     model_response.choices[0].finish_reason = normalize_oci_finish_reason(response_choice.finishReason)
 
-    oci_usage: Final = completion_response.chatResponse.usage
-    reasoning_tokens: int | None = None
-    if oci_usage.completionTokensDetails and oci_usage.completionTokensDetails.reasoningTokens is not None:
-        reasoning_tokens = oci_usage.completionTokensDetails.reasoningTokens
-    cached_tokens: Final = oci_usage.promptTokensDetails.cachedTokens if oci_usage.promptTokensDetails else None
-    visible_tokens: Final = oci_usage.completionTokens or 0
-    reasoning_outside_completion: Final = (
-        reasoning_tokens is not None
-        and oci_usage.totalTokens == oci_usage.promptTokens + visible_tokens + reasoning_tokens
-    )
-    model_response.usage = Usage(
-        prompt_tokens=oci_usage.promptTokens,
-        completion_tokens=visible_tokens + (reasoning_tokens or 0) if reasoning_outside_completion else visible_tokens,
-        total_tokens=oci_usage.totalTokens,
-        reasoning_tokens=reasoning_tokens,
-        prompt_tokens_details=(
-            PromptTokensDetailsWrapper(cached_tokens=cached_tokens) if cached_tokens is not None else None
-        ),
-    )
+    model_response.usage = usage_from_oci_usage(completion_response.chatResponse.usage)
 
     return model_response
 
@@ -386,7 +390,7 @@ def handle_generic_stream_chunk(dict_chunk: Mapping) -> ModelResponseStream:
             tool_call.setdefault("name", "")
 
     try:
-        typed_chunk: Final = OCIStreamChunk(**dict_chunk)
+        typed_chunk: Final = OCIStreamChunk.model_validate(dict_chunk)
     except (TypeError, ValidationError) as e:
         raise OCIError(
             status_code=500,
@@ -438,19 +442,20 @@ def handle_generic_stream_chunk(dict_chunk: Mapping) -> ModelResponseStream:
         ]
 
     finish_reason: Final[str | None] = normalize_oci_finish_reason(typed_chunk.finishReason)
+    choices: Final = [
+        StreamingChoices(
+            index=typed_chunk.index,
+            delta=Delta(
+                content=text,
+                tool_calls=tool_calls,
+                provider_specific_fields=None,
+                thinking_blocks=None,
+                reasoning_content=None,
+            ),
+            finish_reason=finish_reason,
+        )
+    ]
 
-    return ModelResponseStream(
-        choices=[
-            StreamingChoices(
-                index=typed_chunk.index,
-                delta=Delta(
-                    content=text,
-                    tool_calls=tool_calls,
-                    provider_specific_fields=None,
-                    thinking_blocks=None,
-                    reasoning_content=None,
-                ),
-                finish_reason=finish_reason,
-            )
-        ]
-    )
+    if typed_chunk.usage is None:
+        return ModelResponseStream(choices=choices)
+    return ModelResponseStream(choices=choices, usage=usage_from_oci_usage(typed_chunk.usage))

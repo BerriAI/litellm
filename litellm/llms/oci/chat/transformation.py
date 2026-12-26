@@ -21,7 +21,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_OCI_CHAT_MAX_TOKENS
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.core_helpers import chunk_usage, decoded_json_object
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     merge_consecutive_system_messages,
@@ -75,6 +75,7 @@ from litellm.types.llms.oci import (
     OCIChatRequestPayload,
     OCICompletionPayload,
     OCIServingMode,
+    OCIStreamOptions,
     OCIVendors,
 )
 from litellm.types.llms.openai import AllMessageValues
@@ -82,6 +83,7 @@ from litellm.types.utils import (
     LlmProviders,
     ModelResponse,
     ModelResponseStream,
+    Usage,
 )
 from litellm.utils import supports_reasoning
 
@@ -793,13 +795,20 @@ class OCIChatConfig(BaseConfig):
                 if model.lower().removeprefix("oci/").startswith("google.gemini")
                 else generic_messages
             )
+            generic_request: Final = OCIChatRequestPayload.model_validate(
+                {
+                    "apiFormat": vendor.value,
+                    "messages": adapt_messages_to_generic_oci_standard(normalized_messages),
+                    **self._get_optional_params(vendor, optional_params, model),
+                }
+            )
             data = OCICompletionPayload(
                 compartmentId=oci_compartment_id,
                 servingMode=serving_mode,
-                chatRequest=OCIChatRequestPayload(
-                    apiFormat=vendor.value,
-                    messages=adapt_messages_to_generic_oci_standard(normalized_messages),
-                    **self._get_optional_params(vendor, optional_params, model),
+                chatRequest=(
+                    generic_request.model_copy(update={"streamOptions": OCIStreamOptions(isIncludeUsage=True)})
+                    if generic_request.isStream
+                    else generic_request
                 ),
             )
 
@@ -972,7 +981,10 @@ class OCIStreamWrapper(CustomStreamWrapper):
             if choice.finish_reason is not None:
                 self.received_finish_reason = choice.finish_reason
                 self.sent_last_chunk = True
-        return self.model_response_creator(chunk={"choices": parsed.choices})
+        usage: Final = chunk_usage(parsed)
+        return self.model_response_creator(
+            chunk={"choices": parsed.choices, **({"usage": usage} if isinstance(usage, Usage) else {})}
+        )
 
     def chunk_creator(self, chunk: object) -> ModelResponseStream | None:
         if not isinstance(chunk, str):

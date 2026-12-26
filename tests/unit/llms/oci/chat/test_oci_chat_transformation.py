@@ -2,6 +2,7 @@ import datetime
 import copy
 import logging
 import re
+from collections.abc import Sequence
 from typing import Final
 import httpx
 import pytest
@@ -13,6 +14,8 @@ import litellm
 
 from litellm import ModelResponse
 from litellm.constants import DEFAULT_OCI_CHAT_MAX_TOKENS
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.oci.chat.generic import handle_generic_response
 from litellm.llms.oci.chat.transformation import (
     OCIChatConfig,
@@ -2424,3 +2427,161 @@ def test_other_oci_models_preserve_system_message_positions(model: str) -> None:
         {"role": "USER", "content": [{"type": "TEXT", "text": "Hello."}]},
         {"role": "SYSTEM", "content": [{"type": "TEXT", "text": "Conversation summary."}]},
     ]
+
+
+# The last events of real streams OCI us-chicago-1 sent on 2026-12-26 for requests that set streamOptions.isIncludeUsage
+_GROK_STREAM_TAIL: Final = (
+    '{"index":0,"message":{"role":"ASSISTANT","content":[{"type":"TEXT","text":"ok"}]},"pad":"aaaaaaaaaa",'
+    '"serviceTier":"DEFAULT"}',
+    '{"finishReason":"stop","pad":"aaaaa","serviceTier":"DEFAULT"}',
+    '{"usage":{"completionTokens":1,"promptTokens":194,"totalTokens":308,"completionTokensDetails":'
+    '{"acceptedPredictionTokens":0,"reasoningTokens":113},"promptTokensDetails":{"cachedTokens":128}},'
+    '"pad":"aaaaaaaaa","serviceTier":"DEFAULT"}',
+)
+_GEMINI_STREAM_TAIL: Final = (
+    '{"index":0,"message":{"role":"ASSISTANT"},"pad":"aa"}',
+    '{"finishReason":"max_tokens","pad":"aaa"}',
+    '{"usage":{"completionTokens":1,"promptTokens":2,"totalTokens":30,"completionTokensDetails":'
+    '{"reasoningTokens":27}},"pad":"aaaaaaaa","serviceTier":"DEFAULT"}',
+)
+_LLAMA_STREAM_TAIL: Final = (
+    '{"message":{"role":"ASSISTANT"},"finishReason":"stop","pad":"aaaaaaa"}',
+    '{"usage":{"completionTokens":2,"promptTokens":37,"totalTokens":39},"pad":"aaaaaaa"}',
+    "[DONE]",
+)
+_UNSTREAMED_GENERIC_ANSWER: Final = {
+    "modelId": "xai.grok-4.3",
+    "modelVersion": "1.0",
+    "chatResponse": {
+        "apiFormat": "GENERIC",
+        "timeCreated": "2026-12-26T00:00:00Z",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "ASSISTANT", "content": [{"type": "TEXT", "text": "ok"}]},
+                "finishReason": "stop",
+            }
+        ],
+        "usage": {"promptTokens": 9, "completionTokens": 1, "totalTokens": 10},
+    },
+}
+
+
+class _AcceptingOCISigner:
+    def do_request_sign(self, request: object, enforce_content_headers: bool = True) -> None:
+        return None
+
+
+def _answer_from_fake_oci(events: Sequence[str], sent_chat_requests: list[dict]):
+    def answer(request: httpx.Request) -> httpx.Response:
+        chat_request: Final = json.loads(request.content)["chatRequest"]
+        sent_chat_requests.append(chat_request)
+        if chat_request.get("isStream") is not True:
+            return httpx.Response(200, json=_UNSTREAMED_GENERIC_ANSWER)
+        return httpx.Response(200, text="".join(f"data: {event}\n\n" for event in events))
+
+    return answer
+
+
+def _oci_call(model: str, events: Sequence[str], sent_chat_requests: list[dict], **params: object):
+    return litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Reply with ok."}],
+        oci_signer=_AcceptingOCISigner(),
+        oci_compartment_id=TEST_COMPARTMENT_ID,
+        oci_region="us-chicago-1",
+        client=HTTPHandler(
+            client=httpx.Client(transport=httpx.MockTransport(_answer_from_fake_oci(events, sent_chat_requests)))
+        ),
+        **params,
+    )
+
+
+def _caller_stream_options(include_usage: bool | None) -> dict[str, object]:
+    return {} if include_usage is None else {"stream_options": {"include_usage": include_usage}, "drop_params": True}
+
+
+def _oci_cost(model: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> float:
+    row: Final = litellm.model_cost[model]
+    return (
+        (prompt_tokens - cached_tokens) * row["input_cost_per_token"]
+        + cached_tokens * row.get("cache_read_input_token_cost", 0.0)
+        + completion_tokens * row["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("include_usage", [None, False, True])
+def test_only_a_streamed_generic_request_asks_oci_for_its_usage(include_usage):
+    sent: Final[list[dict]] = []
+    _oci_call("oci/xai.grok-4.3", _GROK_STREAM_TAIL, sent, stream=True, **_caller_stream_options(include_usage))
+    _oci_call("oci/xai.grok-4.3", (), sent)
+    _oci_call(
+        "oci/cohere.command-latest",
+        (_COHERE_TERMINAL_EVENT.removeprefix("data: "),),
+        sent,
+        stream=True,
+        **_caller_stream_options(include_usage),
+    )
+
+    streamed_generic, unstreamed_generic, streamed_cohere = sent
+    assert streamed_generic["streamOptions"] == {"isIncludeUsage": True}
+    assert "streamOptions" not in unstreamed_generic
+    assert "streamOptions" not in streamed_cohere
+    assert "stream_options" not in streamed_generic
+
+
+@pytest.mark.parametrize("include_usage", [None, True])
+@pytest.mark.parametrize(
+    ("model", "events", "prompt_tokens", "completion_tokens", "cached_tokens"),
+    [
+        ("oci/xai.grok-4.3", _GROK_STREAM_TAIL, 194, 114, 128),
+        ("oci/google.gemini-2.5-flash", _GEMINI_STREAM_TAIL, 2, 28, 0),
+        ("oci/meta.llama-3.3-70b-instruct", _LLAMA_STREAM_TAIL, 37, 2, 0),
+    ],
+)
+def test_a_streamed_generic_call_is_billed_from_the_usage_oci_streams(
+    local_model_cost_map, include_usage, model, events, prompt_tokens, completion_tokens, cached_tokens
+):
+    stream: Final[CustomStreamWrapper] = _oci_call(
+        model, events, [], stream=True, **_caller_stream_options(include_usage)
+    )
+    chunks: Final = list(stream)
+
+    assert [
+        (chunk.usage.prompt_tokens, chunk.usage.completion_tokens)
+        for chunk in chunks
+        if getattr(chunk, "usage", None) is not None
+    ] == ([(prompt_tokens, completion_tokens)] if include_usage else [])
+    assert stream.hidden_params["response_cost"] == pytest.approx(
+        _oci_cost(model, prompt_tokens, completion_tokens, cached_tokens)
+    )
+
+
+async def test_a_streamed_grok_call_reports_the_reasoning_and_cached_tokens_oci_bills(local_model_cost_map):
+    model: Final = "oci/xai.grok-4.3"
+    stream: Final[CustomStreamWrapper] = await litellm.acompletion(
+        model=model,
+        messages=[{"role": "user", "content": "Reply with ok."}],
+        stream=True,
+        stream_options={"include_usage": True},
+        drop_params=True,
+        oci_signer=_AcceptingOCISigner(),
+        oci_compartment_id=TEST_COMPARTMENT_ID,
+        oci_region="us-chicago-1",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(_answer_from_fake_oci(_GROK_STREAM_TAIL, []))),
+    )
+    chunks: Final = [chunk async for chunk in stream]
+    usage: Final = chunks[-1].usage
+    expected_cost: Final = _oci_cost(model, prompt_tokens=194, completion_tokens=114, cached_tokens=128)
+
+    assert chunks[-1].choices == []
+    assert (
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.completion_tokens_details.reasoning_tokens,
+        usage.prompt_tokens_details.cached_tokens,
+    ) == (194, 114, 113, 128)
+    assert stream.hidden_params["response_cost"] == pytest.approx(expected_cost)
+    assert litellm.completion_cost(
+        completion_response=litellm.stream_chunk_builder(chunks), model=model
+    ) == pytest.approx(expected_cost)
