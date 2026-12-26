@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -22,6 +23,8 @@ from pytest_socket import enable_socket, socket_allow_hosts
 
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
+
+    from prometheus_client.samples import Sample
 
     from litellm.caching.redis_cache import RedisCache
 
@@ -743,6 +746,60 @@ def fake_provider_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 async def drained_logging_worker() -> None:
     await asyncio.wait_for(GLOBAL_LOGGING_WORKER.clear_queue(), timeout=10)
+
+
+@pytest.fixture
+def isolated_prometheus_registry() -> Iterator[None]:
+    from prometheus_client import REGISTRY
+
+    registered: Final = tuple(REGISTRY._collector_to_names)
+    for collector in registered:
+        REGISTRY.unregister(collector)
+    yield
+    for collector in tuple(REGISTRY._collector_to_names):
+        REGISTRY.unregister(collector)
+    for collector in registered:
+        REGISTRY.register(collector)
+
+
+@pytest.fixture
+def proxy_server_imported() -> None:
+    """
+    Imports ``litellm.proxy.proxy_server`` before the test. PrometheusLogger's first success in a process imports it
+    inside the logged callback, which can then run past the logging worker's per-callback time limit and be
+    cancelled before it writes the deployment metrics.
+    """
+    import litellm.proxy.proxy_server  # noqa: F401  # imported for its import cost only
+
+
+@pytest.fixture
+def deployment_state_samples() -> Callable[[str], list["Sample"]]:
+    from prometheus_client import REGISTRY
+
+    def read(model_id: str) -> list["Sample"]:
+        families: Final = (family for family in REGISTRY.collect() if family.name == "litellm_deployment_state")
+        samples: Final = chain.from_iterable(family.samples for family in families)
+        return [sample for sample in samples if sample.labels["model_id"] == model_id]
+
+    return read
+
+
+@pytest.fixture
+def deployment_state_values(deployment_state_samples: Callable[[str], list["Sample"]]) -> Callable[[str], list[float]]:
+    def read(model_id: str) -> list[float]:
+        return sorted(sample.value for sample in deployment_state_samples(model_id))
+
+    return read
+
+
+@pytest.fixture
+def deployment_states_by_name(
+    deployment_state_samples: Callable[[str], list["Sample"]],
+) -> Callable[[str], dict[str, float]]:
+    def read(model_id: str) -> dict[str, float]:
+        return {sample.labels["litellm_model_name"]: sample.value for sample in deployment_state_samples(model_id)}
+
+    return read
 
 
 def pytest_sessionfinish() -> None:
