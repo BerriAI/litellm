@@ -8,6 +8,7 @@ modes (type="enabled" or type="adaptive").
 """
 
 import os
+from typing import Final
 
 import pytest
 from unittest.mock import MagicMock, patch
@@ -85,6 +86,11 @@ class TestReasoningAutoSummaryMessages:
             params = _call_handler_and_capture_optional_params(thinking={"type": "disabled"})
         thinking = params.get("thinking", {})
         assert "display" not in thinking
+
+    def test_between_tools_thinking_no_display(self):
+        with patch.object(litellm, "reasoning_auto_summary", True):
+            params: Final = _call_handler_and_capture_optional_params(thinking={"type": "between_tools"})
+        assert params.get("thinking") == {"type": "between_tools"}
 
     def test_no_injection_when_flag_false(self):
         """reasoning_auto_summary=False + active thinking -> display NOT set."""

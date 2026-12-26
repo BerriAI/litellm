@@ -102,7 +102,7 @@ impl LoggedRequest {
 /// handler's `locals()`: each Messages optional param the body sets to a value other than `null`
 /// and `drops` does not name, with `stream` `false` when the body leaves it out (the handler's
 /// default), the sampling params last, and `display: "summarized"` in a `thinking` object that is
-/// not `disabled` when `reasoning_auto_summary` is on.
+/// neither `disabled` nor `between_tools` when `reasoning_auto_summary` is on.
 fn optional_params(
     body: &Map<String, Value>,
     drops: &[String],
@@ -134,7 +134,10 @@ fn optional_params(
     let mut params: Map<String, Value> = rest.into_iter().chain(sampling).collect();
     if reasoning_auto_summary
         && let Some(Value::Object(thinking)) = params.get_mut("thinking")
-        && thinking.get("type").and_then(Value::as_str) != Some("disabled")
+        && !matches!(
+            thinking.get("type").and_then(Value::as_str),
+            Some("disabled" | "between_tools")
+        )
     {
         thinking.insert("display".to_owned(), Value::from("summarized"));
     }
@@ -296,6 +299,7 @@ mod tests {
     #[rstest]
     #[case::enabled(json!({"type": "enabled", "budget_tokens": 8}), true, json!({"type": "enabled", "budget_tokens": 8, "display": "summarized"}))]
     #[case::disabled(json!({"type": "disabled"}), true, json!({"type": "disabled"}))]
+    #[case::between_tools(json!({"type": "between_tools"}), true, json!({"type": "between_tools"}))]
     #[case::setting_off(json!({"type": "adaptive"}), false, json!({"type": "adaptive"}))]
     fn reasoning_auto_summary_asks_for_summarized_thinking(
         #[case] thinking: Value,

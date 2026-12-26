@@ -786,6 +786,12 @@ REQUEST_CASES: Final = (
         _kw(thinking={"type": "enabled", "budget_tokens": 2048}, max_tokens=4096),
         env=MappingProxyType({"LITELLM_REASONING_AUTO_SUMMARY": "true"}),
     ),
+    Case(
+        "reasoning_auto_summary_between_tools",
+        _kw(thinking={"type": "between_tools"}),
+        model="anthropic/claude-sonnet-5-5",
+        env=MappingProxyType({"LITELLM_REASONING_AUTO_SUMMARY": "true"}),
+    ),
     Case("global_drop_params", _kw(top_k=5), model=OPUS_ADAPTIVE, settings=MappingProxyType({"drop_params": True})),
     Case("request_timeout_setting", settings=MappingProxyType({"request_timeout": 30})),
     Case(
