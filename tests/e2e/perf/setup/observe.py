@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from typing_extensions import ReadOnly, TypedDict
 
 from setup.datastore import (
+    AccountingDeliverySnapshot,
     DbCounters,
     RedisCommand,
     RedisCounters,
@@ -130,6 +131,8 @@ class Observation:
     ramp: Ramp | None = None
     cpu_series: Series[float] | CpuSeries | None = None
     telemetry_series: Series[GatewayTelemetry] | None = None
+    accounting_before: AccountingDeliverySnapshot | None = None
+    accounting_after: AccountingDeliverySnapshot | None = None
 
     @property
     def telemetry(self) -> GatewayTelemetry | None:
@@ -497,6 +500,18 @@ def observe(
         return None if cpu is None or not observation.records else cpu / len(observation.records)
     if metric == "sustained_rps":
         return None if observation.ramp is None else sustained_rps(observation.steps())
+    if metric == "accounting_pending_delta":
+        if observation.accounting_before is None or observation.accounting_after is None:
+            return None
+        return float(observation.accounting_after.pending - observation.accounting_before.pending)
+    if metric == "accounting_parked_delta":
+        if observation.accounting_before is None or observation.accounting_after is None:
+            return None
+        return float(observation.accounting_after.parked - observation.accounting_before.parked)
+    if metric == "accounting_oldest_pending_seconds":
+        if observation.accounting_after is None:
+            return None
+        return observation.accounting_after.oldest_pending_seconds
     return worst_worker_growth_mb(observation.rss_before, observation.rss_after)
 
 
@@ -562,6 +577,9 @@ REPORTED: Final[tuple[tuple[Metric, int | None], ...]] = (
     ("redis_calls_per_request", None),
     ("redis_background_calls_per_request", None),
     ("cpu_seconds_per_request", None),
+    ("accounting_pending_delta", None),
+    ("accounting_parked_delta", None),
+    ("accounting_oldest_pending_seconds", None),
 )
 
 
