@@ -6153,6 +6153,20 @@ def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call
     assert get_spend_logs_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"}) == expected
 
 
+@pytest.mark.parametrize("call_type", ["asend_message", "send_message", "asend_message_streaming"])
+def test_get_spend_logs_id_keys_a2a_calls_on_the_litellm_call_id(call_type: str) -> None:
+    """An A2A response id is the caller's JSON-RPC id, which clients reuse, so keying on it
+    made the skip_duplicates insert drop every later call with the same id (#49424)."""
+    first: Final = get_spend_logs_id(call_type, {"id": "1", "jsonrpc": "2.0"}, {"litellm_call_id": "call-id-1"})
+    second: Final = get_spend_logs_id(call_type, {"id": "1", "jsonrpc": "2.0"}, {"litellm_call_id": "call-id-2"})
+
+    assert (first, second) == ("call-id-1", "call-id-2")
+
+
+def test_get_spend_logs_id_keeps_the_provider_response_id_for_completions() -> None:
+    assert get_spend_logs_id("acompletion", {"id": "chatcmpl-1"}, {"litellm_call_id": "call-id-1"}) == "chatcmpl-1"
+
+
 @pytest.mark.parametrize(
     ("status_call_type", "response_cost", "status_id"),
     [
