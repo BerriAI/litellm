@@ -104,6 +104,16 @@ def get_vertex_regional_endpoint_uplift(model_info: Mapping[str, object], vertex
         return 1.0
 
 
+def token_rate_uplift(model_info: ModelInfo, *, data_residency: str | None, vertex_location: str | None) -> float:
+    """The price uplift of the regional or FedRAMP OpenAI host or non-global Vertex location a request is sent to,
+    applied to every per-token rate."""
+    return (
+        get_regional_uplift_multiplier(model_info, data_residency)
+        * get_fedramp_uplift_multiplier(model_info, data_residency)
+        * get_vertex_regional_endpoint_uplift(model_info, vertex_location)
+    )
+
+
 def get_provider_specific_geo_multiplier(model_info: ModelInfo, usage: Usage) -> float:
     """
     Resolve the provider-specific regional pricing multiplier for the geo the
