@@ -15,6 +15,7 @@ import type { ParseKeys } from "i18next";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { FieldGroup } from "@/components/ui/field";
@@ -319,7 +320,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
       setIsEditing(false);
     } catch (error) {
       console.error("Error updating guardrail:", error);
-      toast.fromError(t("guardrails.info.toasts.updateFailed"));
+      toast.fromError(error instanceof ApiError ? error : t("guardrails.info.toasts.updateFailed"));
     }
   };
 
