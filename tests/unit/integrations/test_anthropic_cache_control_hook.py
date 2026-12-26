@@ -52,7 +52,6 @@ class _StoredSecrets(CustomSecretManager):
         super().__init__(secret_manager_name="stored-secrets")
         self.secrets: Final = secrets
         self.reads: list[str] = []
-        self.read_on_event_loop: list[bool] = []
 
     async def async_read_secret(
         self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
@@ -63,16 +62,7 @@ class _StoredSecrets(CustomSecretManager):
         self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
     ) -> str | None:
         self.reads.append(secret_name)
-        self.read_on_event_loop.append(_event_loop_running())
         return self.secrets.get(secret_name)
-
-
-def _event_loop_running() -> bool:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
 
 
 def _use_secret_manager(monkeypatch: pytest.MonkeyPatch, secrets: Mapping[str, str]) -> _StoredSecrets:
@@ -4181,29 +4171,6 @@ class TestChatPathProviderStamp:
         out, params = self._seed_and_run("gpt-5.6", None)
         assert out[0]["content"] == self.OPENAI_STYLE
         assert params["prompt_cache_options"] == {"mode": "implicit"}
-
-    def test_async_hook_reads_a_secret_manager_api_base_off_the_event_loop(self, monkeypatch):
-        monkeypatch.setattr("litellm.llms.openai.common_utils._SECRET_MANAGER_REFRESH_SECONDS", 10**12)
-        manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": self.CUSTOM_API_BASE})
-
-        _, out, params = asyncio.run(
-            AnthropicCacheControlHook().async_get_chat_completion_prompt(
-                model="gpt-5.6",
-                messages=copy.deepcopy(self.MESSAGES),
-                non_default_params={"cache_control_injection_points": copy.deepcopy(self.POINTS)},
-                prompt_id=None,
-                prompt_variables=None,
-                dynamic_callback_params={},
-                litellm_logging_obj=None,
-            )
-        )
-
-        assert out[0] == self.ANTHROPIC_STYLE
-        assert "prompt_cache_options" not in params
-        base_reads: Final = [
-            on_loop for name, on_loop in zip(manager.reads, manager.read_on_event_loop) if name == "OPENAI_BASE_URL"
-        ]
-        assert base_reads == [False]
 
     def test_request_api_base_asks_the_secret_manager_nothing(self, monkeypatch):
         manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": self.CUSTOM_API_BASE})
