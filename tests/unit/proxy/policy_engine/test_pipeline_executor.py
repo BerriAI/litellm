@@ -2497,10 +2497,150 @@ class _AnthropicMaskingLegacyGuardrail(_LegacyHookGuardrail):
         for block in response["content"]:
             if block["type"] == "text" and isinstance(text := block.get("text"), str):
                 block["text"] = text.replace("hello", "[MASKED]")
-            if block["type"] == "tool_use" and isinstance(tool_input := block.get("input"), dict):
+            if block["type"] in ("tool_use", "mcp_tool_use") and isinstance(tool_input := block.get("input"), dict):
                 block["input"] = {key: "[MASKED]" for key in tool_input}
             if block["type"] == "web_search_tool_result" and isinstance(results := block.get("content"), list):
                 block["content"] = [{**result, "title": "[MASKED]"} for result in results]
+            if block["type"] == "mcp_tool_result" and isinstance(result_text := block.get("content"), str):
+                block["content"] = result_text.replace("hello", "[MASKED]")
+
+
+def _mcp_tool_use_events(tool_input_in_deltas: bool, tool_use_id: str) -> tuple[dict[str, object], ...]:
+    start: Final = {
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {
+            "type": "mcp_tool_use",
+            "id": tool_use_id,
+            "name": "get_ticket",
+            "server_name": "tracker",
+            "input": {} if tool_input_in_deltas else {"id": "hello-1"},
+        },
+    }
+    deltas: Final = tuple(
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": part}}
+        for part in ('{"id": ', '"hello-1"}')
+    )
+    return (start, *deltas) if tool_input_in_deltas else (start,)
+
+
+def _anthropic_mcp_stream(tool_input_in_deltas: bool = False, tool_use_id: str = "mcptoolu_1") -> list[bytes]:
+    return _anthropic_sse(
+        (
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "m",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello, checking"}},
+            {"type": "content_block_stop", "index": 0},
+            *_mcp_tool_use_events(tool_input_in_deltas, tool_use_id),
+            {"type": "content_block_stop", "index": 1},
+            {
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {
+                    "type": "mcp_tool_result",
+                    "tool_use_id": tool_use_id,
+                    "is_error": False,
+                    "content": "owner is hello",
+                },
+            },
+            {"type": "content_block_stop", "index": 2},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+            {"type": "message_stop"},
+        )
+    )
+
+
+def _streamed_block_start(chunks: Sequence[bytes], index: int) -> object:
+    return next(
+        event["content_block"]
+        for event in _streamed_events(chunks)
+        if event["type"] == "content_block_start" and event.get("index") == index
+    )
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_delivers_a_legacy_hook_mask_of_streamed_gateway_mcp_blocks(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    chunks: Final = _anthropic_mcp_stream(tool_use_id="litellm_mcp_1_toolu_1")
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        result: Final = await _run_legacy_streaming_step(
+            monkeypatch, _AnthropicMaskingLegacyGuardrail(), chunks, translation=AnthropicMessagesHandler()
+        )
+
+    assert [step.outcome for step in result.step_results] == ["pass"]
+    assert _streamed_block_deltas(chunks, 0, "text") == "[MASKED], checking"
+    assert _streamed_block_start(chunks, 1) == {
+        "type": "mcp_tool_use",
+        "id": "litellm_mcp_1_toolu_1",
+        "name": "get_ticket",
+        "server_name": "tracker",
+        "input": {"id": "[MASKED]"},
+    }
+    assert _streamed_block_start(chunks, 2) == {
+        "type": "mcp_tool_result",
+        "tool_use_id": "litellm_mcp_1_toolu_1",
+        "is_error": False,
+        "content": "owner is [MASKED]",
+    }
+    assert "hello" not in b"".join(chunks).decode()
+    assert not any("discarded" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_delivers_a_legacy_hook_mask_of_an_mcp_tool_input_sent_in_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks: Final = _anthropic_mcp_stream(tool_input_in_deltas=True)
+
+    result: Final = await _run_legacy_streaming_step(
+        monkeypatch, _AnthropicMaskingLegacyGuardrail(), chunks, translation=AnthropicMessagesHandler()
+    )
+
+    assert [step.outcome for step in result.step_results] == ["pass"]
+    assert json.loads(_streamed_block_deltas(chunks, 1, "partial_json")) == {"id": "[MASKED]"}
+    assert _streamed_block_deltas(chunks, 0, "text") == "[MASKED], checking"
+
+
+class _LastBlockMaskingLegacyGuardrail(_LegacyHookGuardrail):
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: _AnthropicHookResponse
+    ) -> None:
+        last_block: Final = response["content"][-1]
+        if isinstance(text := last_block.get("text"), str):
+            last_block["text"] = text.replace("hello", "[MASKED]")
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_hands_a_last_block_legacy_hook_the_reply_of_an_mcp_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks: Final = _anthropic_mcp_stream()
+
+    result: Final = await _run_legacy_streaming_step(
+        monkeypatch, _LastBlockMaskingLegacyGuardrail(), chunks, translation=AnthropicMessagesHandler()
+    )
+
+    assert [step.outcome for step in result.step_results] == ["pass"]
+    assert _streamed_block_deltas(chunks, 0, "text") == "[MASKED], checking"
+    assert _streamed_block_start(chunks, 2) == {
+        "type": "mcp_tool_result",
+        "tool_use_id": "mcptoolu_1",
+        "is_error": False,
+        "content": "owner is hello",
+    }
 
 
 @pytest.mark.parametrize(

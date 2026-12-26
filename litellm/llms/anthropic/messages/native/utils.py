@@ -26,6 +26,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     reject_non_string_system_text,
     reject_non_string_user_text,
 )
+from litellm.llms.anthropic.messages.native.mcp_gateway_calls import with_gateway_calls_replayed
 from litellm.llms.anthropic.messages.utils import is_reasoning_auto_summary_enabled
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.types.llms.anthropic import (
@@ -272,7 +273,7 @@ def normalize_native_messages(
     messages: Sequence[object], *, rewrites_tool_use_ids: bool = True
 ) -> list[dict[str, object]]:
     """Apply the block rewrites every /v1/messages request gets before it reaches a provider."""
-    stripped: Final = strip_empty_content_blocks_from_anthropic_messages(messages)
+    stripped: Final = strip_empty_content_blocks_from_anthropic_messages(with_gateway_calls_replayed(messages))
     rename: Final = normalize_anthropic_tool_use_id if rewrites_tool_use_ids else fill_empty_tool_use_id
     return flatten_unencrypted_web_search_results_in_anthropic_messages(
         sanitize_tool_use_ids_in_anthropic_messages(stripped, rename)

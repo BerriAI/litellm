@@ -12,13 +12,14 @@ Pattern Overview:
 4. Apply guardrail responses back to the original structure
 """
 
+import asyncio
 import json
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import reduce
+from functools import partial, reduce
 from itertools import chain, filterfalse, groupby, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
@@ -55,6 +56,10 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     tool_result_text_part,
 )
 from litellm.llms.anthropic.messages.deferred_tools import client_tool_search_name
+from litellm.llms.anthropic.messages.native.mcp_gateway_calls import (
+    is_surfaced_result,
+    with_request_gateway_calls_replayed,
+)
 from litellm.llms.anthropic.messages.native.utils import filtered_safeguard_results, redacted_stop_details
 from litellm.llms.anthropic.messages.stream_assembly import (
     build_complete_streaming_response,
@@ -101,6 +106,7 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
+    Function,
     GenericGuardrailAPIInputs,
     ModelResponse,
 )
@@ -405,6 +411,15 @@ def _split_web_search_texts(
     return guardrailed[:split_at], guardrailed[split_at:]
 
 
+def _split_streamed_texts(
+    guardrailed: Sequence[str], web_search_count: int, mcp_count: int, reply_count: int
+) -> tuple[Sequence[str], Sequence[str], Sequence[str]]:
+    if len(guardrailed) != web_search_count + mcp_count + reply_count:
+        return (*_split_web_search_texts(guardrailed, web_search_count, reply_count), ())
+    mcp_end: Final = web_search_count + mcp_count
+    return guardrailed[:web_search_count], guardrailed[mcp_end:], guardrailed[web_search_count:mcp_end]
+
+
 def _web_search_rewrites_by_block(
     strings: Sequence[_WebSearchString], guardrailed: Sequence[object]
 ) -> Mapping[int, tuple[tuple[_WebSearchString, str], ...]]:
@@ -704,6 +719,140 @@ def _mcp_tool_result_texts(block: Mapping[str, object]) -> tuple[tuple[int | Non
     )
 
 
+def _mcp_result_text_targets(blocks: Sequence[Mapping[str, object]]) -> tuple[tuple[int, int | None, str], ...]:
+    return tuple(
+        chain.from_iterable(
+            ((position, nested_idx, text) for nested_idx, text in _mcp_tool_result_texts(block))
+            for position, block in enumerate(blocks)
+            if block.get("type") == "mcp_tool_result"
+        )
+    )
+
+
+def _streamed_mcp_tool_call(block: Mapping[str, object]) -> ChatCompletionMessageToolCall:
+    block_id: Final = block.get("id")
+    name: Final = block.get("name")
+    return ChatCompletionMessageToolCall(
+        id=block_id if isinstance(block_id, str) else None,
+        type="function",
+        function=Function(name=name if isinstance(name, str) else None, arguments=json.dumps(block.get("input"))),
+    )
+
+
+def _with_streamed_input(block: Mapping[str, object], streamed_input: str | None) -> Mapping[str, object]:
+    streamed_arguments: Final = _rewritten_tool_use_input(streamed_input) if streamed_input else None
+    return block if streamed_arguments is None else {**block, "input": streamed_arguments}
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamedMcpScan:
+    blocks: tuple[tuple[int, Mapping[str, object]], ...]
+    scanned: tuple[dict[str, object], ...]  # mutable-ok: guardrail rewrites land in these copies
+    text_targets: tuple[tuple[int, int | None, str], ...]
+    tool_calls: tuple[ChatCompletionMessageToolCall, ...]
+    tool_call_shapes: tuple[_ToolCallShape, ...]
+    streamed_input_indices: frozenset[int]
+
+    @classmethod
+    def of(
+        cls, started_blocks: tuple[tuple[int, Mapping[str, object]], ...], streamed_inputs: Mapping[int, str]
+    ) -> "_StreamedMcpScan":
+        blocks: Final = tuple(
+            (index, _with_streamed_input(block, streamed_inputs.get(index))) for index, block in started_blocks
+        )
+        scanned: Final = tuple(deepcopy(dict(block)) for _, block in blocks)
+        tool_calls: Final = tuple(map(_streamed_mcp_tool_call, filter(_is_mcp_tool_use_block, scanned)))
+        return cls(
+            blocks=blocks,
+            scanned=scanned,
+            text_targets=_mcp_result_text_targets(scanned),
+            tool_calls=tool_calls,
+            tool_call_shapes=_tool_call_shapes(tool_calls),
+            streamed_input_indices=frozenset(index for index, _ in started_blocks if index in streamed_inputs),
+        )
+
+
+def _is_guardrail_block(failure: BaseException) -> bool:
+    from litellm.integrations.custom_guardrail import is_guardrail_intervention
+
+    return isinstance(failure, Exception) and is_guardrail_intervention(failure)
+
+
+async def _guardrailed_with_texts_alone(
+    batched_scan: Awaitable[GenericGuardrailAPIInputs],
+    texts_alone: Sequence[str],
+    scan: Callable[[GenericGuardrailAPIInputs], Awaitable[GenericGuardrailAPIInputs]],
+) -> tuple[GenericGuardrailAPIInputs, tuple[str, ...]]:
+    if not texts_alone:
+        return await batched_scan, ()
+    outcomes: Final = await asyncio.gather(
+        batched_scan, *(scan(GenericGuardrailAPIInputs(texts=[text])) for text in texts_alone), return_exceptions=True
+    )
+    failures: Final = tuple(outcome for outcome in outcomes if isinstance(outcome, BaseException))
+    if failures:
+        raise next(filter(_is_guardrail_block, failures), failures[0])
+    guardrailed: Final = tuple(outcome for outcome in outcomes if not isinstance(outcome, BaseException))
+    return guardrailed[0], tuple(
+        _only_text(inputs.get("texts"), text) for inputs, text in zip(guardrailed[1:], texts_alone, strict=True)
+    )
+
+
+def _only_text(returned: Sequence[str] | None, original: str) -> str:
+    return returned[0] if returned is not None and len(returned) == 1 else original
+
+
+_StreamedMcpTextScan = Literal["alone", "batched", "unscanned"]
+
+
+def _is_checked_in_streams(block: Mapping[str, object]) -> bool:
+    return block.get("type") != "mcp_tool_result" or is_surfaced_result(block)
+
+
+def _streamed_mcp_text_scan(block: Mapping[str, object], reads_one_text: bool) -> _StreamedMcpTextScan:
+    if not is_surfaced_result(block):
+        return "unscanned"
+    return "alone" if reads_one_text else "batched"
+
+
+def _mcp_text_rewrite(text: str, scan: _StreamedMcpTextScan, alone: Iterator[str], batched: Iterator[str]) -> str:
+    match scan:
+        case "alone":
+            return next(alone, text)
+        case "batched":
+            return next(batched, text)
+        case "unscanned":
+            return text
+        case _:
+            assert_never(scan)
+
+
+def _merged_mcp_rewrites(
+    texts: Sequence[str],
+    scans: Sequence[_StreamedMcpTextScan],
+    alone_rewrites: Sequence[str],
+    batched_rewrites: Sequence[str],
+) -> tuple[str, ...]:
+    alone: Final = iter(alone_rewrites)
+    batched: Final = iter(batched_rewrites)
+    return tuple(_mcp_text_rewrite(text, scan, alone, batched) for text, scan in zip(texts, scans, strict=True))
+
+
+def _is_mcp_tool_use_block(block: Mapping[str, object]) -> bool:
+    return block.get("type") == "mcp_tool_use"
+
+
+def _is_surfaced_mcp_result(fields: "tuple[object, Mapping[str, object]] | None") -> bool:
+    return fields is not None and is_surfaced_result(fields[1])
+
+
+def _split_returned_tool_calls(
+    returned: Sequence[object] | None, stream_count: int, mcp_count: int
+) -> tuple[Sequence[object], Sequence[object]] | None:
+    if returned is None or len(returned) != stream_count + mcp_count:
+        return None
+    return returned[mcp_count:], returned[:mcp_count]
+
+
 def _write_back_mcp_tool_result_text(block: _WritableMessage, nested_idx: int | None, response: str) -> None:
     content: Final = block.get("content")
     if nested_idx is None:
@@ -720,6 +869,8 @@ _TOOL_RESULT_BLOCK_TYPES: Final = frozenset({"tool_result", "mcp_tool_result"})
 _TOOL_CALL_BLOCK_TYPES: Final = frozenset({"tool_use", "mcp_tool_use"})
 _TOOL_USE_INPUT_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REBUILT_TOOL_CALL_BLOCK_TYPES: Final = frozenset({"tool_use", "server_tool_use"})
+_MCP_BLOCK_TYPES: Final = frozenset({"mcp_tool_use", "mcp_tool_result"})
+_STREAMED_MCP_BLOCKS_PARAM: Final = "anthropic_streamed_mcp_blocks"
 _RELEASED_TOOL_USE_STOP: Final = (
     b"event: message_delta\n"
     b'data: {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, '
@@ -830,6 +981,23 @@ def _rewritten_event(event: Mapping[str, object], rewrite_event: _SSEEventRewrit
     if rewrite is None or not isinstance(section, Mapping):
         return event
     return {**event, rewrite.section: {**section, rewrite.field: rewrite.value}}
+
+
+def _input_json_delta_rewriter(arguments_by_block: Mapping[int, str]) -> _SSEEventRewriter:
+    replacements: Final = MappingProxyType(
+        {index: chain((arguments,), repeat("")) for index, arguments in arguments_by_block.items()}
+    )
+
+    def rewrite_input_delta(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
+        index: Final = event.get("index")
+        delta: Final = as_str_mapping(event.get("delta"))
+        if event.get("type") != "content_block_delta" or delta is None or delta.get("type") != "input_json_delta":
+            return None
+        if not isinstance(index, int) or index not in replacements:
+            return None
+        return _SSEFieldRewrite("delta", "partial_json", next(replacements[index]))
+
+    return rewrite_input_delta
 
 
 def _in_stream_block_order(
@@ -947,10 +1115,17 @@ class AnthropicMessagesHandler(BaseTranslation):
             return response
         translated: Final = self.adapter.translate_openai_response_to_anthropic(response)
         blocks: Final = tuple(map(_legacy_hook_block, translated.get("content") or ()))
+        streamed_mcp_blocks: Final = (
+            as_object_list(
+                (as_str_mapping(stream_item_field(response, "hidden_params")) or {}).get(_STREAMED_MCP_BLOCKS_PARAM)
+            )
+            or ()
+        )
         return {
             **translated,
             "content": [
                 *filter(_is_web_search_result_block, blocks),
+                *deepcopy(streamed_mcp_blocks),
                 *filterfalse(_is_web_search_result_block, blocks),
             ],
         }
@@ -1193,7 +1368,8 @@ class AnthropicMessagesHandler(BaseTranslation):
             only_claude_code_billing_fields=True,
         ).translate_anthropic_to_openai(
             anthropic_message_request=cast(
-                AnthropicMessagesRequest, scannable_tool_result_request(_with_valid_roles_only(data))
+                AnthropicMessagesRequest,
+                scannable_tool_result_request(_with_valid_roles_only(with_request_gateway_calls_replayed(data))),
             ),
             preserve_midturn_system=True,
         )
@@ -1635,10 +1811,11 @@ class AnthropicMessagesHandler(BaseTranslation):
             cast(Sequence[object], converted),  # cast-ok: Anthropic message payload
             original_tool_names,
         )
-        original_messages: Final = data.get("messages")
+        replayed: Final = with_request_gateway_calls_replayed(data)
         data["messages"] = list(
             _with_messages_without_valid_role_restored(
-                keep_original_fields(converted, _with_valid_roles_only(data).get("messages")), original_messages
+                keep_original_fields(converted, _with_valid_roles_only(replayed).get("messages")),
+                replayed.get("messages"),
             )
         )
 
@@ -1935,6 +2112,21 @@ class AnthropicMessagesHandler(BaseTranslation):
                 if fields is not None
             )
         )
+        surfaced_order: Final = tuple(
+            idx
+            for idx, (content_idx, _) in enumerate(task_mappings)
+            if _is_surfaced_mcp_result(block_fields[content_idx])
+        )
+        alone_order: Final = () if guardrail_to_apply.scans_each_text_separately() else surfaced_order
+        batched_surfaced_count: Final = len(surfaced_order) - len(alone_order)
+        alone_texts: Final = tuple(texts_to_check[idx] for idx in alone_order)
+        alone_mappings: Final = [task_mappings[idx] for idx in alone_order]
+        batched_order: Final = (
+            *surfaced_order[:batched_surfaced_count],
+            *(idx for idx in range(len(texts_to_check)) if idx not in surfaced_order),
+        )
+        scanned_texts: Final = [texts_to_check[idx] for idx in batched_order]
+        scanned_mappings: Final = [task_mappings[idx] for idx in batched_order]
 
         # Step 2: Apply guardrail to all texts in batch
         if texts_to_check or tool_calls_to_check or web_search_strings:
@@ -1946,29 +2138,40 @@ class AnthropicMessagesHandler(BaseTranslation):
             )
 
             inputs: Final = self._build_guardrail_inputs(
-                [*(target.value for target in web_search_strings), *texts_to_check],
+                [*(target.value for target in web_search_strings), *scanned_texts],
                 images_to_check,
                 tool_calls_to_check,
                 response,
             )
             pre_guardrail_tool_calls: Final = _tool_call_shapes(tool_calls_to_check)
-
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
+            scan: Final = partial(
+                guardrail_to_apply.apply_guardrail,
                 request_data=request_data,
                 input_type="response",
                 logging_obj=litellm_logging_obj,
             )
+            guardrailed_inputs, alone_rewrites = await _guardrailed_with_texts_alone(
+                scan(inputs=inputs), alone_texts, lambda alone_inputs: scan(inputs=alone_inputs)
+            )
 
             web_search_rewrites, reply_rewrites = _split_web_search_texts(
-                guardrailed_inputs.get("texts", []), len(web_search_strings), len(texts_to_check)
+                guardrailed_inputs.get("texts", []), len(web_search_strings), len(scanned_texts)
+            )
+            surfaced_unmatched: Final = batched_surfaced_count > 0 and len(reply_rewrites) < len(scanned_mappings)
+            rewritten_mappings: Final = (
+                scanned_mappings[batched_surfaced_count:] if surfaced_unmatched else scanned_mappings
             )
 
             # Step 3: Map guardrail responses back to original response structure
             await self._apply_guardrail_responses_to_output(
                 response=response,
-                responses=list(reply_rewrites),
-                task_mappings=task_mappings,
+                responses=list(reply_rewrites[: len(rewritten_mappings)] if surfaced_unmatched else reply_rewrites),
+                task_mappings=rewritten_mappings,
+            )
+            await self._apply_guardrail_responses_to_output(
+                response=response,
+                responses=list(alone_rewrites),
+                task_mappings=alone_mappings,
             )
             self._write_back_web_search_strings(
                 response_content, _web_search_rewrites_by_block(web_search_strings, web_search_rewrites)
@@ -2026,7 +2229,9 @@ class AnthropicMessagesHandler(BaseTranslation):
             if built_response is not None and hasattr(built_response, "choices") and built_response.choices:
                 model_response: Final = cast(ModelResponse, built_response)
                 first_choice: Final = cast(Choices, model_response.choices[0])
-                tool_call_blocks: Final = self._streamed_tool_call_blocks(responses_so_far)
+                tool_call_blocks: Final = self._streamed_content_blocks(
+                    responses_so_far, _REBUILT_TOOL_CALL_BLOCK_TYPES
+                )
                 tool_calls_list: Final = _in_stream_block_order(
                     (
                         *anthropic_server_tool_calls(first_choice.message),
@@ -2041,11 +2246,32 @@ class AnthropicMessagesHandler(BaseTranslation):
                 streamed_query_strings: Final = _streamed_query_strings(tool_call_blocks, pre_guardrail_tool_calls)
                 streamed_result_strings: Final = self._streamed_web_search_result_strings(responses_so_far)
                 streamed_web_search_strings: Final = (*streamed_result_strings, *streamed_query_strings)
-                texts_to_check: Final = [*(target.value for target in streamed_web_search_strings), *leading_texts]
-                if texts_to_check:
+                mcp_scan: Final = _StreamedMcpScan.of(
+                    self._streamed_content_blocks(responses_so_far, _MCP_BLOCK_TYPES),
+                    self._streamed_tool_inputs(responses_so_far),
+                )
+                mcp_texts: Final = tuple(text for _, _, text in mcp_scan.text_targets)
+                reads_one_text: Final = not guardrail_to_apply.scans_each_text_separately()
+                text_scans: Final[tuple[_StreamedMcpTextScan, ...]] = tuple(
+                    _streamed_mcp_text_scan(mcp_scan.scanned[position], reads_one_text)
+                    for position, _, _ in mcp_scan.text_targets
+                )
+                alone_texts: Final = tuple(text for text, scan in zip(mcp_texts, text_scans) if scan == "alone")
+                batched_mcp_texts: Final = tuple(text for text, scan in zip(mcp_texts, text_scans) if scan == "batched")
+                texts_to_check: Final = [
+                    *(target.value for target in streamed_web_search_strings),
+                    *batched_mcp_texts,
+                    *leading_texts,
+                ]
+                if texts_to_check or alone_texts:
                     guardrail_inputs["texts"] = texts_to_check
-                if tool_calls_list:
-                    guardrail_inputs["tool_calls"] = list(tool_calls_list)
+                if tool_calls_list or mcp_scan.tool_calls:
+                    guardrail_inputs["tool_calls"] = [*mcp_scan.tool_calls, *tool_calls_list]
+                if mcp_scan.scanned:
+                    model_response.hidden_params = {
+                        **(as_str_mapping(stream_item_field(model_response, "hidden_params")) or {}),
+                        _STREAMED_MCP_BLOCKS_PARAM: [*filter(_is_checked_in_streams, mcp_scan.scanned)],
+                    }
 
                 try:
                     prepared_request_data = self._prepare_request_data(
@@ -2054,11 +2280,14 @@ class AnthropicMessagesHandler(BaseTranslation):
                         user_api_key_dict,
                         key="response",
                     )
-                    _guardrailed_inputs = await guardrail_to_apply.apply_guardrail(
-                        inputs=guardrail_inputs,
+                    scan: Final = partial(
+                        guardrail_to_apply.apply_guardrail,
                         request_data=prepared_request_data,
                         input_type="response",
                         logging_obj=litellm_logging_obj,
+                    )
+                    _guardrailed_inputs, alone_rewrites = await _guardrailed_with_texts_alone(
+                        scan(inputs=guardrail_inputs), alone_texts, lambda alone_inputs: scan(inputs=alone_inputs)
                     )
                 except ModifyResponseException as e:
                     if e.original_response is None:
@@ -2066,8 +2295,19 @@ class AnthropicMessagesHandler(BaseTranslation):
                             responses_so_far, request_data
                         )
                     raise
-                web_search_rewrites, reply_rewrites = _split_web_search_texts(
-                    _guardrailed_inputs.get("texts") or [], len(streamed_web_search_strings), len(leading_texts)
+                web_search_rewrites, reply_rewrites, batched_mcp_rewrites = _split_streamed_texts(
+                    _guardrailed_inputs.get("texts") or [],
+                    len(streamed_web_search_strings),
+                    len(batched_mcp_texts),
+                    len(leading_texts),
+                )
+                mcp_text_rewrites: Final = _merged_mcp_rewrites(
+                    mcp_texts, text_scans, alone_rewrites, batched_mcp_rewrites
+                )
+                returned_tool_calls: Final = _split_returned_tool_calls(
+                    as_object_list(_guardrailed_inputs.get("tool_calls")),
+                    len(pre_guardrail_tool_calls),
+                    len(mcp_scan.tool_calls),
                 )
                 if (
                     deliver_ended_stream_rewrites
@@ -2086,17 +2326,20 @@ class AnthropicMessagesHandler(BaseTranslation):
                         responses_so_far,
                         _web_search_rewrites_by_block(streamed_result_strings, web_search_rewrites),
                     )
+                    self._write_ended_stream_mcp_rewrites(
+                        responses_so_far,
+                        mcp_scan,
+                        mcp_text_rewrites,
+                        returned_tool_calls[1] if returned_tool_calls is not None else None,
+                        guardrail_to_apply.guardrail_name,
+                    )
                 if deliver_ended_stream_rewrites:
-                    returned_tool_calls: Final = _guardrailed_inputs.get("tool_calls")
                     self._write_ended_stream_tool_call_rewrites(
                         responses_so_far,
                         pre_guardrail_tool_calls=pre_guardrail_tool_calls,
                         post_guardrail_tool_calls=_with_query_rewrites(
                             _tool_call_shapes(
-                                returned_tool_calls
-                                if isinstance(returned_tool_calls, list)
-                                and len(returned_tool_calls) == len(pre_guardrail_tool_calls)
-                                else tool_calls_list or ()
+                                returned_tool_calls[0] if returned_tool_calls is not None else tool_calls_list
                             ),
                             tool_call_blocks,
                             _query_rewrites(
@@ -2335,7 +2578,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         the original chunks."""
         if post_guardrail_tool_calls == pre_guardrail_tool_calls:
             return
-        block_indices: Final = tuple(index for index, _ in cls._streamed_tool_call_blocks(responses_so_far))
+        block_indices: Final = tuple(
+            index for index, _ in cls._streamed_content_blocks(responses_so_far, _REBUILT_TOOL_CALL_BLOCK_TYPES)
+        )
         if len(block_indices) != len(post_guardrail_tool_calls):
             from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
 
@@ -2351,8 +2596,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                 if after != before
             }
         )
-        argument_replacements: Final = MappingProxyType(
-            {index: chain((rewrite.arguments,), repeat("")) for index, rewrite in rewrites_by_block.items()}
+        rewrite_input_delta: Final = _input_json_delta_rewriter(
+            MappingProxyType({index: rewrite.arguments for index, rewrite in rewrites_by_block.items()})
         )
 
         def rewrite_tool_use(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
@@ -2366,10 +2611,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                         return None
                     return _SSEFieldRewrite("content_block", "name", name)
                 case "content_block_delta":
-                    delta: Final = event.get("delta")
-                    if not isinstance(delta, Mapping) or delta.get("type") != "input_json_delta":
-                        return None
-                    return _SSEFieldRewrite("delta", "partial_json", next(argument_replacements[index]))
+                    return rewrite_input_delta(event)
                 case _:
                     return None
 
@@ -2422,8 +2664,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         cls._rewrite_ended_stream_events(responses_so_far, rewrite_result_block)
 
     @classmethod
-    def _streamed_tool_call_blocks(
-        cls, responses_so_far: Sequence[object]
+    def _streamed_content_blocks(
+        cls, responses_so_far: Sequence[object], block_types: frozenset[str]
     ) -> tuple[tuple[int, Mapping[str, object]], ...]:
         events: Final = chain.from_iterable(cls._iter_sse_events(item) for item in responses_so_far)
         return tuple(
@@ -2432,9 +2674,92 @@ class AnthropicMessagesHandler(BaseTranslation):
             if event.get("type") == "content_block_start"
             and (block := as_str_mapping(event.get("content_block"))) is not None
             and isinstance(block_type := block.get("type"), str)
-            and block_type in _REBUILT_TOOL_CALL_BLOCK_TYPES
+            and block_type in block_types
             and isinstance(index := event.get("index"), int)
         )
+
+    @classmethod
+    def _streamed_tool_inputs(cls, responses_so_far: Sequence[object]) -> Mapping[int, str]:
+        events: Final = chain.from_iterable(cls._iter_sse_events(item) for item in responses_so_far)
+        partials: Final = tuple(
+            (index, partial_json)
+            for event in events
+            if event.get("type") == "content_block_delta"
+            and isinstance(index := event.get("index"), int)
+            and (delta := as_str_mapping(event.get("delta"))) is not None
+            and delta.get("type") == "input_json_delta"
+            and isinstance(partial_json := delta.get("partial_json"), str)
+        )
+        return MappingProxyType(
+            {index: "".join(part for part_index, part in partials if part_index == index) for index, _ in partials}
+        )
+
+    @classmethod
+    def _write_ended_stream_mcp_rewrites(
+        cls,
+        responses_so_far: MutableSequence[object],  # mutable-ok: rewrites the caller's buffered chunks in place
+        mcp_scan: _StreamedMcpScan,
+        text_rewrites: Sequence[str],
+        returned_tool_calls: Sequence[object] | None,
+        guardrail_name: str | None,
+    ) -> None:
+        for (position, nested_idx, _), text_rewrite in zip(mcp_scan.text_targets, text_rewrites):
+            _write_back_mcp_tool_result_text(_as_writable(mcp_scan.scanned[position]), nested_idx, text_rewrite)
+        cls._write_back_output_tool_calls(
+            mcp_scan.scanned,
+            scanned_tool_calls=mcp_scan.tool_calls,
+            pre_guardrail_tool_calls=mcp_scan.tool_call_shapes,
+            returned_tool_calls=returned_tool_calls,
+            guardrail_name=guardrail_name,
+        )
+        rewritten_blocks: Final = tuple(
+            (index, before, after)
+            for (index, before), after in zip(mcp_scan.blocks, mcp_scan.scanned)
+            if after != before
+        )
+        if not rewritten_blocks:
+            return
+        cls._write_ended_stream_mcp_block_rewrites(
+            responses_so_far,
+            MappingProxyType({index: after for index, _, after in rewritten_blocks}),
+            mcp_scan.streamed_input_indices,
+        )
+        streamed_input_rewrites: Final = MappingProxyType(
+            {
+                index: json.dumps(after.get("input"))
+                for index, before, after in rewritten_blocks
+                if index in mcp_scan.streamed_input_indices and after.get("input") != before.get("input")
+            }
+        )
+        if streamed_input_rewrites:
+            cls._rewrite_ended_stream_events(responses_so_far, _input_json_delta_rewriter(streamed_input_rewrites))
+
+    @classmethod
+    def _write_ended_stream_mcp_block_rewrites(
+        cls,
+        responses_so_far: MutableSequence[object],  # mutable-ok: rewrites the caller's buffered chunks in place
+        scanned_blocks_by_index: Mapping[int, Mapping[str, object]],
+        streamed_input_indices: frozenset[int],
+    ) -> None:
+        def rewrite_field(field: str) -> _SSEEventRewriter:
+            def rewrite_block(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
+                index: Final = event.get("index")
+                block: Final = as_str_mapping(event.get("content_block"))
+                scanned: Final = scanned_blocks_by_index.get(index) if isinstance(index, int) else None
+                if event.get("type") != "content_block_start" or block is None or scanned is None:
+                    return None
+                if field == "input" and index in streamed_input_indices:
+                    return None
+                return (
+                    None
+                    if block.get(field) == scanned.get(field)
+                    else _SSEFieldRewrite("content_block", field, scanned.get(field))
+                )
+
+            return rewrite_block
+
+        for field in ("name", "input", "content"):
+            cls._rewrite_ended_stream_events(responses_so_far, rewrite_field(field))
 
     @classmethod
     def _streamed_tool_use_ids(cls, responses_so_far: Sequence[object]) -> Mapping[int, str]:
@@ -2538,9 +2863,12 @@ class AnthropicMessagesHandler(BaseTranslation):
         tool_use_fingerprints: Final = self._streamed_tool_use_fingerprints(responses_so_far)
         streamed_text: Final = self.get_streaming_string_so_far(responses_so_far)
         result_strings: Final = self._streamed_web_search_result_strings(responses_so_far) if stream_ended else ()
+        mcp_blocks: Final = self._streamed_content_blocks(responses_so_far, _MCP_BLOCK_TYPES) if stream_ended else ()
         return StreamingScanKey(
             texts=(*(target.value for target in result_strings), streamed_text),
-            tool_calls=tool_use_fingerprints if stream_ended else (),
+            tool_calls=(*tool_use_fingerprints, *(stream_item_fingerprint(block) for _, block in mcp_blocks))
+            if stream_ended
+            else (),
             stream_ended=stream_ended,
             tool_calls_in_flight=bool(tool_use_fingerprints) and not stream_ended,
         )
@@ -2796,7 +3124,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         """
         for task_idx, guardrail_response in enumerate(responses):
             mapping = task_mappings[task_idx]
-            content_idx = cast(int, mapping[0])
+            content_idx = mapping[0]
 
             # Handle both dict and object responses
             response_content: Sequence[object] = []
