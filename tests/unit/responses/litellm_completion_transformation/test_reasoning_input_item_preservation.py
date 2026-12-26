@@ -1151,6 +1151,7 @@ def _answer_item(text: str) -> dict[str, object]:
 
 
 _OPENING: Final = {"type": "thinking", "thinking": "", "signature": "sig-opening"}
+_BEFORE_SECOND_SILENT_STEP: Final = {"type": "thinking", "thinking": "", "signature": "sig-before-second-silent-step"}
 _AFTER_PART_1: Final = {"type": "thinking", "thinking": "", "signature": "sig-after-part-1", "text_offset": 0}
 _AFTER_PART_2: Final = {"type": "thinking", "thinking": "", "signature": "sig-after-part-2", "text_offset": 0}
 
@@ -1209,6 +1210,39 @@ _AFTER_PART_2: Final = {"type": "thinking", "thinking": "", "signature": "sig-af
                 {k: v for k, v in _AFTER_PART_1.items() if k != "text_offset"},
             ],
             id="thinking_written_after_its_answer_text",
+        ),
+        pytest.param(
+            [
+                _answer_item("Let me check. "),
+                _reasoning_item(1, _AFTER_PART_1),
+                _reasoning_item(2, _AFTER_PART_2),
+                _answer_item("Done."),
+            ],
+            [
+                {"type": "text", "text": "Let me check. "},
+                {k: v for k, v in _AFTER_PART_1.items() if k != "text_offset"},
+                {"type": "text", "text": "Done."},
+            ],
+            id="two_silent_steps_after_a_short_text",
+        ),
+        pytest.param(
+            [
+                _reasoning_item(1, _OPENING),
+                _reasoning_item(2, _BEFORE_SECOND_SILENT_STEP),
+                _reasoning_item(3, _AFTER_PART_1),
+                _answer_item("Done."),
+            ],
+            [_OPENING, {"type": "text", "text": "Done."}],
+            id="regrouped_answer_that_opened_with_two_silent_steps",
+        ),
+        pytest.param(
+            [
+                _reasoning_item(1, _OPENING),
+                _reasoning_item(2, _BEFORE_SECOND_SILENT_STEP),
+                _reasoning_item(3, _AFTER_PART_1),
+            ],
+            [_OPENING],
+            id="reasoning_of_two_silent_steps_resent_without_its_answer",
         ),
     ],
 )
