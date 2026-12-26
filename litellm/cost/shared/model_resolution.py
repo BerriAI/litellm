@@ -202,6 +202,26 @@ def base_model_for_pricing(base_model: object) -> str | None:
     return base_model if isinstance(base_model, str) and not unpriced_bedrock_arn(base_model) else None
 
 
+def billed_base_model(
+    model: str | None, base_model: str | None, custom_llm_provider: str | None, custom_pricing: bool | None
+) -> str | None:
+    if custom_pricing is True or model is None or base_model_for_pricing(base_model) is not None:
+        return base_model
+    if get_provider_for_cost_calc(model, custom_llm_provider) != "bedrock":
+        return base_model
+    from litellm.llms.bedrock.application_inference_profile import found_profile_pricing_models
+    from litellm.llms.bedrock.common_utils import BEDROCK_CONVERSE_ROUTE_PREFIX, strip_bedrock_routing_prefix
+
+    profile: Final = strip_bedrock_routing_prefix(model)
+    spellings: Final = (profile, f"{BEDROCK_CONVERSE_ROUTE_PREFIX}{profile}")
+    if any(_bedrock_cost_registration(name) is not None or not unpriced_bedrock_arn(name) for name in spellings):
+        return base_model
+    priced: Final = (
+        candidate for candidate in found_profile_pricing_models(profile) if _resolves_to_rates(candidate, "bedrock")
+    )
+    return next(priced, base_model)
+
+
 def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None) -> str | None:
     """The provider to price an explicit base_model under, when the deployment's own provider has
     no rates for it (e.g. chatgpt/ subscription rows) but the base model's own row does"""

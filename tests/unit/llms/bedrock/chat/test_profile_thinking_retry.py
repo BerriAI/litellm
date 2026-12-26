@@ -750,6 +750,156 @@ def test_later_request_on_a_profile_that_rejected_budget_thinking_skips_the_doom
     assert bedrock.lookups.call_count == 1
 
 
+async def _acost(model: str, params: Mapping[str, object], *, stream: bool) -> float:
+    response: Final = await litellm.acompletion(**_request(model, stream, params))
+    if not stream:
+        return response._hidden_params["response_cost"]
+    chunks: Final = [chunk async for chunk in response]
+    return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(chunks))
+
+
+def _cost(model: str, params: Mapping[str, object], *, asynchronous: bool = False, stream: bool = False) -> float:
+    if asynchronous:
+        return asyncio.run(_acost(model, params, stream=stream))
+    response: Final = litellm.completion(**_request(model, stream, params))
+    if not stream:
+        return response._hidden_params["response_cost"]
+    return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(list(response)))
+
+
+BUDGET_THINKING: Final = {"thinking": {"type": "enabled", "budget_tokens": 2048}}
+
+
+@pytest.mark.parametrize(("asynchronous", "stream"), MODES)
+@pytest.mark.parametrize("route", ["bedrock/", "bedrock/converse/"])
+def test_profile_with_no_base_model_is_billed_as_the_model_its_lookup_found(
+    router: respx.MockRouter, route: str, asynchronous: bool, stream: bool
+) -> None:
+    _bedrock(router)
+
+    retried: Final = _cost(f"{route}{HAIKU_PROFILE_ARN}", BUDGET_THINKING, asynchronous=asynchronous, stream=stream)
+    later_without_thinking: Final = _cost(f"{route}{HAIKU_PROFILE_ARN}", {}, asynchronous=asynchronous, stream=stream)
+    named: Final = _cost(f"bedrock/converse/{HAIKU_5_5}", BUDGET_THINKING, asynchronous=asynchronous, stream=stream)
+
+    assert named > 0
+    assert (retried, later_without_thinking) == pytest.approx((named, named))
+
+
+def _control_plane_listing(*regions: str) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        model_id: Final = next(
+            (model for arn, model in PROFILE_MODELS.items() if _raw_path(request) == _profile_path(arn)), None
+        )
+        if model_id is None:
+            return httpx.Response(404, json={"message": f"no inference profile at {request.url}"})
+        listed: Final = [{"modelArn": f"arn:aws:bedrock:{region}::foundation-model/{model_id}"} for region in regions]
+        return httpx.Response(200, json={"models": listed})
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("regions", "copied_from"),
+    [
+        pytest.param((REGION,), HAIKU_5_5, id="copy_of_the_model"),
+        pytest.param(("us-east-1", "us-east-2", "us-west-2"), f"us.{HAIKU_5_5}", id="copy_of_the_us_profile"),
+        pytest.param(("ap-northeast-1", "ap-northeast-3"), f"jp.{HAIKU_5_5}", id="copy_of_the_jp_profile"),
+        pytest.param(("us-gov-west-1", "us-gov-east-1"), f"us-gov.{HAIKU_5_5}", id="copy_of_the_us_gov_profile"),
+    ],
+)
+def test_profile_with_no_base_model_is_billed_as_the_profile_it_was_copied_from(
+    router: respx.MockRouter, regions: tuple[str, ...], copied_from: str
+) -> None:
+    _bedrock(router, _control_plane_listing(*regions))
+
+    retried: Final = _cost(f"bedrock/converse/{HAIKU_PROFILE_ARN}", BUDGET_THINKING)
+    named: Final = _cost(f"bedrock/converse/{copied_from}", {})
+
+    assert named > 0
+    assert retried == pytest.approx(named)
+
+
+@pytest.mark.parametrize(
+    "registered_as",
+    [
+        HAIKU_PROFILE_ARN,
+        f"bedrock/{HAIKU_PROFILE_ARN}",
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        f"converse/{HAIKU_PROFILE_ARN}",
+    ],
+)
+def test_profile_lookup_never_outprices_a_price_registered_for_the_profile(
+    router: respx.MockRouter, registered_as: str
+) -> None:
+    _bedrock(router)
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+    _cost(profile, BUDGET_THINKING)
+    litellm.register_model(
+        {
+            registered_as: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.5,
+                "output_cost_per_token": 0.25,
+            }
+        }
+    )
+    try:
+        registered_price: Final = _cost(profile, {})
+    finally:
+        litellm.model_cost.pop(registered_as, None)
+
+    assert registered_price == pytest.approx(0.5 + 0.25)
+
+
+def test_a_direct_cost_estimate_for_a_profile_ignores_the_model_a_served_call_looked_up(
+    router: respx.MockRouter,
+) -> None:
+    from litellm.exceptions import ModelNotMappedError
+    from litellm.types.utils import ModelResponse, Usage
+
+    _bedrock(router)
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+
+    def estimate() -> float:
+        return litellm.completion_cost(
+            completion_response=ModelResponse(
+                model=profile, usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000)
+            ),
+            model=profile,
+            custom_llm_provider="bedrock",
+        )
+
+    with pytest.raises(ModelNotMappedError) as before_the_lookup:
+        estimate()
+    served: Final = _cost(profile, BUDGET_THINKING)
+
+    assert served > 0
+    with pytest.raises(type(before_the_lookup.value)):
+        estimate()
+
+
+def test_profile_lookup_never_outprices_the_deployment_price_or_base_model_or_the_profile_row(
+    router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bedrock(router)
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+    _cost(profile, BUDGET_THINKING)
+    sonnet: Final = _cost(f"bedrock/converse/{SONNET_4_5}", {})
+
+    deployment_price: Final = _cost(profile, {"input_cost_per_token": 0.2, "output_cost_per_token": 0.1})
+    base_model: Final = _cost(profile, {"base_model": SONNET_4_5})
+    profile_row_rates: Final = {"input_cost_per_token": 0.5, "output_cost_per_token": 0.25}
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {**litellm.model_cost, HAIKU_PROFILE_ARN: {"litellm_provider": "bedrock", "mode": "chat", **profile_row_rates}},
+    )
+    profile_row: Final = _cost(profile, {})
+
+    assert (deployment_price, base_model, profile_row) == pytest.approx((0.2 + 0.1, sonnet, 0.5 + 0.25))
+
+
 @pytest.mark.parametrize(
     "params",
     [
