@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping, require_get
+from litellm.litellm_core_utils.guardrail_load_balancing import GUARDRAIL_PICKS_KEY
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.llms.custom_httpx.http_handler import (
@@ -47,6 +48,7 @@ _DEFAULT_API_BASE_HOSTNAME: Final = urlparse(_DEFAULT_API_BASE).hostname
 _DECODED_JSON: Final = TypeAdapter(object)
 
 _KEYS_DUPLICATING_SCAN_INPUTS: Final = ("messages", "input")
+_UNSENT_REQUEST_KEYS: Final = _KEYS_DUPLICATING_SCAN_INPUTS + (GUARDRAIL_PICKS_KEY,)
 _LOGGING_KEYS_DUPLICATING_SCAN_INPUTS: Final = _KEYS_DUPLICATING_SCAN_INPUTS + (
     "additional_args",
     "standard_logging_object",
@@ -186,7 +188,7 @@ class NomaV2Guardrail(CustomGuardrail):
         application_id: str | None,
     ) -> dict[str, object]:
         payload_request_data: Final = self._sanitize_payload_for_transport(
-            {key: value for key, value in request_data.items() if key not in _KEYS_DUPLICATING_SCAN_INPUTS}
+            {key: value for key, value in request_data.items() if key not in _UNSENT_REQUEST_KEYS}
         )
         if logging_obj is not None:
             model_call_details: Final = getattr(logging_obj, "model_call_details", None)

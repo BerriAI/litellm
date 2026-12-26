@@ -93,11 +93,12 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
             for field in ("api_version", "agent_ref", "client", "format_hint")
         }
     )
+    guardrail_name: Final = guardrail.get("guardrail_name", "straiker")
     _callback: Final = StraikerGuardrail(
         api_key=api_key,
         api_base=api_base if isinstance(api_base, str) else "https://api.prod.straiker.ai",
         source=source,
-        guardrail_name=guardrail.get("guardrail_name", "straiker"),
+        guardrail_name=guardrail_name,
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on,
         api_version=routing.api_version,
@@ -108,6 +109,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
             _get_config_value(litellm_params, optional_params, "stream_mode") or "buffered"
         ),
         hold_tool_calls=_hold_tool_calls(_get_config_value(litellm_params, optional_params, "hold_tool_calls")),
+        blocked_turns=StraikerGuardrail.pooled_blocked_turns(litellm.callbacks, guardrail_name, litellm_params.mode),
         **kwargs,
     )
 

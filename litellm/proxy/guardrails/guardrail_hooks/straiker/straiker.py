@@ -110,6 +110,8 @@ V3_BLOCK_DECISIONS: Final = frozenset({"block", "deny"})
 V3_UNDECIDED: Final = frozenset({"ask"})
 V3_BLOCKED_TURN_MEMORY: Final = 10_000
 V3_BLOCKED_TURN_TTL_SECONDS: Final = 24 * 60 * 60
+
+
 # An allowlist: the hook's request dict merges the client body with proxy state (`deployment`
 # carries the resolved credential), so only fields named here are relayed.
 _V3_PROVIDER_BODY_KEYS: Final = frozenset(
@@ -372,6 +374,10 @@ def _request_structured_messages(request_data: dict[str, object]) -> list[dict[s
 
 def _hook_name(value: object) -> str:
     return value.value if isinstance(value, GuardrailEventHooks) else str(value)
+
+
+def _checks_requests_before_the_call(event_hook: object) -> bool:
+    return GuardrailEventHooks.pre_call.value in (_configured_modes(event_hook) or ())
 
 
 def _configured_modes(event_hook: object) -> list[str] | None:
@@ -1110,6 +1116,22 @@ class StraikerGuardrail(CustomGuardrail):
             GuardrailEventHooks.post_call,
         ]
 
+    @staticmethod
+    def pooled_blocked_turns(
+        callbacks: Iterable[object], guardrail_name: str | None, event_hook: object
+    ) -> InMemoryCache | None:
+        enforces_before_the_call: Final = _checks_requests_before_the_call(event_hook)
+        return next(
+            (
+                callback._v3_blocked_turns
+                for callback in callbacks
+                if isinstance(callback, StraikerGuardrail)
+                and callback.guardrail_name == guardrail_name
+                and _checks_requests_before_the_call(callback.event_hook) == enforces_before_the_call
+            ),
+            None,
+        )
+
     def __init__(
         self,
         api_key: str,
@@ -1132,6 +1154,7 @@ class StraikerGuardrail(CustomGuardrail):
         metadata: dict[str, str] | None = None,
         verbose: bool = False,
         async_handler: httpx.AsyncClient | None = None,
+        blocked_turns: InMemoryCache | None = None,
         **kwargs: object,
     ) -> None:
         if not api_key:
@@ -1158,13 +1181,6 @@ class StraikerGuardrail(CustomGuardrail):
         if format_hint is not None and format_hint not in ("anthropic.messages", "openai.chat"):
             raise ValueError(f"format_hint must be 'anthropic.messages' or 'openai.chat'; got {format_hint!r}")
         self.format_hint = format_hint
-        # Blocked conversations by session, so a resend or a conversation grown past a blocked
-        # turn is blocked again here: Straiker de-duplicates turns it has already scored per
-        # session and answers a replay `allow`, whatever the original verdict was (measured
-        # 2026-09-20). Per process; a replica that did not see the block asks Straiker.
-        self._v3_blocked_turns = InMemoryCache(
-            max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS
-        )
         self.source = source
         self.max_retries = max(0, int(max_retries))
         self.initial_backoff = max(0.0, float(initial_backoff))
@@ -1199,6 +1215,19 @@ class StraikerGuardrail(CustomGuardrail):
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
         super().__init__(**kwargs)  # pyright: ignore[reportArgumentType]  # kwargs splat carries object-typed values
         self.timeout = float(timeout)
+        # Blocked conversations by session, so a resend or a conversation grown past a blocked
+        # turn is blocked again here: Straiker de-duplicates turns it has already scored per
+        # session and answers a replay `allow`, whatever the original verdict was (measured
+        # 2026-09-20). The initializer hands a new copy the memory of a live copy of the same guardrail that
+        # also checks requests before the call (or also does not), since every copy used to run on each
+        # request, so any copy's block held for the whole pool, and a pooled copy that did not see the block
+        # would otherwise get that `allow`. A logging_only copy's block never refuses a request. Another
+        # process asks Straiker. An edit or a delete removes the old copy first, so the rebuilt one starts empty.
+        self._v3_blocked_turns = (
+            blocked_turns
+            if blocked_turns is not None
+            else InMemoryCache(max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS)
+        )
 
         self.configured_modes = _configured_modes(self.event_hook)
 

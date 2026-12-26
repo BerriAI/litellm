@@ -10,6 +10,7 @@ import respx
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.guardrail_load_balancing import GUARDRAIL_PICKS_KEY, GuardrailPicks
 from litellm.proxy.guardrails.guardrail_hooks.noma import (
     NomaV2Guardrail,
     guardrail_initializer_registry,
@@ -110,6 +111,19 @@ async def test_positional_args_keep_their_meaning_after_gateway_name_was_added(r
         await guardrail.apply_guardrail(
             inputs={"texts": ["hello"]}, request_data={"metadata": {}}, input_type="request"
         )
+
+
+@pytest.mark.asyncio
+async def test_the_proxy_guardrail_pick_record_is_not_sent_to_noma(respx_mock: respx.MockRouter) -> None:
+    route = respx_mock.post(f"{_API_BASE}/litellm/guardrail").respond(json={"action": "NONE"})
+
+    await _guardrail(None).apply_guardrail(
+        inputs={"texts": ["hello"]},
+        request_data={"model": "gpt-5.5", GUARDRAIL_PICKS_KEY: GuardrailPicks({"noma-guard": 1})},
+        input_type="request",
+    )
+
+    assert json.loads(route.calls.last.request.content)["request_data"] == {"model": "gpt-5.5"}
 
 
 _Loader: TypeAlias = Callable[[Path, Mapping[str, object]], CustomGuardrail | None]
