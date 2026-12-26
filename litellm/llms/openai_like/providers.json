@@ -461,6 +461,24 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "sparkray": {
+    "base_url": "https://api.sparkray.ai/v1",
+    "api_key_env": "SPARKRAY_API_KEY",
+    "api_base_env": "SPARKRAY_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/embeddings",
+      "/v1/responses",
+      "/v1/messages"
+    ],
+    "special_handling": {
+      "rejects_native_responses_websocket": true
+    }
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
