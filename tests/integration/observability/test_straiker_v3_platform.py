@@ -565,19 +565,36 @@ def test_v3_block_verdict_on_an_answer_through_apply_guardrail_is_a_400(rig: Rig
     assert response.json()["error"]["message"] == BLOCK_MESSAGE, response.text
 
 
-# H3: a resend of a blocked conversation is blocked by the process that saw the block, without a second detect call
+def _chat_on_new_connection(rig: Rig, text: str, headers: dict[str, str]) -> httpx.Response:
+    with httpx.Client(
+        base_url=str(rig.proxy.client.base_url),
+        timeout=30,
+        trust_env=False,
+        limits=httpx.Limits(max_keepalive_connections=0),
+    ) as client:
+        return client.post(
+            "/v1/chat/completions",
+            json={"model": rig.chat_model, "messages": _messages(text)},
+            headers={"Authorization": f"Bearer {rig.proxy.key}", **headers},
+        )
+
+
+# H3: a resend of a blocked conversation is blocked without a second detect call, on the worker that saw the
+# block and on the one that did not, since Straiker answers a replay of a scored turn `allow`
 def test_v3_blocked_conversation_replays_block_without_asking_again(rig: Rig) -> None:
     marker: Final = rig.marker()
     session: Final = {"x-claude-code-session-id": "session-" + marker}
-    first: Final = _chat(rig, f"{BLOCK_MARK} {marker}", headers=session)
+    workers: Final = tuple(sorted(eventually(rig.owned.worker_pids, lambda pids: len(pids) == 2)))
+    with rig.owned.suspended(workers[1]):
+        first: Final = _chat_on_new_connection(rig, f"{BLOCK_MARK} {marker}", session)
     assert _chat_reply(first) == BLOCKED_REPLY, first.text
-    baseline: Final = len(_v3_request_calls(rig, marker))
-    assert baseline == 1
+    assert len(_v3_request_calls(rig, marker)) == 1
+    with rig.owned.suspended(workers[0]):
+        on_the_other_worker: Final = _chat_on_new_connection(rig, f"{BLOCK_MARK} {marker}", session)
+    assert _chat_reply(on_the_other_worker) == BLOCKED_REPLY, on_the_other_worker.text
     outcomes: Final = tuple(_chat(rig, f"{BLOCK_MARK} {marker}", headers=session) for _ in range(6))
     assert all(_chat_reply(r) == BLOCKED_REPLY for r in outcomes), [r.text for r in outcomes]
-    later: Final = len(_v3_request_calls(rig, marker))
-    # Two workers: only the worker that saw the block replays from memory, the other asks Straiker once
-    assert baseline <= later <= 2, later
+    assert len(_v3_request_calls(rig, marker)) == 1
     grown: Final = rig.proxy.client.post(
         "/v1/chat/completions",
         json={
@@ -1149,8 +1166,9 @@ def test_burst_survives_one_worker_kill(rig: Rig) -> None:
     assert after[0] == 200, after
 
 
-# C3: proxy restart between a blocked turn and its replay: the memory is per process and empties, so Straiker is asked again
-def test_proxy_restart_forgets_blocked_turns_and_asks_platform_again(tmp_path: Path, rig: Rig) -> None:
+# C3: proxy restart between a blocked turn and its replay: the block is kept in Redis, so the restarted proxy refuses
+# the replay without asking Straiker, which would answer it `allow`
+def test_proxy_restart_keeps_blocked_turns_and_does_not_ask_platform_again(tmp_path: Path, rig: Rig) -> None:
     with gateway_from_environment() as gateway:
         config: Final = _rig_config(rig.sink.url, tmp_path)
         marker: Final = rig.marker()
@@ -1171,4 +1189,4 @@ def test_proxy_restart_forgets_blocked_turns_and_asks_platform_again(tmp_path: P
                 "/v1/chat/completions", json=body, headers={"Authorization": f"Bearer {second.key}", **session}
             )
             assert _chat_reply(again) == BLOCKED_REPLY, again.text
-        assert len(_v3_request_calls(rig, marker)) == 2, "a restarted process has no memory and asks once more"
+        assert len(_v3_request_calls(rig, marker)) == 1, "the restarted process reads the block from Redis"
