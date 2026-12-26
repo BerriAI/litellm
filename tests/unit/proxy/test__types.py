@@ -892,6 +892,14 @@ def test_require_key_mcp_access_defined_is_a_validated_bool_setting() -> None:
         ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": "not-a-bool"})
 
 
+def test_mcp_user_permissions_mode_defaults_to_restrictive_and_rejects_unknown_modes() -> None:
+    assert ConfigGeneralSettings().mcp_user_permissions_mode == "restrictive"
+    parsed: Final = ConfigGeneralSettings.model_validate({"mcp_user_permissions_mode": "additive"})
+    assert parsed.mcp_user_permissions_mode == "additive"
+    with pytest.raises(ValidationError):
+        ConfigGeneralSettings.model_validate({"mcp_user_permissions_mode": "union"})
+
+
 _IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI: Final = """
 import sys
 
