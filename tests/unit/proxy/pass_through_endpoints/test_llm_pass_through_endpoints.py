@@ -4906,7 +4906,8 @@ def test_deleting_a_finished_gemini_interaction_reads_it_with_the_key_the_route_
 
     assert deleted.status_code == 200
     (read,) = fetch.requests
-    assert read.url == httpx.URL(f"{interactions_url}/{interaction_id}", params={"key": "upstream-gemini-key"})
+    assert read.url == httpx.URL(f"{interactions_url}/{interaction_id}")
+    assert ("x-goog-api-key", "upstream-gemini-key") in read.headers
     assert billed.count(DELETED_RESPONSE_CREATOR_CALL_ID) == 1
     assert creators.rows == {}
 

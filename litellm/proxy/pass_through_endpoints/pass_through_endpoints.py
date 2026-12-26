@@ -1511,7 +1511,7 @@ def _caller_query_source(
 ) -> Mapping[str, object]:
     if keep_target_query:
         return MappingProxyType({})
-    return query_params or request.query_params
+    return request.query_params if query_params is None else query_params
 
 
 def _json_object(value: object) -> Mapping[str, object]:
@@ -3084,6 +3084,7 @@ def create_pass_through_route(
     validate_redirects: bool = False,
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
+    replace_query_params: bool = False,
     late_sse_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
 ):
     # check if target is an adapter.py or a url
@@ -3197,9 +3198,14 @@ def create_pass_through_route(
             )
 
             # Ensure query_params and custom_body are dicts or None
-            final_query_params: Final = query_params_data if isinstance(query_params_data, dict) else {}
-            if query_params:
-                final_query_params.update(query_params)
+            final_query_params: Final = (
+                (dict(query_params) if query_params is not None else {})
+                if replace_query_params
+                else (
+                    {**(query_params_data if isinstance(query_params_data, dict) else {}), **(query_params or {})}
+                    or None
+                )
+            )
             # Programmatic callers set LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY on
             # request.state (see Bedrock proxy). Parsed JSON envelope otherwise.
             state_custom_body: Final[dict | None] = getattr(

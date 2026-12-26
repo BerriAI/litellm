@@ -280,8 +280,375 @@ async def test_gemini_pass_through_endpoint_forwards_key_and_body(
     assert upstream.call_count == 1
     outbound: Final = upstream.calls[0].request
     assert outbound.url.path == f"/{endpoint}"
-    assert outbound.url.params["key"] == "gemini-test-key"
+    assert "key" not in outbound.url.params
+    assert outbound.headers["x-goog-api-key"] == "gemini-test-key"
     assert json.loads(outbound.content) == json.loads(body)
+
+
+@pytest.mark.asyncio
+async def test_gemini_pass_through_preserves_non_key_query_params_and_replaces_caller_header_key(
+    respx_mock: "respx.MockRouter", httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import Request, Response
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        gemini_proxy_route,
+    )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-upstream-key")
+    endpoint: Final = "v1beta/files"
+    upstream: Final = respx_mock.get(url__startswith=f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(200, json={"files": []})
+    )
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/gemini/{endpoint}",
+        "raw_path": f"/gemini/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": b"key=sk-9876&pageSize=10&pageToken=stream-next",
+        "headers": [(b"x-goog-api-key", b"sk-9876")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    response: Final = await gemini_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body) == {"files": []}
+    assert upstream.call_count == 1
+    outbound: Final = upstream.calls[0].request
+    assert outbound.url.path == f"/{endpoint}"
+    assert "key" not in outbound.url.params
+    assert outbound.url.params["pageSize"] == "10"
+    assert outbound.url.params["pageToken"] == "stream-next"
+    assert outbound.headers.get_list("x-goog-api-key") == ["gemini-upstream-key"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_pass_through_filters_iap_query_credentials_and_keeps_query_out_of_url_route(
+    respx_mock: "respx.MockRouter", httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import Request, Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        gemini_proxy_route,
+    )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-upstream-key")
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-secret")
+
+    async def _iap_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+        request.state.iap_authenticated = True
+        return UserAPIKeyAuth(api_key="sk-master-secret")
+
+    monkeypatch.setattr(llm_passthrough_endpoints, "user_api_key_auth", _iap_auth)
+    endpoint: Final = "v1beta/models/gemini-2.5-flash:generateContent"
+    upstream: Final = respx_mock.post(url__startswith=f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2, "totalTokenCount": 7},
+            },
+        )
+    )
+    body: Final = json.dumps({"contents": [{"parts": [{"text": "hi"}]}]}).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/gemini/{endpoint}",
+        "raw_path": f"/gemini/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": b"key=sk-master-secret&token=sk-master-secret&quotaUser=stream",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {"iap_authenticated": True},
+    }
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    response: Final = await gemini_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["usageMetadata"]["totalTokenCount"] == 7
+    assert upstream.call_count == 1
+    outbound: Final = upstream.calls[0].request
+    assert outbound.url.path == f"/{endpoint}"
+    assert "key" not in outbound.url.params
+    assert "token" not in outbound.url.params
+    assert outbound.url.params["quotaUser"] == "stream"
+    assert outbound.headers.get_list("x-goog-api-key") == ["gemini-upstream-key"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_pass_through_strips_key_case_insensitively_on_get_and_preserves_base_query(
+    respx_mock: "respx.MockRouter", httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import Request, Response
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        gemini_proxy_route,
+    )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-upstream-key")
+    monkeypatch.setenv("GEMINI_API_BASE", "https://generativelanguage.googleapis.com?tenant=acme&key=stale-base-key")
+    endpoint: Final = "v1beta/files"
+    upstream: Final = respx_mock.get(url__startswith=f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(200, json={"files": []})
+    )
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/gemini/{endpoint}",
+        "raw_path": f"/gemini/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": b"KEY=sk-9876",
+        "headers": [(b"x-goog-api-key", b"sk-9876")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    response: Final = await gemini_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+    )
+
+    assert response.status_code == 200
+    assert upstream.call_count == 1
+    outbound: Final = upstream.calls[0].request
+    assert outbound.url.path == f"/{endpoint}"
+    assert dict(outbound.url.params) == {"tenant": "acme"}
+    assert outbound.headers.get_list("x-goog-api-key") == ["gemini-upstream-key"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_pass_through_forwards_interactions_revision_without_caller_auth(
+    respx_mock: "respx.MockRouter", httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import Request, Response
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        gemini_proxy_route,
+    )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-upstream-secret")
+    endpoint: Final = "v1beta/interactions"
+    upstream: Final = respx_mock.post(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(200, json={"id": "inter-123"})
+    )
+    body: Final = json.dumps({"model": "gemini-2.5-flash", "input": "hello"}).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/gemini/{endpoint}",
+        "raw_path": f"/gemini/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": b"key=sk-caller-virtual-key&alt=json",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"authorization", b"Bearer sk-caller-secret"),
+            (b"x-goog-api-key", b"sk-caller-goog-key"),
+            (b"x-litellm-api-key", b"sk-caller-litellm-key"),
+            (b"x-goog-user-project", b"caller-project"),
+            (b"api-revision", b"2026-05-20"),
+        ],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    response: Final = await gemini_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+    )
+
+    assert response.status_code == 200
+    assert upstream.call_count == 1
+    outbound: Final = upstream.calls[0].request
+    assert outbound.headers["api-revision"] == "2026-05-20"
+    assert outbound.headers.get_list("x-goog-api-key") == ["gemini-upstream-secret"]
+    assert "key" not in outbound.url.params
+    assert outbound.url.params["alt"] == "json"
+    assert "authorization" not in outbound.headers
+    assert "x-litellm-api-key" not in outbound.headers
+    assert "x-goog-user-project" not in outbound.headers
+
+
+@pytest.mark.asyncio
+async def test_gemini_pass_through_forwards_allowlisted_upload_headers_and_blocks_tunneling(
+    respx_mock: "respx.MockRouter", httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import Request, Response
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        gemini_proxy_route,
+    )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-upstream-secret")
+    endpoint: Final = "upload/v1beta/files"
+    upstream: Final = respx_mock.post(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"x-goog-upload-url": "https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=u1"},
+        )
+    )
+    body: Final = json.dumps({"file": {"display_name": "notes.txt"}}).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/gemini/{endpoint}",
+        "raw_path": f"/gemini/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": b"key=sk-caller-virtual-key&overwrite=true",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"x-goog-api-key", b"sk-caller-goog-key"),
+            (b"x-goog-upload-protocol", b"resumable"),
+            (b"x-goog-upload-command", b"upload"),
+            (b"x-goog-upload-command", b"finalize"),
+            (b"x-goog-upload-header-content-length", b"42"),
+            (b"x-goog-upload-header-content-type", b"text/plain"),
+            (b"x-goog-upload-header-authorization", b"Bearer injected"),
+            (b"x-goog-upload-header-x-goog-api-key", b"injected-key"),
+            (b"x-goog-upload-url", b"https://attacker.example/upload"),
+        ],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    response: Final = await gemini_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+    )
+
+    assert response.status_code == 200
+    assert upstream.call_count == 1
+    outbound: Final = upstream.calls[0].request
+    assert outbound.headers.get_list("x-goog-api-key") == ["gemini-upstream-secret"]
+    assert "key" not in outbound.url.params
+    assert outbound.url.params["overwrite"] == "true"
+    assert outbound.headers["x-goog-upload-protocol"] == "resumable"
+    assert outbound.headers["x-goog-upload-command"] == "upload, finalize"
+    assert outbound.headers["x-goog-upload-header-content-length"] == "42"
+    assert outbound.headers["x-goog-upload-header-content-type"] == "text/plain"
+    assert "x-goog-upload-header-authorization" not in outbound.headers
+    assert "x-goog-upload-header-x-goog-api-key" not in outbound.headers
+    assert "x-goog-upload-url" not in outbound.headers
+
+
+@pytest.mark.asyncio
+async def test_gemini_pass_through_filters_iap_and_proxy_key_headers_from_protocol_headers(
+    respx_mock: "respx.MockRouter", httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import Request, Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        gemini_proxy_route,
+    )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-upstream-secret")
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-secret")
+    monkeypatch.setattr(proxy_server, "general_settings", {"litellm_key_header_name": "api-revision"})
+
+    async def _iap_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+        request.state.iap_authenticated = True
+        return UserAPIKeyAuth(api_key="sk-caller-secret")
+
+    monkeypatch.setattr(llm_passthrough_endpoints, "user_api_key_auth", _iap_auth)
+    endpoint: Final = "upload/v1beta/files"
+    upstream: Final = respx_mock.post(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/abc"}})
+    )
+    body: Final = json.dumps({"file": {"display_name": "notes.txt"}}).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/gemini/{endpoint}",
+        "raw_path": f"/gemini/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"api-revision", b"sk-configured-proxy-key"),
+            (b"x-goog-upload-file-name", b"sk-configured-proxy-key"),
+            (b"x-goog-upload-protocol", b"resumable"),
+            (b"x-goog-upload-command", b"upload, sk-master-secret"),
+            (b"x-pass-x-goog-upload-header-authorization", b"Bearer tunneled"),
+            (b"x-pass-x-goog-upload-url", b"https://attacker.example/upload"),
+            (b"x-pass-x-goog-user-project", b"attacker-project"),
+            (b"x-pass-x-goog-upload-command", b"sk-caller-secret"),
+        ],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    response: Final = await gemini_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+    )
+
+    assert response.status_code == 200
+    assert upstream.call_count == 1
+    outbound: Final = upstream.calls[0].request
+    assert outbound.headers["x-goog-upload-protocol"] == "resumable"
+    assert "api-revision" not in outbound.headers
+    assert "x-goog-upload-file-name" not in outbound.headers
+    assert "x-goog-upload-command" not in outbound.headers
+    assert "x-goog-upload-header-authorization" not in outbound.headers
+    assert "x-goog-upload-url" not in outbound.headers
+    assert "x-goog-user-project" not in outbound.headers
 
 
 _GOOGLE_QUOTA_ERROR: Final = {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}}
