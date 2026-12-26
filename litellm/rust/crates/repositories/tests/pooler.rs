@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 use litellm_core_utils::billable_route::Category;
 use litellm_db::{Observer, Pools, QueryEvent};
 use litellm_db_resolve::{
-    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL, interpret,
+    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, Setting, interpret,
 };
 use litellm_db_testing::{MigratedPostgres, PoolMode, Pooler, PoolerImage};
 use litellm_repositories::TeamRepository;
@@ -68,7 +68,7 @@ async fn repositories_with_deadline(
     max_connections: u32,
     socket_timeout: Option<Duration>,
 ) -> Database {
-    let (endpoint, _) = interpret(WRITER_URL, url, &host_overlay(max_connections))
+    let (endpoint, _) = interpret(Setting::DatabaseUrl, url, &host_overlay(max_connections))
         .await
         .unwrap();
     Database::new(
@@ -182,7 +182,7 @@ async fn operations_cut_off_while_pgbouncer_is_saturated_leave_its_server_connec
     ));
     assert!(keys.find(&token, Side::Writer).await.unwrap().is_some());
 
-    let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay(1))
+    let (endpoint, _) = interpret(Setting::DatabaseUrl, pooler.url(), &host_overlay(1))
         .await
         .unwrap();
     let holder_pool = endpoint.pool().unwrap();
@@ -278,7 +278,7 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
     let pooler = Pooler::pgbouncer(PoolMode::Transaction, &postgres, server_connections)
         .await
         .unwrap();
-    let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay(2))
+    let (endpoint, _) = interpret(Setting::DatabaseUrl, pooler.url(), &host_overlay(2))
         .await
         .unwrap();
     let observer_pool = endpoint.pool().unwrap();

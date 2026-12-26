@@ -16,8 +16,6 @@ use std::path::PathBuf;
 
 use litellm_db::SslMode;
 
-use crate::query::{Key, Query, SslModeText};
-
 /// How quaint checks the server's certificate, as `sslaccept` spells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
 #[strum(serialize_all = "snake_case")]
@@ -122,38 +120,6 @@ impl Pending {
 }
 
 impl Requested {
-    pub(crate) fn read(query: &Query) -> Self {
-        let mode = query.ssl_mode();
-        let libpq_check = match mode {
-            SslModeText::VerifyCa => Some(CertificateVerifyMode::ChainOnly),
-            SslModeText::VerifyFull => Some(CertificateVerifyMode::ChainAndHost),
-            SslModeText::Disable
-            | SslModeText::Prefer
-            | SslModeText::Require
-            | SslModeText::Unknown => None,
-        };
-        let libpq_root_cert = query.get(Key::Sslrootcert);
-        let strict = query.get(Key::Sslaccept).map_or(
-            libpq_check.is_some() || libpq_root_cert.is_some(),
-            |accept| accept.parse() == Ok(SslAccept::Strict),
-        );
-        let verify = strict.then(|| Verify {
-            mode: libpq_check.unwrap_or(CertificateVerifyMode::ChainAndHost),
-            roots: query
-                .get(Key::Sslcert)
-                .or(libpq_root_cert)
-                .map_or(RootsOfTrust::System, |path| {
-                    RootsOfTrust::File(CaFile(path.into()))
-                }),
-        });
-        match (mode, verify) {
-            (SslModeText::Disable, _) => Self::Tls(Tls::Off),
-            (SslModeText::Prefer, Some(verify)) => Self::QuaintVerifyIfOffered(verify),
-            (SslModeText::Prefer | SslModeText::Unknown, None) => Self::Tls(Tls::IfOffered),
-            (_, verify) => Self::Tls(Tls::Required(verify)),
-        }
-    }
-
     pub(crate) fn settling(self, server: Server) -> Settling {
         match self {
             Self::Tls(tls) => Settling::Settled(Settled(tls)),
