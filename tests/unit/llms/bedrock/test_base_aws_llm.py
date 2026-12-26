@@ -3810,12 +3810,15 @@ def test_web_identity_access_denied_names_the_unsendable_external_id(
         service_error_code="AccessDenied",
         service_message="Not authorized to perform sts:AssumeRoleWithWebIdentity",
         http_status_code=403,
+        response_meta={"RequestId": "sts-request-id"},
     )
 
     with stubber, pytest.raises(ClientError) as raised:
         _web_identity_login(sts, deployment_external_id, env_external_id)
 
     assert raised.value.response["Error"]["Code"] == "AccessDenied"
+    assert raised.value.response["ResponseMetadata"]["RequestId"] == "sts-request-id"
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
     assert "Not authorized to perform sts:AssumeRoleWithWebIdentity. An external id is set" in str(raised.value)
     assert "AWS_EXTERNAL_ID" in str(raised.value)
 
