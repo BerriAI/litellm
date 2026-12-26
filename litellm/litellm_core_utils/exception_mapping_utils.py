@@ -828,6 +828,13 @@ def _anthropic_overload_status(original_exception: _ProviderHTTPException) -> in
     return 529 if isinstance(upstream_status, int) and upstream_status >= 500 else None
 
 
+# A 4xx's message can repeat what the request carried (a header value, a model id), so its text must not move it to
+# another class.
+def _client_error_status(original_exception: _ProviderHTTPException) -> int | None:
+    status_code: Final = getattr(original_exception, "status_code", None)
+    return status_code if isinstance(status_code, int) and 400 <= status_code < 500 else None
+
+
 def _map_anthropic_exception(
     *,
     model: str,
@@ -838,36 +845,39 @@ def _map_anthropic_exception(
     exception_provider: str,
     extra_information: str,
 ) -> None:
-    if (
+    client_error_status: Final = _client_error_status(original_exception)
+    may_narrow_to_a_bad_request: Final = client_error_status in (None, 400, 413)
+    names_the_context_window: Final = (
         "prompt is too long" in error_str
         or "prompt: length" in error_str
         or ExceptionCheckers.is_error_str_context_window_exceeded(error_str)
-    ):
+    )
+    if may_narrow_to_a_bad_request and names_the_context_window:
         raise ContextWindowExceededError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
         )
-    elif "overloaded_error" in error_str or "Overloaded" in error_str:
+    elif client_error_status is None and ("overloaded_error" in error_str or "Overloaded" in error_str):
         raise InternalServerError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
             provider_status_code=_anthropic_overload_status(original_exception),
         )
-    if "Invalid API Key" in error_str:
+    if client_error_status is None and "Invalid API Key" in error_str:
         raise AuthenticationError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
         )
-    if "content filtering policy" in error_str:
+    if may_narrow_to_a_bad_request and "content filtering policy" in error_str:
         raise ContentPolicyViolationError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
         )
-    if "Client error '400 Bad Request'" in error_str:
+    if may_narrow_to_a_bad_request and "Client error '400 Bad Request'" in error_str:
         raise BadRequestError(
             message=f"AnthropicError - {error_str}",
             model=model,
@@ -3065,12 +3075,16 @@ def exception_type(
             # The text of a twice-rejected request echoes the caller, so it must not pick the error class.
             echoes_the_request: Final = isinstance(original_exception, OpenAIRejectedResendError)
 
-            if not echoes_the_request and (
-                isinstance(original_exception, httpx.TimeoutException)
-                or "Request Timeout Error" in error_str
-                or "Request timed out" in error_str
-                or "Timed out generating response" in error_str
-                or "The read operation timed out" in error_str
+            if (
+                not echoes_the_request
+                and _client_error_status(mappable_exception) in (None, 408)
+                and (
+                    isinstance(original_exception, httpx.TimeoutException)
+                    or "Request Timeout Error" in error_str
+                    or "Request timed out" in error_str
+                    or "Timed out generating response" in error_str
+                    or "The read operation timed out" in error_str
+                )
             ):
                 exception_mapping_worked = True
 

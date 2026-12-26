@@ -528,6 +528,27 @@ mod tests {
         "401_AUTHENTICATION_FAILED"
     )]
     #[case::not_found(404, "model: nope", "NotFoundError", "404", "404_RESOURCE_NOT_FOUND")]
+    #[case::bad_request_naming_overloaded(
+        400,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0.name: 'Overloaded' is not a valid tool name"}}"#,
+        "BadRequestError",
+        "400",
+        "400_INVALID_REQUEST"
+    )]
+    #[case::not_found_naming_overloaded(
+        404,
+        r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-Overloaded"}}"#,
+        "NotFoundError",
+        "404",
+        "404_RESOURCE_NOT_FOUND"
+    )]
+    #[case::bad_request_with_a_text_code_naming_overloaded(
+        400,
+        r#"{"error":{"type":"invalid_request_error","code":"invalid_value","message":"tools[0].function.name: 'Overloaded' is not a valid name"}}"#,
+        "BadRequestError",
+        "400",
+        "400_INVALID_REQUEST"
+    )]
     #[case::too_large(
         413,
         "request too large",

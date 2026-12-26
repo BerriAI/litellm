@@ -2215,16 +2215,106 @@ def test_an_anthropic_529_stays_an_internal_server_error_that_carries_the_529(me
     )
 
 
-@pytest.mark.parametrize("status_code", [400, 404])
-def test_an_anthropic_client_error_naming_overloaded_carries_no_overload_status(status_code, quiet_exception_mapping):
-    with pytest.raises(litellm.InternalServerError) as raised:
+def _anthropic_error_body(error_type: str, message: str) -> str:
+    return json.dumps({"type": "error", "error": {"type": error_type, "message": message}})
+
+
+def _anthropic_beta_header_rejection(value: str) -> str:
+    return _anthropic_error_body(
+        "invalid_request_error", f"Unexpected value(s) `{value}` for the `anthropic-beta` header."
+    )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "expected_class"),
+    [
+        (400, _anthropic_beta_header_rejection("Overloaded"), litellm.BadRequestError),
+        (400, _anthropic_beta_header_rejection("overloaded_error"), litellm.BadRequestError),
+        (400, _anthropic_beta_header_rejection("Invalid API Key"), litellm.BadRequestError),
+        (400, _anthropic_beta_header_rejection("Request timed out"), litellm.BadRequestError),
+        (404, _anthropic_error_body("not_found_error", "model: claude-Overloaded"), litellm.NotFoundError),
+        (404, _anthropic_error_body("not_found_error", "model: claude-Invalid API Key"), litellm.NotFoundError),
+        (
+            404,
+            _anthropic_error_body("not_found_error", "model: claude-Client error '400 Bad Request'"),
+            litellm.NotFoundError,
+        ),
+        (429, _anthropic_error_body("rate_limit_error", "prompt is too long"), litellm.RateLimitError),
+        (401, _anthropic_error_body("authentication_error", "content filtering policy"), litellm.AuthenticationError),
+        (402, _anthropic_error_body("billing_error", "model: claude-Overloaded"), litellm.PaymentRequiredError),
+        (499, _anthropic_error_body("invalid_request_error", "model: claude-Overloaded"), litellm.BadRequestError),
+    ],
+    ids=[
+        "400-overloaded",
+        "400-overloaded-error",
+        "400-invalid-api-key",
+        "400-timed-out",
+        "404-overloaded",
+        "404-invalid-api-key",
+        "404-httpx-400",
+        "429-prompt-too-long",
+        "401-content-filter",
+        "402-overloaded",
+        "499-overloaded",
+    ],
+)
+def test_an_anthropic_4xx_keeps_its_status_whatever_text_it_repeats(
+    status_code: int, body: str, expected_class: type[openai.APIError], quiet_exception_mapping: None
+) -> None:
+    with pytest.raises(openai.APIError) as raised:
         exception_type(
             model="claude-opus-5-5",
-            original_exception=_UpstreamHTTPError(status_code=status_code, message="model: claude-Overloaded"),
+            original_exception=AnthropicError(status_code=status_code, message=body),
             custom_llm_provider="anthropic",
         )
 
-    assert raised.value.provider_status_code is None
+    assert (type(raised.value), raised.value.status_code) == (expected_class, status_code)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "expected_class"),
+    [
+        (
+            400,
+            _anthropic_error_body("invalid_request_error", "Output blocked by content filtering policy"),
+            litellm.ContentPolicyViolationError,
+        ),
+        (
+            413,
+            _anthropic_error_body("request_too_large", "prompt is too long: 250000 tokens > 200000 maximum"),
+            litellm.ContextWindowExceededError,
+        ),
+    ],
+    ids=["400-content-filter", "413-prompt-too-long"],
+)
+def test_an_anthropic_400_or_413_still_narrows_to_a_more_specific_bad_request(
+    status_code: int, body: str, expected_class: type[openai.APIError], quiet_exception_mapping: None
+) -> None:
+    with pytest.raises(openai.APIError) as raised:
+        exception_type(
+            model="claude-opus-5-5",
+            original_exception=AnthropicError(status_code=status_code, message=body),
+            custom_llm_provider="anthropic",
+        )
+
+    assert (type(raised.value), raised.value.status_code) == (expected_class, 400)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_class"),
+    [
+        ("Overloaded", litellm.InternalServerError),
+        ("Invalid API Key", litellm.AuthenticationError),
+        ("Request timed out.", litellm.Timeout),
+    ],
+)
+def test_an_anthropic_failure_without_a_status_is_still_classed_by_its_text(
+    message: str, expected_class: type[openai.APIError], quiet_exception_mapping: None
+) -> None:
+    with pytest.raises(openai.APIError) as raised:
+        exception_type(model="claude-opus-5-5", original_exception=Exception(message), custom_llm_provider="anthropic")
+
+    assert type(raised.value) is expected_class
 
 
 def test_an_anthropic_500_carries_its_own_status_as_the_provider_status(quiet_exception_mapping):
@@ -2486,6 +2576,35 @@ def test_a_timed_out_request_is_a_timeout_for_every_provider(provider, quiet_exc
         exception_type(
             model="test-model",
             original_exception=_UpstreamErrorWithMessage(TIMEOUT_MESSAGE, 408),
+            custom_llm_provider=provider,
+        )
+
+    assert raised.value.status_code == 408
+
+
+@pytest.mark.parametrize("provider", PROVIDERS_WITH_A_HANDLER)
+def test_a_client_error_quoting_a_timeout_keeps_its_status_class_for_every_provider(provider, quiet_exception_mapping):
+    expected_class, expected_status = _expected_for(provider, 400)
+
+    with pytest.raises(openai.APIError) as raised:
+        exception_type(
+            model="test-model",
+            original_exception=_UpstreamErrorWithMessage("Unexpected value `Request Timeout Error`", 400),
+            custom_llm_provider=provider,
+        )
+
+    assert (type(raised.value), raised.value.status_code) == (expected_class, expected_status)
+
+
+@pytest.mark.parametrize("status_code", [500, 503])
+@pytest.mark.parametrize("provider", PROVIDERS_WITH_A_HANDLER)
+def test_a_server_error_saying_its_request_timed_out_is_a_timeout_for_every_provider(
+    provider: str, status_code: int, quiet_exception_mapping: None
+) -> None:
+    with pytest.raises(litellm.Timeout) as raised:
+        exception_type(
+            model="test-model",
+            original_exception=_UpstreamErrorWithMessage("Request Timeout Error", status_code),
             custom_llm_provider=provider,
         )
 
