@@ -7117,6 +7117,44 @@ async fn a_failed_stream_is_never_recovered_on_a_deployment_that_already_failed(
     );
 }
 
+/// A stream cut after part of its answer falls back with a request that continues it. When
+/// no other deployment is left the walk returns to the stream's own, and an untried peer or a
+/// stream cut before any output keeps it out.
+#[rstest]
+#[case::the_only_deployment_left(true, &[("p1", 1), ("p2", 2)], &["p2"])]
+#[case::an_untried_peer_comes_first(true, &[("p1", 1), ("p2", 2), ("p3", 2)], &["p3"])]
+#[case::nothing_sent_yet(false, &[("p1", 1), ("p2", 2)], &[])]
+#[tokio::test]
+async fn a_stream_cut_after_output_resumes_on_its_own_deployment_when_no_other_is_left(
+    #[case] resumes_output: bool,
+    #[case] tiers: &[(&str, i64)],
+    #[case] sends: &[&str],
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = router(
+        tiered_pool(false, tiers),
+        json!({"num_retries": 0, "allowed_fails": 100}),
+        host.clone(),
+    );
+    router
+        .health()
+        .add_cooldown("p1", &server_error(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let cut = origin(json!({"deployment_id": "p2", "resumes_output": resumes_output}));
+    let _ = router
+        .router
+        .fallback_stream(
+            &*host,
+            Op::from("aresponses"),
+            request(),
+            cut,
+            server_error(),
+        )
+        .await;
+    assert_eq!(host.selected(), sends);
+}
+
 /// Whether the walk ever went back to a deployment that failed during the first level's
 /// retries. The picks within the retry budget are random, so every order of them is allowed.
 fn returns_to_a_retried_failure(sends: &[String], attempts: usize) -> bool {

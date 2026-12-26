@@ -3,6 +3,7 @@ import math
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Final, Generic, Protocol, TypeVar, runtime_checkable
 
 import anyio
@@ -144,27 +145,51 @@ def aiter_bytes_then_close(response: httpx.Response, *, chunk_size: int | None =
     return _yield_then_close(response.aiter_bytes(chunk_size=chunk_size), response)
 
 
-_FIRST_OUTPUT_READ: Final[ContextVar[anyio.CancelScope | None]] = ContextVar("first_output_read", default=None)
+class FirstOutputWatch:
+    """
+    A stream's first-output deadline, which the router arms with a fresh cancel scope for each read. A task started
+    during an earlier read keeps that read's context, so it reports output through the watch to the read in progress.
+    """
+
+    def __init__(self) -> None:
+        self._scope: anyio.CancelScope | None = None
+        self.arrived = False
+
+    @contextmanager
+    def read(self, scope: anyio.CancelScope) -> Generator[None, None, None]:
+        self._scope = scope
+        token: Final = _FIRST_OUTPUT_READ.set(_FirstOutputRead(scope=scope, watch=self))
+        try:
+            yield
+        finally:
+            _FIRST_OUTPUT_READ.reset(token)
+
+    def output_arrived(self) -> None:
+        scope: Final = self._scope
+        if scope is None or scope.cancel_called or anyio.current_time() >= scope.deadline:
+            return
+        self.arrived = True
+        scope.deadline = math.inf
 
 
-@contextmanager
-def first_output_read(scope: anyio.CancelScope) -> Generator[None, None, None]:
-    token: Final = _FIRST_OUTPUT_READ.set(scope)
-    try:
-        yield
-    finally:
-        _FIRST_OUTPUT_READ.reset(token)
+@dataclass(frozen=True, slots=True)
+class _FirstOutputRead:
+    scope: anyio.CancelScope
+    watch: FirstOutputWatch
+
+
+_FIRST_OUTPUT_READ: Final[ContextVar[_FirstOutputRead | None]] = ContextVar("first_output_read", default=None)
 
 
 def cut_at_first_output_deadline() -> bool:
-    scope: Final = _FIRST_OUTPUT_READ.get()
-    return scope is not None and scope.cancel_called
+    read: Final = _FIRST_OUTPUT_READ.get()
+    return read is not None and read.scope.cancel_called
 
 
 def first_output_arrived() -> None:
-    scope: Final = _FIRST_OUTPUT_READ.get()
-    if scope is not None and not scope.cancel_called:
-        scope.deadline = math.inf
+    read: Final = _FIRST_OUTPUT_READ.get()
+    if read is not None:
+        read.watch.output_arrived()
 
 
 def _yield_then_close_sync(chunks: Iterator[bytes], response: httpx.Response) -> Generator[bytes, None, None]:

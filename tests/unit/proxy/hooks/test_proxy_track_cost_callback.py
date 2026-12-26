@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.redact_messages import perform_redaction
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.llms.gemini.empty_image_response import UnservedImageError
+from litellm.models.tag import LiteLLM_TagTable
 from litellm.proxy._types import (
     ConfigGeneralSettings,
     ProxyErrorTypes,
@@ -4244,6 +4245,47 @@ def _model_access_group_kwargs(granted, served_model_id=None):
     }
 
 
+@pytest.mark.asyncio
+async def test_track_cost_callback_counts_no_spend_for_a_tag_created_after_the_request_finished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    finished: Final = datetime.now(timezone.utc)
+
+    async def rows(*_: object) -> Mapping[str, LiteLLM_TagTable]:
+        return {
+            "earlier": LiteLLM_TagTable(tag_name="earlier", created_at=finished - timedelta(seconds=1)),
+            "later": LiteLLM_TagTable(tag_name="later", created_at=finished + timedelta(seconds=1)),
+        }
+
+    counted: Final = AsyncMock()
+    cached: Final = AsyncMock()
+    proxy_logging: Final = MagicMock()
+    proxy_logging.db_spend_update_writer.update_database = AsyncMock(return_value=True)
+    proxy_logging.slack_alerting_instance.customer_spend_alert = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.read_tag_objects_batch", rows)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.increment_spend_counters", counted)
+    monkeypatch.setattr("litellm.proxy.proxy_server.update_cache", cached)
+
+    await ProxyDBLogger()._PROXY_track_cost_callback(
+        kwargs={
+            "call_type": "acompletion",
+            "model": "gpt-4o",
+            "litellm_params": {"metadata": {"user_api_key": "hashed-key"}},
+            "stream": False,
+            "standard_logging_object": {"response_cost": 0.25, "request_tags": ["earlier", "later"]},
+        },
+        completion_response=None,
+        start_time=finished,
+        end_time=finished,
+    )
+    await asyncio.sleep(0)
+
+    assert counted.await_args.kwargs["tags"] == ["earlier"]
+    assert cached.await_args.kwargs["tags"] == ["earlier"]
+
+
 async def _groups_charged_by_the_callback(kwargs, deployments=None):
     """The groups the callback hands the spend counters for one request.
 
@@ -5635,6 +5677,20 @@ async def test_a_charged_failure_row_carries_the_tier_the_provider_served_over_t
     assert rows[0].cost > 0
 
 
+@pytest.mark.parametrize(("cache_hit", "is_charged"), ((True, False), (False, True)))
+def test_a_refused_stream_served_from_the_cache_is_logged_with_its_usage_at_no_cost(
+    cache_hit: bool, is_charged: bool
+) -> None:
+    logging_obj: Final = _openai_logging_obj("refused-cached-stream", stream=True, call_type="atext_completion")
+    logging_obj.caching_details = {"cache_hit": cache_hit}
+    usage: Final = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+
+    logging_obj.record_assembled_response_for_failure(ModelResponse(model="gpt-5.6", usage=usage))
+
+    assert logging_obj.model_call_details["combined_usage_object"].total_tokens == 15
+    assert (logging_obj.model_call_details["response_cost"] > 0) is is_charged
+
+
 def test_a_billed_failure_is_surcharged_from_the_binding_the_proxy_stamped_beside_litellm_params() -> None:
     from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
     from litellm.proxy.hooks.proxy_track_cost_callback import _failure_row_with_customer_surcharge
@@ -5712,3 +5768,32 @@ def test_a_billed_failure_on_a_customer_bound_key_is_surcharged_from_either_meta
     assert cost == pytest.approx(1.02)
     recorded: Final = cast("Mapping[str, Mapping[str, object]]", kwargs["standard_logging_object"])
     assert recorded["cost_breakdown"]["customer_margin_amount"] == pytest.approx(0.02)
+
+
+@pytest.mark.asyncio
+async def test_failed_request_counts_no_spend_for_a_tag_created_after_it_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failed_at: Final = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+    async def rows(*_: object) -> Mapping[str, LiteLLM_TagTable]:
+        return {
+            "earlier": LiteLLM_TagTable(tag_name="earlier", created_at=failed_at - timedelta(seconds=1)),
+            "later": LiteLLM_TagTable(tag_name="later", created_at=failed_at + timedelta(seconds=1)),
+        }
+
+    counted: Final = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.read_tag_objects_batch", rows)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+
+    await ProxyDBLogger(spend_counters=lambda: counted)._raise_row_spend_counters(
+        UserAPIKeyAuth(api_key="hashed-key"),
+        "hashed-key",
+        None,
+        0.25,
+        {"standard_logging_object": {"request_tags": ["earlier", "later"]}},
+        failed_at,
+        finished_at=failed_at,
+    )
+
+    assert counted.await_args.kwargs["tags"] == ["earlier"]

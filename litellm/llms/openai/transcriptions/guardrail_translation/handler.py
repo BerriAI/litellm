@@ -1667,17 +1667,50 @@ def _hidden_by_either(word: str, kept: str, scanned: str, said: frozenset[str]) 
     return edit if plain else ""
 
 
+def _unplaced_repeats(said: tuple[str, ...], reply: str, aligned: tuple[str, ...]) -> frozenset[str]:
+    """Words said more than once that a reply with a different word count hid somewhere, so which one it hid is a guess"""
+    if len(_tokens(reply)) == len(said):
+        return frozenset()
+    times: Final = Counter(said)
+    return frozenset(
+        word for word, shown in zip(said, _normalized(aligned)) if times[word] > 1 and word and shown != word
+    )
+
+
+def _may_misplace(
+    repeats: frozenset[str], originals: tuple[str, ...], shown: tuple[str, ...], other: tuple[str, ...]
+) -> bool:
+    """True when the reply still shows a repeated word that it hid somewhere and the other scan hid somewhere too"""
+    said: Final = _normalized(originals)
+    still_shown: Final = frozenset(
+        word for word, original, kept in zip(said, originals, shown) if word in repeats and not _changed(original, kept)
+    )
+    return any(
+        _changed(original, hidden) for word, original, hidden in zip(said, originals, other) if word in still_shown
+    )
+
+
 def _confirmed(sent: str, carried: str, own: str) -> str:
     """A copy in another form keeps what it carried unless its own scan hides more, and hides what either one hid"""
-    if _hides_all(sent, carried, own):
-        return carried
-    if _hides_all(sent, own, carried):
-        return own
     originals: Final = _tokens(sent)
     kept: Final = _aligned_texts(originals, _tokens(carried), keep_added=False)
     scanned: Final = _aligned_texts(originals, _tokens(own), keep_added=False)
-    hidden: Final = partial(_hidden_by_either, said=frozenset(_normalized(originals)))
-    return _with_tokens(sent, map(hidden, originals, kept, scanned))
+    said: Final = _normalized(originals)
+    unplaced_kept: Final = _unplaced_repeats(said, carried, kept)
+    unplaced_scanned: Final = _unplaced_repeats(said, own, scanned)
+    if _hides_all(sent, carried, own):
+        return _with_tokens(sent, iter(kept)) if _may_misplace(unplaced_kept, originals, kept, scanned) else carried
+    if _hides_all(sent, own, carried):
+        return _with_tokens(sent, iter(scanned)) if _may_misplace(unplaced_scanned, originals, scanned, kept) else own
+    unplaced: Final = unplaced_kept | unplaced_scanned
+    hidden: Final = partial(_hidden_by_either, said=frozenset(said))
+    return _with_tokens(
+        sent,
+        (
+            "" if word in unplaced and not _changed(original, shown) else shown
+            for word, original, shown in zip(said, originals, map(hidden, originals, kept, scanned))
+        ),
+    )
 
 
 def _refuses(error: Exception) -> bool:
@@ -1688,12 +1721,14 @@ def _refuses(error: Exception) -> bool:
     return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
 
 
-async def _scanned_alone(scan: Callable[[tuple[str, ...]], Awaitable[tuple[str, ...]]], text: str) -> str | None:
-    """What the guardrail shows for one copy, or None when that scan breaks after the first one passed"""
+async def _scanned_alone(
+    scan: Callable[[tuple[str, ...]], Awaitable[tuple[str, ...]]], text: str, required: bool = False
+) -> str | None:
+    """What the guardrail shows for one copy, or None when the scan of a copy the reply can do without breaks"""
     try:
         replies: Final = await scan((text,))
     except Exception as error:
-        if _refuses(error):
+        if required or _refuses(error):
             raise
         verbose_proxy_logger.warning(
             "OpenAI Audio Transcription: guardrail failed on a transcript copy, returning it empty: %s",
@@ -1837,18 +1872,18 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 )
                 return tuple(guardrailed_inputs.get("texts") or ())
 
-            async def rescanned(text: str) -> str:
-                return await _scanned_alone(scan, text) or ""
+            async def rescanned(index: int, text: str) -> str:
+                return await _scanned_alone(scan, text, required=index == 0) or ""
 
             async def confirmed(index: int, carried_text: str) -> str:
-                own: Final = await _scanned_alone(scan, sent_texts[index])
+                own: Final = await _scanned_alone(scan, sent_texts[index], required=index == 0)
                 return "" if own is None else await asyncio.to_thread(_confirmed, sent_texts[index], carried_text, own)
 
             returned_texts: Final = await scan(sent_texts)
             carried, unscanned, reformed = await asyncio.to_thread(_carried_texts, response, sent_texts, returned_texts)
             applied: Final = tuple(
                 [
-                    await rescanned(text)
+                    await rescanned(index, text)
                     if index in unscanned
                     else await confirmed(index, text)
                     if index in reformed

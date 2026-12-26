@@ -351,19 +351,34 @@ def _warn_deprecated_bedrock_native_output_model_info() -> None:
     )
 
 
+def _is_copied_native_output_row(model_info: Mapping[str, object]) -> bool:
+    """Dashboards before v1.110 saved the cost map row back into the deployment, which looks like this pair."""
+    return (
+        model_info.get("supports_native_structured_output") is False
+        and model_info.get("supports_bedrock_native_structured_output") is True
+    )
+
+
 def _bedrock_native_output_flag(
     model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
 ) -> bool | None:
     deployment_info: Final = model_info or {}
     deployment_flag: Final = deployment_info.get("supports_native_structured_output")
-    if isinstance(deployment_flag, bool):
+    copied_row: Final = (
+        _is_copied_native_output_row(deployment_info)
+        and _bedrock_native_output_map_flag(model, custom_llm_provider) is True
+    )
+    if isinstance(deployment_flag, bool) and not copied_row:
         return deployment_flag
 
     deprecated_flag: Final = deployment_info.get("supports_bedrock_native_structured_output")
     if isinstance(deprecated_flag, bool):
         _warn_deprecated_bedrock_native_output_model_info()
         return deprecated_flag
+    return _bedrock_native_output_map_flag(model, custom_llm_provider)
 
+
+def _bedrock_native_output_map_flag(model: str, custom_llm_provider: str) -> bool | None:
     provider_model: Final = model if model.startswith(f"{custom_llm_provider}/") else f"{custom_llm_provider}/{model}"
     if custom_llm_provider == "bedrock_mantle":
         mantle_flag: Final = _map_native_output_flag((provider_model,))
@@ -428,7 +443,11 @@ def for_bedrock_json_tool_retry(litellm_params: Mapping[str, object]) -> Mapping
     return {
         **litellm_params,
         "model_info": {
-            **deployment_model_info(litellm_params),
+            **{
+                key: value
+                for key, value in deployment_model_info(litellm_params).items()
+                if key != "supports_bedrock_native_structured_output"
+            },
             "supports_native_structured_output": False,
         },
     }
@@ -633,13 +652,14 @@ BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES: Final = 64
 def _bedrock_batch_native_output_enabled(model: str, model_info: Mapping[str, object] | None) -> bool:
     deployment_info: Final = model_info or {}
     deployment_flag: Final = deployment_info.get("supports_native_structured_output")
-    if isinstance(deployment_flag, bool):
+    map_flag: Final = (
+        _bedrock_map_flag(model, "supports_bedrock_native_structured_output") is not False
+        if _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is True
+        else _bedrock_map_flag(model, "supports_native_structured_output") is True
+    )
+    if isinstance(deployment_flag, bool) and not (map_flag and _is_copied_native_output_row(deployment_info)):
         return deployment_flag
-    if deployment_info.get("supports_bedrock_native_structured_output") is False:
-        return False
-    if _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is True:
-        return _bedrock_map_flag(model, "supports_bedrock_native_structured_output") is not False
-    return _bedrock_map_flag(model, "supports_native_structured_output") is True
+    return deployment_info.get("supports_bedrock_native_structured_output") is not False and map_flag
 
 
 def bedrock_batch_record_takes_native_output(
@@ -2575,11 +2595,11 @@ class BedrockModelInfo(BaseLLMModelInfo):
         profile_id: Final = strip_bedrock_throughput_suffix(
             extract_model_name_from_bedrock_arn(split_bedrock_region_path(model)[1])
         )
+        if _OPENAI_FAMILY_MODEL_RE.search(base_model):
+            return "converse"
         if profile_id.startswith(_GEO_PREFIXES_ROUTED_BY_OWN_ROW):
             return "converse" if profile_id in litellm.bedrock_converse_models else None
         if base_model in litellm.bedrock_converse_models:
-            return "converse"
-        if _OPENAI_FAMILY_MODEL_RE.search(base_model):
             return "converse"
         return None
 

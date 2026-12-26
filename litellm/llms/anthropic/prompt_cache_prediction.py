@@ -213,6 +213,7 @@ class PromptCachePlan:
 class UnsupportedCachePlan:
     reason: Literal[
         "unsupported_prompt_shape",
+        "resumed_turn",
         "conflicting_cache_ttl",
         "too_many_cache_breakpoints",
         "invalid_cache_ttl_order",
@@ -359,6 +360,8 @@ def parse_cache_plan(body: Mapping[str, JsonValue]) -> PromptCachePlan | Unsuppo
         positions: Final = _positions(body)
     except ValidationError:
         return UnsupportedCachePlan("unsupported_prompt_shape")
+    if request.resumption is not None and "token" in request.resumption:
+        return UnsupportedCachePlan("resumed_turn")
     explicit: Final = tuple(
         (index, position.marker) for index, position in enumerate(positions) if position.marker is not None
     )

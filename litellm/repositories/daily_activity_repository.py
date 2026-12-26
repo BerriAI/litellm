@@ -1,8 +1,9 @@
 import asyncio
+import json
 import re
 import zlib
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from itertools import chain, groupby
@@ -319,8 +320,51 @@ class _ReadTransaction(Protocol):
     async def execute_raw(self, query: str, /, *args: object) -> int: ...
 
 
+class _ReadEngine(Protocol):
+    async def start_transaction(self, *, content: str) -> str: ...
+
+    async def commit_transaction(self, tx_id: str) -> None: ...
+
+    async def rollback_transaction(self, tx_id: str) -> None: ...
+
+
+class _EngineTransaction(_ReadTransaction, Protocol):
+    _tx_id: str | None
+
+    @property
+    def _engine(self) -> _ReadEngine: ...
+
+
 class _ReadConnection(Protocol):
-    def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AbstractAsyncContextManager[_ReadTransaction]: ...
+    def _copy(self) -> _EngineTransaction: ...
+
+
+@asynccontextmanager
+async def _repeatable_read_transaction(
+    database: _ReadConnection, *, max_wait: timedelta, timeout: timedelta
+) -> AsyncGenerator[_ReadTransaction]:
+    """Prisma's `tx()` cannot set an isolation level, and in pgbouncer mode no later statement can either."""
+    transaction: Final = database._copy()  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
+    engine: Final = transaction._engine  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
+    transaction_id: Final = await engine.start_transaction(
+        content=json.dumps(
+            {
+                "timeout": int(timeout.total_seconds() * 1000),
+                "max_wait": int(max_wait.total_seconds() * 1000),
+                "isolation_level": "RepeatableRead",
+            }
+        )
+    )
+    transaction._tx_id = transaction_id  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
+    try:
+        yield transaction
+    except BaseException:
+        try:
+            await engine.rollback_transaction(transaction_id)
+        except Exception as rollback_error:  # noqa: BLE001  # the report's own failure is the one to raise
+            verbose_proxy_logger.warning("Daily activity report rollback failed: %s", rollback_error)
+        raise
+    await engine.commit_transaction(transaction_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,12 +458,13 @@ class DailyActivityRepository:
         from litellm.proxy.db.db_span import db_span
         from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-        async with self._prisma_client.read_db.tx(
+        async with _repeatable_read_transaction(
+            self._prisma_client.read_db,
             max_wait=timedelta(seconds=constants.SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS),
             timeout=timedelta(minutes=5),
         ) as transaction:
             async with db_span("daily_activity_transaction", None):
-                await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                await transaction.execute_raw("SET TRANSACTION READ ONLY")
             groups: Final = await _pack_rollups(
                 transaction, build_aggregated_sql(scope, api_key_limit=api_key_limit), _GROUPING_ADAPTER
             )

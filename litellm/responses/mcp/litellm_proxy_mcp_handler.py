@@ -266,6 +266,18 @@ async def _group_granted_servers(user_api_key_auth: "UserAPIKeyAuth") -> frozens
         return frozenset()
 
 
+def _with_text_first(turn_items: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    text_parts: Final = tuple(
+        chain.from_iterable(
+            _OBJECT_LIST.validate_python(item["content"]) for item in turn_items if item.get("type") == "message"
+        )
+    )
+    return (
+        *(({"type": "message", "role": "assistant", "content": list(text_parts)},) if text_parts else ()),
+        *(item for item in turn_items if item.get("type") != "message"),
+    )
+
+
 class LiteLLM_Proxy_MCP_Handler:
     """
     Helper class with static methods for MCP integration with Responses API.
@@ -1437,8 +1449,13 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_results: Sequence[Mapping[str, object]],
         original_input: str | ResponseInputParam | None = None,
         preserve_reasoning: bool = False,
+        text_before_reasoning: bool = False,
     ) -> list[object]:
-        """Create follow-up input with tool results in proper format."""
+        """Create follow-up input with tool results in proper format.
+
+        ``text_before_reasoning`` moves the turn's text ahead of its reasoning and tool calls,
+        the order every target got before the turn was replayed as written.
+        """
         follow_up_input: Final[list[object]] = []
 
         # Add original user input if available to maintain conversation context
@@ -1450,8 +1467,8 @@ class LiteLLM_Proxy_MCP_Handler:
             else:
                 follow_up_input.append(original_input)
 
-        # Add the assistant message with function calls
-        assistant_message_content: Final[list[object]] = []
+        # Replay the assistant turn in the order the model wrote it: a provider that signs
+        # its reasoning rejects reasoning sent back on the other side of the text it sat next to
         turn_items: Final[list[Mapping[str, object]]] = []
 
         for output_item in response.output:
@@ -1477,26 +1494,19 @@ class LiteLLM_Proxy_MCP_Handler:
                 elif output_item.get("type") == "reasoning" and preserve_reasoning:
                     turn_items.append(output_item)
                 elif output_item.get("type") == "message":
-                    # Extract content from message
                     content = output_item.get("content", [])
-                    if isinstance(content, list):
-                        assistant_message_content.extend(content)
-                    else:
-                        assistant_message_content.append(content)
+                    # For example, gemini requires that function call turns come immediately after user turns,
+                    # so we should not add empty assistant messages
+                    if content:
+                        turn_items.append(
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": content if isinstance(content, list) else [content],
+                            }
+                        )
 
-        # Add assistant message only if there's actual content (not empty)
-        # For example, gemini requires that function call turns come immediately after user turns,
-        # so we should not add empty assistant messages
-        if assistant_message_content:
-            follow_up_input.append(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": assistant_message_content,
-                }
-            )
-
-        follow_up_input.extend(turn_items)
+        follow_up_input.extend(_with_text_first(turn_items) if text_before_reasoning else turn_items)
 
         # Add tool results (function call outputs)
         for tool_result in tool_results:
