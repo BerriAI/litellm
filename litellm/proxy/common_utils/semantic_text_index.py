@@ -6,9 +6,9 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, chain, islice, pairwise, repeat
+from itertools import accumulate, chain, islice, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeAlias
 
 from fastapi import HTTPException
 from openai import OpenAIError
@@ -109,19 +109,20 @@ def _deployment_tags(deployments: Sequence[Mapping[str, object]]) -> frozenset[s
     return frozenset(tag for tag in tags if isinstance(tag, str))
 
 
+def _fallback_targets(targets: object) -> tuple[object, ...]:
+    """A fallback entry's targets, which the router accepts as one group name or as a list of them."""
+    return _TAGS.validate_python(targets) if isinstance(targets, (list, tuple)) else (targets,)
+
+
 def _configured_fallbacks(router: Router) -> list[dict[str, list[str]]]:  # mutable-ok: fallback_chain's input shape
     """The router's `fallbacks` setting with every target reduced to the group it names."""
     from litellm.router_api import fallback_target_name
 
     configured: Final = router.settings().as_dict().get("fallbacks")
-    entries: Final = (as_str_mapping(entry) for entry in (_TAGS.validate_python(configured) if configured else ()))
+    entries: Final = (as_str_mapping(entry) for entry in _fallback_targets(configured or ()))
     return [
         {
-            group: [
-                name
-                for name in map(fallback_target_name, _TAGS.validate_python(targets) if targets else ())
-                if name is not None
-            ]
+            group: [name for name in map(fallback_target_name, _fallback_targets(targets)) if name is not None]
             for group, targets in entry.items()
         }
         for entry in entries
@@ -137,18 +138,28 @@ def _next_groups(
     from litellm.router_api import fallback_chain
 
     alias: Final = router.registry().resolve(name, kind="alias")
-    return frozenset((*(fallback_chain(fallbacks, name)[0] or ()), *((alias,) if isinstance(alias, str) else ())))
+    named, generic = fallback_chain(fallbacks, name)
+    targets: Final = named or (() if generic is None else fallbacks[generic].get("*", ()))
+    return frozenset((*targets, *((alias,) if isinstance(alias, str) else ())))
+
+
+class _Walk(NamedTuple):
+    reached: frozenset[str]
+    newest: frozenset[str]
 
 
 def _reachable_groups(router: Router, model: str) -> frozenset[str]:
     """`model` plus every group reached from it through an alias or a configured fallback, however many hops away."""
     fallbacks: Final = _configured_fallbacks(router)
-    widening: Final = accumulate(
-        repeat(None),
-        lambda reached, _: reached.union(*(_next_groups(router, fallbacks, name) for name in reached)),
-        initial=frozenset({model}),
+
+    def widened(walk: _Walk, _: None) -> _Walk:
+        found: Final = frozenset[str]().union(*(_next_groups(router, fallbacks, name) for name in walk.newest))
+        return _Walk(walk.reached | found, found - walk.reached)
+
+    start: Final = frozenset({model})
+    return next(
+        walk.reached for walk in accumulate(repeat(None), widened, initial=_Walk(start, start)) if not walk.newest
     )
-    return next(reached for reached, wider in pairwise(widening) if reached == wider)
 
 
 def _reachable_deployments(router: Router, model: str, team_id: str | None) -> tuple[Mapping[str, object], ...]:

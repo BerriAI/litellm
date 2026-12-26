@@ -243,9 +243,18 @@ async def test_a_hook_tag_picks_the_deployment_when_the_alias_points_at_a_wildca
     assert served == {(1.0, 0.0)}, "the hook's tag must route an alias whose target only a wildcard deployment serves"
 
 
+@pytest.mark.parametrize(
+    "fallbacks",
+    [
+        pytest.param([{"embed": ["embed-backup"]}], id="list of names"),
+        pytest.param([{"embed": [{"model": "embed-backup"}]}], id="model entries"),
+        pytest.param([{"*": ["embed-backup"]}], id="catch-all"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_hook_tag_picks_the_backup_deployment_after_the_main_model_fails(
     monkeypatch: pytest.MonkeyPatch,
+    fallbacks: list[dict[str, object]],
 ) -> None:
     monkeypatch.setattr(litellm, "callbacks", [_RouteToHookTag()])
     router: Final = Router(
@@ -261,7 +270,7 @@ async def test_a_hook_tag_picks_the_backup_deployment_after_the_main_model_fails
             },
             *_embed_pool("embed-backup", "openai/text-embedding-3-small"),
         ],
-        fallbacks=[{"embed": ["embed-backup"]}],
+        fallbacks=fallbacks,
         enable_tag_filtering=True,
         num_retries=0,
     )
