@@ -461,6 +461,16 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "lebrel": {
+    "base_url": "https://attested.lebrel.ai/v1",
+    "api_key_env": "LEBREL_API_KEY",
+    "api_base_env": "LEBREL_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
