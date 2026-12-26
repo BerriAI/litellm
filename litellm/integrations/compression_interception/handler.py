@@ -248,6 +248,8 @@ class CompressionInterceptionLogger(CustomLogger):
         # back, so these requests are compressed from the trigger on exactly as before #61439.
         resends_signed_history: Final = left_whole_until_overflow and binds_thinking and breaks_thinking
 
+        offers_read_back: Final = not left_whole_until_overflow or resends_signed_history
+
         async def compress_request(drops_left_out_tool_exchanges: bool, trigger: int) -> CompressedResult:
             return await asyncify(compress)(
                 messages=messages,
@@ -304,7 +306,7 @@ class CompressionInterceptionLogger(CustomLogger):
         )
         if rewrites_request:
             kwargs["messages"] = compressed["messages"]
-            if compressed_tools and not left_whole_until_overflow:
+            if compressed_tools and offers_read_back:
                 kwargs["tools"] = self._merge_tools(
                     existing_tools=cast(list[dict[str, object]] | None, kwargs.get("tools")),
                     compressed_tools=compressed_tools,
@@ -317,7 +319,7 @@ class CompressionInterceptionLogger(CustomLogger):
             if not call_id:
                 call_id = str(uuid.uuid4())
                 kwargs["litellm_call_id"] = call_id
-            self._compression_cache_by_call_id[call_id] = ({} if left_whole_until_overflow else cache, time.time())
+            self._compression_cache_by_call_id[call_id] = (cache if offers_read_back else {}, time.time())
             savings: Final = _compression_savings_from_counts(
                 original_tokens=compressed.get("original_tokens"),
                 compressed_tokens=compressed.get("compressed_tokens"),
