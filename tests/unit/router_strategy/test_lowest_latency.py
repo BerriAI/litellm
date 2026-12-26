@@ -549,7 +549,10 @@ async def test_the_logged_deployment_latencies_name_each_api_base_without_its_us
     url_password: Final = "pass" + "word-" + "x" * 8
     cache: Final = DualCache()
     handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
-    cache.set_cache(key=f"{MODEL_GROUP}_map", value={FAST_TTFT_ID: {"latency_normalized": [0.1]}})
+    cache.set_cache(
+        key=f"{MODEL_GROUP}_map",
+        value={FAST_TTFT_ID: {"latency_normalized": [0.1]}, SLOW_TTFT_ID: {"latency_normalized": [5.0]}},
+    )
     metadata: Final[dict[str, object]] = {}
 
     await handler.async_get_available_deployments(
@@ -557,13 +560,20 @@ async def test_the_logged_deployment_latencies_name_each_api_base_without_its_us
         healthy_deployments=[
             {
                 "model_info": {"id": FAST_TTFT_ID},
-                "litellm_params": {"api_base": f"https://user:{url_password}@fast.example.test/v1"},
-            }
+                "litellm_params": {"api_base": f"https://team-a:{url_password}@gateway.example.test/v1"},
+            },
+            {
+                "model_info": {"id": SLOW_TTFT_ID},
+                "litellm_params": {"api_base": f"https://team-b:{url_password}@gateway.example.test/v1"},
+            },
         ],
         request_kwargs={"stream": False, "metadata": metadata},
     )
 
-    assert metadata["_latency_per_deployment"] == {"https://*****@fast.example.test/v1": 0.1}
+    assert metadata["_latency_per_deployment"] == {
+        f"https://*****@gateway.example.test/v1 ({FAST_TTFT_ID})": 0.1,
+        f"https://*****@gateway.example.test/v1 ({SLOW_TTFT_ID})": 5.0,
+    }
 
 
 def _latency_router(routing_strategy_args: dict) -> Router:

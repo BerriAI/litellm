@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     safe_divide_seconds,
     subscript,
 )
-from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials, mask_url_userinfo
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
@@ -858,7 +858,11 @@ class LowestLatencyLoggingHandler(CustomLogger):
             # this helps a user to debug why the router picked a specfic deployment      #
             _deployment_api_base = _deployment.get("litellm_params", {}).get("api_base", "")
             if isinstance(_deployment_api_base, str):
-                _latency_per_deployment[mask_api_base_credentials(_deployment_api_base)] = selected_latency
+                _latency_per_deployment[
+                    mask_api_base_credentials(_deployment_api_base)
+                    if mask_url_userinfo(_deployment_api_base) == _deployment_api_base
+                    else f"{mask_api_base_credentials(_deployment_api_base)} ({item})"
+                ] = selected_latency
             # -------------- #
             # End of Debugging Logic
             # -------------- #

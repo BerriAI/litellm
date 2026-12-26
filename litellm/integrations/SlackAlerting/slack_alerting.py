@@ -1805,7 +1805,7 @@ Model Info:
         _atc: Final = self.alert_type_config.get(alert_type_name_str)
         if _atc is not None and _atc.digest:
             digest_api_base: Final = mask_api_base_credentials(api_base or "")
-            digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{digest_api_base}"
+            digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
             async with self.digest_lock:
                 now: Final = datetime.now()
                 if digest_key in self.digest_buckets:
