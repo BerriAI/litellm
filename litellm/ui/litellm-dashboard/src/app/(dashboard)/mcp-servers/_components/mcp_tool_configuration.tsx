@@ -192,7 +192,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   hasToolAllowlistInteraction = false,
   onToolAllowlistInteraction,
   keepsUnlisted = false,
-  serverPrefixes = NO_PREFIXES,
+  serverPrefixes,
   keyTools,
   externalTools,
   externalIsLoading,
@@ -225,7 +225,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
         ? bareSavedToolNames(
             savedAllowedTools,
             (externalTools ?? []).map((tool: ToolEntry) => tool.name),
-            serverPrefixes,
+            serverPrefixes ?? NO_PREFIXES,
           )
         : savedAllowedTools,
     [keepsUnlisted, savedAllowedTools, serverPrefixes, externalTools],
