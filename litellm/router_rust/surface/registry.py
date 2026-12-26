@@ -62,6 +62,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.cost.shared.batch_rates import carries_half_of_its_real_time_rate, flat_batch_field
+from litellm.cost.shared.inherited_cache_reads import cache_reads_capped_at_fresh_rates
 from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
@@ -731,10 +732,11 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     )
     tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
     tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
-    return {
+    clipped: Final = {
         **tiered_output,
         **_inherited_clip_rates(host, tiered_output, rates_model, provider, params.get("aws_region_name")),
     }
+    return cache_reads_capped_at_fresh_rates(clipped, priced, provider)
 
 
 def _bedrock_profile_pricing(backend_model: str, priced: Mapping[str, object]) -> Mapping[str, object]:

@@ -2156,7 +2156,7 @@ def test_bedrock_deployment_inherits_invoked_profile_around_custom_prices(
     output_field: Final = "output_cost_per_token" + (f"_{service_tier}" if service_tier != "default" else "")
     input_rate: Final = rate if field == input_field else catalog[input_field]
     output_rate: Final = rate if field == output_field else catalog[output_field]
-    cache_rate: Final = rate if field == "cache_read_input_token_cost" else 0.001
+    cache_rate: Final = rate if field == "cache_read_input_token_cost" else min(0.001, input_rate)
     assert completion_cost(
         model=model,
         completion_response=response,
@@ -2234,7 +2234,11 @@ def test_bedrock_deployment_keeps_custom_prices_when_profile_lookup_fails(
         0.0 if override == "input_cost_per_token_priority" and service_tier == "priority" else input_rate
     )
     cache_rate: Final = (
-        0.0 if override == "cache_read_input_token_cost" else (0.001 if inherit_configured else effective_input)
+        0.0
+        if override == "cache_read_input_token_cost"
+        else min(0.001, effective_input)
+        if inherit_configured
+        else effective_input
     )
     assert completion_cost(
         model=model,
