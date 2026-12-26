@@ -1,6 +1,7 @@
 """Build standalone core or gateway distributions from shared repository sources."""
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -35,7 +36,7 @@ def stage_core_distribution(source: Path, destination: Path, *, package: str = "
         ["uv", "version", "--short"], cwd=source, check=True, capture_output=True, text=True
     ).stdout.strip()
     ignored: Final = frozenset(
-        source / name
+        source / os.fsdecode(name)
         for name in subprocess.run(
             [
                 "git",
@@ -52,8 +53,7 @@ def stage_core_distribution(source: Path, destination: Path, *, package: str = "
             cwd=source,
             check=True,
             capture_output=True,
-            text=True,
-        ).stdout.split("\0")
+        ).stdout.split(b"\0")
         if name
     )
 
