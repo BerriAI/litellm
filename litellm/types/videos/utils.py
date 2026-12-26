@@ -23,6 +23,7 @@ VIDEO_STATUS_REQUEST_ID_SUFFIX: Final = "_video_status"
 POLLED_VIDEO_STATUS_KWARG: Final = "polled_video_status"
 VIDEO_ID_CALL_TYPES: Final = VIDEO_STATUS_CALL_TYPES | frozenset(
     {
+        "avideo_delete",
         "avideo_content",
         "video_content",
         "avideo_remix",
