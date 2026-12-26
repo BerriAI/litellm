@@ -1019,6 +1019,7 @@ from litellm.proxy.middleware.budget_reservation_release_middleware import (
     BudgetReservationReleaseMiddleware,
 )
 from litellm.proxy.middleware.litellm_response_headers_middleware import LiteLLMResponseHeadersMiddleware
+from litellm.proxy.middleware.malformed_host_header_middleware import MalformedHostHeaderMiddleware
 from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
 from litellm.proxy.plugin_routes import (
     register_plugins_from_config,
@@ -25334,6 +25335,7 @@ app.add_middleware(
     state=admission_control_state,
 )
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
+app.add_middleware(MalformedHostHeaderMiddleware)
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware

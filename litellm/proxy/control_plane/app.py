@@ -44,6 +44,7 @@ from litellm.proxy.control_plane.roles.router import router as roles_router
 from litellm.proxy.control_plane.store.dependencies import get_runtime_config
 from litellm.proxy.control_plane.store.postgres import PostgresStore
 from litellm.proxy.control_plane.usage.router import router as usage_router
+from litellm.proxy.middleware.malformed_host_header_middleware import MalformedHostHeaderMiddleware
 from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
 from litellm.proxy.scalar_reference import SCALAR_ASSET_PATH, mount_api_references
 from litellm.proxy.ui_static import get_ui_root_path, mount_control_plane_ui
@@ -316,4 +317,5 @@ def create_app(container: Container, license_check: License) -> FastAPI:
             api_prefix=api_prefix,
             existing_routes=existing_routes,
         )
+    app.add_middleware(MalformedHostHeaderMiddleware)
     return app

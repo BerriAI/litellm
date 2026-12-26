@@ -5379,6 +5379,25 @@ def test_request_route_is_the_route_the_request_is_dispatched_to(root_path: str,
     assert response.json() == {"dispatched": dispatched, "auth": dispatched}
 
 
+def test_request_route_comes_from_the_scope_when_the_host_header_cannot_be_parsed() -> None:
+    from litellm.proxy.auth.auth_utils import get_request_route
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "server": ("127.0.0.1", 4000),
+            "path": "/chat/completions",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(b"host", b"[1:2]")],
+        }
+    )
+
+    assert get_request_route(request) == "/chat/completions"
+
+
 class TestIsRequestBodySafeBlocksModelList:
     """model_list is an SDK-only field with no proxy API meaning; it must
     be rejected from the request body regardless of any opt-in."""

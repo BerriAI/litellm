@@ -1640,7 +1640,7 @@ def get_request_route(request: Request) -> str:
         if not isinstance(scope, dict):
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
-        raw_path: Final[str] = str(scope_fields.get("path", request.url.path))
+        raw_path: Final = scope_fields.get("path")
         root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", "")))
         if not isinstance(raw_path, str):
             return str(request.url.path)
