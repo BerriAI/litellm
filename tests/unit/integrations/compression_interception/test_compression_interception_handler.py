@@ -740,6 +740,47 @@ async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_wa
     assert sent_turn_three["tools"] == sent_turn_one["tools"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_thinking_session_on_a_binding_model_is_resent_the_compressed_history_it_was_signed_after(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    logger: Final = CompressionInterceptionLogger(
+        compression_trigger=2000, compression_target=1000, route_answers_retrieval=_route_that_answers_retrieval
+    )
+    thinking_request: Final = {"model": "gpt-4o", "thinking": {"type": "adaptive"}, "stream": stream}
+    turn_one: Final = [
+        _notes("gardening", "Tomatoes need six hours of sun and deep watering twice a week. "),
+        {"role": "assistant", "content": "Noted the gardening notes."},
+        _notes("medieval history", "The Hanseatic League tied Baltic trading towns together. "),
+        {"role": "assistant", "content": "Noted the history notes."},
+        _notes("astronomy", "Jupiter's Great Red Spot is a storm wider than Earth. "),
+        {"role": "assistant", "content": "Noted the astronomy notes."},
+        {"role": "user", "content": "Set the notes aside and think about what 17 times 23 is."},
+    ]
+    answer: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "17 times 23 is 391.", "signature": "sig-bound-to-turn-one"},
+            {"type": "text", "text": "391"},
+        ],
+    }
+    question: Final = {"role": "user", "content": "Are you sure?"}
+
+    sent_turn_one: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**thinking_request, "messages": list(turn_one)}, call_type=CallTypes.anthropic_messages
+    )
+    sent_turn_two: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**thinking_request, "messages": [*turn_one, answer, question]}, call_type=CallTypes.anthropic_messages
+    )
+
+    assert sent_turn_one is not None and sent_turn_two is not None
+    assert sent_turn_one["messages"] != turn_one
+    assert sent_turn_two["messages"] == [*sent_turn_one["messages"], answer, question]
+    assert sent_turn_two["tools"] == sent_turn_one["tools"]
+
+
 _MESSAGES: Final = TypeAdapter(list[dict[str, object]])
 _SAVINGS_METADATA: Final = TypeAdapter(dict[str, CompressionSavingsMetadata])
 
