@@ -114,6 +114,9 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
     if (waitsOnConfig(server)) return t("mcpServers.serverCard.oauthClient.configHint");
     if (server.oauth_client) return t("mcpServers.catalog.needs.client", { vendor: server.oauth_client.vendor_name });
     if (server.self_hosted) return t("mcpServers.catalog.needs.url");
+    if (server.auth_type && server.auth_type !== "oauth2" && server.auth_type !== "none") {
+      return t("mcpServers.catalog.needs.keys");
+    }
     if (server.url) return t("mcpServers.catalog.needs.localhost");
     return server.env_vars?.length ? t("mcpServers.catalog.needs.keys") : t("mcpServers.catalog.needs.command");
   };
