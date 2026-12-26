@@ -376,6 +376,7 @@
     "changes": {
       "differences": "变更内容",
       "previous": "变更前",
+      "noValue": "无值",
       "notSet": "未设置",
       "proposedValue": "提案值",
       "destination": "目标地址",
@@ -507,7 +508,8 @@
         "skills": "技能",
         "options": "其他模型设置",
         "headers": "要发送的请求头",
-        "forward": "要转发的请求头"
+        "forward": "要转发的请求头",
+        "temperature": "温度"
       },
       "submit": "提交审核",
       "propose": "提议修改",

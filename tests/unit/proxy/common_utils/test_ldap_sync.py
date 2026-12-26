@@ -906,6 +906,34 @@ async def test_disabled_users_past_the_per_run_limit_are_deactivated_on_the_next
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("rust_auth_stores")
+async def test_dry_run_lists_disabled_users_past_the_per_run_limit_on_the_next_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    from litellm.proxy.common_utils import ldap_sync
+
+    monkeypatch.setattr(ldap_sync, "DEACTIVATIONS_PER_RUN", 1)
+    prisma: Final = _disabled_alice_prisma(monkeypatch)
+    bob_dn: Final = "uid=bob,ou=people,dc=example,dc=org"
+    alice: Final = entry(ALICE, mail=["alice@example.com"], objectClass=["person"])
+    bob: Final = entry(bob_dn, mail=["bob@example.com"], objectClass=["person"])
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, bob_dn])], {ALICE: [alice], bob_dn: [bob]}, disabled=[alice, bob]
+    )
+    job: Final = job_for(prisma, connection, DEPROVISIONING.model_copy(update={"dry_run": True}))
+    disabled: Final = frozenset({"alice@example.com", "bob@example.com"})
+    with caplog.at_level("INFO", logger="LiteLLM Proxy"):
+        await job.deprovision_disabled(disabled, DEPROVISIONING, asyncio.get_running_loop().time() + 60)
+        await job.deprovision_disabled(disabled, DEPROVISIONING, asyncio.get_running_loop().time() + 60)
+    assert [record.getMessage() for record in caplog.records if "dry_run deactivate" in record.message] == [
+        "LDAP sync dry_run deactivate user_id=alice",
+        "LDAP sync dry_run deactivate user_id=bob",
+    ]
+    users: Final = prisma.writer_db.litellm_usertable.rows
+    assert [users[user_id].model_dump().get("metadata") for user_id in ("alice", "bob")] == [None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_user_skipped_for_a_shared_identity_does_not_keep_later_users_from_being_deactivated(
     monkeypatch: pytest.MonkeyPatch,
 ):

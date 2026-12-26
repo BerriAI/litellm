@@ -889,6 +889,39 @@ async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
 
 
 @pytest.mark.asyncio
+async def test_foundry_responses_effort_check_reads_the_deployment_base_model(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    model, refused_level = _gpt_5_row_disabling_a_level("azure_ai")
+    api_base: Final = "https://foundry-qa.services.ai.azure.com"
+    upstream: Final = respx_mock.post(url__regex=rf"{api_base}/openai/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_foundry_alias", model))
+    )
+    request: Final = {
+        "model": "azure_ai/responses-deployment",
+        "api_base": api_base,
+        "api_key": "fake-api-key",
+        "input": "hi",
+        "model_info": {"base_model": f"azure_ai/{model}"},
+    }
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        await litellm.aresponses(**request, reasoning={"effort": refused_level})
+    await litellm.aresponses(**request, reasoning={"effort": refused_level}, drop_params=True)
+    await litellm.aresponses(**request, reasoning={"effort": "medium"})
+
+    assert [json.loads(call.request.read()).get("reasoning") for call in upstream.calls] == [
+        None,
+        {"effort": "medium"},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_aresponses_forwards_prompt_managed_reasoning_effort(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ):
