@@ -1193,6 +1193,33 @@ def _sanitized_error_text(exc: Exception) -> str:
     return re.sub(r"https?://\S+", "<url>", str(exc))[:200]
 
 
+@dataclass(frozen=True, slots=True)
+class _UnreadBodyFetcher:
+    """GETs for the status and headers only: an MCP server may hold the body open as an endless event stream."""
+
+    client: httpx.AsyncClient
+
+    async def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        follow_redirects: bool | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
+    ) -> httpx.Response:
+        async with self.client.stream(
+            "GET",
+            url,
+            headers=headers,
+            follow_redirects=httpx.USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects,
+            timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+            extensions=dict(extensions) if extensions else None,
+        ) as response:
+            return response
+
+
 async def _mcp_server_reachability(
     server: MCPServer, *, timeout: float
 ) -> tuple[Literal["reachable", "unhealthy", "unknown"], str | None]:
@@ -6140,7 +6167,8 @@ class MCPServerManager:
             llm_provider=httpxSpecialProvider.MCP,
             params={"timeout": MCP_METADATA_TIMEOUT},
         )
-        return await async_safe_get(client, url)
+        # 0 sets no deadline here, so a pinned issuer still loads after the resource lookup ran out of time.
+        return await asyncio.wait_for(async_safe_get(client, url), timeout=MCP_METADATA_TIMEOUT or None)
 
     async def _descovery_metadata(
         self,
@@ -6187,7 +6215,7 @@ class MCPServerManager:
                 llm_provider=httpxSpecialProvider.MCP,
                 params={"timeout": MCP_METADATA_TIMEOUT},
             )
-            response: Final = await async_get_configured_url(client, server_url)
+            response: Final = await async_get_configured_url(_UnreadBodyFetcher(client.client), server_url)
             response.raise_for_status()
             (
                 authorization_servers,

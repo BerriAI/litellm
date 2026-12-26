@@ -158,8 +158,9 @@ async def test_discovery_accepts_only_endpoints_the_outbound_policy_allows(sourc
         return httpx.Response(401 if request.url.path == "/mcp" else 404)
 
     manager = MCPServerManager()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
-        with patch("litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client", return_value=client):
+    handler = _handler_answering(upstream)
+    async with handler.client:
+        with patch("litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client", return_value=handler):
             row = LiteLLM_MCPServerTable(
                 server_id="provider",
                 server_name="provider",
@@ -647,6 +648,28 @@ def test_custom_admission_header_controls_authorization_forwarding(
     )[1]
     assert upstream_headers == expected_headers
     assert _openapi_forwarded_extra_headers(server, raw_headers, user) == expected_headers
+
+
+def _handler_answering(respond: Callable[[httpx.Request], httpx.Response]) -> AsyncHTTPHandler:
+    return AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+
+
+def _bearer_scope_read_challenge(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(401, headers={"WWW-Authenticate": 'Bearer scope="read"'})
+
+
+class _OpenEventStream(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.read_started: Final = asyncio.Event()
+        self.closed: Final = asyncio.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.read_started.set()
+        await asyncio.Event().wait()
+        yield b": ping\n\n"
+
+    async def aclose(self) -> None:
+        self.closed.set()
 
 
 class TestMCPServerManager:
@@ -5252,12 +5275,6 @@ class TestMCPServerManager:
     ):
         manager = MCPServerManager()
 
-        mock_response = MagicMock(is_redirect=False)
-        mock_response.raise_for_status = MagicMock()
-
-        mock_client = MagicMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-
         mock_metadata = MCPOAuthMetadata(
             scopes=None,
             authorization_url="https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
@@ -5268,7 +5285,7 @@ class TestMCPServerManager:
         with (
             patch(
                 "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
-                return_value=mock_client,
+                return_value=_handler_answering(lambda request: httpx.Response(200)),
             ) as get_client,
             patch.object(
                 manager,
@@ -5309,11 +5326,6 @@ class TestMCPServerManager:
         full capability list."""
         manager = MCPServerManager()
 
-        mock_response = MagicMock(is_redirect=False)
-        mock_response.raise_for_status = MagicMock()
-        mock_client = MagicMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-
         authorization_server_metadata = MCPOAuthMetadata(
             scopes=["as.read", "as.write"],
             authorization_url="https://idp.example.com/authorize",
@@ -5323,7 +5335,7 @@ class TestMCPServerManager:
         with (
             patch(
                 "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
-                return_value=mock_client,
+                return_value=_handler_answering(lambda request: httpx.Response(200)),
             ),
             patch.object(
                 manager,
@@ -5340,6 +5352,132 @@ class TestMCPServerManager:
 
         assert result is not None
         assert result.scopes == ["resource.only"]
+
+    @pytest.mark.asyncio
+    async def test_descovery_metadata_closes_an_open_event_stream_unread(self):
+        body = _OpenEventStream()
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/mcp":
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=body)
+            return httpx.Response(404)
+
+        with patch(
+            "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
+            return_value=_handler_answering(respond),
+        ):
+            discovery = asyncio.create_task(
+                MCPServerManager()._discover_metadata_recording_attempts(
+                    "https://stream.example.com/mcp", allow_origin_fallback=False
+                )
+            )
+            body_read = asyncio.create_task(body.read_started.wait())
+            await asyncio.wait((discovery, body_read), return_when=asyncio.FIRST_COMPLETED)
+            body_read.cancel()
+            discovery.cancel()
+
+        assert not body.read_started.is_set()
+        assert body.closed.is_set()
+        metadata, attempts = await discovery
+        assert metadata is None
+        assert "HTTP 200 (no RFC 9728 challenge)" in attempts[0]
+
+    @pytest.mark.asyncio
+    async def test_descovery_metadata_refuses_a_resource_redirect_to_a_blocked_address(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(litellm, "user_url_validation", True)
+        locations: Final = MappingProxyType({"/mcp": "/mcp/", "/mcp/": "http://10.0.0.5/admin"})
+        requested: Final[list[str]] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            location: Final = locations.get(request.url.path)
+            return httpx.Response(200) if location is None else httpx.Response(307, headers={"Location": location})
+
+        with patch(
+            "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
+            return_value=_handler_answering(respond),
+        ):
+            metadata, attempts = await MCPServerManager()._discover_metadata_recording_attempts(
+                "https://moved.example.com/mcp", allow_origin_fallback=False
+            )
+
+        assert requested == ["https://moved.example.com/mcp", "https://moved.example.com/mcp/"]
+        assert metadata is None
+        assert "BlockedAddressError" in attempts[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["config", "database"])
+    async def test_startup_discovery_moves_past_metadata_that_never_finishes(
+        self, source: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        body: Final = _OpenEventStream()
+        documents: Final = MappingProxyType(
+            {
+                "/.well-known/oauth-protected-resource": {"authorization_servers": ["https://stuck.example.com"]},
+                "/.well-known/oauth-authorization-server": {
+                    "issuer": "https://stuck.example.com",
+                    "authorization_endpoint": "https://stuck.example.com/authorize",
+                    "token_endpoint": "https://stuck.example.com/token",
+                },
+            }
+        )
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/mcp":
+                return httpx.Response(200)
+            if request.url.path == "/.well-known/oauth-protected-resource/mcp":
+                return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=body)
+            document: Final = documents.get(request.url.path)
+            return httpx.Response(404) if document is None else httpx.Response(200, json=document)
+
+        monkeypatch.setenv("LITELLM_MCP_OAUTH_DISCOVERY_ON_STARTUP", "1")
+        manager: Final = MCPServerManager()
+        with (
+            patch(
+                "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
+                return_value=_handler_answering(respond),
+            ),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.MCP_METADATA_TIMEOUT", 1),
+        ):
+            if source == "config":
+                await asyncio.wait_for(
+                    manager.load_servers_from_config(
+                        {
+                            "stuck": {
+                                "url": "https://stuck.example.com/mcp",
+                                "transport": "http",
+                                "auth_type": "oauth2",
+                                "oauth2_flow": "authorization_code",
+                                "client_id": "qa-client",
+                            }
+                        }
+                    ),
+                    timeout=30,
+                )
+                server = next(iter(manager.config_mcp_servers.values()))
+            else:
+                server = await asyncio.wait_for(
+                    manager.build_mcp_server_from_table(
+                        LiteLLM_MCPServerTable(
+                            server_id="stuck",
+                            alias="stuck",
+                            url="https://stuck.example.com/mcp",
+                            transport=MCPTransport.http,
+                            auth_type=MCPAuth.oauth2,
+                            oauth2_flow="authorization_code",
+                            created_at=datetime.now(),
+                            updated_at=datetime.now(),
+                        ),
+                        credentials_are_encrypted=False,
+                    ),
+                    timeout=30,
+                )
+
+        assert body.read_started.is_set()
+        assert server.authorization_url == "https://stuck.example.com/authorize"
+        assert server.token_url == "https://stuck.example.com/token"
 
     @pytest.mark.asyncio
     async def test_fetch_single_authorization_server_metadata_supports_azure_issuer_path(
@@ -5537,21 +5675,6 @@ class TestMCPServerManager:
         manager = MCPServerManager()
         server_url = "https://example.com/public/mcp"
 
-        request = httpx.Request("GET", server_url)
-        response_obj = httpx.Response(
-            status_code=401,
-            request=request,
-            headers={"WWW-Authenticate": 'Bearer scope="read"'},
-        )
-
-        def raise_http_error():
-            raise httpx.HTTPStatusError("unauthorized", request=request, response=response_obj)
-
-        response_obj.raise_for_status = MagicMock(side_effect=raise_http_error)
-
-        mock_client = MagicMock()
-        mock_client.get = AsyncMock(return_value=response_obj)
-
         mock_metadata = MCPOAuthMetadata(
             scopes=None,
             authorization_url="https://example.com/auth",
@@ -5562,7 +5685,7 @@ class TestMCPServerManager:
         with (
             patch(
                 "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
-                return_value=mock_client,
+                return_value=_handler_answering(_bearer_scope_read_challenge),
             ),
             patch.object(
                 manager,
@@ -13837,22 +13960,11 @@ class TestOBOEndpointDiscovery:
         # resource origin is never assumed to be the IdP, so no token endpoint is invented.
         manager = MCPServerManager()
         server_url = "https://example.com/public/mcp"
-        request = httpx.Request("GET", server_url)
-        response_obj = httpx.Response(
-            status_code=401, request=request, headers={"WWW-Authenticate": 'Bearer scope="read"'}
-        )
-        response_obj.raise_for_status = MagicMock(
-            side_effect=lambda: (_ for _ in ()).throw(
-                httpx.HTTPStatusError("unauthorized", request=request, response=response_obj)
-            )
-        )
-        mock_client = MagicMock()
-        mock_client.get = AsyncMock(return_value=response_obj)
 
         with (
             patch(
                 "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
-                return_value=mock_client,
+                return_value=_handler_answering(_bearer_scope_read_challenge),
             ),
             patch.object(manager, "_fetch_oauth_metadata_from_resource", AsyncMock(return_value=([], None))),
             patch.object(manager, "_attempt_well_known_discovery", AsyncMock(return_value=([], None))),
@@ -14628,10 +14740,11 @@ class TestDiscoveryFailureLogging:
     Discovery failures used to die at debug level and the config-load path emitted no warning at
     all, so the only operator-facing signal was the bare 400 at /authorize."""
 
-    def _connect_error_client(self, url: str) -> MagicMock:
-        client = MagicMock()
-        client.get = AsyncMock(side_effect=httpx.ConnectError(f"[Errno 8] nodename nor servname provided for {url}"))
-        return client
+    def _connect_error_client(self, url: str) -> AsyncHTTPHandler:
+        def refuse(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError(f"[Errno 8] nodename nor servname provided for {url}", request=request)
+
+        return _handler_answering(refuse)
 
     @pytest.mark.asyncio
     async def test_descovery_metadata_warns_with_redacted_attempts_on_connect_error(self, caplog):
@@ -14672,12 +14785,10 @@ class TestDiscoveryFailureLogging:
     async def test_descovery_metadata_attempt_trail_names_each_failed_step(self, caplog):
         manager = MCPServerManager()
         url = "https://real-host.example.com/mcp-typo"
-        client = MagicMock()
-        client.get = AsyncMock(return_value=httpx.Response(404, request=httpx.Request("GET", url)))
         with (
             patch(
                 "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
-                return_value=client,
+                return_value=_handler_answering(lambda request: httpx.Response(404)),
             ),
             caplog.at_level(logging.WARNING, logger="LiteLLM"),
         ):
