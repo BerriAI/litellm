@@ -6,7 +6,10 @@ import {
   canCreateModels,
   canEditAutoRouter,
   canModifyModel,
+  canSetModelAccessGroups,
   modelCreationScope,
+  modelInfoToWrite,
+  withoutAccessGroups,
 } from "./modelPermissions";
 
 const teamWhere = (userId: string, role: string, teamId = "team-1"): Team[] =>
@@ -163,5 +166,41 @@ describe("team member auto routers", () => {
   ] as const)("allows own configuration edits only: %s", (...args) => {
     const [, actor, eligibleTeam, origin, expected] = args;
     expect(canEditAutoRouter(actor, [eligibleTeam], origin)).toBe(expected);
+  });
+});
+
+describe("canSetModelAccessGroups", () => {
+  it.each([
+    { who: "a proxy admin", actor: PROXY_ADMIN, allowed: true },
+    { who: "a team admin", actor: TEAM_ADMIN, allowed: false },
+    { who: "a view-only admin session", actor: VIEW_ONLY_ADMIN, allowed: false },
+  ])("answers $allowed for $who", ({ actor, allowed }) => {
+    expect(canSetModelAccessGroups(actor)).toBe(allowed);
+  });
+});
+
+describe("withoutAccessGroups", () => {
+  it("drops only access_groups", () => {
+    expect(withoutAccessGroups({ id: "m", team_id: "team-1", access_groups: ["g"] })).toEqual({
+      id: "m",
+      team_id: "team-1",
+    });
+  });
+});
+
+describe("modelInfoToWrite", () => {
+  const stored = ["a", "b"];
+
+  it.each([
+    { who: "a proxy admin adding a group", canSet: true, edited: ["a", "b", "c"], sent: ["a", "b", "c"] },
+    { who: "a team admin removing a group", canSet: false, edited: ["a"], sent: ["a"] },
+    { who: "a team admin removing every group", canSet: false, edited: [], sent: [] },
+    { who: "a team admin leaving groups as loaded", canSet: false, edited: ["a", "b"], sent: undefined },
+    { who: "a team admin adding a group", canSet: false, edited: ["a", "b", "c"], sent: undefined },
+    { who: "a team admin swapping a group", canSet: false, edited: ["a", "c"], sent: undefined },
+  ])("sends $sent for $who", ({ canSet, edited, sent }) => {
+    const written = modelInfoToWrite({ id: "m", access_groups: edited }, canSet, stored);
+    expect(written.access_groups).toEqual(sent);
+    expect(written.id).toBe("m");
   });
 });

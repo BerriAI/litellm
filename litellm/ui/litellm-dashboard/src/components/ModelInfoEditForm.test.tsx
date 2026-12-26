@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
@@ -37,6 +37,7 @@ const renderForm = ({
   modelInfo = {} as Record<string, unknown>,
   teams = [] as Team[],
   premiumUser = true,
+  canEditAccessGroups = true,
 } = {}) => {
   mockUseAuthorized.mockReturnValue({ premiumUser });
   return render(
@@ -58,6 +59,7 @@ const renderForm = ({
       onCancel={vi.fn()}
       onSubmit={onSubmit}
       modelAccessGroups={[]}
+      canEditAccessGroups={canEditAccessGroups}
       guardrailsList={[]}
       tagsList={{}}
       credentialsList={credentialsList}
@@ -91,6 +93,32 @@ describe("ModelInfoEditForm team picker", () => {
 
     await user.hover(screen.getByText("Team").querySelector("svg")!);
     expect(await screen.findByText(/This is an enterprise-only feature/)).toBeInTheDocument();
+  });
+});
+
+describe("ModelInfoEditForm model access groups", () => {
+  it("lets a proxy admin add a new group", () => {
+    renderForm({ canEditAccessGroups: true, modelInfo: { access_groups: ["team-group"] } });
+
+    expect(screen.getByText("team-group")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("Select existing groups or type to create new ones")).toBeInTheDocument();
+  });
+
+  it("lets a team admin remove a group but not add one", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ onSubmit, canEditAccessGroups: false, modelInfo: { access_groups: ["kept", "dropped"] } });
+
+    expect(screen.queryByPlaceholderText("Select existing groups or type to create new ones")).not.toBeInTheDocument();
+    const groupsInput = screen.getAllByRole("combobox").find((input) => input.getAttribute("placeholder") === "")!;
+    await user.click(within(screen.getByLabelText("dropped")).getByRole("button"));
+    await user.type(groupsInput, "new-group");
+    expect(screen.queryByRole("option", { name: "new-group" })).not.toBeInTheDocument();
+    await user.keyboard("{Enter}");
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    expect(onSubmit.mock.calls[0][0].model_access_group).toEqual(["kept"]);
   });
 });
 

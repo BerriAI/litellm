@@ -77,6 +77,26 @@ export interface ModelRowOrigin {
   isDbModel: boolean;
 }
 
+export const canSetModelAccessGroups = (actor: ModelActor): boolean => isWritableProxyAdmin(actor);
+
+export const storedAccessGroupNames = (stored: unknown): string[] =>
+  Array.isArray(stored) ? stored.filter((group): group is string => typeof group === "string") : [];
+
+export const withoutAccessGroups = (modelInfo: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(modelInfo).filter(([key]) => key !== "access_groups"));
+
+export const modelInfoToWrite = (
+  modelInfo: Record<string, unknown>,
+  canSetAccessGroups: boolean,
+  storedAccessGroups?: unknown,
+): Record<string, unknown> => {
+  if (canSetAccessGroups) return modelInfo;
+  const stored = storedAccessGroupNames(storedAccessGroups);
+  const edited = storedAccessGroupNames(modelInfo.access_groups);
+  const removesGroups = edited.length < stored.length && edited.every((group) => stored.includes(group));
+  return removesGroups ? { ...withoutAccessGroups(modelInfo), access_groups: edited } : withoutAccessGroups(modelInfo);
+};
+
 /** May this actor edit or delete this specific deployment? */
 export const canModifyModel = (
   actor: ModelActor,

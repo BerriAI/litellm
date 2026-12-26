@@ -36,7 +36,7 @@ import {
   isAutoRouterDeployment,
   isComplexityRouter as isComplexityRouterParams,
 } from "./add_model/auto_router_strategies";
-import { canEditAutoRouter, canModifyModel } from "@/utils/modelPermissions";
+import { canEditAutoRouter, canModifyModel, canSetModelAccessGroups, modelInfoToWrite } from "@/utils/modelPermissions";
 import { isProxyAdminTierRole, teamsUserCanAssign } from "@/utils/roles";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import DeleteResourceModal from "./common_components/DeleteResourceModal";
@@ -333,12 +333,17 @@ export default function ModelInfoView({
       }
       const { removedPrices, modelInfo } = modelInfoBoxSave(pricingEdit.stored, modelInfoBox, pricingPatch);
       const pricedLitellmParams = withoutRemovedPrices(updatedLitellmParams, removedPrices);
-      const formModelInfo: Record<string, unknown> = {
+      const editedModelInfo: Record<string, unknown> = {
         ...(modelInfo ?? modelData?.model_info),
         ...(values.model_access_group && { access_groups: values.model_access_group }),
         ...(values.health_check_model !== undefined && { health_check_model: values.health_check_model }),
         ...(values.team_id && { team_id: values.team_id }),
       };
+      const formModelInfo = modelInfoToWrite(
+        editedModelInfo,
+        canSetModelAccessGroups(actor),
+        modelData?.model_info?.access_groups,
+      );
       const updatedModelInfo = applyPtuModelInfo(formModelInfo, values, ptuCostAttributionEnabled);
       const paramsToRemove = [
         ...Object.keys(editableModelExtraParams(localModelData?.litellm_params ?? {})).filter(
@@ -730,6 +735,7 @@ export default function ModelInfoView({
                   onCancel={() => setIsEditing(false)}
                   onSubmit={handleModelUpdate}
                   modelAccessGroups={modelAccessGroups}
+                  canEditAccessGroups={canSetModelAccessGroups(actor)}
                   guardrailsList={guardrailsList}
                   tagsList={tagsList}
                   credentialsList={credentialsList}

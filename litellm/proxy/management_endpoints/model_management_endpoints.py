@@ -2114,6 +2114,12 @@ async def _patch_model_once(
             null_detaches="aws_session_tags" in removals,
         )
 
+        ModelManagementAuthChecks.can_user_add_access_groups(
+            model_info=effective_patch.model_info,
+            user_api_key_dict=user_api_key_dict,
+            existing_model_info=db_model.model_info,
+        )
+
         _raise_on_strategy_router_write_violation(
             incoming_params=incoming_params,
             existing_params=remaining_params,
@@ -2963,6 +2969,30 @@ def _canonical_session_tags(tags: Sequence[AwsSessionTag]) -> tuple[tuple[str, s
     return tuple(sorted((tag["Key"], tag["Value"]) for tag in tags))
 
 
+def _access_groups_value(model_info: ModelInfo | None) -> object:
+    extra: Final = model_info.model_extra if model_info is not None else None
+    return _STR_OBJECT_DICT.validate_python(extra).get("access_groups") if extra else None
+
+
+def _access_group_names(value: object) -> frozenset[str] | None:
+    if value is None or value == "":
+        return frozenset()
+    try:
+        items: Final = _OBJECT_LIST.validate_python(value)
+    except ValidationError:
+        return None
+    names: Final = tuple(item for item in items if isinstance(item, str))
+    return frozenset(names) if len(names) == len(items) else None
+
+
+def _listed_access_group_names(value: object) -> frozenset[str]:
+    try:
+        items: Final = _OBJECT_LIST.validate_python(value)
+    except ValidationError:
+        return frozenset()
+    return frozenset(item for item in items if isinstance(item, str))
+
+
 class ModelManagementAuthChecks:
     """
     Common auth checks for model management endpoints
@@ -3064,6 +3094,32 @@ class ModelManagementAuthChecks:
             type=ProxyErrorTypes.auth_error.value,
             code=status.HTTP_403_FORBIDDEN,
             param="aws_session_tags",
+        )
+
+    @staticmethod
+    def can_user_add_access_groups(
+        model_info: ModelInfo | None,
+        user_api_key_dict: UserAPIKeyAuth,
+        existing_model_info: ModelInfo | None = None,
+    ) -> Literal[True]:
+        if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return True
+        stored: Final = _access_groups_value(existing_model_info)
+        requested: Final = _access_groups_value(model_info)
+        written: Final = stored if requested is None else requested
+        written_names: Final = _access_group_names(written)
+        if _DECODED_JSON.dump_json(written) == _DECODED_JSON.dump_json(stored) or (
+            written_names is not None and written_names <= _listed_access_group_names(stored)
+        ):
+            return True
+        raise ProxyException(
+            message=(
+                "Only a proxy admin can add or change a model's access groups (model_info.access_groups). "
+                f"Others can keep or remove them. Your role={user_api_key_dict.user_role}."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param="access_groups",
         )
 
     @staticmethod
@@ -3601,6 +3657,11 @@ async def add_new_model(
 
         ModelManagementAuthChecks.can_user_set_aws_session_tags(
             litellm_params=model_params.litellm_params,
+            user_api_key_dict=user_api_key_dict,
+        )
+
+        ModelManagementAuthChecks.can_user_add_access_groups(
+            model_info=model_params.model_info,
             user_api_key_dict=user_api_key_dict,
         )
 
