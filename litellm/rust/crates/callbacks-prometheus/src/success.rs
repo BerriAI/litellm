@@ -315,12 +315,16 @@ impl Success<'_> {
         ] {
             self.emit.inc(name, &context, py_float(&value)?)?;
         }
-        let cache_write = cache_write_tokens(usage).map_or(Value::Null, Value::from);
-        let sparse = [
+        let (cached, cache_write) = if self.facts.is_cache_hit == Some(true) {
+            (Value::Null, Value::Null)
+        } else {
             (
-                "litellm_input_cached_tokens_metric",
                 py(usage.cached_tokens.as_ref()),
-            ),
+                cache_write_tokens(usage).map_or(Value::Null, Value::from),
+            )
+        };
+        let sparse = [
+            ("litellm_input_cached_tokens_metric", cached),
             ("litellm_input_cache_creation_tokens_metric", cache_write),
             (
                 "litellm_input_audio_tokens_metric",
@@ -521,6 +525,7 @@ impl Success<'_> {
                     self.emit
                         .inc("litellm_cached_tokens_metric", &context, total)?;
                 }
+                return Ok(());
             }
             Some(false) => {
                 self.check_tag_match(values)?;
@@ -966,6 +971,68 @@ mod tests {
             .into_iter()
             .map(|(_, series)| (series.value, series.sum))
             .collect()
+    }
+
+    const PROMPT_CACHE_COUNTERS: [&str; 6] = [
+        "litellm_provider_cache_read_input_tokens_metric",
+        "litellm_provider_cache_creation_input_tokens_metric",
+        "litellm_input_cached_tokens_metric",
+        "litellm_input_cache_creation_tokens_metric",
+        "litellm_cache_hits_metric",
+        "litellm_cached_tokens_metric",
+    ];
+
+    #[rstest]
+    #[case::provider_request(Some(false), vec![vec![25.0], vec![10.0], vec![25.0], vec![10.0], vec![], vec![]])]
+    #[case::response_cache_hit(Some(true), vec![vec![], vec![], vec![], vec![], vec![1.0], vec![100.0]])]
+    fn only_a_provider_request_counts_provider_prompt_cache_tokens(
+        #[case] is_cache_hit: Option<bool>,
+        #[case] counted: Vec<Vec<f64>>,
+    ) {
+        let store = Store::new(SeriesLimits::default(), Box::new(ManualClock::default()));
+        for name in PROMPT_CACHE_COUNTERS {
+            store
+                .register(FamilySpec {
+                    declared: name.to_owned(),
+                    documentation: "doc".to_owned(),
+                    kind: Kind::Counter,
+                    labelnames: vec!["model_group".to_owned()],
+                    excluded: Vec::new(),
+                    buckets: Vec::new(),
+                    mode: GaugeMode::All,
+                    is_wrapped: false,
+                    is_overflow_shared: true,
+                })
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        let mut facts = attempt(false, None, 20);
+        facts.is_cache_hit = is_cache_hit;
+        facts.usage = serde_json::from_value(json!({
+            "prompt_tokens": 80,
+            "completion_tokens": 20,
+            "total_tokens": 100,
+            "cached_tokens": 25,
+            "cache_creation_tokens": 10,
+        }))
+        .unwrap_or_else(|error| panic!("{error}"));
+        facts.cost = serde_json::from_value(json!({"response_cost": 0.5}))
+            .unwrap_or_else(|error| panic!("{error}"));
+
+        let head = record(&store, &facts, Step::SuccessHead, None);
+        let tail = record(&store, &facts, Step::SuccessTail, None);
+
+        assert_eq!(head.outcome.map_err(|error| format!("{error:?}")), Ok(()));
+        assert_eq!(tail.outcome.map_err(|error| format!("{error:?}")), Ok(()));
+        assert_eq!(
+            PROMPT_CACHE_COUNTERS
+                .into_iter()
+                .map(|name| observed(&store, name)
+                    .into_iter()
+                    .map(|(count, _)| count)
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            counted
+        );
     }
 
     #[rstest]

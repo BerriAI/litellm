@@ -27,7 +27,7 @@ resource "litellm_unified_access_group" "engineering" {
 
 * `access_group_name` - (Required) Display name of the unified access group.
 
-* `description` - (Optional) Description of the unified access group.
+* `description` - (Optional) Description of the unified access group. Removing it clears the description on the proxy. A description set outside Terraform is also cleared on the next apply when the config has none, unless `lifecycle { ignore_changes = [description] }` is set.
 
 * `access_model_names` - (Optional) Model names this access group grants access to.
 

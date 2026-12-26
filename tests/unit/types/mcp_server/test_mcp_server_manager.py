@@ -57,13 +57,15 @@ def _with_profiles() -> MCPServer:
     return _server(additional_auth=tuple(_PROFILE.validate_python(profile) for profile in _PROFILES))
 
 
-@pytest.mark.parametrize(
-    "fields", ({}, {"additional_auth": None}, {"additional_auth": ()}, {"auth_profiles_unreadable": False})
-)
+@pytest.mark.parametrize("fields", ({}, {"additional_auth": None}, {"auth_profiles_unreadable": False}))
 def test_a_server_without_profiles_dumps_none_of_the_profile_fields(fields: Mapping[str, object]) -> None:
     dumped: Final = _server(**fields).model_dump(mode="json")
     assert dumped.keys().isdisjoint(_PROFILE_FIELDS)
     assert dumped == _server().model_dump(mode="json")
+
+
+def test_a_dump_keeps_that_every_account_was_removed() -> None:
+    assert _server(additional_auth=()).model_dump(mode="json")["additional_auth"] == []
 
 
 @pytest.mark.parametrize("secret", _SECRETS)

@@ -38,7 +38,7 @@ from litellm.cost.shared.guardrail_cost import (
 )
 from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.api_route_to_call_types import is_responses_api_route
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     decoded_json_object,
@@ -260,7 +260,6 @@ def _redacted_payload(payload: object) -> object:
     return payload
 
 
-_RESPONSES_API_CALL_TYPES: Final = frozenset({CallTypes.responses, CallTypes.aresponses})
 _EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
 
 
@@ -372,13 +371,6 @@ def _overridden(guardrail: object, name: str) -> bool:
 
 def overrides_bedrock_call(guardrail: object) -> bool:
     return _overridden(guardrail, "apply_guardrail") or _overridden(guardrail, "make_bedrock_api_request")
-
-
-def _is_responses_api_route(request_route: str | None) -> bool:
-    if request_route is None:
-        return False
-    call_types: Final = get_call_types_for_route(request_route)
-    return call_types is not None and any(call_type in _RESPONSES_API_CALL_TYPES for call_type in call_types)
 
 
 class _JsonResponse(Protocol):
@@ -3223,7 +3215,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         # Responses-API events are neither chat-completions chunks nor raw
         # Anthropic SSE, so the assembly below cannot scan them; the unified
         # guardrail's translation layer can, with buffering semantics kept.
-        if _is_responses_api_route(user_api_key_dict.request_route):
+        if is_responses_api_route(user_api_key_dict.request_route):
             from litellm.llms.openai.responses.guardrail_translation.handler import (
                 rewrite_buffered_responses_stream,
             )

@@ -3,7 +3,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
 import React, { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useUISettings } from "./useUISettings";
+
+vi.mock("@/contexts/ControlPlaneContext", () => ({ useControlPlane: vi.fn(() => null) }));
 
 // Mock the networking function
 vi.mock("@/components/networking", () => ({
@@ -35,6 +38,7 @@ describe("useUISettings", () => {
 
     // Reset all mocks
     vi.clearAllMocks();
+    vi.mocked(useControlPlane).mockReturnValue(null);
   });
 
   const wrapper = ({ children }: { children: ReactNode }) =>
@@ -129,5 +133,23 @@ describe("useUISettings", () => {
 
     renderHook(() => useUISettings(), { wrapper });
     await waitFor(() => expect(getUiSettings).toHaveBeenCalledTimes(2));
+  });
+
+  it("reads each selected dataplane's own settings, and none before one is selected", async () => {
+    const select = (selected: string | null) =>
+      vi.mocked(useControlPlane).mockReturnValue({ selected } as ReturnType<typeof useControlPlane>);
+    const render = () => renderHook(() => useUISettings({ selectedDataplane: true }), { wrapper });
+    select(null);
+    expect(render().result.current.fetchStatus).toBe("idle");
+    expect(getUiSettings).not.toHaveBeenCalled();
+
+    vi.mocked(getUiSettings).mockResolvedValueOnce({ enable_change_requests: true }).mockResolvedValueOnce({});
+    select("east");
+    const east = render();
+    await waitFor(() => expect(east.result.current.data).toEqual({ enable_change_requests: true }));
+    select("west");
+    const west = render();
+    await waitFor(() => expect(west.result.current.data).toEqual({}));
+    expect(getUiSettings).toHaveBeenCalledTimes(2);
   });
 });

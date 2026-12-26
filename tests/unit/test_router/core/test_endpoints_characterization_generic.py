@@ -227,6 +227,377 @@ async def test_async_generic_endpoint_is_retried_with_the_router_num_retries(mak
     assert len(host.calls) == 3
 
 
+def _fails(host: EndpointHost, deployment_id: str) -> None:
+    host.answer(
+        f"openai/{deployment_id}",
+        litellm.InternalServerError(message="boom", llm_provider="openai", model=deployment_id),
+    )
+
+
+def _ocr_model_list() -> list[dict[str, object]]:  # mutable-ok: the Router takes a list
+    return [
+        deployment("document-ocr", "ocr", model_info={"mode": "ocr"}),
+        deployment("chat-fallback", "chat", model_info={"mode": "chat"}),
+        deployment("unset-fallback", "unset"),
+        deployment("ocr-fallback", "ocr2", model_info={"mode": "ocr"}),
+    ]
+
+
+async def test_an_ocr_fallback_skips_a_group_configured_for_another_mode(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "ocr")
+    _fails(host, "unset")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        fallbacks=[{"document-ocr": ["chat-fallback", "unset-fallback", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "unset", "ocr2"]
+
+
+@pytest.mark.parametrize(
+    ("chat_fallbacks", "called"),
+    [
+        (({"chat-fallback": ["ocr-fallback"]},), ["ocr", "chat", "ocr2"]),
+        (
+            ({"chat-fallback": ["chat-fallback-2"]}, {"chat-fallback-2": ["ocr-fallback"]}),
+            ["ocr", "chat", "chat2", "ocr2"],
+        ),
+    ],
+    ids=["own-fallback", "through-another-chat-group"],
+)
+async def test_an_ocr_fallback_tries_a_chat_group_whose_own_fallbacks_reach_an_ocr_group(
+    make_core: MakeCore,
+    host: EndpointHost,
+    chat_fallbacks: tuple[Mapping[str, list[str]], ...],  # mutable-ok: the fallbacks config shape
+    called: list[str],  # mutable-ok: deployments_called returns a list
+):
+    _fails(host, "ocr")
+    _fails(host, "chat")
+    _fails(host, "chat2")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("chat-fallback-2", "chat2", model_info={"mode": "chat"})],
+        fallbacks=[{"document-ocr": ["chat-fallback"]}, *chat_fallbacks],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == called
+
+
+@pytest.mark.parametrize(
+    "chat_fallback", ["chat-fallback-2", "ocr-fallback"], ids=["chat-only", "already-in-the-primary-chain"]
+)
+async def test_an_ocr_fallback_skips_a_chat_group_whose_own_fallbacks_reach_no_new_ocr_group(
+    make_core: MakeCore, host: EndpointHost, chat_fallback: str
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("chat-fallback-2", "chat2", model_info={"mode": "chat"})],
+        fallbacks=[{"document-ocr": ["chat-fallback", "ocr-fallback"]}, {"chat-fallback": [chat_fallback]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+async def test_an_ocr_fallback_still_tries_a_group_listing_a_chat_deployment_before_an_ocr_one(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            deployment("document-ocr", "ocr", model_info={"mode": "ocr"}),
+            deployment("mixed-fallback", "mixed-chat", model_info={"mode": "chat"}),
+            deployment("mixed-fallback", "mixed-ocr", model_info={"mode": "ocr"}),
+        ],
+        fallbacks=[{"document-ocr": ["mixed-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() in (["ocr", "mixed-chat"], ["ocr", "mixed-ocr"])
+
+
+def _cost_map_chat_model() -> str:
+    return next(
+        name
+        for name in sorted(litellm.open_ai_chat_completion_models)
+        if litellm.model_cost.get(name, {}).get("mode") == "chat"
+    )
+
+
+async def test_an_ocr_fallback_skips_a_group_with_no_mode_whose_model_the_cost_map_lists_for_chat(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment("priced-chat-fallback", "priced-chat", model=f"openai/{_cost_map_chat_model()}"),
+        ],
+        fallbacks=[{"document-ocr": ["priced-chat-fallback", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+async def test_an_ocr_fallback_still_tries_a_group_whose_mode_is_blank(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("blank-fallback", "blank", model_info={"mode": " "})],
+        fallbacks=[{"document-ocr": ["blank-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "blank"]
+
+
+@pytest.mark.parametrize("mode", ["OCR", " ocr", "ocr "])
+async def test_an_ocr_fallback_tries_a_group_whose_mode_says_ocr_in_any_case_or_spacing(
+    make_core: MakeCore, host: EndpointHost, mode: str
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("spelled-ocr-fallback", "spelled-ocr", model_info={"mode": mode})],
+        fallbacks=[{"document-ocr": ["spelled-ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "spelled-ocr"]
+
+
+@pytest.mark.parametrize("base_model_under", ["model_info", "litellm_params"])
+async def test_an_ocr_fallback_skips_a_group_with_no_mode_whose_base_model_the_cost_map_lists_for_chat(
+    make_core: MakeCore, host: EndpointHost, base_model_under: str
+):
+    _fails(host, "ocr")
+    base_model: Final = f"openai/{_cost_map_chat_model()}"
+    based_chat: Final = (
+        deployment("based-chat-fallback", "based-chat", model_info={"base_model": base_model})
+        if base_model_under == "model_info"
+        else deployment("based-chat-fallback", "based-chat", base_model=base_model)
+    )
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), based_chat],
+        fallbacks=[{"document-ocr": ["based-chat-fallback", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+def _cost_map_ocr_model() -> str:
+    return next(
+        name
+        for name, row in sorted(litellm.model_cost.items())
+        if row.get("mode") == "ocr" and name.startswith(f"{row.get('litellm_provider')}/")
+    )
+
+
+@pytest.mark.parametrize("base_model_under", ["model_info", "litellm_params"])
+async def test_an_ocr_fallback_tries_a_group_whose_model_the_cost_map_lists_for_ocr_despite_a_chat_base_model(
+    make_core: MakeCore, host: EndpointHost, base_model_under: str
+):
+    _fails(host, "ocr")
+    ocr_model: Final = _cost_map_ocr_model()
+    chat_base_model: Final = f"openai/{_cost_map_chat_model()}"
+    chat_based_ocr: Final = (
+        deployment(
+            "chat-based-ocr-fallback", "chat-based-ocr", model=ocr_model, model_info={"base_model": chat_base_model}
+        )
+        if base_model_under == "model_info"
+        else deployment("chat-based-ocr-fallback", "chat-based-ocr", model=ocr_model, base_model=chat_base_model)
+    )
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), chat_based_ocr],
+        fallbacks=[{"document-ocr": ["chat-based-ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "chat-based-ocr"]
+
+
+@pytest.mark.parametrize("priced", [False, True], ids=["unpriced-model", "priced-ocr-model"])
+async def test_an_ocr_fallback_tries_a_group_with_no_mode_when_another_group_labels_the_same_model_for_embeddings(
+    make_core: MakeCore, host: EndpointHost, priced: bool
+):
+    shared_model: Final = _cost_map_ocr_model() if priced else f"openai/shared-{uuid.uuid4().hex}"
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment("shared-ocr-fallback", "shared-ocr", model=shared_model),
+            deployment("shared-embedding", "shared-embedding", model=shared_model, model_info={"mode": "embedding"}),
+        ],
+        fallbacks=[{"document-ocr": ["shared-ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "shared-ocr"]
+
+
+async def test_an_ocr_fallback_tries_the_callers_team_model_that_shares_a_chat_groups_name(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment(
+                "team-t1-ocr",
+                "team-ocr",
+                model_info={"team_id": "T1", "team_public_model_name": "chat-fallback", "mode": "ocr"},
+            ),
+        ],
+        fallbacks=[{"document-ocr": ["chat-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={}, metadata={"user_api_key_team_id": "T1"})
+
+    assert host.deployments_called() == ["ocr", "team-ocr"]
+
+
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"model_group_alias": {"via-chat": "chat-fallback"}},
+        {
+            "routing_groups": [
+                {"group_name": "via-chat", "models": ["chat-fallback"], "routing_strategy": "simple-shuffle"}
+            ]
+        },
+    ],
+    ids=["alias", "routing-group"],
+)
+async def test_an_ocr_fallback_through_a_name_routing_to_a_chat_group_tries_the_callers_team_model_under_it(
+    make_core: MakeCore, host: EndpointHost, routing: dict[str, object]
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment(
+                "team-t1-ocr",
+                "team-ocr",
+                model_info={"team_id": "T1", "team_public_model_name": "chat-fallback", "mode": "ocr"},
+            ),
+        ],
+        fallbacks=[{"document-ocr": ["via-chat"]}],
+        num_retries=0,
+        **routing,
+    )
+
+    await core.aocr(model="document-ocr", document={}, metadata={"user_api_key_team_id": "T1"})
+
+    assert host.deployments_called() == ["ocr", "team-ocr"]
+
+
+async def test_an_ocr_fallback_skips_an_alias_of_a_chat_group(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        model_group_alias={"chat-alias": "chat-fallback"},
+        fallbacks=[{"document-ocr": ["chat-alias", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+async def test_an_ocr_fallback_through_a_wildcard_route_is_checked_by_the_requested_model(
+    make_core: MakeCore, host: EndpointHost
+):
+    chat_model: Final = f"openai/{_cost_map_chat_model()}"
+    _fails(host, "ocr")
+    host.answer(chat_model, litellm.InternalServerError(message="boom", llm_provider="openai", model=chat_model))
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("openai/*", "wildcard", model="openai/*")],
+        fallbacks=[{"document-ocr": [chat_model, "openai/unknown-ocr"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "wildcard"]
+
+
+async def test_an_ocr_call_with_no_ocr_capable_fallback_says_why_the_fallback_was_skipped(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        fallbacks=[{"document-ocr": ["chat-fallback"]}],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr"]
+    assert str(raised.value).endswith(
+        "LiteLLM: model group 'document-ocr' failed with the error above. "
+        "Fallback to chat-fallback was skipped because it cannot serve this call type."
+    )
+
+
+async def test_an_ocr_fallback_to_a_name_with_no_deployments_is_not_reported_as_skipped(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        fallbacks=[{"document-ocr": ["no-such-group"]}],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await core.aocr(model="document-ocr", document={})
+
+    assert "Fallback to no-such-group also failed" in str(raised.value)
+
+
+async def test_a_chat_call_still_falls_back_to_a_group_configured_for_chat(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "a")
+    core: Final = make_core(
+        model_list=[
+            deployment("a", "a", model_info={"mode": "chat"}),
+            deployment("b", "b", model_info={"mode": "chat"}),
+        ],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+    )
+
+    await core.acompletion(model="a", messages=MESSAGES)
+
+    assert host.deployments_called() == ["a", "b"]
+
+
 @pytest.mark.parametrize(
     "endpoint",
     [
@@ -520,6 +891,92 @@ async def test_a_plain_response_id_without_a_model_fails_with_type_error(make_co
     with pytest.raises(TypeError, match="missing 1 required positional argument: 'model'"):
         await core.aget_responses(response_id="resp_plain")
     assert host.calls == []
+
+
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+@pytest.mark.parametrize("response_id", ["resp_00000000000000000000000000000000", "invalid-response-id-xyz"])
+async def test_a_response_id_that_names_no_deployment_is_not_found(
+    make_core: MakeCore, host: EndpointHost, endpoint: str, response_id: str
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.NotFoundError) as raised:
+        await _call(core, endpoint, {"response_id": response_id, "model": None})
+    assert raised.value.status_code == 404
+    assert response_id in raised.value.message
+    assert "cannot tell which deployment holds this response id" in raised.value.message
+    assert host.calls == []
+
+
+class _RecordingLoggingObject:
+    def __init__(self) -> None:
+        self.dispatched: list[dict[str, object]] = []  # mutable-ok: the dispatches, in order
+
+    async def dispatch_failure_handlers(self, **kwargs: object) -> None:  # kwargs-ok: the dispatch arguments
+        self.dispatched.append(kwargs)
+
+
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+async def test_failure_callbacks_get_the_not_found_error_the_caller_gets_for_a_response_id_that_names_no_deployment(
+    make_core: MakeCore, endpoint: str
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    logging_obj: Final = _RecordingLoggingObject()
+    request: Final = {"response_id": "resp_plain", "model": None, "litellm_logging_obj": logging_obj}
+    with pytest.raises(litellm.NotFoundError) as raised:
+        await _call(core, endpoint, request)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    logged: Final = [dispatched["exception"] for dispatched in logging_obj.dispatched]
+    assert logged == [raised.value], f"callbacks saw {logged!r}, the caller got {raised.value!r}"
+
+
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+async def test_a_response_id_that_encodes_a_removed_deployment_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost, endpoint: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1")])
+    with pytest.raises(litellm.BadRequestError, match="model=d2"):
+        await _call(core, endpoint, {"response_id": ENCODED_RESPONSE_ID, "model": None})
+    assert host.calls == []
+
+
+async def test_a_plain_response_id_still_reaches_the_default_fallback(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["g"])
+    await core.aget_responses(response_id="resp_plain", model=None)
+    assert len(host.deployments_called()) == 1, host.calls
+
+
+async def test_a_default_fallback_that_names_no_deployment_stays_a_bad_request(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["missing"])
+    with pytest.raises(litellm.BadRequestError, match="model=missing"):
+        await core.aget_responses(response_id="resp_plain", model=None)
+    assert host.calls == []
+
+
+async def test_compacting_without_a_model_or_response_id_stays_a_bad_request(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.BadRequestError, match="model=None"):
+        await core.acompact_responses(input="hi", model=None)
+    assert host.calls == []
+
+
+async def test_compacting_without_a_model_but_with_a_stray_response_id_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.BadRequestError, match="model=None"):
+        await core.acompact_responses(input="hi", model=None, response_id="resp_plain")
+    assert host.calls == []
+
+
+async def test_a_bad_request_from_the_provider_behind_a_default_fallback_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["g"], num_retries=0)
+    host.answer("openai/d1", litellm.BadRequestError(message="bad include", llm_provider="openai", model="d1"))
+    host.answer("openai/d2", litellm.BadRequestError(message="bad include", llm_provider="openai", model="d2"))
+    with pytest.raises(litellm.BadRequestError, match="bad include"):
+        await core.aget_responses(response_id="resp_plain", model=None)
 
 
 @pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query"])
@@ -1007,6 +1464,18 @@ async def test_asearch_calls_the_named_search_tool_with_its_litellm_params(make_
     )
     assert _bucket(call.kwargs, "litellm_metadata")["model_group"] == "s"
     assert response._hidden_params["additional_headers"]["x-litellm-model-group"] == "s"  # pyright: ignore[reportAttributeAccessIssue]  # the scripted response
+
+
+@pytest.mark.parametrize("sent", [None, "", "another-cred"])
+async def test_asearch_keeps_the_tools_own_credential_name_over_the_requests(
+    make_core: MakeCore, host: EndpointHost, sent: str | None
+):
+    tools: Final = [
+        {"search_tool_name": "s", "litellm_params": {"search_provider": "tavily", "litellm_credential_name": "tool-cred"}}
+    ]
+    core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=tools)
+    await core.asearch(model="s", query="q", litellm_credential_name=sent)
+    assert host.calls[0].kwargs["litellm_credential_name"] == "tool-cred"
 
 
 async def test_asearch_with_an_unknown_tool_raises_value_error(make_core: MakeCore, host: EndpointHost):

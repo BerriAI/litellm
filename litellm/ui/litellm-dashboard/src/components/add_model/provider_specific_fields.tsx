@@ -19,6 +19,7 @@ import { isAnthropicProvider } from "../model_add/anthropic_federation";
 import type { ProviderFieldValidators } from "../model_add/credential_federation";
 
 interface ProviderSpecificFieldsProps {
+  pluginFields?: ProviderCredentialFieldMetadata[];
   selectedProvider: string | null;
   hiddenFieldKeys?: readonly string[];
   subscription?: boolean;
@@ -90,6 +91,7 @@ const providerFieldsByDisplayName: Record<string, ProviderCredentialField[]> = {
 
 const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
   selectedProvider,
+  pluginFields,
   hiddenFieldKeys,
   subscription = false,
   context = "credential",
@@ -192,6 +194,7 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
 
   const providerFields = React.useMemo(() => {
     if (selectedProvider === null) return [];
+    if (pluginFields) return pluginFields.map(mapFieldMetadataToUiField);
     // First try to resolve from the in-memory cache. We support both the
     // enum/display-name form and the raw provider slug (e.g. "petals").
     const cachedFields =
@@ -223,7 +226,7 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
       providerFieldsByDisplayName[providerInfo.litellm_provider] = mapped;
     }
     return mapped;
-  }, [selectedProviderEnum, selectedProvider, providerMetadata]);
+  }, [selectedProviderEnum, selectedProvider, providerMetadata, pluginFields]);
 
   const authTypeHiddenFieldKeys = React.useMemo(
     () => hiddenAuthFieldKeys(authTypes, selectedAuthType?.id ?? ""),
