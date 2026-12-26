@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, first_validation_error
@@ -2241,7 +2242,7 @@ _RESPONSES_WS_FIRST_FRAME_TYPES: Final = frozenset(
 async def _read_ws_model_from_first_frame(
     websocket: WebSocket,
     query_model: str | None = None,
-) -> tuple[str, str] | None:
+) -> tuple[object, str] | None:
     """Read the first WS frame and return (model, raw_message), or None on error.
 
     Sends an appropriate error frame and closes the socket before returning None.
@@ -2292,7 +2293,7 @@ async def _read_ws_model_from_first_frame(
     return model, first_message
 
 
-def _extract_model_from_first_ws_event(first_event: object) -> str | None:
+def _extract_model_from_first_ws_event(first_event: object) -> object:
     """Extract model from a response.create WS event, handling flat and nested formats.
 
     Flat:   {"type": "response.create", "model": "gpt-4o", ...}
@@ -2357,9 +2358,20 @@ def _responses_ws_failure_frame(failure: Exception) -> str:
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
 
 
+async def _caller_model_group_aliases(user_api_key_dict: UserAPIKeyAuth) -> object:
+    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
+
+    if llm_router is None:
+        return None
+    settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+    )
+    return settings.get("model_group_alias") if isinstance(settings, Mapping) else None
+
+
 async def _enforce_responses_ws_first_frame_model_auth(
     request: Request,
-    model: str,
+    model: object,
     user_api_key_dict: UserAPIKeyAuth,
     llm_router: "Router | None",
 ) -> None:
@@ -2972,9 +2984,13 @@ async def _responses_websocket_session(
     if result is None:
         return
     resolved_model, first_message = result
+    aliases: Final = await _caller_model_group_aliases(user_api_key_dict)
+    routed_model: Final = (
+        resolve_model_group_alias(aliases, resolved_model) if isinstance(resolved_model, str) else None
+    ) or resolved_model
 
     data: dict[str, object] = {
-        "model": resolved_model,
+        "model": routed_model,
         "websocket": websocket,
         "first_message": first_message,
     }
@@ -2991,7 +3007,7 @@ async def _responses_websocket_session(
     request: Final = Request(scope=scope)
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
 
-    _body_bytes: Final = json.dumps({"model": resolved_model}).encode()
+    _body_bytes: Final = json.dumps({"model": routed_model}).encode()
 
     async def return_body():
         return _body_bytes
@@ -3004,7 +3020,7 @@ async def _responses_websocket_session(
         if not model:
             await _enforce_responses_ws_first_frame_model_auth(
                 request=request,
-                model=resolved_model,
+                model=routed_model,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
@@ -3027,6 +3043,7 @@ async def _responses_websocket_session(
             user_api_base=user_api_base,
             route_type="_aresponses_websocket",
             skip_guardrails=True,
+            model_group_alias_router=llm_router,
         )
     except RateLimitError as e:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
@@ -3060,6 +3077,7 @@ async def _responses_websocket_session(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
+        responses_ws_socket_model_names=(resolved_model,),
         **_routing_hints_from_first_ws_frame(first_message),
     )
 

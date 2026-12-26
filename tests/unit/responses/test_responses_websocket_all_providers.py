@@ -350,6 +350,43 @@ class TestManagedWebSocketHandlerIntegration:
         assert captured["model"] == "bedrock_mantle/openai.gpt-5.5"
 
     @pytest.mark.asyncio
+    async def test_frame_repeating_the_socket_opening_name_reaches_the_connection_model(self, monkeypatch):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        async def empty_stream():
+            return
+            yield {}
+
+        aresponses: Final = AsyncMock(side_effect=lambda **kwargs: empty_stream())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="anthropic/claude-haiku-5-5",
+            logging_obj=Logging(
+                model="anthropic/claude-haiku-5-5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+            litellm_metadata={"model_group": "ws-target"},
+            socket_model_names=("ws-named",),
+        )
+
+        await handler._process_response_create(json.dumps({"type": "response.create", "model": "ws-named", "input": []}))
+
+        assert aresponses.await_args.kwargs["model"] == "anthropic/claude-haiku-5-5"
+
+    @pytest.mark.asyncio
     async def test_managed_socket_runs_the_frame_guard_on_every_turn(self, monkeypatch):
         import json
         from unittest.mock import AsyncMock, MagicMock
@@ -1149,6 +1186,40 @@ class TestManagedWebSocketHandlerIntegration:
         assert events[1]["response"]["status"] == "completed"
         assert events[1]["response"]["output"] == []
         assert events[1]["response"]["model"] == "gpt-5.5-mantle"
+
+    @pytest.mark.asyncio
+    async def test_warmup_ack_without_a_model_names_the_model_the_socket_opened_on(self, monkeypatch):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        monkeypatch.setattr(litellm, "aresponses", AsyncMock(side_effect=AssertionError("warmups never call")))
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="anthropic/claude-haiku-5-5",
+            logging_obj=Logging(
+                model="anthropic/claude-haiku-5-5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+            litellm_metadata={"model_group": "ws-hidden-target"},
+            socket_model_names=("ws-named",),
+        )
+
+        await handler._process_response_create(json.dumps({"type": "response.create", "generate": False, "input": []}))
+
+        completed: Final = json.loads(websocket.send_text.call_args_list[-1].args[0])
+        assert completed["type"] == "response.completed"
+        assert completed["response"]["model"] == "ws-named"
 
     @pytest.mark.asyncio
     async def test_warmup_previous_response_id_not_forwarded_to_provider(self, monkeypatch):
