@@ -1072,6 +1072,7 @@ SUBSCRIPTION_BACKED_PROVIDERS: Final = frozenset({"chatgpt"})
 PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL: Final = frozenset({"github_copilot"})
 A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS: Final = frozenset({"databricks_agent"})
 A2A_COMPLETION_BRIDGE_WORKING_MESSAGE: Final = "Processing request..."
+A2A_ALLOW_CONVENTION_CREDENTIAL_HEADERS_PARAM: Final = "allow_convention_credential_headers"
 
 LITELLM_EMBEDDING_PROVIDERS_SUPPORTING_INPUT_ARRAY_OF_TOKENS: Final = [
     "openai",
