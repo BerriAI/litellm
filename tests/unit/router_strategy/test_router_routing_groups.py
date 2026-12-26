@@ -67,22 +67,17 @@ def _build_router(routing_strategy="simple-shuffle", routing_groups=None):
     )
 
 
-def test_overlapping_models_across_groups_raises():
-    with pytest.raises(ValueError, match="appears in"):
-        _build_router(
-            routing_groups=[
-                {
-                    "group_name": "g1",
-                    "models": ["filtered-model"],
-                    "routing_strategy": "latency-based-routing",
-                },
-                {
-                    "group_name": "g2",
-                    "models": ["filtered-model"],
-                    "routing_strategy": "least-busy",
-                },
-            ],
-        )
+@pytest.mark.asyncio
+async def test_a_model_listed_by_two_groups_is_callable_through_each_group():
+    router = _build_router(
+        routing_groups=[
+            {"group_name": "g1", "models": ["filtered-model"], "routing_strategy": "latency-based-routing"},
+            {"group_name": "g2", "models": ["filtered-model", "other-model"], "routing_strategy": "least-busy"},
+        ],
+    )
+    assert await _candidate_ids(router, "g1") == ["deploy-1", "deploy-2"]
+    assert await _candidate_ids(router, "g2") == ["deploy-1", "deploy-2", "deploy-3"]
+    assert await _candidate_ids(router, "filtered-model") == ["deploy-1", "deploy-2"]
 
 
 def test_reserved_default_group_name_raises():
@@ -250,11 +245,11 @@ def test_failed_routing_groups_update_does_not_poison_later_strategy_changes(mon
     monkeypatch.setattr(litellm, "input_callback", [])
     router = _build_router(routing_groups=_single_latency_group())
 
-    with pytest.raises(ValueError, match="appears in"):
+    with pytest.raises(ValueError, match="group names must be unique"):
         router.update_settings(
             routing_groups=[
                 *_single_latency_group(),
-                {"group_name": "g2", "models": ["filtered-model"], "routing_strategy": "least-busy"},
+                {"group_name": "g1", "models": ["other-model"], "routing_strategy": "least-busy"},
             ],
         )
 
@@ -262,27 +257,6 @@ def test_failed_routing_groups_update_does_not_poison_later_strategy_changes(mon
 
     assert list(router.routing_groups) == ["g1"]
     assert [g["group_name"] for g in router.get_settings()["routing_groups"]] == ["g1"]
-
-
-def test_overlap_error_names_every_conflicting_model():
-    with pytest.raises(ValueError, match="appears in") as exc_info:
-        _build_router(
-            routing_groups=[
-                {
-                    "group_name": "g1",
-                    "models": ["filtered-model", "other-model"],
-                    "routing_strategy": "latency-based-routing",
-                },
-                {
-                    "group_name": "g2",
-                    "models": ["filtered-model", "other-model"],
-                    "routing_strategy": "least-busy",
-                },
-            ],
-        )
-    message = str(exc_info.value)
-    assert "'filtered-model' appears in 'g1' and 'g2'" in message
-    assert "'other-model' appears in 'g1' and 'g2'" in message
 
 
 def _rpm_limited_model_list():

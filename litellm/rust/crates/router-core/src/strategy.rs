@@ -1,7 +1,7 @@
 //! Which routing strategy picks for a request, and whose state it reads: a port of
 //! `Router._get_routing_context`. A per-request `routing_strategy` override wins, then the
-//! routing group the resolved model belongs to (called as the group, or as a member of a
-//! non-priority group), then the router's own strategy.
+//! routing group the resolved model belongs to (called as the group, or as a member of exactly
+//! one non-priority group), then the router's own strategy.
 
 use litellm_router_types::RoutingStrategy;
 
@@ -94,9 +94,82 @@ pub fn routing_context(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use litellm_router_types::RoutingGroupSpec;
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
+
+    fn registry_with_groups(groups: serde_json::Value) -> Registry {
+        let specs = ["m1", "m2"]
+            .into_iter()
+            .map(|name| {
+                serde_json::from_value(json!({
+                    "model_name": name,
+                    "litellm_params": {"model": format!("openai/{name}")},
+                    "model_info": {"id": name},
+                }))
+                .unwrap()
+            })
+            .collect();
+        let groups: Vec<RoutingGroupSpec> = serde_json::from_value(groups).unwrap();
+        Registry::build(specs, BTreeMap::new(), groups).unwrap()
+    }
+
+    #[rstest]
+    #[case::a_member_of_one_group(
+        json!([{"group_name": "g1", "models": ["m1"], "routing_strategy": "least-busy"}]),
+        ResolveKind::Group,
+        "m1",
+        (RoutingStrategy::LeastBusy, StrategyScope::Group("g1".to_owned()))
+    )]
+    #[case::a_member_of_two_groups_called_by_name(
+        json!([
+            {"group_name": "g1", "models": ["m1"], "routing_strategy": "least-busy"},
+            {"group_name": "g2", "models": ["m1", "m2"], "routing_strategy": "latency-based-routing"},
+        ]),
+        ResolveKind::Group,
+        "m1",
+        (RoutingStrategy::SimpleShuffle, StrategyScope::Default)
+    )]
+    #[case::each_group_called_by_name_keeps_its_strategy(
+        json!([
+            {"group_name": "g1", "models": ["m1"], "routing_strategy": "least-busy"},
+            {"group_name": "g2", "models": ["m1", "m2"], "routing_strategy": "latency-based-routing"},
+        ]),
+        ResolveKind::RoutingGroup,
+        "g2",
+        (RoutingStrategy::LatencyBased, StrategyScope::Group("g2".to_owned()))
+    )]
+    #[case::a_member_of_one_group_beside_an_overlap(
+        json!([
+            {"group_name": "g1", "models": ["m1"], "routing_strategy": "least-busy"},
+            {"group_name": "g2", "models": ["m1", "m2"], "routing_strategy": "latency-based-routing"},
+        ]),
+        ResolveKind::Group,
+        "m2",
+        (RoutingStrategy::LatencyBased, StrategyScope::Group("g2".to_owned()))
+    )]
+    fn a_model_listed_by_several_groups_routes_by_none_of_them_when_called_by_name(
+        #[case] groups: serde_json::Value,
+        #[case] kind: ResolveKind,
+        #[case] requested: &str,
+        #[case] expected: (RoutingStrategy, StrategyScope),
+    ) {
+        let registry = registry_with_groups(groups);
+        assert_eq!(
+            routing_context(
+                &registry,
+                &RoutingStrategy::SimpleShuffle,
+                None,
+                &kind,
+                requested
+            ),
+            expected
+        );
+    }
 
     #[rstest]
     #[case::honoured(Some("least-busy"), Some(RoutingStrategy::LeastBusy))]
