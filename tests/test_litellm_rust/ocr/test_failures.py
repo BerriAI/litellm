@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from collections.abc import Callable
@@ -52,7 +53,25 @@ sso_region = us-east-1
 [profile litellm-qa-cred-process-fails]
 credential_process = /bin/false
 region = us-east-1
+
+[profile litellm-qa-role-sso-source]
+role_arn = arn:aws:iam::123456789012:role/litellm-qa
+source_profile = litellm-qa-sso-logged-out
+region = us-east-1
+
+[profile litellm-qa-role-partial-source]
+role_arn = arn:aws:iam::123456789012:role/litellm-qa
+source_profile = litellm-qa-partial-keys
+region = us-east-1
 """
+SSO_START_URL: Final = "https://litellm-qa-never-logged-in.awsapps.com/start"
+SSO_SESSION: Final = "litellm-qa-never-logged-in"
+SSO_PORTAL_ERRORS: Final = {
+    401: "UnauthorizedException",
+    403: "ForbiddenException",
+    429: "TooManyRequestsException",
+    500: "InternalServerException",
+}
 UNUSABLE_AWS_PROFILES: Final = (
     (
         "litellm-qa-missing-profile",
@@ -520,3 +539,190 @@ async def test_ocr_contract_a_router_deployment_aws_profile_decides_the_credenti
     assert caught.value.llm_provider == "aws_textract"
     assert message in str(caught.value)
     assert server.requests == []
+
+
+def log_in_to_sso(home: Path) -> None:
+    cache: Final = home / ".aws" / "sso" / "cache"
+    cache.mkdir(parents=True)
+    token: Final = {
+        "startUrl": SSO_START_URL,
+        "region": "us-east-1",
+        "accessToken": "litellm-qa-sso-token",
+        "expiresAt": "2099-01-01T00:00:00Z",
+    }
+    for identifier in (SSO_START_URL, SSO_SESSION):
+        (cache / f"{hashlib.sha1(identifier.encode()).hexdigest()}.json").write_text(json.dumps(token))
+
+
+def answer_with(server: RecordingServer, status: int) -> None:
+    server.expected_requests = None
+    server.default_response = ResponseSpec(
+        body={"message": f"litellm-qa portal answered {status}"},
+        status=status,
+        headers={"x-amzn-errortype": SSO_PORTAL_ERRORS[status]},
+    )
+
+
+async def call_textract(server: RecordingServer, asynchronous: bool, **arguments: object) -> None:
+    await call(
+        server,
+        asynchronous,
+        model=TEXTRACT_MODEL,
+        document=dict(TEXTRACT_DOCUMENT),
+        aws_region_name="us-east-1",
+        num_retries=0,
+        **arguments,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("aws_profile_name", ["litellm-qa-sso-logged-out", "litellm-qa-sso-session-logged-out"])
+@pytest.mark.parametrize("status", [500, 429, 403])
+async def test_ocr_contract_an_sso_portal_failure_behind_a_valid_login_stays_a_server_error(
+    server: RecordingServer,
+    asynchronous: bool,
+    aws_profile_name: str,
+    status: int,
+    aws_config_file: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log_in_to_sso(tmp_path)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SSO", server.base_url)
+    answer_with(server, status)
+    with pytest.raises(litellm.APIConnectionError) as caught:
+        await call_textract(server, asynchronous, aws_profile_name=aws_profile_name)
+    assert caught.value.status_code == 500
+    assert "has no valid login" not in str(caught.value)
+    assert {request.path.split("?")[0] for request in server.requests} == {"/federation/credentials"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("aws_profile_name", ["litellm-qa-sso-logged-out", "litellm-qa-sso-session-logged-out"])
+async def test_ocr_contract_an_sso_portal_that_rejects_the_login_is_an_authentication_error(
+    server: RecordingServer,
+    asynchronous: bool,
+    aws_profile_name: str,
+    aws_config_file: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log_in_to_sso(tmp_path)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SSO", server.base_url)
+    answer_with(server, 401)
+    with pytest.raises(litellm.AuthenticationError) as caught:
+        await call_textract(server, asynchronous, aws_profile_name=aws_profile_name)
+    assert caught.value.status_code == 401
+    assert f"run `aws sso login --profile {aws_profile_name}`" in str(caught.value)
+    assert {request.path.split("?")[0] for request in server.requests} == {"/federation/credentials"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("status", [500, 403])
+async def test_ocr_contract_a_container_credentials_failure_behind_a_region_only_aws_profile_stays_a_server_error(
+    server: RecordingServer,
+    asynchronous: bool,
+    status: int,
+    aws_config_file: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_PROFILE", "litellm-qa-region-only")
+    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"{server.base_url}/container-credentials")
+    answer_with(server, status)
+    with pytest.raises(litellm.APIConnectionError) as caught:
+        await call_textract(server, asynchronous, aws_session_name=tmp_path.name)
+    assert caught.value.status_code == 500
+    assert "has no credentials" not in str(caught.value)
+    assert {request.path for request in server.requests} == {"/container-credentials"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_ocr_contract_a_default_profile_without_sso_login_is_an_authentication_error(
+    server: RecordingServer,
+    asynchronous: bool,
+    aws_config_file: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config: Final = tmp_path / "default-sso-config"
+    config.write_text(
+        f"[default]\nsso_start_url = {SSO_START_URL}\nsso_region = us-east-1\n"
+        "sso_account_id = 123456789012\nsso_role_name = LiteLLMQa\nregion = us-east-1\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    server.expected_requests = 0
+    with pytest.raises(litellm.AuthenticationError) as caught:
+        await call_textract(server, asynchronous)
+    assert caught.value.status_code == 401
+    assert "run `aws sso login --profile default`" in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("arguments", "aws_profile", "cause"),
+    [
+        (
+            {"aws_profile_name": "litellm-qa-role-sso-source"},
+            None,
+            "run `aws sso login --profile litellm-qa-sso-logged-out`",
+        ),
+        (
+            {"aws_profile_name": "litellm-qa-role-partial-source"},
+            None,
+            "the AWS profile litellm-qa-partial-keys sets aws_access_key_id without aws_secret_access_key",
+        ),
+        (
+            {"aws_role_name": "arn:aws:iam::123456789012:role/litellm-qa"},
+            "litellm-qa-sso-logged-out",
+            "run `aws sso login --profile litellm-qa-sso-logged-out`",
+        ),
+    ],
+    ids=["role-profile-sso-source", "role-profile-partial-source", "assumed-role-default-chain-sso-profile"],
+)
+async def test_ocr_contract_a_role_whose_source_credentials_the_caller_must_fix_is_an_authentication_error(
+    server: RecordingServer,
+    asynchronous: bool,
+    arguments: dict[str, str],
+    aws_profile: str | None,
+    cause: str,
+    aws_config_file: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if aws_profile is not None:
+        monkeypatch.setenv("AWS_PROFILE", aws_profile)
+    server.expected_requests = 0
+    with pytest.raises(litellm.AuthenticationError) as caught:
+        await call_textract(server, asynchronous, **arguments)
+    assert caught.value.status_code == 401
+    assert cause in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("variable", "cause"),
+    [
+        ("AWS_ACCESS_KEY_ID", "the environment sets AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY"),
+        ("AWS_SECRET_ACCESS_KEY", "the environment sets AWS_SECRET_ACCESS_KEY without AWS_ACCESS_KEY_ID"),
+    ],
+)
+async def test_ocr_contract_half_of_an_environment_key_pair_is_an_authentication_error(
+    server: RecordingServer,
+    asynchronous: bool,
+    variable: str,
+    cause: str,
+    aws_config_file: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(variable, "litellm-qa-environment-key")
+    server.expected_requests = 0
+    with pytest.raises(litellm.AuthenticationError) as caught:
+        await call_textract(server, asynchronous)
+    assert caught.value.status_code == 401
+    assert cause in str(caught.value)
