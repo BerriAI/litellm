@@ -29,7 +29,7 @@ from openai.types.responses.response_create_params import ResponseInputParam
 from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomParam
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -299,7 +299,13 @@ class _InstructionPart(TypedDict):
     text: ReadOnly[str]
 
 
-_INSTRUCTION_PARTS_ADAPTER: Final = TypeAdapter(list[_InstructionPart])
+class _InstructionPartObject(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    text: str
+
+
+_INSTRUCTION_PARTS_ADAPTER: Final = TypeAdapter(list[_InstructionPart | _InstructionPartObject])
 
 
 def _is_instruction_part_list(value: object) -> bool:

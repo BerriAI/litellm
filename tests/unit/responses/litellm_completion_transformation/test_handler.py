@@ -1785,6 +1785,36 @@ def test_bridged_anthropic_turn_sends_instruction_parts_as_its_system_prompt(
     assert [block["text"] for block in sent["system"]] == ["Reply only with the word FRENCH."]
 
 
+@pytest.mark.asyncio
+async def test_router_never_cools_down_a_deployment_for_a_malformed_bridge_field(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hosts: Final = ("deployment-a", "deployment-b")
+    routes: Final = {host: _bridged_chat_reply(respx_mock, monkeypatch, f"http://{host}.example/v1") for host in hosts}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "openai/chat_completions/chat-model",
+                    "api_base": f"http://{host}.example/v1",
+                    "api_key": "test-key",
+                },
+                "model_info": {"id": host, "allowed_fails_policy": {"BadRequestErrorAllowedFails": 1}},
+            }
+            for host in hosts
+        ],
+        num_retries=0,
+    )
+
+    for _ in range(4):
+        with pytest.raises(litellm.BadRequestError):
+            await router.aresponses(model="chat", input="Reply with exactly the word BANANA.", truncation="bogus")
+    await router.aresponses(model="chat", input="Reply with exactly the word BANANA.")
+
+    assert sum(route.call_count for route in routes.values()) == 1
+
+
 @pytest.mark.parametrize("instructions", [5, True, 5.5], ids=["int", "bool", "float"])
 def test_pre_call_hooks_still_read_a_request_whose_instructions_are_not_iterable(instructions: object) -> None:
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(

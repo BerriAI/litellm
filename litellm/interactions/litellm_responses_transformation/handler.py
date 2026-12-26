@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mappin
 from typing import Final
 
 import litellm
-from litellm.exceptions import BadRequestError
+from litellm.exceptions import MalformedRequestFieldError
 from litellm.interactions.litellm_responses_transformation.streaming_iterator import (
     LiteLLMResponsesInteractionsStreamingIterator,
 )
@@ -64,7 +64,7 @@ class LiteLLMResponsesInteractionsHandler:
             stream=stream,
             **kwargs,
         )
-        if isinstance(transformed, BadRequestError):
+        if isinstance(transformed, MalformedRequestFieldError):
             raise transformed
         responses_request: Final = transformed
 

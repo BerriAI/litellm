@@ -13,7 +13,11 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.caching.caching import responses_input_message_count, with_caller_message_count
-from litellm.exceptions import BadRequestError, UnknownPreviousResponseError, UnresolvablePreviousResponseError
+from litellm.exceptions import (
+    MalformedRequestFieldError,
+    UnknownPreviousResponseError,
+    UnresolvablePreviousResponseError,
+)
 from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allowed_tools_tool_choice
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -138,14 +142,14 @@ def _invalid_previous_response_id(
 
 def _malformed_bridge_field(
     name: str, expected: str, value: object, model: str, provider: str | None
-) -> BadRequestError:
+) -> MalformedRequestFieldError:
     wrong_value: Final = name == "truncation" and isinstance(value, str)
     message: Final = (
         f"Invalid value for '{name}': expected {expected}"
         if wrong_value
         else invalid_type_message(name, value, expected)
     )
-    return BadRequestError(
+    return MalformedRequestFieldError(
         message=message,
         model=model,
         llm_provider=provider or "",
@@ -160,7 +164,7 @@ def _malformed_bridge_field(
 
 def _with_usable_bridge_fields(
     request: ResponsesAPIOptionalRequestParams, model: str, provider: str | None, drop_params: bool
-) -> ResponsesAPIOptionalRequestParams | BadRequestError:
+) -> ResponsesAPIOptionalRequestParams | MalformedRequestFieldError:
     malformed: Final = malformed_bridge_fields(request)
     if not malformed:
         return request
@@ -296,7 +300,7 @@ class LiteLLMCompletionTransformationHandler:
             custom_llm_provider,
             drop_params,
         )
-        if isinstance(usable_request, BadRequestError):
+        if isinstance(usable_request, MalformedRequestFieldError):
             raise usable_request
         request: Final = usable_request
         hoisted: Final = hoist_additional_tools(

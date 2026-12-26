@@ -12,7 +12,7 @@ from typing import Final, Protocol, cast
 
 from pydantic import BaseModel
 
-from litellm.exceptions import BadRequestError
+from litellm.exceptions import MalformedRequestFieldError
 from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     billed_usage_cost,
@@ -40,9 +40,9 @@ class _IsoFormattable(Protocol):
     def isoformat(self) -> object: ...
 
 
-def _invalid_system_instruction(value: object, model: str) -> BadRequestError:
+def _invalid_system_instruction(value: object, model: str) -> MalformedRequestFieldError:
     message: Final = invalid_type_message("system_instruction", value, "a string or a list of content parts")
-    return BadRequestError(
+    return MalformedRequestFieldError(
         message=message,
         model=model,
         llm_provider="",
@@ -64,7 +64,7 @@ class LiteLLMResponsesInteractionsConfig:
         input: InteractionInput | None,
         optional_params: InteractionsAPIOptionalRequestParams,
         **kwargs: object,
-    ) -> dict[str, object] | BadRequestError:
+    ) -> dict[str, object] | MalformedRequestFieldError:
         """
         Transform an Interactions API request to a Responses API request.
 
