@@ -38,7 +38,6 @@ from litellm.constants import (
     MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
     STANDARD_CUSTOMER_ID_HEADERS,
 )
-from litellm.cost.image.providers.fal_ai import fal_ai_job_endpoint
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
@@ -53,9 +52,9 @@ from litellm.litellm_core_utils.url_utils import (
     provider_url_destination_candidates,
     validate_url,
 )
-from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
-from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
+from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_groups
 from litellm.proxy._types import *
+from litellm.proxy.auth.requested_model import model_in_url, requested_models
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
@@ -1220,7 +1219,7 @@ def is_request_body_safe(
         raise ValueError("Rejected Request: model_list is not allowed in the request body.")
     manages_deployments: Final = route_manages_deployments(route)
     root_body: Final = _without_route_named_vertex_target(request_body, route)
-    route_model: Final = _model_from_route_path(route) if route is not None else None
+    route_model: Final = model_in_url(route) if route is not None else None
     also_requested_models: Final = (
         *request_fallback_model_names(root_body),
         *((route_model,) if route_model else ()),
@@ -1502,7 +1501,7 @@ async def pre_db_read_auth_checks(
         request_body=request_fields_for_body_check(request, request_data),
         general_settings=general_settings,
         llm_router=llm_router,
-        model=request_data.get("model") or _model_from_route_path(route) or "",
+        model=request_data.get("model") or model_in_url(route) or "",
         route=route,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
@@ -3186,35 +3185,36 @@ def get_model_from_request(
         llm_router=llm_router,
         team_id=team_id,
     )
-    model = _format_model_candidates(candidates)
-    if request is not None and url_model is not None:
-        model = _format_model_candidates(  # rebind-ok: adds the URL model
-            _dedupe_model_candidates((*_model_candidates(model), *_model_candidates(url_model.target)))
+    if url_model is not None:
+        return _format_model_candidates(
+            _dedupe_model_candidates((*_model_candidates(candidates), *_model_candidates(url_model.target)))
         )
-    elif model is None:
-        model = _model_from_route_path(route)
-
-    if route.lower().startswith("/bedrock"):
-        bedrock_model: Final = _model_from_bedrock_route(route)
-        return model if bedrock_model is None else bedrock_model
-
-    if route.lower().startswith(("/azure/", "/azure_ai/")):
-        azure_model: Final = _router_model_from_azure_route(route, llm_router)
-        if azure_model is not None:
-            return azure_model
-        deployment: Final = _router_model_in_azure_deployment_segment(route, llm_router)
-        return model if deployment is None else deployment
-
-    if route.lower().startswith("/nvidia_nim/"):
-        nvidia_nim_model: Final = (
-            nvidia_nim_model_group_in_path(route, llm_router.registry().deployments()) if llm_router else None
+    return _format_model_candidates(
+        list(
+            requested_models(
+                route,
+                tuple(candidates),
+                ConfiguredRouterGroups(llm_router),
+                checks_url_model=litellm.check_url_model_against_key_models is not False,
+            )
         )
-        return model if nvidia_nim_model is None else nvidia_nim_model
+    )
 
-    if route.startswith(FAL_AI_ROUTE_PREFIX) and litellm.check_url_model_against_key_models is not False:
-        return _format_model_candidates(list(fal_ai_models_in_route(route)))
 
-    return model
+@dataclass(frozen=True, slots=True)
+class ConfiguredRouterGroups:
+    router: Router | None
+
+    def names(self) -> Collection[str]:
+        return () if self.router is None else self.router.registry().names()
+
+    def azure_among(self, names: Collection[str]) -> Collection[str]:
+        from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import is_azure_router_model_group
+
+        return frozenset(name for name in names if is_azure_router_model_group(self.router, name))
+
+    def nvidia_nim(self) -> Collection[str]:
+        return () if self.router is None else nvidia_nim_model_groups(self.router.registry().deployments())
 
 
 _HandlerModelKind: TypeAlias = Literal["completion", "image_generation", "image_edit", "path"]
@@ -3270,79 +3270,6 @@ def _handler_selected_model(
         kind=kind,
     )
     return model if isinstance(model, str) and model else route_model or None
-
-
-def _model_from_route_path(route: str) -> str | None:
-    """
-    Google generateContent-style routes allow "/" inside the model id, e.g.
-    /v1beta/models/bedrock/claude-sonnet-3.7:generateContent
-    """
-    azure_deployment: Final = re.match(r"/openai/deployments/([^/]+)", route)
-    if azure_deployment:
-        return azure_deployment.group(1)
-    if route.lower().startswith("/vertex"):
-        vertex_model: Final = re.search(r"/models/([^:]+)", route)
-        return vertex_model.group(1) if vertex_model else None
-    gemini_v1_model: Final = GEMINI_V1_ACTION_ROUTE.match(route)
-    if gemini_v1_model:
-        return gemini_v1_model.group(1) or None
-    google_model: Final = re.search(r"/(?:v1beta|beta)/models/(.+):[A-Za-z]+$", route) or re.search(
-        r"^/models/(.+):[A-Za-z]+$", route
-    )
-    return google_model.group(1) if google_model else None
-
-
-def _router_model_from_azure_route(route: str, llm_router: Router | None) -> str | None:
-    if llm_router is None:
-        return None
-    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import is_azure_router_model_group
-
-    endpoint: Final = re.sub(r"^/azure(?:_ai)?/", "", route, flags=re.IGNORECASE)
-    return azure_router_model_in_endpoint(
-        endpoint, frozenset(part for part in endpoint.split("/") if is_azure_router_model_group(llm_router, part))
-    )
-
-
-def _router_model_in_azure_deployment_segment(route: str, llm_router: Router | None) -> str | None:
-    match: Final = AZURE_DEPLOYMENT_SEGMENT.search(route)
-    if llm_router is None or match is None:
-        return None
-    return match.group(1) if match.group(1) in llm_router.registry().names() else None
-
-
-FAL_AI_ROUTE_PREFIX: Final = "/fal_ai/"
-
-
-def fal_ai_models_in_route(route: str) -> tuple[str, ...]:
-    """
-    The ``fal_ai/...`` cost map name of the endpoint a ``/fal_ai`` route submits to, read from the path fal receives.
-    There is more than one when that path still holds an escape, since fal decodes it once more.
-
-    Empty for a queued job's status, result and cancel URLs. Fal leaves the endpoint's subpath out of them and serves
-    a job under any app's URL, so they do not say which model the job ran.
-    """
-    endpoints: Final = dict.fromkeys(
-        forwarded.removeprefix(FAL_AI_ROUTE_PREFIX).strip("/")
-        for forwarded in RouteChecks.proxy_credential_forwarded_routes(route)
-    )
-    return tuple(
-        f"{LlmProviders.FAL_AI.value}/{endpoint}" for endpoint in endpoints if fal_ai_job_endpoint(endpoint) is None
-    )
-
-
-def _model_from_bedrock_route(route: str) -> str | None:
-    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
-        extract_model_from_bedrock_endpoint,
-        is_bedrock_count_tokens_endpoint,
-    )
-
-    bedrock_endpoint: Final = re.sub(r"^/bedrock/", "", route, flags=re.IGNORECASE)
-    if is_bedrock_count_tokens_endpoint(bedrock_endpoint):
-        return None
-    try:
-        return extract_model_from_bedrock_endpoint(bedrock_endpoint)
-    except ValueError:
-        return None
 
 
 def abbreviate_api_key(api_key: str) -> str:
