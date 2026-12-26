@@ -65,6 +65,7 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    bedrock_supports_converse_tool_result_status: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
     /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
@@ -711,6 +712,8 @@ mod tests {
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
+    #[case::tool_result_status("bedrock_supports_converse_tool_result_status", json!(true), true)]
+    #[case::tool_result_status_not_a_flag("bedrock_supports_converse_tool_result_status", json!("yes"), false)]
     #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
     #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
     #[case::bedrock_unsigned_reasoning_replay("bedrock_supports_converse_unsigned_reasoning_replay", json!(true), true)]
