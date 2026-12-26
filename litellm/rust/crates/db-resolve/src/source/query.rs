@@ -3,8 +3,8 @@
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::form_urlencoded;
 
-/// Every byte RFC 3986 does not call unreserved. The `url` crate and libpq both percent-decode a query, and
-/// libpq reads `+` as itself, so this set is safe for every reader.
+/// Every byte RFC 3986 does not call unreserved. The `url` crate and libpq both percent-decode a query, libpq
+/// also percent-decodes credentials, and it reads `+` as itself, so this set is safe for every reader.
 const NOT_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -22,8 +22,8 @@ pub(crate) enum SslModeText {
     Unknown,
 }
 
-/// Every query key this crate reads, spelled in snake case. A key is named through its variant, so an error
-/// or an ignored setting names it the way the url does.
+/// Every query key this crate reads, spelled in snake case. A key is named through its variant, so an
+/// error or an ignored setting names it the way the url does.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::EnumString, strum::IntoStaticStr,
 )]
@@ -36,6 +36,8 @@ pub(crate) enum Key {
     LibpqSslmode,
     Sslcert,
     Sslrootcert,
+    Sslkey,
+    Sslpassword,
     Sslidentity,
     ConnectionLimit,
     PoolTimeout,
@@ -46,6 +48,44 @@ pub(crate) enum Key {
     StatementCacheSize,
     ApplicationName,
     Options,
+    ClientEncoding,
+    Service,
+    Gssencmode,
+    Krbsrvname,
+    TargetSessionAttrs,
+}
+
+impl Key {
+    /// libpq refuses a url with a key it does not know, so its url keeps only these.
+    // FIXME: psycopg skips `channel_binding` and `requirepeer`, checks the operator asked for, so give them to libpq
+    pub(crate) const fn read_by_libpq(self) -> bool {
+        match self {
+            Self::Host
+            | Self::Sslmode
+            | Self::Sslcert
+            | Self::Sslrootcert
+            | Self::Sslkey
+            | Self::Sslpassword
+            | Self::Gssencmode
+            | Self::ConnectTimeout
+            | Self::ApplicationName
+            | Self::Options
+            | Self::ClientEncoding
+            | Self::Service
+            | Self::Krbsrvname
+            | Self::TargetSessionAttrs => true,
+            Self::Sslaccept
+            | Self::LibpqSslmode
+            | Self::Sslidentity
+            | Self::Schema
+            | Self::ConnectionLimit
+            | Self::PoolTimeout
+            | Self::SocketTimeout
+            | Self::MaxIdleConnectionLifetime
+            | Self::StatementCacheSize
+            | Self::Pgbouncer => false,
+        }
+    }
 }
 
 /// The pairs of a url's query, as written. A value may be a secret such as `sslpassword`.
@@ -93,7 +133,7 @@ impl Query {
     }
 }
 
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     utf8_percent_encode(text, NOT_UNRESERVED).to_string()
 }
 

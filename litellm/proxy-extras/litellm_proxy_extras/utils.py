@@ -64,6 +64,7 @@ def _get_prisma_env() -> dict:
 
 
 _MIGRATION_TS_RE = re.compile(r"^(\d{14})_")
+_NOT_ENCODED: Final = re.compile(r"[@\s]|%(?![0-9A-Fa-f]{2})")
 
 _MIGRATION_DEADLOCK_MARKER = "deadlock detected"
 _MIGRATION_LOCK_TIMEOUT_MARKER = "canceling statement due to lock timeout"
@@ -92,24 +93,6 @@ class _InvalidIndex:
 
 
 MAX_MIGRATE_DEPLOY_ATTEMPTS = 4
-LIBPQ_URL_PARAMS: Final = frozenset(
-    {
-        "host",
-        "sslmode",
-        "sslcert",
-        "sslkey",
-        "sslrootcert",
-        "sslpassword",
-        "application_name",
-        "connect_timeout",
-        "client_encoding",
-        "options",
-        "service",
-        "gssencmode",
-        "krbsrvname",
-        "target_session_attrs",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -751,50 +734,21 @@ class ProxyExtrasDBManager:
 
     @staticmethod
     def _strip_prisma_query_params(url: str) -> str:
-        """Rewrite a Prisma-dialect URL for libpq: drop the Prisma-only params
-        (connection_limit, pool_timeout, schema, pgbouncer, sslaccept, ...) and
-        translate Prisma's TLS params back, since libpq reads ``sslcert`` as a
-        client certificate where Prisma reads it as the CA."""
-        from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
+        """The libpq URL psycopg connects with for ``url``: Prisma-only params dropped and Prisma's TLS
+        params translated back, since libpq reads ``sslcert`` as a client certificate where Prisma reads it
+        as the CA. The rewrite lives in Rust (``litellm-db-resolve``). Without litellm installed, as in the
+        standalone SQL work budget job, only a URL that needs no rewrite passes through: it has no query, and its
+        user and password are percent-encoded already."""
+        from urllib.parse import urlparse
 
-        parsed: Final = urlparse(url)
-        netloc: Final = parsed.netloc
-        userinfo, separator, hostport = netloc.rpartition("@")
-        user, password_separator, password = userinfo.partition(":")
-        canonical_userinfo: Final = quote(unquote(user), safe="") + (
-            password_separator + quote(unquote(password), safe="") if password_separator else ""
-        )
-        canonical_netloc: Final = f"{canonical_userinfo}{separator}{hostport}" if separator else netloc
-        if not parsed.query:
-            return url if canonical_netloc == netloc else urlunparse(parsed._replace(netloc=canonical_netloc))
-        pairs: Final = tuple(parse_qsl(parsed.query))
-        kept: Final = tuple((k, v) for k, v in pairs if k in LIBPQ_URL_PARAMS)
-        sslaccept: Final = next((v for k, v in pairs if k == "sslaccept"), None)
-        libpq_pairs: Final = ProxyExtrasDBManager._libpq_tls_params(kept, sslaccept)
-        return urlunparse(parsed._replace(netloc=canonical_netloc, query=urlencode(libpq_pairs, quote_via=quote)))
-
-    @staticmethod
-    def _libpq_tls_params(
-        pairs: "tuple[tuple[str, str], ...]", sslaccept: "str | None"
-    ) -> "tuple[tuple[str, str], ...]":
-        """Undo ``translate_libpq_ssl_params``. Prisma's ``sslcert`` is the CA and
-        ``sslaccept=strict`` checks chain and hostname, which libpq only does in
-        ``sslmode=verify-full``, so strict becomes ``sslrootcert`` plus
-        ``verify-full`` whatever ``sslmode`` said (``disable`` stays off). Prisma
-        defaults an absent ``sslaccept`` to ``accept_invalid_certs`` and anything
-        else to strict. Without strict it checks nothing, so the CA is dropped and
-        ``sslmode`` is kept as is: libpq only verifies when a root cert is present.
-        A URL that also carries ``sslkey`` is libpq's own client-certificate form
-        and is kept."""
-        keys: Final = frozenset(k for k, _ in pairs)
-        if "sslcert" not in keys or "sslkey" in keys:
-            return pairs
-        sslmode: Final = next((v for k, v in pairs if k == "sslmode"), None)
-        rest: Final = tuple((k, v) for k, v in pairs if k not in ("sslcert", "sslmode"))
-        if sslaccept in (None, "accept_invalid_certs") or sslmode == "disable":
-            return rest if sslmode is None else rest + (("sslmode", sslmode),)
-        root_cert: Final = tuple(("sslrootcert", v) for k, v in pairs if k == "sslcert" and "sslrootcert" not in keys)
-        return rest + root_cert + (("sslmode", "verify-full"),)
+        try:
+            from litellm.rust_bridge._rust import libpq_url
+        except ImportError:
+            login: Final = urlparse(url).netloc.rpartition("@")[0]
+            if "?" in url or _NOT_ENCODED.search(login):
+                raise
+            return url
+        return libpq_url(url)
 
     @staticmethod
     def _warn_if_db_ahead_of_head(migrations_dir: str) -> None:

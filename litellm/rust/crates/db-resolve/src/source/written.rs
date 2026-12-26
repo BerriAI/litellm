@@ -3,9 +3,11 @@
 
 use std::{fmt, net::Ipv6Addr};
 
-use crate::source::{DEFAULT_PORT, Query};
+use percent_encoding::percent_decode_str;
 
-#[derive(Clone, veil::Redact)]
+use crate::source::{DEFAULT_PORT, Query, encode};
+
+#[derive(Clone, PartialEq, Eq, veil::Redact)]
 struct Authority {
     #[redact(with = "[REDACTED]")]
     userinfo: Option<String>,
@@ -15,7 +17,7 @@ struct Authority {
 
 /// `[scheme:][//[userinfo@]server][path][?query][#fragment]`, without the leading spaces, the tabs, and the
 /// line breaks the `url` crate skips. Any part can hold credentials, because a password may carry a delimiter that is not encoded.
-#[derive(Clone, veil::Redact)]
+#[derive(Clone, PartialEq, Eq, veil::Redact)]
 pub(crate) struct WrittenUrl {
     scheme: Option<String>,
     authority: Option<Authority>,
@@ -93,6 +95,17 @@ impl WrittenUrl {
         Some((host.to_lowercase() + zone, port))
     }
 
+    /// The user and password, each decoded and encoded again, for a client that refuses a raw `%` or space.
+    pub(crate) fn with_userinfo_encoded(self) -> Self {
+        Self {
+            authority: self.authority.map(|authority| Authority {
+                userinfo: authority.userinfo.as_deref().map(encoded_userinfo),
+                ..authority
+            }),
+            ..self
+        }
+    }
+
     /// A url with no authority has no server to replace and stays as written.
     pub(crate) fn with_server(self, server: &str) -> Self {
         Self {
@@ -110,7 +123,7 @@ impl WrittenUrl {
 const DELIMITER_LOOKALIKES: &str = "℀℁℅℆⁇⁈⁉⩴︓︖﹕﹖﹟﹫＃／：？＠";
 
 /// One server as a url writes it.
-struct HostPort<'a> {
+pub(crate) struct HostPort<'a> {
     /// Without its brackets.
     host: &'a str,
     port: WrittenPort,
@@ -124,7 +137,7 @@ enum WrittenPort {
 
 impl<'a> HostPort<'a> {
     /// `host[:port]` with no bracket, or `[host][:port]`, `None` for anything else and for a delimiter lookalike.
-    fn read(text: &'a str) -> Option<Self> {
+    pub(crate) fn read(text: &'a str) -> Option<Self> {
         if text.contains(|character| DELIMITER_LOOKALIKES.contains(character)) {
             return None;
         }
@@ -179,6 +192,18 @@ fn is_scheme(text: &str) -> bool {
         && text
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "+-.".contains(character))
+}
+
+pub(super) fn decode(text: &str) -> String {
+    percent_decode_str(text).decode_utf8_lossy().into_owned()
+}
+
+fn encoded_userinfo(text: &str) -> String {
+    let again = |part: &str| encode(&decode(part));
+    match text.split_once(':') {
+        Some((user, password)) => format!("{}:{}", again(user), again(password)),
+        None => again(text),
+    }
 }
 
 /// An IPv6 address, or `v`, a hex version, and a dot, RFC 3986's form for a later one.

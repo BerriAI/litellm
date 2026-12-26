@@ -7,6 +7,6 @@ mod tls;
 mod written;
 
 pub(crate) use database_url::{DEFAULT_PORT, DatabaseUrl, Target};
-pub(crate) use query::{Key, Query, SslModeText};
+pub(crate) use query::{Key, Query, SslModeText, encode};
 pub use setting::Setting;
-pub(crate) use written::WrittenUrl;
+pub(crate) use written::{HostPort, WrittenUrl};
