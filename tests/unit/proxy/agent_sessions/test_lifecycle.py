@@ -263,19 +263,29 @@ async def test_the_log_tells_a_refused_call_from_a_good_one(
         "call_type": "acompletion",
         "model": "m",
         "mcp_namespaced_tool_name": None,
+        "service": None,
+        "service_request": None,
+        "service_outcome": None,
         "spend": 0.5,
+    }
+    refused_service: Final = {
+        "service": "stripe",
+        "service_request": "POST /v1/refunds",
+        "service_outcome": "refused, request_not_allowed",
     }
     store.logs = (
         {**row, "status": "success", "error_code": None},
         {**row, "status": "failure", "error_code": "403"},
         {**row, "status": "failure", "error_code": None},
+        {**row, **refused_service, "status": "failure", "error_code": "403"},
     )
     started: Final = await _started(sessions)
 
     answer: Final = await sessions.logs(platform_key(), started.id)
 
     assert not isinstance(answer, SessionRefusal)
-    assert [entry.outcome for entry in answer.logs] == ["200", "403", "failed"]
+    assert [entry.outcome for entry in answer.logs] == ["200", "403", "failed", "refused, request_not_allowed"]
+    assert (answer.logs[-1].service, answer.logs[-1].request) == ("stripe", "POST /v1/refunds")
 
 
 @pytest.mark.parametrize(
