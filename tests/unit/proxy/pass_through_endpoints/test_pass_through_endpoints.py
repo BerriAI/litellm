@@ -11,7 +11,7 @@ import threading
 import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
@@ -7328,10 +7328,26 @@ class _TagModeGuardrail(CustomGuardrail):
     def __init__(self, *, event_hook: Mode) -> None:
         super().__init__(guardrail_name="blocked-word", event_hook=event_hook, default_on=True)
 
-    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
         if any("forbidden" in text for text in inputs.get("texts") or ()):
             raise HTTPException(status_code=400, detail="blocked by blocked-word")
         return inputs
+
+
+class _RefusingGuardrail(CustomGuardrail):
+    def __init__(self, *, event_hook: Mode) -> None:
+        super().__init__(guardrail_name="refusing", event_hook=event_hook, default_on=True)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        raise HTTPException(status_code=400, detail="refused")
 
 
 async def _send_with_tag_mode(
@@ -9086,18 +9102,16 @@ async def test_websocket_passthrough_runs_a_check_a_user_agent_tag_moves_to_duri
 ) -> None:
     from starlette.websockets import WebSocketState
 
+    upstream: Final = FakeUpstreamConnect(FakeUpstreamWebSocket("{}"))
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
-    guardrail: Final = CustomGuardrail(
-        guardrail_name="tagged",
-        event_hook=Mode(tags={_UA_TAG: moved_to}, default="pre_call"),
-        default_on=True,
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
     )
-    decisions: Final[list[bool]] = []
-
-    def _pre_call(*, user_api_key_dict, data, call_type, endpoint_type=None):
-        decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call))
-        return data
-
+    monkeypatch.setattr(
+        litellm, "callbacks", [_RefusingGuardrail(event_hook=Mode(tags={_UA_TAG: moved_to}, default="pre_call"))]
+    )
+    connect: Final = MagicMock(return_value=upstream)
+    monkeypatch.setattr("litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect", connect)
     websocket: Final = MagicMock()
     websocket.accept = AsyncMock()
     websocket.send_text = AsyncMock()
@@ -9106,21 +9120,7 @@ async def test_websocket_passthrough_runs_a_check_a_user_agent_tag_moves_to_duri
     websocket.headers = {"user-agent": "claude-cli/2.0"}
     websocket.client_state = WebSocketState.CONNECTED
 
-    with (
-        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
-        patch(
-            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
-            return_value=FakeUpstreamConnect(FakeUpstreamWebSocket("{}")),
-        ),
-        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
-    ):
-        mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
-        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_pre_call)
-        mock_proxy_logging.post_call_success_hook = AsyncMock()
-        mock_proxy_logging.post_call_failure_hook = AsyncMock()
-        mock_worker.ensure_initialized_and_enqueue = MagicMock(
-            side_effect=lambda async_coroutine: async_coroutine.close()
-        )
+    with pytest.raises(HTTPException, match="refused") if runs else nullcontext():
         await websocket_passthrough_request(
             websocket=websocket,
             target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
@@ -9131,7 +9131,7 @@ async def test_websocket_passthrough_runs_a_check_a_user_agent_tag_moves_to_duri
             accept_websocket=True,
         )
 
-    assert decisions == [runs]
+    assert connect.called is not runs
 
 
 @pytest.mark.asyncio
