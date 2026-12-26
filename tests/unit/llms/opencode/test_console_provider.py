@@ -1307,7 +1307,9 @@ async def test_systemone_sends_the_callers_body_to_the_native_route_and_reports_
     expected_cost: float,
 ) -> None:
     monkeypatch.setenv("OPENCODE_API_KEY", "console-key")
-    monkeypatch.setenv("OPENCODE_GO_API_BASE" if provider == "opencode" else "OPENCODE_API_BASE", "https://other.example")
+    monkeypatch.setenv(
+        "OPENCODE_GO_API_BASE" if provider == "opencode" else "OPENCODE_API_BASE", "https://other.example"
+    )
     state: Final = [
         {"type": "input_text", "text": "Check."},
         {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
@@ -1377,7 +1379,11 @@ async def test_systemone_sends_the_callers_body_to_the_native_route_and_reports_
             "https://opencode.ai/inference/us/openai/v1",
             "https://opencode.ai/inference/us/systemone/v1/systemone",
         ),
-        (OpenCodeDecisionsConfig(), "https://gateway.example", "https://gateway.example/inference/systemone/v1/systemone"),
+        (
+            OpenCodeDecisionsConfig(),
+            "https://gateway.example",
+            "https://gateway.example/inference/systemone/v1/systemone",
+        ),
         (OpenCodeDecisionsConfig(), "https://gateway.example/custom/v1", "https://gateway.example/custom/v1/systemone"),
         (
             OpenCodeGoDecisionsConfig(),
@@ -1395,3 +1401,19 @@ def test_systemone_normalizes_the_configured_api_base_to_the_systemone_route(
     config: OpenCodeDecisionsConfig, api_base: str, expected: str
 ) -> None:
     assert config.systemone_config().get_complete_url(api_base, "m") == expected
+
+
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+def test_chat_verbosity_reaches_a_responses_format_model(opencode_catalog: None, provider: str) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(200, json=upstream_reply("responses", "fixture-responses"))
+        )
+        litellm.completion(
+            model=f"{provider}/fixture-responses",
+            messages=[{"role": "user", "content": "ping"}],
+            api_key="console-key",
+            verbosity="low",
+            extra_headers={"x-opencode-session": "conversation-1"},
+        )
+    assert json.loads(route.calls.last.request.content)["text"]["verbosity"] == "low"

@@ -163,7 +163,8 @@ class OpenCodeChatConfig(_OpenCodeReportedCostMixin, OpenAILikeChatConfig):
         )
         inherited: Final[list[str]] = super().get_supported_openai_params(model)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # parent returns a bare list  # mutable-ok: same
         extra: Final = ("reasoning_effort",) if supports_reasoning else ()
-        return [*inherited, *extra]
+        responses_only: Final = ("verbosity",) if opencode_endpoint(model, self.llm_provider) == "/v1/responses" else ()
+        return [*inherited, *extra, *(param for param in responses_only if param not in inherited)]
 
     def validate_environment(
         self,
