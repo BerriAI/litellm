@@ -4296,6 +4296,48 @@ def test_other_models_keep_their_image_estimate(model: str, width: int, height: 
     assert _high_detail_image_tokens(model, width, height) == expected
 
 
+@pytest.mark.parametrize(
+    ("pixels", "expected"),
+    [
+        ((1000, 1000), 1296),
+        ((1920, 1080), 1560),
+        ((1568, 784), 1568),
+    ],
+)
+def test_anthropic_image_block_bills_by_pixel_area(pixels: tuple[int, int], expected: int) -> None:
+    """Anthropic bills an image by its pixel area, capped at about 1.15 MP, so the count must grow with the
+    image instead of staying at the flat OpenAI estimate. Before this, a 1920x1080 screenshot counted 1105
+    tokens instead of 1560, and the undercount let an oversized request past the router's pre-call check."""
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    url: Final = _png_data_url(*pixels)
+    block: Final = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": url.removeprefix("data:image/png;base64,")},
+    }
+
+    assert (
+        _count_content_list(len, [block], False, None, media_models=("anthropic/claude-sonnet-4-5-20250929",))
+        == expected
+    )
+
+
+def test_anthropic_image_block_keeps_the_estimate_for_a_non_claude_model() -> None:
+    """A model with no Anthropic pixel policy keeps the OpenAI tile estimate, so the fix only moves Claude."""
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    url: Final = _png_data_url(1920, 1080)
+    block: Final = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": url.removeprefix("data:image/png;base64,")},
+    }
+    as_url: Final = {"type": "image_url", "image_url": {"url": url}}
+
+    assert _count_content_list(len, [block], False, None, media_models=("gpt-4o",)) == _count_content_list(
+        len, [as_url], False, None, media_models=("gpt-4o",)
+    )
+
+
 @pytest.mark.parametrize("image_format", ["PNG", "JPEG", "GIF", "WEBP"])
 def test_inline_auto_images_read_supported_formats(image_format: str) -> None:
     output = io.BytesIO()

@@ -1950,6 +1950,31 @@ def _count_image_tokens(
         raise ValueError(f"Invalid image_url type: {type(image_url).__name__}. Expected str or dict with 'url' field.")
 
 
+def _anthropic_image_block_tokens(
+    source: Mapping[str, object],
+    use_default_image_token_count: bool,
+    media_models: Sequence[str],
+) -> int:
+    """An Anthropic `image` block, priced by Anthropic's pixel formula when a Claude model may serve the
+    request and the image's dimensions are readable inline. The flat OpenAI estimate undercounts a
+    screenshot by more than 30x, and an undercount lets an oversized request past the router's
+    context-window pre-call check. An unreadable image keeps the old estimate."""
+    data: Final = _anthropic_image_source_data(source)
+    dimensions: Final = _inline_image_dimensions(data)
+    family: Final = (
+        next((family for model in media_models if (family := _anthropic_image_family(model))), None)
+        if dimensions is not None
+        else None
+    )
+    if family is None:
+        return calculate_img_tokens(
+            data=data,
+            mode="auto",
+            use_default_image_token_count=use_default_image_token_count,
+        )
+    return _image_policy_tokens(family=family, dimensions=dimensions, detail="auto", inline=True)
+
+
 def _validate_anthropic_content(content: Mapping[str, object]) -> type:
     """
     Validate and determine which Anthropic TypedDict applies.
@@ -2745,10 +2770,10 @@ def _count_content_list(
                     upscale_short_side=not _bills_small_images_at_native_size(media_models),
                 )
             elif c["type"] == "image":
-                num_tokens += calculate_img_tokens(
-                    data=_anthropic_image_source_data(c["source"]),
-                    mode="auto",
-                    use_default_image_token_count=use_default_image_token_count,
+                num_tokens += _anthropic_image_block_tokens(
+                    c["source"],
+                    use_default_image_token_count,
+                    media_models,
                 )
             elif c["type"] == "document":
                 num_tokens += _count_document_tokens(
