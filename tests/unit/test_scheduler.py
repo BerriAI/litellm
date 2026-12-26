@@ -180,6 +180,40 @@ async def test_poll_during_cooldown_admits_only_the_head_of_the_queue():
 
 
 @pytest.mark.asyncio
+async def test_poll_during_cooldown_admits_one_request_per_polling_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock: Final = [1000.0]
+    monkeypatch.setattr("litellm.scheduler.time.monotonic", lambda: clock[0])
+    scheduler: Final = Scheduler(polling_interval=0.05)
+    first: Final = FlowItem(priority=10, request_id="first", model_name="sched-model")
+    second: Final = FlowItem(priority=11, request_id="second", model_name="sched-model")
+    await scheduler.add_request(first)
+    await scheduler.add_request(second)
+
+    assert await scheduler.poll(request=first, health_deployments=[])
+    assert not await scheduler.poll(request=second, health_deployments=[])
+
+    urgent: Final = FlowItem(priority=0, request_id="urgent", model_name="sched-model")
+    await scheduler.add_request(urgent)
+    clock[0] += 1.0
+
+    assert not await scheduler.poll(request=second, health_deployments=[])
+    assert await scheduler.poll(request=urgent, health_deployments=[])
+    assert await scheduler.get_queue("sched-model") == [(11, "second")]
+
+
+@pytest.mark.asyncio
+async def test_poll_admission_spacing_is_per_model_group():
+    scheduler: Final = Scheduler(polling_interval=60)
+    a: Final = FlowItem(priority=0, request_id="a", model_name="group-a")
+    b: Final = FlowItem(priority=0, request_id="b", model_name="group-b")
+    await scheduler.add_request(a)
+    await scheduler.add_request(b)
+
+    assert await scheduler.poll(request=a, health_deployments=[])
+    assert await scheduler.poll(request=b, health_deployments=[])
+
+
+@pytest.mark.asyncio
 async def test_poll_during_cooldown_re_enqueues_a_request_a_concurrent_writer_erased_behind_the_head():
     scheduler: Final = Scheduler()
     still_queued: Final = FlowItem(priority=0, request_id="still-queued", model_name="sched-model")
@@ -189,6 +223,7 @@ async def test_poll_during_cooldown_re_enqueues_a_request_a_concurrent_writer_er
     assert not await scheduler.poll(request=erased, health_deployments=[])
     assert await scheduler.get_queue("sched-model") == [(0, "still-queued"), (1, "erased-by-concurrent-write")]
     assert await scheduler.poll(request=still_queued, health_deployments=[])
+    await asyncio.sleep(scheduler.polling_interval * 2)
     assert await scheduler.poll(request=erased, health_deployments=[])
     assert await scheduler.get_queue("sched-model") == []
 
@@ -334,6 +369,7 @@ async def test_second_replica_enqueues_behind_a_queue_decoded_from_redis():
 
     assert await replica_b.get_queue("sched-model") == [(0, "urgent-on-b"), (1, "waiting-on-a")]
     assert await replica_b.poll(request=urgent_on_b, health_deployments=[])
+    await asyncio.sleep(replica_b.polling_interval * 2)
     assert await replica_b.poll(request=waiting_on_a, health_deployments=[])
     await replica_b.remove_request(request_id="waiting-on-a", model_name="sched-model")
     assert await replica_b.get_queue("sched-model") == []
