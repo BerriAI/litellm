@@ -1,50 +1,91 @@
-from typing import Literal
+from collections.abc import Iterator, Mapping
+from typing import Final, Literal, TypeAlias
+
+from pydantic import TypeAdapter
+
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    iter_items,
+    joined,
+    json_contains,
+    require_get,
+    subscript,
+)
+
+_INPUT_ITEMS: Final = TypeAdapter(tuple[object, ...])
+
+FormattedPromptCallType: TypeAlias = Literal[
+    "acompletion",
+    "completion",
+    "embedding",
+    "aembedding",
+    "image_generation",
+    "aimage_generation",
+    "audio_transcription",
+    "atranscription",
+    "transcription",
+    "moderation",
+    "amoderation",
+    "text_completion",
+    "atext_completion",
+]
 
 
-def get_formatted_prompt(
-    data: dict,
-    call_type: Literal[
-        "acompletion",
-        "completion",
-        "embedding",
-        "image_generation",
-        "audio_transcription",
-        "moderation",
-        "text_completion",
-    ],
-) -> str:
-    """
-    Extracts the prompt from the input data based on the call type.
+def _get_prompt_from_input(input_data: object, model: str) -> str:
+    if isinstance(input_data, str):
+        return input_data
+    if not isinstance(input_data, (list, tuple)):
+        return ""
+    items: Final = _INPUT_ITEMS.validate_python(input_data)
+    tokens: Final = tuple(token for token in items if isinstance(token, int) and not isinstance(token, bool))
+    if tokens and len(tokens) == len(items):
+        import litellm
 
-    Returns a string.
-    """
-    prompt = ""
-    if call_type == "acompletion" or call_type == "completion":
-        for message in data["messages"]:
-            if message.get("content", None) is not None:
-                content = message.get("content")
-                if isinstance(content, str):
-                    prompt += message["content"]
-                elif isinstance(content, list):
-                    for c in content:
-                        if c["type"] == "text":
-                            prompt += c["text"]
-            if "tool_calls" in message:
-                for tool_call in message["tool_calls"] or ():
-                    if "function" in tool_call:
-                        function_arguments = tool_call["function"]["arguments"]
-                        prompt += function_arguments
-    elif call_type == "text_completion":
-        prompt = data["prompt"]
-    elif call_type == "embedding" or call_type == "moderation":
-        if isinstance(data["input"], str):
-            prompt = data["input"]
-        elif isinstance(data["input"], list):
-            for m in data["input"]:
-                prompt += m
-    elif call_type == "image_generation":
-        prompt = data["prompt"]
-    elif call_type == "audio_transcription":
-        if "prompt" in data:
-            prompt = data["prompt"]
-    return prompt
+        return str(litellm.decode(model=model, tokens=tokens))
+    return "".join(item for item in items if isinstance(item, str))
+
+
+def _get_batch_prompt(data: Mapping[str, object], field: str) -> str:
+    value: Final = data.get(field)
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, (list, tuple)):
+        return ""
+    name: Final = data.get("model")
+    model: Final = name if isinstance(name, str) else ""
+    items: Final = _INPUT_ITEMS.validate_python(value)
+    if any(isinstance(item, (list, tuple)) for item in items):
+        return "".join(_get_prompt_from_input(item, model) for item in items)
+    return _get_prompt_from_input(items, model)
+
+
+def _chat_prompt_parts(messages: object) -> Iterator[object]:
+    for message in iter_items(messages):
+        fields = require_get(message)
+        content = fields.get("content")
+        if isinstance(content, str):
+            yield content
+        elif (parts := as_object_list(content)) is not None:
+            for part in parts:
+                if subscript(part, "type") == "text":
+                    yield subscript(part, "text")
+        for tool_call in iter_items(fields.get("tool_calls") or ()):
+            if json_contains(tool_call, "function"):
+                yield subscript(subscript(tool_call, "function"), "arguments")
+
+
+def get_formatted_prompt(data: Mapping[str, object], call_type: FormattedPromptCallType) -> str:
+    """Extract text from the request fields used by each call type."""
+    if call_type in ("acompletion", "completion"):
+        return joined("", _chat_prompt_parts(data["messages"]))
+    if call_type in ("embedding", "aembedding", "moderation", "amoderation"):
+        return _get_batch_prompt(data, "input")
+    if call_type in ("text_completion", "atext_completion"):
+        return _get_batch_prompt(data, "prompt")
+    if (
+        call_type in ("image_generation", "aimage_generation", "audio_transcription", "atranscription", "transcription")
+        and "prompt" in data
+        and isinstance(data["prompt"], str)
+    ):
+        return data["prompt"]
+    return ""
