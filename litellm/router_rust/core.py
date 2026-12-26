@@ -5567,7 +5567,9 @@ class _Driver:
             authenticated=self._request,
         )
         self._strip_undecryptable_reasoning(step, shape, deployment, call.kwargs)
-        shaped: Final = shape_attempt_kwargs(call.kwargs, deployment)
+        shaped: Final = shape_attempt_kwargs(
+            self._without_unverifiable_signed_reasoning(shape, deployment, call.kwargs), deployment
+        )
         # The walk's metadata for the attempt's level (retries, fallback hops) and its hop kwargs.
         call.kwargs = self._walk.stamp(step, shaped, shape) if self._plan.stamps_walk else shaped
         field: Final = self._plan.metadata_field
@@ -5615,6 +5617,18 @@ class _Driver:
             (deployment,),
             unmarked_origin=self._walk.deployment_that_just_failed(step) or self._cut_deployment,
         )
+
+    @staticmethod
+    def _without_unverifiable_signed_reasoning(
+        shape: "AttemptShape", deployment: Mapping[str, object], kwargs: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if not shape.is_fallback:
+            return kwargs
+        from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
+            without_signed_reasoning_the_target_cannot_verify,
+        )
+
+        return without_signed_reasoning_the_target_cannot_verify(kwargs, deployment)
 
     @property
     def last_error(self) -> BaseException | None:

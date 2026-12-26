@@ -11,6 +11,7 @@ import pytest
 import litellm
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries, guardrail_scope
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import REPLAYED_REASONING_SCOPE
@@ -1677,3 +1678,128 @@ async def test_a_summary_kimi_never_receives_beside_encrypted_thinking_is_left_a
 
     assert data["input"][1] == SUMMARY_BESIDE_OTHER_MINTED_THINKING
     assert not guardrail.saw_canary()
+
+
+class AttemptCapture(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: dict[str, str] = {}
+
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> None:
+        self.requests[str(kwargs.get("model"))] = json.dumps(kwargs.get("messages") or kwargs.get("input"), default=str)
+
+
+CLAUDE_MODEL: Final = "anthropic/claude-sonnet-4-5"
+KIMI_MODEL: Final = "anthropic/kimi-k2.5"
+BACKUP_CLAUDE_MODEL: Final = "anthropic/claude-haiku-5-5"
+
+
+def _hop_router(fallback: str) -> litellm.Router:
+    answered: Final = {"mock_response": "ok"}
+    return litellm.Router(
+        model_list=[
+            {"model_name": "claude", "litellm_params": {"model": CLAUDE_MODEL, "mock_response": Exception("down")}},
+            {"model_name": "claude-healthy", "litellm_params": {"model": CLAUDE_MODEL, **answered}},
+            {"model_name": "kimi-anthropic", "litellm_params": {**DEPLOYMENTS["kimi-anthropic"], **answered}},
+            {"model_name": "claude-backup", "litellm_params": {"model": BACKUP_CLAUDE_MODEL, **answered}},
+        ],
+        fallbacks=[{"claude": [fallback]}, {"claude-healthy": [fallback]}],
+        num_retries=0,
+    )
+
+
+FORGED_SIGNATURE: Final = "Zm9yZ2VkLXNpZ25hdHVyZQ=="
+
+
+def _signed_copy_turn(signature: str) -> dict[str, object]:
+    return _turn(
+        reasoning_content=f"Plan {CANARY}",
+        thinking_blocks=[{"type": "thinking", "thinking": f"Plan {CANARY}", "signature": signature}],
+    )
+
+
+async def _guarded_then_routed(
+    route: str, group: str, fallback: str, signature: str, monkeypatch: pytest.MonkeyPatch
+) -> AttemptCapture:
+    router: Final = _hop_router(fallback)
+    capture: Final = AttemptCapture()
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": signature}
+    minted: Final = {
+        **_summary_item(f"Plan {CANARY}"),
+        "encrypted_content": json.dumps([signed_block], separators=(",", ":")),
+    }
+    data: Final = (
+        {**_chat_request(group, _signed_copy_turn(signature)), "metadata": {}}
+        if route == "chat"
+        else {**_messages_request(group, signed_block), "litellm_metadata": {}}
+        if route == "messages"
+        else {**_responses_request(group, minted), "litellm_metadata": {}}
+    )
+    handlers: Final = {"chat": _chat_handler, "messages": _messages_handler, "responses": _responses_handler}
+    await handlers[route](router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    call: Final = (
+        router.acompletion
+        if route == "chat"
+        else router.aanthropic_messages
+        if route == "messages"
+        else router.aresponses
+    )
+    await call(**data)
+    return capture
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["chat", "messages", "responses"])
+@pytest.mark.parametrize("signature", [FORGED_SIGNATURE, SIGNATURE])
+async def test_signed_reasoning_a_claude_group_skips_never_reaches_a_fallback_that_cannot_verify_it(
+    route: str, signature: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture: Final = await _guarded_then_routed(route, "claude", "kimi-anthropic", signature, monkeypatch)
+
+    assert CANARY in capture.requests[CLAUDE_MODEL]
+    assert CANARY not in capture.requests[KIMI_MODEL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["chat", "messages", "responses"])
+async def test_signed_reasoning_a_claude_group_skips_still_reaches_a_claude_fallback(
+    route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture: Final = await _guarded_then_routed(route, "claude", "claude-backup", SIGNATURE, monkeypatch)
+
+    assert CANARY in capture.requests[BACKUP_CLAUDE_MODEL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["chat", "messages", "responses"])
+async def test_a_healthy_claude_group_keeps_its_signed_reasoning_and_never_falls_back(
+    route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture: Final = await _guarded_then_routed(route, "claude-healthy", "kimi-anthropic", SIGNATURE, monkeypatch)
+
+    assert CANARY in capture.requests[CLAUDE_MODEL]
+    assert KIMI_MODEL not in capture.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "record",
+    [
+        "not a record",
+        [{"entry": 1, "path": ["provider_specific_fields"], "field": "reasoning_content", "sha256": "0" * 64}],
+    ],
+)
+async def test_a_fallback_hop_routes_a_request_whose_skip_record_is_malformed_untouched(
+    record: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = {
+        **_chat_request("claude", _signed_copy_turn(SIGNATURE)),
+        "metadata": {"replayed_reasoning_skipped_as_signed": record},
+    }
+
+    await _hop_router("kimi-anthropic").acompletion(**data)
+
+    assert CANARY in capture.requests[KIMI_MODEL]

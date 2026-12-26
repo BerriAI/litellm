@@ -48,6 +48,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     DeploymentLookup,
     FallbackSettings,
+    ProbedReasoning,
     ReasoningLookups,
     proxy_deployments,
     proxy_router_settings,
@@ -190,7 +191,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             )
         request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: the request body arrives untyped
         message_items: Final = cast("Sequence[object]", messages)  # cast-ok: request messages arrive untyped
-        reasoning_texts: Final = (
+        probed_reasoning: Final = (
             await sent_chat_reasoning(request_fields, message_items, self._reasoning_lookups)
             if not role_out_of_guardrail_scope(
                 "assistant",
@@ -198,11 +199,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 skip_tool_message=skip_tool,
                 scan_only_tool_results=scan_only_tool_results,
             )
-            else ()
+            else ProbedReasoning()
         )
         reasoning_scan: Final = start_reasoning_scan(
             guardrail_to_apply,
-            reasoning_texts,
+            probed_reasoning,
             cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
             litellm_logging_obj,
             model=request_fields.get("model"),
@@ -332,7 +333,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     )
 
         elif (
-            not (images_to_check or reasoning_texts)
+            not (images_to_check or probed_reasoning.sent)
             and not guardrail_to_apply.records_own_guardrail_information
             and (not_run_reason := self._not_run_reason(messages)) is not None
         ):

@@ -87,6 +87,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     DeploymentLookup,
     FallbackSettings,
+    ProbedReasoning,
     ReasoningLookups,
     proxy_deployments,
     proxy_router_settings,
@@ -1768,7 +1769,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         )
         reasoning_scan: Final = start_reasoning_scan(
             guardrail_to_apply,
-            ()
+            ProbedReasoning()
             if scan_only or isinstance(input_data, str)
             else await sent_responses_reasoning(data, input_data, self._reasoning_lookups),
             data,

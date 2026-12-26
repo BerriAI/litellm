@@ -72,6 +72,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     DeploymentLookup,
     FallbackSettings,
+    ProbedReasoning,
     ReasoningLookups,
     proxy_deployments,
     proxy_router_settings,
@@ -1315,8 +1316,8 @@ class AnthropicMessagesHandler(BaseTranslation):
             *(item for one_message in extracted for item in one_message.scanned),
         )
         message_items: Final = cast("Sequence[object]", messages)  # cast-ok: request messages arrive untyped
-        reasoning_texts: Final = (
-            ()
+        probed_reasoning: Final = (
+            ProbedReasoning()
             if scan_only_tool_results
             else await sent_messages_thinking(
                 {**(request_data if request_data is not None else request_fields), "model": model},
@@ -1326,7 +1327,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
         reasoning_scan: Final = start_reasoning_scan(
             guardrail_to_apply,
-            reasoning_texts,
+            probed_reasoning,
             request_data or cast("dict[str, object]", data),  # cast-ok: the request dict arrives untyped
             litellm_logging_obj,
             model=model,
