@@ -1,10 +1,12 @@
 import os
 import secrets
+import time
 from typing import Final
 
 import psycopg
 import pytest
 from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY, PRISMA_ADVISORY_LOCK_KEY, prisma_migration_lock
+from psycopg.conninfo import make_conninfo
 
 pytestmark = pytest.mark.skipif("DATABASE_URL" not in os.environ, reason="needs a live Postgres")
 
@@ -80,3 +82,22 @@ def test_prisma_migration_lock_times_out_when_another_prisma_migration_holds_its
         with pytest.raises(RuntimeError, match="Timed out waiting for another Prisma migration"):
             with prisma_migration_lock(os.environ["DATABASE_URL"]):
                 pytest.fail("Prisma migration lock was acquired while another migration held it")
+
+
+@pytest.mark.parametrize(
+    ("setting", "first_server_version"),
+    (("transaction_timeout", 170000), ("idle_in_transaction_session_timeout", 0)),
+)
+def test_prisma_migration_lock_outlives_a_session_timeout_the_database_url_sets(
+    setting: str, first_server_version: int
+) -> None:
+    with_timeout: Final = make_conninfo(os.environ["DATABASE_URL"], options=f"-c {setting}=500")
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as peer:
+        if peer.info.server_version < first_server_version:
+            pytest.skip(f"{setting} needs server version {first_server_version} or later")
+
+        with prisma_migration_lock(with_timeout):
+            time.sleep(2)
+            held_through_a_long_deploy: Final = PRISMA_ADVISORY_LOCK_KEY in _granted_advisory_keys(peer)
+
+    assert held_through_a_long_deploy

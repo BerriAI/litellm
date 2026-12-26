@@ -105,6 +105,16 @@ def _try_lock(connection: "psycopg.Connection[tuple[object, ...]]", key: int = M
     return row is not None and row.acquired
 
 
+def _outlive_the_migration(connection: "psycopg.Connection[tuple[object, ...]]") -> None:
+    """The lock transaction sits idle while Prisma deploys, so a session timeout from the URL's `options` or the
+    role would end it and drop the lock mid-migration. The settings are local to the transaction, and
+    transaction_timeout exists from Postgres 17 only."""
+    connection.execute(
+        "SELECT set_config(name, '0', true) FROM pg_settings "
+        "WHERE name IN ('idle_in_transaction_session_timeout', 'transaction_timeout')"
+    )
+
+
 def _coordination_failure(database_url: str, exc: "psycopg.Error", *, connecting: bool) -> str:
     import psycopg
 
@@ -177,6 +187,7 @@ def migration_lock(
             while time.monotonic() < deadline:
                 with connection.transaction():
                     if _try_lock(connection, lock.key):
+                        _outlive_the_migration(connection)
                         logger.info("Acquired the %s", lock.name)
 
                         yield coordinator
