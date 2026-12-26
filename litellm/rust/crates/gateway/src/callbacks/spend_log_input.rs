@@ -103,6 +103,8 @@ struct Metadata<'a> {
     user_api_key_hash: Option<&'a str>,
     user_api_key_alias: Option<&'a str>,
     user_api_key_user_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_original_user_id: Option<&'a str>,
     user_api_key_team_id: Option<&'a str>,
     user_api_key_team_alias: Option<&'a str>,
     user_api_key_org_id: Option<&'a str>,
@@ -214,6 +216,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             user_api_key_hash: charged.key_hash.as_deref(),
             user_api_key_alias: charged.key_alias.as_deref(),
             user_api_key_user_id: charged.user_id.as_deref(),
+            user_api_key_original_user_id: charged.original_user_id.as_deref(),
             user_api_key_team_id: charged.team.as_ref().map(|team| team.id.as_str()),
             user_api_key_team_alias: charged.team.as_ref().and_then(|team| team.alias.as_deref()),
             user_api_key_org_id: charged.org.as_ref().map(|org| org.id.as_str()),
@@ -553,6 +556,30 @@ mod tests {
         assert_eq!(
             (row.api_key.as_str(), row.user.as_str()),
             ("litellm_proxy_master_key", "default_user_id")
+        );
+    }
+
+    #[rstest]
+    #[case::a_rule_stripped_it(Some("u1_example"))]
+    #[case::no_rule_changed_it(None)]
+    fn the_logged_metadata_keeps_the_callers_own_user_id_only_when_a_rule_changed_it(
+        #[case] written: Option<&str>,
+    ) {
+        let charged = Charged {
+            user_id: Some("u1".to_owned()),
+            original_user_id: written.map(str::to_owned),
+            ..key()
+        };
+        let row = row(&input(&charged, &call(None), false));
+        let metadata: Value = serde_json::from_str(&row.metadata).unwrap();
+        assert_eq!(
+            (
+                row.user.as_str(),
+                metadata
+                    .get("user_api_key_original_user_id")
+                    .and_then(Value::as_str)
+            ),
+            ("u1", written)
         );
     }
 

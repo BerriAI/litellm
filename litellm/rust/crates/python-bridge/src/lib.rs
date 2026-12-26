@@ -52,8 +52,8 @@ mod _rust {
     #[pymodule_export]
     use crate::auth::{
         AuthCall, AuthOutcome, AuthSettings, AuthStep, ClaimIdentityView, DenialView, IdentityView,
-        KeyContextView, MappedClaimsView, MappingView, PlanView, TeamGrantView, jwt_claims,
-        jwt_is_allowed_domain, jwt_is_jwt, jwt_presents_claims, jwt_unverified_claims,
+        KeyContextView, MappedClaimsView, MappingView, PlanView, TeamGrantView, UserIdAffixes,
+        jwt_claims, jwt_is_allowed_domain, jwt_is_jwt, jwt_presents_claims, jwt_unverified_claims,
     };
     #[pymodule_export]
     use crate::auth::{
@@ -384,6 +384,7 @@ mod tests {
                 "RustMappedClaims",
                 "RustPlan",
                 "RustTeamGrant",
+                "RustUserIdAffixes",
                 "jwt_claims",
                 "jwt_is_allowed_domain",
                 "jwt_is_jwt",

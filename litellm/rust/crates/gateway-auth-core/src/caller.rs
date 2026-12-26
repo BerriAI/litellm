@@ -82,6 +82,8 @@ pub enum Via {
 pub struct JwtStamp {
     pub claims: Map<String, Value>,
     pub user_email: Option<String>,
+    /// The user id the token wrote, when `strip_user_id_affixes` turned it into the caller's.
+    pub original_user_id: Option<String>,
 }
 
 /// Who a JWT that acts as itself is acting as, with the role the core decided. Keeping managed
@@ -126,6 +128,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
             Identity::Key(KeyIdentity::VirtualKey(context)) => {
                 let KeyContext {
                     key,
+                    owner_id: _,
                     affiliation,
                     end_user,
                 } = *context;
@@ -141,6 +144,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
             Identity::MappedJwtKey(mapped, context) => {
                 let KeyContext {
                     key,
+                    owner_id: _,
                     affiliation,
                     end_user,
                 } = *context;
@@ -150,6 +154,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
                         via: Via::MappedJwt(JwtStamp {
                             claims: mapped.claims,
                             user_email: mapped.user_email,
+                            original_user_id: None,
                         }),
                     },
                     affiliation,
@@ -160,6 +165,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
                 let JwtIdentity {
                     claims,
                     is_proxy_admin,
+                    original_user_id,
                     user_email,
                     agent_id,
                     managed_agent,
@@ -181,7 +187,11 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
                 };
                 Ok(Self {
                     credential: Credential::Jwt {
-                        jwt: JwtStamp { claims, user_email },
+                        jwt: JwtStamp {
+                            claims,
+                            user_email,
+                            original_user_id,
+                        },
                         actor,
                     },
                     affiliation,
@@ -284,6 +294,7 @@ mod tests {
     fn key(record: KeyRecord) -> Box<KeyContext<Stored>> {
         Box::new(KeyContext {
             key: record,
+            owner_id: None,
             affiliation: Affiliation::nobody(),
             end_user: "end-user".to_owned(),
         })
@@ -304,6 +315,7 @@ mod tests {
         JwtStamp {
             claims: Map::from_iter([("sub".to_owned(), json!("alice"))]),
             user_email: Some("alice@example.com".to_owned()),
+            original_user_id: None,
         }
     }
 
@@ -337,6 +349,7 @@ mod tests {
             claims: stamp().claims,
             is_proxy_admin,
             user_id: Some("alice".to_owned()),
+            original_user_id: None,
             user_email: stamp().user_email,
             team_id: None,
             org_id: None,

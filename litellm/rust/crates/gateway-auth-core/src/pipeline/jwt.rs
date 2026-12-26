@@ -3,7 +3,8 @@ use litellm_config::{LitellmRole, RbacRole, UnregisteredJwtClientBehavior as Beh
 use serde_json::{Map, Value};
 
 use crate::{
-    Affiliation, AuthHost, Error, Holder, JwtDenial, Named, Rows, TeamDenial, Token,
+    Affiliation, AgentIdentityFailure, AuthHost, Error, Holder, JwtDenial, Named, Rows, TeamDenial,
+    Token,
     authn::jwt::{
         self, Claims, JwtRequest, JwtSettings, KeyOrigin, MappedJwt,
         mapping::{self, Mapping, Pending, Resolved},
@@ -20,6 +21,7 @@ use crate::{
             user::{self, ResolvedUser},
         },
         key::project,
+        user_id,
     },
 };
 
@@ -123,10 +125,59 @@ fn claimed_ids<R: Rows>(
         return (None, info.user_id.clone());
     }
     let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
-    let user_id =
-        claims::effective_user_id(caller.rbac_role, object_id.as_deref(), info.user_id.clone());
+    let user_id = claims::effective_user_id(
+        &settings.user_id_affixes,
+        caller.rbac_role,
+        object_id.as_deref(),
+        info.user_id.clone(),
+    );
     let team_id = object_id.filter(|_| caller.rbac_role == Some(RbacRole::Team));
     (team_id, user_id)
+}
+
+/// The user id the token wrote, when `strip_user_id_affixes` turned it into `user_id`.
+fn original_user_id<R: Rows>(
+    caller: &Caller<R>,
+    claims: &Claims,
+    settings: &JwtSettings,
+    user_id: Option<&str>,
+) -> Option<String> {
+    if settings.user_id_affixes.is_empty() {
+        return None;
+    }
+    let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
+    let written = claims::effective_user_id(
+        &[],
+        caller.rbac_role,
+        object_id.as_deref(),
+        claims::written_user_id(claims, settings),
+    )?;
+    user_id::original_user_id(&settings.user_id_affixes, written, user_id?)
+}
+
+async fn refuse_deactivated_original<H: AuthHost>(
+    host: &H,
+    caller: &Caller<H::Rows>,
+    original_user_id: Option<&str>,
+) -> Result<(), Error> {
+    let Some(original_user_id) = original_user_id else {
+        return Ok(());
+    };
+    if !Error::absent_unless_declined(host.find_key_owner(original_user_id).await)?
+        .is_some_and(|row| row.deactivated)
+    {
+        return Ok(());
+    }
+    Err(match caller.agent {
+        Some(_) => JwtDenial::AgentIdentity(AgentIdentityFailure {
+            policy_unavailable: false,
+            message: "The delegated person has been deactivated".to_owned(),
+        }),
+        None => JwtDenial::UserDeactivated {
+            user_id: Some(original_user_id.to_owned()),
+        },
+    }
+    .into())
 }
 
 /// `JWTAuthManager.authorize_jwt` after `authenticate_jwt`: the caller and what it may call, then
@@ -226,6 +277,8 @@ async fn admin<H: AuthHost>(
         team_id_upsert,
     )
     .await?;
+    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
+    refuse_deactivated_original(host, &caller, original_user_id.as_deref()).await?;
     let user = user::admin_user(
         host,
         claims,
@@ -258,6 +311,7 @@ async fn admin<H: AuthHost>(
             project: None,
         },
         user_id,
+        original_user_id,
         user_email: info.user_email,
         team_id: team.map(|team| team.team_id),
         org_id,
@@ -310,6 +364,8 @@ async fn resolve_jwt_principal<H: AuthHost>(
 
     let org = org::read(host, claims, settings).await?;
     let upsert = provisioned.is_some_and(|provisioning| provisioning.user_id_upsert);
+    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
+    refuse_deactivated_original(host, &caller, original_user_id.as_deref()).await?;
     let ResolvedUser {
         user,
         user_id,
@@ -406,6 +462,7 @@ async fn resolve_jwt_principal<H: AuthHost>(
     Ok(Principal {
         caller,
         user_id,
+        original_user_id,
         user_email: info.user_email,
         user,
         team_id,
@@ -436,6 +493,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
     let Principal {
         caller,
         user_id,
+        original_user_id,
         user_email,
         user,
         team_id,
@@ -470,6 +528,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
         claims,
         is_proxy_admin,
         user_id,
+        original_user_id,
         user_email,
         team_id,
         org_id,
@@ -609,11 +668,11 @@ async fn register<H: AuthHost>(
 #[cfg(test)]
 mod tests {
     use litellm_config::RouteList;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use litellm_config::{
-        JwtAuthSettings, JwtLitellmRoleMap, RoleMapping, ScopeMapping,
-        UnregisteredJwtClientBehavior,
+        Affix, JwtAuthSettings, JwtLitellmRoleMap, RoleMapping, ScopeMapping,
+        UnregisteredJwtClientBehavior, UserIdAffix,
     };
     use rstest::rstest;
     use serde_json::json;
@@ -1472,6 +1531,179 @@ mod tests {
             Err(Error::Jwt(JwtDenial::EmailDomainNotAllowed { .. }))
         ));
         assert_eq!(calls(&host), ["managed_agent"]);
+    }
+
+    fn stripping_example_suffix(settings: JwtSettings) -> JwtSettings {
+        JwtSettings {
+            user_id_affixes: Box::new([UserIdAffix::Suffix(
+                Affix::try_from("_example".to_owned()).unwrap(),
+            )]),
+            ..settings
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suffixed_user_id_claim_is_looked_up_and_upserted_without_its_suffix() {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("a1", "internal_user", &[]))]),
+            ..host(json!({"sub": "a1_example"}))
+        };
+        let provisioning = Some(Provisioning {
+            user_id_upsert: true,
+            team_id_upsert: false,
+        });
+        let identity = authorize_with(
+            &host,
+            request(CHAT),
+            &stripping_example_suffix(settings(config())),
+            provisioning,
+        )
+        .await;
+        assert_eq!(
+            identity.map(|identity| identity.user_id),
+            Ok(Some("a1".to_owned()))
+        );
+        assert_eq!(
+            calls(&host),
+            [
+                "managed_agent",
+                "key_owner a1_example",
+                "resolve_user a1 team=- upsert"
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::internal_user(json!({"sub": "a1_example"}))]
+    #[case::proxy_admin(json!({"sub": "a1_example", "scope": "litellm_proxy_admin"}))]
+    #[tokio::test]
+    async fn a_suffixed_user_id_claim_is_refused_when_scim_deactivated_the_suffixed_row(
+        #[case] claims: Value,
+    ) {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("a1", "internal_user", &[]))]),
+            key_owner: Some(false),
+            deactivated_owners: HashSet::from(["a1_example"]),
+            ..host(claims)
+        };
+        let settings = stripping_example_suffix(settings(JwtAuthSettings {
+            admin_allowed_routes: Box::new(["openai_routes".to_owned()]),
+            ..config()
+        }));
+        let identity = authorize_with(&host, request(CHAT), &settings, PROVISIONED).await;
+        assert_eq!(
+            identity.map(|identity| identity.user_id),
+            Err(JwtDenial::UserDeactivated {
+                user_id: Some("a1_example".to_owned()),
+            }
+            .into())
+        );
+        assert_eq!(calls(&host), ["managed_agent", "key_owner a1_example"]);
+    }
+
+    #[rstest]
+    #[case::active(&[], Ok((Some("a1".to_owned()), Some("a1_example".to_owned()))))]
+    #[case::scim_deactivated(
+        &["a1_example"],
+        Err(JwtDenial::AgentIdentity(AgentIdentityFailure {
+            policy_unavailable: false,
+            message: "The delegated person has been deactivated".to_owned(),
+        })
+        .into())
+    )]
+    #[tokio::test]
+    async fn a_delegated_agent_acting_for_a_suffixed_login_is_refused_and_logged_as_that_login(
+        #[case] deactivated: &[&'static str],
+        #[case] expected: Result<(Option<String>, Option<String>), Error>,
+    ) {
+        let host = ScriptedHost {
+            managed: Some(ManagedAgent {
+                user_id: Some("a1".to_owned()),
+                ..agent(AgentMode::Delegated)
+            }),
+            delegated_team: Some("t5"),
+            teams: HashMap::from([("t5", team("t5"))]),
+            users: HashMap::from([("a1", user("a1", "internal_user", &[]))]),
+            key_owner: Some(false),
+            deactivated_owners: deactivated.iter().copied().collect(),
+            ..host(json!({"iss": "https://idp", "sub": "a1_example"}))
+        };
+        let identity = authorize_with(
+            &host,
+            request(CHAT),
+            &stripping_example_suffix(settings(config())),
+            PROVISIONED,
+        )
+        .await;
+        assert_eq!(
+            identity.map(|identity| (identity.user_id, identity.original_user_id)),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_admin_user_id_claim_loses_its_suffix() {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("a1", "proxy_admin", &[]))]),
+            ..host(json!({"sub": "a1_example", "scope": "litellm_proxy_admin"}))
+        };
+        let settings = stripping_example_suffix(settings(JwtAuthSettings {
+            admin_allowed_routes: Box::new(["openai_routes".to_owned()]),
+            ..config()
+        }));
+        let identity = authorize_with(&host, request(CHAT), &settings, PROVISIONED).await;
+        assert_eq!(
+            identity.map(|identity| (
+                identity.user_id,
+                identity.original_user_id,
+                identity.is_proxy_admin
+            )),
+            Ok((Some("a1".to_owned()), Some("a1_example".to_owned()), true))
+        );
+    }
+
+    #[rstest]
+    #[case::stripped("a1_example", Some("a1_example"))]
+    #[case::unchanged("a1", None)]
+    #[tokio::test]
+    async fn a_jwt_identity_keeps_the_user_id_claim_only_when_a_rule_stripped_it(
+        #[case] sub: &str,
+        #[case] original: Option<&str>,
+    ) {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("a1", "internal_user", &[]))]),
+            ..host(json!({"sub": sub}))
+        };
+        let identity = authorize_with(
+            &host,
+            request(CHAT),
+            &stripping_example_suffix(settings(config())),
+            PROVISIONED,
+        )
+        .await;
+        assert_eq!(
+            identity.map(|identity| (identity.user_id, identity.original_user_id)),
+            Ok((Some("a1".to_owned()), original.map(str::to_owned)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stripped_user_id_claim_stored_under_another_id_still_keeps_the_claim_as_sent() {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("u-9f2", "internal_user", &[]))]),
+            ..host(json!({"sub": "a1_example"}))
+        };
+        let identity = authorize_with(
+            &host,
+            request(CHAT),
+            &stripping_example_suffix(settings(config())),
+            PROVISIONED,
+        )
+        .await;
+        assert_eq!(
+            identity.map(|identity| (identity.user_id, identity.original_user_id)),
+            Ok((Some("u-9f2".to_owned()), Some("a1_example".to_owned())))
+        );
     }
 
     /// `auth_builder` never applied the email domain rule to a proxy admin, and still does not.

@@ -72,14 +72,16 @@ pub fn failed_on(entries: &CallState) -> Option<&str> {
 }
 
 /// `user_api_key_*` of the key the call is charged to, as `get_sanitized_user_information_from_key`
-/// stamps it: the key, its owner, the team, organization and project labels it names and the
-/// end user. The team's and owner's spend, budget and email stay unset because admit sends a key
-/// with a team or owner row to Python, and no customer or app is served in Rust.
+/// stamps it: the key, its owner and the user id a `strip_user_id_affixes` rule turned into the
+/// owner's, the team, organization and project labels it names and the end user. The team's and
+/// owner's spend, budget and email stay unset because admit sends a key with a team or owner row
+/// to Python, and no customer or app is served in Rust.
 fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
     let Charged {
         key_hash,
         key_alias,
         user_id,
+        original_user_id,
         team,
         org,
         project,
@@ -102,6 +104,7 @@ fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
         },
         user: User {
             id: user_id.clone(),
+            original_id: original_user_id.clone(),
             ..User::default()
         },
         team: Team {
@@ -496,6 +499,7 @@ mod tests {
         money::Usd,
         receipt::{Breakdown, Receipt},
     };
+    use litellm_gateway_auth_core::Holder;
     use litellm_gateway_inference::{
         CallType, Charge, ServedCall,
         record::{self, CallRecord, RequestFacts},
@@ -508,6 +512,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::{
+        callbacks::fields::to_charged,
+        test_support::{jwt, jwt_user},
+    };
 
     const KEY_HASH: &str = "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b";
     const API_BASE: &str = "https://api.anthropic.com";
@@ -1242,6 +1250,36 @@ mod tests {
         #[case] expected: (Value, Value, Value),
     ) {
         assert_eq!(logged_cost(scenario), expected);
+    }
+
+    fn jwt_call(entries: &mut CallState, deployment: &Arc<Deployment>, written: Option<&str>) {
+        unary_success(entries, deployment);
+        entries.charged = to_charged(&jwt(Holder::User(jwt_user("u1")), written));
+    }
+
+    fn mapped_jwt_call(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        jwt_call(entries, deployment, Some("u1_example"));
+    }
+
+    fn unmapped_jwt_call(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        jwt_call(entries, deployment, None);
+    }
+
+    #[rstest]
+    #[case::a_rule_stripped_it(mapped_jwt_call, Some("u1_example"))]
+    #[case::no_rule_changed_it(unmapped_jwt_call, None)]
+    fn a_jwt_call_logs_the_user_id_its_token_wrote_only_when_a_rule_changed_it(
+        #[case] scenario: Scenario,
+        #[case] written: Option<&str>,
+    ) {
+        let document = built(scenario, false).unwrap();
+        assert_eq!(
+            (
+                &document["metadata"]["user_api_key_user_id"],
+                document["metadata"].get("user_api_key_original_user_id"),
+            ),
+            (&json!("u1"), written.map(Value::from).as_ref())
+        );
     }
 
     fn unended(entries: &mut CallState, _: &Arc<Deployment>) {

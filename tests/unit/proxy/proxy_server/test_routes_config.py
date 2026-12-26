@@ -557,6 +557,11 @@ def test_config_field_update_non_admin_rejected(client, auth_as, mock_prisma, mo
         True,
         "general_settings.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
     ),
+    (
+        "strip_user_id_affixes",
+        [{"suffix": "_example"}],
+        "general_settings.strip_user_id_affixes can only be set in the YAML config file",
+    ),
 ])
 def test_config_field_update_invalid_field(client, auth_as, mock_prisma, monkeypatch, field, value, message):
     """Unknown field_name is rejected with 400 + 'Invalid field=' detail."""
@@ -638,6 +643,48 @@ def test_config_field_info_field_not_in_db(client, auth_as, mock_prisma, monkeyp
         response = client.get("/config/field/info", params={"field_name": "max_parallel_requests"})
     assert response.status_code == 400
     assert "is not set" in response.json().get("detail", {}).get("error", "")
+
+
+@pytest.mark.parametrize(
+    ("yaml_values", "status_code", "body"),
+    [
+        ({}, 400, None),
+        (
+            {"strip_user_id_affixes": [{"suffix": "_example"}]},
+            200,
+            {
+                "field_name": "strip_user_id_affixes",
+                "field_value": [{"suffix": "_example"}],
+                "source": "config",
+                "editable": False,
+            },
+        ),
+    ],
+    ids=["stored_rule_without_a_yaml_rule_is_not_set", "yaml_rule_is_shown_and_not_editable"],
+)
+def test_config_field_info_never_shows_a_stored_user_id_affix_rule_as_editable(
+    client, auth_as, mock_prisma, monkeypatch, yaml_values, status_code, body
+):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _install_litellm_config(mock_prisma)
+    row = MagicMock()
+    row.param_value = {"strip_user_id_affixes": [{"prefix": "ext-"}]}
+    table.find_first = AsyncMock(return_value=row)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    store: Final = ps.ProxyConfig().settings
+    store.load_yaml(yaml_values)
+    store.apply_db_row("general_settings", row.param_value)
+    monkeypatch.setattr(ps.proxy_config, "settings", store)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/config/field/info", params={"field_name": "strip_user_id_affixes"})
+
+    assert response.status_code == status_code
+    assert (
+        "is not set" in response.json()["detail"]["error"] if body is None else normalize(response.json()) == body
+    )
 
 
 def test_config_field_info_redacts_nested_secret_for_view_only_admin(client, auth_as, mock_prisma, monkeypatch):

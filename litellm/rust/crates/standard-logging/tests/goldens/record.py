@@ -3,9 +3,9 @@
 Run from the repository root, after `uv sync --frozen --extra proxy --no-install-package litellm-admin-mcp`,
 with `uv run --frozen python litellm/rust/crates/standard-logging/tests/goldens/record.py`.
 Each scenario calls `get_standard_logging_object_payload` directly with the kwargs and logging object the
-proxy hands it for an `anthropic_messages` call made with a bare virtual key, or one in a team,
-organization and project for `team_key_success`, and writes `<scenario>.json`
-beside this script.
+proxy hands it for an `anthropic_messages` call made with a bare virtual key, one in a team,
+organization and project for `team_key_success`, or one whose owner id a `strip_user_id_affixes` rule
+changed for `mapped_user_success`, and writes `<scenario>.json` beside this script.
 
 The written text is Python's payload, with its key order, rendered the way `serde_json::to_string`
 renders the same document, after these documented normalizations:
@@ -71,6 +71,15 @@ TEAM_KEY: Final = UserAPIKeyAuth(
     project_id="project-1",
     project_alias="ci-project",
     end_user_id="end-user-1",
+)
+
+MAPPED_USER_KEY: Final = UserAPIKeyAuth(
+    api_key=KEY_HASH,
+    key_alias="ci-key",
+    spend=0.25,
+    request_route="/v1/messages",
+    user_id="u1",
+    original_user_id="u1_example",
 )
 
 # How each volatile value is masked, keyed by its path in the payload.
@@ -165,8 +174,8 @@ def _served(
     return response, details
 
 
-def unary_success() -> object:
-    logging_obj: Final = _logging(stream=False)
+def _unary(key: UserAPIKeyAuth) -> object:
+    logging_obj: Final = _logging(stream=False, key=key)
     response, details = _served(logging_obj, _anthropic_body(5, "Hi"), cache_hit=False)
     return get_standard_logging_object_payload(
         kwargs=dict(details),
@@ -176,19 +185,18 @@ def unary_success() -> object:
         logging_obj=logging_obj,
         status="success",
     )
+
+
+def unary_success() -> object:
+    return _unary(KEY)
 
 
 def team_key_success() -> object:
-    logging_obj: Final = _logging(stream=False, key=TEAM_KEY)
-    response, details = _served(logging_obj, _anthropic_body(5, "Hi"), cache_hit=False)
-    return get_standard_logging_object_payload(
-        kwargs=dict(details),
-        init_response_obj=response,
-        start_time=START,
-        end_time=END,
-        logging_obj=logging_obj,
-        status="success",
-    )
+    return _unary(TEAM_KEY)
+
+
+def mapped_user_success() -> object:
+    return _unary(MAPPED_USER_KEY)
 
 
 def _streamed(*, disconnected: bool) -> object:
@@ -277,6 +285,7 @@ def key_limit_429() -> object:
 SCENARIOS: Final[Mapping[str, Callable[[], object]]] = {
     "unary_success": unary_success,
     "team_key_success": team_key_success,
+    "mapped_user_success": mapped_user_success,
     "stream_success": stream_success,
     "cache_hit": cache_hit,
     "provider_4xx": provider_4xx,

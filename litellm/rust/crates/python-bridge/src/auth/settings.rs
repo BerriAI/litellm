@@ -1,5 +1,7 @@
-use litellm_config::{GeneralSettings, JwtAuthSettings, RolePermissions};
-use litellm_gateway_auth_core::{HostFacts, MasterKey, Settings};
+use litellm_config::{GeneralSettings, JwtAuthSettings, RolePermissions, UserIdAffix};
+use litellm_gateway_auth_core::{
+    HostFacts, MasterKey, Settings, identity::user_id::canonical_user_id,
+};
 use litellm_host_python::from_py;
 use pyo3::{
     prelude::*,
@@ -72,13 +74,14 @@ pub(crate) fn jwt_auth(litellm_jwtauth: &Bound<'_, PyAny>) -> PyResult<JwtAuthSe
 }
 
 /// The `general_settings` keys the auth core reads.
-const AUTH_KEYS: [&str; 6] = [
+const AUTH_KEYS: [&str; 7] = [
     "enable_jwt_auth",
     "enable_oauth2_auth",
     "enable_oauth2_proxy_auth",
     "allow_user_auth",
     "enforce_rbac",
     "public_routes",
+    "strip_user_id_affixes",
 ];
 
 /// Reads the live `general_settings` through `GeneralSettings`'s own serde rules, the ones the
@@ -162,5 +165,26 @@ impl AuthSettings {
     #[getter]
     fn jwt_leeway_seconds(&self) -> u64 {
         self.0.jwt.leeway_seconds
+    }
+}
+
+/// `general_settings.strip_user_id_affixes`, read once per config load.
+#[pyclass(
+    frozen,
+    name = "RustUserIdAffixes",
+    module = "litellm.rust_bridge._rust"
+)]
+pub(crate) struct UserIdAffixes(pub(crate) Box<[UserIdAffix]>);
+
+#[pymethods]
+impl UserIdAffixes {
+    #[new]
+    fn new(rules: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(Self(from_py(rules)?))
+    }
+
+    /// `user_id` without the first affix it carries.
+    fn canonical(&self, user_id: String) -> String {
+        canonical_user_id(&self.0, user_id)
     }
 }

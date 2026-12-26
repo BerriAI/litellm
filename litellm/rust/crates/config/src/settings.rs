@@ -25,6 +25,59 @@ pub struct UserHeaderMapping {
     pub litellm_user_role: LitellmRole,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct Affix(String);
+
+impl TryFrom<String> for Affix {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        match text.is_empty() {
+            true => Err("a user id prefix or suffix must not be empty"),
+            false => Ok(Self(text)),
+        }
+    }
+}
+
+impl Affix {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "UserIdAffixRule")]
+pub enum UserIdAffix {
+    Prefix(Affix),
+    Suffix(Affix),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserIdAffixRule {
+    prefix: Option<Affix>,
+    suffix: Option<Affix>,
+}
+
+impl TryFrom<UserIdAffixRule> for UserIdAffix {
+    type Error = &'static str;
+
+    fn try_from(rule: UserIdAffixRule) -> Result<Self, Self::Error> {
+        match (rule.prefix, rule.suffix) {
+            (Some(prefix), None) => Ok(Self::Prefix(prefix)),
+            (None, Some(suffix)) => Ok(Self::Suffix(suffix)),
+            _ => Err("a strip_user_id_affixes rule names exactly one of prefix or suffix"),
+        }
+    }
+}
+
+fn strip_user_id_affixes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<[UserIdAffix]>, D::Error> {
+    Ok(Option::<Box<[UserIdAffix]>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 fn cost_discounts<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<(String, f64)>, D::Error> {
@@ -282,6 +335,8 @@ pub struct GeneralSettings {
     pub user_header_name: Option<String>,
     /// Which tokens a TPM limit counts: `input`, `output`, or anything else for their total.
     pub token_rate_limit_type: Option<String>,
+    #[serde(deserialize_with = "strip_user_id_affixes")]
+    pub strip_user_id_affixes: Box<[UserIdAffix]>,
     #[serde(deserialize_with = "user_header_mappings")]
     pub user_header_mappings: Box<[UserHeaderMapping]>,
     #[serde(deserialize_with = "user_api_key_cache_ttl")]
@@ -426,6 +481,7 @@ impl Default for GeneralSettings {
             enforce_rbac: false,
             user_header_name: None,
             token_rate_limit_type: None,
+            strip_user_id_affixes: Box::default(),
             user_header_mappings: Box::default(),
             user_api_key_cache_ttl: None,
             user_api_key_cache_max_size: None,
@@ -521,7 +577,10 @@ mod tests {
 
     use std::{num::NonZeroUsize, time::Duration};
 
-    use super::{AccountingMode, GeneralSettings, IsTrueFlag, LiteLlmSettings, RetentionPeriod};
+    use super::{
+        AccountingMode, Affix, GeneralSettings, IsTrueFlag, LiteLlmSettings, RetentionPeriod,
+        UserIdAffix,
+    };
     use crate::{Config, JwtAuthSettings, RouteList};
 
     /// Expected values from `str_to_bool(value) if isinstance(value, str) else value` read as a condition,
@@ -911,5 +970,36 @@ mod tests {
         #[case] written: serde_json::Value,
     ) {
         assert!(serde_json::from_value::<GeneralSettings>(written).is_err());
+    }
+
+    fn affix(text: &str) -> Affix {
+        Affix::try_from(text.to_owned()).unwrap()
+    }
+
+    #[rstest]
+    #[case::unset("{}", vec![])]
+    #[case::null("strip_user_id_affixes: null", vec![])]
+    #[case::in_written_order(
+        "strip_user_id_affixes:\n  - suffix: _example\n  - prefix: ext-",
+        vec![UserIdAffix::Suffix(affix("_example")), UserIdAffix::Prefix(affix("ext-"))],
+    )]
+    fn user_id_affixes_keep_the_written_order(
+        #[case] yaml: &str,
+        #[case] expected: Vec<UserIdAffix>,
+    ) {
+        let settings: GeneralSettings = serde_yaml_ng::from_str(yaml).unwrap();
+
+        assert_eq!(settings.strip_user_id_affixes.into_vec(), expected);
+    }
+
+    #[rstest]
+    #[case::empty_suffix("strip_user_id_affixes:\n  - suffix: \"\"")]
+    #[case::empty_prefix("strip_user_id_affixes:\n  - prefix: \"\"")]
+    #[case::two_keys_in_one_entry("strip_user_id_affixes:\n  - suffix: _example\n    prefix: ext-")]
+    #[case::no_key("strip_user_id_affixes:\n  - {}")]
+    #[case::unknown_key("strip_user_id_affixes:\n  - infix: _example")]
+    #[case::bare_text("strip_user_id_affixes:\n  - _example")]
+    fn a_user_id_affix_rule_the_proxy_would_not_start_with_is_refused(#[case] yaml: &str) {
+        assert!(serde_yaml_ng::from_str::<GeneralSettings>(yaml).is_err());
     }
 }

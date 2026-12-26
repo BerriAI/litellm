@@ -9,6 +9,7 @@
   "user_api_key_customer_team_alias",
   "user_api_key_customer_member_id",
   "user_api_key_customer_member_alias",
+  "user_api_key_original_user_id",
   "user_api_key_customer_usage",
   "actor_agent_id",
   "target_agent_id",
@@ -78,7 +79,8 @@
   "user_api_key_customer_team_id",
   "user_api_key_customer_team_alias",
   "user_api_key_customer_member_id",
-  "user_api_key_customer_member_alias"
+  "user_api_key_customer_member_alias",
+  "user_api_key_original_user_id"
  ],
  "_REDACTED_REQUEST_FIELDS": [
   "instructions",
@@ -155,6 +157,7 @@
   "user_api_key_customer_org_id",
   "user_api_key_customer_team_alias",
   "user_api_key_customer_team_id",
+  "user_api_key_original_user_id",
   "user_api_key_user_email"
  ],
  "_NON_SECRET_KEY_ALIASES": [

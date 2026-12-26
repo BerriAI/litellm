@@ -2633,7 +2633,11 @@ class LiteLLMProxyRequestSetup:
             return user_api_key_dict
         header_value: Final = LiteLLMProxyRequestSetup._get_case_insensitive_header(headers, header_name)
         if header_value:
-            user_api_key_dict.apply_user_attribution(header_value)
+            from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+            mapped: Final = proxy_config.mapped_user_id(header_value)
+            user_api_key_dict.apply_user_attribution(mapped.user_id)
+            user_api_key_dict.original_user_id = mapped.original_user_id  # rebind-ok: the caller reads this auth back
             return user_api_key_dict
         return user_api_key_dict
 
@@ -3002,6 +3006,11 @@ class LiteLLMProxyRequestSetup:
                 user_api_key_dict.budget_reset_at.isoformat() if user_api_key_dict.budget_reset_at else None
             ),
             user_api_key_auth_metadata=auth_metadata,
+            **(
+                {"user_api_key_original_user_id": user_api_key_dict.original_user_id}
+                if user_api_key_dict.original_user_id is not None
+                else {}
+            ),
         )
         return user_api_key_logged_metadata
 

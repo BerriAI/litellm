@@ -72,6 +72,7 @@ async def bulk_create_users_route(
             _license_check,  # pyright: ignore[reportPrivateUsage]  # same proxy license singleton /user/new reads
             litellm_proxy_admin_name,
             prisma_client,
+            proxy_config,
             user_api_key_cache,
         )
 
@@ -92,6 +93,7 @@ async def bulk_create_users_route(
             license_check=_license_check,
             litellm_proxy_admin_name=litellm_proxy_admin_name,
             user_api_key_cache=user_api_key_cache,
+            mapped_user_id=proxy_config.mapped_user_id,
         )
 
     except ManagementProblem:

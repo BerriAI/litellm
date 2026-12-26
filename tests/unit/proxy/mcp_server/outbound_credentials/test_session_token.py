@@ -318,6 +318,22 @@ def test_proxy_api_audience_and_team_round_trip_through_the_refresh_token():
     assert opened.principal == principal
 
 
+@pytest.mark.parametrize("original_user_id", ["user-123_example", None])
+def test_the_id_a_mapped_user_was_sent_as_round_trips_and_is_left_off_when_unmapped(original_user_id):
+    principal = SessionPrincipal(
+        user_id="user-123", client_id="llm_client_abc", audience="proxy_api", original_user_id=original_user_id
+    )
+    minted = mint_session_refresh_token(principal, KEYS, NOW)
+    assert isinstance(minted, MintedSessionToken)
+    token = minted.token.get_secret_value()
+    opened = open_session_refresh_token(token, KEYS, NOW)
+    assert isinstance(opened, OpenedSessionToken)
+    assert (opened.principal, "original_user_id" in _decoded_claims(token, SESSION_REFRESH_PREFIX)) == (
+        principal,
+        original_user_id is not None,
+    )
+
+
 def test_refresh_token_family_is_rooted_at_the_first_jti_and_carried_through_rotation():
     root = mint_session_refresh_token(PRINCIPAL, KEYS, NOW)
     assert isinstance(root, MintedSessionToken)

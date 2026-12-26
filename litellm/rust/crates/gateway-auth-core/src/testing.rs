@@ -58,6 +58,8 @@ pub(crate) struct ScriptedHost {
     pub(crate) team_refreshed_at: Option<jiff::Timestamp>,
     /// The owner, and whether it is deactivated.
     pub(crate) key_owner: Option<bool>,
+    /// Owner ids SCIM deactivated, whatever `key_owner` says.
+    pub(crate) deactivated_owners: HashSet<&'static str>,
     pub(crate) key_skips_budget_checks: bool,
     pub(crate) team_member_over_budget: Option<BudgetExceeded>,
     pub(crate) key_over_budget: Option<BudgetExceeded>,
@@ -235,7 +237,7 @@ impl AuthHost for ScriptedHost {
     async fn find_key_owner(&self, user_id: &str) -> Result<Option<Owner<String>>, Error> {
         self.step("key_owner", format!("key_owner {user_id}"))?;
         Ok(self.key_owner.map(|deactivated| Owner {
-            deactivated,
+            deactivated: deactivated || self.deactivated_owners.contains(user_id),
             row: format!("owner {user_id}"),
         }))
     }

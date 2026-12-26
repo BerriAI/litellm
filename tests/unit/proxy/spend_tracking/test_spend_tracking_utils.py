@@ -213,6 +213,30 @@ def test_spend_log_customer_identity_without_a_customer_member(hierarchy: Custom
     assert stored.get("user_api_key_customer_org_alias") is None
 
 
+@pytest.mark.parametrize(
+    ("original_user_id", "logged"),
+    [("a1_example", {"user_api_key_original_user_id": "a1_example"}), (None, {})],
+    ids=["rule_changed_the_id", "no_rule_changed_the_id"],
+)
+def test_spend_log_keeps_the_callers_own_user_id_only_when_a_rule_changed_it(
+    original_user_id: str | None, logged: dict[str, str]
+) -> None:
+    stamped: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(
+        UserAPIKeyAuth(user_id="a1", original_user_id=original_user_id)
+    )
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = get_logging_payload(
+        kwargs={"model": "test-model", "call_type": "acompletion", "litellm_params": {"metadata": {**stamped}}},
+        response_obj={},
+        start_time=now,
+        end_time=now,
+    )
+    stored: Final = TypeAdapter(Mapping[str, object]).validate_json(payload["metadata"])
+
+    assert payload["user"] == "a1"
+    assert {key: value for key, value in stored.items() if key == "user_api_key_original_user_id"} == logged
+
+
 @pytest.mark.parametrize("value", (None, 42, {"invalid": True}, " "))
 def test_spend_log_omits_invalid_customer_identity(value: object) -> None:
     stored: Final = _get_spend_logs_metadata({"user_api_key_customer_org_id": value})
@@ -8561,6 +8585,7 @@ def test_spend_logs_payload(model_id: str | None):
         "user_api_key_app_id",
         "user_api_key_app_alias",
         "user_api_key_app_group_id",
+        "user_api_key_original_user_id",
     }
 
     assert "metadata" in payload
@@ -9998,6 +10023,49 @@ def test_failure_spend_request_strips_forged_actor_chain_and_stamps_verified_cha
     held: Final = request_data["metadata"]
     assert isinstance(held, dict)
     assert held.get("agent_actor_chain") == expected
+
+
+@pytest.mark.parametrize(
+    ("original_user_id", "app_alias"),
+    [
+        pytest.param(None, None, id="key_without_either"),
+        pytest.param("maria_corp", "billing-app", id="key_with_both"),
+    ],
+)
+def test_failure_spend_request_takes_identity_fields_from_the_key_never_the_body(
+    original_user_id: str | None, app_alias: str | None
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.proxy_track_cost_callback import _failure_metadata, _failure_spend_request
+
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="maria", original_user_id=original_user_id)
+    metadata: Final = {
+        **_failure_metadata(auth, ValueError("model must be a string"), None),
+        **({"user_api_key_app_alias": app_alias} if app_alias else {}),
+    }
+    request_data: Final[dict[str, object]] = {
+        "model": 123,
+        "metadata": {
+            "user_api_key_original_user_id": "sent-by-client",
+            "user_api_key_app_alias": "sent-by-client",
+            "caller_key": "kept",
+        },
+    }
+
+    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions", ())
+
+    params: Final = failure_request["litellm_params"]
+    assert isinstance(params, dict)
+    held: Final = request_data["metadata"]
+    assert isinstance(held, dict)
+    expected: Final = {
+        "user_api_key_original_user_id": original_user_id,
+        "user_api_key_app_alias": app_alias,
+        "caller_key": "kept",
+    }
+    for logged in (params["metadata"], failure_request["metadata"], held):
+        assert isinstance(logged, dict)
+        assert {key: logged.get(key) for key in expected} == expected
 
 
 def _agent_auth(agent: str | None, invoked: str | None, chain: tuple[str, ...]) -> UserAPIKeyAuth:

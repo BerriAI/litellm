@@ -270,7 +270,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// load. `coordination_redis` is the Redis `redis::plan` builds the coordination client from, as
 /// the proxy does. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
-/// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
+/// who sends no key. `strip_user_id_affixes` maps the JWT user id and a key owner's id in the auth core the gateway
+/// shares, and the other user ids it maps arrive through settings refused here. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
 /// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
 /// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
@@ -304,6 +305,7 @@ fn general(
         public_routes: _,
         enable_jwt_auth: _,
         litellm_jwtauth: _,
+        strip_user_id_affixes: _,
         allow_user_auth: _,
         token_rate_limit_type: _,
         user_api_key_cache_ttl: _,

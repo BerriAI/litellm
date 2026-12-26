@@ -385,3 +385,37 @@ def test_claim_onboarding_link_bad_onboarding_jwt_401(
         response.json().get("detail", {}).get("error")
         == "Invalid onboarding session for invitation link."
     )
+
+
+@respx.mock
+def test_claim_onboarding_link_for_an_id_a_strip_rule_maps_writes_nothing(
+    client, monkeypatch, mock_prisma, httpx_transport
+):
+    from litellm.proxy import proxy_server as ps
+
+    loaded = ps.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    invite = _make_invite(user_id="g2_example")
+    mock_prisma.db.litellm_invitationlink.find_unique.return_value = invite
+    mock_prisma.db.litellm_invitationlink.update_many.return_value = 1
+    mock_prisma.db.litellm_usertable.update.return_value = _make_user_obj(user_id="g2_example")
+    _install_tx_context(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "proxy_config", loaded)
+    monkeypatch.setattr(ps, "master_key", "sk-master-test")
+    monkeypatch.setattr(ps, "general_settings", {})
+    password = "Hunter2Strong!"
+    respx.get(_hibp_url_for(password)).mock(
+        return_value=httpx.Response(200, text=f"{_hibp_suffix_for('unrelated-password')}:9")
+    )
+
+    response = client.post(
+        "/onboarding/claim_token",
+        json={"invitation_link": "inv-123", "user_id": "g2_example", "password": password},
+        headers={"Authorization": f"Bearer {_make_onboarding_jwt('sk-master-test', user_id='g2_example')}"},
+    )
+
+    assert response.status_code == 403
+    assert "Use 'g2' instead" in response.text
+    mock_prisma.db.litellm_usertable.update.assert_not_awaited()
+    mock_prisma.db.litellm_invitationlink.update_many.assert_not_awaited()

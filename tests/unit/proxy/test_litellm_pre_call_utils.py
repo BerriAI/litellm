@@ -6000,6 +6000,42 @@ def test_add_internal_user_from_user_mapping_no_header_or_mapping_returns_unchan
     assert user_api_key_dict.user_id is None
 
 
+@pytest.mark.parametrize(
+    ("yaml_settings", "user_id", "logged"),
+    [
+        ({"strip_user_id_affixes": [{"suffix": "_example"}]}, "a1", {"user_api_key_original_user_id": "a1_example"}),
+        ({}, "a1_example", {}),
+    ],
+    ids=["rule_set", "rule_unset"],
+)
+def test_an_internal_user_header_loses_its_affix_but_end_user_ids_keep_theirs(
+    monkeypatch: pytest.MonkeyPatch, yaml_settings: dict[str, object], user_id: str, logged: dict[str, str]
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_utils import get_end_user_id_from_request_body
+
+    general_settings: Final = {
+        "user_header_mappings": [
+            {"header_name": "X-User-Id", "litellm_user_role": "internal_user"},
+            {"header_name": "X-Customer-Id", "litellm_user_role": "customer"},
+        ],
+    }
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {**general_settings, **yaml_settings}})
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    headers: Final = {"X-User-Id": "a1_example", "X-Customer-Id": "c1_example"}
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="test-key")
+
+    LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(general_settings, user_api_key_dict, headers)
+    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict)
+
+    assert user_api_key_dict.user_id == user_id
+    assert {key: value for key, value in metadata.items() if key == "user_api_key_original_user_id"} == logged
+    assert get_end_user_id_from_request_body({}, headers) == "c1_example"
+    assert get_end_user_id_from_request_body({"user": "b1_example"}) == "b1_example"
+
+
 def test_get_sanitized_user_information_from_key_includes_guardrails_metadata():
     """
     Test that get_sanitized_user_information_from_key includes guardrails field from key metadata in the returned payload

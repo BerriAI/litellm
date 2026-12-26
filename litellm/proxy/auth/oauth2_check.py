@@ -204,10 +204,14 @@ class Oauth2Handler:
                 user_team_id_field_name=user_team_id_field_name,
             )
 
+            from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+            mapped: Final = None if user_id is None else proxy_config.mapped_user_id(user_id)
             auth: Final = UserAPIKeyAuth(
                 api_key=hash_token(token),
                 team_id=user_team_id,
-                user_id=user_id,
+                user_id=None if mapped is None else mapped.user_id,
+                original_user_id=None if mapped is None else mapped.original_user_id,
                 user_role=cast(LitellmUserRoles, user_role),
             )
             auth.via_oauth2_introspection = True

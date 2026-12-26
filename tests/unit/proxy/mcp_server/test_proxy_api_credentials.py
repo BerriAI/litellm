@@ -1,6 +1,7 @@
 """Tests for minting the ``lite login`` credential from a consented native-client grant."""
 
 from datetime import datetime, timedelta, timezone
+from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,7 +12,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import LitellmUserRoles
-from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, forget_missing_user
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.ui_sso import CliSsoTeamDetail
@@ -207,6 +208,38 @@ async def test_mint_refuses_a_user_scim_deactivated_after_the_cache_last_saw_the
 
     assert await mint_proxy_credential("deactivated-user", "team-a") == "no_active_key"
     fetch_teams.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent_as_active", "expected"),
+    [(False, "no_active_key"), (True, "a1_example"), (None, "a1_example")],
+    ids=["sent_as_id_deactivated", "sent_as_id_active", "sent_as_id_has_no_row"],
+)
+async def test_mint_for_a_mapped_user_rechecks_the_id_the_grant_was_sent_as(
+    fetch_teams: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    sent_as_active: bool | None,
+    expected: str,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    forget_missing_user("a1_example")
+    sent_as: Final = (
+        {}
+        if sent_as_active is None
+        else {
+            "a1_example": _user(user_id="a1_example", metadata={"scim_active": sent_as_active}).model_dump(mode="json")
+        }
+    )
+    rust_auth_stores.user.writer = {"a1": _user(user_id="a1", teams=["team-a"]).model_dump(mode="json"), **sent_as}
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    minted: Final = await mint_proxy_credential("a1", "team-a", original_user_id="a1_example")
+
+    assert (minted if isinstance(minted, str) else _decoded(minted).original_user_id) == expected
 
 
 @pytest.mark.asyncio

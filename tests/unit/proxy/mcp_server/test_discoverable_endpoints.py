@@ -7565,6 +7565,35 @@ async def test_revalidate_key_subject_revoked_when_owner_scim_deactivated(proxy_
 
 
 @pytest.mark.asyncio
+async def test_revalidate_key_subject_revoked_when_the_mapped_owner_is_scim_deactivated(proxy_globals):
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.mcp_server.bridge_token_flow import _ResolvedKey, _revalidate_active_subject
+    from litellm.proxy.mcp_server.outbound_credentials.envelope import key_hash_identity
+
+    proxy_globals.user_api_key_cache = UserApiKeyCache()
+    proxy_globals.prisma_client = object()
+    loaded = proxy_globals.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    users = {"a1_example": {"scim_active": True}, "a1": {"scim_active": False}}
+
+    async def get_user_object(user_id, **_):
+        return MagicMock(metadata=users[user_id])
+
+    resolved = _ResolvedKey(key_hash="kh", key=MagicMock(user_id="a1_example", allowed_ips=None))
+    with (
+        patch.object(proxy_globals, "proxy_config", loaded),
+        patch(
+            "litellm.proxy.mcp_server.bridge_token_flow._reload_active_key_by_hash",
+            new=AsyncMock(return_value=resolved),
+        ),
+        patch("litellm.proxy.auth.auth_checks.get_user_object", new=get_user_object),
+    ):
+        result = await _revalidate_active_subject(key_hash_identity(server_id="s", key_hash="kh"), _token_request({}))
+
+    assert result == "no_active_key"
+
+
+@pytest.mark.asyncio
 async def test_revalidate_key_subject_active_owner_renews_and_missing_owner_fails_open(proxy_globals):
     """The key-owner SCIM gate blocks only an explicit scim_active False: an active owner renews (None), and
     a missing owner (get_user_object's wrapped ValueError) fails OPEN, since a key may outlive its owner
@@ -12432,7 +12461,7 @@ def _native_client_app(monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _NATIVE_CLIENT_MASTER_KEY, raising=False)
     minted = []
 
-    async def fake_mint(user_id, team_id, allowed_routes=None):
+    async def fake_mint(user_id, team_id, allowed_routes=None, original_user_id=None):
         minted.append((user_id, team_id))
         return MintedProxyCredential(key=f"sk-cli-{len(minted)}", expires_in=3600, user_id=user_id, team_id=team_id)
 
@@ -13747,6 +13776,41 @@ async def test_oauth_jwt_resolves_canonical_owner_without_cached_identity(
             core.proxy_settings(), bearer, "/mcp/example", "POST", provisioning=True
         )
         assert stored_owner == admission["user_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent_as_active", [True, False])
+@pytest.mark.parametrize("admin", [False, True])
+async def test_oauth_jwt_sent_as_an_affixed_id_scim_deactivated_resolves_no_owner(
+    rust_auth_stores: RustAuthStores,
+    jwt_oauth_identity: tuple[_JwtOAuthConfig, "RSAPrivateKey"],
+    monkeypatch: pytest.MonkeyPatch,
+    sent_as_active: bool,
+    admin: bool,
+) -> None:
+    from litellm.models.user import LiteLLM_UserTable
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_checks import forget_missing_user
+    from litellm.proxy.mcp_server.bridge_token_flow import extract_user_id_from_request
+
+    forget_missing_user("a1_example")
+    handler, signing_key = jwt_oauth_identity
+    handler.litellm_jwtauth.admin_allowed_routes = ["mcp_routes"]
+    rule: Final = {"strip_user_id_affixes": [{"suffix": "_example"}]}
+    monkeypatch.setattr(proxy_server, "general_settings", {**proxy_server.general_settings, **rule})
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": rule})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    rust_auth_stores.user.rows = {
+        "a1": LiteLLM_UserTable(user_id="a1", metadata={"scim_active": True}).model_dump(),
+        "a1_example": LiteLLM_UserTable(user_id="a1_example", metadata={"scim_active": sent_as_active}).model_dump(),
+    }
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    bearer: Final = _oauth_identity_jwt(signing_key, owner="a1_example", scope="litellm_proxy_admin" if admin else "")
+
+    owner: Final = await extract_user_id_from_request(_token_request({"Authorization": f"Bearer {bearer}"}))
+
+    assert owner == ("a1" if sent_as_active else None)
 
 
 @pytest.mark.asyncio

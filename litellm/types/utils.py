@@ -3312,6 +3312,7 @@ class StandardLoggingUserAPIKeyMetadata(TypedDict):
     user_api_key_customer_hierarchy: NotRequired[ReadOnly[Mapping[str, object] | None]]
     user_api_key_request_route: str | None
     user_api_key_auth_metadata: dict[str, str] | None
+    user_api_key_original_user_id: ReadOnly[NotRequired[str]]
 
 
 class StandardLoggingMCPToolCall(TypedDict, total=False):

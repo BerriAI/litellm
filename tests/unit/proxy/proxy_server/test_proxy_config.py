@@ -3437,6 +3437,7 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         {"general_settings": ["enforce_user_param"]},
         {"litellm_settings": "drop_params"},
         {"router_settings": ["num_retries"]},
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "os.environ/LPR_AFFIX_SUFFIX"}]}},
     ],
     ids=[
         "responses-ttl",
@@ -3445,11 +3446,13 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         "general-settings-not-a-mapping",
         "litellm-settings-not-a-mapping",
         "router-settings-not-a-mapping",
+        "general-strip-rule-env-reference",
     ],
 )
 async def test_bucket_config_reload_refuses_an_upload_with_a_bad_setting_before_changing_anything(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad_setting: Mapping[str, object]
 ) -> None:
+    monkeypatch.setenv("LPR_AFFIX_SUFFIX", "_example")
     bucket: Final = _FakeBucket(_LUNA_V1)
     proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
     bucket.config = {**_LUNA_V2, **bad_setting}
@@ -4397,6 +4400,32 @@ async def test_bucket_config_reload_switches_the_skills_hub_refresh_token(monkey
     assert {host: token.get_secret_value() for host, token in _configured_host_tokens().items()} == {
         "git.luna.internal": "luna-token-new"
     }
+
+
+@pytest.mark.parametrize(
+    ("reloaded_rules", "expected"),
+    [
+        ([{"suffix": "_example"}, {"prefix": "ext-"}], ("a1", "a1")),
+        (None, ("a1_example", "ext-a1")),
+    ],
+    ids=["rule_added", "rules_removed"],
+)
+@pytest.mark.asyncio
+async def test_bucket_config_reload_maps_user_ids_with_the_reloaded_strip_user_id_affixes(
+    monkeypatch: pytest.MonkeyPatch,
+    reloaded_rules: list[dict[str, str]] | None,
+    expected: tuple[str, str],
+) -> None:
+    bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {
+        **_LUNA_V1,
+        "general_settings": {} if reloaded_rules is None else {"strip_user_id_affixes": reloaded_rules},
+    }
+
+    await proxy_config.reload_bucket_config_models()
+
+    assert (proxy_config.mapped_user_id("a1_example").user_id, proxy_config.mapped_user_id("ext-a1").user_id) == expected
 
 
 @pytest.mark.asyncio
@@ -5701,6 +5730,94 @@ async def test_load_config_rejects_non_boolean_deny_by_default(
 
     with pytest.raises(ValidationError, match=setting):
         await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rules",
+    [
+        "[{suffix: ''}]",
+        "[{suffix: _example, prefix: ext-}]",
+        "[{infix: _example}]",
+        "[_example]",
+        "[{suffix: os.environ/LPR_AFFIX_SUFFIX}]",
+    ],
+    ids=["empty_affix", "two_keys_in_one_rule", "unknown_key", "bare_text", "env_reference"],
+)
+async def test_load_config_refuses_a_user_id_affix_rule_it_cannot_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rules: str
+):
+    monkeypatch.setenv("LPR_AFFIX_SUFFIX", "_example")
+    config_file: Final = tmp_path / "affixes.yaml"
+    config_file.write_text(
+        f"model_list: []\nlitellm_settings: {{}}\ngeneral_settings:\n  strip_user_id_affixes: {rules}\n"
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+
+    with pytest.raises(ValidationError, match="strip_user_id_affixes"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+
+@pytest.mark.asyncio
+async def test_load_config_strips_the_user_id_affixes_it_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    config_file: Final = tmp_path / "affixes.yaml"
+    config_file.write_text(
+        "model_list: []\nlitellm_settings: {}\ngeneral_settings:\n"
+        "  strip_user_id_affixes:\n    - suffix: _example\n    - prefix: ext-\n"
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    pc: Final = ProxyConfig()
+
+    await pc.load_config(router=None, config_file_path=str(config_file))
+
+    assert [pc.mapped_user_id(user_id) for user_id in ("a1_example", "ext-a1", "a1")] == [
+        ("a1", "a1_example"),
+        ("a1", "ext-a1"),
+        ("a1", None),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("yaml_rules", "user_ids"),
+    [
+        (None, {"a1_example": "a1_example", "ext-a1": "ext-a1"}),
+        ([{"suffix": "_example"}], {"a1_example": "a1", "ext-a1": "ext-a1"}),
+    ],
+    ids=["stored_rule_without_a_yaml_rule_maps_nothing", "stored_rule_never_replaces_the_yaml_rule"],
+)
+async def test_a_stored_user_id_affix_rule_is_ignored_on_a_database_reload(
+    monkeypatch: pytest.MonkeyPatch, yaml_rules: list[dict[str, str]] | None, user_ids: dict[str, str]
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import jwt as proxy_jwt
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    pc: Final = ProxyConfig()
+    config: Final = {"general_settings": {} if yaml_rules is None else {"strip_user_id_affixes": yaml_rules}}
+    stored: Final = {"general_settings": {"strip_user_id_affixes": [{"prefix": "ext-"}, {"suffix": "_example"}]}}
+
+    async def get_config_param(_, param_name):
+        value = stored.get(param_name)
+        return SimpleNamespace(param_name=param_name, param_value=value) if value is not None else None
+
+    monkeypatch.setattr(proxy_server, "get_config_param", get_config_param)
+    monkeypatch.setattr(proxy_server, "proxy_config", pc)
+    monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
+    pc._load_yaml_settings_stores(config)
+
+    resolved: Final = await pc._update_config_from_db(MagicMock(), config, store_model_in_db=True)
+
+    assert resolved["general_settings"].get("strip_user_id_affixes") == yaml_rules
+    assert {
+        user_id: proxy_jwt.claims({"sub": user_id}, LiteLLM_JWTAuth(user_id_jwt_field="sub")).user_id
+        for user_id in user_ids
+    } == user_ids
 
 
 _PANW_GUARDRAIL_WITHOUT_API_KEY_YAML: Final = (

@@ -1454,7 +1454,8 @@ async def organization_member_add(
     3. Add Internal User to the `LiteLLM_OrganizationMembership` table
     """
     try:
-        from litellm.proxy.proxy_server import prisma_client
+        from litellm.proxy.management_endpoints.key_management_endpoints import mapped_owner_denial
+        from litellm.proxy.proxy_server import prisma_client, proxy_config
 
         if prisma_client is None:
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
@@ -1511,6 +1512,9 @@ async def organization_member_add(
                 prisma_client=prisma_client,
                 create_budget=create_budget,
                 may_match_email=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
+                new_user_denial=partial(
+                    mapped_owner_denial, actor=user_api_key_dict, mapped_user_id=proxy_config.mapped_user_id
+                ),
             )
 
             updated_users.append(updated_user)
@@ -1838,6 +1842,7 @@ async def add_member_to_organization(
     prisma_client: PrismaClient,
     create_budget: Callable[[], Awaitable[str]] | None = None,
     may_match_email: bool = False,
+    new_user_denial: Callable[[str], str | None] | None = None,
 ) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable]:
     """
     Add a member to an organization
@@ -1850,6 +1855,8 @@ async def add_member_to_organization(
     so a refused member leaves no budget behind
 
     may_match_email lets the caller add an existing user by email, which is kept to proxy admins
+
+    new_user_denial says why the caller may not create a user under the given user_id, or None when it may
     """
 
     try:
@@ -1885,6 +1892,13 @@ async def add_member_to_organization(
             )
 
         existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
+        denial: Final = (
+            new_user_denial(member.user_id)
+            if existing_user is None and member.user_id is not None and new_user_denial is not None
+            else None
+        )
+        if denial is not None:
+            raise HTTPException(status_code=403, detail={"error": denial})
         if existing_user is not None and create_budget is not None:
             memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
             existing_membership: Final = await memberships.find_unique(

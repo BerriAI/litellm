@@ -24,6 +24,7 @@ pub struct Key {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct User {
     pub id: Option<String>,
+    pub original_id: Option<String>,
     pub email: Option<String>,
     pub budget: Budget,
 }

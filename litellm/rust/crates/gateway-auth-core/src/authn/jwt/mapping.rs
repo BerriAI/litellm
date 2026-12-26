@@ -8,9 +8,12 @@ use crate::{
     AuthHost, Error, JwtDenial, KeyHash, Rows,
     authn::key::Keyed,
     host::KeyRow,
-    identity::jwt::{
-        JwtIdentity, JwtOutcome, UserLookup, UserRead,
-        claims::{self, InternalClaim, nested_value},
+    identity::{
+        jwt::{
+            JwtIdentity, JwtOutcome, UserLookup, UserRead,
+            claims::{self, InternalClaim, nested_value},
+        },
+        user_id::canonical_user_id,
     },
     value::id_text,
 };
@@ -400,7 +403,13 @@ async fn mapped_outcome<H: AuthHost>(
     mapped: MappedKey<KeyRow<H>>,
     settings: &JwtSettings,
 ) -> JwtOutcome<H::Rows> {
-    let user_email = match (mapped.key.record.user_id.as_deref(), mapped.user_email) {
+    let owner = mapped
+        .key
+        .record
+        .user_id
+        .clone()
+        .map(|owner| canonical_user_id(&settings.user_id_affixes, owner));
+    let user_email = match (owner.as_deref(), mapped.user_email) {
         (Some(owner), None) => match (
             claims::user_email(claims, settings),
             claims::user_id(claims, settings, None),
@@ -471,7 +480,7 @@ pub(crate) async fn mapped_key<H: AuthHost>(
 mod tests {
     use std::collections::HashMap;
 
-    use litellm_config::{JwtAuthSettings, JwtIssuerConfig};
+    use litellm_config::{Affix, JwtAuthSettings, JwtIssuerConfig, UserIdAffix};
     use rstest::rstest;
     use serde_json::json;
     use spiffe::TrustDomain;
@@ -508,6 +517,7 @@ mod tests {
             claims: Map::new(),
             is_proxy_admin: false,
             user_id: None,
+            original_user_id: None,
             user_email: None,
             team_id: None,
             org_id: None,
@@ -699,6 +709,54 @@ mod tests {
             .cloned();
         let caches_miss = calls.iter().any(|call| call.starts_with("set "));
         assert_eq!(cached, caches_miss.then(|| json!(NO_MAPPING_SENTINEL)));
+    }
+
+    #[tokio::test]
+    async fn a_suffixed_user_id_claim_matches_the_key_owner_whose_email_it_backfills() {
+        let owned = MappedKey {
+            key: Keyed {
+                record: KeyRecord {
+                    token: Some(KeyHash::new("h1")),
+                    user_id: Some("a1".to_owned()),
+                    ..KeyRecord::default()
+                },
+                row: "h1".to_owned(),
+            },
+            user_email: None,
+        };
+        let host = ScriptedHost {
+            json_cache: HashMap::from([("jwt_key_mapping:client_id:app".to_owned(), json!("h1"))])
+                .into(),
+            keys: HashMap::from([("h1", owned)]),
+            ..ScriptedHost::default()
+        };
+        let base = settings(Behavior::Reject, true);
+        let settings = JwtSettings {
+            config: JwtAuthSettings {
+                user_email_jwt_field: Some("email".into()),
+                ..base.config.clone()
+            },
+            user_id_affixes: Box::new([UserIdAffix::Suffix(
+                Affix::try_from("_example".to_owned()).unwrap(),
+            )]),
+            ..base
+        };
+        let mapping = mapped_key(
+            &host,
+            &claims(json!({"client_id": "app", "sub": "a1_example", "email": "a1@corp.com"})),
+            &settings,
+        )
+        .await;
+        assert!(matches!(mapping, Ok(Mapping::Mapped(_))));
+        assert_eq!(
+            host.calls(),
+            [
+                "managed_agent",
+                "get jwt_key_mapping:client_id:app",
+                "key_by_hash h1",
+                "user a1 a1@corp.com"
+            ]
+        );
     }
 
     #[tokio::test]

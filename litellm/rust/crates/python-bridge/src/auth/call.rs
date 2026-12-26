@@ -560,6 +560,8 @@ pub(crate) struct KeyContextView {
     key: Py<PyAny>,
     end_user: Py<PyAny>,
     owner: Option<Py<PyAny>>,
+    /// The id of the user the key's owner was read as, without its `strip_user_id_affixes` affix.
+    owner_id: Option<String>,
     /// A `RustTeamGrant` variant.
     team: Py<PyAny>,
     project: Option<Py<PyAny>>,
@@ -568,11 +570,12 @@ pub(crate) struct KeyContextView {
 #[pymethods]
 impl KeyContextView {
     #[new]
-    #[pyo3(signature = (key, end_user, *, owner = None, team, project = None))]
+    #[pyo3(signature = (key, end_user, *, owner = None, owner_id = None, team, project = None))]
     fn py_new(
         key: Py<PyAny>,
         end_user: Py<PyAny>,
         owner: Option<Py<PyAny>>,
+        owner_id: Option<String>,
         team: Bound<'_, TeamGrantView>,
         project: Option<Py<PyAny>>,
     ) -> Self {
@@ -580,6 +583,7 @@ impl KeyContextView {
             key,
             end_user,
             owner,
+            owner_id,
             team: team.into_any().unbind(),
             project,
         }
@@ -604,6 +608,7 @@ impl KeyContextView {
                 key: row(py, &context.key),
                 end_user: row(py, &context.end_user),
                 owner: stored_row(py, affiliation.holder.user()),
+                owner_id: context.owner_id.clone(),
                 team: team.into_pyobject(py)?.into_any().unbind(),
                 project: stored_row(py, affiliation.project.as_ref()),
             },
@@ -664,6 +669,8 @@ pub(crate) enum IdentityView {
         claims: Py<PyAny>,
         is_proxy_admin: bool,
         user_id: Option<String>,
+        /// The user id the token wrote, when `strip_user_id_affixes` turned it into `user_id`.
+        original_user_id: Option<String>,
         user_email: Option<String>,
         team_id: Option<String>,
         org_id: Option<String>,
@@ -695,6 +702,7 @@ impl IdentityView {
             claims: to_py(py, &jwt.claims)?,
             is_proxy_admin: jwt.is_proxy_admin,
             user_id: jwt.user_id.clone(),
+            original_user_id: jwt.original_user_id.clone(),
             user_email: jwt.user_email.clone(),
             team_id: jwt.team_id.clone(),
             org_id: jwt.org_id.clone(),

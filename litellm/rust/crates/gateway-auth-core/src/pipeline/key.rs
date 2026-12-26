@@ -36,7 +36,9 @@ pub(crate) async fn authenticate<H: AuthHost>(
         Verified::MasterKey { hash, end_user } => Ok(KeyIdentity::MasterKey { hash, end_user }),
         Verified::CachedAdmin { key, end_user } => Ok(KeyIdentity::CachedAdmin { key, end_user }),
         Verified::VirtualKey { key, end_user } => {
-            let principal = identity::key::resolve_principal(host, key, end_user).await?;
+            let principal =
+                identity::key::resolve_principal(host, key, end_user, &settings.user_id_affixes)
+                    .await?;
             let admitted = crate::admission::admit_key(host, principal, request, settings).await?;
             Ok(KeyIdentity::VirtualKey(Box::new(KeyContext::from(
                 admitted,
@@ -50,6 +52,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use jiff::Timestamp;
+    use litellm_config::{Affix, UserIdAffix};
     use rstest::{fixture, rstest};
 
     use super::*;
@@ -565,6 +568,7 @@ mod tests {
             context(run(&host, "sk-1", "/chat/completions", &settings).await),
             KeyContext {
                 key: "db+prepared".to_owned(),
+                owner_id: Some("u".to_owned()),
                 affiliation: Affiliation {
                     holder: Holder::Member {
                         user: Named::Stored("owner u".to_owned()),
@@ -597,6 +601,88 @@ mod tests {
                 "key_budgets db+prepared owner u llm",
                 "proxy_budget_alert db+prepared",
             ]
+        );
+    }
+
+    #[rstest]
+    #[case::rule_set(vec![UserIdAffix::Suffix(Affix::try_from("_example".to_owned()).unwrap())], "u")]
+    #[case::rule_unset(vec![], "u_example")]
+    #[tokio::test]
+    async fn a_key_owner_and_membership_are_read_under_the_owner_id_without_its_affix(
+        settings: KeySettings,
+        #[case] user_id_affixes: Vec<UserIdAffix>,
+        #[case] owner: &str,
+    ) {
+        let settings = KeySettings {
+            user_id_affixes: user_id_affixes.into(),
+            ..settings
+        };
+        let host = ScriptedHost {
+            db: Some(KeyRecord {
+                user_id: Some("u_example".to_owned()),
+                team_id: Some("t".to_owned()),
+                ..virtual_key()
+            }),
+            key_owner: Some(false),
+            key_team_found: true,
+            ..ScriptedHost::default()
+        };
+        let context = context(run(&host, "sk-1", "/chat/completions", &settings).await);
+        assert_eq!(
+            (
+                context.key.as_str(),
+                context.owner_id.as_deref(),
+                context.affiliation.holder
+            ),
+            (
+                "db+prepared",
+                Some(owner),
+                Holder::Member {
+                    user: Named::Stored(format!("owner {owner}")),
+                    team: Team::Row("team t".to_owned()),
+                    membership: Some(format!("membership {owner} t")),
+                }
+            )
+        );
+        assert!(host.calls().contains(&format!("key_owner {owner}")));
+    }
+
+    #[rstest]
+    #[case::created_for_id(HashSet::from(["u_example"]), Some("u_example"))]
+    #[case::owner_id(HashSet::from(["u"]), Some("u"))]
+    #[case::neither(HashSet::new(), None)]
+    #[tokio::test]
+    async fn a_key_is_refused_when_scim_deactivated_its_owner_with_or_without_the_affix(
+        settings: KeySettings,
+        #[case] deactivated_owners: HashSet<&'static str>,
+        #[case] refused_as: Option<&str>,
+    ) {
+        let settings = KeySettings {
+            user_id_affixes: vec![UserIdAffix::Suffix(
+                Affix::try_from("_example".to_owned()).unwrap(),
+            )]
+            .into(),
+            ..settings
+        };
+        let host = ScriptedHost {
+            db: Some(KeyRecord {
+                user_id: Some("u_example".to_owned()),
+                team_id: Some("t".to_owned()),
+                ..virtual_key()
+            }),
+            key_owner: Some(false),
+            deactivated_owners,
+            key_team_found: true,
+            ..ScriptedHost::default()
+        };
+        assert_eq!(
+            run(&host, "sk-1", "/chat/completions", &settings)
+                .await
+                .err(),
+            refused_as.map(|user_id| KeyDenial::UserDeactivated {
+                user_id: user_id.to_owned()
+            }
+            .into())
         );
     }
 

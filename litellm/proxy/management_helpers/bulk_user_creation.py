@@ -55,6 +55,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     _check_permissions_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     check_permissions_caller_permission,  # pyright: ignore[reportPrivateUsage]  # same permission check /user/new uses
     generate_key_helper_fn,  # pyright: ignore[reportUnknownVariableType]  # legacy untyped helper; result validated by _KEY_RESPONSE
+    mapped_owner_denial,
     metadata_json_with_limits,
     resolve_key_allowed_ips,
 )
@@ -86,11 +87,13 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import MappedUserId
 
 BULK_NEW_USER_CONCURRENCY: Final = 10
 
 TeamRole: TypeAlias = Literal["user", "admin"]
 KeyGenerator: TypeAlias = Callable[..., Awaitable[object]]
+UserIdMapper: TypeAlias = Callable[[str], "MappedUserId"]
 _T = TypeVar("_T")
 
 
@@ -219,7 +222,11 @@ def _requested_teams(item: BulkNewUserItem) -> tuple[NewUserRequestTeam, ...]:
     return tuple(team if isinstance(team, NewUserRequestTeam) else NewUserRequestTeam(team_id=team) for team in teams)
 
 
-def _row_error(item: BulkNewUserItem, user_api_key_dict: UserAPIKeyAuth) -> str | None:
+def _row_error(
+    item: BulkNewUserItem, user_id: str, user_api_key_dict: UserAPIKeyAuth, mapped_user_id: UserIdMapper
+) -> str | None:
+    if (owner_denial := mapped_owner_denial(user_id, user_api_key_dict, mapped_user_id)) is not None:
+        return owner_denial
     if (
         item.user_role in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
         and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
@@ -257,7 +264,7 @@ def _normalized_email(email: str | None) -> str | None:
 
 
 def _partition_rows(
-    users: Sequence[BulkNewUserItem], user_api_key_dict: UserAPIKeyAuth
+    users: Sequence[BulkNewUserItem], user_api_key_dict: UserAPIKeyAuth, mapped_user_id: UserIdMapper
 ) -> tuple[tuple[_PendingUser, ...], tuple[_RowFailure, ...]]:
     """Assign ids, run the per-row checks and fail later rows that repeat an earlier row's id or email."""
     user_ids: Final = tuple(item.user_id or str(uuid.uuid4()) for item in users)
@@ -279,7 +286,7 @@ def _partition_rows(
             return _RowFailure(index, user_id, item.user_email, f"Duplicate user_id in request: {user_id}")
         if email is not None and first_index_by_email[email] != index:
             return _RowFailure(index, user_id, item.user_email, f"Duplicate user_email in request: {item.user_email}")
-        error: Final = _row_error(item, user_api_key_dict)
+        error: Final = _row_error(item, user_id, user_api_key_dict, mapped_user_id)
         if error is not None:
             return _RowFailure(index, user_id, item.user_email, error)
         return _PendingUser(
@@ -726,11 +733,12 @@ _KEY_FIELDS: Final = MappingProxyType(
 )
 
 
-async def _generate_key(prepared: _PreparedUser, generate_key: KeyGenerator) -> str:
+async def _generate_key(prepared: _PreparedUser, generate_key: KeyGenerator, actor: UserAPIKeyAuth) -> str:
     response: Final = _KEY_RESPONSE.validate_python(
         await generate_key(
             request_type="key",
             table_name="key",
+            actor=actor,
             allowed_ips=None if prepared.allowed_ips is None else list(prepared.allowed_ips),
             **prepared.row.model_dump(include=_KEY_FIELDS, exclude_none=True),
         )
@@ -830,6 +838,7 @@ async def bulk_create_users(
     license_check: LicenseCheck,
     litellm_proxy_admin_name: str,
     user_api_key_cache: "UserApiKeyCache",
+    mapped_user_id: UserIdMapper,
     generate_key: KeyGenerator = generate_key_helper_fn,
 ) -> BulkNewUserResponse:
     """Create every valid row in `users`; rows that fail validation or a write are reported, not raised.
@@ -837,7 +846,7 @@ async def bulk_create_users(
     Raises a 403 `ManagementProblem` only when the whole batch would push the deployment over its license seat
     limit.
     """
-    pending, request_failures = _partition_rows(users, user_api_key_dict)
+    pending, request_failures = _partition_rows(users, user_api_key_dict, mapped_user_id)
     existing_ids, existing_emails = await _existing_user_conflicts(prisma_client, pending)
     teams, team_errors = await _unusable_teams(prisma_client, pending, user_api_key_dict)
     db_failures: Final = tuple(
@@ -881,7 +890,7 @@ async def bulk_create_users(
     keys: Final = await _run_per_user(
         created,
         lambda user: user.pending.request.auto_create_key,
-        lambda user: _generate_key(user, generate_key),
+        lambda user: _generate_key(user, generate_key, user_api_key_dict),
     )
     org_outcomes: Final = await _run_per_user(
         created,

@@ -8,7 +8,7 @@ mod verify;
 
 use http::Method;
 use jiff::Timestamp;
-use litellm_config::{JwtAuthSettings, RolePermissions};
+use litellm_config::{JwtAuthSettings, RolePermissions, UserIdAffix};
 
 pub use mapping::{
     KeyMappingRow, KeyMappingWrite, KeyOrigin, MappedClaim, MappedJwt, MappedKey,
@@ -47,6 +47,8 @@ pub struct JwtSettings {
     /// A database is connected (`prisma_client is not None`).
     pub has_db: bool,
     pub has_master_key: bool,
+    /// `general_settings.strip_user_id_affixes`
+    pub user_id_affixes: Box<[UserIdAffix]>,
     /// `LiteLLMRoutes`, for `admin_allowed_routes`, `team_allowed_routes` and role routes that name a group.
     pub route_groups: RouteGroups,
 }

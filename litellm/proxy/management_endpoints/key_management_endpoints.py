@@ -308,6 +308,8 @@ if TYPE_CHECKING:
     from prisma import Prisma
     from prisma import models as prisma_models
 
+    from litellm.proxy.proxy_server import MappedUserId
+
 _RepositoryModelT = TypeVar("_RepositoryModelT", bound=BaseModel)
 _KeyRowT = TypeVar("_KeyRowT")
 
@@ -1784,6 +1786,32 @@ async def _stored_user_role(prisma_client: PrismaClient | None, user_id: str | N
         where={"user_id": user_id}
     )
     return user_row.user_role if user_row is not None else None
+
+
+def mapped_owner_denial(
+    user_id: str | None,
+    actor: UserAPIKeyAuth | None,
+    mapped_user_id: Callable[[str], "MappedUserId"],
+) -> str | None:
+    if user_id is None or (actor is not None and actor.user_role == LitellmUserRoles.PROXY_ADMIN.value):
+        return None
+    runs_as: Final = mapped_user_id(user_id)
+    if runs_as.original_user_id is None:
+        return None
+    return (
+        f"Only a proxy admin can create a user or key for '{user_id}', because "
+        f"general_settings.strip_user_id_affixes maps it to '{runs_as.user_id}'. Use '{runs_as.user_id}' instead."
+    )
+
+
+def raise_unless_admin_creates_mapped_owner(
+    user_id: str | None,
+    actor: UserAPIKeyAuth | None,
+    mapped_user_id: Callable[[str], "MappedUserId"],
+) -> None:
+    denial: Final = mapped_owner_denial(user_id, actor, mapped_user_id)
+    if denial is not None:
+        raise HTTPException(status_code=403, detail=denial)
 
 
 def validated_customer_key_metadata(
@@ -6388,8 +6416,10 @@ async def generate_key_helper_fn(
     rollover_max_budget: object = None,
     key_writer: KeyWriter | None = None,
 ):
+    from litellm.proxy.proxy_server import premium_user, prisma_client, proxy_config
+
+    raise_unless_admin_creates_mapped_owner(user_id, actor, proxy_config.mapped_user_id)
     customer_metadata: Final = validated_customer_key_metadata(_DECODED_JSON.validate_python(metadata), None, actor)
-    from litellm.proxy.proxy_server import premium_user, prisma_client
 
     if prisma_client is None:
         raise Exception("Connect Proxy to database to generate keys - https://docs.litellm.ai/docs/proxy/virtual_keys ")

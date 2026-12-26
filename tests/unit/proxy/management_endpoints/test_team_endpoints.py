@@ -21234,3 +21234,73 @@ async def test_org_throughput_check_counts_the_updated_team_once(
 
     with nullcontext() if should_allow else pytest.raises(HTTPException, match="greater than organization TPM limit"):
         await _check_org_team_limits(org_table=org_table, data=request_data, prisma_client=prisma_client)
+
+
+def _strip_affixes_from_member_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    loaded: Final = ProxyConfig()
+    loaded._load_yaml_settings_stores(
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", loaded)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_role", "stored_user_ids", "refused"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, (), True),
+        (LitellmUserRoles.INTERNAL_USER, ("q2_example",), False),
+        (LitellmUserRoles.PROXY_ADMIN, (), False),
+    ],
+    ids=["non_admin_new_affixed_id", "non_admin_existing_affixed_row", "proxy_admin_new_affixed_id"],
+)
+async def test_team_new_refuses_only_a_non_admin_naming_a_new_user_under_an_id_a_strip_rule_maps(
+    mock_db_client, monkeypatch: pytest.MonkeyPatch, caller_role: LitellmUserRoles, stored_user_ids: tuple[str, ...], refused: bool
+) -> None:
+    _strip_affixes_from_member_ids(monkeypatch)
+    mock_db_client.jsonify_team_object = lambda db_data: db_data
+    mock_db_client.get_data = AsyncMock(return_value=None)
+    mock_db_client.db = MagicMock()
+    team_row: Final = MagicMock(team_id="team-q2")
+    team_row.model_dump.return_value = {"team_id": "team-q2"}
+    mock_db_client.db.litellm_teamtable = MagicMock()
+    mock_db_client.db.litellm_teamtable.create = AsyncMock(return_value=team_row)
+    mock_db_client.db.litellm_teamtable.count = AsyncMock(return_value=0)
+    _wire_team_create_tx(mock_db_client)
+    mock_db_client.db.litellm_usertable = MagicMock()
+    mock_db_client.db.litellm_usertable.find_many = AsyncMock(
+        return_value=[LiteLLM_UserTable(user_id=user_id) for user_id in stored_user_ids]
+    )
+    caller: Final = UserAPIKeyAuth(user_role=caller_role, user_id="tcreator")
+
+    with patch(
+        "litellm.proxy.management_endpoints.team_endpoints._add_team_members_to_team", new_callable=AsyncMock
+    ), patch("litellm.proxy.management_endpoints.team_endpoints._check_user_team_limits", new_callable=AsyncMock):
+        outcome: Final = await _team_new_refusal(
+            NewTeamRequest(team_alias="q2-team", members_with_roles=[Member(user_id="q2_example", role="user")]),
+            caller,
+        )
+
+    assert (None if outcome is None else (outcome.code, outcome.message)) == (
+        (
+            "403",
+            "{'error': \"Only a proxy admin can create a user or key for 'q2_example', because "
+            "general_settings.strip_user_id_affixes maps it to 'q2'. Use 'q2' instead.\"}",
+        )
+        if refused
+        else None
+    )
+
+
+async def _team_new_refusal(data: NewTeamRequest, caller: UserAPIKeyAuth) -> ProxyException | None:
+    from fastapi import Request
+
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
+
+    try:
+        await new_team(data=data, http_request=MagicMock(spec=Request), user_api_key_dict=caller)
+    except ProxyException as refusal:
+        return refusal
+    return None

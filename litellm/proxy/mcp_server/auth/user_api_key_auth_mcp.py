@@ -1744,13 +1744,14 @@ class MCPRequestHandler:
     @staticmethod
     async def refresh_catalog_authority(auth: UserAPIKeyAuth | None) -> UserAPIKeyAuth | None:
         from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+        from litellm.proxy.auth.host.identity import owned_as_mapped_user
         from litellm.proxy.mcp_server.policy_freshness import (
             cached_policy_is_current,
             policy_subject_for,
             recording_writer_refill,
             validated_policy_marks,
         )
-        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+        from litellm.proxy.proxy_server import prisma_client, proxy_config, user_api_key_cache
 
         if auth is None:
             return None
@@ -1782,7 +1783,11 @@ class MCPRequestHandler:
             refreshed.team_id = key_policy.team_id
             refreshed.org_id = key_policy.org_id
             refreshed.project_id = key_policy.project_id
-            refreshed.user_id = key_policy.user_id
+            owner: Final = owned_as_mapped_user(
+                key_policy, lambda user_id: proxy_config.mapped_user_id(user_id).user_id
+            )
+            refreshed.user_id = owner.user_id
+            refreshed.original_user_id = owner.original_user_id
             refreshed.access_group_ids = key_policy.access_group_ids
         else:
             return refreshed
@@ -1868,25 +1873,33 @@ class MCPRequestHandler:
         this is the one deliberately fail-open check in an otherwise fail-closed arm, so a
         transient DB outage during this lookup admits the request rather than rejecting it,
         keeping parity with how the standard pipeline treats the same lookup failure."""
-        if key_object.user_id is None:
-            return
+        from litellm.proxy.auth.host.identity import key_owner_ids
+        from litellm.proxy.proxy_server import proxy_config
+
+        for owner_id in key_owner_ids(key_object, lambda user_id: proxy_config.mapped_user_id(user_id).user_id):
+            if await MCPRequestHandler._user_scim_deactivated(owner_id):
+                raise HTTPException(status_code=401, detail="Invalid or expired credential")
+
+    @staticmethod
+    async def _user_scim_deactivated(user_id: str) -> bool:
         from litellm.proxy.auth.auth_checks import get_user_object
         from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
         try:
-            user_object = await get_user_object(
-                user_id=key_object.user_id,
+            user_object: Final = await get_user_object(
+                user_id=user_id,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 user_id_upsert=False,
             )
         except Exception as e:  # noqa: BLE001  # mirror the builder's fail-open user lookup; DB errors are of any type
             verbose_logger.debug("bridge admission: user lookup failed, skipping SCIM gate: %s", e)
-            user_object = None
-        if user_object is None or not isinstance(user_object.metadata, dict):
-            return
-        if user_object.metadata.get("scim_active") is False:
-            raise HTTPException(status_code=401, detail="Invalid or expired credential")
+            return False
+        return (
+            user_object is not None
+            and isinstance(user_object.metadata, dict)
+            and user_object.metadata.get("scim_active") is False
+        )
 
     @staticmethod
     async def _enforce_admitted_live_policy(admitted: UserAPIKeyAuth, request: Request, route: str) -> None:

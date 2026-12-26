@@ -68,7 +68,9 @@ def presents_claims(token: str, verified: Mapping[str, object]) -> bool:
 
 
 def claims(verified: Mapping[str, object], litellm_jwtauth: LiteLLM_JWTAuth) -> RustMappedClaims:
-    return jwt_claims(dict(verified), litellm_jwtauth)
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
+
+    return jwt_claims(dict(verified), litellm_jwtauth, proxy_server.proxy_config.user_id_affixes)
 
 
 async def _drive(call: RustAuth, token: str, route: str = "") -> RustAuthOutcome:
@@ -161,6 +163,7 @@ def jwt_result(identity: RustIdentity.Jwt, token: str | None) -> JWTAuthBuilderR
         team_id=identity.team_id,
         team_object=identity.team,
         user_id=identity.user_id,
+        original_user_id=identity.original_user_id,
         user_email=identity.user_email,
         user_object=identity.user,
         org_id=identity.org_id,
@@ -191,6 +194,7 @@ def auth_from_result(result: JWTAuthBuilderResult, parent_otel_span: Span | None
             else LitellmUserRoles.INTERNAL_USER
         ),
         user_id=result["user_id"],
+        original_user_id=result["original_user_id"],
         user_email=result["user_email"],
         team_id=result["team_id"],
         org_id=result["org_id"],
@@ -253,6 +257,9 @@ class ClaimReading:
 
     def get_user_id(self, token: dict[str, object], default_value: str | None) -> str | None:
         return claims(token, self.litellm_jwtauth).claim_user_id or default_value
+
+    def get_written_user_id(self, token: Mapping[str, object]) -> str | None:
+        return jwt_claims(dict(token), self.litellm_jwtauth).claim_user_id
 
     def get_user_email(self, token: dict[str, object], default_value: str | None) -> str | None:
         return claims(token, self.litellm_jwtauth).user_email or default_value

@@ -158,7 +158,7 @@ async def identity_from_subject_token(
     user_id: Final = result["user_id"]
     if user_id is None:
         return SubjectTokenRefusal(error="invalid_request", description="subject_token names no user the gateway knows")
-    return SubjectIdentity(user_id=user_id, team_id=result["team_id"])
+    return SubjectIdentity(user_id=user_id, team_id=result["team_id"], original_user_id=result["original_user_id"])
 
 
 def _refusal_for(denied: Exception, reason: object) -> SubjectTokenRefusal:

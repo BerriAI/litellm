@@ -41,6 +41,35 @@
     },
     {
       "file": {
+        "general_settings": {
+          "max_parallel_requests": 10
+        }
+      },
+      "merged": {
+        "general_settings": {
+          "max_parallel_requests": 10
+        }
+      },
+      "name": "strip_user_id_affixes_is_yaml_only",
+      "rows": {
+        "general_settings": {
+          "max_parallel_requests": 5,
+          "strip_user_id_affixes": [
+            {
+              "suffix": "_example"
+            }
+          ]
+        }
+      },
+      "shadowed": [
+        [
+          "general_settings",
+          "max_parallel_requests"
+        ]
+      ]
+    },
+    {
+      "file": {
         "litellm_settings": {
           "callbacks": [
             "file_callback"

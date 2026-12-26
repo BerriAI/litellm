@@ -4370,6 +4370,7 @@ def _jwt_token(end_user_id: str | None, end_user_object: LiteLLM_EndUserTable | 
             team_membership=None,
             jwt_claims={},
             agent_id=None,
+            original_user_id=None,
         )
     )
 
@@ -10846,6 +10847,7 @@ def test_jwt_builder_returns_every_team_grant_the_key_path_gets(is_proxy_admin):
             team_membership=membership,
             jwt_claims={"sub": "jwt-user"},
             agent_id=None,
+            original_user_id=None,
         )
     )
 

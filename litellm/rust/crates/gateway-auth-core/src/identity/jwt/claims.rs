@@ -1,10 +1,11 @@
-use litellm_config::{ClaimPath, LitellmRole, RbacRole};
+use litellm_config::{ClaimPath, LitellmRole, RbacRole, UserIdAffix};
 use litellm_fnmatch::fnmatchcase;
 use serde_json::{Map, Value};
 
 use crate::{
     ClaimDenial,
     authn::jwt::{Claims, JwtSettings},
+    identity::user_id::canonical_user_id,
     value::{id_text, is_separator, is_set, kind},
 };
 
@@ -189,15 +190,28 @@ pub fn is_upsert_user_id(settings: &JwtSettings, valid_user_email: Option<bool>)
 }
 
 /// `get_user_id(token, default_value)`. A non-string claim gives the default when one is passed.
+/// The claim loses its `strip_user_id_affixes` affix and the default is kept as passed.
 pub fn user_id(claims: &Claims, settings: &JwtSettings, default: Option<&str>) -> Option<String> {
+    let canonical = |id: String| canonical_user_id(&settings.user_id_affixes, id);
     if let Some(value) = trusted_claim(claims, settings, InternalClaim::UserId) {
-        return id_text(value);
+        return id_text(value).map(canonical);
     }
     let value = configured_claim(claims, settings.config.user_id_jwt_field.as_ref());
     match default {
-        None => value.and_then(id_text),
-        Some(default) => Some(value.and_then(Value::as_str).unwrap_or(default).to_owned()),
+        None => value.and_then(id_text).map(canonical),
+        Some(default) => Some(
+            value
+                .and_then(Value::as_str)
+                .map_or_else(|| default.to_owned(), |id| canonical(id.to_owned())),
+        ),
     }
+}
+
+/// The user id claim as the token wrote it, before `strip_user_id_affixes`.
+pub fn written_user_id(claims: &Claims, settings: &JwtSettings) -> Option<String> {
+    trusted_claim(claims, settings, InternalClaim::UserId)
+        .or_else(|| configured_claim(claims, settings.config.user_id_jwt_field.as_ref()))
+        .and_then(id_text)
 }
 
 /// `get_user_roles(token, None)`
@@ -363,12 +377,13 @@ pub fn user_info(claims: &Claims, settings: &JwtSettings) -> UserInfo {
 }
 
 pub fn effective_user_id(
+    affixes: &[UserIdAffix],
     role: Option<RbacRole>,
     object_id: Option<&str>,
     user_id: Option<String>,
 ) -> Option<String> {
     match (role, object_id.filter(|id| !id.is_empty())) {
-        (Some(RbacRole::InternalUser), Some(id)) => Some(id.to_owned()),
+        (Some(RbacRole::InternalUser), Some(id)) => Some(canonical_user_id(affixes, id.to_owned())),
         _ => user_id,
     }
 }
@@ -429,7 +444,7 @@ pub fn claims(claims: &Claims, settings: &JwtSettings) -> MappedClaims {
 
 #[cfg(test)]
 mod tests {
-    use litellm_config::{JwtAuthSettings, JwtIssuerConfig, JwtLitellmRoleMap, RoleMapping};
+    use litellm_config::{Affix, JwtAuthSettings, JwtIssuerConfig, JwtLitellmRoleMap, RoleMapping};
     use rstest::rstest;
     use serde_json::json;
 
@@ -701,6 +716,72 @@ mod tests {
                 Some("d")
             ),
             Some("d".to_owned())
+        );
+    }
+
+    fn stripping(settings: JwtSettings) -> JwtSettings {
+        JwtSettings {
+            user_id_affixes: Box::new([
+                UserIdAffix::Suffix(Affix::try_from("_example".to_owned()).unwrap()),
+                UserIdAffix::Prefix(Affix::try_from("ext-".to_owned()).unwrap()),
+            ]),
+            ..settings
+        }
+    }
+
+    #[rstest]
+    #[case::configured_claim(json!({"sub": "a1_example", "email": "a1@corp.com"}), Some("a1"))]
+    #[case::issuer_normalized_claim(json!({"_litellm_jwt_issuer": "https://idp", "_litellm_user_id": "ext-a1", "sub": "x"}), Some("a1"))]
+    #[case::email_fallback_is_kept(json!({"email": "ext-a1@corp.com"}), Some("ext-a1@corp.com"))]
+    #[case::non_string_claim_falls_back_to_the_email_as_is(json!({"sub": 7, "email": "ext-a1@corp.com"}), Some("ext-a1@corp.com"))]
+    fn the_user_id_claim_loses_its_affix_but_the_email_fallback_does_not(
+        #[case] token: Value,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            user_info(&claims(token), &stripping(with_issuer(user_config()))).user_id,
+            expected.map(str::to_owned)
+        );
+    }
+
+    #[rstest]
+    #[case::internal_user_object_id(Some(RbacRole::InternalUser), Some("ext-a1"), Some("a1"))]
+    #[case::team_keeps_the_user_id(Some(RbacRole::Team), Some("ext-a1"), Some("u"))]
+    #[case::empty_object_id_keeps_the_user_id(Some(RbacRole::InternalUser), Some(""), Some("u"))]
+    fn an_internal_user_object_id_loses_its_affix(
+        #[case] role: Option<RbacRole>,
+        #[case] object_id: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            effective_user_id(
+                &stripping(settings(JwtAuthSettings::default())).user_id_affixes,
+                role,
+                object_id,
+                Some("u".to_owned())
+            ),
+            expected.map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn end_user_and_object_id_claims_keep_their_affix() {
+        let config = JwtAuthSettings {
+            end_user_id_jwt_field: Some("eu".into()),
+            object_id_jwt_field: Some("oid".into()),
+            ..user_config()
+        };
+        let mapped = super::claims(
+            &claims(json!({"sub": "a1_example", "eu": "e1_example", "oid": "ext-o1"})),
+            &stripping(settings(config)),
+        );
+        assert_eq!(
+            (
+                mapped.user.user_id.as_deref(),
+                mapped.end_user_id.as_deref(),
+                mapped.object_id.as_deref()
+            ),
+            (Some("a1"), Some("e1_example"), Some("ext-o1"))
         );
     }
 

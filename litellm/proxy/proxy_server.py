@@ -249,6 +249,7 @@ from litellm.router_strategy.auto_router.auto_router_tuning_baseline import (
     snapshot_tuning_baselines,
     tuning_limit_violation,
 )
+from litellm.rust_bridge._rust import RustUserIdAffixes
 from litellm.rust_bridge.catalog import NATIVE_MESSAGES_TARGETS, Target
 from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.utils import (
@@ -933,6 +934,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     duration_in_seconds,
     generate_key_helper_fn,
     parse_key_alias_pattern,
+    raise_unless_admin_creates_mapped_owner,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (
     router as key_management_router,
@@ -6397,7 +6399,9 @@ def _applying_db_setting(setting: str) -> Generator[None]:
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 def _db_managed_general_settings_keys() -> frozenset[str]:
-    return frozenset((*ConfigGeneralSettings.model_fields, *_CLEANUP_SCHEDULE_KEYS, "allowed_ips", "email_settings"))
+    return frozenset(
+        (*ConfigGeneralSettings.model_fields, *_CLEANUP_SCHEDULE_KEYS, "allowed_ips", "email_settings")
+    ) - {"strip_user_id_affixes"}
 
 
 def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
@@ -6408,6 +6412,7 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
             CLAUDE_CODE_GATEWAY_SETTING,
             "fail_startup_on_invalid_guardrail",
             "skill_hub_refresh_tokens",
+            "strip_user_id_affixes",
         ):
             raise HTTPException(
                 status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
@@ -6416,16 +6421,20 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
 
 def _yaml_only_general_settings(
     yaml_settings: Mapping[str, object],
-) -> tuple[ClaudeCodeGatewaySettings, frozenset[str], object]:
+) -> tuple[ClaudeCodeGatewaySettings, frozenset[str], object, RustUserIdAffixes | None]:
     from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
 
     if REQUIRED_CUSTOMER_HEADERS_SETTING in yaml_settings:
         REQUIRED_CUSTOMER_HEADERS_ADAPTER.validate_python(yaml_settings[REQUIRED_CUSTOMER_HEADERS_SETTING])
     claude_gateway: Final = yaml_settings.get(CLAUDE_CODE_GATEWAY_SETTING)
+    affix_rules: Final = ConfigGeneralSettings.model_validate(
+        MappingProxyType({"strip_user_id_affixes": yaml_settings.get("strip_user_id_affixes")})
+    ).strip_user_id_affixes
     return (
         ClaudeCodeGatewaySettings.model_validate({} if claude_gateway is None else claude_gateway),
         validate_runtime_arns(yaml_settings.get("agentcore_caller_token_runtime_arns", [])),
         yaml_settings.get("skill_hub_refresh_tokens"),
+        RustUserIdAffixes([rule.model_dump() for rule in affix_rules]) if affix_rules else None,
     )
 
 
@@ -6594,6 +6603,11 @@ def _configured_db_callbacks(litellm_settings: Mapping[str, object], setting_key
     return tuple((setting_key, callback) for callback in callbacks if isinstance(callback, str))
 
 
+class MappedUserId(NamedTuple):
+    user_id: str
+    original_user_id: str | None
+
+
 class ProxyConfig:
     """
     Abstraction class on top of config loading/updating logic. Gives us one place to control all config updating logic.
@@ -6618,6 +6632,7 @@ class ProxyConfig:
         self._litellm_setting_defaults: Final = MappingProxyType(
             {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
         )
+        self.user_id_affixes: RustUserIdAffixes | None = None
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.skill_hub_refresh_tokens: object = None
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
@@ -6672,13 +6687,20 @@ class ProxyConfig:
         )
 
     def _load_yaml_settings_stores(self, config: Mapping[str, object]) -> None:
+        yaml_settings: Final = as_str_mapping(config.get("general_settings")) or MappingProxyType({})
         (
             self.claude_code_gateway,
             self.agentcore_caller_token_runtime_arns,
             self.skill_hub_refresh_tokens,
-        ) = _yaml_only_general_settings(as_str_mapping(config.get("general_settings")) or {})
+            self.user_id_affixes,
+        ) = _yaml_only_general_settings(yaml_settings)
         for section, store in self._settings_stores.items():
             _reload_settings_store(section, store, config.get(section))
+
+    def mapped_user_id(self, user_id: str) -> MappedUserId:
+        affixes: Final = self.user_id_affixes
+        canonical: Final = user_id if affixes is None else affixes.canonical(user_id)
+        return MappedUserId(canonical, None if canonical == user_id else user_id)
 
     def _config_with_resolved_settings(self, config: Mapping[str, object]) -> dict[str, object]:
         return {
@@ -7982,6 +8004,7 @@ class ProxyConfig:
                         "customer_org_alias_header",
                         "customer_member_id_header",
                         "fail_startup_on_invalid_guardrail",
+                        "strip_user_id_affixes",
                     )
                     if name in typed_general_settings
                 }
@@ -10287,6 +10310,7 @@ class ProxyConfig:
             self.claude_code_gateway,
             self.agentcore_caller_token_runtime_arns,
             self.skill_hub_refresh_tokens,
+            self.user_id_affixes,
         ) = _yaml_only_general_settings(_str_keyed(upload.content.get("general_settings")) or {})
         _bind_general_settings_store(self.settings)
         await self._apply_general_settings_side_effects(
@@ -22569,6 +22593,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
             detail={"error": "Invalid onboarding session for invitation link."},
         )
 
+    raise_unless_admin_creates_mapped_owner(invite_obj.user_id, None, proxy_config.mapped_user_id)
     validate_password_policy(data.password, general_settings)
     await validate_password_not_breached(data.password, general_settings)
     hashed_pw: Final = await run_off_loop_if_fips(hash_password, data.password)

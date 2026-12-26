@@ -4116,6 +4116,7 @@ class TestMCPDelegateAuthToUpstream:
                 team_membership=None,
                 jwt_claims={},
                 agent_id=None,
+                original_user_id=None,
             )
         )
 
@@ -7978,6 +7979,37 @@ class TestMCPDcrBridgeDelegateAdmission:
                 return_value=self._reloaded_key(),
                 owner=MagicMock(metadata={"scim_active": False}),
             ),
+        ):
+            mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server()
+            with pytest.raises(HTTPException) as exc_info:
+                await MCPRequestHandler.process_mcp_request(scope)
+
+        assert exc_info.value.status_code == 401
+
+    async def test_scim_deactivated_mapped_owner_envelope_fails_closed_401(self):
+        from litellm.proxy import proxy_server
+
+        loaded = proxy_server.ProxyConfig()
+        loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+        users = {"envelope-user-42_example": {"scim_active": True}, "envelope-user-42": {"scim_active": False}}
+
+        async def get_user_object(user_id, **_):
+            return MagicMock(metadata=users[user_id])
+
+        envelope = self._mint_bridge_envelope(key_hash=self._KEY_HASH)
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/bridge_delegate_server",
+            "headers": [(b"authorization", f"Bearer {envelope}".encode("latin-1"))],
+        }
+
+        with (
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_mgr,
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            patch("litellm.proxy.proxy_server.proxy_config", loaded),
+            self._patch_key_reload(return_value=self._reloaded_key(user_id="envelope-user-42_example")),
+            patch("litellm.proxy.auth.auth_checks.get_user_object", get_user_object),
         ):
             mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server()
             with pytest.raises(HTTPException) as exc_info:
@@ -11947,6 +11979,35 @@ async def test_catalog_refresh_uses_current_virtual_key_policy_and_keeps_session
     assert caller.team_id == "old-team" and not caller.requires_fresh_policy
     assert refreshed.access_group_ids == current_groups
     assert caller.access_group_ids == ["original-group"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("affix_rules", "runs_as", "original_user_id"),
+    [
+        pytest.param(({"suffix": "_corp"},), "owner", "owner_corp", id="rule_maps_the_stored_owner"),
+        pytest.param((), "owner_corp", None, id="rule_unset"),
+    ],
+)
+async def test_catalog_refresh_runs_a_virtual_key_as_the_user_its_owner_maps_to(
+    monkeypatch, affix_rules: tuple[Mapping[str, str], ...], runs_as: str, original_user_id: str | None
+):
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": list(affix_rules)}})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=SimpleNamespace(), writer_db=SimpleNamespace()))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(
+        MCPRequestHandler, "_reload_admitted_key", AsyncMock(return_value=UserAPIKeyAuth(user_id="owner_corp"))
+    )
+    caller: Final = UserAPIKeyAuth(api_key="owned-key-hash", user_id="owner", original_user_id="owner_corp")
+    caller.via_virtual_key = True
+
+    refreshed: Final = await MCPRequestHandler.refresh_catalog_authority(caller)
+
+    assert (refreshed.user_id, refreshed.original_user_id) == (runs_as, original_user_id)
 
 
 def _agent_caller(case: str) -> UserAPIKeyAuth:

@@ -225,13 +225,22 @@ def _epoch(expires: str | datetime) -> float:
     return expiry.timestamp()
 
 
+def _owner_as_sent(token: UserAPIKeyAuth) -> str | None:
+    from litellm.proxy.proxy_server import proxy_config
+
+    sent_as: Final = token.original_user_id
+    if sent_as is None or proxy_config.mapped_user_id(sent_as).user_id != token.user_id:
+        return token.user_id
+    return sent_as
+
+
 def key_facts(token: UserAPIKeyAuth) -> KeyFacts:
     return KeyFacts(
         token=token.token,
         blocked=token.blocked is True,
         expires=None if token.expires is None else _epoch(token.expires),
         is_proxy_admin=token.user_role == LitellmUserRoles.PROXY_ADMIN,
-        user_id=token.user_id,
+        user_id=_owner_as_sent(token),
         team_id=token.team_id,
         team_object_permission_id=token.team_object_permission_id,
         org_id=token.org_id,

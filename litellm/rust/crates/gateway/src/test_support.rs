@@ -2,14 +2,19 @@
 
 use std::sync::Arc;
 
+use litellm_config::LitellmRole;
 use litellm_env::Lookup;
 use litellm_gateway_auth::Authenticated;
-use litellm_gateway_auth_core::{self as auth_core, Affiliation, Caller, record::EndUserRecord};
+use litellm_gateway_auth_core::{
+    self as auth_core, Affiliation, Caller, Holder, JwtActor, JwtStamp, Named,
+    record::{EndUserRecord, UserRecord},
+};
 use litellm_repositories::{ConfigParam, Credential, ProxyModel, RawJson, StoredObjects};
 use litellm_secrets::{OidcResolver, SecretManagerState, SecretResolver};
+use serde_json::Map;
 
 use crate::{
-    host::{Key, RustRows},
+    host::{Key, RustRows, auth::UserRow},
     stored::StoredRows,
 };
 
@@ -32,6 +37,37 @@ pub(crate) fn key(
         affiliation,
         end_user: Some(end_user),
     })
+}
+
+pub(crate) fn jwt(
+    holder: Holder<RustRows>,
+    original_user_id: Option<&str>,
+) -> Authenticated<RustRows> {
+    Authenticated::from(Caller {
+        credential: auth_core::Credential::Jwt {
+            jwt: JwtStamp {
+                claims: Map::new(),
+                user_email: None,
+                original_user_id: original_user_id.map(str::to_owned),
+            },
+            actor: JwtActor::User {
+                role: LitellmRole::InternalUser,
+            },
+        },
+        affiliation: Affiliation {
+            holder,
+            org: None,
+            project: None,
+        },
+        end_user: None,
+    })
+}
+
+pub(crate) fn jwt_user(user_id: &str) -> Named<UserRow> {
+    Named::Stored(UserRow::from(UserRecord {
+        user_id: user_id.to_owned(),
+        ..UserRecord::default()
+    }))
 }
 
 pub(crate) type Variables = &'static [(&'static str, &'static str)];

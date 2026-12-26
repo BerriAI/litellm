@@ -2550,6 +2550,27 @@ class UserHeaderMapping(LiteLLMPydanticObjectBase):
     }
 
 
+def _written_out_affix(affix: str) -> str:
+    if affix.startswith("os.environ/"):
+        raise ValueError("write each strip_user_id_affixes prefix or suffix out, an os.environ/ reference is not read")
+    return affix
+
+
+UserIdAffixText: TypeAlias = Annotated[str, Field(min_length=1), AfterValidator(_written_out_affix)]
+
+
+class UserIdPrefixRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    prefix: UserIdAffixText
+
+
+class UserIdSuffixRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    suffix: UserIdAffixText
+
+
 UserMCPManagementMode = Literal["restricted", "view_all"]
 
 
@@ -3139,6 +3160,32 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         description="[DEPRECATED] Use 'user_header_mappings' instead. When set, the header value is treated as the end user id unless overridden by user_header_mappings.",
     )
     user_header_mappings: list[UserHeaderMapping] | None = None
+    strip_user_id_affixes: tuple[UserIdPrefixRule | UserIdSuffixRule, ...] | None = Field(
+        default=None,
+        description=(
+            "Ordered prefix or suffix rules that map a caller's user id to its LiteLLM user id, so "
+            "[{suffix: _example}] maps a1_example to a1. The first rule that matches strips its text once, matching "
+            "is case-sensitive, and an id that is only the affix is kept. It applies to the JWT user id claim, an "
+            "internal_user RBAC object id, the OAuth2 introspection and OAuth2 proxy user ids, an internal_user "
+            "header in user_header_mappings, an ID-JAG subject and a virtual key's owner, never to an email fallback "
+            "or an end-user id. Set it only when every source of those ids is trusted, the users and keys already "
+            "stored included, since ids that differ only by an affix then share one user, budget and spend. A mapped "
+            "id gets every right of the user it maps to, a proxy admin's included, so list only affixes your "
+            "identity provider adds to the same person's id. Only a proxy admin can create a user or key for an id a "
+            "rule changes, so such an id also gets no UI login, SSO or invite session of its own, while a dashboard "
+            "sign-in behind an identity-aware proxy reads the JWT user id claim and signs in as the mapped user. A "
+            "stored key keeps the owner it was created for but acts as the mapped user on every route, so it manages "
+            "the mapped user's keys and no longer the ones stored under its own owner. When a rule changes the "
+            "caller's id, the spend log metadata keeps the id as sent under user_api_key_original_user_id. A user row "
+            "stored under an affixed id is no longer read, so its budget and past spend stay on it, a JWT whose "
+            "mapped id has no user row is handled like any JWT for an unknown user, and a key whose owner maps to an "
+            "id with no user row is still served with its spend charged to that id. A key created for, or a JWT or "
+            "assertion sent with, an id SCIM deactivated is still refused, and so is a token exchanged or refreshed "
+            "from one, while a key or MCP connection it created as the mapped user keeps working. "
+            "Each prefix or suffix is written out, and an os.environ/ reference in one stops the config from loading. "
+            "YAML only, and a value stored in the database is ignored."
+        ),
+    )
     customer_org_alias_header: str | None = Field(
         default=None,
         pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$",
@@ -4206,6 +4253,7 @@ class SpendLogsMetadata(TypedDict):
     user_api_key_customer_team_alias: ReadOnly[NotRequired[str | None]]
     user_api_key_customer_member_id: ReadOnly[NotRequired[str | None]]
     user_api_key_customer_member_alias: ReadOnly[NotRequired[str | None]]
+    user_api_key_original_user_id: ReadOnly[NotRequired[str | None]]
     user_api_key_customer_usage: ReadOnly[NotRequired[str | None]]
     actor_agent_id: ReadOnly[NotRequired[str | None]]
     target_agent_id: ReadOnly[NotRequired[str | None]]
@@ -5149,6 +5197,7 @@ class JWTAuthBuilderResult(TypedDict):
     jwt_claims: dict  # Decoded JWT token claims (avoids re-decoding)
     managed_agent_context: ReadOnly[NotRequired[ManagedAgentContext | None]]
     agent_id: ReadOnly[str | None]
+    original_user_id: ReadOnly[str | None]
 
 
 class ClientSideFallbackModel(TypedDict, total=False):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
 from typing_extensions import assert_never
@@ -76,9 +76,48 @@ def _with_team_grant(token: UserAPIKeyAuth, grant: RustTeamGrant) -> UserAPIKeyA
             return token
 
 
+async def _as_mapped_team_member(
+    host: PythonAuthHost, token: UserAPIKeyAuth, context: RustKeyContext
+) -> UserAPIKeyAuth:
+    owner_id: Final = context.owner_id
+    if owner_id is None or owner_id == context.key.user_id or token.team_id is None:
+        return token
+    membership: Final = await host.load_team_membership(owner_id, token.team_id)
+    if membership is None:
+        return token.model_copy(
+            update={"team_member_spend": None, "team_member_tpm_limit": None, "team_member_rpm_limit": None}
+        )
+    return token.model_copy(
+        update={
+            "team_member_spend": membership.spend,
+            "team_member_tpm_limit": membership.safe_get_team_member_tpm_limit(),
+            "team_member_rpm_limit": membership.safe_get_team_member_rpm_limit(),
+        }
+    )
+
+
 def _context_token(context: RustKeyContext) -> UserAPIKeyAuth:
     """The key with what its checks loaded: the owner's per-model budget, the team's values and the project's."""
-    return with_project(_with_team_grant(with_owner(context.key, context.owner), context.team), context.project)
+    return with_project(
+        _with_team_grant(with_owner(_owned_as(context.key, context.owner_id), context.owner), context.team),
+        context.project,
+    )
+
+
+def _owned_as(key: UserAPIKeyAuth, owner_id: str | None) -> UserAPIKeyAuth:
+    if owner_id is None or owner_id == key.user_id:
+        return key
+    return key.model_copy(update={"user_id": owner_id, "original_user_id": key.user_id})
+
+
+def owned_as_mapped_user(key: UserAPIKeyAuth, mapped_user_id: Callable[[str], str]) -> UserAPIKeyAuth:
+    if key.user_id is None or key.original_user_id is not None:
+        return key
+    return _owned_as(key, mapped_user_id(key.user_id))
+
+
+def key_owner_ids(key: UserAPIKeyAuth, mapped_user_id: Callable[[str], str]) -> tuple[str, ...]:
+    return () if key.user_id is None else tuple(dict.fromkeys((key.user_id, mapped_user_id(key.user_id))))
 
 
 async def project(outcome: RustAuthOutcome, host: PythonAuthHost) -> UserAPIKeyAuth:
@@ -169,11 +208,12 @@ async def _master_key(host: PythonAuthHost, master_hash: str, end_user: EndUserR
     return _cached_admin(host, admin, end_user)
 
 
-async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: RustKeyContext) -> UserAPIKeyAuth:
+async def _virtual_key(host: PythonAuthHost, context_token: UserAPIKeyAuth, context: RustKeyContext) -> UserAPIKeyAuth:
     from litellm.proxy.auth.user_api_key_auth import (  # noqa: PLC0415  # user_api_key_auth imports this module
         return_user_api_key_auth_obj,
     )
 
+    token: Final = await _as_mapped_team_member(host, context_token, context)
     if token.token is None:
         raise RuntimeError("rust auth accepted a key with no token")
     end_user: Final = context.end_user.end_user

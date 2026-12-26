@@ -9,6 +9,7 @@ import jwt
 import pytest
 from fastapi import HTTPException
 
+from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import IdJagRequestingApp, LiteLLM_JWTAuth, LiteLLMRoutes
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.core import TEAM_HEADER
@@ -33,11 +34,13 @@ from litellm.proxy.mcp_server.id_jag_grant import (
     identity_from_id_jag,
     jwt_bearer_available,
     names_mcp_resource,
+    proxy_deactivated_lookup,
     proxy_user_lookup,
     resource_names_mcp,
     select_team,
     subject_resolver,
 )
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
 ISSUER = "https://idp.example.com"
 GATEWAY = "https://gateway.example.com"
@@ -496,8 +499,8 @@ class _Reader:
     def is_allowed_domain(self, user_email):
         return self.allowed_domain is None or user_email.split("@")[-1] == self.allowed_domain
 
-    def get_user_id(self, token, default_value):
-        return self.user_id or default_value
+    def get_written_user_id(self, token):
+        return self.user_id
 
     def get_user_email(self, token, default_value):
         return self.email or default_value
@@ -512,6 +515,10 @@ async def _known_user(user_id: str, user_email: str | None) -> str | None:
 
 async def _two_teams(user_id: str) -> tuple[ConsentTeam, ...]:
     return (ENG, OPS)
+
+
+async def _none_deactivated(user_id: str) -> bool:
+    return False
 
 
 async def _teams_unreadable(user_id: str) -> ReloadUserFailure:
@@ -530,16 +537,75 @@ async def test_the_subject_resolver_binds_the_claims_to_a_known_user_and_their_a
     """The user comes from the JWT auth user mapping, else ``sub``, and must exist. The team the
     assertion asserts settles a multi-team user, the header still wins, and unreadable teams are a
     retryable refusal rather than a credential for the wrong team."""
-    asserted = subject_resolver(_Reader(team_ids=("team-ops",)), _known_user, _two_teams)
+    asserted = subject_resolver(_Reader(team_ids=("team-ops",)), _known_user, _two_teams, _none_deactivated)
     assert await asserted(_claims(), None) == SubjectIdentity(user_id="okta-user-1", team_id="team-ops")
     assert await asserted(_claims(), "team-eng") == SubjectIdentity(user_id="okta-user-1", team_id="team-eng")
-    mapped = subject_resolver(_Reader(user_id="u-mapped", email="m@example.com"), _known_user, _two_teams)
+    mapped = subject_resolver(_Reader(user_id="u-mapped", email="m@example.com"), _known_user, _two_teams, _none_deactivated)
     assert await mapped(_claims(), "engineering") == SubjectIdentity(user_id="u-mapped", team_id="team-eng")
-    unknown = subject_resolver(_Reader(), _known_user, _two_teams)
+    unknown = subject_resolver(_Reader(), _known_user, _two_teams, _none_deactivated)
     assert await unknown(_claims(sub="nobody"), None) is None
-    unreadable = await subject_resolver(_Reader(), _known_user, _teams_unreadable)(_claims(), None)
+    unreadable = await subject_resolver(_Reader(), _known_user, _teams_unreadable, _none_deactivated)(_claims(), None)
     assert isinstance(unreadable, SubjectTokenRefusal)
     assert unreadable.error == "temporarily_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_the_subject_names_its_user_without_the_configured_suffix(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    resolve: Final = subject_resolver(_Reader(team_ids=("team-ops",)), _known_user, _two_teams, _none_deactivated)
+
+    assert await resolve(_claims(sub="okta-user-1_example"), None) == SubjectIdentity(
+        user_id="okta-user-1", team_id="team-ops", original_user_id="okta-user-1_example"
+    )
+
+
+@pytest.mark.parametrize(
+    ("reader", "claims"),
+    [
+        (_Reader(team_ids=("team-ops",)), _claims(sub="okta-user-1_example")),
+        (_Reader(user_id="okta-user-1_example", team_ids=("team-ops",)), _claims()),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_suffixed_subject_whose_own_row_scim_deactivated_gets_no_credential(
+    monkeypatch: pytest.MonkeyPatch, reader: _Reader, claims: dict[str, object]
+):
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+
+    async def suffixed_login_deactivated(user_id: str) -> bool:
+        return user_id == "okta-user-1_example"
+
+    refused: Final = await subject_resolver(reader, _known_user, _two_teams, suffixed_login_deactivated)(claims, None)
+
+    assert refused == SubjectTokenRefusal(error="invalid_grant", description="the assertion's subject is not an active user")
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (None, False),
+        (LiteLLM_UserTable(user_id="a1_example", metadata={"scim_active": True}), False),
+        (LiteLLM_UserTable(user_id="a1_example", metadata={"scim_active": False}), True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_deactivated_lookup_reports_only_a_row_scim_deactivated(
+    row: LiteLLM_UserTable | None, expected: bool
+):
+    async def get_user(*, user_id, user_email, sso_user_id):
+        if row is None or user_id != sso_user_id:
+            raise UserNotFoundError(user_id=user_id)
+        return row
+
+    assert await proxy_deactivated_lookup(get_user)("a1_example") is expected
 
 
 @pytest.mark.parametrize("failure", ["no_active_key", "unresolvable"])
@@ -547,11 +613,11 @@ async def test_the_subject_resolver_binds_the_claims_to_a_known_user_and_their_a
 async def test_a_blocked_or_unmapped_user_is_a_bad_grant_not_an_outage_to_retry(failure):
     """A deactivated user, or one the resolver cannot map, can retry forever and never succeed, so
     the refusal is invalid_grant. Only a database the gateway could not reach is retryable."""
-    refused = await subject_resolver(_Reader(), _known_user, _teams_failing(failure))(_claims(), None)
+    refused = await subject_resolver(_Reader(), _known_user, _teams_failing(failure), _none_deactivated)(_claims(), None)
     assert isinstance(refused, SubjectTokenRefusal)
     assert refused.error == "invalid_grant"
     assert "retry" not in refused.description
-    outage = await subject_resolver(_Reader(), _known_user, _teams_failing("faulted"))(_claims(), None)
+    outage = await subject_resolver(_Reader(), _known_user, _teams_failing("faulted"), _none_deactivated)(_claims(), None)
     assert isinstance(outage, SubjectTokenRefusal)
     assert outage.error == "temporarily_unavailable"
 
@@ -675,8 +741,6 @@ async def test_a_scope_claim_naming_no_scope_is_refused_instead_of_buying_the_un
 async def test_a_linked_sso_account_resolves_by_its_provider_subject_without_an_email_claim():
     """An SSO login stores the provider subject as ``sso_user_id`` on a user whose ``user_id`` is
     something else, so the lookup must offer the subject as both, with no email to fall back on."""
-    from litellm.models.user import LiteLLM_UserTable
-
     async def get_user(*, user_id, user_email, sso_user_id):
         if sso_user_id == "00u-okta-subject" and user_email is None:
             return LiteLLM_UserTable(user_id="local-user-7", user_email=None)
@@ -693,13 +757,13 @@ async def test_the_allowed_email_domain_gates_the_assertions_subject_like_bearer
     """With ``user_allowed_email_domain`` set, bearer JWT auth refuses an identity whose email is
     outside the domain or missing. An assertion for an existing user gets the same refusal before
     any lookup, as invalid_grant, and a matching email still resolves."""
-    refused = await subject_resolver(_Reader(email=email, allowed_domain="corp.example"), _known_user, _two_teams)(
+    refused = await subject_resolver(_Reader(email=email, allowed_domain="corp.example"), _known_user, _two_teams, _none_deactivated)(
         _claims(), "team-eng"
     )
     assert isinstance(refused, SubjectTokenRefusal)
     assert refused.error == "invalid_grant"
     allowed = subject_resolver(
-        _Reader(email="ann@corp.example", allowed_domain="corp.example"), _known_user, _two_teams
+        _Reader(email="ann@corp.example", allowed_domain="corp.example"), _known_user, _two_teams, _none_deactivated
     )
     assert await allowed(_claims(), "team-eng") == SubjectIdentity(user_id="okta-user-1", team_id="team-eng")
 

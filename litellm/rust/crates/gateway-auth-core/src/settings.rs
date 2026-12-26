@@ -105,11 +105,13 @@ impl Settings {
                 min_custom_key_length: env("MINIMUM_CUSTOM_KEY_LENGTH")
                     .and_then(|length| length.trim().parse().ok())
                     .unwrap_or(16),
+                user_id_affixes: general.strip_user_id_affixes.clone(),
             },
             jwt: JwtSettings {
                 has_db: facts.has_db,
                 has_master_key,
                 enforce_rbac: general.enforce_rbac,
+                user_id_affixes: general.strip_user_id_affixes.clone(),
                 route_groups: facts.route_groups.clone(),
                 ..jwt_settings(
                     &general.litellm_jwtauth.clone().unwrap_or_default(),

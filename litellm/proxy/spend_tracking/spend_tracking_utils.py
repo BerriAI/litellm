@@ -204,6 +204,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_team_alias",
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
+        "user_api_key_original_user_id",
         "agent_actor_chain",
     )
 )
@@ -260,9 +261,11 @@ class _CustomerIdentityMetadata(TypedDict, total=False):
     user_api_key_customer_team_alias: ReadOnly[str]
     user_api_key_customer_member_id: ReadOnly[str]
     user_api_key_customer_member_alias: ReadOnly[str]
+    user_api_key_original_user_id: ReadOnly[str]
 
 
 _CUSTOMER_IDENTITY_ADAPTER: Final[TypeAdapter[_CustomerIdentityMetadata]] = TypeAdapter(_CustomerIdentityMetadata)
+CUSTOMER_IDENTITY_METADATA_KEYS: Final = frozenset(_CustomerIdentityMetadata.__annotations__)
 
 
 def _stored_customer_identity(metadata: Mapping[object, object]) -> _CustomerIdentityMetadata:

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 from urllib.parse import unquote_plus
 
 import jwt
@@ -31,6 +31,7 @@ from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import IdJagRequestingApp
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.core import TEAM_HEADER, proxy_settings
+from litellm.proxy.auth.host.facts import deactivated
 from litellm.proxy.auth.jwt import ID_JAG_TYP, AssertionRejection
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     AssertionIdentity,
@@ -45,10 +46,17 @@ from litellm.proxy.mcp_server.idp_token_exchange import (
 )
 from litellm.proxy.mcp_server.oauth_utils import proxy_base_url_from_env
 from litellm.types.proxy.agent_identity import AgentIdentityFailure, AgentStamp
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+
+if TYPE_CHECKING:
+    from litellm.proxy.proxy_server import MappedUserId
 
 ID_JAG_REQUIRED_CLAIMS: Final = ("iss", "sub", "aud", "exp", "iat", "jti", "client_id")
 REJECTED_ASSERTION: Final = "assertion was rejected"
 _INACTIVE_SUBJECT: Final = frozenset(("no_active_key", "unresolvable"))
+_INACTIVE_SUBJECT_REFUSAL: Final = SubjectTokenRefusal(
+    error="invalid_grant", description="the assertion's subject is not an active user"
+)
 _REPLAY_KEY_PREFIX: Final = "mcp_gateway_dcr:id_jag:"
 SCOPE_MCP: Final = "litellm:mcp"
 SCOPE_LLM: Final = "litellm:llm"
@@ -252,7 +260,7 @@ class ClaimReader(Protocol):
     """The JWT auth user mapping as ``proxy_jwt.ClaimReading`` exposes it: the litellm user id and email the
     verified claims name through ``user_id_jwt_field`` and ``user_email_jwt_field``."""
 
-    def get_user_id(self, token: dict[str, object], default_value: str | None) -> str | None: ...
+    def get_written_user_id(self, token: Mapping[str, object]) -> str | None: ...
 
     def get_user_email(self, token: dict[str, object], default_value: str | None) -> str | None: ...
 
@@ -286,6 +294,10 @@ class LookupTeams(Protocol):
     def __call__(self, user_id: str, /) -> Awaitable[Sequence[ConsentTeam] | str]: ...
 
 
+class LookupDeactivated(Protocol):
+    def __call__(self, user_id: str, /) -> Awaitable[bool]: ...
+
+
 class GetUser(Protocol):
     def __call__(
         self, *, user_id: str, user_email: str | None, sso_user_id: str
@@ -304,7 +316,26 @@ def proxy_user_lookup(get_user: GetUser) -> LookupUser:
     return lookup_user
 
 
-def subject_resolver(reader: ClaimReader, lookup_user: LookupUser, lookup_teams: LookupTeams) -> ResolveSubject:
+def proxy_deactivated_lookup(get_user: GetUser) -> LookupDeactivated:
+    async def lookup_deactivated(user_id: str) -> bool:
+        try:
+            user: Final = await get_user(user_id=user_id, user_email=None, sso_user_id=user_id)
+        except UserNotFoundError:
+            return False
+        return user is not None and deactivated(user)
+
+    return lookup_deactivated
+
+
+def _mapped_subject(subject: str) -> MappedUserId:
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return proxy_config.mapped_user_id(subject)
+
+
+def subject_resolver(
+    reader: ClaimReader, lookup_user: LookupUser, lookup_teams: LookupTeams, lookup_deactivated: LookupDeactivated
+) -> ResolveSubject:
     """``ResolveSubject`` over the JWT auth claim mapping and the proxy's user and team lookups."""
 
     async def resolve_subject(
@@ -312,25 +343,26 @@ def subject_resolver(reader: ClaimReader, lookup_user: LookupUser, lookup_teams:
     ) -> SubjectIdentity | SubjectTokenRefusal | None:
         token: Final = dict(claims)
         subject: Final = claims.get("sub")
-        claimed_user_id: Final = reader.get_user_id(token=token, default_value=None) or (
+        written_user_id: Final = reader.get_written_user_id(token=token) or (
             subject if isinstance(subject, str) else None
         )
-        if claimed_user_id is None:
+        if written_user_id is None:
             return None
+        claimed: Final = _mapped_subject(written_user_id)
         user_email: Final = reader.get_user_email(token=token, default_value=None)
         if not reader.is_allowed_domain(user_email or ""):
             return SubjectTokenRefusal(
                 error="invalid_grant",
                 description="the assertion's subject email is missing or outside the allowed domain",
             )
-        user_id: Final = await lookup_user(claimed_user_id, user_email)
+        user_id: Final = await lookup_user(claimed.user_id, user_email)
         if user_id is None:
             return None
+        if claimed.original_user_id is not None and await lookup_deactivated(claimed.original_user_id):
+            return _INACTIVE_SUBJECT_REFUSAL
         teams: Final = await lookup_teams(user_id)
         if teams in _INACTIVE_SUBJECT:
-            return SubjectTokenRefusal(
-                error="invalid_grant", description="the assertion's subject is not an active user"
-            )
+            return _INACTIVE_SUBJECT_REFUSAL
         if isinstance(teams, str):
             return SubjectTokenRefusal(
                 error="temporarily_unavailable", description="the gateway could not read this user's teams; retry"
@@ -338,7 +370,7 @@ def subject_resolver(reader: ClaimReader, lookup_user: LookupUser, lookup_teams:
         team: Final = select_team(team_header, tuple(reader.get_all_jwt_team_ids(token=token)), teams)
         if isinstance(team, SubjectTokenRefusal):
             return team
-        return SubjectIdentity(user_id=user_id, team_id=team)
+        return SubjectIdentity(user_id=user_id, team_id=team, original_user_id=claimed.original_user_id)
 
     return resolve_subject
 
@@ -407,19 +439,19 @@ async def redeem_id_jag_assertion(
         user_api_key_cache,
     )
 
+    get_user: Final = partial(
+        get_user_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        user_id_upsert=False,
+        proxy_logging_obj=proxy_logging_obj,
+        check_db_only=True,
+    )
     resolve_subject: Final = subject_resolver(
         proxy_jwt.ClaimReading(litellm_jwtauth),
-        proxy_user_lookup(
-            partial(
-                get_user_object,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                user_id_upsert=False,
-                proxy_logging_obj=proxy_logging_obj,
-                check_db_only=True,
-            )
-        ),
+        proxy_user_lookup(get_user),
         lookup_consent_teams_from_database,
+        proxy_deactivated_lookup(get_user),
     )
     prerequisites: Final = read_id_jag_prerequisites()
     settings: Final = proxy_settings()
@@ -553,6 +585,7 @@ async def identity_from_id_jag(
     return AssertionIdentity(
         user_id=subject.user_id,
         team_id=subject.team_id,
+        original_user_id=subject.original_user_id,
         replay_key=replay_key,
         replay_ttl_seconds=replay_ttl_seconds,
         scope=scope.scope,

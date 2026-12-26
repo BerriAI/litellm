@@ -2202,6 +2202,12 @@ async def _cached_team_fields_for_key(
         return None
 
 
+def _mapped_user_id(user_id: str) -> str:
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return proxy_config.mapped_user_id(user_id).user_id
+
+
 async def _reject_from_headers_before_reading_body(
     request: Request, api_key: str | None, custom_litellm_key_header: str | None, route: str
 ) -> None:
@@ -2250,7 +2256,8 @@ async def _reject_from_headers_before_reading_body(
         return
     parent_otel_span: Final[Span | None] = getattr(request.state, "parent_otel_span", None)
     if cached_key.blocked is True:
-        request_data: Final = dict(await _preflight_failure_request_data(request, route, cached_key))
+        refused_as: Final = auth_identity.owned_as_mapped_user(cached_key, _mapped_user_id)
+        request_data: Final = dict(await _preflight_failure_request_data(request, route, refused_as))
         blocked: Final = ProxyException(
             message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
             type=ProxyErrorTypes.auth_error,
@@ -2265,7 +2272,7 @@ async def _reject_from_headers_before_reading_body(
             route=route,
             parent_otel_span=parent_otel_span,
             api_key=bearer_token,
-            resolved_identity=cached_key,
+            resolved_identity=refused_as,
             dispatched_call_type=str(request_data["call_type"]) if request_data["call_type"] is not None else None,
         )
         return
@@ -2276,7 +2283,7 @@ async def _reject_from_headers_before_reading_body(
         return
     team_fields: Final = await _cached_team_fields_for_key(cached_key, user_api_key_cache, parent_otel_span)
     team_limits: Final = {"team_rpm_limit": None, "team_tpm_limit": None} if team_fields is None else team_fields
-    rate_limited: Final = cached_key.model_copy(
+    limited: Final = cached_key.model_copy(
         update={
             **team_limits,
             "api_key": cached_key.api_key or hashed_token,
@@ -2285,9 +2292,11 @@ async def _reject_from_headers_before_reading_body(
         }
     )
     try:
-        await raise_if_over_limit_before_body(limiter, rate_limited)
+        await raise_if_over_limit_before_body(limiter, limited)
     except HTTPException as rejection:
         from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
+
+        rate_limited: Final = auth_identity.owned_as_mapped_user(limited, _mapped_user_id)
 
         proxy_server_request: Final = MappingProxyType(
             {
@@ -2623,7 +2632,11 @@ async def user_api_key_auth_builder(
                     pass_through_endpoints,
                 )
         if outcome.is_denied:
-            denied_key = outcome.denied_key  # rebind-ok: see above
+            denied_key = (  # rebind-ok: see above
+                None
+                if (resolved := outcome.denied_key) is None
+                else auth_identity.owned_as_mapped_user(resolved, _mapped_user_id)
+            )
             auth_denial.raise_denial(outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)
         _set_iap_authenticated(

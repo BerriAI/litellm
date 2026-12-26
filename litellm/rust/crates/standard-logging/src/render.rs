@@ -77,6 +77,7 @@ fn metadata(
         user_api_key_customer_member_alias: customer.member.alias,
         user_api_key_customer_budget_scopes: customer.budget_scopes,
         user_api_key_customer_hierarchy: customer.hierarchy,
+        user_api_key_original_user_id: user.original_id,
         claude_subscription_usage: metadata.claude_subscription_usage,
     }
 }
@@ -207,6 +208,7 @@ mod tests {
             },
             user: User {
                 id: text("user-1"),
+                original_id: None,
                 email: text("user@example.com"),
                 budget: budget(2.5, 20.0),
             },
@@ -709,6 +711,21 @@ mod tests {
         }
     }
 
+    fn mapped_user_success(golden: &Value) -> StandardLoggingPayload {
+        let served = unary_success(golden);
+        StandardLoggingPayload {
+            caller: Caller {
+                user: User {
+                    id: text("u1"),
+                    original_id: text("u1_example"),
+                    ..User::default()
+                },
+                ..served.caller
+            },
+            ..served
+        }
+    }
+
     fn stream_success(golden: &Value) -> StandardLoggingPayload {
         StandardLoggingPayload {
             stream: Some(true),
@@ -837,6 +854,10 @@ mod tests {
     #[case::unary_success(
         unary_success,
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/goldens/unary_success.json"))
+    )]
+    #[case::mapped_user_success(
+        mapped_user_success,
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/goldens/mapped_user_success.json"))
     )]
     #[case::stream_success(
         stream_success,
