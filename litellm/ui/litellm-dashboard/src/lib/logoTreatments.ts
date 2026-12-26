@@ -34,6 +34,7 @@ const TREATMENT_BY_ASSET: Readonly<Record<string, LogoTreatment>> = {
   "vercel.svg": "invert",
   "watsonx.svg": "invert",
   "aiand.svg": "plate",
+  "tokenlane.svg": "plate",
   "aiml_api.svg": "plate",
   "akto.svg": "plate",
   "aws.svg": "plate",

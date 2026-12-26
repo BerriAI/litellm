@@ -67,6 +67,7 @@ import sonioxLogo from "../../public/assets/logos/soniox.svg";
 import strandsLogo from "../../public/assets/logos/strands.svg";
 import tencentLogo from "../../public/assets/logos/tencent.svg";
 import togetheraiLogo from "../../public/assets/logos/togetherai.svg";
+import tokenlaneLogo from "../../public/assets/logos/tokenlane.svg";
 import topazLogo from "../../public/assets/logos/topaz.svg";
 import typesafeLogo from "../../public/assets/logos/typesafe.png";
 import v0Logo from "../../public/assets/logos/v0.svg";
@@ -200,6 +201,7 @@ export enum Providers {
   TEXT_COMPLETION_CODESTRAL = "Text-Completion-Codestral",
   Tencent = "Tencent",
   TogetherAI = "TogetherAI",
+  TOKENLANE = "Tokenlane",
   TOPAZ = "Topaz",
   Triton = "Triton",
   TypeSafe = "TypeSafe",
@@ -344,6 +346,7 @@ export const provider_map: Record<string, string> = {
   TEXT_COMPLETION_CODESTRAL: "text-completion-codestral",
   Tencent: "tencent",
   TogetherAI: "together_ai",
+  TOKENLANE: "tokenlane",
   TOPAZ: "topaz",
   Triton: "triton",
   TypeSafe: "typesafe",
@@ -470,6 +473,7 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.Tencent]: tencentLogo.src,
   [Providers.TEXT_COMPLETION_CODESTRAL]: mistralLogo.src,
   [Providers.TogetherAI]: togetheraiLogo.src,
+  [Providers.TOKENLANE]: tokenlaneLogo.src,
   [Providers.TOPAZ]: topazLogo.src,
   [Providers.Triton]: nvidiaTritonLogo.src,
   [Providers.TypeSafe]: typesafeLogo.src,
@@ -519,6 +523,7 @@ export const getProviderLogoAndName = (providerValue: string): { logo: string; d
 const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.AIML]: "aiml/flux-pro/v1.1",
   [Providers.AIAND]: "aiand/openai/gpt-oss-120b",
+  [Providers.TOKENLANE]: "tokenlane/deepseek/deepseek-v4.1-flash-1017",
   [Providers.Anthropic]: "claude-3-opus",
   [Providers.ANTHROPIC_GOOGLE_CLOUD]: "anthropic_google_cloud/claude-opus-5-5",
   [Providers.Azure]: "my-deployment",
