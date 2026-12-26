@@ -826,14 +826,11 @@ async def _run_update_organization_v2(
     body: dict,
     existing_budget_id,
     existing_metadata,
+    caller_role: LitellmUserRoles = LitellmUserRoles.PROXY_ADMIN,
     existing_object_permission_id=None,
     existing_object_permission_row=None,
 ):
-    from litellm.proxy._types import (
-        LitellmUserRoles,
-        OrganizationUpdateRequestV2,
-        UserAPIKeyAuth,
-    )
+    from litellm.proxy._types import OrganizationUpdateRequestV2, UserAPIKeyAuth
     from litellm.proxy.management_endpoints import organization_endpoints
     from litellm.proxy.management_endpoints.organization_endpoints import (
         update_organization_v2,
@@ -871,7 +868,7 @@ async def _run_update_organization_v2(
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
     monkeypatch.setattr(organization_endpoints, "verify_org_access", AsyncMock())
 
-    auth = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-1")
+    auth = UserAPIKeyAuth(user_role=caller_role, user_id="admin-1")
     await update_organization_v2(
         organization_id="org-1",
         data=OrganizationUpdateRequestV2.model_validate(body),
@@ -1176,9 +1173,14 @@ async def test_v2_serializes_model_max_budget_on_budget_write(monkeypatch):
 
 
 async def _run_legacy_update_organization(
-    monkeypatch: pytest.MonkeyPatch, *, body: dict[str, object], existing_budget_id: str
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    body: dict[str, object],
+    existing_budget_id: str,
+    existing_metadata: Mapping[str, object] = MappingProxyType({}),
+    caller_role: LitellmUserRoles = LitellmUserRoles.PROXY_ADMIN,
 ) -> AsyncMock:
-    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.management_endpoints import organization_endpoints
     from litellm.proxy.management_endpoints.organization_endpoints import update_organization
     from litellm.proxy.utils import jsonify_object
@@ -1188,7 +1190,7 @@ async def _run_legacy_update_organization(
 
     existing_org = MagicMock()
     existing_org.budget_id = existing_budget_id
-    existing_org.metadata = {}
+    existing_org.metadata = dict(existing_metadata)
     mock_prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(return_value=existing_org)
     mock_prisma_client.db.litellm_organizationtable.update = AsyncMock(return_value=MagicMock())
     mock_prisma_client.db.litellm_budgettable.update = AsyncMock()
@@ -1198,7 +1200,7 @@ async def _run_legacy_update_organization(
 
     request = MagicMock()
     request.json = AsyncMock(return_value=body)
-    auth = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-1")
+    auth = UserAPIKeyAuth(user_role=caller_role, user_id="admin-1")
     await update_organization(request=request, user_api_key_dict=auth)
     return mock_prisma_client
 
@@ -2737,3 +2739,214 @@ async def test_find_member_if_email_never_falls_back_to_somebody_else_in_another
     with pytest.raises(HTTPException) as exc_info:
         await find_member_if_email("twin@example.com", "org-1", tables)
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "callback_vars, problem",
+    [
+        ({}, "s3_bucket_name"),
+        ({"s3_bucket_name": ""}, "s3_bucket_name"),
+        ({"s3_bucket_name": "bucket/key"}, "s3_bucket_name"),
+        ({"s3_bucket_name": "bucket", "s3_region_name": "us-east-1.example.com/"}, "s3_region_name"),
+        ({"s3_bucket_name": "bucket", "s3_path": "logs/../other"}, "s3_path"),
+        ({"s3_bucket_name": "bucket", "s3_path": "os.environ/PREFIX"}, "s3_path"),
+        ({"s3_bucket_name": "bucket", "s3_aws_role_name": "os.environ/ROLE"}, "s3_aws_role_name"),
+        ({"s3_bucket_name": "bucket", "s3_aws_session_name": "os.environ/SESSION"}, "s3_aws_session_name"),
+        ({"s3_bucket_name": "bucket", "s3_aws_secret_access_key": "never-echoed"}, "s3_aws_secret_access_key"),
+    ],
+)
+def test_org_logging_names_the_field_it_refuses_without_its_value(callback_vars: dict[str, str], problem: str) -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import _validate_org_logging_metadata
+
+    entry: Final = {"callback_name": "s3_v2", "callback_vars": callback_vars}
+    with pytest.raises(HTTPException) as refused:
+        _validate_org_logging_metadata({"logging": [entry]})
+    assert refused.value.status_code == 400
+    assert problem in str(refused.value.detail)
+    assert "never-echoed" not in str(refused.value.detail)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        {},
+        {"cost_center": "cc-1"},
+        {"logging": []},
+        {"logging": None},
+        {
+            "logging": [
+                {
+                    "callback_name": "s3_v2",
+                    "callback_type": None,
+                    "callback_vars": {
+                        "s3_bucket_name": "org.logs-1",
+                        "s3_region_name": "eu-west-1",
+                        "s3_path": "litellm/prod",
+                        "s3_aws_role_name": "arn:aws:iam::123456789012:role/org-logs",
+                        "s3_aws_session_name": None,
+                    },
+                }
+            ]
+        },
+    ],
+)
+@pytest.mark.asyncio
+async def test_org_metadata_without_a_problem_is_saved(
+    monkeypatch: pytest.MonkeyPatch, metadata: dict[str, object] | None
+) -> None:
+    prisma: Final = await _run_update_organization_v2(
+        monkeypatch, body={"metadata": metadata}, existing_budget_id="budget-1", existing_metadata={"stale": "value"}
+    )
+    write: Final = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+    assert json.loads(write["metadata"]) == (metadata or {})
+
+
+async def _save_org_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    stored: dict[str, object],
+    sent: dict[str, object] | None,
+    caller_role: LitellmUserRoles = LitellmUserRoles.PROXY_ADMIN,
+) -> AsyncMock:
+    if route == "v2":
+        return await _run_update_organization_v2(
+            monkeypatch,
+            body={"metadata": sent},
+            existing_budget_id="budget-1",
+            existing_metadata=stored,
+            caller_role=caller_role,
+        )
+    return await _run_legacy_update_organization(
+        monkeypatch,
+        body={"organization_id": "org-1", "metadata": sent},
+        existing_budget_id="budget-1",
+        existing_metadata=stored,
+        caller_role=caller_role,
+    )
+
+
+_ORG_S3_ENTRY: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "org-logs"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["legacy", "v2"])
+@pytest.mark.parametrize(
+    "logging",
+    [{"level": "debug"}, "splunk", ["splunk"], [{"callback_name": "langfuse"}], [_ORG_S3_ENTRY, _ORG_S3_ENTRY]],
+    ids=["object", "text", "list-of-text", "other-callback", "two-entries"],
+)
+async def test_an_org_that_kept_its_own_data_under_logging_can_still_save_its_metadata(
+    monkeypatch: pytest.MonkeyPatch, route: str, logging: object
+) -> None:
+    sent: Final = {"cost_center": "cc-2", "logging": logging}
+    prisma: Final = await _save_org_metadata(
+        monkeypatch, route, stored={"cost_center": "cc-1", "logging": logging}, sent=sent
+    )
+    write: Final = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+    assert json.loads(write["metadata"]) == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route, status_code", [("legacy", 400), ("v2", 422)])
+@pytest.mark.parametrize("stored", [{}, {"logging": {"level": "debug"}}, {"logging": [_ORG_S3_ENTRY]}])
+@pytest.mark.parametrize("logging", [{"level": "info"}, [_ORG_S3_ENTRY, _ORG_S3_ENTRY]], ids=["object", "two-entries"])
+async def test_a_new_org_logging_value_must_be_one_s3_entry(
+    monkeypatch: pytest.MonkeyPatch, route: str, status_code: int, stored: dict[str, object], logging: object
+) -> None:
+    from litellm.proxy import proxy_server
+
+    with pytest.raises(HTTPException) as refused:
+        await _save_org_metadata(monkeypatch, route, stored=stored, sent={"logging": logging})
+    assert refused.value.status_code == status_code
+    proxy_server.prisma_client.db.litellm_organizationtable.update.assert_not_awaited()
+
+
+_OTHER_ORG_S3_ENTRY: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "other-logs"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, stored, sent",
+    [
+        *(
+            (route, stored, sent)
+            for route in ("legacy", "v2")
+            for stored, sent in (
+                ({}, {"logging": [_ORG_S3_ENTRY]}),
+                ({"logging": {"level": "debug"}}, {"logging": [_ORG_S3_ENTRY]}),
+                ({"logging": [_ORG_S3_ENTRY]}, {"logging": [_OTHER_ORG_S3_ENTRY]}),
+                ({"logging": [_ORG_S3_ENTRY]}, {"logging": [{**_ORG_S3_ENTRY, "callback_type": "failure"}]}),
+                ({"logging": [_ORG_S3_ENTRY]}, {"logging": []}),
+            )
+        ),
+        ("v2", {"logging": [_ORG_S3_ENTRY]}, {"cost_center": "cc-2"}),
+        ("v2", {"logging": [_ORG_S3_ENTRY]}, None),
+    ],
+)
+async def test_only_a_proxy_admin_changes_an_orgs_s3_destination(
+    monkeypatch: pytest.MonkeyPatch, route: str, stored: dict[str, object], sent: dict[str, object] | None
+) -> None:
+    from litellm.proxy import proxy_server
+
+    with pytest.raises(HTTPException) as refused:
+        await _save_org_metadata(monkeypatch, route, stored, sent, caller_role=LitellmUserRoles.INTERNAL_USER)
+    assert refused.value.status_code == 403
+    assert "Only a proxy admin" in str(refused.value.detail)
+    proxy_server.prisma_client.db.litellm_organizationtable.update.assert_not_awaited()
+
+    prisma: Final = await _save_org_metadata(monkeypatch, route, stored, sent)
+    write: Final = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+    assert json.loads(write["metadata"]) == (sent or {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, stored, sent, saved",
+    [
+        *(
+            (route, {"cost_center": "cc-1", "logging": logging}, sent, sent)
+            for route in ("legacy", "v2")
+            for logging in ([_ORG_S3_ENTRY], {"level": "debug"})
+            for sent in ({"cost_center": "cc-2", "logging": logging},)
+        ),
+        (
+            "legacy",
+            {"cost_center": "cc-1", "logging": [_ORG_S3_ENTRY]},
+            {"cost_center": "cc-2"},
+            {"cost_center": "cc-2", "logging": [_ORG_S3_ENTRY]},
+        ),
+        (
+            "v2",
+            {"cost_center": "cc-1", "logging": {"level": "debug"}},
+            {"cost_center": "cc-2"},
+            {"cost_center": "cc-2"},
+        ),
+    ],
+)
+async def test_an_org_admin_still_saves_metadata_that_leaves_the_s3_destination_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    stored: dict[str, object],
+    sent: dict[str, object],
+    saved: dict[str, object],
+) -> None:
+    prisma: Final = await _save_org_metadata(
+        monkeypatch, route, stored, sent, caller_role=LitellmUserRoles.INTERNAL_USER
+    )
+    write: Final = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+    assert json.loads(write["metadata"]) == saved
+
+
+@pytest.mark.asyncio
+async def test_an_org_admin_renames_an_org_that_has_an_s3_destination(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma: Final = await _run_update_organization_v2(
+        monkeypatch,
+        body={"organization_alias": "renamed"},
+        existing_budget_id="budget-1",
+        existing_metadata={"logging": [_ORG_S3_ENTRY]},
+        caller_role=LitellmUserRoles.INTERNAL_USER,
+    )
+    write: Final = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+    assert write["organization_alias"] == "renamed"
+    assert "metadata" not in write

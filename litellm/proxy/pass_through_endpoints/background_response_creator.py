@@ -57,14 +57,20 @@ def _disabled_callbacks(
     return tuple(requested or ())
 
 
+def _is_org_s3_logger(callback: object) -> bool:
+    from litellm.integrations.s3_v2 import S3Logger  # noqa: PLC0415  # only a request with callbacks needs it
+
+    return isinstance(callback, S3Logger) and bool(callback.org_destination)
+
+
 def _has_key_or_team_logging(logging_obj: LiteLLMLoggingObj) -> bool:
-    dynamic_callbacks: Final = (
-        logging_obj.dynamic_success_callbacks,
-        logging_obj.dynamic_async_success_callbacks,
-        logging_obj.dynamic_failure_callbacks,
-        logging_obj.dynamic_async_failure_callbacks,
+    dynamic_callbacks: Final = chain(
+        logging_obj.dynamic_success_callbacks or (),
+        logging_obj.dynamic_async_success_callbacks or (),
+        logging_obj.dynamic_failure_callbacks or (),
+        logging_obj.dynamic_async_failure_callbacks or (),
     )
-    return any(dynamic_callbacks) or any(
+    return any(not _is_org_s3_logger(callback) for callback in dynamic_callbacks) or any(
         value is not None
         for name, value in logging_obj.standard_callback_dynamic_params.items()
         if name != "litellm_disabled_callbacks"

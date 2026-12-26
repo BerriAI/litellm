@@ -50,7 +50,9 @@ from litellm.constants import (
     STALE_OBJECT_CLEANUP_BATCH_SIZE,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.litellm_core_utils.initialize_dynamic_callback_params import inherit_message_logging_privacy
 from litellm.proxy.hooks.responses_id_security import decrypted_response_id
+from litellm.proxy.request_auth_context import logging_for, organization_log_destination
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -192,6 +194,11 @@ def _creator_or_proxy_logging_obj(billed: BilledBackgroundResponse) -> "LiteLLML
 
 
 async def log_billed_background_response(billed: BilledBackgroundResponse) -> BilledCharge:
+    with logging_for(await organization_log_destination(billed.metadata.get("user_api_key_org_id"))):
+        return _log_billed_background_response(billed)
+
+
+def _log_billed_background_response(billed: BilledBackgroundResponse) -> BilledCharge:
     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
     logging_obj: Final = _creator_or_proxy_logging_obj(billed)
@@ -323,6 +330,12 @@ class CheckResponsesCost:
             },
             via_router=target.deployment is not None,
         )
+
+    async def _fetch_job(self, job: ManagedObjectRow, target: _PollTarget) -> ResponsesAPIResponse:
+        """The organization's bucket gets the answer from the billed event, which follows the creator's redaction."""
+        owner: Final = await organization_log_destination(job.org_id)
+        with logging_for(owner), inherit_message_logging_privacy(owner is not None):
+            return await self._fetch_unbilled(target)
 
     async def _expire_stale_rows(self, cutoff: datetime, batch_size: int) -> int:
         """Execute the bounded UPDATE that marks stale rows as 'stale_expired'.
@@ -525,7 +538,7 @@ class CheckResponsesCost:
         if job.status not in PENDING_RESPONSE_STATUSES:
             return None
         target: Final = self._poll_target(job)
-        response: Final = await self._fetch_unbilled(target)
+        response: Final = await self._fetch_job(job, target)
         if response.status not in TERMINAL_RESPONSE_STATUSES:
             return None
         return await self._bill_once(job, target, response)
@@ -576,7 +589,7 @@ class CheckResponsesCost:
                 "response_id", target.response_id
             )
             try:
-                response = await self._fetch_unbilled(target)
+                response = await self._fetch_job(job, target)
 
                 verbose_proxy_logger.debug(f"Response {unified_object_id} status: {response.status}")
                 if response.status in TERMINAL_RESPONSE_STATUSES:

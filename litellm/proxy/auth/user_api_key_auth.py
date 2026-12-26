@@ -2938,6 +2938,12 @@ def is_no_auth_dev_mode(master_key: str | None, general_settings: Mapping[str, o
     )
 
 
+def custom_auth_skips_common_checks() -> bool:
+    from litellm.proxy.proxy_server import general_settings, user_custom_auth
+
+    return user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False)
+
+
 async def _load_team_member_default_model_budget(
     user_api_key_auth_obj: UserAPIKeyAuth,
     team_object: LiteLLM_TeamTable | None,
@@ -3103,11 +3109,7 @@ async def run_centralized_common_checks(
     if not sub_call:
         enforce_request_key_ip_allowlist(user_api_key_auth_obj.allowed_ips, request)
 
-    if (
-        not force_virtual_key_checks
-        and user_custom_auth is not None
-        and not general_settings.get("custom_auth_run_common_checks", False)
-    ):
+    if not force_virtual_key_checks and custom_auth_skips_common_checks():
         return
 
     parent_otel_span: Final = user_api_key_auth_obj.parent_otel_span

@@ -83,6 +83,8 @@ from litellm.proxy.litellm_pre_call_utils import (
     get_metadata_variable_name,
     move_guardrails_to_metadata,
     normalized_metadata_slot,
+    org_s3_entry_for_nested_call,
+    refused_request_logging_fields,
     resolve_tenant_otel_destinations,
     strip_caller_system_tags,
 )
@@ -15593,3 +15595,123 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+_ORG_S3_VARS: Final = {"s3_bucket_name": "org-bucket", "s3_region_name": "eu-west-1"}
+_ORG_S3_ENTRY: Final = {"callback_name": "s3_v2", "callback_vars": _ORG_S3_VARS}
+
+
+@pytest.mark.parametrize(
+    "callback_type, success, failure",
+    [
+        ("success", ["langfuse", "s3_v2"], []),
+        ("failure", ["langfuse"], ["s3_v2"]),
+        ("success_and_failure", ["langfuse", "s3_v2"], ["s3_v2"]),
+        (None, ["langfuse", "s3_v2"], ["s3_v2"]),
+    ],
+)
+def test_an_org_s3_entry_is_added_to_what_a_team_logs_to(
+    callback_type: str | None, success: list[str], failure: list[str]
+) -> None:
+    team_entry: Final = {
+        "callback_name": "langfuse",
+        "callback_type": "success",
+        "callback_vars": {"langfuse_host": "https://langfuse.example.com"},
+    }
+    resolved: Final = get_dynamic_logging_metadata(
+        UserAPIKeyAuth(
+            team_metadata={"logging": [team_entry]},
+            organization_metadata={"logging": [{**_ORG_S3_ENTRY, "callback_type": callback_type}]},
+        ),
+        MagicMock(),
+    )
+    assert resolved is not None
+    assert (resolved.success_callback, resolved.failure_callback) == (success, failure)
+    assert resolved.callback_vars == {"langfuse_host": "https://langfuse.example.com", **_ORG_S3_VARS}
+
+
+@pytest.mark.parametrize("org_entry", [None, _ORG_S3_ENTRY], ids=["no-org-entry", "org-entry"])
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"callback_settings": {"success_callback": ["s3_v2"], "callback_vars": {"s3_bucket_name": "team-bucket"}}},
+        {"callback_settings": {"success_callback": ["s3_v2"], "callback_vars": {"s3_path": "os.environ/HOME"}}},
+        {"logging": [{"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "team-bucket"}}]},
+    ],
+    ids=["callback_settings", "callback_settings_reference", "logging"],
+)
+@pytest.mark.parametrize("owner", ["metadata", "team_metadata"])
+def test_s3_destination_fields_are_only_read_from_an_org_entry(
+    owner: str, stored: Mapping[str, object], org_entry: Mapping[str, object] | None
+) -> None:
+    auth: Final = UserAPIKeyAuth.model_validate(
+        {
+            "team_id": "team-1",
+            owner: stored,
+            "organization_metadata": {"logging": [org_entry] if org_entry else []},
+        }
+    )
+    resolved: Final = get_dynamic_logging_metadata(auth, MagicMock(load_team_config=lambda team_id: {}))
+    assert ((resolved and resolved.callback_vars) or {}) == (_ORG_S3_VARS if org_entry else {})
+
+
+@pytest.mark.parametrize(
+    "logging_value",
+    [
+        [{"callback_name": "s3_v2", "callback_vars": {}}],
+        [{**_ORG_S3_ENTRY, "callback_vars": {**_ORG_S3_VARS, "s3_path": "os.environ/HOME"}}],
+        [{**_ORG_S3_ENTRY, "callback_vars": {**_ORG_S3_VARS, "s3_endpoint_url": "http://example.com"}}],
+        [{**_ORG_S3_ENTRY, "callback_name": "langfuse"}],
+        [_ORG_S3_ENTRY, _ORG_S3_ENTRY],
+        {"level": "debug"},
+        "not json",
+    ],
+)
+def test_an_unusable_org_logging_value_is_reported_and_leaves_a_request_as_it_was(
+    logging_value: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    auth: Final = UserAPIKeyAuth(org_id="org-1", organization_metadata={"logging": logging_value})
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        assert get_dynamic_logging_metadata(auth, MagicMock()) is None
+        assert org_s3_entry_for_nested_call(auth, {"metadata": {"user_api_key_auth": auth}}) is None
+    assert ["org-1" in message for message in caplog.messages] == [True]
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"cost_center": "cc-1"}, {"logging": None}, {"logging": []}])
+def test_an_org_without_logging_says_nothing(
+    metadata: dict[str, object] | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        assert get_dynamic_logging_metadata(UserAPIKeyAuth(organization_metadata=metadata), MagicMock()) is None
+    assert caplog.messages == []
+
+
+@pytest.mark.asyncio
+async def test_a_request_carries_its_orgs_s3_destination_only_in_the_proxys_own_field() -> None:
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "gpt-5.5",
+            "messages": [{"role": "user", "content": "hello"}],
+            "s3_bucket_name": "caller-bucket",
+            TRUSTED_CALLBACK_VARS_FIELD: {"s3_bucket_name": "caller-bucket"},
+        },
+        request=_make_chat_request_mock(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", organization_metadata={"logging": [_ORG_S3_ENTRY]}),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    assert updated[TRUSTED_CALLBACK_VARS_FIELD] == _ORG_S3_VARS
+    assert "s3_region_name" not in updated
+
+
+def test_a_refused_request_keeps_its_orgs_s3_destination_when_the_team_settings_fail_to_load() -> None:
+    def unavailable(team_id: str) -> object:
+        raise RuntimeError("secret manager unavailable")
+
+    fields: Final = refused_request_logging_fields(
+        UserAPIKeyAuth(team_id="team-1", organization_metadata={"logging": [_ORG_S3_ENTRY]}),
+        MagicMock(load_team_config=unavailable),
+    )
+    assert fields["failure_callback"] == ["s3_v2"]
+    assert fields[TRUSTED_CALLBACK_VARS_FIELD] == {"turn_off_message_logging": "True", **_ORG_S3_VARS}

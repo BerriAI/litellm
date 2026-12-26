@@ -3402,7 +3402,7 @@ async def _resolve_request_response_payload(
 
     try:
         payload: Final = await cold_storage_handler.get_proxy_server_request_from_cold_storage_with_object_key(
-            object_key=object_key
+            object_key=object_key, organization_id=row.get("organization_id")
         )
     except Exception:
         verbose_proxy_logger.warning(
@@ -5240,7 +5240,7 @@ def _spend_log_payload_query(
     scope_sql: Final = f" AND {scope_clause}" if scope_clause else ""
     return (
         f"""
-            SELECT request_id, messages, response, proxy_server_request, metadata, "user", team_id
+            SELECT request_id, messages, response, proxy_server_request, metadata, "user", team_id, organization_id
             FROM "LiteLLM_SpendLogs"
             WHERE {id_filter}{scope_sql}
             LIMIT 1

@@ -134,7 +134,14 @@ from litellm.proxy.auth.auth_utils import (
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, is_system_tag
-from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars, object_sequence
+from litellm.proxy.common_utils.callback_config_validation import (
+    InvalidLoggingMetadata,
+    has_invalid_logging_callback_vars,
+    object_sequence,
+    org_s3_logging_entry,
+    string_keyed,
+    usable_org_s3_entry,
+)
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
     get_metadata_variable_name_from_kwargs,
@@ -517,6 +524,7 @@ from litellm.proxy.pricing_currency import (
 )
 from litellm.router import Router
 from litellm.secret_managers.main import get_secret_bool, str_to_bool
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS, OrgS3LoggingEntry
 from litellm.types.litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
     PROMPT_MANAGEMENT_APPLIED_FIELD,
@@ -1933,10 +1941,76 @@ def resolve_dynamic_logging_metadata(
     return callback_settings_obj
 
 
+def _org_s3_entry_or_warn(user_api_key_dict: UserAPIKeyAuth) -> OrgS3LoggingEntry | None:
+    entry: Final = org_s3_logging_entry((user_api_key_dict.organization_metadata or {}).get("logging"))
+    if not isinstance(entry, InvalidLoggingMetadata):
+        return entry
+    verbose_proxy_logger.warning(
+        "Ignoring metadata.logging of organization %s: %s",
+        _sanitize_for_log(str(user_api_key_dict.org_id)),
+        _sanitize_for_log(entry.message),
+    )
+    return None
+
+
+def org_s3_entry_for_nested_call(
+    request_auth: UserAPIKeyAuth, call_kwargs: Mapping[str, object] | None
+) -> OrgS3LoggingEntry | None:
+    """The S3 entry of the organization being served, or None for a call recorded under another organization.
+
+    An entry that can't be used was already warned about when the request itself was set up.
+    """
+    recorded: Final = tuple(
+        string_keyed((call_kwargs or {}).get(field)).get("user_api_key_auth")
+        for field in ("metadata", "litellm_metadata")
+    )
+    if any(isinstance(auth, UserAPIKeyAuth) and auth.org_id != request_auth.org_id for auth in recorded):
+        return None
+    return usable_org_s3_entry(request_auth.organization_metadata)
+
+
+def with_org_s3_logging(
+    settings: TeamCallbackMetadata | None, user_api_key_dict: UserAPIKeyAuth
+) -> TeamCallbackMetadata | None:
+    """An organization's S3 entry applies whatever its keys and teams log to, and none of them can redirect it."""
+    entry: Final = _org_s3_entry_or_warn(user_api_key_dict)
+    if entry is None:
+        return settings
+    current: Final = settings or TeamCallbackMetadata()
+    success: Final = () if entry.callback_type == "failure" else (entry.callback_name,)
+    failure: Final = () if entry.callback_type == "success" else (entry.callback_name,)
+    return current.model_copy(
+        update={
+            "success_callback": list(dict.fromkeys((*(current.success_callback or ()), *success))),
+            "failure_callback": list(dict.fromkeys((*(current.failure_callback or ()), *failure))),
+            "callback_vars": {**(current.callback_vars or {}), **entry.callback_vars.params()},
+        }
+    )
+
+
 def get_dynamic_logging_metadata(
     user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig
 ) -> TeamCallbackMetadata | None:
-    return _kept_team_callback_settings(resolve_dynamic_logging_metadata(user_api_key_dict, proxy_config))
+    return with_org_s3_logging(
+        _kept_team_callback_settings(resolve_dynamic_logging_metadata(user_api_key_dict, proxy_config)),
+        user_api_key_dict,
+    )
+
+
+def stamped_callback_vars(
+    callback_vars: dict[str, str],  # mutable-ok: TeamCallbackMetadata.callback_vars, handed on unchanged
+) -> Mapping[str, str | dict[str, str]]:  # mutable-ok: Logging.__init__ reads the vars as a dict
+    """The request fields that carry ``callback_vars`` to the loggers.
+
+    An S3 destination travels only in the proxy-owned field, because Bedrock files and batches read
+    ``s3_bucket_name`` and ``s3_region_name`` from the request as the bucket of the provider call.
+    """
+    return MappingProxyType(
+        {
+            **{name: value for name, value in callback_vars.items() if name not in S3_DESTINATION_CALLBACK_VARS},
+            TRUSTED_CALLBACK_VARS_FIELD: callback_vars,
+        }
+    )
 
 
 def _callback_settings_fields(callback_settings_obj: TeamCallbackMetadata) -> Mapping[str, object]:
@@ -1944,7 +2018,7 @@ def _callback_settings_fields(callback_settings_obj: TeamCallbackMetadata) -> Ma
     return {
         "success_callback": callback_settings_obj.success_callback,
         "failure_callback": callback_settings_obj.failure_callback,
-        **({**callback_vars, TRUSTED_CALLBACK_VARS_FIELD: callback_vars} if callback_vars is not None else {}),
+        **(stamped_callback_vars(callback_vars) if callback_vars is not None else {}),
     }
 
 
@@ -1959,9 +2033,10 @@ def refused_request_logging_fields(
             _sanitize_for_log(str(user_api_key_dict.team_id)),
             type(e).__name__,
         )
+        redacted: Final = TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"})
         return MappingProxyType(
             {
-                **_callback_settings_fields(TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"})),
+                **_callback_settings_fields(with_org_s3_logging(redacted, user_api_key_dict) or redacted),
                 **_key_disabled_callbacks_fields(user_api_key_dict),
             }
         )
