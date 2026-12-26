@@ -982,6 +982,11 @@ class LiteLLMRoutes(enum.Enum):
         "/management/v1/customer_teams/daily/activity",
         "/management/v1/customer_members/daily/activity",
         *own_spend_log_routes,
+        # Every handler takes only a key a proxy admin marked, for its own agent's sessions, or a proxy admin
+        "/v1/agent_sessions",
+        "/v1/agent_sessions/{session_id}",
+        "/v1/agent_sessions/{session_id}/renew",
+        "/v1/agent_sessions/{session_id}/logs",
         # Every handler scopes artifacts to the caller: listing and opening return only what they may view, and
         # sharing or deleting needs the owner or a proxy admin.
         "/artifact/list",
@@ -3512,6 +3517,13 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "where a team-scoped key is governed only by the team and team-member "
             "budgets and the key owner's personal max_budget does not apply "
             "(see GitHub issue #12905)."
+        ),
+    )
+    enable_agent_sessions: bool = Field(
+        default=False,
+        description=(
+            "Let an agent key that a proxy admin marked start short-lived agent sessions at /v1/agent_sessions. "
+            "When false, no session starts and every session token is refused."
         ),
     )
     enable_change_requests: bool = Field(

@@ -295,6 +295,27 @@ model LiteLLM_AgentsTable {
   updated_by String
 }
 
+// One run of an agent, acting for a team and optionally a person. The session's credential is the
+// LiteLLM_VerificationToken row whose token is key_hash; this row outlives it for the audit trail.
+model LiteLLM_AgentSession {
+  id                    String    @id
+  key_hash              String    @unique
+  agent_id              String
+  team_id               String
+  user_id               String?
+  requested_models      String[]  @default([])
+  requested_mcp_servers String[]  @default([])
+  metadata              Json      @default("{}")
+  created_at            DateTime  @default(now())
+  expires_at            DateTime
+  max_expires_at        DateTime
+  ended_at              DateTime?
+  end_reason            String?
+
+  // SELECT ... WHERE agent_id = $1 AND ended_at IS NULL AND expires_at < $2
+  @@index([agent_id, ended_at, expires_at])
+}
+
 model LiteLLM_AgentRevision {
   id              String    @id @default(uuid())
   resource_type   String    @default("agent")

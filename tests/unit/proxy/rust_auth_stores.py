@@ -8,7 +8,7 @@ another field of ``RustAuthStores``.
 
 import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Final, Literal
 
@@ -27,6 +27,7 @@ from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import (
     RustAccessGroupRepository,
     RustAgentIdentityRepository,
+    RustAgentSessionRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
     RustDatabaseFailure,
@@ -762,8 +763,102 @@ class FakeKeyOwnersStore:
         )
 
 
+@dataclass(frozen=True)
+class StoredSession:
+    id: str
+    key_hash: str
+    agent_id: str
+    team_id: str
+    user_id: str | None
+    created_at: datetime
+    expires_at: datetime
+    max_expires_at: datetime
+    ended_at: datetime | None = None
+    end_reason: str | None = None
+
+
+@dataclass
+class FakeAgentSessionStore:
+    """Session rows on a clock the test moves. ``standing`` is what the database says about the session's agent,
+    team, and person, ``people`` answers who an identity names, and ``failure`` makes every read of them raise."""
+
+    now: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    rows: dict[str, StoredSession] = field(default_factory=dict)
+    standing: Mapping[str, object] = field(
+        default_factory=lambda: {
+            "agent_usable": True,
+            "agent_models": ["claude-opus-5-6"],
+            "team_usable": True,
+            "person_usable": True,
+            "person_in_team": True,
+        }
+    )
+    people: Mapping[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
+    logs: Sequence[Mapping[str, object]] = ()
+    keys_deleted: frozenset[str] = frozenset()
+    failure: Exception | None = None
+
+    def _live(self, row: StoredSession | None) -> bool:
+        return row is not None and row.ended_at is None and row.expires_at > self.now
+
+    async def insert(
+        self,
+        session_id: str,
+        key_hash: str,
+        *,
+        agent_id: str,
+        team_id: str,
+        user_id: str | None,
+        models: Sequence[str],
+        mcp_servers: Sequence[str],
+        metadata: str,
+        lifetime: timedelta,
+        max_lifetime: timedelta,
+    ) -> str:
+        row: Final = StoredSession(
+            session_id, key_hash, agent_id, team_id, user_id, self.now, self.now + lifetime, self.now + max_lifetime
+        )
+        self.rows[session_id] = row
+        return to_json({"expires_at": row.expires_at, "max_expires_at": row.max_expires_at}).decode()
+
+    async def find(self, session_id: str) -> str | None:
+        row: Final = self.rows.get(session_id)
+        return None if row is None else to_json({**asdict(row), "live": self._live(row)}).decode()
+
+    async def renew(self, session_id: str, lifetime: timedelta) -> str | None:
+        row: Final = self.rows.get(session_id)
+        if row is None or not self._live(row) or row.key_hash in self.keys_deleted:
+            return None
+        renewed: Final = replace(row, expires_at=min(self.now + lifetime, row.max_expires_at))
+        self.rows[session_id] = renewed
+        return to_json({"expires_at": renewed.expires_at, "max_expires_at": renewed.max_expires_at}).decode()
+
+    async def end(self, session_id: str, reason: str) -> None:
+        row: Final = self.rows.get(session_id)
+        if row is not None and row.ended_at is None:
+            self.rows[session_id] = replace(row, ended_at=self.now, end_reason=reason)
+
+    async def end_expired(self, agent_id: str, limit: int) -> None:
+        for row in tuple(self.rows.values()):
+            if row.agent_id == agent_id and row.ended_at is None and row.expires_at <= self.now:
+                await self.end(row.id, "expired")
+
+    async def find_standing(self, agent_id: str, team_id: str, user_id: str | None, session_id: str | None) -> str:
+        if self.failure is not None:
+            raise self.failure
+        live: Final = self._live(self.rows.get(session_id or ""))
+        return json.dumps({**self.standing, "session_live": live})
+
+    async def find_up_to_two_people(self, kind: str, value: str) -> list[str]:
+        return list(self.people.get((kind, value), ()))
+
+    async def find_logs(self, key_hash: str, limit: int) -> list[str]:
+        return [json.dumps(log) for log in self.logs][:limit]
+
+
 @dataclass
 class RustAuthStores:
+    agent_session: FakeAgentSessionStore = field(default_factory=FakeAgentSessionStore)
     key: FakeKeyStore = field(default_factory=FakeKeyStore)
     key_owners: FakeKeyOwnersStore = field(default_factory=FakeKeyOwnersStore)
     jwt_key_mapping: FakeJwtKeyMappingStore = field(default_factory=FakeJwtKeyMappingStore)
@@ -788,6 +883,7 @@ class RustAuthStores:
             RustKeyOwnersRepository: self.key_owners,
             RustJwtKeyMappingRepository: self.jwt_key_mapping,
             RustAgentIdentityRepository: self.agent_identity,
+            RustAgentSessionRepository: self.agent_session,
             RustAuditLogRepository: self.audit_log,
             RustModelAccessGroupRepository: self.model_access_group,
             RustBudgetRepository: self.budget,

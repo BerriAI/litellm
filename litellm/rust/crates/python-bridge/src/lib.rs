@@ -84,12 +84,12 @@ mod _rust {
     use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
     #[pymodule_export]
     use crate::db_repository::{
-        RustAccessGroupRepository, RustAgentIdentityRepository, RustAuditLogRepository,
-        RustBudgetRepository, RustEndUserRepository, RustJwtKeyMappingRepository,
-        RustKeyOwnersRepository, RustKeyRepository, RustModelAccessGroupRepository,
-        RustObjectPermissionRepository, RustOrganizationRepository, RustProjectRepository,
-        RustSpendLogRepository, RustTagRepository, RustTeamMembershipRepository,
-        RustTeamRepository, RustUserRepository,
+        RustAccessGroupRepository, RustAgentIdentityRepository, RustAgentSessionRepository,
+        RustAuditLogRepository, RustBudgetRepository, RustEndUserRepository,
+        RustJwtKeyMappingRepository, RustKeyOwnersRepository, RustKeyRepository,
+        RustModelAccessGroupRepository, RustObjectPermissionRepository, RustOrganizationRepository,
+        RustProjectRepository, RustSpendLogRepository, RustTagRepository,
+        RustTeamMembershipRepository, RustTeamRepository, RustUserRepository,
     };
     #[cfg(feature = "panic-test")]
     #[pymodule_export]
@@ -303,6 +303,7 @@ mod tests {
                 "RustTeamRepository",
                 "RustAccessGroupRepository",
                 "RustAgentIdentityRepository",
+                "RustAgentSessionRepository",
                 "RustAuditLogRepository",
                 "RustObjectPermissionRepository",
                 "RustProjectRepository",
