@@ -205,7 +205,7 @@ def check_tokenizer_dependencies() -> str:
     try:
         tokenizer.from_str(claude_json_str)
     except ImportError as error:
-        _require('pip install "tokenizers<1.0"' in str(error), f"missing tokenizer guidance: {error}")
+        _require("pip install tokenizers" in str(error), f"missing tokenizer guidance: {error}")
     else:
         raise AssertionError("Python tokenizer loaded without tokenizers")
     return "native tokenizer works; Python tokenizer reports its missing dependency"

@@ -84,7 +84,7 @@ def _python_tokenizer() -> type[PythonHuggingFaceTokenizer]:
     except ModuleNotFoundError as error:
         if error.name != "tokenizers":
             raise
-        raise ImportError("Python tokenization requires tokenizers. Run 'pip install \"tokenizers<1.0\"'.") from error
+        raise ImportError("Python tokenization requires tokenizers. Run 'pip install tokenizers'.") from error
     return Tokenizer
 
 

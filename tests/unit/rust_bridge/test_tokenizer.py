@@ -52,7 +52,7 @@ def test_native_custom_tokenizer_matches_python() -> None:
 
 def test_python_tokenizer_missing_dependency_is_actionable() -> None:
     with patch.dict("sys.modules", {"tokenizers": None}):
-        with pytest.raises(ImportError, match=r'pip install "tokenizers<1\.0"') as error:
+        with pytest.raises(ImportError, match="pip install tokenizers") as error:
             tokenizer._python_tokenizer()
     assert isinstance(error.value.__cause__, ModuleNotFoundError)
     assert error.value.__cause__.name == "tokenizers"
