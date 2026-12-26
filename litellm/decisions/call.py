@@ -1151,6 +1151,7 @@ def prepare_call(
             kwargs=dict(priced_kwargs),
             model=canonical_model,
             litellm_params={
+                **dict.fromkeys(kwargs.keys() - priced_kwargs.keys()),
                 "litellm_call_id": kwargs.get("litellm_call_id"),
                 "api_base": provider_config.get_complete_url(resolved_api_base, canonical_model),
                 "input_cost_per_query": (

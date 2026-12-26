@@ -886,6 +886,30 @@ async def test_drop_params_drops_a_per_call_price_that_is_not_a_number(respx_moc
 
 
 @pytest.mark.asyncio
+async def test_a_litellm_proxy_call_whose_malformed_price_drop_params_dropped_bills_the_proxy_cost(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_UNCACHED_PREDICATE_RESPONSE, headers={"x-litellm-response-cost": "0.00042"}
+    )
+    recorder: Final = _RecordingLogger()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    response: Final = await litellm.adecisions(
+        model="litellm_proxy/openai/gpt-6-luna",
+        **_PROXY_COST_REQUEST,
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        input_cost_per_token="abc",
+        drop_params=True,
+    )
+    await _drain_logging_worker()
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.00042)
+    assert recorder.standard_logging_object is not None
+    assert recorder.standard_logging_object["response_cost"] == pytest.approx(0.00042)
+
+@pytest.mark.asyncio
 async def test_a_decisions_call_whose_metadata_has_a_key_that_is_not_text_is_answered(
     respx_mock: respx.MockRouter,
 ) -> None:
