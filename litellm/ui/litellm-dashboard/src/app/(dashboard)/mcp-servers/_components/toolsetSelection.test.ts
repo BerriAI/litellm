@@ -5,6 +5,7 @@ import {
   isToolSelected,
   matchesServerName,
   pickableServers,
+  pickableTools,
   selectTools,
   selectionState,
   toggleTool,
@@ -99,5 +100,33 @@ describe("pickableServers", () => {
 
   it("offers a caller with no limit every server", () => {
     expect(pickableServers(servers, null)).toEqual(servers);
+  });
+
+  it("keeps a server a role may not add while the toolset has a saved tool of it", () => {
+    const saved = [{ server_id: "artifacts", tool_name: "read" }];
+    expect(pickableServers(servers, new Set(["remote"]), saved)).toEqual(servers);
+  });
+});
+
+describe("pickableTools", () => {
+  const tools = [
+    { name: "read", description: "" },
+    { name: "delete", description: "" },
+  ];
+  const saved = [
+    { server_id: "artifacts", tool_name: "read" },
+    { server_id: "remote", tool_name: "delete" },
+  ];
+
+  it("offers every tool of a server the role may add", () => {
+    expect(pickableTools("remote", tools, new Set(["remote"]), saved)).toEqual(tools);
+  });
+
+  it("offers only the saved tools of a server the role may not add", () => {
+    expect(pickableTools("artifacts", tools, new Set(["remote"]), saved)).toEqual([tools[0]]);
+  });
+
+  it("offers a caller with no limit every tool", () => {
+    expect(pickableTools("artifacts", tools, null, saved)).toEqual(tools);
   });
 });
