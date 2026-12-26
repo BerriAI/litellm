@@ -192,3 +192,25 @@ class PrismaBatch(Protocol):
     def execute_raw(self, query: str, *args: object) -> None: ...
 
     async def commit(self) -> None: ...
+
+
+class PrismaEngine(Protocol):
+    async def start_transaction(self, *, content: str) -> str: ...
+
+    async def commit_transaction(self, tx_id: str) -> None: ...
+
+    async def rollback_transaction(self, tx_id: str) -> None: ...
+
+
+class EngineTransaction(Protocol):
+    _tx_id: str | None
+
+    @property
+    def _engine(self) -> PrismaEngine: ...
+
+
+TransactionT_co = TypeVar("TransactionT_co", bound=EngineTransaction, covariant=True)
+
+
+class EngineConnection(Protocol[TransactionT_co]):
+    def _copy(self) -> TransactionT_co: ...
