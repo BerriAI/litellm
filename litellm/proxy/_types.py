@@ -3474,6 +3474,16 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "unrecognized response id is rejected with 403"
         ),
     )
+    allow_unmanaged_passthrough_ids: bool | None = Field(
+        None,
+        description=(
+            "If False, raw provider file and batch ids with no managed ownership row are "
+            "rejected with 404 on pass-through routes instead of being forwarded. Ids with "
+            "an ownership row keep their existing access checks. Default is True, which "
+            "preserves forwarding unmanaged raw ids. This only takes effect when "
+            "passthrough_managed_object_ids is true and a managed_files hook is registered."
+        ),
+    )
     disable_env_credential_login: bool | None = Field(
         None,
         description=(

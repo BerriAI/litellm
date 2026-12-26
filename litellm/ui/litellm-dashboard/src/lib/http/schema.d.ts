@@ -34593,6 +34593,11 @@ export interface components {
              */
             allow_cli_sso_verification_uri_complete?: boolean | null;
             /**
+             * Allow Unmanaged Passthrough Ids
+             * @description If False, raw provider file and batch ids with no managed ownership row are rejected with 404 on pass-through routes instead of being forwarded. Ids with an ownership row keep their existing access checks. Default is True, which preserves forwarding unmanaged raw ids. This only takes effect when passthrough_managed_object_ids is true and a managed_files hook is registered.
+             */
+            allow_unmanaged_passthrough_ids?: boolean | null;
+            /**
              * Allow Unmanaged Response Ids
              * @description If True, lets keys address Responses API ids that this proxy did not issue (raw provider ids, or ids issued before response-id encryption was configured). Such an id carries no owner, so no ownership check can run on it; ids this proxy did issue keep full ownership enforcement. Off by default, in which case an unrecognized response id is rejected with 403
              */

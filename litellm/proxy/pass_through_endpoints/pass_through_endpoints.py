@@ -2200,6 +2200,8 @@ async def pass_through_request(
         )
 
         _managed_id_provider: Final = resolve_passthrough_managed_id_provider(custom_llm_provider)
+        _allow_unmanaged_passthrough_ids: Final = proxy_general_settings.get("allow_unmanaged_passthrough_ids", True)
+        _reject_unmanaged_passthrough_ids: Final = _allow_unmanaged_passthrough_ids is False
 
         if proxy_general_settings.get("passthrough_managed_object_ids", False) and _managed_id_provider is not None:
             verbose_proxy_logger.debug(
@@ -2227,6 +2229,7 @@ async def pass_through_request(
                     user_api_key_dict,
                     _passthrough_prisma,
                     _passthrough_managed_hook,
+                    allow_unmanaged_passthrough_ids=_allow_unmanaged_passthrough_ids,
                 )
                 if _new_path != url.path:
                     url = url.copy_with(path=_new_path)
@@ -2236,6 +2239,7 @@ async def pass_through_request(
                     user_api_key_dict,
                     _passthrough_prisma,
                     _passthrough_managed_hook,
+                    allow_unmanaged_passthrough_ids=_allow_unmanaged_passthrough_ids,
                 )
                 _parsed_body = await rewrite_body_ids(
                     _parsed_body,
@@ -2243,6 +2247,7 @@ async def pass_through_request(
                     user_api_key_dict,
                     _passthrough_prisma,
                     _passthrough_managed_hook,
+                    allow_unmanaged_passthrough_ids=_allow_unmanaged_passthrough_ids,
                 )
                 verbose_proxy_logger.debug(
                     "pass_through_endpoint: managed-id input rewrite results path_changed=%s query_changed=%s body_changed=%s route=%s method=%s",
@@ -2252,12 +2257,26 @@ async def pass_through_request(
                     request.url.path,
                     request.method,
                 )
+            elif _reject_unmanaged_passthrough_ids:
+                verbose_proxy_logger.warning(
+                    "pass_through_endpoint: allow_unmanaged_passthrough_ids is false but the "
+                    "managed_files hook is not available; raw-id rejection is inactive route=%s method=%s",
+                    request.url.path,
+                    request.method,
+                )
             else:
                 verbose_proxy_logger.debug(
                     "pass_through_endpoint: managed-id input rewrite skipped (managed_files hook not available) route=%s method=%s",
                     request.url.path,
                     request.method,
                 )
+        elif _reject_unmanaged_passthrough_ids and _managed_id_provider is not None:
+            verbose_proxy_logger.warning(
+                "pass_through_endpoint: allow_unmanaged_passthrough_ids is false but "
+                "passthrough_managed_object_ids is disabled; raw-id rejection is inactive route=%s method=%s",
+                request.url.path,
+                request.method,
+            )
 
         # Apply default query parameters if provided, regardless of merge_query_params setting
         if default_query_params or merge_query_params:

@@ -3239,6 +3239,203 @@ async def test_pass_through_request_streamed_response_is_owned_by_the_caller():
 
 
 @pytest.mark.asyncio
+async def test_pass_through_request_strict_mode_rejects_unmanaged_raw_file():
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_managedfiletable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(return_value=None)
+    prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
+
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type: data
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock()
+    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=MagicMock())
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "GET"
+    mock_request.scope = {"path": "/openai_passthrough/v1/files/file-never-managed"}
+    mock_request.url = MagicMock()
+    mock_request.url.path = "/openai_passthrough/v1/files/file-never-managed"
+    mock_request.body = AsyncMock(return_value=b"")
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+
+    strict_settings = {
+        "passthrough_managed_object_ids": True,
+        "allow_unmanaged_passthrough_ids": False,
+    }
+    mock_async_client_obj = MagicMock()
+    mock_async_client_obj.client = MagicMock()
+    proxy_server_globals = (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging),  # test-quality-ok: read at call time
+        patch("litellm.proxy.proxy_server.general_settings", strict_settings),  # test-quality-ok: read at call time
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_client),  # test-quality-ok: read at call time
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
+            return_value=mock_async_client_obj,
+        ),
+    )
+    with ExitStack() as stack:
+        for patched_global in proxy_server_globals:
+            stack.enter_context(patched_global)
+        with pytest.raises(ProxyException) as exc_info:
+            await pass_through_request(
+                request=mock_request,
+                target="https://api.openai.com/v1/files/file-never-managed",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(user_id="user-a", team_id="team-a"),
+                custom_llm_provider="openai",
+            )
+    assert exc_info.value.code == "404"
+    assert exc_info.value.message == "Managed resource not found."
+    assert mock_async_client_obj.client.method_calls == []
+
+
+@pytest.mark.asyncio
+async def test_passthrough_strict_mode_warns_when_passthrough_managed_ids_disabled():
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type: data
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock()
+    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=MagicMock())
+    mock_async_client_obj = MagicMock()
+    mock_async_client_obj.client = MagicMock()
+    mock_async_client_obj.client.request = AsyncMock(side_effect=httpx.HTTPError("upstream stop"))
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "GET"
+    path = "/openai_passthrough/v1/files/file-abc123"
+    mock_request.scope = {"path": path}
+    mock_request.url = MagicMock()
+    mock_request.url.path = path
+    mock_request.body = AsyncMock(return_value=b"")
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+    settings = {"passthrough_managed_object_ids": False, "allow_unmanaged_passthrough_ids": False}
+    patches = (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging),
+        patch("litellm.proxy.proxy_server.general_settings", settings),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
+            return_value=mock_async_client_obj,
+        ),
+    )
+    with ExitStack() as stack:
+        for patched_global in patches:
+            stack.enter_context(patched_global)
+        with patch.object(verbose_proxy_logger, "warning") as mock_warning:
+            with pytest.raises((ProxyException, httpx.HTTPError)):
+                await pass_through_request(
+                    request=mock_request,
+                    target="https://api.openai.com/v1/files/file-abc123",
+                    custom_headers={},
+                    user_api_key_dict=UserAPIKeyAuth(user_id="user-a", team_id="team-a"),
+                    custom_llm_provider="openai",
+                )
+    assert any(
+        "passthrough_managed_object_ids is disabled" in str(call.args[0]) for call in mock_warning.call_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_passthrough_strict_mode_no_warning_for_non_managed_provider():
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type: data
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock()
+    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=MagicMock())
+    mock_async_client_obj = MagicMock()
+    mock_async_client_obj.client = MagicMock()
+    mock_async_client_obj.client.request = AsyncMock(side_effect=httpx.HTTPError("upstream stop"))
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "GET"
+    path = "/anthropic_passthrough/v1/files/file-abc123"
+    mock_request.scope = {"path": path}
+    mock_request.url = MagicMock()
+    mock_request.url.path = path
+    mock_request.body = AsyncMock(return_value=b"")
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+    settings = {"passthrough_managed_object_ids": True, "allow_unmanaged_passthrough_ids": False}
+    patches = (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging),
+        patch("litellm.proxy.proxy_server.general_settings", settings),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
+            return_value=mock_async_client_obj,
+        ),
+    )
+    with ExitStack() as stack:
+        for patched_global in patches:
+            stack.enter_context(patched_global)
+        with patch.object(verbose_proxy_logger, "warning") as mock_warning:
+            with pytest.raises((ProxyException, httpx.HTTPError)):
+                await pass_through_request(
+                    request=mock_request,
+                    target="https://api.anthropic.com/v1/files/file-abc123",
+                    custom_headers={},
+                    user_api_key_dict=UserAPIKeyAuth(user_id="user-a", team_id="team-a"),
+                    custom_llm_provider="anthropic",
+                )
+    assert not any(
+        "allow_unmanaged_passthrough_ids is false" in str(call.args[0]) for call in mock_warning.call_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_passthrough_strict_mode_warns_when_managed_files_hook_missing():
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type: data
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock()
+    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=None)
+    mock_async_client_obj = MagicMock()
+    mock_async_client_obj.client = MagicMock()
+    mock_async_client_obj.client.request = AsyncMock(side_effect=httpx.HTTPError("upstream stop"))
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "GET"
+    path = "/openai_passthrough/v1/files/file-abc123"
+    mock_request.scope = {"path": path}
+    mock_request.url = MagicMock()
+    mock_request.url.path = path
+    mock_request.body = AsyncMock(return_value=b"")
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+    settings = {"passthrough_managed_object_ids": True, "allow_unmanaged_passthrough_ids": False}
+    patches = (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging),
+        patch("litellm.proxy.proxy_server.general_settings", settings),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
+            return_value=mock_async_client_obj,
+        ),
+    )
+    with ExitStack() as stack:
+        for patched_global in patches:
+            stack.enter_context(patched_global)
+        with patch.object(verbose_proxy_logger, "warning") as mock_warning:
+            with pytest.raises((ProxyException, httpx.HTTPError)):
+                await pass_through_request(
+                    request=mock_request,
+                    target="https://api.openai.com/v1/files/file-abc123",
+                    custom_headers={},
+                    user_api_key_dict=UserAPIKeyAuth(user_id="user-a", team_id="team-a"),
+                    custom_llm_provider="openai",
+                )
+    assert any("managed_files hook is not available" in str(call.args[0]) for call in mock_warning.call_args_list)
+
+
+@pytest.mark.asyncio
 async def test_create_pass_through_endpoint():
     """
     Test creating a new pass-through endpoint
