@@ -1595,6 +1595,283 @@ async def test_affinity_serves_sibling_when_candidate_origin_has_no_boundary_pee
 
 
 @pytest.mark.asyncio
+async def test_affinity_respects_priority_group_on_first_attempt():
+    """
+    In a priority routing group, a follow-up whose encrypted reasoning was
+    minted by a lower-priority deployment must not pin to it on the first
+    attempt, when no _target_order is set yet. The check narrows to the
+    lowest order first, so the turn strips the reasoning the priority
+    deployment cannot decrypt and dispatches to it, the same as a retry hop.
+    """
+    from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import (
+        EncryptedContentAffinityCheck,
+    )
+
+    check = EncryptedContentAffinityCheck(is_priority_group=lambda model: True)
+    origin = {
+        "model_info": {"id": "deployment-low-priority"},
+        "model_name": "gpt-5.4",
+        "litellm_params": {
+            "api_base": "https://account-a.openai.azure.com/",
+            "api_key": "key-a",
+            "model": "azure/gpt-5.4",
+            "order": 2,
+        },
+    }
+    priority_deployment = {
+        "model_info": {"id": "deployment-high-priority"},
+        "model_name": "gpt-5.4",
+        "litellm_params": {
+            "api_base": "https://account-b.openai.azure.com/",
+            "api_key": "key-b",
+            "model": "azure/gpt-5.4",
+            "order": 1,
+        },
+    }
+    request_kwargs = {
+        "input": [
+            {
+                "type": "reasoning",
+                "id": ResponsesAPIRequestUtils._build_encrypted_item_id("deployment-low-priority", "rs_test"),
+                "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+                    "gAAAAA-blob", "deployment-low-priority"
+                ),
+                "summary": [{"type": "summary_text", "text": "scattering"}],
+            },
+        ],
+    }
+
+    result = await check.async_filter_deployments(
+        model="gpt-5.4",
+        healthy_deployments=[origin, priority_deployment],
+        messages=None,
+        request_kwargs=request_kwargs,
+    )
+
+    assert [d["model_info"]["id"] for d in result] == ["deployment-high-priority"]
+    assert request_kwargs["input"][0] == {
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "scattering"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_affinity_keeps_priority_deployment_reasoning_on_no_peer_fallback():
+    """
+    In a priority routing group, a mixed conversation whose first reasoning
+    item was minted by a lower-priority deployment and whose second item was
+    minted by the priority deployment must dispatch to the priority
+    deployment keeping the second item's encrypted reasoning, since that
+    deployment can decrypt it, while the first item is reduced to its summary.
+    """
+    from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import (
+        EncryptedContentAffinityCheck,
+    )
+
+    check = EncryptedContentAffinityCheck(is_priority_group=lambda model: True)
+    origin = {
+        "model_info": {"id": "deployment-low-priority"},
+        "model_name": "gpt-5.4",
+        "litellm_params": {
+            "api_base": "https://account-a.openai.azure.com/",
+            "api_key": "key-a",
+            "model": "azure/gpt-5.4",
+            "order": 2,
+        },
+    }
+    priority_deployment = {
+        "model_info": {"id": "deployment-high-priority"},
+        "model_name": "gpt-5.4",
+        "litellm_params": {
+            "api_base": "https://account-b.openai.azure.com/",
+            "api_key": "key-b",
+            "model": "azure/gpt-5.4",
+            "order": 1,
+        },
+    }
+    request_kwargs = {
+        "input": [
+            {
+                "type": "reasoning",
+                "id": ResponsesAPIRequestUtils._build_encrypted_item_id("deployment-low-priority", "rs_low"),
+                "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+                    "gAAAAA-blob", "deployment-low-priority"
+                ),
+                "summary": [{"type": "summary_text", "text": "scattering"}],
+            },
+            {
+                "type": "reasoning",
+                "id": ResponsesAPIRequestUtils._build_encrypted_item_id("deployment-high-priority", "rs_high"),
+                "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+                    "gAAAAA-blob", "deployment-high-priority"
+                ),
+                "summary": [{"type": "summary_text", "text": "gathering"}],
+            },
+        ],
+    }
+
+    result = await check.async_filter_deployments(
+        model="gpt-5.4",
+        healthy_deployments=[origin, priority_deployment],
+        messages=None,
+        request_kwargs=request_kwargs,
+    )
+
+    assert [d["model_info"]["id"] for d in result] == ["deployment-high-priority"]
+    assert request_kwargs["input"][0] == {
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "scattering"}],
+    }
+    assert request_kwargs["input"][1] == {
+        "type": "reasoning",
+        "id": ResponsesAPIRequestUtils._build_encrypted_item_id("deployment-high-priority", "rs_high"),
+        "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+            "gAAAAA-blob", "deployment-high-priority"
+        ),
+        "summary": [{"type": "summary_text", "text": "gathering"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_affinity_strips_mixed_boundary_reasoning_on_no_peer_fallback():
+    """
+    A mixed conversation on the no-peer fallback must not keep reasoning one
+    dispatch target can decrypt when another dispatch target cannot. The first
+    item was minted by a deployment that left the router, so neither the pin
+    nor the boundary-peer path can take it. The second item was minted by the
+    account-A order-1 deployment, which shares the dispatch list with an
+    account-B order-1 deployment the router may pick instead, so the second
+    item is stripped too and only the readable summaries are forwarded.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import (
+        EncryptedContentAffinityCheck,
+    )
+
+    mock_ctx = MagicMock()
+    mock_ctx.registry.return_value.deployment.return_value = None
+    mock_ctx.registry.return_value.names.return_value = frozenset(["deployment-a", "deployment-b"])
+    mock_ctx.health.return_value.cooldowns.async_get_active_cooldowns = AsyncMock(return_value=[])
+
+    check = EncryptedContentAffinityCheck(ctx=mock_ctx, is_priority_group=lambda model: True)
+    account_a = {
+        "model_info": {"id": "deployment-a"},
+        "model_name": "gpt-5.4",
+        "litellm_params": {
+            "api_base": "https://account-a.openai.azure.com/",
+            "api_key": "key-a",
+            "model": "azure/gpt-5.4",
+            "order": 1,
+        },
+    }
+    account_b = {
+        "model_info": {"id": "deployment-b"},
+        "model_name": "gpt-5.4",
+        "litellm_params": {
+            "api_base": "https://account-b.openai.azure.com/",
+            "api_key": "key-b",
+            "model": "azure/gpt-5.4",
+            "order": 1,
+        },
+    }
+    request_kwargs = {
+        "input": [
+            {
+                "type": "reasoning",
+                "id": ResponsesAPIRequestUtils._build_encrypted_item_id("deployment-removed", "rs_old"),
+                "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+                    "gAAAAA-blob", "deployment-removed"
+                ),
+                "summary": [{"type": "summary_text", "text": "earlier"}],
+            },
+            {
+                "type": "reasoning",
+                "id": ResponsesAPIRequestUtils._build_encrypted_item_id("deployment-a", "rs_new"),
+                "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+                    "gAAAAA-blob", "deployment-a"
+                ),
+                "summary": [{"type": "summary_text", "text": "later"}],
+            },
+        ],
+    }
+
+    result = await check.async_filter_deployments(
+        model="gpt-5.4",
+        healthy_deployments=[account_a, account_b],
+        messages=None,
+        request_kwargs=request_kwargs,
+    )
+
+    assert [d["model_info"]["id"] for d in result] == ["deployment-a", "deployment-b"]
+    assert request_kwargs["input"][0] == {
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "earlier"}],
+    }
+    assert request_kwargs["input"][1] == {
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "later"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_affinity_pins_lowest_order_origin_in_priority_group():
+    """
+    When the originating deployment is itself the lowest order in a priority
+    group, the first attempt still pins to it and keeps the encrypted
+    reasoning it can decrypt.
+    """
+    from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import (
+        EncryptedContentAffinityCheck,
+    )
+
+    check = EncryptedContentAffinityCheck(is_priority_group=lambda model: True)
+    origin = {
+        "model_info": {"id": "deployment-lowest-order"},
+        "model_name": "gpt-5.4",
+        "litellm_params": {
+            "api_base": "https://account-a.openai.azure.com/",
+            "api_key": "key-a",
+            "model": "azure/gpt-5.4",
+            "order": 1,
+        },
+    }
+    other = {
+        "model_info": {"id": "deployment-higher-order"},
+        "model_name": "gpt-5.4",
+        "litellm_params": {
+            "api_base": "https://account-b.openai.azure.com/",
+            "api_key": "key-b",
+            "model": "azure/gpt-5.4",
+            "order": 2,
+        },
+    }
+    request_kwargs = {
+        "input": [
+            {
+                "type": "reasoning",
+                "id": ResponsesAPIRequestUtils._build_encrypted_item_id("deployment-lowest-order", "rs_test"),
+                "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+                    "gAAAAA-blob", "deployment-lowest-order"
+                ),
+                "summary": [{"type": "summary_text", "text": "scattering"}],
+            },
+        ],
+    }
+
+    result = await check.async_filter_deployments(
+        model="gpt-5.4",
+        healthy_deployments=[origin, other],
+        messages=None,
+        request_kwargs=request_kwargs,
+    )
+
+    assert [d["model_info"]["id"] for d in result] == ["deployment-lowest-order"]
+    assert request_kwargs["_encrypted_content_affinity_pinned"] is True
+    assert request_kwargs["input"][0]["encrypted_content"]
+
+
+@pytest.mark.asyncio
 async def test_affinity_strips_and_dispatches_when_origin_is_unknown_or_removed():
     """
     A removed deployment, or a forged/unknown affinity marker, resolves to no
