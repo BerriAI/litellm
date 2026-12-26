@@ -277,6 +277,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     hook_fields,
     routes_through_apply_guardrail,
     run_hook_subscribers,
+    unified_guardrail,
 )
 from litellm.responses.mcp.parked_stream_dispatch import ParkedSuccess, in_flight_round_biller, parked_success
 from litellm.responses.streaming_iterator import (
@@ -5305,7 +5306,11 @@ class ProxyBaseLLMRequestProcessing:
                 user_api_key_dict=user_api_key_dict,
             )
 
-        return response
+        return await unified_guardrail.restored_reply(
+            response,
+            self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped request dict
+            user_api_key_dict,
+        )
 
     @staticmethod
     async def _record_container_owners_from_responses_if_needed(

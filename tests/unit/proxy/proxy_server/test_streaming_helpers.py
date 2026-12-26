@@ -3677,6 +3677,102 @@ async def test_a_passthrough_block_raised_before_a_responses_stream_sends_a_fram
     ]
 
 
+class _ReadsReplies(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.per_chunk: Final[list[str]] = []  # mutable-ok: collects what the hook reads while the stream runs
+        self.per_stream: Final[list[str]] = []  # mutable-ok: collects what the hook reads while the stream runs
+
+    async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        self.per_chunk.append(response)
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncIterator[object]:
+        async for chunk in response:
+            self.per_stream.append(litellm.get_response_string(chunk))
+            yield chunk
+
+
+@pytest.mark.asyncio
+async def test_callbacks_read_the_placeholders_of_a_streamed_reply_the_client_gets_with_the_real_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader: Final = _ReadsReplies()
+    monkeypatch.setattr(litellm, "callbacks", [reader])
+    provider_stream: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "My email is <EMAIL_1>"}],
+        mock_response="I will write to <EMAIL_1> today and to nobody else",
+        stream=True,
+        api_key="test-key",
+    )
+    token_maps: Final = provider_stream.logging_obj.guardrail_token_maps
+    token_maps.open_slot("pii")
+    token_maps.keep("pii", {"<EMAIL_1>": "jane.doe@example.com"})
+
+    frames: Final = [
+        _sse_text(frame)
+        async for frame in async_data_generator(
+            response=provider_stream,
+            user_api_key_dict=_user_auth(),
+            request_data={"model": "gpt-4o-mini", "litellm_logging_obj": provider_stream.logging_obj},
+        )
+    ]
+
+    payloads: Final = [json.loads(frame.removeprefix("data: ")) for frame in frames if frame.startswith("data: {")]
+    served: Final = "".join(payload["choices"][0]["delta"].get("content") or "" for payload in payloads)
+    assert served == "I will write to jane.doe@example.com today and to nobody else"
+    assert "".join(reader.per_stream) == "I will write to <EMAIL_1> today and to nobody else"
+    assert reader.per_chunk[-1] == "I will write to <EMAIL_1> today and to nobody else"
+    assert not token_maps.restores_reply()
+
+
+class _ClosesWithItsStream(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed: Final = asyncio.Event()
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncIterator[object]:
+        try:
+            async for chunk in response:
+                yield chunk
+        finally:
+            self.closed.set()
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_leaves_a_restored_stream_closes_the_stream_of_the_other_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callback: Final = _ClosesWithItsStream()
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    provider_stream: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "My email is <EMAIL_1>"}],
+        mock_response="I will write to <EMAIL_1> today and to nobody else",
+        stream=True,
+        api_key="test-key",
+    )
+    token_maps: Final = provider_stream.logging_obj.guardrail_token_maps
+    token_maps.open_slot("pii")
+    token_maps.keep("pii", {"<EMAIL_1>": "jane.doe@example.com"})
+    client: Final = async_data_generator(
+        response=provider_stream,
+        user_api_key_dict=_user_auth(),
+        request_data={"model": "gpt-4o-mini", "litellm_logging_obj": provider_stream.logging_obj},
+    )
+
+    _ = await client.__anext__()
+    open_while_reading: Final = not callback.closed.is_set()
+    await client.aclose()
+
+    assert open_while_reading and callback.closed.is_set()
+    assert not token_maps.restores_reply()
+
+
 @pytest.mark.asyncio
 async def test_a_passthrough_block_the_failure_hook_replaced_fails_a_responses_stream_with_the_replacement(
     monkeypatch: pytest.MonkeyPatch,

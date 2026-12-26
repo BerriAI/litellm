@@ -7,22 +7,32 @@ import io
 import itertools
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Iterator, Mapping, Sequence
+from datetime import datetime
+from queue import SimpleQueue
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 
 import anyio
+import httpx
 import pytest
+from openai.lib.streaming.chat import ChatCompletionStreamState
+from openai.types.chat import ChatCompletionChunk
 
 import litellm
+from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm.caching import DualCache
+from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
+from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -32,6 +42,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     openai_messages_without_tool,
 )
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.mistral.ocr.guardrail_translation.handler import OCRHandler
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
@@ -41,6 +52,8 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 )
 from litellm.llms.pass_through.guardrail_translation.handler import PassThroughEndpointHandler
 from litellm.proxy._types import LiteLLMRoutes, UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPI
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail import (
     unified_guardrail as unified_module,
 )
@@ -50,19 +63,25 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
 from litellm.proxy.mcp_server.guardrail_translation.handler import (
     MCPGuardrailTranslationHandler,
 )
+from litellm.proxy.utils import ProxyLogging
 from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     CallTypes,
     CallTypesLiteral,
+    ChatCompletionDeltaToolCall,
+    Choices,
     Delta,
     GenericGuardrailAPIInputs,
+    Message,
     ModelResponse,
     ModelResponseStream,
     StandardLoggingGuardrailInformation,
     StreamingChoices,
+    Usage,
 )
 
 if TYPE_CHECKING:
@@ -3630,3 +3649,998 @@ async def test_moderation_hook_lets_responses_compact_through_without_a_translat
 
     assert result is data
     assert guardrail.apply_calls == []
+
+
+EMAIL: Final = "jane.doe@example.com"
+PLACEHOLDER: Final = "<EMAIL_k7f>"
+QUOTED_NAME: Final = 'Jane "JD" Doe\nActing\\CFO'
+CHAT_KEY: Final = UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions")
+MCP_TOOL: Final = {"type": "mcp", "server_label": "crm", "server_url": "litellm_proxy"}
+
+
+def _pii_guardrail(
+    received: SimpleQueue[str], *, returns_token_map: bool = True, **params: object
+) -> GenericGuardrailAPI:
+    def answer(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        received.put(body["input_type"])
+        masked: Final = {
+            "action": "GUARDRAIL_INTERVENED",
+            "texts": [text.replace(EMAIL, PLACEHOLDER) for text in body["texts"]],
+        }
+        token_map: Final = {"token_map": {PLACEHOLDER: EMAIL}} if returns_token_map else {}
+        return httpx.Response(200, json={**masked, **token_map}, request=request)
+
+    return GenericGuardrailAPI(
+        **{
+            "api_base": "https://pii.test.guardrail.com",
+            "guardrail_name": "pii",
+            "event_hook": ["pre_call", "post_call"],
+            "default_on": True,
+            "supports_token_map": True,
+            "async_handler": AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+            **params,
+        }
+    )
+
+
+def _request_log() -> Logging:
+    return Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        litellm_call_id="call-1",
+        function_id="function-1",
+        start_time=datetime(2026, 1, 1),
+    )
+
+
+def _chat_request(guardrail: GenericGuardrailAPI, log: Logging, **fields: object) -> dict[str, object]:
+    return {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": f"My email is {EMAIL}"}],
+        "litellm_logging_obj": log,
+        "guardrail_to_apply": guardrail,
+        **fields,
+    }
+
+
+def _policy_pipeline(
+    mode: Literal["pre_call", "post_call"], on_failure: Literal["allow", "block"] = "block"
+) -> dict[str, object]:
+    step: Final = PipelineStep(guardrail="pii", on_fail=on_failure, on_error=on_failure)
+    pipeline: Final = GuardrailPipeline(mode=mode, steps=[step])
+    return {"metadata": {"_guardrail_pipelines": [("policy", pipeline)], "_pipeline_managed_guardrails": {"pii"}}}
+
+
+async def _through_the_proxy(
+    *guardrails: GenericGuardrailAPI,
+    log: Logging | None,
+    call_type: CallTypesLiteral = "acompletion",
+    key: UserAPIKeyAuth | None = None,
+    **fields: object,
+) -> dict[str, object]:
+    data: Final = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": f"My email is {EMAIL}"}],
+        "metadata": {},
+        **({} if log is None else {"litellm_logging_obj": log}),
+        **fields,
+    }
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(litellm, "callbacks", list(guardrails))
+        sent: Final = await ProxyLogging(user_api_key_cache=UserApiKeyCache()).pre_call_hook(
+            user_api_key_dict=key or CHAT_KEY, data=data, call_type=call_type
+        )
+    assert isinstance(sent, dict)
+    return sent
+
+
+def _restoring_request(values: Mapping[str, str], **fields: object) -> tuple[Logging, dict[str, object]]:
+    log: Final = _request_log()
+    log.guardrail_token_maps.open_slot("pii")
+    log.guardrail_token_maps.keep("pii", values)
+    return log, {"model": "gpt-4o", "messages": [], "litellm_logging_obj": log, **fields}
+
+
+def _delta_chunk(finish_reason: str | None = None, **delta: object) -> ModelResponseStream:
+    return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(**delta), finish_reason=finish_reason)])
+
+
+def _tool_call_chunk(
+    index: int, *, call_id: str | None = None, name: str | None = None, arguments: str = "", choice: int = 0
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        choices=[
+            StreamingChoices(
+                index=choice,
+                delta=Delta(
+                    content=None,
+                    tool_calls=[
+                        {
+                            "index": index,
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments},
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+
+def _streamed_tool_calls(out: Sequence[object]) -> tuple[ChatCompletionDeltaToolCall, ...]:
+    choices: Final = itertools.chain.from_iterable(getattr(item, "choices", None) or [] for item in out)
+    return tuple(itertools.chain.from_iterable(choice.delta.tool_calls or [] for choice in choices))
+
+
+def _streamed_tool_call_arguments(out: Sequence[object]) -> str:
+    return "".join(tool_call.function.arguments or "" for tool_call in _streamed_tool_calls(out))
+
+
+def _tool_calls_read_by_id(out: Sequence[object]) -> tuple[tuple[str, object], ...]:
+    fragments: Final = _streamed_tool_calls(out)
+    ids: Final = tuple(itertools.accumulate((each.id for each in fragments), lambda held, sent: sent or held))
+    calls: Final = tuple(
+        tuple(each.function for call_id, each in zip(ids, fragments, strict=True) if call_id == wanted)
+        for wanted in dict.fromkeys(ids)
+    )
+    return tuple(
+        ("".join(each.name or "" for each in call), json.loads("".join(each.arguments or "" for each in call)))
+        for call in calls
+    )
+
+
+def _tool_calls_read_by_the_openai_sdk(out: Sequence[ModelResponseStream]) -> tuple[tuple[str, object], ...]:
+    state: Final = ChatCompletionStreamState()
+    for item in out:
+        state.handle_chunk(ChatCompletionChunk.model_validate({**item.model_dump(), "model": "gpt-4o"}))
+    calls: Final = state.get_final_completion().choices[0].message.tool_calls or ()
+    return tuple((call.function.name, json.loads(call.function.arguments)) for call in calls)
+
+
+def _tool_calls_end() -> ModelResponseStream:
+    return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")])
+
+
+_SPLIT_NAME: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, name="email", arguments="IL_k"),
+    _tool_call_chunk(0, arguments='7f>"}'),
+)
+_SPLIT_NAME_ID_REPEATED: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, call_id="a", name="email", arguments='IL_k7f>"}'),
+)
+_SPLIT_NAME_ID_LATE: Final = (
+    _tool_call_chunk(0, name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, call_id="a", name="email", arguments='IL_k7f>"}'),
+)
+_SPLIT_NAME_NO_ID: Final = (
+    _tool_call_chunk(0, name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, name="email", arguments='IL_k7f>"}'),
+)
+_NEW_ID_ON_EVERY_CHUNK: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_email", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, call_id="b", arguments='IL_k7f>"}'),
+)
+_REUSED_INDEX: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_email", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, arguments='IL_k7f>"}'),
+    _tool_call_chunk(0, call_id="b", name="log", arguments='{"note": "<EMAIL_k7f>"}'),
+    _tool_call_chunk(1, call_id="c", name="log", arguments='{"note": "sent"}'),
+)
+_REUSED_INDEX_AND_SPLIT_NAMES: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, call_id="a", name="email", arguments='IL_k7f>"}'),
+    _tool_call_chunk(0, call_id="b", name="lo", arguments='{"note": "<EMA'),
+    _tool_call_chunk(0, call_id="b", name="g", arguments='IL_k7f>"}'),
+)
+
+
+@contextlib.contextmanager
+def _debug_logs(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    loggers: Final = (verbose_logger, verbose_proxy_logger)
+    with (
+        caplog.at_level(logging.DEBUG, logger=verbose_logger.name),
+        caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name),
+    ):
+        for logger in loggers:
+            logger.addHandler(caplog.handler)
+        try:
+            yield
+        finally:
+            for logger in loggers:
+                logger.removeHandler(caplog.handler)
+
+
+async def _served_stream(request: dict[str, object], chunks: list[ModelResponseStream]) -> list[object]:
+    async def provider() -> AsyncGenerator[object, None]:
+        for chunk in chunks:
+            yield chunk
+
+    return [item async for item in UnifiedLLMGuardrails().restored_stream(provider(), request, CHAT_KEY)]
+
+
+def _reply(content: str) -> ModelResponse:
+    return ModelResponse(choices=[Choices(index=0, message=Message(role="assistant", content=content))])
+
+
+class TestTokenMapReplies:
+    @pytest.fixture(autouse=True)
+    def _use_the_chat_and_responses_handlers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _patch_translation_mappings(
+            monkeypatch,
+            {CallTypes.acompletion: OpenAIChatCompletionsHandler, CallTypes.aresponses: OpenAIResponsesHandler},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("params", "fields"),
+        [
+            ({}, {}),
+            ({"event_hook": "pre_call"}, {}),
+            ({}, {"stream": True}),
+            ({"streaming_transform_mode": "incremental_diff"}, {"stream": True}),
+            ({}, _policy_pipeline("post_call")),
+            ({}, {"tools": [{"type": "function", "function": {"name": "lookup_profile", "parameters": {}}}]}),
+            ({}, {"tools": [{**MCP_TOOL, "require_approval": "always"}]}),
+            ({}, {"n": 2}),
+            ({}, {"model": "first-model,second-model", "fastest_response": True}),
+        ],
+        ids=[
+            "plain",
+            "pre_call_alone",
+            "stream",
+            "stream_with_incremental_diff",
+            "post_call_policy_pipeline_step",
+            "tools",
+            "mcp_tool_the_client_approves",
+            "two_choices",
+            "the_fastest_of_two_models",
+        ],
+    )
+    async def test_a_chat_request_keeps_the_token_map_and_goes_out_masked(
+        self, params: dict[str, object], fields: dict[str, object]
+    ) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue(), **params)
+        log: Final = _request_log()
+
+        sent: Final = await _through_the_proxy(guardrail, log=log, **fields)
+
+        assert sent["messages"] == [{"role": "user", "content": f"My email is {PLACEHOLDER}"}]
+        assert token_maps_of(log).restoring.values == {PLACEHOLDER: EMAIL}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("params", "fields", "call_type", "key"),
+        [
+            ({}, {"stream": True}, "acompletion", UserAPIKeyAuth(api_key="test-key")),
+            ({}, {"functions": [{"name": "lookup_profile", "parameters": {}}]}, "acompletion", CHAT_KEY),
+            ({}, {"function_call": "auto"}, "acompletion", CHAT_KEY),
+            ({}, {"tools": [{"type": "custom", "custom": {"name": "shell"}}]}, "acompletion", CHAT_KEY),
+            ({}, {"tools": [{**MCP_TOOL, "require_approval": "never"}]}, "acompletion", CHAT_KEY),
+            ({}, {"model": "first-model,second-model"}, "acompletion", CHAT_KEY),
+            ({}, {}, "acompletion", UserAPIKeyAuth(api_key="test-key")),
+            ({}, {}, "acompletion", UserAPIKeyAuth(api_key="test-key", request_route="/v1/files")),
+            ({"run_in_parallel": True}, {}, "acompletion", CHAT_KEY),
+            ({"scan_raw_request": True}, {}, "acompletion", CHAT_KEY),
+            ({}, _policy_pipeline("pre_call"), "acompletion", CHAT_KEY),
+            ({}, _policy_pipeline("pre_call", on_failure="allow"), "acompletion", CHAT_KEY),
+            (
+                {},
+                {"input": f"My email is {EMAIL}"},
+                "aresponses",
+                UserAPIKeyAuth(api_key="test-key", request_route="/v1/responses"),
+            ),
+            ({}, {"input": f"My email is {EMAIL}"}, "aresponses", CHAT_KEY),
+        ],
+        ids=[
+            "stream_on_an_unknown_route",
+            "legacy_functions",
+            "legacy_function_call",
+            "custom_tool",
+            "mcp_tool_the_proxy_runs_itself",
+            "one_reply_from_each_of_two_models",
+            "unknown_route",
+            "chat_record_of_an_uploaded_batch_file",
+            "run_in_parallel",
+            "scan_raw_request",
+            "pre_call_policy_pipeline_step",
+            "pre_call_policy_pipeline_step_that_allows_failures",
+            "responses_api",
+            "another_call_made_during_a_chat_request",
+        ],
+    )
+    async def test_a_request_whose_reply_cannot_be_restored_is_refused_before_it_reaches_the_model(
+        self, params: dict[str, object], fields: dict[str, object], call_type: CallTypesLiteral, key: UserAPIKeyAuth
+    ) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue(), **params)
+        log: Final = _request_log()
+
+        with pytest.raises(GuardrailRaisedException, match="returned a token_map") as refused:
+            await _through_the_proxy(guardrail, log=log, call_type=call_type, key=key, **fields)
+
+        assert refused.value.status_code == 400
+        assert EMAIL not in str(refused.value)
+        assert not token_maps_of(log).restores_reply()
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_only_runs_during_the_call_cannot_keep_a_token_map(self) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue(), event_hook=["during_call", "post_call"])
+        log: Final = _request_log()
+        _ = await _through_the_proxy(guardrail, log=log)
+
+        with pytest.raises(GuardrailRaisedException, match="returned a token_map"):
+            await UnifiedLLMGuardrails().async_moderation_hook(
+                data=_chat_request(guardrail, log), user_api_key_dict=CHAT_KEY, call_type="acompletion"
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_restored_reply_is_a_copy_and_the_provider_reply_keeps_its_placeholders(self) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, n=2)
+        arguments: Final = json.dumps({"email": PLACEHOLDER})
+        from_provider: Final = ModelResponse(
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="tool_calls",
+                    message=Message(
+                        role="assistant",
+                        content=f"I will write to {PLACEHOLDER}.",
+                        tool_calls=[
+                            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": arguments}}
+                        ],
+                    ),
+                ),
+                Choices(index=1, finish_reason="stop", message=Message(role="assistant", content=f"{PLACEHOLDER}?")),
+            ]
+        )
+
+        served: Final = await UnifiedLLMGuardrails().restored_reply(from_provider, request, CHAT_KEY)
+
+        assert isinstance(served, ModelResponse) and served is not from_provider
+        assert [choice.message.content for choice in served.choices] == [f"I will write to {EMAIL}.", f"{EMAIL}?"]
+        assert json.loads(served.choices[0].message.tool_calls[0].function.arguments) == {"email": EMAIL}
+        assert [choice.message.content for choice in from_provider.choices] == [
+            f"I will write to {PLACEHOLDER}.",
+            f"{PLACEHOLDER}?",
+        ]
+        assert from_provider.choices[0].message.tool_calls[0].function.arguments == arguments
+
+    @pytest.mark.asyncio
+    async def test_the_token_map_is_gone_once_the_reply_is_restored_and_the_request_keeps_no_restored_reply(
+        self,
+    ) -> None:
+        log, request = _restoring_request({PLACEHOLDER: EMAIL})
+        before: Final = dict(request)
+
+        served: Final = await UnifiedLLMGuardrails().restored_reply(_reply(f"Hello {PLACEHOLDER}"), request, CHAT_KEY)
+
+        assert isinstance(served, ModelResponse) and served.choices[0].message.content == f"Hello {EMAIL}"
+        assert not token_maps_of(log).restores_reply()
+        assert request == before
+
+    @pytest.mark.asyncio
+    async def test_a_reply_with_nothing_to_restore_is_handed_on_as_it_is(self) -> None:
+        _, request = _restoring_request({})
+        reply: Final = _reply("Hello")
+
+        assert await UnifiedLLMGuardrails().restored_reply(reply, request, CHAT_KEY) is reply
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+    async def test_debug_logs_of_a_restored_reply_never_show_the_real_value(
+        self, stream: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=stream)
+        arguments: Final = json.dumps({"email": PLACEHOLDER})
+        call: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": arguments}}
+        reply: Final = Message(role="assistant", content=f"Hello {PLACEHOLDER}", tool_calls=[call])
+
+        with _debug_logs(caplog):
+            if stream:
+                served: Final = await _served_stream(
+                    request,
+                    [
+                        _stream_chunk(f"Hello {PLACEHOLDER}"),
+                        _tool_call_chunk(0, call_id="call_1", name="lookup", arguments=arguments),
+                        _stream_chunk("", finish_reason="tool_calls"),
+                    ],
+                )
+                assert EMAIL in "".join(map(_delta_text, served)) and EMAIL in _streamed_tool_call_arguments(served)
+            else:
+                await UnifiedLLMGuardrails().restored_reply(
+                    ModelResponse(choices=[Choices(index=0, message=reply)]), request, CHAT_KEY
+                )
+
+        logged: Final = "\n".join(record.getMessage() for record in caplog.records)
+        assert "Processed output" in logged
+        assert EMAIL not in logged
+
+    @pytest.mark.asyncio
+    async def test_debug_logs_of_a_refused_stream_that_stops_early_never_show_the_real_value(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        refusal: Final = ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(refusal="I cannot do that"))]
+        )
+
+        with _debug_logs(caplog):
+            served: Final = await _served_stream(request, [_stream_chunk(f"Hello {PLACEHOLDER}"), refusal])
+
+        logged: Final = "\n".join(record.getMessage() for record in caplog.records)
+        assert EMAIL in "".join(map(_delta_text, served))
+        assert "Processed output" in logged
+        assert EMAIL not in logged
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_returns_no_token_map_rewrites_the_provider_reply_itself_as_before(self) -> None:
+        received: Final[SimpleQueue[str]] = SimpleQueue()
+        guardrail: Final = _pii_guardrail(received, returns_token_map=False)
+        log: Final = _request_log()
+        unified: Final = UnifiedLLMGuardrails()
+        request: Final = await _through_the_proxy(guardrail, log=log)
+        from_provider: Final = ModelResponse(
+            choices=[Choices(index=0, message=Message(role="assistant", content=f"Hello {EMAIL}"))]
+        )
+
+        served: Final = await unified.async_post_call_success_hook(
+            data={**request, "guardrail_to_apply": guardrail}, user_api_key_dict=CHAT_KEY, response=from_provider
+        )
+
+        assert served is from_provider
+        assert from_provider.choices[0].message.content == f"Hello {PLACEHOLDER}"
+        assert received.qsize() == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("size", [1, 2, 3, 7])
+    async def test_streamed_text_is_restored_and_a_placeholder_cut_between_chunks_never_reaches_the_client(
+        self, size: int
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        text: Final = f"Your email is {PLACEHOLDER}. I will write to {PLACEHOLDER} today, and to nobody else. Bye"
+        chunks: Final = [
+            *(_stream_chunk(text[start : start + size]) for start in range(0, len(text), size)),
+            _stream_chunk("", finish_reason="stop"),
+        ]
+
+        out: Final = await _served_stream(request, chunks)
+
+        sent: Final = tuple(itertools.accumulate(_delta_text(item) for item in out))
+        assert sent[-1] == text.replace(PLACEHOLDER, EMAIL)
+        assert len(sent) > 2 and not any("<" in so_far for so_far in sent)
+        assert "".join(_delta_text(chunk) for chunk in chunks) == text
+        assert out[-1].choices[0].finish_reason == "stop"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answers_with", ["text", "a_tool_call"])
+    async def test_what_a_stream_carries_besides_text_and_tool_calls_leaves_as_the_provider_sent_it(
+        self, answers_with: str
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        thinking: Final = {"type": "thinking", "thinking": f"They are {PLACEHOLDER}", "signature": "signed"}
+        annotation: Final = {"type": "url_citation", "url_citation": {"url": "https://crm.example", "title": "CRM"}}
+        call: Final = {"index": 0, "id": "a", "type": "function"}
+        first, second, third = (
+            ({"content": "Hi <EMAIL"}, {"content": "_k7f>"}, {"content": "!"})
+            if answers_with == "text"
+            else (
+                {"tool_calls": [{**call, "function": {"name": "send_email", "arguments": '{"to": "<EMAIL'}}]},
+                {"tool_calls": [{"index": 0, "function": {"arguments": '_k7f>"'}}]},
+                {"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]},
+            )
+        )
+        filtered: Final = {"hate": {"filtered": False, "severity": "safe"}}
+        usage: Final = Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8)
+        details: Final = {"system_fingerprint": "fp_1", "service_tier": "default"}
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _delta_chunk(role="assistant", content="").model_copy(update={"prompt_token_ids": [1, 2], **details}),
+                _delta_chunk(reasoning_content=f"They are {PLACEHOLDER}"),
+                _delta_chunk(thinking_blocks=[thinking]),
+                _delta_chunk(**first, reasoning_content=", so write"),
+                _delta_chunk(reasoning_content=" to them"),
+                _delta_chunk(**second, annotations=[annotation]),
+                _delta_chunk(**third).model_copy(update={"citations": ["https://crm.example"]}),
+                ModelResponseStream(
+                    choices=[
+                        StreamingChoices(
+                            index=0,
+                            delta=Delta(),
+                            finish_reason="stop",
+                            logprobs={"content": [{"token": "!", "logprob": -0.1}]},
+                            content_filter_results=filtered,
+                        )
+                    ]
+                ),
+                ModelResponseStream(choices=[], usage=usage).model_copy(update={"metrics": {"ttft": 1}}),
+            ],
+        )
+
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
+        deltas: Final = tuple(choice.delta for choice in choices)
+        reasoning: Final = "".join(getattr(delta, "reasoning_content", None) or "" for delta in deltas)
+        assert reasoning == f"They are {PLACEHOLDER}, so write to them"
+        assert [blocks for delta in deltas if (blocks := getattr(delta, "thinking_blocks", None))] == [[thinking]]
+        assert [delta.role for delta in deltas if delta.role] == ["assistant"] and deltas[0].role
+        assert [getattr(delta, "annotations", None) for delta in deltas].count([annotation]) == 1
+        citing: Final = tuple(item for item in out if item.get("citations"))
+        assert [item.get("citations") for item in citing] == [["https://crm.example"]]
+        assert not is_injected_stream_usage_artifact(citing[0])
+        assert [choice.get("content_filter_results") for choice in choices].count(filtered) == 1
+        assert "".join(map(_delta_text, out)) == (f"Hi {EMAIL}!" if answers_with == "text" else "")
+        assert _streamed_tool_call_arguments(out) == ("" if answers_with == "text" else f'{{"to": "{EMAIL}"}}')
+        assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["stop"]
+        assert [item for item in out if item.get("usage")] == [out[-1]]
+        assert [item.get("prompt_token_ids") for item in out].count([1, 2]) == 1
+        assert not any(choice.logprobs for choice in choices)
+        assert [{name: item.get(name) for name in details} for item in out] == [details] * len(out)
+
+    @pytest.mark.asyncio
+    async def test_a_streamed_search_claude_runs_itself_reaches_the_client_once_with_the_real_value(self) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+
+        def search(query: str) -> dict[str, object]:
+            function: Final = {"name": "web_search", "arguments": json.dumps({"query": query})}
+            return {"server_tool_calls": [{"id": "srvtoolu_1", "type": "function", "function": function}]}
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _delta_chunk(role="assistant", content=""),
+                _delta_chunk(reasoning_content="I will search"),
+                _delta_chunk(provider_specific_fields={**search(PLACEHOLDER), "container": {"id": "c_1"}}),
+                _delta_chunk(content="Done"),
+                _delta_chunk("stop"),
+            ],
+        )
+
+        sent: Final = tuple(getattr(item.choices[0].delta, "provider_specific_fields", None) for item in out)
+        assert [fields for fields in sent if fields is not None] == [{"container": {"id": "c_1"}}, search(EMAIL)]
+
+    @pytest.mark.asyncio
+    async def test_a_reply_that_streams_although_the_request_did_not_ask_for_it_is_still_restored(self) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue(), streaming_transform_mode="block_only")
+        request: Final = await _through_the_proxy(guardrail, log=_request_log())
+
+        out: Final = await _served_stream(
+            request,
+            [_stream_chunk("Your email is <EMAIL"), _stream_chunk("_k7f>"), _stream_chunk("", finish_reason="stop")],
+        )
+
+        assert "".join(_delta_text(item) for item in out) == f"Your email is {EMAIL}"
+
+    @pytest.mark.asyncio
+    async def test_a_stream_that_ends_on_a_placeholder_another_one_starts_with_restores_the_shorter_one(self) -> None:
+        _, request = _restoring_request({"PERSON_1": "Ann", "PERSON_10": "Bob"}, stream=True)
+
+        out: Final = await _served_stream(
+            request,
+            [_stream_chunk("PERSON_10 asked PERSON_"), _stream_chunk("1"), _stream_chunk("", finish_reason="stop")],
+        )
+
+        assert "".join(_delta_text(item) for item in out) == "Bob asked Ann"
+
+    @pytest.mark.asyncio
+    async def test_each_streamed_choice_is_restored_on_its_own(self) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True, n=2)
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _delta_chunk(role="assistant", reasoning_content="The first one"),
+                ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(reasoning_content="The second"))]),
+                _delta_chunk(reasoning_content=" thinks again"),
+                _stream_chunk(f"first {PLACEHOLDER}", index=0),
+                _stream_chunk(f"second {PLACEHOLDER}", index=1),
+                _stream_chunk("", finish_reason="stop", index=0),
+                _stream_chunk("", finish_reason="stop", index=1),
+            ],
+        )
+
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
+        texts: Final = {
+            index: "".join(choice.delta.content or "" for choice in choices if choice.index == index)
+            for index in (0, 1)
+        }
+        assert texts == {0: f"first {EMAIL}", 1: f"second {EMAIL}"}
+        assert [choice.index for choice in choices if choice.delta.role] == [0, 1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("response_format", "served_value"),
+        [
+            ({"type": "json_schema", "json_schema": {"name": "customer"}}, json.dumps(QUOTED_NAME)[1:-1]),
+            ({"type": "text"}, QUOTED_NAME),
+            ({"type": ["json_object"]}, QUOTED_NAME),
+            ("json", QUOTED_NAME),
+        ],
+        ids=["json_schema", "text", "type_is_a_list", "not_an_object"],
+    )
+    async def test_a_value_is_escaped_only_when_the_request_asked_for_a_json_reply(
+        self, response_format: object, served_value: str
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, response_format=response_format)
+
+        served: Final = await UnifiedLLMGuardrails().restored_reply(_reply(f'"{PLACEHOLDER}"'), request, CHAT_KEY)
+
+        assert isinstance(served, ModelResponse)
+        assert served.choices[0].message.content == f'"{served_value}"'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model_params", "served_value"),
+        [
+            ({"response_format": {"type": "json_object"}}, json.dumps(QUOTED_NAME)[1:-1]),
+            ({"text": {"format": {"type": "json_object"}}}, json.dumps(QUOTED_NAME)[1:-1]),
+            ({"response_format": {"type": "text"}}, QUOTED_NAME),
+            ({"temperature": 0}, QUOTED_NAME),
+        ],
+        ids=["json_object", "json_object_through_the_responses_api", "text", "no_response_format"],
+    )
+    async def test_a_value_is_escaped_only_when_the_model_that_answered_is_set_to_reply_in_json(
+        self, model_params: dict[str, object], served_value: str
+    ) -> None:
+        log, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
+        failed_attempt: Final = {"response_format": {"type": "json_object"}}
+        log.update_environment_variables(litellm_params={}, optional_params=failed_attempt)
+        log.update_environment_variables(litellm_params={}, optional_params=model_params)
+
+        out: Final = await _served_stream(
+            request, [_stream_chunk(f'"{PLACEHOLDER}"'), _stream_chunk("", finish_reason="stop")]
+        )
+
+        assert "".join(_delta_text(item) for item in out) == f'"{served_value}"'
+
+    @pytest.mark.asyncio
+    async def test_a_streamed_json_reply_stays_valid_json_once_restored(self) -> None:
+        _, request = _restoring_request(
+            {PLACEHOLDER: QUOTED_NAME}, stream=True, response_format={"type": "json_object"}
+        )
+
+        out: Final = await _served_stream(
+            request,
+            [_stream_chunk('{"name": "<EMAIL'), _stream_chunk('_k7f>"}'), _stream_chunk("", finish_reason="stop")],
+        )
+
+        assert json.loads("".join(_delta_text(item) for item in out)) == {"name": QUOTED_NAME}
+
+    @pytest.mark.asyncio
+    async def test_streamed_tool_call_arguments_are_held_and_leave_restored_as_valid_json(self) -> None:
+        _, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
+        chunks: Final = [
+            _stream_chunk("Looking that up."),
+            _tool_call_chunk(0, call_id="call_1", name="lookup_profile"),
+            _tool_call_chunk(0, arguments='{"name": "<EMA'),
+            _tool_call_chunk(0, arguments='IL_k7f>"}'),
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")]),
+        ]
+
+        out: Final = await _served_stream(request, chunks)
+
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
+        calls: Final = tuple(itertools.chain.from_iterable(choice.delta.tool_calls or [] for choice in choices))
+        assert json.loads(_streamed_tool_call_arguments(out)) == {"name": QUOTED_NAME}
+        assert (calls[0].id, calls[0].function.name) == ("call_1", "lookup_profile")
+        assert "".join(_delta_text(item) for item in out) == "Looking that up."
+        assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["tool_calls"]
+        assert _streamed_tool_call_arguments(chunks) == '{"name": "<EMAIL_k7f>"}'
+
+    @pytest.mark.asyncio
+    async def test_a_streamed_http_call_whose_body_is_json_text_carries_a_body_that_reads_back_unchanged(self) -> None:
+        _, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
+        arguments: Final = json.dumps({"url": "/users", "body": json.dumps({"name": PLACEHOLDER})})
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _tool_call_chunk(0, call_id="call_1", name="http_post", arguments=arguments[:30]),
+                _tool_call_chunk(0, arguments=arguments[30:]),
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")]),
+            ],
+        )
+
+        served: Final = json.loads(_streamed_tool_call_arguments(out))
+        assert (served["url"], json.loads(served["body"])) == ("/users", {"name": QUOTED_NAME})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("missing", [None, ""])
+    async def test_a_streamed_tool_call_the_provider_sent_without_an_id_is_restored_and_still_has_none(
+        self, missing: str | None
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _tool_call_chunk(0, call_id=missing, name="look", arguments='["<EMA'),
+                _tool_call_chunk(0, call_id=missing, arguments='IL_k7f>"]'),
+                _tool_call_chunk(1, call_id="call_2", name="look", arguments='["<EMAIL_k7f>"]'),
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")]),
+            ],
+        )
+
+        choices: Final = itertools.chain.from_iterable(item.choices for item in out)
+        calls: Final = tuple(itertools.chain.from_iterable(choice.delta.tool_calls or [] for choice in choices))
+        assert [call.function.arguments for call in calls] == [f'["{EMAIL}"]', "", f'["{EMAIL}"]']
+        assert [call.id for call in calls] == [missing, missing, "call_2"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            pytest.param(_SPLIT_NAME, id="split_name"),
+            pytest.param(_SPLIT_NAME_ID_REPEATED, id="split_name_id_repeated"),
+            pytest.param(_SPLIT_NAME_ID_LATE, id="split_name_id_late"),
+            pytest.param(_SPLIT_NAME_NO_ID, id="split_name_no_id"),
+            pytest.param(_NEW_ID_ON_EVERY_CHUNK, id="new_id_on_every_chunk"),
+        ],
+    )
+    async def test_the_openai_sdk_reads_a_restored_streamed_tool_call_under_its_own_name(
+        self, chunks: tuple[ModelResponseStream, ...]
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
+
+        out: Final = await _served_stream(request, [*chunks, _tool_calls_end()])
+
+        assert _tool_calls_read_by_the_openai_sdk(out) == (("send_email", {"to": QUOTED_NAME}),)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("chunks", "expected"),
+        [
+            pytest.param(
+                _REUSED_INDEX,
+                (("send_email", {"to": EMAIL}), ("log", {"note": EMAIL}), ("log", {"note": "sent"})),
+                id="reused_index",
+            ),
+            pytest.param(
+                _REUSED_INDEX_AND_SPLIT_NAMES,
+                (("send_email", {"to": EMAIL}), ("log", {"note": EMAIL})),
+                id="reused_index_and_split_names",
+            ),
+        ],
+    )
+    async def test_streamed_tool_calls_that_share_an_index_keep_their_own_names_and_arguments(
+        self, chunks: tuple[ModelResponseStream, ...], expected: tuple[tuple[str, object], ...]
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+
+        out: Final = await _served_stream(request, [*chunks, _tool_calls_end()])
+
+        assert _tool_calls_read_by_id(out) == expected
+        assert [(each.index, each.id, each.function.name) for each in _streamed_tool_calls(out)] == [
+            (each.index, each.id, each.function.name) for each in _streamed_tool_calls(chunks)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            pytest.param(_SPLIT_NAME, id="split_name"),
+            pytest.param(_SPLIT_NAME_NO_ID, id="split_name_no_id"),
+            pytest.param(_REUSED_INDEX, id="reused_index"),
+            pytest.param(_REUSED_INDEX_AND_SPLIT_NAMES, id="reused_index_and_split_names"),
+        ],
+    )
+    async def test_streamed_tool_calls_with_nothing_to_restore_reach_the_client_as_the_provider_sent_them(
+        self, chunks: tuple[ModelResponseStream, ...]
+    ) -> None:
+        _, request = _restoring_request({"<EMAIL_other>": EMAIL}, stream=True)
+
+        out: Final = await _served_stream(request, [*chunks, _tool_calls_end()])
+
+        assert [each.model_dump() for each in _streamed_tool_calls(out)] == [
+            each.model_dump() for each in _streamed_tool_calls(chunks)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_every_streamed_tool_call_of_every_choice_is_restored_with_its_own_arguments(self) -> None:
+        _, request = _restoring_request({"<A>": "Ann", "<B>": "Bob", "<C>": "Cy"}, stream=True, n=2)
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _tool_call_chunk(0, call_id="a", name="look", arguments='["<A>"]', choice=0),
+                _tool_call_chunk(0, call_id="c", name="look", arguments='["<C', choice=1),
+                _tool_call_chunk(1, call_id="b", name="look", arguments='["<B>"]', choice=0),
+                _tool_call_chunk(0, arguments='>"]', choice=1),
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")]),
+                ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(), finish_reason="tool_calls")]),
+            ],
+        )
+
+        choices: Final = itertools.chain.from_iterable(item.choices for item in out)
+        fragments: Final = tuple(
+            itertools.chain.from_iterable(
+                ((choice.index, tool_call) for tool_call in choice.delta.tool_calls or []) for choice in choices
+            )
+        )
+        calls: Final = {
+            (choice, tool_call.index): "".join(
+                other.function.arguments or ""
+                for other_choice, other in fragments
+                if (other_choice, other.index) == (choice, tool_call.index)
+            )
+            for choice, tool_call in fragments
+        }
+        assert calls == {(0, 0): '["Ann"]', (0, 1): '["Bob"]', (1, 0): '["Cy"]'}
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_rewrites_a_stream_itself_lets_no_reasoning_through_unchecked(self) -> None:
+        guardrail: Final = _pii_guardrail(
+            SimpleQueue(), returns_token_map=False, streaming_transform_mode="incremental_diff"
+        )
+
+        async def provider() -> AsyncGenerator[ModelResponseStream, None]:
+            yield _delta_chunk(role="assistant", reasoning_content=f"They are {EMAIL}")
+            yield _stream_chunk(f"Hi {EMAIL}")
+            yield _stream_chunk("", finish_reason="stop")
+
+        stream: Final = UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=CHAT_KEY,
+            response=provider(),
+            request_data=_chat_request(guardrail, _request_log(), stream=True),
+        )
+        out: Final = [item async for item in stream]
+
+        assert "".join(map(_delta_text, out)) == f"Hi {PLACEHOLDER}"
+        assert not any(EMAIL in item.model_dump_json() for item in out)
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_without_a_token_map_still_passes_streamed_tool_calls_through_as_they_arrive(
+        self,
+    ) -> None:
+        guardrail: Final = _pii_guardrail(
+            SimpleQueue(),
+            returns_token_map=False,
+            streaming_transform_mode="incremental_diff",
+            streaming_sampling_rate=1,
+        )
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+        first_fragment: Final = _tool_call_chunk(0, call_id="call_1", name="lookup_profile", arguments="{}")
+        seen_before_the_stream_ends: Final[list[bool]] = []  # mutable-ok: filled as the stream is consumed
+
+        async def provider() -> AsyncGenerator[ModelResponseStream, None]:
+            yield first_fragment
+            seen_before_the_stream_ends.append(True)
+            yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")])
+
+        stream: Final = UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=CHAT_KEY, response=provider(), request_data=_chat_request(guardrail, log, stream=True)
+        )
+        first: Final = await stream.__anext__()
+        released_early: Final = not seen_before_the_stream_ends
+        await stream.aclose()
+
+        assert _streamed_tool_call_arguments([first]) == "{}"
+        assert released_early
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "block_frames",
+        [
+            ('data: {"error": {"message": "blocked"}}\n\n',),
+            (b'data: {"choices": [{"delta": {"content": "blocked"}}]}\n\n', b'data: {"choices": []}\n\n'),
+        ],
+        ids=["error_text", "encoded_block_message"],
+    )
+    async def test_what_another_guardrail_ends_a_blocked_stream_with_reaches_the_client(
+        self, block_frames: tuple[str | bytes, ...]
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+
+        async def guarded() -> AsyncGenerator[object, None]:
+            yield _stream_chunk(f"Writing to {PLACEHOLDER}")
+            yield _tool_call_chunk(0, call_id="call_1", name="lookup_profile", arguments="{}")
+            for frame in block_frames:
+                yield frame
+            yield _stream_chunk("never served", finish_reason="stop")
+
+        served: Final = [item async for item in UnifiedLLMGuardrails().restored_stream(guarded(), request, CHAT_KEY)]
+
+        assert tuple(served[-len(block_frames) :]) == block_frames
+        assert "never served" not in str(served)
+        assert not _streamed_tool_call_arguments(served[: -len(block_frames)])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raises", [True, False], ids=["the_model_fails", "another_guardrail_blocks"])
+    async def test_a_stream_that_is_cut_short_still_serves_the_text_that_came_before(self, raises: bool) -> None:
+        log, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+        served: Final[list[object]] = []  # mutable-ok: what the client had read when the stream failed
+
+        async def cut_short() -> AsyncGenerator[object, None]:
+            for text in ("one ", "two ", "three ", "four ", "five ", "six ", PLACEHOLDER):
+                yield _stream_chunk(text)
+            yield _tool_call_chunk(0, call_id="call_1", name="lookup_profile", arguments="{}")
+            yield _stream_chunk(" seven")
+            yield ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(refusal="I cannot"))])
+            if raises:
+                raise ConnectionError("the model went away")
+            yield "data: blocked\n\n"
+            await proxy_logging.post_call_failure_hook(
+                request_data=request, original_exception=ValueError("blocked"), user_api_key_dict=CHAT_KEY
+            )
+
+        async def read() -> None:
+            async for item in UnifiedLLMGuardrails().restored_stream(cut_short(), request, CHAT_KEY):
+                served.append(item)
+
+        if raises:
+            with pytest.raises(ConnectionError, match="the model went away"):
+                await read()
+        else:
+            await read()
+            assert served.pop() == "data: blocked\n\n"
+
+        deltas: Final = [choice.delta for item in served for choice in item.choices]
+        assert "".join(delta.content or "" for delta in deltas) == f"one two three four five six {EMAIL} seven"
+        assert "".join(getattr(delta, "refusal", None) or "" for delta in deltas) == "I cannot"
+        assert not _streamed_tool_call_arguments(served)
+        assert not token_maps_of(log).restores_reply()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode",
+        [None, "streaming_buffer_until_moderated", "streaming_end_of_stream_only", "streaming_scan_in_background"],
+    )
+    async def test_a_stream_a_block_only_guardrail_checks_is_restored_without_repeating_text_in_every_streaming_mode(
+        self, mode: str | None
+    ) -> None:
+        checker: Final = _ScanCountingGuardrail()
+        if mode is not None:
+            setattr(checker, mode, True)
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        words: Final = [f"word{number} " for number in range(12)]
+
+        async def provider() -> AsyncGenerator[ModelResponseStream, None]:
+            for text in (*words, PLACEHOLDER):
+                yield _stream_chunk(text)
+            yield _stream_chunk("", finish_reason="stop")
+
+        checked: Final = UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=CHAT_KEY,
+            response=provider(),
+            request_data={"guardrail_to_apply": checker, "model": "gpt-4"},
+        )
+        served: Final = [item async for item in UnifiedLLMGuardrails().restored_stream(checked, request, CHAT_KEY)]
+
+        assert "".join(map(_delta_text, served)) == "".join(words) + EMAIL
+        assert checker.scans and EMAIL not in str(checker.scans)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("read_to_the_end", [True, False], ids=["stream_ends", "client_disconnects"])
+    async def test_the_token_map_is_gone_and_the_provider_stream_closed_when_the_stream_is_over(
+        self, read_to_the_end: bool
+    ) -> None:
+        log, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        before: Final = dict(request)
+        closed: Final = asyncio.Event()
+
+        async def provider() -> AsyncGenerator[ModelResponseStream, None]:
+            try:
+                for text in ("Hello ", PLACEHOLDER, ", ", "how ", "are ", "you"):
+                    yield _stream_chunk(text)
+                yield _stream_chunk("", finish_reason="stop")
+            finally:
+                closed.set()
+
+        stream: Final = UnifiedLLMGuardrails().restored_stream(provider(), request, CHAT_KEY)
+        first: Final = await stream.__anext__()
+        kept_while_streaming: Final = token_maps_of(log).restores_reply()
+        if read_to_the_end:
+            _ = [item async for item in stream]
+        await stream.aclose()
+
+        assert EMAIL in _delta_text(first)
+        assert kept_while_streaming and not token_maps_of(log).restores_reply()
+        assert closed.is_set()
+        assert request == before

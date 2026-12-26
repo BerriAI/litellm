@@ -24,6 +24,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.guardrail_token_map import RefusedTokenMap, token_maps_of
 from litellm.litellm_core_utils.url_utils import (
     BlockedAddressError,
     SSRFError,
@@ -312,6 +313,13 @@ def _structured_rows_to_write_back(
     )
 
 
+def _without_token_map(response_json: object) -> object:
+    answer: Final = as_str_mapping(response_json)
+    if answer is None:
+        return "<not logged>" if "token_map" in str(response_json) else response_json
+    return {**answer, "token_map": "<not logged>"} if "token_map" in answer else response_json
+
+
 def _guardrail_response_from_json(response_json: object) -> GenericGuardrailAPIResponse:
     if isinstance(response_json, dict):
         return GenericGuardrailAPIResponse.from_dict(response_json)
@@ -358,6 +366,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         streaming_sampling_rate: int | None = None,
         streaming_transform_mode: Literal["block_only", "incremental_diff"] | None = None,
         streaming_buffer_until_moderated: bool | None = None,
+        supports_token_map: bool | None = None,
         num_retries: int | None = None,
         async_handler: AsyncHTTPHandler | None = None,
         fresh_handler_factory: Callable[[], AsyncHTTPHandler] | None = None,
@@ -416,6 +425,9 @@ class GenericGuardrailAPI(CustomGuardrail):
         )
         if streaming_buffer_until_moderated is not None:
             self.streaming_buffer_until_moderated: bool = streaming_buffer_until_moderated
+
+        self._token_map_is_on: bool = supports_token_map is True
+        self._warned_of_an_ignored_token_map: bool = False
 
         # Set supported event hooks
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
@@ -734,7 +746,7 @@ class GenericGuardrailAPI(CustomGuardrail):
             response.raise_for_status()
             response_json: Final = _DECODED_JSON.validate_python(response.json())
 
-            verbose_proxy_logger.debug("Generic Guardrail API response: %s", response_json)
+            verbose_proxy_logger.debug("Generic Guardrail API response: %s", _without_token_map(response_json))
 
             guardrail_response: Final = _guardrail_response_from_json(response_json)
 
@@ -750,6 +762,18 @@ class GenericGuardrailAPI(CustomGuardrail):
                     blocked_content=True,
                 )
 
+            token_maps: Final = token_maps_of(logging_obj)
+            returned_map: Final = guardrail_response.token_map if input_type == "request" else None
+            if returned_map and not self.supports_token_map():
+                self._warn_once_that_the_token_map_is_ignored()
+            token_map: Final = (
+                token_maps.merged(self.guardrail_name, returned_map)
+                if returned_map is not None and self.supports_token_map()
+                else None
+            )
+            if isinstance(token_map, str):
+                raise RefusedTokenMap(guardrail_name=self.guardrail_name, message=token_map)
+
             checked: Final = self._build_guardrail_return_inputs(
                 texts=texts,
                 images=images,
@@ -759,7 +783,7 @@ class GenericGuardrailAPI(CustomGuardrail):
                 sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
                 guardrail_response=guardrail_response,
             )
-            return self._accept_checked_inputs(inputs, checked, request_data, input_type)
+            accepted: Final = self._accept_checked_inputs(inputs, checked, request_data, input_type)
 
         except GuardrailRaisedException:
             raise
@@ -775,6 +799,23 @@ class GenericGuardrailAPI(CustomGuardrail):
             return self._handle_guardrail_request_error(e, inputs, input_type, logging_obj)
         except Exception as e:
             return self._handle_guardrail_request_error(e, inputs, input_type, logging_obj, is_unreachable=False)
+
+        if token_map is not None:
+            token_maps.keep(self.guardrail_name, token_map)
+        return accepted
+
+    def supports_token_map(self) -> bool:
+        return self._token_map_is_on
+
+    def _warn_once_that_the_token_map_is_ignored(self) -> None:
+        if self._warned_of_an_ignored_token_map:
+            return
+        self._warned_of_an_ignored_token_map = True
+        verbose_proxy_logger.warning(
+            "Guardrail '%s' returned a token_map, which is ignored. The proxy only puts the original values back in the "
+            "reply for a generic_guardrail_api guardrail with supports_token_map: true in its litellm_params.",
+            self.guardrail_name,
+        )
 
     @staticmethod
     def get_config_model() -> type["GuardrailConfigModel"] | None:

@@ -32,6 +32,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 )
 from litellm.constants import JSON_MODE_PREAMBLE_TEXT_KEY
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.guardrail_token_map import loggable_reply
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -613,7 +614,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 if attribute_or_none(choice, "logprobs") is not None:
                     choice.logprobs = _without_alternative_tokens(choice.logprobs)
 
-        verbose_proxy_logger.debug("OpenAI Chat Completions: Processed output response: %s", response)
+        verbose_proxy_logger.debug(
+            "OpenAI Chat Completions: Processed output response: %s", loggable_reply(litellm_logging_obj, response)
+        )
 
         return response
 
@@ -758,7 +761,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
         verbose_proxy_logger.debug(
             "OpenAI Chat Completions: Processed output streaming responses: %s",
-            responses_so_far,
+            loggable_reply(litellm_logging_obj, responses_so_far),
         )
 
         return responses_so_far

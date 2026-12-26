@@ -8,9 +8,11 @@ specifically focusing on metadata extraction and passing.
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from datetime import datetime
 from functools import partial
 from queue import SimpleQueue
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -23,6 +25,8 @@ import litellm
 from litellm import ModelResponse
 from litellm._version import version as litellm_version
 from litellm.exceptions import GuardrailRaisedException, Timeout
+from litellm.litellm_core_utils.guardrail_token_map import MAX_TOKEN_MAP_ENTRIES, token_maps_of
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
@@ -42,7 +46,7 @@ from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guar
 from litellm.litellm_core_utils.prompt_templates.factory import _bedrock_converse_messages_pt
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import Choices, GenericGuardrailAPIInputs, Message
+from litellm.types.utils import CallTypes, Choices, GenericGuardrailAPIInputs, Message
 
 
 @pytest.fixture
@@ -3198,3 +3202,386 @@ class TestToolCallsInResponse:
         guardrailed: Final = await _tool_calls_after(guardrail)
 
         assert guardrailed["tool_calls"] == [_run_shell_call('{"cmd": "echo SECRET-123"}')]
+
+
+EMAIL: Final = "jane.doe@example.com"
+PLACEHOLDER: Final = "<EMAIL_k7f>"
+
+
+def _pii_guardrail(
+    received: SimpleQueue[str],
+    token_map: object = MappingProxyType({PLACEHOLDER: EMAIL}),
+    action: str = "GUARDRAIL_INTERVENED",
+    event_hook: str | list[str] = "pre_call",
+    supports_token_map: bool | str | None = True,
+    **params: object,
+) -> GenericGuardrailAPI:
+    def answer(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        received.put(body["input_type"])
+        answered: Final = {
+            "action": action,
+            "blocked_reason": "no personal data here",
+            "texts": [text.replace(EMAIL, PLACEHOLDER) for text in body["texts"]],
+            "token_map": dict(token_map) if isinstance(token_map, Mapping) else token_map,
+        }
+        return httpx.Response(200, json=answered, request=request)
+
+    return GenericGuardrailAPI(
+        api_base="https://pii.test.guardrail.com",
+        guardrail_name="pii",
+        event_hook=event_hook,
+        default_on=True,
+        supports_token_map=supports_token_map,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+        **params,
+    )
+
+
+def _request_log() -> Logging:
+    return Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        litellm_call_id="call-1",
+        function_id="function-1",
+        start_time=datetime(2026, 1, 1),
+    )
+
+
+def _lookup_call(arguments: str) -> dict[str, object]:
+    return {"id": "call_1", "type": "function", "function": {"name": "lookup_profile", "arguments": arguments}}
+
+
+async def _masked_request(guardrail: GenericGuardrailAPI, log: Logging | None) -> GenericGuardrailAPIInputs:
+    return await guardrail.apply_guardrail(
+        inputs={"texts": [f"My email is {EMAIL}"]}, request_data={}, input_type="request", logging_obj=log
+    )
+
+
+class TestTokenMap:
+    @pytest.mark.parametrize(
+        ("configured", "is_on"),
+        [
+            ({}, False),
+            ({"supports_token_map": False}, False),
+            ({"supports_token_map": True}, True),
+            ({"optional_params": {"supports_token_map": True}}, True),
+        ],
+        ids=["unset", "false", "true", "true_from_the_dashboard"],
+    )
+    def test_token_maps_are_off_unless_the_guardrail_turns_them_on(
+        self, configured: dict[str, object], is_on: bool
+    ) -> None:
+        from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import initialize_guardrail
+        from litellm.types.guardrails import LitellmParams
+
+        litellm_params: Final = LitellmParams.model_validate(
+            {
+                "guardrail": "generic_guardrail_api",
+                "mode": "pre_call",
+                "api_base": "https://pii.test.guardrail.com",
+                "default_on": False,
+                **configured,
+            }
+        )
+
+        with patch("litellm.logging_callback_manager.add_litellm_callback"):
+            guardrail: Final = initialize_guardrail(litellm_params, {"guardrail_name": "pii"})
+
+        assert guardrail.supports_token_map() is is_on
+
+    @pytest.mark.parametrize("vendor", ["wingback", "qostodian_nexus"])
+    def test_a_vendor_guardrail_built_on_the_generic_one_leaves_token_maps_off(self, vendor: str) -> None:
+        from litellm.proxy.guardrails.guardrail_registry import guardrail_initializer_registry
+        from litellm.types.guardrails import LitellmParams
+
+        litellm_params: Final = LitellmParams.model_validate(
+            {
+                "guardrail": vendor,
+                "mode": "pre_call",
+                "api_base": "https://vendor.test.guardrail.com",
+                "api_key": "synthetic-key",
+                "wingback_app_id": "app",
+                "supports_token_map": True,
+            }
+        )
+
+        with patch("litellm.logging_callback_manager.add_litellm_callback"):
+            guardrail: Final = guardrail_initializer_registry[vendor](litellm_params, {"guardrail_name": "pii"})
+
+        assert not guardrail.supports_token_map()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("event_hook", "checks_the_reply"), [("pre_call", False), (["pre_call", "post_call"], True)]
+    )
+    @pytest.mark.parametrize("token_map", [{PLACEHOLDER: EMAIL}, {}], ids=["values", "empty"])
+    async def test_a_token_map_is_kept_and_the_mode_alone_decides_whether_the_guardrail_checks_the_reply(
+        self, token_map: dict[str, str], event_hook: str | list[str], checks_the_reply: bool
+    ) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue(), token_map=token_map, event_hook=event_hook)
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+
+        masked: Final = await _masked_request(guardrail, log)
+
+        runs: Final = guardrail.should_run_guardrail({"litellm_logging_obj": log}, GuardrailEventHooks.post_call)
+        assert masked["texts"] == [f"My email is {PLACEHOLDER}"]
+        assert token_maps_of(log).restoring.values == token_map
+        assert runs is checks_the_reply
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("supports_token_map", [None, False, "false"], ids=["unset", "false", "quoted_false"])
+    @pytest.mark.parametrize("token_map", [{PLACEHOLDER: EMAIL}, "not a map"], ids=["values", "malformed"])
+    async def test_a_token_map_nobody_turned_on_is_ignored_with_one_warning_that_names_the_setting(
+        self, token_map: object, supports_token_map: bool | str | None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from litellm._logging import verbose_proxy_logger
+
+        guardrail: Final = _pii_guardrail(
+            SimpleQueue(), token_map=token_map, supports_token_map=supports_token_map, fail_on_error=False
+        )
+        log: Final = _request_log()
+
+        verbose_proxy_logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+                masked: Final = [await _masked_request(guardrail, log) for _ in range(2)]
+        finally:
+            verbose_proxy_logger.removeHandler(caplog.handler)
+
+        warned: Final = tuple({id(record): record.getMessage() for record in caplog.records}.values())
+        assert [each["texts"] for each in masked] == [[f"My email is {PLACEHOLDER}"]] * 2
+        assert not token_maps_of(log).restores_reply()
+        assert len(warned) == 1 and "supports_token_map: true" in warned[0]
+        assert EMAIL not in warned[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("token_map", "supports_token_map"),
+        [(None, None), ({}, None), ({PLACEHOLDER: EMAIL}, True)],
+        ids=["missing", "empty", "turned_on"],
+    )
+    async def test_an_answer_whose_token_map_is_not_ignored_logs_no_warning(
+        self, token_map: object, supports_token_map: bool | None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from litellm._logging import verbose_proxy_logger
+
+        guardrail: Final = _pii_guardrail(
+            SimpleQueue(), token_map=token_map, supports_token_map=supports_token_map
+        )
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+
+        verbose_proxy_logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+                await _masked_request(guardrail, log)
+        finally:
+            verbose_proxy_logger.removeHandler(caplog.handler)
+
+        assert not caplog.records
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail_on_error", [True, False])
+    @pytest.mark.parametrize("has_request_log", [True, False])
+    async def test_a_token_map_the_request_cannot_restore_refuses_the_request_even_when_failing_open(
+        self, fail_on_error: bool, has_request_log: bool
+    ) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue(), fail_on_error=fail_on_error)
+        log: Final = _request_log() if has_request_log else None
+
+        with pytest.raises(GuardrailRaisedException, match="returned a token_map") as refused:
+            await _masked_request(guardrail, log)
+
+        assert EMAIL not in str(refused.value)
+        assert refused.value.status_code == 400
+        assert not token_maps_of(log).restores_reply()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail_on_error", [True, False])
+    @pytest.mark.parametrize(
+        "token_map",
+        [
+            {PLACEHOLDER: 4111111111111111},
+            [[PLACEHOLDER, EMAIL]],
+            {"": EMAIL},
+            {f"<EMAIL_{number}>": EMAIL for number in range(MAX_TOKEN_MAP_ENTRIES + 1)},
+        ],
+        ids=["number_value", "list", "empty_placeholder", "too_many"],
+    )
+    async def test_a_malformed_token_map_refuses_the_request_even_when_failing_open(
+        self, token_map: object, fail_on_error: bool
+    ) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue(), token_map=token_map, fail_on_error=fail_on_error)
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+
+        with pytest.raises(GuardrailRaisedException, match="does not map up to 1000 non-empty") as refused:
+            await _masked_request(guardrail, log)
+
+        assert refused.value.status_code == 400
+        assert not any(held in str(refused.value) for held in (EMAIL, "4111111111111111", "<EMAIL_"))
+        assert not token_maps_of(log).restores_reply()
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_token_map_refuses_the_request_even_when_the_rest_of_the_answer_is_unusable(self) -> None:
+        def answer(request: httpx.Request) -> httpx.Response:
+            answered: Final = {
+                "action": "GUARDRAIL_INTERVENED",
+                "texts": [f"My email is {PLACEHOLDER}"],
+                "tool_calls": [{"function": "not a function"}],
+                "token_map": "not a map",
+            }
+            return httpx.Response(200, json=answered, request=request)
+
+        guardrail: Final = GenericGuardrailAPI(
+            api_base="https://pii.test.guardrail.com",
+            guardrail_name="pii",
+            supports_token_map=True,
+            fail_on_error=False,
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+        )
+
+        with pytest.raises(GuardrailRaisedException, match="token_map"):
+            await _masked_request(guardrail, _request_log())
+
+    @pytest.mark.asyncio
+    async def test_an_answer_that_cannot_be_applied_leaves_the_reply_to_the_guardrail(self) -> None:
+        received: Final[SimpleQueue[str]] = SimpleQueue()
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            input_type: Final = json.loads(request.content)["input_type"]
+            received.put(input_type)
+            unusable: Final = {
+                "action": "GUARDRAIL_INTERVENED",
+                "texts": [f"My email is {PLACEHOLDER}"],
+                "tool_calls": [{"function": "not a function"}],
+                "token_map": {PLACEHOLDER: EMAIL},
+            }
+            checked: Final = {"action": "GUARDRAIL_INTERVENED", "texts": ["checked"]}
+            return httpx.Response(200, json=unusable if input_type == "request" else checked, request=request)
+
+        guardrail: Final = GenericGuardrailAPI(
+            api_base="https://pii.test.guardrail.com",
+            guardrail_name="pii",
+            supports_token_map=True,
+            fail_on_error=False,
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+        )
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+
+        sent_on: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [f"My email is {EMAIL}"], "tool_calls": [_lookup_call("{}")]},
+            request_data={},
+            input_type="request",
+            logging_obj=log,
+        )
+        kept_a_map: Final = token_maps_of(log).restores_reply()
+        reply: Final = await guardrail.apply_guardrail(
+            inputs={"texts": ["a reply"]}, request_data={}, input_type="response", logging_obj=log
+        )
+
+        assert sent_on["texts"] == [f"My email is {EMAIL}"]
+        assert not kept_a_map
+        assert reply["texts"] == ["checked"]
+        assert [received.get_nowait() for _ in range(received.qsize())] == ["request", "response"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail_on_error", [True, False])
+    async def test_a_blocked_answer_blocks_even_when_its_token_map_is_malformed(self, fail_on_error: bool) -> None:
+        guardrail: Final = _pii_guardrail(
+            SimpleQueue(), token_map="not a map", action="BLOCKED", fail_on_error=fail_on_error
+        )
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+
+        with pytest.raises(GuardrailRaisedException, match="no personal data here"):
+            await _masked_request(guardrail, log)
+
+    @pytest.mark.asyncio
+    async def test_a_token_map_on_a_reply_answer_is_not_kept(self) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue())
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["a reply"]}, request_data={}, input_type="response", logging_obj=log
+        )
+
+        assert not token_maps_of(log).restores_reply()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("in_a_list", [False, True], ids=["object", "wrongly_in_a_list"])
+    async def test_the_debug_log_of_the_guardrail_answer_leaves_the_token_map_out(
+        self, in_a_list: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from litellm._logging import verbose_proxy_logger
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            answered: Final = {"action": "NONE", "token_map": {PLACEHOLDER: EMAIL}}
+            return httpx.Response(200, json=[answered] if in_a_list else answered, request=request)
+
+        guardrail: Final = GenericGuardrailAPI(
+            api_base="https://pii.test.guardrail.com",
+            guardrail_name="pii",
+            supports_token_map=True,
+            fail_on_error=False,
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+        )
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+
+        verbose_proxy_logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
+                await guardrail.apply_guardrail(
+                    inputs={"texts": ["nothing personal"]}, request_data={}, input_type="request", logging_obj=log
+                )
+        finally:
+            verbose_proxy_logger.removeHandler(caplog.handler)
+
+        logged: Final = "\n".join(record.getMessage() for record in caplog.records)
+        assert "Generic Guardrail API response" in logged
+        assert EMAIL not in logged
+
+    @pytest.mark.asyncio
+    async def test_a_token_map_from_a_deployment_level_request_check_refuses_the_request(self) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue())
+        log: Final = _request_log()
+        kwargs: Final[dict[str, object]] = {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": f"My email is {EMAIL}"}],
+            "guardrails": ["pii"],
+            "litellm_logging_obj": log,
+            "metadata": {"user_api_key_request_route": "/v1/chat/completions"},
+        }
+
+        with pytest.raises(GuardrailRaisedException, match="returned a token_map"):
+            await guardrail.async_pre_call_deployment_hook(kwargs, CallTypes.acompletion)
+
+        assert not token_maps_of(log).restores_reply()
+
+    @pytest.mark.asyncio
+    async def test_a_deployment_level_check_the_proxy_already_ran_keeps_the_proxys_token_map(self) -> None:
+        received: Final[SimpleQueue[str]] = SimpleQueue()
+        guardrail: Final = _pii_guardrail(received)
+        log: Final = _request_log()
+        kwargs: Final[dict[str, object]] = {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": f"My email is {PLACEHOLDER}"}],
+            "guardrails": ["pii"],
+            "litellm_logging_obj": log,
+            "metadata": {"user_api_key_request_route": "/v1/chat/completions"},
+        }
+        log.guardrail_token_maps.open_slot("pii")
+        await _masked_request(guardrail, log)
+        guardrail.mark_pre_call_hook_ran(kwargs)
+
+        await guardrail.async_pre_call_deployment_hook(kwargs, CallTypes.acompletion)
+
+        assert token_maps_of(log).restoring.values == {PLACEHOLDER: EMAIL}
+        assert received.qsize() == 1
