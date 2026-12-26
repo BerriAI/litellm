@@ -1244,6 +1244,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._closed_message_text_lengths.append(self._closed_message_text_length)
         self._open_message_text_parts = []
         self._open_message_annotations = ()
+        self._annotation_index = 0
         self._cached_item_id = None
         self._message_output_index = None
         self.sent_message_item_added_event = False

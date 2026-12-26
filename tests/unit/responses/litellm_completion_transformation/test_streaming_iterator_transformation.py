@@ -3198,6 +3198,32 @@ def test_a_citation_streamed_on_a_message_that_later_reasoning_closes_is_in_that
     ]
 
 
+def test_citations_on_a_message_opened_after_reasoning_are_numbered_from_zero() -> None:
+    first: Final = "Linz is in Austria. "
+    second: Final = "It is on the Danube."
+
+    def citation_at(start: int, end: int) -> dict[str, object]:
+        return {
+            "type": "url_citation",
+            "url_citation": {"start_index": start, "end_index": end, "url": "https://example.com/linz", "title": "Linz"},
+        }
+
+    cited_early: Final = _chunk("")
+    cited_early.choices[0].delta.annotations = [citation_at(0, 4)]
+    closing: Final = _chunk("", finish_reason="stop")
+    closing.choices[0].delta.annotations = [citation_at(len(first), len(first) + 2)]
+
+    events: Final = list(
+        _build_iterator(
+            [_chunk(first), cited_early, _unsigned_reasoning_chunk("Which river?"), _chunk(second), closing]
+        )
+    )
+
+    announced: Final = [event for event in events if event.type == "response.output_text.annotation.added"]
+    assert len({event.output_index for event in announced}) == 2
+    assert [event.annotation_index for event in announced] == [0, 0]
+
+
 def test_a_disconnect_during_unsigned_reasoning_after_text_keeps_that_reasoning_in_the_partial_response() -> None:
     plan: Final = "I will check Linz first. "
     iterator: Final = _build_iterator(
