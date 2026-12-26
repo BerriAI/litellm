@@ -431,6 +431,20 @@ def get_session_id_from_request_data(request_data: Mapping[str, object]) -> str 
     return None
 
 
+_ROUTE_HAS_NO_DURING_CALL_STEP: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "guardrail_route_has_no_during_call_step", default=False
+)
+
+
+@contextlib.contextmanager
+def route_without_during_call_step() -> Generator[None]:
+    token: Final = _ROUTE_HAS_NO_DURING_CALL_STEP.set(True)
+    try:
+        yield
+    finally:
+        _ROUTE_HAS_NO_DURING_CALL_STEP.reset(token)
+
+
 _REALTIME_STREAMING_HOOKS: Final = frozenset({GuardrailEventHooks.realtime_input_transcription})
 
 
@@ -1788,8 +1802,31 @@ class CustomGuardrail(CustomLogger):
                 )
             result = EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag(data, self.event_hook, event_type)
             if result is not None:
-                return bool(cast(object, result)) and self.stream_scope_allows(data, event_type)  # cast-ok: helper
+                runs: Final = bool(cast(object, result)) or (  # cast-ok: helper
+                    event_type is GuardrailEventHooks.pre_call
+                    and _ROUTE_HAS_NO_DURING_CALL_STEP.get()
+                    and self._header_tag_moved_check_to_during_call(data, self.event_hook)
+                )
+                return runs and self.stream_scope_allows(data, event_type)
         return self.stream_scope_allows(data, event_type)
+
+    @staticmethod
+    def _header_tag_moved_check_to_during_call(data: object, mode: Mode) -> bool:
+        """Whether only a tag read from the request headers moves this guardrail from pre_call to during_call."""
+        from litellm_enterprise.integrations.custom_guardrail import (
+            EnterpriseCustomGuardrailHelper,  # pyright: ignore[reportUnknownVariableType]  # untyped enterprise package
+        )
+
+        runs_by_tag: Final = cast(  # cast-ok: untyped enterprise helper
+            "Callable[[Mapping[str, object], Mode, GuardrailEventHooks], bool | None]",
+            EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag,  # pyright: ignore[reportUnknownMemberType]  # untyped enterprise package
+        )
+        request: Final[Mapping[str, object]] = _str_keyed_dict(data) or MappingProxyType({})
+        without_headers: Final[Mapping[str, object]] = {**request, "proxy_server_request": {}}
+        return bool(
+            runs_by_tag(request, mode, GuardrailEventHooks.during_call)
+            and runs_by_tag(without_headers, mode, GuardrailEventHooks.pre_call)
+        )
 
     def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:
         return any(self._event_hook_is_event_type(event) for event in events)

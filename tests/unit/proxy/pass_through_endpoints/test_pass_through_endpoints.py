@@ -104,7 +104,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.types import utils as types_utils
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
@@ -7324,6 +7324,117 @@ async def test_pass_through_pre_call_hook_url_hides_every_query_value(
     }
 
 
+class _TagModeGuardrail(CustomGuardrail):
+    def __init__(self, *, event_hook: Mode) -> None:
+        super().__init__(guardrail_name="blocked-word", event_hook=event_hook, default_on=True)
+
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        if any("forbidden" in text for text in inputs.get("texts") or ()):
+            raise HTTPException(status_code=400, detail="blocked by blocked-word")
+        return inputs
+
+
+async def _send_with_tag_mode(
+    mode: Mode, user_agent: str, body: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, list[Mapping[str, object]]]:
+    upstream_bodies: Final[list[Mapping[str, object]]] = []
+
+    def upstream(upstream_request: httpx.Request) -> httpx.Response:
+        upstream_bodies.append(json.loads(upstream_request.read()))
+        return httpx.Response(200, json={"ok": True}, request=upstream_request)
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_TagModeGuardrail(event_hook=mode)])
+    fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
+    try:
+        response: Final = await pass_through_request(
+            request=_client_json_request("/anthropic/v1/messages", b"", [(b"user-agent", user_agent.encode())], body),
+            target="https://api.anthropic.com/v1/messages",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+        return response.status_code, upstream_bodies
+    except ProxyException as refused:
+        return int(refused.code or 0), upstream_bodies
+    finally:
+        cleanup()
+        await fake_client.aclose()
+
+
+_UA_TAG: Final = "User-Agent: claude-cli"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "user_agent", "prompt", "body_tags", "status"),
+    [
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "claude-cli/2.0", "forbidden", None, 400),
+        pytest.param(
+            Mode(tags={_UA_TAG: ["during_call", "post_call"]}, default=["pre_call", "post_call"]),
+            "claude-cli/2.0",
+            "forbidden",
+            None,
+            400,
+        ),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "claude-cli/2.0", "hello", None, 200),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "curl/8.0", "forbidden", None, 400),
+        pytest.param(Mode(tags={_UA_TAG: "post_call"}, default="pre_call"), "claude-cli/2.0", "forbidden", None, 200),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="post_call"), "claude-cli/2.0", "forbidden", None, 200),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}), "claude-cli/2.0", "forbidden", None, 200),
+        pytest.param(Mode(tags={"batch": "during_call"}, default="pre_call"), "curl/8.0", "forbidden", ["batch"], 200),
+    ],
+    ids=[
+        "tag-moves-check-to-during-call",
+        "tag-moves-check-to-during-and-post-call",
+        "clean-prompt",
+        "other-client",
+        "tag-moves-check-to-post-call",
+        "default-never-checked-the-prompt",
+        "no-default",
+        "body-tag",
+    ],
+)
+async def test_pass_through_checks_the_prompt_when_a_user_agent_tag_moves_the_check_to_during_call(
+    mode: Mode,
+    user_agent: str,
+    prompt: str,
+    body_tags: list[str] | None,
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body: Final = {
+        "model": "claude-haiku-5-5",
+        "messages": [{"role": "user", "content": prompt}],
+        **({"metadata": {"tags": body_tags}} if body_tags else {}),
+    }
+
+    answered, upstream_bodies = await _send_with_tag_mode(mode, user_agent, body, monkeypatch)
+
+    assert answered == status
+    assert len(upstream_bodies) == (1 if status == 200 else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("moved_to", "forwarded"), [("during_call", False), ("post_call", True)])
+async def test_pass_through_withholds_the_end_user_id_a_moved_check_cannot_scan(
+    moved_to: str, forwarded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body: Final = {
+        "model": "claude-haiku-5-5",
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"user_id": "user-1"},
+    }
+
+    _, upstream_bodies = await _send_with_tag_mode(
+        Mode(tags={_UA_TAG: moved_to}, default="pre_call"), "claude-cli/2.0", body, monkeypatch
+    )
+
+    assert upstream_bodies[0].get("metadata") == ({"user_id": "user-1"} if forwarded else None)
+
+
 async def _relay_with_trace_headers(
     inbound_headers: dict[str, str] | Headers, forward_headers: bool, *, preserve_trace_context: bool = False
 ):
@@ -8966,6 +9077,61 @@ async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_tea
         )
 
     assert decisions == [runs, runs]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("moved_to", "runs"), [("during_call", True), ("post_call", False)])
+async def test_websocket_passthrough_runs_a_check_a_user_agent_tag_moves_to_during_call(
+    moved_to: str, runs: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.websockets import WebSocketState
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail: Final = CustomGuardrail(
+        guardrail_name="tagged",
+        event_hook=Mode(tags={_UA_TAG: moved_to}, default="pre_call"),
+        default_on=True,
+    )
+    decisions: Final[list[bool]] = []
+
+    def _pre_call(*, user_api_key_dict, data, call_type, endpoint_type=None):
+        decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call))
+        return data
+
+    websocket: Final = MagicMock()
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock()
+    websocket.close = AsyncMock()
+    websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+    websocket.headers = {"user-agent": "claude-cli/2.0"}
+    websocket.client_state = WebSocketState.CONNECTED
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
+            return_value=FakeUpstreamConnect(FakeUpstreamWebSocket("{}")),
+        ),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
+    ):
+        mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_pre_call)
+        mock_proxy_logging.post_call_success_hook = AsyncMock()
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: async_coroutine.close()
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/openai/v1/realtime",
+            accept_websocket=True,
+        )
+
+    assert decisions == [runs]
 
 
 @pytest.mark.asyncio
