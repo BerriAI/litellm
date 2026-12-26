@@ -3603,7 +3603,7 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
     - gen_ai.input.messages (JSON string with parts array)
     - gen_ai.output.messages (JSON string with parts array)
     - gen_ai.usage.input_tokens / output_tokens (new naming)
-    - gen_ai.response.finish_reasons (JSON array)
+    - gen_ai.response.finish_reasons (string array)
 
     See: https://github.com/BerriAI/litellm/issues/17794
     """
@@ -3845,12 +3845,8 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
         mock_span.set_attribute.assert_any_call("gen_ai.usage.output_tokens", 50)
         mock_span.set_attribute.assert_any_call("gen_ai.usage.total_tokens", 150)
 
-    def test_finish_reasons_is_json_array(self):
-        """
-        Test that gen_ai.response.finish_reasons is a proper JSON array.
-
-        Expected: '["stop"]' (not "['stop']")
-        """
+    def test_finish_reasons_is_string_array(self):
+        """gen_ai.response.finish_reasons is string[] in the GenAI conventions."""
         otel = OpenTelemetry()
         mock_span = MagicMock()
 
@@ -3894,9 +3890,7 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
 
         finish_reasons_value = finish_reasons_calls[0][0][1]
 
-        # Verify it's valid JSON (not Python repr)
-        parsed = json.loads(finish_reasons_value)
-        self.assertEqual(parsed, ["stop"])
+        self.assertEqual(finish_reasons_value, ["stop"])
 
     def test_operation_name_is_chat_for_completion(self):
         """
@@ -4891,7 +4885,7 @@ class TestOpenTelemetryResponsesAPI(unittest.TestCase):
 
         raw = self._get_attr(mock_span, "gen_ai.response.finish_reasons")
         self.assertIsNotNone(raw)
-        parsed = json.loads(raw)
+        parsed = raw
         self.assertEqual(parsed, ["completed"])
 
     def test_finish_reasons_incomplete_status(self):
@@ -4906,7 +4900,7 @@ class TestOpenTelemetryResponsesAPI(unittest.TestCase):
         )
 
         raw = self._get_attr(mock_span, "gen_ai.response.finish_reasons")
-        parsed = json.loads(raw)
+        parsed = raw
         self.assertEqual(parsed, ["incomplete"])
 
     # ------------------------------------------------------------------
