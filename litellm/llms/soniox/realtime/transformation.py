@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -56,6 +57,7 @@ from litellm.types.llms.openai import (
     OpenAIRealtimeTranscriptionSessionCreated,
 )
 from litellm.types.realtime import (
+    RealtimeInputAudioTranscriptionDurationUsage,
     RealtimeInputAudioTranscriptionUsage,
     RealtimeResponseTransformInput,
     RealtimeResponseTypedDict,
@@ -82,6 +84,12 @@ _SONIOX_CONTEXT: Final = TypeAdapter(SonioxContext)
 # entry keeps this estimate above Soniox's count
 _MAX_CONTEXT_TOKENS: Final = 8_000
 _CONTEXT_REQUEST_TOKENS: Final = 32
+# Soniox bills context as text tokens but sends no count, so these approximate its usage log, sampled 2026-12-26 on
+# stt-rt-v5 across 15 languages: about one token per four lowercase Latin letters, per two letters of other alphabets,
+# per any other visible character, and four per emoji, plus a fixed overhead and one per string and entry
+_CONTEXT_PIECE: Final = re.compile(r"[a-z\u00df-\u024f\u1e00-\u1eff]{1,4}|[\u0370-\u1dff]{1,2}|\S")
+_EMOJI_EXTRA_TOKENS: Final = 3
+_BILLED_CONTEXT_OVERHEAD_TOKENS: Final = 20
 _CONTEXT_DROPPED: Final = (
     f"Soniox realtime left out the session's prompt and context, since LiteLLM's cautious size estimate puts them "
     f"past Soniox's limit of {_MAX_CONTEXT_TOKENS} context tokens"
@@ -124,7 +132,7 @@ class SonioxStartRequest(SonioxRealtimeOptions):
 
 def _soniox_context(context: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     _SONIOX_CONTEXT.validate_python(context)
-    return context
+    return MappingProxyType({section: value for section, value in context.items() if value is not None})
 
 
 class SonioxSessionOptions(BaseModel):
@@ -280,6 +288,25 @@ def _section_tokens(section: JsonValue) -> int:
 
 def _estimated_context_tokens(context: Mapping[str, JsonValue]) -> int:
     return _CONTEXT_REQUEST_TOKENS + sum(_section_tokens(section) for section in context.values())
+
+
+def _context_pieces(text: str) -> int:
+    return len(_CONTEXT_PIECE.findall(text)) + _EMOJI_EXTRA_TOKENS * sum(character > "\uffff" for character in text)
+
+
+def _billed_context_tokens(started: SonioxStartRequest) -> int:
+    billed_sections: Final = tuple(
+        section
+        for name, section in _context_sections(started.context).items()
+        if name != "translation_terms" or started.translation is not None
+    )
+    items: Final = tuple(
+        chain.from_iterable(section if isinstance(section, list) else (section,) for section in billed_sections)
+    )
+    entries: Final = tuple(item for item in items if isinstance(item, dict))
+    texts: Final = (*(item for item in items if isinstance(item, str)), *_entry_strings(entries))
+    pieces: Final = sum(map(_context_pieces, texts))
+    return _BILLED_CONTEXT_OVERHEAD_TOKENS + pieces + len(texts) + len(entries) if pieces else 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -492,7 +519,7 @@ class SonioxEventTransformer:
             self._final_tokens.clear()
         self._finalizes.append(discards_turn)
 
-    def take_unbilled_usage(self, stream_ms: int = 0) -> RealtimeInputAudioTranscriptionUsage | None:
+    def take_unbilled_usage(self, stream_ms: int = 0) -> RealtimeInputAudioTranscriptionDurationUsage | None:
         billable_ms: Final = max(self._processed_ms, stream_ms)
         unbilled_ms: Final = billable_ms - self._billed_ms
         if unbilled_ms <= 0:
@@ -663,6 +690,7 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
         self._start_notices: tuple[str, ...] = ()
         self._session_id: str = f"sess_{uuid.uuid4().hex}"
         self._started_at: float | None = None
+        self._context_billed: bool = False
 
     @classmethod
     def from_litellm_params(cls, litellm_params: Mapping[str, object], *, drop_params: bool = False) -> Self:
@@ -741,7 +769,19 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
             return None
         if started_at is None:
             return self._transformer.take_unbilled_usage()
-        return self._transformer.take_unbilled_usage(int((self._clock() - started_at) * 1000))
+        audio_usage: Final = self._transformer.take_unbilled_usage(int((self._clock() - started_at) * 1000))
+        context_tokens: Final = self._take_unbilled_context_tokens()
+        if not context_tokens:
+            return audio_usage
+        return duration_usage(
+            audio_usage["seconds"] if audio_usage is not None else 0.0, input_text_tokens=context_tokens
+        )
+
+    def _take_unbilled_context_tokens(self) -> int:
+        if self._start_request is None or self._context_billed:
+            return 0
+        self._context_billed = True
+        return _billed_context_tokens(self._start_request)
 
     def transform_realtime_response(
         self,

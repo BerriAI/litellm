@@ -80,6 +80,7 @@ from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
+from litellm.llms.custom_httpx.stream_close import close_if_supported
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -3046,7 +3047,14 @@ class CustomStreamWrapper:
         cache_hit = False
         if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
             cache_hit = True
-        self._check_max_streaming_duration()
+        try:
+            self._check_max_streaming_duration()
+        except litellm.Timeout:
+            try:
+                close_if_supported(cast(object, self.completion_stream))  # cast-ok: completion_stream is untyped
+            except Exception as e:  # noqa: BLE001  # best-effort cleanup; the Timeout is what the caller must see
+                verbose_logger.debug("CustomStreamWrapper: error closing completion_stream after max duration: %s", e)
+            raise
         try:
             if self.completion_stream is None:
                 self.fetch_sync_stream()
@@ -3855,10 +3863,13 @@ def _coerce_token_details(usage: object, field: str, details_type: type[_TokenDe
     return details_type(**(raw if isinstance(raw, dict) else raw.model_dump()))
 
 
+def _reports_usage(chunk: ModelResponse | ModelResponseStream) -> bool:
+    return "usage" in chunk and chunk["usage"] is not None and not isinstance(chunk["usage"], UnreportedUsage)
+
+
 def _reported_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage | None:
-    if not any("usage" in chunk and chunk["usage"] is not None for chunk in chunks):
-        return None
-    return calculate_total_usage(chunks=chunks)
+    reporting_chunks: Final = tuple(filter(_reports_usage, chunks))
+    return calculate_total_usage(chunks=reporting_chunks) if reporting_chunks else None
 
 
 def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage:

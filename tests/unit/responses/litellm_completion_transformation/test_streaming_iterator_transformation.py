@@ -2674,6 +2674,29 @@ def test_the_partial_response_billed_on_disconnect_carries_the_logging_objects_b
     ), "the bill is priced on the partial's own usage"
 
 
+@pytest.mark.parametrize(
+    ("finish_reason", "status"),
+    [("length", "incomplete"), ("content_filter", "incomplete"), ("stop", "completed")],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_streamed_message_item_done_status_agrees_with_the_terminal_response(
+    finish_reason: str, status: str, sync_mode: bool
+) -> None:
+    iterator: Final = _build_iterator([_chunk("Hello"), _chunk(" wor", finish_reason=finish_reason)])
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    message_item_done: Final = next(
+        event
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and _is_message_item(event)
+    )
+    terminal_message_statuses: Final = [item.status for item in events[-1].response.output if item.type == "message"]
+    assert terminal_message_statuses == [status]
+    assert message_item_done.item.status == status
+
+
 def _serialized_sequence_numbers(events: Iterable[BaseLiteLLMOpenAIResponseObject]) -> list[int]:
     payloads: Final = tuple(json.loads(event.model_dump_json()) for event in events)
     assert all("sequence_number" in payload for payload in payloads), [
@@ -2836,6 +2859,65 @@ def _thinking_chunk(thinking: str, signature: str | None, text_offset: int | Non
     )
 
 
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_web_search_that_finishes_before_the_answer_is_announced_before_the_answer(sync_mode: bool) -> None:
+    call_id: Final = "srvtoolu_01Search"
+    result: Final = {
+        "type": "web_search_tool_result",
+        "tool_use_id": call_id,
+        "content": [{"type": "web_search_result", "url": "https://example.com/one"}],
+    }
+    deltas: Final = (
+        Delta(
+            role="assistant",
+            content="",
+            provider_specific_fields={
+                "web_search_calls": [build_web_search_call(call_id, {}, {"content": []}, status="in_progress")]
+            },
+        ),
+        Delta(
+            content="",
+            provider_specific_fields={
+                "web_search_results": [result],
+                "web_search_calls": [build_web_search_call(call_id, {"query": "one"}, result)],
+            },
+        ),
+        Delta(content="Linz has about 210,000 people."),
+        Delta(content=None),
+    )
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-fable-5-1",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            ModelResponseStream(
+                id=CHAT_COMPLETION_ID,
+                created=1748575031,
+                model="claude-fable-5-1",
+                object="chat.completion.chunk",
+                choices=[
+                    StreamingChoices(index=0, delta=delta, finish_reason="stop" if index == len(deltas) - 1 else None)
+                ],
+            )
+            for index, delta in enumerate(deltas)
+        ),
+        request_input="search",
+        responses_api_request={"tools": [{"type": "web_search"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = (
+        [event.model_dump(exclude_none=True) for event in iterator]
+        if sync_mode
+        else [event.model_dump(exclude_none=True) async for event in iterator]
+    )
+
+    assert [
+        (event["output_index"], event["item"]["type"])
+        for event in events
+        if event["type"] == "response.output_item.added"
+    ] == [(0, "web_search_call"), (1, "message")], "an SDK stream helper indexes items in the order they are added"
+
+
 @pytest.mark.asyncio
 async def test_thinking_streamed_after_text_opens_a_new_reasoning_item_after_the_message() -> None:
     plan: Final = "I will check Linz first. "
@@ -2890,6 +2972,280 @@ async def test_thinking_streamed_after_text_opens_a_new_reasoning_item_after_the
         ("response.output_item.done", 2),
         ("response.output_item.added", 3),
         ("response.output_item.done", 3),
+    ]
+
+
+def _unsigned_reasoning_chunk(reasoning: str) -> ModelResponseStream:
+    return ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="gemini-3-flash-preview",
+        object="chat.completion.chunk",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="", reasoning_content=reasoning))],
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("opening_reasoning", [(), ("Which warehouse first?",)])
+@pytest.mark.asyncio
+async def test_unsigned_reasoning_streamed_after_text_closes_the_message_and_opens_a_new_reasoning_item(
+    sync_mode: bool, opening_reasoning: tuple[str, ...]
+) -> None:
+    plan: Final = "I will check Linz first. "
+    iterator: Final = _build_iterator(
+        [
+            *map(_unsigned_reasoning_chunk, opening_reasoning),
+            _chunk(plan),
+            _unsigned_reasoning_chunk("Linz or Graz? "),
+            _unsigned_reasoning_chunk("Linz."),
+            _chunk("Checking Linz now.", finish_reason="stop"),
+        ]
+    )
+
+    events: Final = list(iterator) if sync_mode else [event async for event in iterator]
+
+    written: Final = [
+        *(("reasoning", text) for text in opening_reasoning),
+        ("message", plan),
+        ("reasoning", "Linz or Graz? Linz."),
+        ("message", "Checking Linz now."),
+    ]
+    done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [(item.type, item.content[0].text) for item in completed] == written
+    assert [
+        (item.id, item.type, item.summary[0]["text"] if item.type == "reasoning" else item.content[0]["text"])
+        for item in done_items
+    ] == [(item.id, kind, text) for item, (kind, text) in zip(completed, written, strict=True)]
+    assert [
+        (event.type, event.output_index, event.delta)
+        for event in events
+        if event.type in ("response.output_text.delta", "response.reasoning_summary_text.delta")
+    ] == [
+        *(
+            ("response.reasoning_summary_text.delta", index, text)
+            for index, text in enumerate(opening_reasoning)
+        ),
+        ("response.output_text.delta", len(opening_reasoning), plan),
+        ("response.reasoning_summary_text.delta", len(opening_reasoning) + 1, "Linz or Graz? "),
+        ("response.reasoning_summary_text.delta", len(opening_reasoning) + 1, "Linz."),
+        ("response.output_text.delta", len(opening_reasoning) + 2, "Checking Linz now."),
+    ], "a delta is written to the item that is open when it arrives"
+    assert [
+        (event.type, event.output_index)
+        for event in events
+        if event.type in ("response.output_item.added", "response.output_item.done")
+    ] == list(
+        chain.from_iterable(
+            (("response.output_item.added", index), ("response.output_item.done", index))
+            for index in range(len(written))
+        )
+    ), "an item is done before the next one is added"
+
+
+def test_unsigned_reasoning_streamed_on_both_sides_of_a_tool_call_after_text_is_all_in_the_completed_response() -> None:
+    iterator: Final = _build_iterator(
+        [
+            _chunk("I will check Linz first. "),
+            _unsigned_reasoning_chunk("Linz or Graz? "),
+            _tool_call_chunk(),
+            _unsigned_reasoning_chunk("Linz."),
+            _chunk("", finish_reason="tool_calls"),
+        ]
+    )
+
+    events: Final = list(iterator)
+
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert "".join(item.content[0].text for item in completed if item.type == "reasoning") == "".join(
+        event.delta for event in events if event.type == "response.reasoning_summary_text.delta"
+    )
+    assert [item.type for item in completed][0] == "message"
+
+
+def _streamed_and_completed_items(
+    chunks: list[ModelResponseStream],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    events: Final = list(_build_iterator(chunks))
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    return (
+        [(event.item.id, event.item.type) for event in events if event.type == "response.output_item.done"],
+        [(item.id, item.type) for item in completed],
+    )
+
+
+def test_unsigned_reasoning_after_text_that_follows_a_thinking_block_completes_with_the_items_it_streamed() -> None:
+    streamed, completed = _streamed_and_completed_items(
+        [
+            _thinking_chunk("Which warehouse first?", "sig-over-nothing", None),
+            _chunk("I will check Linz first. "),
+            _unsigned_reasoning_chunk("Linz or Graz? Linz."),
+            _chunk("Checking Linz now.", finish_reason="stop"),
+        ]
+    )
+
+    assert [kind for _, kind in streamed] == ["reasoning", "message", "reasoning", "message"]
+    assert completed == streamed
+
+
+def test_unsigned_reasoning_after_whitespace_only_text_is_written_to_an_item_that_is_still_open() -> None:
+    events: Final = list(
+        _build_iterator(
+            [
+                _unsigned_reasoning_chunk("Which warehouse first? "),
+                _chunk("\n"),
+                _unsigned_reasoning_chunk("Linz."),
+                _chunk("Checking Linz now.", finish_reason="stop"),
+            ]
+        )
+    )
+
+    done_before_the_later_reasoning: Final = [
+        event.output_index
+        for event in itertools.takewhile(lambda event: getattr(event, "delta", None) != "Linz.", events)
+        if event.type == "response.output_item.done"
+    ]
+    later_reasoning: Final = next(event for event in events if getattr(event, "delta", None) == "Linz.")
+    assert later_reasoning.output_index not in done_before_the_later_reasoning
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_a_citation_sent_after_reasoning_split_the_text_sits_on_the_message_it_cites(signed: bool) -> None:
+    first: Final = "Linz is in Austria. "
+    reasoning: Final = (
+        _thinking_chunk("Which river?", "sig-over-the-first-text", len(first))
+        if signed
+        else _unsigned_reasoning_chunk("Which river?")
+    )
+    cited: Final = "Linz is on the Danube."
+    citation: Final = {
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": len(first) + cited.index("Danube"),
+            "end_index": len(first) + len(cited) - 1,
+            "url": "https://example.com/linz",
+            "title": "Linz",
+        },
+    }
+    across_the_split: Final = {
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": first.index("Austria"),
+            "end_index": len(first) + len("Linz"),
+            "url": "https://example.com/austria",
+            "title": "Austria",
+        },
+    }
+    closing: Final = _chunk("", finish_reason="stop")
+    closing.choices[0].delta.annotations = [across_the_split, citation]
+
+    events: Final = list(_build_iterator([_chunk(first), reasoning, _chunk(cited), closing]))
+
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    cited_spans_by_item: Final = [
+        [item.content[0].text[cite.start_index : cite.end_index] for cite in item.content[0].annotations]
+        for item in completed
+        if item.type == "message"
+    ]
+    assert cited_spans_by_item == [["Austria. "], ["Danube"]]
+    assert [
+        max(cite.end_index for cite in item.content[0].annotations) <= len(item.content[0].text)
+        for item in completed
+        if item.type == "message"
+    ] == [True, True]
+    assert [
+        cited[event.annotation["start_index"] : event.annotation["end_index"]]
+        for event in events
+        if event.type == "response.output_text.annotation.added"
+    ] == ["Danube"]
+
+
+def test_a_citation_streamed_on_a_message_that_later_reasoning_closes_is_in_that_message_done_events() -> None:
+    first: Final = "Linz is in Austria. "
+    cited_early: Final = _chunk("")
+    cited_early.choices[0].delta.annotations = [
+        {
+            "type": "url_citation",
+            "url_citation": {"start_index": 0, "end_index": 4, "url": "https://example.com/linz", "title": "Linz"},
+        }
+    ]
+
+    events: Final = list(
+        _build_iterator(
+            [
+                _chunk(first),
+                cited_early,
+                _unsigned_reasoning_chunk("Which river?"),
+                _chunk("It is on the Danube.", finish_reason="stop"),
+            ]
+        )
+    )
+
+    announced: Final = next(event for event in events if event.type == "response.output_text.annotation.added")
+    part_done: Final = next(
+        event
+        for event in events
+        if event.type == "response.content_part.done" and event.output_index == announced.output_index
+    )
+    item_done: Final = next(
+        event
+        for event in events
+        if event.type == "response.output_item.done" and event.output_index == announced.output_index
+    )
+    assert [first[cite.start_index : cite.end_index] for cite in part_done.part.annotations] == ["Linz"]
+    assert [first[cite["start_index"] : cite["end_index"]] for cite in item_done.item.content[0]["annotations"]] == [
+        "Linz"
+    ]
+
+
+def test_citations_on_a_message_opened_after_reasoning_are_numbered_from_zero() -> None:
+    first: Final = "Linz is in Austria. "
+    second: Final = "It is on the Danube."
+
+    def citation_at(start: int, end: int) -> dict[str, object]:
+        return {
+            "type": "url_citation",
+            "url_citation": {"start_index": start, "end_index": end, "url": "https://example.com/linz", "title": "Linz"},
+        }
+
+    cited_early: Final = _chunk("")
+    cited_early.choices[0].delta.annotations = [citation_at(0, 4)]
+    closing: Final = _chunk("", finish_reason="stop")
+    closing.choices[0].delta.annotations = [citation_at(len(first), len(first) + 2)]
+
+    events: Final = list(
+        _build_iterator(
+            [_chunk(first), cited_early, _unsigned_reasoning_chunk("Which river?"), _chunk(second), closing]
+        )
+    )
+
+    announced: Final = [event for event in events if event.type == "response.output_text.annotation.added"]
+    assert len({event.output_index for event in announced}) == 2
+    assert [event.annotation_index for event in announced] == [0, 0]
+
+
+def test_a_disconnect_during_unsigned_reasoning_after_text_keeps_that_reasoning_in_the_partial_response() -> None:
+    plan: Final = "I will check Linz first. "
+    iterator: Final = _build_iterator(
+        [
+            _chunk(plan),
+            _unsigned_reasoning_chunk("Linz or Graz? Linz."),
+            _chunk("Checking Linz now."),
+            _unsigned_reasoning_chunk("Is the stock "),
+            _unsigned_reasoning_chunk("low?"),
+        ]
+    )
+    streamed: Final = list(itertools.takewhile(lambda event: getattr(event, "delta", None) != "low?", iterator))
+
+    partial: Final = iterator.partial_response_on_disconnect()
+
+    assert streamed, "the stream reached the reasoning written after the text"
+    assert partial is not None
+    assert [(item.type, item.content[0].text) for item in partial.response.output] == [
+        ("message", plan),
+        ("reasoning", "Linz or Graz? Linz."),
+        ("message", "Checking Linz now."),
+        ("reasoning", "Is the stock low?"),
     ]
 
 
@@ -2960,3 +3316,97 @@ async def test_a_refusal_right_after_thinking_written_after_text_completes_as_it
         ["output_text"],
         ["refusal"],
     ]
+
+
+_PLAN: Final = "I will check Linz first. "
+
+
+@pytest.mark.parametrize(
+    ("chunks_after_the_plan", "message_statuses"),
+    [
+        pytest.param(
+            (
+                _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
+                _chunk("Checking Linz", finish_reason="length"),
+            ),
+            ["completed", "incomplete"],
+            id="cut_on_the_text_after_the_thinking",
+        ),
+        pytest.param(
+            (_thinking_chunk("Linz or Graz? Li", "sig-cut", len(_PLAN)), _chunk("", finish_reason="length")),
+            ["completed"],
+            id="cut_on_the_thinking",
+        ),
+        pytest.param(
+            (
+                _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
+                _tool_call_chunk(finish_reason="length"),
+            ),
+            ["completed"],
+            id="cut_on_a_tool_call_after_the_thinking",
+        ),
+        pytest.param(
+            (
+                _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
+                _refusal_chunk("I can't help."),
+                _chunk("", finish_reason="content_filter"),
+            ),
+            ["completed", "incomplete"],
+            id="refused_after_the_thinking",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_cut_turn_that_wrote_thinking_after_text_marks_only_its_last_written_message_incomplete(
+    chunks_after_the_plan: tuple[ModelResponseStream, ...], message_statuses: list[str]
+) -> None:
+    iterator: Final = _build_iterator(
+        [_thinking_chunk("Which warehouse first?", "sig-over-nothing", None), _chunk(_PLAN), *chunks_after_the_plan]
+    )
+
+    events: Final = [event async for event in iterator]
+
+    done_messages: Final = [
+        (event.item.id, event.item.status)
+        for event in events
+        if event.type == "response.output_item.done" and event.item.type == "message"
+    ]
+    finished: Final = next(event.response.output for event in events if event.type == "response.incomplete")
+    assert done_messages == [(item.id, item.status) for item in finished if item.type == "message"]
+    assert [status for _, status in done_messages] == message_statuses
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_message_written_before_a_cut_tool_call_says_incomplete_in_both_events(sync_mode: bool) -> None:
+    iterator: Final = _build_iterator([_chunk("I will run it. "), _tool_call_chunk(finish_reason="length")])
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    done_statuses: Final = [
+        event.item.status
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and _is_message_item(event)
+    ]
+    assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
+    assert done_statuses == ["incomplete"]
+    assert [item.status for item in events[-1].response.output if item.type == "message"] == ["incomplete"]
+
+
+def test_a_citation_for_text_closed_by_reasoning_opens_no_empty_message() -> None:
+    closing: Final = _chunk("", finish_reason="stop")
+    closing.choices[0].delta.annotations = [
+        {
+            "type": "url_citation",
+            "url_citation": {"start_index": 0, "end_index": 4, "url": "https://example.com/linz", "title": "Linz"},
+        }
+    ]
+
+    events: Final = list(
+        _build_iterator([_chunk("Linz is in Austria."), _unsigned_reasoning_chunk("Which river?"), closing])
+    )
+
+    streamed: Final = [event.item.type for event in events if event.type == "response.output_item.done"]
+    completed: Final = next(event for event in events if event.type == "response.completed")
+    assert streamed == ["message", "reasoning"]
+    assert [item.type for item in completed.response.output] == streamed
