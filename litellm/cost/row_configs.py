@@ -98,6 +98,7 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
                         "converse_cache_point",
                         "converse_reasoning_effort_block",
                         "converse_tool_result_images",
+                        "converse_unsigned_reasoning_replay",
                         "invoke_messages",
                         "invoke_prompt",
                         "native_structured_output_by_default",

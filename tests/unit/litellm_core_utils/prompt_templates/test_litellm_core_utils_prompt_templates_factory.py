@@ -1090,6 +1090,101 @@ async def test_bedrock_converse_keeps_dropping_redacted_thinking_for_non_claude_
     assert assistant_content == [{"text": "hello"}]
 
 
+_UNSIGNED_REASONING: Final = ({"type": "thinking", "thinking": "28 is the first multiple of both.", "signature": ""},)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@REASONING_PLACEMENTS
+@pytest.mark.parametrize("model", ["global.moonshotai.kimi-k3.1", "us.zai.glm-5.4"])
+async def test_bedrock_converse_replays_unsigned_reasoning_as_reasoning_to_models_that_take_it_back(
+    use_async: bool, placement: str, model: str
+):
+    """Replayed as text, a model reads its earlier reasoning as something it said aloud and starts writing its
+    reasoning into later answers."""
+    assistant_text: Final = "28"
+    messages: Final = [
+        {"role": "user", "content": "Smallest equal number of pens in 7s and notebooks in 4s?"},
+        _assistant_with_reasoning(placement, _UNSIGNED_REASONING, assistant_text),
+        {"role": "user", "content": "Now 6s and 9s."},
+    ]
+
+    result: Final = (
+        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+            messages=messages, model=model, llm_provider="bedrock"
+        )
+        if use_async
+        else _bedrock_converse_messages_pt(messages=messages, model=model, llm_provider="bedrock")
+    )
+
+    assistant_content: Final = next(m["content"] for m in result if m["role"] == "assistant")
+    assert assistant_content == [
+        {"reasoningContent": {"reasoningText": {"text": _UNSIGNED_REASONING[0]["thinking"]}}},
+        {"text": assistant_text},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_replays_unsigned_reasoning_ahead_of_a_tool_call(use_async: bool):
+    messages: Final = [
+        {"role": "user", "content": "What's the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "thinking_blocks": list(_UNSIGNED_REASONING),
+            "tool_calls": [
+                {
+                    "id": "tooluse_weather_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tooluse_weather_1", "content": "18C, sunny"},
+    ]
+    model: Final = "global.moonshotai.kimi-k3.1"
+
+    result: Final = (
+        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+            messages=messages, model=model, llm_provider="bedrock"
+        )
+        if use_async
+        else _bedrock_converse_messages_pt(messages=messages, model=model, llm_provider="bedrock")
+    )
+
+    assistant_content: Final = next(m["content"] for m in result if m["role"] == "assistant")
+    assert assistant_content == [
+        {"reasoningContent": {"reasoningText": {"text": _UNSIGNED_REASONING[0]["thinking"]}}},
+        {"text": "Checking."},
+        {"toolUse": {"toolUseId": "tooluse_weather_1", "name": "get_weather", "input": {"city": "Paris"}}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("model", ["us.deepseek.r1-v1:0", "moonshotai.kimi-k2.5", "us.anthropic.claude-sonnet-4-6"])
+async def test_bedrock_converse_keeps_replaying_unsigned_reasoning_as_text_to_models_not_opted_in(
+    use_async: bool, model: str
+):
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": list(_UNSIGNED_REASONING)},
+        {"role": "user", "content": "again"},
+    ]
+
+    result: Final = (
+        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+            messages=messages, model=model, llm_provider="bedrock"
+        )
+        if use_async
+        else _bedrock_converse_messages_pt(messages=messages, model=model, llm_provider="bedrock")
+    )
+
+    assistant_content: Final = next(m["content"] for m in result if m["role"] == "assistant")
+    assert assistant_content == [{"text": _UNSIGNED_REASONING[0]["thinking"]}, {"text": "hello"}]
+
+
 CONVERSE_EMPTY_USER_MESSAGES: Final = pytest.mark.parametrize(
     "empty_user_message",
     [

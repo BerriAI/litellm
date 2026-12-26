@@ -72021,6 +72021,7 @@
         "output_cost_per_token_batches": 1.6e-06,
         "output_cost_per_token_flex": 1.6e-06,
         "output_cost_per_token_priority": 5.6e-06,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_native_structured_output": true,
@@ -72029,7 +72030,10 @@
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json",
         "supports_audio_input": false,
         "supports_response_schema": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "zai.glm-4.7-flash": {
         "deprecation_date": "2027-03-30",
@@ -95761,6 +95765,7 @@
         "supports_vision": true
     },
     "moonshotai.kimi-k3": {
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 4.125e-06,
         "cache_creation_input_token_cost_batches": 2.0625e-06,
@@ -95797,6 +95802,7 @@
         "supports_vision": true,
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
         },
@@ -95805,6 +95811,7 @@
         "successor_model": "moonshotai.kimi-k3.1"
     },
     "global.moonshotai.kimi-k3": {
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_batches": 1.875e-06,
@@ -95841,6 +95848,7 @@
         "supports_vision": true,
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
         },
@@ -95852,6 +95860,7 @@
         "alias_of": "global.moonshotai.kimi-k3"
     },
     "us.moonshotai.kimi-k3": {
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 4.125e-06,
         "cache_creation_input_token_cost_batches": 2.0625e-06,
@@ -95888,6 +95897,7 @@
         "supports_vision": true,
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
         },
@@ -101093,6 +101103,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.html",
         "successor_model": "global.zai.glm-5.4",
         "supports_audio_input": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
         "supports_prompt_caching": true,
@@ -101100,7 +101111,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "bedrock/glm-latest": {
         "alias_of": "global.zai.glm-5.4"
@@ -101131,6 +101145,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.html",
         "successor_model": "us.zai.glm-5.4",
         "supports_audio_input": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
         "supports_prompt_caching": true,
@@ -101138,7 +101153,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "amazon.nova-2-5-sonic": {
         "input_cost_per_audio_token": 3e-06,
@@ -101401,6 +101419,7 @@
         "input_cost_per_token_flex": 1.65e-06,
         "input_cost_per_token_priority": 5.775e-06,
         "litellm_provider": "bedrock_converse",
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "token_count_framing": 64,
         "token_count_tokenizer": "kimi_k3",
         "max_input_tokens": 1000000,
@@ -101424,6 +101443,7 @@
         "supports_vision": true,
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
         },
@@ -111842,6 +111862,7 @@
     "bedrock/us-gov-east-1/moonshotai.kimi-k3": {
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
         },
@@ -111866,6 +111887,7 @@
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-gov-east-1/index.json",
         "supports_audio_input": false,
         "supports_bedrock_converse_cache_point": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_prompt_cache_breakpoint": false,
         "supports_prompt_caching": true,
@@ -111881,6 +111903,7 @@
     "bedrock/us-gov-west-1/moonshotai.kimi-k3": {
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
         },
@@ -111905,6 +111928,7 @@
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-gov-west-1/index.json",
         "supports_audio_input": false,
         "supports_bedrock_converse_cache_point": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_prompt_cache_breakpoint": false,
         "supports_prompt_caching": true,
@@ -112234,6 +112258,7 @@
     "moonshotai.kimi-k3.1": {
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false
         },
         "cache_creation_input_token_cost": 5.5e-06,
@@ -112267,6 +112292,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3-1-highspeed.md",
         "supports_audio_input": false,
         "supports_bedrock_converse_cache_point": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_none_reasoning_effort": true,
         "supports_prompt_cache_breakpoint": false,
@@ -112281,6 +112307,7 @@
     "us.moonshotai.kimi-k3.1": {
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false
         },
         "cache_creation_input_token_cost": 5.5e-06,
@@ -112314,6 +112341,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3-1-highspeed.md",
         "supports_audio_input": false,
         "supports_bedrock_converse_cache_point": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_none_reasoning_effort": true,
         "supports_prompt_cache_breakpoint": false,
@@ -112328,6 +112356,7 @@
     "global.moonshotai.kimi-k3.1": {
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false
         },
         "cache_creation_input_token_cost": 5e-06,
@@ -112361,6 +112390,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3-1-highspeed.md",
         "supports_audio_input": false,
         "supports_bedrock_converse_cache_point": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_none_reasoning_effort": true,
         "supports_prompt_cache_breakpoint": false,
@@ -112375,6 +112405,7 @@
     "in.moonshotai.kimi-k3.1": {
         "bedrock_provider_config": {
             "supports_converse_cache_point": false,
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_regex_lookaround": false
         },
         "cache_creation_input_token_cost": 5.5e-06,
@@ -112408,6 +112439,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3-1-highspeed.md",
         "supports_audio_input": false,
         "supports_bedrock_converse_cache_point": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_none_reasoning_effort": true,
         "supports_prompt_cache_breakpoint": false,
@@ -152929,6 +152961,7 @@
         "output_cost_per_token_priority": 7.7e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-4.md",
         "supports_audio_input": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
         "supports_prompt_caching": true,
@@ -152937,7 +152970,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "us.zai.glm-5.4": {
         "cache_creation_input_token_cost": 1.925e-06,
@@ -152962,6 +152998,7 @@
         "output_cost_per_token_priority": 8.47e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-4.md",
         "supports_audio_input": false,
+        "supports_bedrock_converse_unsigned_reasoning_replay": true,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
         "supports_prompt_caching": true,
@@ -152970,7 +153007,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "fal_ai/alibaba/happy-wan/text-to-video": {
         "litellm_provider": "fal_ai",
