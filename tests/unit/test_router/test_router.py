@@ -16814,6 +16814,12 @@ async def _shared_deployments_cooled_after(
         ),
         pytest.param(
             {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"OpenAI-Organization": " "}},
+            litellm.AuthenticationError,
+            id="blank_organization_header_sent_in_place_of_the_deployment_one",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
             {"headers": {"openai-organization": "org-caller"}},
             litellm.AuthenticationError,
             id="lowercase_openai_organization_in_headers",
@@ -16968,13 +16974,6 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
             litellm.AuthenticationError,
             None,
             id="litellm_key_header",
-        ),
-        pytest.param(
-            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
-            {"extra_headers": {"OpenAI-Organization": " "}},
-            litellm.AuthenticationError,
-            None,
-            id="blank_credential_header",
         ),
         pytest.param(
             {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
