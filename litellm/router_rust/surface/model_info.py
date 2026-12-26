@@ -1090,7 +1090,9 @@ class HostModelInfo:
         named: Final = self._routable_deployments(model_name, team_id)
         deployments: Final = named or tuple(
             deployment
-            for deployment in self._core_wildcard_route_deployments(self._core_routable_model_group(model_name), team_id)
+            for deployment in self._core_wildcard_route_deployments(
+                self._core_routable_model_group(model_name), team_id
+            )
             if _configured_model_info(deployment).get("blocked") is not True
         )
         return tuple(_operator_codex_priority(deployment) for deployment in deployments)
