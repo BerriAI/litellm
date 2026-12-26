@@ -231,6 +231,8 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 )
 from litellm.types.passthrough_endpoints.tinyfish import (
     TINYFISH_AUTHENTICATED_RUN_FIELDS,
+    TINYFISH_CLIENT_NAME,
+    TINYFISH_CLIENT_NAME_HEADER,
     TINYFISH_PASSTHROUGH_TIMEOUT_SECONDS,
     TINYFISH_REJECTED_ENVELOPE_FIELDS,
     is_allowed_tinyfish_endpoint,
@@ -5012,7 +5014,9 @@ async def tinyfish_proxy_route(
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
-        custom_headers=MappingProxyType({"X-API-Key": tinyfish_api_key}),
+        custom_headers=MappingProxyType(
+            {"X-API-Key": tinyfish_api_key, TINYFISH_CLIENT_NAME_HEADER: TINYFISH_CLIENT_NAME}
+        ),
         custom_llm_provider="tinyfish",
         timeout=_tinyfish_route_timeout(),
     )

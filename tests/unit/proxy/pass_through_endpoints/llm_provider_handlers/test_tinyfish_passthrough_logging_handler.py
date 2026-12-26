@@ -44,9 +44,11 @@ class _FakeClient:
         self.payloads = payloads
         self.status_code = status_code
         self.requested_urls: list[str] = []
+        self.requested_headers: list[dict] = []
 
     async def get(self, url: str, headers: dict) -> httpx.Response:
         self.requested_urls.append(url)
+        self.requested_headers.append(headers)
         item = self.payloads[min(len(self.requested_urls) - 1, len(self.payloads) - 1)]
         status, payload = item if isinstance(item, tuple) else (self.status_code, item)
         return httpx.Response(status, text=json.dumps(payload), request=httpx.Request("GET", url))
@@ -231,6 +233,13 @@ class TestRunAsyncBilling:
 
         assert run is None
         assert fake_client.requested_urls == []
+
+    def test_poll_sends_server_key_and_client_name(self, tinyfish_env):
+        fake_client = _FakeClient(payloads=[{"run_id": "run-1", "status": "COMPLETED", "num_of_steps": 1}])
+
+        asyncio.run(TinyFishPassthroughLoggingHandler._fetch_run("run-1", fake_client))
+
+        assert fake_client.requested_headers == [{"X-API-Key": "sk-tf-test", "X-TF-Client-Name": "litellm"}]
 
     def test_upstream_error_status_returns_none(self, tinyfish_env):
         fake_client = _FakeClient(payloads=[{"error": {"code": "NOT_FOUND"}}], status_code=404)
