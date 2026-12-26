@@ -13,6 +13,7 @@ use crate::py::{Dict, as_str, entries, get, get_or_none, has, safe_dumps, text};
 use crate::redaction::{redacted_request_body, redacted_response, should_redact};
 use crate::stamps::classifier_audit;
 use crate::text::masked_ip_text;
+use crate::web_search::with_web_search_ciphertexts_kept;
 use crate::{RowError, SpendLogRowBuilder};
 
 const RESPONSES_CALL_TYPES: [&str; 2] = ["responses", "aresponses"];
@@ -266,11 +267,23 @@ impl SpendLogRowBuilder {
         } else {
             response
         };
-        let wrapper = self.sanitize_body(&[(text("response"), response)], true, true);
-        match get_or_none(&wrapper, "response") {
+        let body = [(text("response"), response)];
+        let sanitized = match self.sanitize_body(&body, true, true) {
+            Value::Dict(fields) => fields
+                .into_iter()
+                .find_map(|(key, value)| (as_str(&key) == Some("response")).then_some(value))
+                .unwrap_or(Value::None),
+            _ => Value::None,
+        };
+        let stored = if input.keeps_web_search_ciphertext {
+            with_web_search_ciphertexts_kept(&body[0].1, sanitized)
+        } else {
+            sanitized
+        };
+        match stored {
             Value::None => Ok("{}".to_owned()),
             Value::Str(content) => Ok(content.replace('\0', "")),
-            sanitized => safe_dumps(sanitized, true),
+            sanitized => safe_dumps(&sanitized, true),
         }
     }
 

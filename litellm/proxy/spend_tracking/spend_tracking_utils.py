@@ -6,7 +6,7 @@ import secrets
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from datetime import datetime as dt
-from functools import partial
+from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 
@@ -1039,6 +1039,68 @@ def _bounded_compaction_summary(
         return _compaction_summary_for_db(value)
     summary: Final = compaction_summary(parent) if key == "encrypted_content" else None
     return None if summary is None else with_compaction_summary(value, _compaction_summary_for_db(summary))
+
+
+@lru_cache(maxsize=1024)
+def _route_runs_anthropic_chat_transformation(model: str, provider: str) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+    from litellm.utils import ProviderConfigManager
+
+    try:
+        config: Final = ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders(provider))
+    except (BadRequestError, BaseLLMException, ValueError, TypeError, KeyError):
+        return False
+    return isinstance(config, AnthropicConfig)
+
+
+def keeps_web_search_ciphertext(payload: Mapping[str, object] | None) -> bool:
+    model: Final = None if payload is None else payload.get("model")
+    provider: Final = None if payload is None else payload.get("custom_llm_provider")
+    return (
+        payload is not None
+        and payload.get("call_type") in _RESPONSES_CALL_TYPES
+        and isinstance(model, str)
+        and isinstance(provider, str)
+        and _route_runs_anthropic_chat_transformation(model, provider)
+    )
+
+
+_WEB_SEARCH_RESULTS_PATH: Final = ("choices", "message", "provider_specific_fields", "web_search_results", "content")
+
+
+def _with_whole_web_search_ciphertext(
+    stored: Mapping[str, object], sanitized: Mapping[str, object]
+) -> Mapping[str, object]:
+    ciphertext: Final = stored.get("encrypted_content")
+    if stored.get("type") != "web_search_result" or not isinstance(ciphertext, str):
+        return sanitized
+    return {key: ciphertext if key == "encrypted_content" else value for key, value in sanitized.items()}
+
+
+def _with_web_search_ciphertexts_kept(
+    stored: object, sanitized: object, path: tuple[str, ...] = _WEB_SEARCH_RESULTS_PATH
+) -> object:
+    stored_items: Final = as_object_list(stored)
+    sanitized_items: Final = as_object_list(sanitized)
+    if stored_items is not None and sanitized_items is not None and len(stored_items) == len(sanitized_items):
+        return [
+            _with_web_search_ciphertexts_kept(stored_item, item, path)
+            for stored_item, item in zip(stored_items, sanitized_items, strict=True)
+        ]
+    stored_fields: Final = as_str_mapping(stored)
+    sanitized_fields: Final = as_str_mapping(sanitized)
+    if stored_fields is None or sanitized_fields is None:
+        return sanitized
+    if not path:
+        return _with_whole_web_search_ciphertext(stored_fields, sanitized_fields)
+    if path[0] not in stored_fields:
+        return sanitized
+    return {
+        key: _with_web_search_ciphertexts_kept(stored_fields[path[0]], value, path[1:]) if key == path[0] else value
+        for key, value in sanitized_fields.items()
+    }
 
 
 def _sanitize_request_body_for_spend_logs_payload(

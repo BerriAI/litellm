@@ -327,6 +327,7 @@ def spend_log_row_input(
         _string_or_empty,  # pyright: ignore[reportPrivateUsage]  # the router lookup key is read the logging payload's way
         get_spend_logs_id,
         is_no_log_call,
+        keeps_web_search_ciphertext,
         should_store_prompts_and_responses_in_spend_logs,
     )
 
@@ -436,6 +437,7 @@ def spend_log_row_input(
         if metadata.get("status") == "failure"
         else False,
         "route_call_type": _adapter_route_call_type(call_type if isinstance(call_type, str) else None, metadata),
+        "keeps_web_search_ciphertext": keeps_web_search_ciphertext(payload),
         "snapshotless_cost_breakdown": _bounded(
             _snapshotless_cost_breakdown(kwargs)  # pyright: ignore[reportArgumentType]  # main types the kwargs keys as object
         )
