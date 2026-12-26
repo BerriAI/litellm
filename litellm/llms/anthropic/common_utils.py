@@ -155,6 +155,28 @@ ANTHROPIC_ERROR_STATUS_CODE_MAP: Final = MappingProxyType(
 )
 
 
+_STREAM_ERROR_FRAME_STATUS_CODE_MAP: Final = MappingProxyType(
+    {
+        **ANTHROPIC_ERROR_STATUS_CODE_MAP,
+        "billing_error": 402,
+        "conflict_error": 409,
+        "request_too_large": 413,
+        "overloaded_error": 500,
+    }
+)
+
+
+def anthropic_stream_error(frame: Mapping[str, object]) -> "AnthropicStreamFrameError":
+    """An `event: error` frame as the error Anthropic's HTTP answer with the same error type would have produced."""
+    error: Final = frame.get("error")
+    fields: Final[Mapping[str, object]] = error if isinstance(error, Mapping) else {}
+    error_type: Final = fields.get("type")
+    return AnthropicStreamFrameError(
+        message=str(fields.get("message") or frame),
+        status_code=_STREAM_ERROR_FRAME_STATUS_CODE_MAP.get(str(error_type), 500),
+    )
+
+
 def anthropic_error_frame_exception(error_type: str, message: str, status_code: int, model: str) -> Exception:
     """The exception the pre-stream mapping raises for an HTTP answer carrying this frame's body and status, so a
     retry policy's per-class budget governs an `event: error` frame the way it governs the same error before the
@@ -940,6 +962,10 @@ class AnthropicError(BaseLLMException):
         headers: httpx.Headers | None = None,
     ):
         super().__init__(status_code=status_code, message=message, headers=headers)
+
+
+class AnthropicStreamFrameError(AnthropicError):
+    """An `event: error` frame of a stream the provider already answered with HTTP 200."""
 
 
 _MODEL_LIST_PAGE_CAP: Final = 20

@@ -3708,6 +3708,7 @@ class CustomStreamWrapper:
         lifecycle event the bridge never forwards as its first chunk).
         """
         from litellm.exceptions import MidStreamFallbackError
+        from litellm.llms.anthropic.common_utils import AnthropicStreamFrameError
 
         if isinstance(e, MidStreamFallbackError):
             self._restore_consumer_correlation_context()
@@ -3763,7 +3764,8 @@ class CustomStreamWrapper:
         # Raise non-retriable client errors directly (skip fallback).
         # Exception: 429 (rate-limit) IS retriable/transient — allow it
         # through so the Router can switch to a different model group.
-        if not _is_transport_timeout(e) and (
+        fallback_eligible_at_any_status: Final = _is_transport_timeout(e) or isinstance(e, AnthropicStreamFrameError)
+        if not fallback_eligible_at_any_status and (
             _skips_stream_fallback(mapped_status_code) or _skips_stream_fallback(original_status_code)
         ):
             raise mapped_exception
