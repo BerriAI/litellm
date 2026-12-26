@@ -2003,7 +2003,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # - Standard JSON Schema format (lowercase types)
                 # - Supports additionalProperties
                 # - No propertyOrdering needed
-                json_schema: Final[Mapping[str, object]] = schema
+                json_schema: Final = cast(Mapping[str, JsonValue], schema)  # cast-ok: response_format is JSON
                 optional_params["response_json_schema"] = with_pins_that_fit(
                     partial(build_json_schema, json_schema),
                     pin_consts and has_const(cast(JsonValue, schema)),  # cast-ok: response schemas are JSON

@@ -33,6 +33,7 @@ from litellm.llms.gemini.common_utils import (
     GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO,
     map_openai_size_to_gemini_image_config,
 )
+from litellm.llms.vertex_ai.json_schema_branch_copies import declare_branch_required_names
 from litellm.llms.vertex_ai.request_labels import (
     VERTEX_REQUEST_LABELS_MAX,
     resolve_vertex_request_labels,
@@ -1542,7 +1543,13 @@ def parameters_json_schema_for(
     return pinned
 
 
-def build_json_schema(parameters: Mapping[str, object], pin_consts: bool = True) -> dict[str, object]:
+def _with_pinned_consts(parameters: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    pinned: Final = deepcopy(dict(parameters))
+    _pin_scalar_consts(pinned, pins_empty_string=True)
+    return pinned
+
+
+def build_json_schema(parameters: Mapping[str, JsonValue], pin_consts: bool = True) -> JsonValue:
     """
     Build a JSON Schema for use with Gemini's responseJsonSchema parameter.
 
@@ -1552,23 +1559,21 @@ def build_json_schema(parameters: Mapping[str, object], pin_consts: bool = True)
     - Does NOT filter fields (allows additionalProperties)
     - Preserves $defs/$ref (Gemini 2.0+ supports JSON Schema references natively)
 
+    Required names defined only in branches are declared on their node, as declare_branch_required_names says.
+
     Parameters:
-        parameters: Mapping - the JSON schema to process, left unchanged
+        parameters: the JSON schema to process, left unchanged
+        pin_consts: whether to send each scalar `const` as a one-value `enum` everywhere in the schema
 
     Returns:
-        dict - the processed schema in standard JSON Schema format
+        a new schema in standard JSON Schema format
     """
     # The OpenAPI-specific fixes (unpack_defs, add_object_type, convert_anyof, etc.)
     # are only required for responseSchema (Gemini 1.5) and can break valid
     # JSON Schema by adding conflicting fields to $ref nodes.
     # See: https://blog.google/technology/developers/gemini-api-structured-outputs/
-    schema: Final = deepcopy(dict(parameters))
-    if pin_consts:
-        _pin_scalar_consts(
-            cast(JsonValue, schema),  # cast-ok: response schemas are JSON request data
-            pins_empty_string=True,
-        )
-    return schema
+    schema: Final = _with_pinned_consts(parameters) if pin_consts else dict(parameters)
+    return declare_branch_required_names(schema)
 
 
 _build_json_schema = build_json_schema
