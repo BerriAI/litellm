@@ -34,7 +34,7 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
-from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
@@ -56,6 +56,18 @@ _OPTIONAL_CACHE_AMOUNT_ADAPTER: Final[TypeAdapter[str | bytes | int | float | No
     str | bytes | int | float | None, config=ConfigDict(strict=True, hide_input_in_errors=True)
 )
 _CALLBACK_FIELDS: Final = TypeAdapter(dict[str, object])
+_METADATA_BUCKETS: Final = ("litellm_metadata", "metadata")
+
+
+def _metadata_field(container: Mapping[str, object], *keys: str) -> object | None:
+    for bucket_name in _METADATA_BUCKETS:
+        bucket: Final = as_str_mapping(container.get(bucket_name))
+        if bucket is None:
+            continue
+        for key in keys:
+            if (value := bucket.get(key)) is not None:
+                return value
+    return None
 
 
 # Redis Lua script for atomic float increment with TTL.
@@ -184,13 +196,15 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         After a successful LLM call, increment the session spend by the response cost.
         """
         try:
-            litellm_params: Final = kwargs.get("litellm_params") or {}
-            metadata: Final = litellm_params.get("metadata") or {}
-            session_id: Final = metadata.get("session_id")
+            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
+            litellm_params: Final = as_str_mapping(callback_fields.get("litellm_params"))
+            if litellm_params is None:
+                return
+            session_id: Final = _metadata_field(litellm_params, "session_id")
             if session_id is None:
                 return
 
-            agent_id: Final = metadata.get("agent_id")
+            agent_id: Final = _metadata_field(litellm_params, "actor_agent_id", "agent_id")
             if agent_id is None:
                 return
 
@@ -207,7 +221,6 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             if max_budget is None:
                 return
 
-            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
             response_cost: Final = cost_left_after_failed_attempts(
                 callback_fields, finite_cost(charged_poll_cost(callback_fields)) or 0.0
             )
@@ -243,19 +256,13 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
     ) -> None:
         await self.async_log_success_event(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
 
-    def _get_session_id(self, data: dict) -> str | None:
+    def _get_session_id(self, data: Mapping[str, object]) -> str | None:
         """Extract session_id from request metadata."""
-        metadata: Final = data.get("metadata") or {}
-        session_id = metadata.get("session_id")
-        if session_id is not None:
-            return str(session_id)
-
-        litellm_metadata: Final = data.get("litellm_metadata") or {}
-        session_id = litellm_metadata.get("session_id")
-        if session_id is not None:
-            return str(session_id)
-
-        return None
+        request_data: Final = as_str_mapping(data)
+        if request_data is None:
+            return None
+        session_id: Final = _metadata_field(request_data, "session_id")
+        return str(session_id) if session_id is not None else None
 
     def _get_max_budget_per_session(self, user_api_key_dict: UserAPIKeyAuth) -> float | None:
         """Extract max_budget_per_session from agent litellm_params."""
