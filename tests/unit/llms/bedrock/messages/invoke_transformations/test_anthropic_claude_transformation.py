@@ -1604,6 +1604,102 @@ def test_bedrock_clear_thinking_converts_legacy_enabled_budget_to_effort():
     assert request["output_config"]["effort"] == "high"
 
 
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+def test_clear_thinking_rounds_an_unsupported_xhigh_up_to_max_on_bedrock():
+    from litellm.types.router import GenericLiteLLMParams
+
+    adaptive_models: Final = tuple(
+        model
+        for model, row in litellm.model_cost.items()
+        if row.get("litellm_provider") == "bedrock_converse" and row.get("supports_adaptive_thinking")
+    )
+
+    def sent_effort(model: str) -> object:
+        return (
+            AmazonAnthropicClaudeMessagesConfig()
+            .transform_anthropic_messages_request(
+                model=model,
+                messages=[{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+                anthropic_messages_optional_request_params={
+                    "max_tokens": 32000,
+                    "thinking": {"type": "enabled", "budget_tokens": 31999},
+                    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+                },
+                litellm_params=GenericLiteLLMParams(),
+                headers={},
+            )
+            .get("output_config", {})
+            .get("effort")
+        )
+
+    sent_xhigh_without_support: Final = tuple(
+        model
+        for model in adaptive_models
+        if sent_effort(model) == "xhigh" and not litellm.model_cost[model].get("supports_xhigh_reasoning_effort")
+    )
+
+    max_without_xhigh: Final = tuple(
+        model
+        for model in adaptive_models
+        if litellm.model_cost[model].get("supports_max_reasoning_effort")
+        and not litellm.model_cost[model].get("supports_xhigh_reasoning_effort")
+    )
+
+    assert "us.anthropic.claude-sonnet-4-6" in max_without_xhigh
+    assert sent_xhigh_without_support == ()
+    assert tuple(model for model in max_without_xhigh if sent_effort(model) != "max") == ()
+
+
+def _clear_thinking_effort(model_info: dict[str, object] | None) -> object:
+    from litellm.types.router import GenericLiteLLMParams
+
+    return (
+        AmazonAnthropicClaudeMessagesConfig()
+        .transform_anthropic_messages_request(
+            model="us.anthropic.claude-sonnet-4-6",
+            messages=[{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+            anthropic_messages_optional_request_params={
+                "max_tokens": 32000,
+                "thinking": {"type": "enabled", "budget_tokens": 31999},
+                "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+            },
+            litellm_params=GenericLiteLLMParams(model_info=model_info),
+            headers={},
+        )
+        .get("output_config", {})
+        .get("effort")
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_info", "expected_effort"),
+    [
+        ({"reasoning_effort_levels": ["low", "medium", "high"]}, "high"),
+        ({"reasoning_effort_levels": ["medium", "max"], "reasoning_effort_rounding": "down"}, "medium"),
+        ({"reasoning_effort_levels": ["xhigh"]}, "max"),
+        ({"reasoning_effort_levels": ["low", "xhigh"]}, "low"),
+        ({"reasoning_effort_levels": ["minimal", "max"], "reasoning_effort_rounding": "down"}, "low"),
+    ],
+)
+def test_clear_thinking_rounds_the_derived_effort_to_the_deployment_levels(
+    model_info: dict[str, object], expected_effort: str
+) -> None:
+    assert _clear_thinking_effort(model_info) == expected_effort
+
+
+def test_clear_thinking_ignores_levels_another_deployment_copied_onto_the_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog_effort: Final = _clear_thinking_effort(None)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "bedrock/us.anthropic.claude-sonnet-4-6",
+        {**litellm.model_cost["us.anthropic.claude-sonnet-4-6"], "reasoning_effort_levels": ["low", "medium", "high"]},
+    )
+
+    assert _clear_thinking_effort({"id": "sibling-deployment"}) == catalog_effort
+
+
 def test_resolve_clear_thinking_budget_tokens_honors_explicit_zero():
     """A truthiness guard would treat an explicit ``budget_tokens=0`` as missing
     and silently substitute the Bedrock minimum. The resolver must honor ``0``

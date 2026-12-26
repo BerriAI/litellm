@@ -14,8 +14,13 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
+from litellm.litellm_core_utils.reasoning_effort_strength import (
+    REASONING_EFFORT_STRENGTH_ORDER,
+    nearest_declared_reasoning_effort,
+)
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING,
+    REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT,
     AnthropicConfig,
 )
 from litellm.llms.anthropic.common_utils import (
@@ -295,6 +300,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         anthropic_messages_request: dict[str, object],
         model: str,
         drop_params: bool,
+        deployment_model_info: Mapping[str, object] | None = None,
     ) -> bool:
         """
         Bedrock rejects ``clear_thinking_20251015`` context-management edits unless
@@ -332,7 +338,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             if t == "enabled":
                 budget_tokens: Final = self._resolve_clear_thinking_budget_tokens(thinking.get("budget_tokens"))
                 self._inject_adaptive_thinking_for_clear_thinking(
-                    anthropic_messages_request, budget_tokens, model, drop_params
+                    anthropic_messages_request, budget_tokens, model, drop_params, deployment_model_info
                 )
                 return True
             verbose_logger.debug(
@@ -352,7 +358,9 @@ class AmazonAnthropicClaudeMessagesConfig(
             return False
 
         if is_adaptive_thinking_model:
-            self._inject_adaptive_thinking_for_clear_thinking(anthropic_messages_request, budget, model, drop_params)
+            self._inject_adaptive_thinking_for_clear_thinking(
+                anthropic_messages_request, budget, model, drop_params, deployment_model_info
+            )
             return True
 
         anthropic_messages_request["thinking"] = {
@@ -384,8 +392,47 @@ class AmazonAnthropicClaudeMessagesConfig(
             return "medium"
         return "low"
 
+    @classmethod
+    def _declared_effort_from_thinking_budget(
+        cls, budget_tokens: int, model: str, deployment_model_info: Mapping[str, object] | None
+    ) -> str:
+        """A deployment's own levels round the effort the way they round a caller's, less an xhigh
+        the model does not declare. Without a usable level, that xhigh becomes max when the model
+        has it, else high, matching the bridge's Bedrock effort ceiling."""
+        from litellm.litellm_core_utils.reasoning_effort_capability import (
+            deployment_reasoning_effort_levels,
+            deployment_reasoning_effort_rounding,
+        )
+
+        effort: Final = cls._effort_from_thinking_budget(budget_tokens)
+        tiers: Final = frozenset(
+            level
+            for level in REASONING_EFFORT_STRENGTH_ORDER
+            if AnthropicConfig._supports_effort_level(model, level, "bedrock")  # pyright: ignore[reportPrivateUsage]  # the tiers the bridge reads for this model
+        )
+        takes_xhigh: Final = not tiers or "xhigh" in tiers
+        usable: Final = tuple(
+            level
+            for level in deployment_reasoning_effort_levels(deployment_model_info) or ()
+            if level in REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT and (takes_xhigh or level != "xhigh")
+        )
+        if usable:
+            return REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT[
+                nearest_declared_reasoning_effort(
+                    effort, usable, deployment_reasoning_effort_rounding(deployment_model_info)
+                )
+            ]
+        if effort != "xhigh" or takes_xhigh:
+            return effort
+        return "max" if "max" in tiers else "high"
+
     def _inject_adaptive_thinking_for_clear_thinking(
-        self, anthropic_messages_request: dict[str, object], budget_tokens: int, model: str, drop_params: bool
+        self,
+        anthropic_messages_request: dict[str, object],
+        budget_tokens: int,
+        model: str,
+        drop_params: bool,
+        deployment_model_info: Mapping[str, object] | None = None,
     ) -> None:
         """Adaptive-thinking models (Opus 4.7/4.8, Fable 5) reject
         ``thinking.type=enabled`` on Bedrock. Use ``thinking.type=adaptive`` plus
@@ -394,7 +441,9 @@ class AmazonAnthropicClaudeMessagesConfig(
         output_config = anthropic_messages_request.get("output_config")
         if not isinstance(output_config, dict):
             output_config = {}
-        output_config.setdefault("effort", self._effort_from_thinking_budget(budget_tokens))
+        output_config.setdefault(
+            "effort", self._declared_effort_from_thinking_budget(budget_tokens, model, deployment_model_info)
+        )
         thinking: Final = validated_object_mapping(anthropic_messages_request.get("thinking"))
         carried: Final = carried_thinking_keys(
             thinking or {}, rebuilt_keys=frozenset(("type", "budget_tokens")), drop_params=drop_params
@@ -780,6 +829,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             anthropic_messages_request=anthropic_messages_request,
             model=model,
             drop_params=drop_params,
+            deployment_model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
         )
 
         # 4. Remove `ttl` field from cache_control in messages (Bedrock doesn't support it for older models)

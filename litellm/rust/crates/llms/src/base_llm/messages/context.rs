@@ -18,10 +18,70 @@ pub struct SupportedEffortTiers {
     pub max: bool,
 }
 
+const EFFORT_STRENGTH_ORDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
 impl SupportedEffortTiers {
     pub fn any(self) -> bool {
         self.minimal || self.low || self.medium || self.high || self.xhigh || self.max
     }
+
+    fn supports(self, level: &str) -> bool {
+        match level {
+            "minimal" => self.minimal,
+            "low" => self.low,
+            "medium" => self.medium,
+            "high" => self.high,
+            "xhigh" => self.xhigh,
+            "max" => self.max,
+            _ => false,
+        }
+    }
+
+    pub fn nearest(self, requested: &'static str, rounding: EffortRounding) -> &'static str {
+        let declared = || {
+            EFFORT_STRENGTH_ORDER
+                .into_iter()
+                .enumerate()
+                .filter(move |(_, level)| self.supports(level))
+        };
+        let Some(rank) = EFFORT_STRENGTH_ORDER
+            .iter()
+            .position(|level| *level == requested)
+        else {
+            return requested;
+        };
+        if self.supports(requested) {
+            return requested;
+        }
+        let rounded = match rounding {
+            EffortRounding::Up => declared()
+                .find(|(strength, _)| *strength > rank)
+                .or_else(|| declared().next_back()),
+            EffortRounding::Down => declared()
+                .rev()
+                .find(|(strength, _)| *strength < rank)
+                .or_else(|| declared().next()),
+        };
+        rounded.map_or(requested, |(_, level)| level)
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, strum::VariantArray,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum EffortRounding {
+    #[default]
+    Up,
+    Down,
+}
+
+/// A deployment's own `model_info.reasoning_effort_levels`, with the rounding Python's
+/// `deployment_reasoning_effort_rounding` resolves for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentEffort {
+    pub levels: SupportedEffortTiers,
+    pub rounding: EffortRounding,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +150,8 @@ pub struct BedrockCapabilities {
     pub supports_server_side_fallback: bool,
     #[serde(default)]
     pub native_output: NativeOutputSupport,
+    #[serde(default)]
+    pub deployment_effort: Option<DeploymentEffort>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
