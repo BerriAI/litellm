@@ -4,10 +4,10 @@ deployment), batches (create, retrieve across deployments, cancel, list), batch 
 fastest-response completion, the scheduler (priority) and prompt-management model groups.
 """
 
-import re
 import datetime
 import io
 import json
+import re
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Final
@@ -15,9 +15,10 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.router_rust.invoke.endpoints import _covered_targets
+from litellm.exceptions import PaymentRequiredError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.router_core import RouterCore
+from litellm.router_rust.invoke.endpoints import _covered_targets
 from litellm.types.utils import LiteLLMBatch, ModelResponse
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost
 from tests.unit.test_router.core.scripted_host import ScriptedHost, bad_request, deployment, server_error
@@ -504,11 +505,33 @@ async def test_fastest_response_returns_the_first_success_marked_in_hidden_param
     assert response._hidden_params["fastest_response_batch_completion"] is True
 
 
-async def test_fastest_response_raises_when_every_model_fails(make_core: MakeCore, host: EndpointHost):
-    host.answer("*", bad_request())
+@pytest.mark.parametrize(
+    ("models", "stream", "unanimous"),
+    [("a,b", False, True), ("a,b", True, True), ("a,b", False, False), ("b,a", False, False)],
+)
+async def test_fastest_response_only_preserves_unanimous_bad_requests(
+    make_core: MakeCore, host: EndpointHost, models: str, stream: bool, unanimous: bool
+) -> None:
+    host.answer("openai/d1", bad_request("d1", "first provider detail"))
+    host.answer("openai/d2", bad_request("d2", "second provider detail") if unanimous else server_error("d2"))
     core: Final = make_core(model_list=[deployment("a", "d1"), deployment("b", "d2")], num_retries=0)
-    with pytest.raises(Exception, match="All tasks failed"):
+    with pytest.raises(Exception, match="All tasks failed") as exc:
+        await core.abatch_completion_fastest_response(model=models, messages=MESSAGES, stream=stream)
+    if unanimous:
+        assert isinstance(exc.value, litellm.BadRequestError)
+        assert exc.value.status_code == 400
+        assert "provider detail" not in str(exc.value)
+    else:
+        assert type(exc.value) is Exception
+
+
+async def test_fastest_response_does_not_treat_payment_required_as_400(make_core: MakeCore, host: EndpointHost) -> None:
+    host.answer("openai/d1", bad_request("d1"))
+    host.answer("openai/d2", PaymentRequiredError(message="payment required", model="d2", llm_provider="openai"))
+    core: Final = make_core(model_list=[deployment("a", "d1"), deployment("b", "d2")], num_retries=0)
+    with pytest.raises(Exception, match="All tasks failed") as exc:
         await core.abatch_completion_fastest_response(model="a,b", messages=MESSAGES)
+    assert type(exc.value) is Exception
 
 
 async def test_fastest_response_with_an_unknown_model_counts_it_as_failed(make_core: MakeCore, host: EndpointHost):
