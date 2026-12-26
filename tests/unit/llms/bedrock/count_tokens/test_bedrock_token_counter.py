@@ -2483,3 +2483,32 @@ async def test_count_under_drop_params_drops_a_hosted_mcp_tool_whose_path_no_gat
     assert (result.error, result.total_tokens) == (False, 31)
     inference_tool_names: Final = _sent_tool_names(_JSON_BODY.validate_json(inference.requests[0].content))
     assert _sent_tool_names(_counted_body(bedrock.requests[0])) == inference_tool_names == ("get_weather",)
+
+
+@pytest.mark.asyncio
+async def test_an_sdk_count_with_an_mcp_path_tool_never_loads_the_proxy_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(sys.modules, "litellm.proxy.proxy_server", raising=False)
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 583}), mantle=(200, {"input_tokens": 583}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="us.anthropic.claude-sonnet-4-6",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **credentials,
+                "model": "bedrock/converse/us.anthropic.claude-sonnet-4-6",
+                "drop_params": True,
+            }
+        },
+        request_model="us.anthropic.claude-sonnet-4-6",
+        tools=[{**_HOSTED_MCP_TOOL, "server_url": _SERVED_GATEWAY_PATH}, _WEATHER_TOOL],
+        messages_format="openai",
+        chat_params={"drop_params": True},
+    )
+
+    assert "litellm.proxy.proxy_server" not in sys.modules
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 583)
+    assert _sent_tool_names(_counted_body(bedrock.requests[0])) == ("get_weather",)

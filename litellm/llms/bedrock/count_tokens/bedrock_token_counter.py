@@ -2,6 +2,7 @@
 Bedrock Token Counter implementation using the CountTokens API.
 """
 
+import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -44,7 +45,7 @@ from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountT
 from litellm.llms.bedrock.count_tokens.transformation import invoke_context_management
 from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment, is_mantle_claude_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway, names_gateway_explicitly
+from litellm.responses.mcp.tool_precheck import names_gateway_explicitly, proxy_path_mcp_name
 from litellm.types.utils import (
     CountContextManagement,
     LiteLLMPydanticObjectBase,
@@ -167,12 +168,12 @@ def _tool_params_inference_sends(
 
 
 async def mcp_gateway_routes(tools: Sequence[Mapping[str, object]]) -> tuple[bool, ...]:
-    if not may_name_litellm_mcp_gateway(tools):
-        return tuple(False for _ in tools)
-    try:
-        from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
-    except ImportError:
-        return tuple(map(names_gateway_explicitly, tools))
+    explicit: Final = tuple(map(names_gateway_explicitly, tools))
+    names_a_path: Final = any(proxy_path_mcp_name(tool) is not None for tool in tools)
+    if not names_a_path or "litellm.proxy.proxy_server" not in sys.modules:
+        return explicit
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+
     return await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(tools)
 
 
