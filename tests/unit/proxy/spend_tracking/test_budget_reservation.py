@@ -52,7 +52,7 @@ from litellm.proxy.spend_tracking.input_tokens import count_input_tokens_for_mod
 from litellm.proxy.utils import ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_counter
+from litellm.redis.stores.spend_counters import SpendCounterStore, user_counter, user_window_counter
 from litellm.router import Router
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
@@ -334,18 +334,30 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team, apply, expected", [(False, False, 2), (True, False, 0), (True, True, 2)])
-async def test_user_reservation_includes_each_window_only_when_user_budget_applies(
-    team: bool, apply: bool, expected: int
+@pytest.mark.parametrize(
+    "team_id, apply, exclude, held",
+    [
+        (None, False, False, True),
+        ("t", False, False, False),
+        ("t", True, False, True),
+        ("t", True, True, False),
+        (None, False, True, True),
+        ("litellm-dashboard", True, True, True),
+    ],
+)
+async def test_user_reservation_holds_the_user_only_when_its_budget_applies_and_it_is_charged(
+    monkeypatch: pytest.MonkeyPatch, team_id: str | None, apply: bool, exclude: bool, held: bool
 ) -> None:
+    monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", exclude)
     cache: Final = UserApiKeyCache()
     counters: Final = await _get_budget_counters(
         request_body={},
-        valid_token=UserAPIKeyAuth(),
-        team_object=LiteLLM_TeamTable(team_id="t") if team else None,
+        valid_token=UserAPIKeyAuth(team_id=team_id),
+        team_object=LiteLLM_TeamTable(team_id=team_id) if team_id is not None else None,
         user_object=LiteLLM_UserTable.model_validate(
             {
                 "user_id": "u",
+                "max_budget": 10.0,
                 "budget_limits": [
                     {"budget_duration": "1h", "max_budget": 5.0, "reset_at": "2026-08-01T01:00:00Z"},
                     {"budget_duration": "30d", "max_budget": 100.0, "reset_at": "2026-08-31T00:00:00Z"},
@@ -357,9 +369,8 @@ async def test_user_reservation_includes_each_window_only_when_user_budget_appli
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
         apply_user_budget_to_team_keys=apply,
     )
-    assert len(counters) == expected
     assert {counter.counter_key for counter in counters} == (
-        {user_window_counter("u", "1h"), user_window_counter("u", "30d")} if expected else set()
+        {user_window_counter("u", "1h"), user_window_counter("u", "30d"), user_counter("u")} if held else set()
     )
 
 

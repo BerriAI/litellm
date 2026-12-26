@@ -15303,6 +15303,99 @@ def test_exact_cache_partition_isolates_distinct_mcp_passthrough_teams(monkeypat
     assert partition_a != partition_b
 
 
+@pytest.mark.parametrize(
+    ("team_id", "header_team", "excluded", "logged_team", "stamp"),
+    [
+        (None, "mcp-team", True, "mcp-team", True),
+        (None, "mcp-team", False, "mcp-team", "absent"),
+        ("own-team", "mcp-team", True, "own-team", "absent"),
+        ("own-team", None, True, "own-team", "absent"),
+        (None, None, True, None, "absent"),
+    ],
+)
+def test_request_metadata_marks_a_team_named_only_by_the_trusted_mcp_team_header(
+    team_id: str | None,
+    header_team: str | None,
+    excluded: bool,
+    logged_team: str | None,
+    stamp: bool | str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"exclude_team_spend_from_user_spend": True} if excluded else {}
+    )
+    auth: Final = UserAPIKeyAuth(api_key="key-hash", user_id="member", team_id=team_id).model_copy(
+        update={"mcp_passthrough_team_id": header_team}
+    )
+
+    logged: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {}}, user_api_key_dict=auth, _metadata_variable_name="metadata"
+    )["metadata"]
+
+    assert logged["user_api_key_team_id"] == logged_team
+    assert logged.get("user_api_key_team_from_mcp_header", "absent") == stamp
+
+
+@pytest.mark.asyncio
+async def test_trusted_mcp_team_header_stamp_reaches_the_cost_callback_but_not_the_logging_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"exclude_team_spend_from_user_spend": True})
+    auth: Final = UserAPIKeyAuth(api_key="key-hash", user_id="member").model_copy(
+        update={"mcp_passthrough_team_id": "mcp-team"}
+    )
+    request_metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {}}, user_api_key_dict=auth, _metadata_variable_name="metadata"
+    )["metadata"]
+    payload_metadata: Final = StandardLoggingPayloadSetup.get_standard_logging_metadata(metadata=request_metadata)
+
+    with (
+        patch("litellm.proxy.proxy_server.increment_spend_counters", new_callable=AsyncMock) as mock_increment,
+        patch("litellm.proxy.proxy_server.update_cache", new_callable=AsyncMock),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+    ):
+        mock_proxy_logging.db_spend_update_writer.update_database = AsyncMock()
+        mock_proxy_logging.slack_alerting_instance.customer_spend_alert = AsyncMock()
+        await ProxyDBLogger()._PROXY_track_cost_callback(
+            kwargs={
+                "call_type": "call_mcp_tool",
+                "model": "MCP: echo",
+                "litellm_params": {"metadata": request_metadata},
+                "standard_logging_object": {"response_cost": 10.0, "request_tags": [], "metadata": payload_metadata},
+            },
+            completion_response={"id": "mcp-call-1"},
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+        )
+
+    assert request_metadata["user_api_key_team_from_mcp_header"] is True
+    assert payload_metadata["user_api_key_team_id"] == "mcp-team"
+    assert "user_api_key_team_from_mcp_header" not in payload_metadata.keys()
+    assert mock_increment.call_args.kwargs["user_id"] == "member"
+    assert mock_increment.call_args.kwargs["exclude_user_spend"] is False
+
+
+def test_trusted_mcp_team_header_stamp_is_not_forwarded_as_an_llm_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"exclude_team_spend_from_user_spend": True})
+    monkeypatch.setattr(litellm, "add_user_information_to_llm_headers", True)
+    auth: Final = UserAPIKeyAuth(api_key="key-hash", user_id="member").model_copy(
+        update={"mcp_passthrough_team_id": "mcp-team"}
+    )
+
+    headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers={}, user_api_key_dict=auth)
+
+    assert headers["x-litellm-user_api_key_team_id"] == "mcp-team"
+    assert "x-litellm-user_api_key_team_from_mcp_header" not in headers
+
+
 def _claude_code_request() -> Request:
     return Request(
         scope={

@@ -2902,6 +2902,7 @@ async def test_api_key_preserved_through_failure_hook_to_database():
         end_time,
         org_id,
         project_id=None,
+        exclude_user_spend=False,
     ):
         """Mock update_database and capture the payload it creates"""
         from litellm.proxy.spend_tracking.spend_tracking_utils import (
@@ -8107,6 +8108,15 @@ def test_spend_log_row_include_keeps_listed_and_always_kept_fields() -> None:
     }
 
 
+def test_spend_log_row_include_config_keeps_the_mcp_header_team_marker() -> None:
+    stored: Final = spend_log_row_with_retained_metadata(
+        _spend_log_row({**_STORED_METADATA, "user_api_key_team_from_mcp_header": True}),
+        SpendLogsMetadataFields(include=("usage_object",)),
+    )
+
+    assert json.loads(cast(str, stored["metadata"]))["user_api_key_team_from_mcp_header"] is True
+
+
 @pytest.mark.parametrize(
     "configured",
     [
@@ -8550,6 +8560,7 @@ def test_spend_logs_payload(model_id: str | None):
     assert len(payload["request_id"]) > 0
     expected_metadata_keys: Final = SpendLogsMetadata.__annotations__.keys() - {
         "is_silent_experiment",
+        "user_api_key_team_from_mcp_header",
         "upstream_provider",
         "route_call_type",
         "user_api_key_customer_org_id",
@@ -10113,6 +10124,43 @@ def test_guardrail_bucket_keeps_the_proxy_stamped_agent_on_the_spend_row(
     )
 
     assert _agent_columns(payload) == expected
+
+
+@pytest.mark.parametrize("builder", ["legacy", "rust"])
+@pytest.mark.parametrize(
+    ("team_id", "excluded", "marked"),
+    [
+        pytest.param(None, True, True, id="header_team_with_team_spend_excluded"),
+        pytest.param("key-team", True, False, id="key_owns_a_team"),
+        pytest.param(None, False, False, id="team_spend_not_excluded"),
+    ],
+)
+def test_spend_row_marks_only_a_trusted_mcp_header_team_that_stays_on_user_spend(
+    monkeypatch: pytest.MonkeyPatch, builder: str, team_id: str | None, excluded: bool, marked: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"exclude_team_spend_from_user_spend": excluded})
+    auth: Final = UserAPIKeyAuth(api_key="key-hash", user_id="member", team_id=team_id).model_copy(
+        update={"mcp_passthrough_team_id": "mcp-team"}
+    )
+    stamped: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-4", "metadata": {}}, user_api_key_dict=auth, _metadata_variable_name="metadata"
+    )["metadata"]
+    kwargs: Final = {"model": "gpt-4", "call_type": "acompletion", "litellm_params": {"metadata": stamped}}
+    now: Final = datetime.datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    payload: Final = (
+        get_logging_payload(kwargs=kwargs, response_obj={"id": "r"}, start_time=now, end_time=now)
+        if builder == "legacy"
+        else spendlogs_payload_rust(kwargs, {"id": "r"}, now, now, None)
+    )
+    metadata: Final = json.loads(cast(str, payload["metadata"]))
+
+    assert metadata["user_api_key_team_id"] == (team_id or "mcp-team")
+    assert {key: value for key, value in metadata.items() if key == "user_api_key_team_from_mcp_header"} == (
+        {"user_api_key_team_from_mcp_header": True} if marked else {}
+    )
 
 
 _PROXY_ONLY_AGENT_FIELDS_FROM_THE_BODY: Final = MappingProxyType(

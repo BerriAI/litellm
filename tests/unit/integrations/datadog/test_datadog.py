@@ -878,6 +878,30 @@ async def test_a_successful_request_is_delivered_as_an_info_log_carrying_the_sta
 
 
 @pytest.mark.asyncio
+async def test_a_proxy_failure_log_keeps_the_internal_mcp_header_team_stamp_out_of_the_user_context(
+    delivery: tuple[DataDogLogger, respx.Route], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    datadog_logger, intake = delivery
+    monkeypatch.setattr(proxy_server, "general_settings", {"exclude_team_spend_from_user_spend": True})
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="member").model_copy(
+        update={"mcp_passthrough_team_id": "mcp-team"}
+    )
+
+    await datadog_logger.async_post_call_failure_hook(
+        request_data={}, original_exception=Exception("tool failed"), user_api_key_dict=auth
+    )
+    await datadog_logger.async_send_batch()
+
+    message: Final = TypeAdapter(dict[str, object]).validate_json(_delivered_logs(intake)[0]["message"])
+    user_context: Final = TypeAdapter(dict[str, object]).validate_python(message["user_api_key_dict"])
+    assert user_context["user_api_key_team_id"] == "mcp-team"
+    assert "user_api_key_team_from_mcp_header" not in user_context
+
+
+@pytest.mark.asyncio
 async def test_a_failed_request_is_delivered_as_an_error_log_that_keeps_the_error_string(
     delivery: tuple[DataDogLogger, respx.Route],
 ) -> None:

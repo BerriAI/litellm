@@ -162,6 +162,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_headers,
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
+from litellm.proxy.spend_tracking.spend_counter_batch import mcp_header_team_marker
 from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
@@ -3119,7 +3120,9 @@ class LiteLLMProxyRequestSetup:
             data[_metadata_variable_name] = {  # rebind-ok: sanitize the legacy request metadata before trusted stamping
                 key: value for key, value in incoming_metadata.items() if key not in protected_keys
             }
-        data[_metadata_variable_name].update(user_api_key_logged_metadata)
+        data[_metadata_variable_name].update(
+            {**user_api_key_logged_metadata, **mcp_header_team_marker(user_api_key_dict)}
+        )
         data[_metadata_variable_name]["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
 
         # Key-owned agent_id for spend attribution; keep existing (e.g. from header) if key has none

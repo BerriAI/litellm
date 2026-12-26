@@ -72,7 +72,13 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
     request_customer_cost_margin,
     snapshotless_cost_with_customer_margin,
 )
-from litellm.proxy.spend_tracking.spend_counter_batch import post_call_counter_keys, spend_counter_batch_scope
+from litellm.proxy.spend_tracking.spend_counter_batch import (
+    excludes_logged_team_spend_from_user,
+    excludes_team_spend_from_user,
+    mcp_header_team_marker,
+    post_call_counter_keys,
+    spend_counter_batch_scope,
+)
 from litellm.proxy.spend_tracking.spend_event import (
     ObjectMapping,
     SpendEventBuildError,
@@ -343,12 +349,17 @@ def _with_guardrail_information(
     return {**others, _GUARDRAIL_INFORMATION_KEY: list(entries)} if entries else others
 
 
+_MCP_HEADER_TEAM_MARKER: Final = "user_api_key_team_from_mcp_header"
+_PROXY_STAMPED_FAILURE_METADATA_KEYS: Final = (*PROXY_STAMPED_AGENT_METADATA_KEYS, _MCP_HEADER_TEAM_MARKER)
+
+
 def _billed_litellm_metadata_update(
     metadata: object, entries: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object]:
     if not is_str_keyed_mapping(metadata):
         return {}
-    return {"litellm_metadata": _with_guardrail_information(metadata, entries)}
+    unstamped: Final = {key: value for key, value in metadata.items() if key != _MCP_HEADER_TEAM_MARKER}
+    return {"litellm_metadata": _with_guardrail_information(unstamped, entries)}
 
 
 def _bills_all_guardrail_entries_on_failure() -> bool:
@@ -629,7 +640,7 @@ def _apply_failure_metadata(target: object, updates: Mapping[str, object]) -> No
     if not isinstance(target, dict):
         return
     fields: Final = cast(dict[object, object], target)  # cast-ok: isinstance(target, dict) verified immediately above
-    for key in PROXY_STAMPED_AGENT_METADATA_KEYS:
+    for key in _PROXY_STAMPED_FAILURE_METADATA_KEYS:
         fields.pop(key, None)
     fields.update(updates)
 
@@ -642,6 +653,7 @@ def _failure_metadata(
     )
     return {
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=user_api_key_dict),
+        **mcp_header_team_marker(user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
         **LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict),
@@ -665,7 +677,7 @@ def _failure_spend_request(
         **{
             k: v
             for k, v in _str_keyed_fields(request_data.get("metadata")).items()
-            if k not in PROXY_STAMPED_AGENT_METADATA_KEYS
+            if k not in _PROXY_STAMPED_FAILURE_METADATA_KEYS
         },
         **_routed_metadata_fallback(request_data),
         **_proxy_stamped_request_fields(request_data, request_route),
@@ -931,6 +943,7 @@ class _ProxyDBLogger(CustomLogger):
         _metadata = dict(
             LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=user_api_key_dict)
         )
+        _metadata.update(mcp_header_team_marker(user_api_key_dict))
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
         _metadata.update(LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict))
@@ -1080,6 +1093,7 @@ class _ProxyDBLogger(CustomLogger):
         success path's write, which raises the counters against the kept reservation. ``finished_at`` is when the
         request failed, so a tag created while this accounting runs is not charged."""
         failed_at: Final = finished_at or datetime.now(timezone.utc)
+        exclude_user_spend: Final = excludes_team_spend_from_user(user_api_key_dict.team_id)
         if completed_cost:
             for row_cost, row_kwargs in spend_rows:
                 from litellm.proxy.proxy_server import increment_spend_counters, proxy_logging_obj
@@ -1112,6 +1126,7 @@ class _ProxyDBLogger(CustomLogger):
                         else None,
                         router=get_llm_router(),
                     ),
+                    exclude_user_spend=exclude_user_spend,
                 )
             return
 
@@ -1142,6 +1157,7 @@ class _ProxyDBLogger(CustomLogger):
                 end_time=failed_at.astimezone().replace(tzinfo=None),  # naive local, like the row's start time
                 org_id=user_api_key_dict.org_id,
                 project_id=user_api_key_dict.project_id,
+                exclude_user_spend=exclude_user_spend,
                 **_customer_counter_options(customer_counters),
             )
             for row_cost, row_kwargs in accounting_rows
@@ -1239,6 +1255,7 @@ class _ProxyDBLogger(CustomLogger):
                 ),
                 project_id=user_api_key_dict.project_id,
                 committed_spend_scope=_committed_spend_scope(user_api_key_dict),
+                exclude_user_spend=excludes_team_spend_from_user(user_api_key_dict.team_id),
                 **_customer_counter_options(customer_counters),
                 **_ledger_counter_options(row_kwargs.get(ACCOUNTING_LEDGER_KWARG)),
             )
@@ -1297,6 +1314,10 @@ class _ProxyDBLogger(CustomLogger):
                 if isinstance(project_id_value := metadata.get("user_api_key_project_id"), str)
                 else None
             )
+            callback_metadata: Final = _BATCH_CALLBACK_FIELDS.validate_python(metadata)
+            exclude_user_spend: Final = excludes_logged_team_spend_from_user(
+                team_id, callback_metadata.get("user_api_key_team_from_mcp_header")
+            )
             key_alias: Final = cast(str | None, metadata.get("user_api_key_alias", None))
             end_user_max_budget: Final = metadata.get("user_api_end_user_max_budget", None)
             sl_object: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object", None)
@@ -1323,7 +1344,7 @@ class _ProxyDBLogger(CustomLogger):
             response_cost: Final = apply_callback_customer_cost_margin(
                 margin_payload,
                 allowance_adjusted_cost,
-                request_customer_cost_margin(_BATCH_CALLBACK_FIELDS.validate_python(metadata)),
+                request_customer_cost_margin(callback_metadata),
             )
             tags: Final = _get_request_tags_for_cost_tracking(
                 sl_object=sl_object,
@@ -1374,6 +1395,7 @@ class _ProxyDBLogger(CustomLogger):
                             request_tags=counted_tags,
                             model_access_groups=model_access_groups,
                             project_id=project_id,
+                            exclude_user_spend=exclude_user_spend,
                         ),
                         kwargs=kwargs,
                         response_cost=response_cost,
@@ -1393,6 +1415,7 @@ class _ProxyDBLogger(CustomLogger):
                             team_id=team_id,
                             parent_otel_span=parent_otel_span,
                             tags=counted_tags,
+                            exclude_user_spend=exclude_user_spend,
                         )
                     )
 
@@ -1834,6 +1857,7 @@ class _IncrementSpendCounters(Protocol):
         windows_from_ledger: bool = False,
         customer_counters: "Sequence[BudgetCounter]" = (),
         customer_hierarchy: object = None,
+        exclude_user_spend: bool = False,
     ) -> None: ...
 
 
@@ -1845,6 +1869,7 @@ async def _committed_spend_scope_of_row(
     user_id: str | None,
     org_id: str | None,
     end_user_id: str | None,
+    exclude_user_spend: bool,
 ) -> EntitySpendCounterKeys:
     metadata: Final = _OBJECT_MAPPING.validate_python(get_litellm_metadata_from_kwargs(kwargs=dict(kwargs)))
     carried: Final = committed_budget_spend_of_row(
@@ -1859,7 +1884,11 @@ async def _committed_spend_scope_of_row(
     return await warm_committed_counter_keys(
         spend_counter_store,
         EntitySpendCounterKeys.of(
-            token=token, team_id=team_id, user_id=user_id, org_id=org_id, end_user_id=end_user_id
+            token=token,
+            team_id=team_id,
+            user_id=None if exclude_user_spend else user_id,
+            org_id=org_id,
+            end_user_id=end_user_id,
         ),
     )
 
@@ -1883,6 +1912,7 @@ async def _update_database_and_spend_counters(
     project_id: str | None = None,
     spend_writer: DBSpendUpdateWriter | None = None,
     committed_spend_scope: EntitySpendCounterKeys | None = None,
+    exclude_user_spend: bool = False,
 ) -> bool:
     """The reservation is reconciled before the spend is persisted, from its own read. One spend counter batch then
     spans the database write and the counter update, so the post-call counters are read with a single MGET after the
@@ -1939,6 +1969,7 @@ async def _update_database_and_spend_counters(
             project_id=project_id,
             committed_spend_scope=committed_spend_scope,
             customer_counters=customer_counters,
+            exclude_user_spend=exclude_user_spend,
         )
 
 
@@ -1962,6 +1993,7 @@ async def _update_database_and_spend_counters_in_batch(
     spend_writer: DBSpendUpdateWriter | None = None,
     committed_spend_scope: EntitySpendCounterKeys | None = None,
     customer_counters: "Sequence[BudgetCounter]" = (),
+    exclude_user_spend: bool = False,
 ) -> bool:
     try:
         writer: Final = spend_writer if spend_writer is not None else proxy_logging_obj.db_spend_update_writer
@@ -1984,6 +2016,7 @@ async def _update_database_and_spend_counters_in_batch(
             end_time=end_time,
             org_id=org_id,
             project_id=project_id,
+            exclude_user_spend=exclude_user_spend,
             **_customer_counter_options(customer_counters),
         )
     except Exception:
@@ -2035,8 +2068,10 @@ async def _update_database_and_spend_counters_in_batch(
                     user_id=user_id,
                     org_id=org_id,
                     end_user_id=end_user_id,
+                    exclude_user_spend=exclude_user_spend,
                 )
             ),
+            exclude_user_spend=exclude_user_spend,
             **ledger_options,
             **_customer_counter_options(customer_counters),
             **_customer_hierarchy_options(ledger_options, metadata),

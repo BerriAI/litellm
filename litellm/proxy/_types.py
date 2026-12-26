@@ -2641,7 +2641,7 @@ class ScheduledJobStaggerSettings(LiteLLMPydanticObjectBase):
 
 
 SPEND_LOGS_METADATA_ALWAYS_KEPT_FIELDS: Final = frozenset(
-    {"status", "cold_storage_object_key", "litellm_previous_response_ids"}
+    {"status", "cold_storage_object_key", "litellm_previous_response_ids", "user_api_key_team_from_mcp_header"}
 )
 
 
@@ -3193,7 +3193,13 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     spend_logs_metadata_fields: SpendLogsMetadataFields | None = Field(
         None,
-        description="Which keys of LiteLLM_SpendLogs.metadata are written to the database. Set exactly one of 'include' (write only these keys) or 'exclude' (drop these keys). 'status' and 'cold_storage_object_key' are always written. Daily spend tables, budgets and logging callbacks still see every key. Unset writes every key",
+        description=(
+            "Which keys of LiteLLM_SpendLogs.metadata are written to the database. Set exactly one of 'include' "
+            "(write only these keys) or 'exclude' (drop these keys). "
+            + ", ".join(f"'{field}'" for field in sorted(SPEND_LOGS_METADATA_ALWAYS_KEPT_FIELDS))
+            + " are always written. Daily spend tables, budgets and logging callbacks still see every key. "
+            "Unset writes every key"
+        ),
     )
     disable_auto_add_proxy_admin_to_teams: bool | None = Field(
         None,
@@ -3512,6 +3518,18 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "where a team-scoped key is governed only by the team and team-member "
             "budgets and the key owner's personal max_budget does not apply "
             "(see GitHub issue #12905)."
+        ),
+    )
+    exclude_team_spend_from_user_spend: bool | None = Field(
+        None,
+        description=(
+            "If True, a request made with a team-scoped key or a JWT that resolves to a team is not added to the "
+            "caller's personal spend (LiteLLM_UserTable.spend, the user spend counter, and the user's budget "
+            "windows). Team, team-member, key, and organization spend, spend logs, and daily user activity still "
+            "record it. Admin UI session requests and MCP calls that name their team only through the trusted "
+            "x-litellm-team-id header still count as personal spend. When apply_user_budget_to_team_keys is also "
+            "on, the personal max_budget still applies to team-scoped keys and is judged against personal-only "
+            "spend. Per-user per-model budgets (model_max_budget) are not affected. Defaults to False."
         ),
     )
     enable_change_requests: bool = Field(
@@ -4222,6 +4240,7 @@ class SpendLogsMetadata(TypedDict):
     user_api_key: str | None
     user_api_key_alias: str | None
     user_api_key_team_id: str | None
+    user_api_key_team_from_mcp_header: ReadOnly[NotRequired[bool]]
     user_api_key_project_id: str | None
     user_api_key_project_alias: str | None
     user_api_key_org_id: str | None

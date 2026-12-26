@@ -613,6 +613,12 @@ pub(crate) fn build(
     if silent_experiment {
         clean.set("is_silent_experiment", Value::Bool(true));
     }
+    if is_true(get_or_none(
+        &persisted_metadata,
+        "user_api_key_team_from_mcp_header",
+    )) {
+        clean.set("user_api_key_team_from_mcp_header", Value::Bool(true));
+    }
     clean.set(
         "billed_retry_attempt",
         Value::Bool(is_true(get_or_none(

@@ -739,3 +739,77 @@ async def test_window_reads_inside_an_enclosing_transaction_use_its_connection()
     assert client_db.query_raw_calls == []
     assert len(transaction.query_raw_calls) == 2
     assert len(transaction.batcher.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("toggle", "expected_total"),
+    [
+        (None, 8.5),
+        (False, 8.5),
+        (True, 4.5),
+    ],
+)
+async def test_spend_logs_seed_totals_counts_only_personal_rows_toward_a_user_when_team_spend_is_excluded(
+    monkeypatch: pytest.MonkeyPatch,
+    toggle: bool | None,
+    expected_total: float,
+) -> None:
+    import re
+    import sqlite3
+    from contextlib import closing
+
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.db.budget_window_spend_writer import spend_logs_seed_totals
+
+    if toggle is None:
+        monkeypatch.delitem(ps.general_settings, "exclude_team_spend_from_user_spend", raising=False)
+    else:
+        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", toggle)
+
+    conn: Final = sqlite3.connect(":memory:")
+    conn.execute(
+        'CREATE TABLE "LiteLLM_SpendLogs" '
+        '(request_id TEXT, "user" TEXT, team_id TEXT, "startTime" TEXT, spend REAL, metadata TEXT)'
+    )
+    conn.execute('CREATE TABLE "LiteLLM_SpendLogDelivery" (request_id TEXT, state TEXT)')
+    conn.executemany(
+        'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?)',
+        [
+            ("r-personal-null", "user-1", None, "2026-12-15T01:00:00+00:00", 1.25, None),
+            ("r-personal-empty", "user-1", "", "2026-12-15T02:00:00+00:00", 0.75, "{}"),
+            ("r-team-1", "user-1", "team-1", "2026-12-15T03:00:00+00:00", 4.00, '{"user_api_key_team_id": "team-1"}'),
+            ("r-ui-session", "user-1", "litellm-dashboard", "2026-12-15T03:30:00+00:00", 0.50, "{}"),
+            (
+                "r-mcp-header-team",
+                "user-1",
+                "mcp-team",
+                "2026-12-15T03:45:00+00:00",
+                2.00,
+                '{"user_api_key_team_id": "mcp-team", "user_api_key_team_from_mcp_header": true}',
+            ),
+            ("r-other-user", "user-2", None, "2026-12-15T03:00:00+00:00", 9.00, None),
+        ],
+    )
+
+    async def execute_against_sqlite(query: str, *args: object) -> tuple[dict[str, float], ...]:
+        untimed: Final = re.sub(r"\(\$(\d+)::timestamptz AT TIME ZONE 'UTC'\)", r"$\1", query)
+        positional: Final = re.sub(r"\$(\d+)", lambda m: f"?{m.group(1)}", untimed)
+        row: Final = conn.execute(
+            positional, tuple(arg.isoformat() if isinstance(arg, datetime) else arg for arg in args)
+        ).fetchone()
+        assert row is not None
+        return ({"total": float(row[0]), "before_batch": float(row[1])},)
+
+    with closing(conn):
+        seeded: Final = await spend_logs_seed_totals(
+            prisma_client=_FakePrismaClient(_FakeDB()),
+            entity_type="user",
+            entity_id="user-1",
+            window_start=datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc),
+            batch_started_at=datetime(2026, 12, 15, 4, 0, tzinfo=timezone.utc),
+            query=execute_against_sqlite,
+        )
+
+    assert seeded.total == pytest.approx(expected_total)
+    assert seeded.before_batch == pytest.approx(expected_total)

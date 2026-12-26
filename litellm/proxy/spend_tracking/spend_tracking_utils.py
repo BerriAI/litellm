@@ -74,6 +74,7 @@ from litellm.proxy._types import (
 from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.route_llm_request import GENERATE_CONTENT_SPEND_ENDPOINTS, ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust, uses_spend_logs_ledger
+from litellm.proxy.spend_tracking.spend_counter_batch import McpHeaderTeamMarker
 from litellm.proxy.utils import PrismaClient, hash_token, query_raw_within_statement_timeout
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
@@ -205,6 +206,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
         "agent_actor_chain",
+        "user_api_key_team_from_mcp_header",
     )
 )
 
@@ -383,6 +385,11 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         kubernetes_pod_routing=kubernetes_pod_routing,
         litellm_roi_estimator=metadata.get("litellm_roi_estimator") is True,
         **(SilentExperimentFlag(is_silent_experiment=True) if is_silent_experiment else SilentExperimentFlag()),
+        **(
+            McpHeaderTeamMarker(user_api_key_team_from_mcp_header=True)
+            if customer_metadata.get("user_api_key_team_from_mcp_header") is True
+            else McpHeaderTeamMarker()
+        ),
         billed_retry_attempt=billed_retry_attempt,
         user_api_key_user_email=_stored_user_email(metadata),
     )

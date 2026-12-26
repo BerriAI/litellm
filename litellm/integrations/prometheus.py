@@ -2786,6 +2786,11 @@ class PrometheusLogger(CustomLogger):
         _committed_at_auth: Final = committed_budget_spend_of_row(
             _carried_metadata, _REQUEST_METADATA_ADAPTER.validate_python(litellm_params)
         )
+        from litellm.proxy.spend_tracking.spend_counter_batch import excludes_logged_team_spend_from_user
+
+        user_spend_excluded: Final = excludes_logged_team_spend_from_user(
+            user_api_team, _carried_metadata.get("user_api_key_team_from_mcp_header")
+        )
 
         # Bound the per-request budget-metric emission so that slow Redis/DB
         # lookups under load cannot consume the whole LoggingWorker watchdog
@@ -2830,7 +2835,7 @@ class PrometheusLogger(CustomLogger):
                     carried=TeamBudgetSnapshot.from_metadata(_carried_metadata),
                 ),
                 self._set_user_budget_metrics_after_api_request(
-                    user_id=user_id,
+                    user_id=None if user_spend_excluded else user_id,
                     user_spend=_committed_floor(_stored_spend(_user_spend), committed.user),
                     user_max_budget=_user_max_budget,
                     response_cost=response_cost,

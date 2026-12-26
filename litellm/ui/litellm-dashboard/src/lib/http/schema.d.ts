@@ -34825,6 +34825,11 @@ export interface components {
              */
             enforce_fallback_model_access?: boolean | null;
             /**
+             * Exclude Team Spend From User Spend
+             * @description If True, a request made with a team-scoped key or a JWT that resolves to a team is not added to the caller's personal spend (LiteLLM_UserTable.spend, the user spend counter, and the user's budget windows). Team, team-member, key, and organization spend, spend logs, and daily user activity still record it. Admin UI session requests and MCP calls that name their team only through the trusted x-litellm-team-id header still count as personal spend. When apply_user_budget_to_team_keys is also on, the personal max_budget still applies to team-scoped keys and is judged against personal-only spend. Per-user per-model budgets (model_max_budget) are not affected. Defaults to False.
+             */
+            exclude_team_spend_from_user_spend?: boolean | null;
+            /**
              * Fail Closed Rate Limit Enforcement
              * @description reject requests with a 503 while the rate limit counters in Redis are unreachable, instead of enforcing tpm/rpm/max_parallel_requests limits per pod from memory (which admits up to N times the limit across N pods)
              */
@@ -35269,7 +35274,7 @@ export interface components {
             skill_scanner?: components["schemas"]["SkillScannerConfig"] | null;
             /** @description Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY, Anthropic via ANTHROPIC_ADMIN_KEY). Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window falls under the threshold (default 0.9). Off unless set. */
             spend_capture_rate_check?: components["schemas"]["SpendCaptureRateCheckSettings"] | null;
-            /** @description Which keys of LiteLLM_SpendLogs.metadata are written to the database. Set exactly one of 'include' (write only these keys) or 'exclude' (drop these keys). 'status' and 'cold_storage_object_key' are always written. Daily spend tables, budgets and logging callbacks still see every key. Unset writes every key */
+            /** @description Which keys of LiteLLM_SpendLogs.metadata are written to the database. Set exactly one of 'include' (write only these keys) or 'exclude' (drop these keys). 'cold_storage_object_key', 'litellm_previous_response_ids', 'status', 'user_api_key_team_from_mcp_header' are always written. Daily spend tables, budgets and logging callbacks still see every key. Unset writes every key */
             spend_logs_metadata_fields?: components["schemas"]["SpendLogsMetadataFields"] | null;
             /**
              * Spend Logs Prompt Storage

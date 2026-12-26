@@ -1817,6 +1817,48 @@ async def test_charge_with_no_auth_on_its_row_moves_the_committed_counters_that_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("exclude_user_spend", "user_committed"), [(False, pytest.approx(1.2)), (True, 1.0)])
+async def test_a_charge_without_auth_leaves_the_user_committed_counter_alone_only_for_excluded_team_spend(
+    exclude_user_spend: bool, user_committed: float
+) -> None:
+    from litellm.proxy.proxy_server import increment_spend_counters
+
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.db_spend_update_writer.update_database = AsyncMock()
+    spend_counter_store: Final = SpendCounterStore(connect(None).spend_counters())
+    spend_counter_store.set_local("spend:committed:user:test_user_id", 1.0)
+    spend_counter_store.set_local("spend:committed:team:test_team_id", 2.0)
+
+    with (
+        patch("litellm.proxy.hooks.proxy_track_cost_callback.committed_spend_tracked", return_value=True),
+        patch("litellm.proxy.proxy_server.spend_counter_store", spend_counter_store),
+        patch(
+            "litellm.proxy.spend_tracking.committed_spend.SpendCounterReseed.from_db",
+            AsyncMock(return_value=50.0),
+        ),
+    ):
+        await _update_database_and_spend_counters(
+            proxy_logging_obj=proxy_logging_obj,
+            increment_spend_counters=increment_spend_counters,
+            user_api_key="test_api_key",
+            user_id="test_user_id",
+            end_user_id=None,
+            team_id="test_team_id",
+            org_id=None,
+            kwargs={"litellm_params": {"metadata": {"user_api_key_hash": "test_api_key"}}},
+            completion_response=None,
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+            response_cost=0.2,
+            budget_reservation=None,
+            exclude_user_spend=exclude_user_spend,
+        )
+
+    assert spend_counter_store.get_local("spend:committed:team:test_team_id") == pytest.approx(2.2)
+    assert spend_counter_store.get_local("spend:committed:user:test_user_id") == user_committed
+
+
+@pytest.mark.asyncio
 async def test_update_database_and_spend_counters_releases_reservation_when_db_update_fails():
     proxy_logging_obj = MagicMock()
     proxy_logging_obj.db_spend_update_writer.update_database = AsyncMock(side_effect=Exception("db unavailable"))
@@ -1945,6 +1987,7 @@ async def test_update_database_and_spend_counters_updates_counters_after_db_upda
         model_access_groups=("premium",),
         project_id=None,
         committed_spend_scope=EntitySpendCounterKeys(),
+        exclude_user_spend=False,
     )
 
 
@@ -4050,6 +4093,106 @@ async def test_track_cost_callback_enriches_user_id_for_mcp_style_metadata():
         assert update_kwargs["user_id"] == "mcp-user@example.com"
         assert update_kwargs["team_id"] == "team-123"
         assert kwargs["litellm_params"]["metadata"]["user_api_key_user_id"] == "mcp-user@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "user_spend_excluded"),
+    [
+        ({"user_api_key": "hashed-key"}, True),
+        ({"user_api_key": "hashed-key", "user_api_key_user_id": "member", "user_api_key_team_id": "own-team"}, True),
+        (
+            {
+                "user_api_key": "hashed-key",
+                "user_api_key_user_id": "member",
+                "user_api_key_team_id": "mcp-team",
+                "user_api_key_team_from_mcp_header": True,
+            },
+            False,
+        ),
+    ],
+    ids=("key_only_row_of_a_team_key", "the_keys_own_team", "trusted_mcp_header_team"),
+)
+async def test_track_cost_callback_keeps_only_the_keys_own_team_spend_out_of_the_user(
+    monkeypatch: pytest.MonkeyPatch, metadata: dict[str, object], user_spend_excluded: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", True)
+    kwargs: Final = {
+        "call_type": "call_mcp_tool",
+        "model": "MCP: echo",
+        "litellm_params": {"metadata": metadata},
+        "standard_logging_object": {"response_cost": 10.0, "request_tags": [], "metadata": {}},
+    }
+
+    with (
+        patch(
+            "litellm.proxy.hooks.proxy_track_cost_callback.get_key_object",
+            new_callable=AsyncMock,
+            return_value=UserAPIKeyAuth(api_key="hashed-key", user_id="member", team_id="own-team", key_alias="k"),
+        ),
+        patch("litellm.proxy.proxy_server.increment_spend_counters", new_callable=AsyncMock) as mock_increment,
+        patch("litellm.proxy.proxy_server.update_cache", new_callable=AsyncMock) as mock_update_cache,
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+    ):
+        mock_proxy_logging.db_spend_update_writer.update_database = AsyncMock()
+        mock_proxy_logging.slack_alerting_instance.customer_spend_alert = AsyncMock()
+
+        await ProxyDBLogger()._PROXY_track_cost_callback(
+            kwargs=kwargs,
+            completion_response={"id": "mcp-call-1"},
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+        )
+
+        assert mock_increment.call_args.kwargs["user_id"] == "member"
+        assert mock_increment.call_args.kwargs["exclude_user_spend"] is user_spend_excluded
+        update_kwargs: Final = mock_proxy_logging.db_spend_update_writer.update_database.await_args.kwargs
+        assert update_kwargs["user_id"] == "member"
+        assert update_kwargs["exclude_user_spend"] is user_spend_excluded
+        assert mock_update_cache.call_args.kwargs["exclude_user_spend"] is user_spend_excluded
+
+
+async def _failure_row_kwargs(path: str, auth: UserAPIKeyAuth, failure: Exception) -> Mapping[str, object]:
+    from litellm.proxy.hooks.proxy_track_cost_callback import failure_spend_rows
+
+    request: Final = {"model": "MCP: echo", "metadata": {}, "response_cost": 2.0}
+    if path != "ledger_off_hook":
+        return failure_spend_rows(request, failure, auth, None)[0]
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data=dict(request), original_exception=failure, user_api_key_dict=auth
+    )
+    return writer.update_database.call_args.kwargs["kwargs"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["legacy", "rust", "ledger_off_hook"])
+async def test_billed_failure_row_of_a_trusted_mcp_header_team_is_marked_as_personal_spend(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust
+
+    monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", True)
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="member").model_copy(
+        update={"mcp_passthrough_team_id": "mcp-team"}
+    )
+    failure: Final = Exception("tool failed")
+
+    row: Final = dict(await _failure_row_kwargs(path, auth, failure))
+    now: Final = datetime.now(timezone.utc)
+    payload: Final = (
+        spendlogs_payload_rust(row, failure, now, now, None)
+        if path == "rust"
+        else get_logging_payload(kwargs=row, response_obj=failure, start_time=now, end_time=now)
+    )
+    stored: Final = json.loads(payload["metadata"])
+
+    assert stored["user_api_key_team_id"] == "mcp-team"
+    assert stored["user_api_key_team_from_mcp_header"] is True
 
 
 @pytest.mark.asyncio

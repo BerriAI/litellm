@@ -62,6 +62,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "enable_openai_websocket_passthrough",
     "enable_public_model_hub",
     "enforce_fallback_model_access",
+    "exclude_team_spend_from_user_spend",
     "fail_closed_rate_limit_enforcement",
     "fail_startup_on_invalid_guardrail",
     "failed_login_block_seconds",

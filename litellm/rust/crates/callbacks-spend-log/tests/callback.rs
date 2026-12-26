@@ -38,6 +38,7 @@ use tokio::runtime::Handle;
 const KEY_COUNTER: &str = "spend:key:hashed";
 const COMMITTED_KEY_COUNTER: &str = "spend:committed:key:hashed";
 const REQUEST_ID: &str = "chatcmpl-golden";
+const TEAM_KEY: &str = "team-key";
 
 #[derive(Clone, Default)]
 struct Store {
@@ -279,6 +280,9 @@ fn host_response(call: &str, request: &Json, chains: bool) -> Json {
             }),
         }),
         "increment_search_free_tier" => json!(SEARCH_COUNTER_TOTAL_AFTER),
+        "enrich_key_identity" if request["api_key"] == TEAM_KEY => {
+            json!({"user_id": "user-1", "team_id": "team-1", "exclude_user_spend": true})
+        }
         "enrich_key_identity" => {
             json!({"user_id": "enriched-user", "team_alias": "enriched-team"})
         }
@@ -364,6 +368,88 @@ fn call<'a>(calls: &'a [(String, Json)], name: &str) -> &'a Json {
         .find(|(called, _)| called == name)
         .unwrap_or_else(|| panic!("{name} was not called"))
         .1
+}
+
+#[rstest]
+#[case::charged(false, Some(0.25), None)]
+#[case::excluded(true, None, Some("true"))]
+#[tokio::test]
+async fn spend_excluded_from_the_user_skips_their_counter_and_marks_the_delivery(
+    golden: (Json, Json),
+    #[case] exclude_user_spend: bool,
+    #[case] user_counter: Option<f64>,
+    #[case] marker: Option<&str>,
+) {
+    let (config, row) = golden;
+    let harness = harness(Store::default());
+    let mut request = success(&config, row);
+    request["identity"]["exclude_user_spend"] = json!(exclude_user_spend);
+
+    let _ = run(
+        &harness,
+        input(Hook::AttemptEnded, request, priced(0.25), None),
+        false,
+    )
+    .await;
+
+    assert_eq!(counter(&harness, "spend:user:user-1"), user_counter);
+    assert_eq!(counter(&harness, "spend:team:team-1"), Some(0.25));
+    assert_eq!(
+        counter(&harness, "spend:team_member:user-1:team-1"),
+        Some(0.25)
+    );
+    let rows = queued(&harness);
+    let entities = &row_json(&rows[0])["accounting_payload"]["metadata"]["accounting_entities"];
+    assert_eq!(entities["user"], json!("user-1"));
+    assert_eq!(entities["user_spend_excluded"].as_str(), marker);
+}
+
+#[rstest]
+#[case::key_only(Json::Null, "team-1", None, Some("true"))]
+#[case::row_team_stands(json!("mcp-team"), "mcp-team", Some(0.25), None)]
+#[tokio::test]
+async fn a_key_only_row_follows_the_exclusion_of_its_enriched_team(
+    golden: (Json, Json),
+    #[case] row_team: Json,
+    #[case] charged_team: &str,
+    #[case] user_counter: Option<f64>,
+    #[case] marker: Option<&str>,
+) {
+    let (config, mut row) = golden;
+    row["metadata"]["user_api_key_user_id"] = Json::Null;
+    row["metadata"]["user_api_key_team_id"] = row_team.clone();
+    let harness = harness(Store::default());
+    let mut request = success(&config, row);
+    request["identity"]["token"] = json!(TEAM_KEY);
+    request["identity"]["user_id"] = Json::Null;
+    request["identity"]["team_id"] = row_team;
+
+    let ran = run(
+        &harness,
+        input(Hook::AttemptEnded, request, priced(0.25), None),
+        false,
+    )
+    .await;
+
+    assert_eq!(names(&ran.calls)[0], "enrich_key_identity");
+    assert_eq!(counter(&harness, "spend:user:user-1"), user_counter);
+    assert_eq!(
+        counter(&harness, &format!("spend:team:{charged_team}")),
+        Some(0.25)
+    );
+    let excluded = json!(marker.is_some());
+    assert_eq!(
+        call(&ran.calls, "accounting_context")["exclude_user_spend"],
+        excluded
+    );
+    assert_eq!(
+        call(&ran.calls, "after_charge")["exclude_user_spend"],
+        excluded
+    );
+    let rows = queued(&harness);
+    let entities = &row_json(&rows[0])["accounting_payload"]["metadata"]["accounting_entities"];
+    assert_eq!(entities["user"], json!("user-1"));
+    assert_eq!(entities["user_spend_excluded"].as_str(), marker);
 }
 
 #[rstest]

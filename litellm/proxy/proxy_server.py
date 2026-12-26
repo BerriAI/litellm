@@ -3784,6 +3784,7 @@ async def increment_spend_counters(
     windows_from_ledger: bool = False,
     customer_counters: Sequence[BudgetCounter] = (),
     customer_hierarchy: object = None,
+    exclude_user_spend: bool = False,
 ):
     """
     Atomically increment spend counters for budget enforcement.
@@ -3816,6 +3817,7 @@ async def increment_spend_counters(
             committed_spend_scope=committed_spend_scope,
             customer_counters=customer_counters,
             customer_hierarchy=customer_hierarchy,
+            exclude_user_spend=exclude_user_spend,
         )
         return
     with spend_counter_batch_scope(
@@ -3847,6 +3849,7 @@ async def increment_spend_counters(
             committed_spend_scope=committed_spend_scope,
             windows_from_ledger=windows_from_ledger,
             customer_counters=customer_counters,
+            exclude_user_spend=exclude_user_spend,
         )
 
 
@@ -4302,6 +4305,7 @@ async def update_cache(
     parent_otel_span: Span | None,
     tags: list[str] | None = None,
     cache: UserApiKeyCache | None = None,
+    exclude_user_spend: bool = False,
 ):
     """
     Use this to update the cache with new user spend.
@@ -4384,7 +4388,7 @@ async def update_cache(
     if response_cost is None:
         return
 
-    if user_id is not None:
+    if user_id is not None and not exclude_user_spend:
         _add_spend(AuthObject.user(user_id), LiteLLM_UserTable, response_cost)
     if end_user_id is not None:
         _add_spend(AuthObject.end_user(end_user_id), LiteLLM_EndUserTable, response_cost)
@@ -9333,6 +9337,7 @@ class ProxyConfig:
             "disable_error_logs",
             "disable_auto_add_proxy_admin_to_teams",
             "apply_user_budget_to_team_keys",
+            "exclude_team_spend_from_user_spend",
         ):
             if key not in db_values or self.settings.owned_by_config(key):
                 continue
@@ -23344,6 +23349,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "cancel_on_disconnect": "Boolean",
         "disable_auto_add_proxy_admin_to_teams": "Boolean",
         "apply_user_budget_to_team_keys": "Boolean",
+        "exclude_team_spend_from_user_spend": "Boolean",
         "agent_access_default_deny": "Boolean",
         "enable_change_requests": "Boolean",
         "user_api_key_cache_max_size": "Integer",

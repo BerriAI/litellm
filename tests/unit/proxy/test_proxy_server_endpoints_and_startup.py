@@ -9005,7 +9005,8 @@ async def test_update_general_settings_store_model_in_db_false():
 
 
 @pytest.mark.asyncio
-async def test_update_general_settings_propagates_apply_user_budget_to_team_keys():
+@pytest.mark.parametrize("setting", ["apply_user_budget_to_team_keys", "exclude_team_spend_from_user_spend"])
+async def test_update_general_settings_propagates_the_team_key_user_spend_opt_ins(setting):
     """The Admin UI toggle writes to the DB config, so the flag has to be in the
     runtime propagation allowlist. The reverted skip_user_budget_on_team_key was
     exposed in /config/list but never propagated, so its toggle did nothing."""
@@ -9014,11 +9015,11 @@ async def test_update_general_settings_propagates_apply_user_budget_to_team_keys
     proxy_config = ProxyConfig()
 
     with patch("litellm.proxy.proxy_server.general_settings", {}):
-        await proxy_config._update_general_settings(db_general_settings={"apply_user_budget_to_team_keys": "true"})
+        await proxy_config._update_general_settings(db_general_settings={setting: "true"})
 
         import litellm.proxy.proxy_server as ps
 
-        assert ps.general_settings["apply_user_budget_to_team_keys"] is True
+        assert ps.general_settings[setting] is True
 
 
 @pytest.mark.asyncio
@@ -12437,8 +12438,9 @@ def test_get_config_list_includes_cancel_on_disconnect(monkeypatch):
         app.dependency_overrides.clear()
 
 
-def test_get_config_list_includes_apply_user_budget_to_team_keys(monkeypatch):
-    """Related to #12905: the opt-in must be discoverable via /config/list so it
+@pytest.mark.parametrize("setting", ["apply_user_budget_to_team_keys", "exclude_team_spend_from_user_spend"])
+def test_get_config_list_offers_the_team_key_user_spend_opt_ins_as_boolean_toggles(monkeypatch, setting):
+    """Related to #12905: each opt-in must be discoverable via /config/list so it
     renders as a Boolean toggle on the Admin UI General Settings table. This needs
     both the ConfigGeneralSettings field and the allowed_args entry."""
     import types
@@ -12463,8 +12465,8 @@ def test_get_config_list_includes_apply_user_budget_to_team_keys(monkeypatch):
         resp = client.get("/config/list", params={"config_type": "general_settings"})
         assert resp.status_code == 200, resp.text
         fields = {item["field_name"]: item for item in resp.json()}
-        assert "apply_user_budget_to_team_keys" in fields
-        assert fields["apply_user_budget_to_team_keys"]["field_type"] == "Boolean"
+        assert setting in fields
+        assert fields[setting]["field_type"] == "Boolean"
     finally:
         app.dependency_overrides.clear()
 

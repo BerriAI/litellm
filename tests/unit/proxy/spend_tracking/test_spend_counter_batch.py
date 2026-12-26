@@ -779,3 +779,30 @@ async def test_should_raise_503_when_counter_increment_fails_and_fail_closed(mon
     assert exc_info.value.status_code == 503
     assert redis.deleted() == {"spend:key:key-budget-reserve-fail-closed"}, redis.commands
     assert redis.values == {}
+
+
+@pytest.mark.parametrize(
+    ("team_id", "exclude", "apply", "expected"),
+    [
+        ("team-1", True, None, True),
+        ("team-1", True, True, True),
+        ("team-1", None, None, False),
+        ("team-1", False, None, False),
+        ("team-1", None, True, False),
+        ("litellm-dashboard", True, None, False),
+        (None, True, None, False),
+        ("", True, None, False),
+        (123, True, None, False),
+    ],
+)
+def test_only_a_real_team_is_excluded_from_user_spend_and_only_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch, team_id: object, exclude: bool | None, apply: bool | None, expected: bool
+) -> None:
+    from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
+
+    for setting, value in (("exclude_team_spend_from_user_spend", exclude), ("apply_user_budget_to_team_keys", apply)):
+        if value is None:
+            monkeypatch.delitem(ps.general_settings, setting, raising=False)
+        else:
+            monkeypatch.setitem(ps.general_settings, setting, value)
+    assert excludes_team_spend_from_user(team_id) is expected

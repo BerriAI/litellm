@@ -966,6 +966,7 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         project_id: str | None = None,
         customer_counters: "Sequence[BudgetCounter] | None" = None,
+        exclude_user_spend: bool = False,
     ) -> bool:
         """Record the request's spend, answering whether its cost still needs charging.
 
@@ -1058,6 +1059,7 @@ class DBSpendUpdateWriter:
                             **(customer_hierarchy.entities() if customer_hierarchy is not None else {}),
                             "agent_id": payload["agent_id"],
                             "proxy_budget_name": litellm_proxy_budget_name if litellm.max_budget > 0 else None,
+                            **({"user_spend_excluded": "true"} if exclude_user_spend else {}),
                         },
                         model_access_groups=debitable_model_access_groups(
                             get_request_model_access_groups(request_fields), payload["model_id"], llm_router
@@ -1134,6 +1136,7 @@ class DBSpendUpdateWriter:
                         payload=payload,
                         request_model_access_groups=get_request_model_access_groups(request_fields),
                         customer_hierarchy=customer_hierarchy,
+                        exclude_user_spend=exclude_user_spend,
                     ),
                     task_name="spend rollups",
                 )
@@ -1643,6 +1646,7 @@ class DBSpendUpdateWriter:
         request_model_access_groups: Sequence[str] = (),
         project_id: str | None = None,
         customer_hierarchy: CustomerHierarchyIds | None = None,
+        exclude_user_spend: bool = False,
     ):
         """
         Runs every spend-update helper for one request. Each helper goes through
@@ -1659,6 +1663,7 @@ class DBSpendUpdateWriter:
                 prisma_client=prisma_client,
                 litellm_proxy_budget_name=litellm_proxy_budget_name,
                 end_user_id=end_user_id,
+                exclude_user_spend=exclude_user_spend,
             ),
             payload=payload_copy,
         )
@@ -1800,6 +1805,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None,
         litellm_proxy_budget_name: str | None,
         end_user_id: str | None = None,
+        exclude_user_spend: bool = False,
     ):
         """
         - Update that user's row
@@ -1807,7 +1813,7 @@ class DBSpendUpdateWriter:
         """
         try:
             if prisma_client is not None:  # update
-                user_ids: Final = [user_id]
+                user_ids: Final = [] if exclude_user_spend else [user_id]
                 if litellm.max_budget > 0:  # track global proxy budget, if user set max budget
                     user_ids.append(litellm_proxy_budget_name)
 

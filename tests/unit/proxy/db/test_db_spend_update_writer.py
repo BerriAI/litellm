@@ -6847,6 +6847,75 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
     assert await totals.read("hashed-key", "minted-1") is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exclude_user_spend", "user_charged"), [(True, False), (False, True)])
+async def test_update_user_db_leaves_the_user_row_out_only_for_excluded_team_spend(
+    monkeypatch: pytest.MonkeyPatch, exclude_user_spend: bool, user_charged: bool
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "max_budget", 100.0)
+    writer: Final = DBSpendUpdateWriter()
+
+    await writer._update_user_db(
+        response_cost=3.5,
+        user_id="user-1",
+        prisma_client=MagicMock(),
+        litellm_proxy_budget_name="litellm-proxy-budget",
+        end_user_id="eu-1",
+        exclude_user_spend=exclude_user_spend,
+    )
+
+    queued: Final = await writer.spend_update_queue.flush_all_updates_from_in_memory_queue()
+    assert {(item["entity_type"], item["entity_id"]) for item in queued} == {
+        *(((Litellm_EntityType.USER, "user-1"),) if user_charged else ()),
+        (Litellm_EntityType.USER, "litellm-proxy-budget"),
+        (Litellm_EntityType.END_USER, "eu-1"),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exclude_user_spend", "user_charged"), [(True, False), (False, True)])
+async def test_a_ledger_delivery_projects_no_user_spend_only_for_excluded_team_spend(
+    monkeypatch: pytest.MonkeyPatch, exclude_user_spend: bool, user_charged: bool
+) -> None:
+    from litellm.accounting.projection import project
+    from litellm.proxy import proxy_server
+
+    prisma: Final = _tool_usage_prisma()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
+    now: Final = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    assert await DBSpendUpdateWriter().update_database(
+        token="test-token",
+        user_id="test-user",
+        end_user_id=None,
+        team_id="team-1",
+        org_id=None,
+        kwargs={
+            "model": "ledger-model",
+            "call_type": "acompletion",
+            "litellm_call_id": "team-call",
+            "litellm_params": {"metadata": {"user_api_key": "test-token"}},
+        },
+        completion_response=None,
+        start_time=now,
+        end_time=now,
+        response_cost=0.5,
+        exclude_user_spend=exclude_user_spend,
+    )
+    await drain_logging_tasks()
+
+    projected: Final = tuple(
+        itertools.chain.from_iterable(project(row["accounting_payload"]) for row in prisma.spend_log_transactions)
+    )
+    assert {dict(item.key)["user_id"] for item in projected if item.table == "LiteLLM_UserTable"} == (
+        {"test-user"} if user_charged else set()
+    )
+    assert {dict(item.key)["team_id"] for item in projected if item.table == "LiteLLM_TeamTable"} == {"team-1"}
+
+
 _CUSTOMER: Final = CustomerHierarchyIds(customer_org_id="org-1")
 _APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
 
