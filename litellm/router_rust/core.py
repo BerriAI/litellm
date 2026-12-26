@@ -37,7 +37,12 @@ from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, DEFAULT_MAX_RECURSE_DEPTH, SEMANTIC_CACHE_POLICY_KEY
-from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
+from litellm.exceptions import (
+    CredentialScopeError,
+    MissingResponsesMessageRoleError,
+    Timeout,
+    UnknownPreviousResponseError,
+)
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -129,6 +134,7 @@ from litellm.router_rust.invoke.endpoints import (
     is_batch_upload,
     log_refused_call,
     log_refused_call_sync,
+    log_refused_pick,
     pinned_request_deployment,
     pinned_video_deployment,
     plan_for,
@@ -4620,7 +4626,7 @@ class _Selection:
             tags=not sync,
         )
         if self._kind not in ("pass_through", "sync_pick"):
-            _log_refused_pick(self._request, error)
+            log_refused_pick(self._request, error)
         return error
 
     async def run(self) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
@@ -4710,22 +4716,6 @@ class _Selection:
                     raise RuntimeError(f"router-core returned an unknown step {other!r}")
 
 
-def _log_refused_pick(request: Mapping[str, object], error: BaseException) -> None:
-    """A refused pick is logged to the request's logging object (`_async_get_available_deployment`)."""
-    dispatch: Final[object] = getattr(request.get("litellm_logging_obj"), "dispatch_failure_handlers", None)
-    if not callable(dispatch):
-        return
-    import asyncio
-    import traceback
-
-    trace: Final = "Traceback (most recent call last):\n" + "".join(
-        traceback.format_exception(type(error), error, error.__traceback__)
-    )
-    pending: Final[object] = dispatch(exception=error, traceback_exception=trace, prefer_async_handlers=True)
-    if inspect.isawaitable(pending):
-        _ = asyncio.ensure_future(pending)
-
-
 def _log_refused_image_pick(request: Mapping[str, object], error: BaseException) -> None:
     """``_aimage_generation``'s refused pick, for a request with no logging object of its own."""
     from litellm._uuid import uuid
@@ -4740,7 +4730,7 @@ def _log_refused_image_pick(request: Mapping[str, object], error: BaseException)
     kwargs.setdefault("litellm_call_id", str(uuid.uuid4()))
     logging_obj, _ = function_setup("aimage_generation", Rules(), datetime.now(), **kwargs)  # noqa: DTZ005  # SDK logging uses naive local timestamps  # pyright: ignore[reportArgumentType]  # opaque SDK options, as the Python router passes them
     try:
-        _log_refused_pick({"litellm_logging_obj": logging_obj}, error)
+        log_refused_pick({"litellm_logging_obj": logging_obj}, error)
     finally:
         _restore_correlation_context_if_supported(logging_obj)
 
@@ -5173,7 +5163,7 @@ class _Driver:
         custom: Final = assigned or core._custom_strategy is not None  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         if not custom and core._picks_async():  # pyright: ignore[reportPrivateUsage]  # see above
             mark_deployment_selection_failure(error)
-            _log_refused_pick(self._request, error)
+            log_refused_pick(self._request, error)
         if self._plan.kind == "image" and self._request.get("litellm_logging_obj") is None:
             _log_refused_image_pick(self._request, error)
 
@@ -5700,13 +5690,15 @@ class _Driver:
         stamp_error(self._plan, error, deployment, served)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
         if counts_failure:
             self._core._endpoints.attempt_failed(self._plan, error, deployment, call, str(step.get("model")))  # pyright: ignore[reportPrivateUsage]  # see above
-        self._last_error = error
         if isinstance(error, (UnknownPreviousResponseError, MissingResponsesMessageRoleError)):
             self._ending_error = error
         if _answered_without_an_image(error) and self._answer_without_an_image is None:
             self._answer_without_an_image = error
         fallback_level: Final = step.get("fallback_level")
         level: Final = fallback_level if isinstance(fallback_level, int) else 0
+        earlier: Final = self._last_error
+        shown: Final = earlier if isinstance(error, CredentialScopeError) and earlier is not None else error
+        self._last_error = shown
         if level == self._base_level and self._first_base_attempt_error is None:
             self._first_base_attempt_error = error
         retry: Final = step.get("retry")
@@ -5714,7 +5706,7 @@ class _Driver:
             self._chain_to_hop_first(error, level)
             if isinstance(error, Exception) and is_guardrail_intervention(error):
                 self._ending_error = error
-        self._level_errors[level] = error
+        self._level_errors[level] = shown
         attempted_on: Final = step.get("deployment_id")
         if isinstance(attempted_on, str):
             self._attempt_errors[(level, attempted_on)] = error
@@ -5843,7 +5835,7 @@ class _Driver:
         except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
             # Only `_acompletion` hands the check its logging object.
             if self._plan.kind == "chat":
-                _log_refused_pick(self._request, refused)
+                log_refused_pick(self._request, refused)
             return refused
         return None
 

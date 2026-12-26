@@ -428,6 +428,14 @@ class DocumentFetchError(BadRequestError):
     pass
 
 
+class CredentialScopeError(UnsupportedEndpointError):
+    def __init__(self, message: str, model: str, llm_provider: str, deployment_id: str) -> None:
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]  # inherited public exception constructor is untyped
+            message=message, model=model, llm_provider=llm_provider
+        )
+        self.retry_skip_deployment_id = deployment_id
+
+
 class EndpointNotSupportedByModelError(BadRequestError):
     def __init__(self, message: str, model: str, llm_provider: str = "") -> None:
         super().__init__(  # pyright: ignore[reportUnknownMemberType]  # inherited public exception constructor is untyped

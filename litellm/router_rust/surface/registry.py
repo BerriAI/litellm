@@ -134,6 +134,7 @@ from litellm.router_utils.deployment_numbers import (
 )
 from litellm.router_utils.endpoint_eligibility import warn_on_unenforced_endpoint_flag
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_has_io_token_limits
+from litellm.router_utils.wildcard_credential_scope import own_credentials_refusal
 from litellm.types.router import (
     VALID_LITELLM_ENVIRONMENTS,
     CredentialLiteLLMParams,
@@ -2611,7 +2612,11 @@ class HostRegistry(HostModelInfo):
             for model in (self._core_pattern_router.route(model_id) or ())
             if self._core_deployment_usable_by_team(model, team_id)
         )
-        candidates: Final = team_models or global_models
+        candidates: Final = tuple(
+            model
+            for model in (team_models or global_models)
+            if own_credentials_refusal(model, self._core_get_deployment) is None
+        )
         if not candidates:
             return None
         deployment: Final = Deployment(**candidates[0])  # a pattern router holds stored entry dicts
@@ -2651,9 +2656,16 @@ class HostRegistry(HostModelInfo):
         model: Final = deployment.litellm_params.model
         resolved["model"] = model
         resolved["custom_llm_provider"] = (
-            deployment.litellm_params.custom_llm_provider or (model.split("/")[0] if "/" in model else None) or "openai"
+            deployment.litellm_params.custom_llm_provider
+            or (model.split("/")[0] if "/" in model else None)
+            or (inferred_provider(model) if self._routed_by_bare_wildcard(deployment) else None)
+            or "openai"
         )
         return resolved
+
+    def _routed_by_bare_wildcard(self, deployment: Deployment) -> bool:
+        configured: Final = self._core_get_deployment(deployment.model_info.id or "")
+        return configured is not None and configured.litellm_params.model.startswith("*")
 
     # -- routable names ---------------------------------------------------------------------------
 
