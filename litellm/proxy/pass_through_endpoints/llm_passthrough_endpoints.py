@@ -754,6 +754,87 @@ async def _enforce_batch_input_file_ownership(request: Request, path: str, user_
         await hook.enforce_provider_file_access(input_file_id, user_api_key_dict)
 
 
+_GEMINI_UPLOAD_PASSTHROUGH_HEADERS: Final[frozenset[str]] = frozenset(
+    {
+        "content-range",
+        "x-goog-upload-protocol",
+        "x-goog-upload-command",
+        "x-goog-upload-offset",
+        "x-goog-upload-header-content-length",
+        "x-goog-upload-header-content-type",
+        "x-goog-upload-content-length",
+        "x-goog-upload-content-type",
+        "x-goog-upload-file-name",
+        "x-goog-upload-raw-size",
+    }
+)
+_GEMINI_UPLOAD_COMMANDS: Final[frozenset[str]] = frozenset({"start", "upload", "finalize", "query", "cancel"})
+_ALLOWED_GEMINI_PASSTHROUGH_HEADERS: Final[frozenset[str]] = (
+    frozenset({"api-revision"}) | _GEMINI_UPLOAD_PASSTHROUGH_HEADERS
+)
+
+
+def _sanitized_gemini_upload_command(raw_values: Sequence[str]) -> str | None:
+    tokens: Final = tuple(token.strip() for token in ",".join(raw_values).split(",") if token.strip())
+    if not tokens or any(token not in _GEMINI_UPLOAD_COMMANDS for token in tokens):
+        return None
+    return ", ".join(tokens)
+
+
+async def _get_gemini_allowed_incoming_headers(
+    request: Request, user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, str]:
+    from litellm.proxy.litellm_pre_call_utils import (
+        configured_proxy_key_header,
+        filter_iap_provider_headers,
+        without_configured_proxy_header,
+    )
+
+    incoming: Final = without_configured_proxy_header(request.headers, configured_proxy_key_header())
+    selected: Final = {
+        lower_name: value
+        for name, value in incoming.items()
+        if (lower_name := name.lower()) in _ALLOWED_GEMINI_PASSTHROUGH_HEADERS
+        and not _is_authenticated_caller_secret(value, user_api_key_dict)
+    }
+    filtered: Final = await filter_iap_provider_headers(request, selected, _proxy_general_settings())
+    if "x-goog-upload-command" not in filtered:
+        return MappingProxyType(filtered)
+    sanitized_command: Final = _sanitized_gemini_upload_command(request.headers.getlist("x-goog-upload-command"))
+    if sanitized_command is None:
+        return MappingProxyType({k: v for k, v in filtered.items() if k != "x-goog-upload-command"})
+    return MappingProxyType({**filtered, "x-goog-upload-command": sanitized_command})
+
+
+def _filter_gemini_upstream_headers(
+    headers: Mapping[str, str],
+    protocol_headers: Mapping[str, str],
+    user_api_key_dict: UserAPIKeyAuth,
+) -> Mapping[str, str]:
+    from litellm.proxy._types import SpecialHeaders
+
+    blocked_credential_headers: Final = SpecialHeaders.litellm_credential_header_names() - {"x-goog-api-key"}
+    return MappingProxyType(
+        {
+            name: protocol_headers[lower_name] if lower_name in _ALLOWED_GEMINI_PASSTHROUGH_HEADERS else value
+            for name, value in headers.items()
+            if (lower_name := name.lower()) == "x-goog-api-key"
+            or (
+                lower_name not in blocked_credential_headers
+                and lower_name != "x-goog-user-project"
+                and not (
+                    lower_name.startswith("x-goog-upload-") and lower_name not in _GEMINI_UPLOAD_PASSTHROUGH_HEADERS
+                )
+                and (
+                    lower_name in protocol_headers
+                    if lower_name in _ALLOWED_GEMINI_PASSTHROUGH_HEADERS
+                    else not _is_authenticated_caller_secret(value, user_api_key_dict)
+                )
+            )
+        }
+    )
+
+
 @router.api_route(
     "/gemini/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -805,7 +886,10 @@ async def gemini_proxy_route(
     base_query_params: Final = {k: v for k, v in base_url.params.items() if k.lower() != "key"}
     caller_query_params: Final = {k: v for k, v in request.query_params.items() if k.lower() != "key"}
     merged_params: Final = {**base_query_params, **caller_query_params}
-    custom_headers: Final[Mapping[str, str]] = MappingProxyType({"x-goog-api-key": gemini_api_key})
+    protocol_headers: Final = await _get_gemini_allowed_incoming_headers(request, user_api_key_dict)
+    custom_headers: Final[Mapping[str, str]] = MappingProxyType(
+        {**protocol_headers, "x-goog-api-key": gemini_api_key}
+    )
 
     ## check for streaming
     is_streaming_request = False
@@ -821,6 +905,9 @@ async def gemini_proxy_route(
         is_streaming_request=is_streaming_request,
         query_params=merged_params,
         replace_query_params=True,
+        upstream_headers_filter=lambda headers: _filter_gemini_upstream_headers(
+            headers, protocol_headers, user_api_key_dict
+        ),
         late_sse_framing=(
             GOOGLE_LATE_SSE_FRAMING if request.query_params.get("alt") == "sse" else OPENAI_LATE_SSE_FRAMING
         ),
@@ -2298,7 +2385,7 @@ COMPREHEND_MEDICAL_TARGET_PREFIX: Final = "ComprehendMedical_20181030"
 def _proxy_general_settings() -> Mapping[str, object]:
     from litellm.proxy.proxy_server import general_settings
 
-    return general_settings
+    return general_settings if isinstance(general_settings, Mapping) else MappingProxyType({})
 
 
 def _resolve_aws_passthrough_region() -> str | None:
