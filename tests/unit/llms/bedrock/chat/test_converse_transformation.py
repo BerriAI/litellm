@@ -3109,6 +3109,40 @@ def test_transform_usage_falls_back_to_estimate_without_provider_tokens():
     assert usage.completion_tokens_details.reasoning_tokens < 300
 
 
+def test_estimated_reasoning_never_exceeds_the_output_tokens_the_reply_is_billed_for() -> None:
+    reply: Final = {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"reasoningContent": {"reasoningText": {"text": "step by step " * 100, "signature": "s"}}},
+                    {"text": "hi"},
+                ],
+            }
+        },
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 10, "outputTokens": 20, "totalTokens": 30},
+        "metrics": {"latencyMs": 1},
+    }
+
+    response: Final = completion(
+        model="bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<ACCESS_KEY>",
+        aws_secret_access_key="<SECRET_KEY>",
+        aws_region_name="us-east-1",
+        input_cost_per_token=0.001,
+        output_cost_per_token=0.01,
+        client=HTTPHandler(
+            client=httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=reply)))
+        ),
+    )
+
+    details: Final = response.usage.completion_tokens_details
+    assert (details.reasoning_tokens, details.text_tokens) == (20, 0)
+    assert response._hidden_params["response_cost"] == pytest.approx(10 * 0.001 + 20 * 0.01)
+
+
 def test_thinking_tokens_parsed_from_additional_model_response_fields():
     parsed = AmazonConverseConfig.thinking_tokens_from_additional_fields(
         {"usage": {"output_tokens_details": {"thinking_tokens": 92}}}

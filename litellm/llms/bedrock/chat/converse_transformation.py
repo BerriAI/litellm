@@ -3725,7 +3725,9 @@ class AmazonConverseConfig(BaseConfig):
             text_tokens=raw_input_tokens,
         )
         estimated_reasoning_tokens: Final = (
-            token_counter(text=reasoning_content, count_response_tokens=True) if reasoning_content else 0
+            min(token_counter(text=reasoning_content, count_response_tokens=True), output_tokens)
+            if reasoning_content
+            else 0
         )
         reasoning_tokens: Final = (
             min(max(0, provider_reasoning_tokens), output_tokens)
