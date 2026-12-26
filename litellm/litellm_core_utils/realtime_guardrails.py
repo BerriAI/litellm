@@ -157,10 +157,14 @@ def _violation_text(error: Exception) -> str:
     return str(error) or _DEFAULT_VIOLATION_MESSAGE
 
 
-def _is_guardrail_block(error: Exception) -> bool:
+def _screens_in_pre_call_hook(guardrail: "CustomGuardrail") -> bool:
+    return guardrail.use_native_lifecycle_hooks or not guardrail.uses_apply_guardrail_interface()
+
+
+def _is_guardrail_block(error: Exception, guardrail: "CustomGuardrail") -> bool:
     return (
         hasattr(error, "status_code")
-        or error_status_code(error, default=0) != 0
+        or (_screens_in_pre_call_hook(guardrail) and error_status_code(error, default=0) != 0)
         or isinstance(error, (ValueError, ModifyResponseException))
     )
 
@@ -259,7 +263,7 @@ async def _screened_by(
     role: str,
     tool_call_id: str,
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
-    if guardrail.use_native_lifecycle_hooks or not guardrail.uses_apply_guardrail_interface():
+    if _screens_in_pre_call_hook(guardrail):
         return await _pre_call_hook_texts(guardrail, texts, request_data, role, tool_call_id)
     screened: Final = await guardrail.apply_guardrail(
         inputs={"texts": list(texts), "images": []},
@@ -286,7 +290,7 @@ async def _guardrail_outcome(
         )
         return _block(guardrail, _GUARDRAIL_UNAVAILABLE_MESSAGE)
     except Exception as error:
-        if not _is_guardrail_block(error):
+        if not _is_guardrail_block(error, guardrail):
             verbose_logger.exception("[realtime guardrail] unexpected error in %s: %s", guardrail.guardrail_name, error)
             raise
         return _block(guardrail, _violation_text(error))

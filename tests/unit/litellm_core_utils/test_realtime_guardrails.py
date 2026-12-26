@@ -538,21 +538,38 @@ async def test_a_plain_string_block_reason_becomes_the_violation_message() -> No
     assert block.message == "hello is not allowed"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("guardrail_type", [RaisingGuardrail, RaisingHookGuardrail])
-async def test_a_guardrail_that_rejects_with_a_proxy_exception_blocks_the_turn_with_its_message(
-    guardrail_type: type[RaisingGuardrail] | type[RaisingHookGuardrail],
-) -> None:
-    rejection: Final = ProxyException(
-        message="prompt injection detected", type="invalid_request_error", param=None, code=400
-    )
+def _code_only_rejection() -> ProxyException:
+    return ProxyException(message="prompt injection detected", type="invalid_request_error", param=None, code=400)
 
+
+@pytest.mark.asyncio
+async def test_a_pre_call_hook_that_rejects_with_a_proxy_exception_blocks_the_turn_with_its_message() -> None:
     block: Final = await realtime_guardrail_verdict(
-        ("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail_type(rejection),)
+        ("hello",),
+        "user",
+        (GuardrailEventHooks.pre_call,),
+        {},
+        None,
+        (RaisingHookGuardrail(_code_only_rejection()),),
     )
 
     assert isinstance(block, RealtimeGuardrailBlock)
     assert block.message == "prompt injection detected"
+
+
+@pytest.mark.asyncio
+async def test_an_apply_guardrail_error_that_carries_only_a_code_still_closes_the_session_instead_of_blocking() -> None:
+    with pytest.raises(ProxyException) as raised:
+        await realtime_guardrail_verdict(
+            ("hello",),
+            "user",
+            (GuardrailEventHooks.pre_call,),
+            {},
+            None,
+            (RaisingGuardrail(_code_only_rejection()),),
+        )
+
+    assert raised.value.message == "prompt injection detected"
 
 
 @pytest.mark.asyncio
