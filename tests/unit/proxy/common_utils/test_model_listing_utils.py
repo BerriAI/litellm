@@ -366,6 +366,15 @@ def test_an_anthropic_name_a_wildcard_route_serves_as_a_known_model_stays_with_t
     assert sum(known in record.getMessage() for record in caplog.records) == 1
 
 
+def test_a_claude_code_spelling_no_model_configures_logs_no_ignored_name_warning(caplog):
+    router = Router(model_list=[_deployment("claude-*", model="anthropic/claude-*")])
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        claude_code_requested_group(_known_claude_model() + "[1m]", router, None)
+
+    assert not any("is ignored" in record.getMessage() for record in caplog.records)
+
+
 def test_a_cost_map_reload_moves_an_anthropic_name_between_its_model_and_a_wildcard(monkeypatch):
     name = "claude-haiku-the-cost-map-lacks-eu"
     router = Router(model_list=[_deployment(SONNET_EU, name), _deployment("claude-*", model="anthropic/claude-*")])

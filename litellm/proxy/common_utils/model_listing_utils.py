@@ -211,7 +211,7 @@ def _anthropic_names(llm_router: Router, registry_version: int) -> Mapping[str, 
 
 
 @lru_cache(maxsize=1024)
-def _warn_wildcard_holds(name: str) -> None:
+def _warn_wildcard_holds(llm_router: Router, name: str) -> None:
     verbose_proxy_logger.warning(
         "anthropic_model_name %r is ignored: a wildcard route already serves it as a known model", name
     )
@@ -221,8 +221,8 @@ def _wildcard_serves_a_known_model(llm_router: Router, name: str, team_id: str |
     held: Final = _wildcard_serves_a_known_model_at(
         llm_router, llm_router.registry().version, model_cost_version(apply_due_prices=False), name, team_id
     )
-    if held:
-        _warn_wildcard_holds(name)
+    if held and is_configured_anthropic_name(llm_router, name):
+        _warn_wildcard_holds(llm_router, name)
     return held
 
 
