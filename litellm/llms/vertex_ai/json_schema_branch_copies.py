@@ -14,6 +14,7 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 
 _JSON_SCHEMA_HOIST_BUDGET: Final = 65_536
 _JSON_SCHEMA_SEARCH_BUDGET: Final = 4_096
+_JSON_SCHEMA_READ_BUDGET: Final = 65_536
 _MAX_JSON_SCHEMA_HOISTS_PER_PATH: Final = 6
 _GEMINI_MAX_JSON_SCHEMA_DEPTH: Final = 48
 _MAX_JSON_SCHEMA_REWRITE_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, _GEMINI_MAX_JSON_SCHEMA_DEPTH)
@@ -82,6 +83,7 @@ _BRANCH_KEYWORDS_THE_COPY_KEEPS: Final = frozenset(
     }
 )
 _EMPTY_SCHEMA: Final[Mapping[str, JsonValue]] = MappingProxyType({})
+_MATCHES_NOTHING: Final[Mapping[str, JsonValue]] = MappingProxyType({"type": []})
 _NO_NAMES: Final[frozenset[str]] = frozenset()
 _ENUM_AND_TYPE: Final = frozenset({"enum", "type"})
 _NON_OBJECT_TYPES: Final = frozenset({"array", "boolean", "null", "number", "string"})
@@ -92,6 +94,7 @@ _JsonSchemaChild = TypeVar("_JsonSchemaChild")
 class _HoistBudget:
     search: int
     copies: int
+    reads: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,12 +228,22 @@ def _next_json_schema_branch_level(
     entries: Final = tuple(islice(children, level.entries_left))
     return _JsonSchemaBranchLevel(
         tuple(
-            _JsonSchemaBranch(entry if isinstance(entry, dict) else _EMPTY_SCHEMA, parent, group, refs_on_path)
+            _JsonSchemaBranch(_as_branch_schema(entry), parent, group, refs_on_path)
             for parent, (group, entry, refs_on_path) in entries
         ),
         len(entries),
         level.entries_left - len(entries),
     )
+
+
+def _as_branch_schema(entry: JsonValue) -> Mapping[str, JsonValue]:
+    match entry:
+        case dict():
+            return entry
+        case False:
+            return _MATCHES_NOTHING
+        case _:
+            return _EMPTY_SCHEMA
 
 
 def _json_schema_branch_levels(
@@ -345,7 +358,7 @@ def _holds_values_gemini_ignores(schema: Mapping[str, JsonValue]) -> bool:
     ignored_union: Final = (
         "type" in schema and not _ALTERNATIVES_KEYWORDS_SET.isdisjoint(schema) and not _missing_required_names(schema)
     )
-    unenforced_enum: Final = isinstance(enum, list) and not all(map(_gemini_enforces_enum_value, enum))
+    unenforced_enum: Final = isinstance(enum, list) and not (enum and all(map(_gemini_enforces_enum_value, enum)))
     return not frozenset(schema) <= _COPYABLE_KEYWORDS or ignored_union or unenforced_enum
 
 
@@ -473,9 +486,13 @@ def _narrowed_declared_names(schema: Mapping[str, JsonValue], branches: Iterable
     if not isinstance(declared, dict):
         return _NO_NAMES
     own: Final = {name: json.dumps(definition, sort_keys=True, default=str) for name, definition in declared.items()}
+    distinct: Final = {
+        (name, id(definition)): (name, definition)
+        for name, definition in _branch_property_definitions(branches, frozenset(own))
+    }
     return frozenset(
         name
-        for name, definition in _branch_property_definitions(branches, frozenset(own))
+        for name, definition in distinct.values()
         if json.dumps(definition, sort_keys=True, default=str) != own[name]
     )
 
@@ -699,7 +716,12 @@ def _optional_branch_names(schema: Mapping[str, JsonValue], branches: Sequence[_
 
 
 def _spent(budget: _HoistBudget) -> bool:
-    return budget.search <= 0 or budget.copies <= 0
+    return min(budget.search, budget.copies) <= 0
+
+
+def _property_reads(levels: Sequence[_JsonSchemaBranchLevel]) -> int:
+    branches: Final = chain.from_iterable(level.branches for level in levels)
+    return sum(len(listed) for branch in branches if isinstance(listed := branch.schema.get("properties"), dict))
 
 
 def _hoisted_properties(
@@ -712,10 +734,11 @@ def _hoisted_properties(
     entry_limit: Final = budget.search // len(missing) + 1
     levels: Final = _json_schema_branch_levels(schema, rewrite.root, entry_limit)
     search_left: Final = budget.search - (entry_limit - levels[-1].entries_left) * len(missing)
-    if search_left < 0:
-        return _EMPTY_SCHEMA, _HoistBudget(0, budget.copies)
+    reads_left: Final = budget.reads - _property_reads(levels)
+    if search_left < 0 or reads_left < 0:
+        return _EMPTY_SCHEMA, _HoistBudget(max(search_left, 0), budget.copies, max(reads_left, 0))
     if _branches_keep_rules_the_copy_drops(levels, schema, names, rewrite.root):
-        return _EMPTY_SCHEMA, _HoistBudget(search_left, budget.copies)
+        return _EMPTY_SCHEMA, _HoistBudget(search_left, budget.copies, reads_left)
     branches: Final = tuple(chain.from_iterable(level.branches for level in levels[1:]))
     optional: Final = _optional_branch_names(schema, branches) - names
     found: Final = sorted(
@@ -728,7 +751,7 @@ def _hoisted_properties(
     }
     copies_left: Final = budget.copies - sum(merge.size for merge in merged.values())
     if copies_left < 0:
-        return _EMPTY_SCHEMA, _HoistBudget(search_left, 0)
+        return _EMPTY_SCHEMA, _HoistBudget(search_left, 0, reads_left)
     copied_varying: Final = frozenset(name for name, merge in merged.items() if merge.varies)
     together: Final = _names_varying_together(levels, copied_varying)
     copyable: Final = frozenset(
@@ -739,10 +762,10 @@ def _hoisted_properties(
         or not optional <= copyable
         or _sets_a_name_to_a_boolean(branches, names | optional)
     ):
-        return _EMPTY_SCHEMA, _HoistBudget(search_left, copies_left)
+        return _EMPTY_SCHEMA, _HoistBudget(search_left, copies_left, reads_left)
     return (
         {name: merged[name].definition for name in (*missing, *sorted(optional))},
-        _HoistBudget(search_left, copies_left),
+        _HoistBudget(search_left, copies_left, reads_left),
     )
 
 
@@ -915,25 +938,28 @@ def declare_branch_required_names(
     single value tells apart. Gemini enforces only the keywords
     https://ai.google.dev/gemini-api/docs/structured-output lists, here _KEYWORDS_GEMINI_ENFORCES, so the node may
     carry nothing else but annotations and `allOf`, and a copy is skipped when anything in it or in a `$defs` entry
-    it reaches carries any other keyword (a `const` left after pinning, `pattern`, `not`), a boolean, null, object
-    or array `enum`, or a typed union on a node that needs no copy of its own, since Gemini enforces only string and
-    number enums. Copies follow the order of `required`. Only places Google reads get copies, so the alternatives of
-    a typed node that declares a name or gets a copy, everything but the alternatives of a node with alternatives
-    and no `type`, every allOf part, and every `$defs` or `definitions` entry no `$ref` in a place Google reads
-    reaches stay as sent. The google-genai SDK's `any_of` counts as `anyOf`, and a branch whose `$ref` points
-    anywhere but a `$defs` or `definitions` entry gets the node no copy. A node whose `additionalProperties` is
-    `false` or a non-empty schema, or whose `properties` is not a map, stays as sent, and so does a node deeper than
-    _GEMINI_MAX_JSON_SCHEMA_DEPTH, past which Gemini answers "Message too deep". A schema with `$id` or `$anchor`
-    below its root stays as sent, since a copy would move a reference or an identifier into another resource. A path
-    stops copying after _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET
-    branch entries per missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size, a node it
-    declines still spending the bytes it merged.
+    it reaches carries any other keyword (a `const` left after pinning, `pattern`, `not`), an empty, boolean, null,
+    object or array `enum`, or a typed union on a node that needs no copy of its own, since Gemini enforces only
+    string and number enums. Copies follow the order of `required`. Only places Google reads get copies, so the
+    alternatives of a typed node that declares a name or gets a copy, everything but the alternatives of a node with
+    alternatives and no `type`, every allOf part, and every `$defs` or `definitions` entry no `$ref` in a place
+    Google reads reaches stay as sent. The google-genai SDK's `any_of` counts as `anyOf`, and a branch whose `$ref`
+    points anywhere but a `$defs` or `definitions` entry gets the node no copy. A node whose `additionalProperties`
+    is `false` or a non-empty schema, or whose `properties` is not a map, stays as sent, and so does a node deeper
+    than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past which Gemini answers "Message too deep". A schema with `$id` or
+    `$anchor` below its root stays as sent, since a copy would move a reference or an identifier into another
+    resource. A path stops copying after _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. A `false` branch matches nothing.
+    One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET branch entries per missing name, reads at most
+    _JSON_SCHEMA_READ_BUDGET branch properties, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own
+    size, a node it declines still spending the bytes it merged.
     """
     schema: Final = dict(parameters)
     if not _has_hoist_candidate(schema):
         return schema
     budget: Final = _HoistBudget(
-        _JSON_SCHEMA_SEARCH_BUDGET, _JSON_SCHEMA_HOIST_BUDGET + len(json.dumps(schema, default=str))
+        _JSON_SCHEMA_SEARCH_BUDGET,
+        _JSON_SCHEMA_HOIST_BUDGET + len(json.dumps(schema, default=str)),
+        _JSON_SCHEMA_READ_BUDGET,
     )
     definitions_to_check: Final = any(map(_has_hoist_candidate, _definitions_of(schema)))
     rewrite: Final = _JsonSchemaRewrite(

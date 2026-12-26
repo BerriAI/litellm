@@ -49,6 +49,7 @@ from litellm.llms.vertex_ai.count_tokens import handler as vertex_count_tokens_h
 from litellm.llms.vertex_ai.json_schema_branch_copies import (
     _GEMINI_MAX_JSON_SCHEMA_DEPTH,
     _JSON_SCHEMA_HOIST_BUDGET,
+    _JSON_SCHEMA_READ_BUDGET,
     _JSON_SCHEMA_SEARCH_BUDGET,
     _MAX_JSON_SCHEMA_HOISTS_PER_PATH,
 )
@@ -4898,6 +4899,14 @@ def test_build_json_schema_copies_no_definition_holding_a_boolean_value_anywhere
             },
             id="typed-union-in-the-copy",
         ),
+        pytest.param(
+            {
+                "type": "object",
+                "anyOf": [{"properties": {"name": {"type": "string", "enum": []}}}, _NAME_BRANCHES[1]],
+                "required": ["name"],
+            },
+            id="empty-enum-in-the-copy",
+        ),
     ],
 )
 def test_build_json_schema_copies_nothing_gemini_would_not_enforce(schema: dict[str, JsonValue]) -> None:
@@ -5042,10 +5051,47 @@ def test_build_json_schema_declares_names_in_a_definition_a_checked_position_rea
             },
             id="one-of-two-groups-rules-out-objects",
         ),
+        pytest.param(
+            {
+                "type": "object",
+                "anyOf": [{**_NAME_BRANCHES[0], "allOf": [False]}, _NAME_BRANCHES[1]],
+                "required": ["name"],
+            },
+            id="a-branch-that-matches-nothing",
+        ),
     ],
 )
 def test_build_json_schema_leaves_a_node_no_copy_can_match_exactly_as_sent(schema: dict[str, JsonValue]) -> None:
     assert build_json_schema(schema, pin_consts=False) == schema
+
+
+def test_build_json_schema_copies_only_alternatives_other_than_false() -> None:
+    schema: Final = {"type": "object", "anyOf": [_NAME_BRANCHES[0], False], "required": ["name"]}
+
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"], "type": "string"}}
+
+
+@pytest.mark.parametrize(("references", "declared"), [(1, True), (3, False)])
+def test_build_json_schema_stops_copying_once_branch_properties_read_pass_the_read_budget(
+    references: int, declared: bool
+) -> None:
+    wide: Final = {
+        "properties": {
+            "x": {"type": "string"},
+            **{f"p{index}": {"type": "string"} for index in range(_JSON_SCHEMA_READ_BUDGET // 2)},
+        },
+        "not": {"required": ["p0"]},
+    }
+    schema: Final = {
+        "$defs": {"Wide": wide},
+        "type": "object",
+        "properties": {
+            "wide": {"type": "object", "anyOf": [{"$ref": "#/$defs/Wide"}] * references, "required": ["x"]},
+            "fixable": _UNION,
+        },
+    }
+
+    assert ("properties" in build_json_schema(schema, pin_consts=False)["properties"]["fixable"]) is declared
 
 
 def test_build_json_schema_stops_copying_once_refused_copies_spent_the_copy_budget() -> None:
