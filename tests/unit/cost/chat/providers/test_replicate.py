@@ -44,6 +44,17 @@ def test_replicate_response_without_an_end_time_is_not_billed_for_its_age() -> N
     assert get_replicate_completion_pricing(saved_long_ago) == 0
 
 
+@pytest.mark.parametrize(
+    "completion_response",
+    [{"created": 160, "ended": 100}, ModelResponse(created=160, ended=100)],
+    ids=["dict", "ModelResponse"],
+)
+def test_replicate_response_with_end_before_created_is_not_billed(
+    completion_response: dict[str, float] | ModelResponse,
+) -> None:
+    assert get_replicate_completion_pricing(completion_response) == 0
+
+
 def test_completion_cost_prices_an_unmapped_replicate_model_by_total_time_without_a_response() -> None:
     cost: Final = litellm.completion_cost(
         model="replicate/some-owner/unmapped-model", custom_llm_provider="replicate", total_time=60_000
