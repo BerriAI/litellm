@@ -22,7 +22,7 @@ from litellm.llms.fireworks_ai.common_utils import (
 from litellm.llms.openai.responses.instruction_items import (
     developer_items_as_system,
     instruction_items_folded,
-    system_first_input,
+    system_first_input_and_params,
     system_first_placement,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -80,7 +80,9 @@ def _placed_input_and_params(
     declared: Final = declared_mid_conversation_system_support(model, LlmProviders.FIREWORKS_AI.value, model_info)
     if declared is False:
         placement: Final = system_first_placement(input, params)
-        return (developer_items_as_system(input) if placement is None else system_first_input(input, placement)), params
+        if placement is None:
+            return developer_items_as_system(input), params
+        return system_first_input_and_params(input, params, placement)
     keeps_developer_items_in_place: Final = declared is True and (
         deployment_declared_mid_conversation_system_support(model_info) is True
         or _bundled_cost_map_declares_mid_conversation_system(model)
