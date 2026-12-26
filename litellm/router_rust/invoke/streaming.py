@@ -85,7 +85,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     get_hidden_params_dict,
     replace_complexity_router_headers,
 )
-from litellm.litellm_core_utils.asyncify import can_block_current_thread, handing_human_steps_to
+from litellm.litellm_core_utils.asyncify import can_block_current_thread, handing_human_steps_to, run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
     as_object_list,
@@ -144,6 +144,7 @@ _RESPONSES_EMPTY_ANNOUNCEMENT_EVENT_TYPES: Final = frozenset(
     {"response.output_item.added", "response.content_part.added", "response.reasoning_summary_part.added"}
 )
 
+_RESPONSES_FAILURE_EVENT_TYPES: Final = (ResponsesAPIStreamEvents.RESPONSE_FAILED, ResponsesAPIStreamEvents.ERROR)
 _RESPONSES_TERMINAL_EVENT_TYPES: Final = (
     ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
     ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
@@ -209,6 +210,9 @@ class StreamAttempt:
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
     pod_lease: "PodAttemptLease | None" = None
+    # The fallbacks that led to this stream, each logged with how the stream ended. ``None`` until a
+    # wrapper that logs them takes the stream: the call then logs them itself, when the hop returns.
+    fallback_hops: "tuple[Callable[[bool], Coroutine[object, object, None]], ...] | None" = None
     _release_slot: Callable[[], None] | None = None
 
     def hold_stream_slot(self, owner: object) -> None:
@@ -348,6 +352,31 @@ class StreamAttempt:
             return False
         self.outcome_reported = True
         return True
+
+    def take_fallbacks(self, *hops: Callable[[bool], Coroutine[object, object, None]]) -> None:
+        """The wrapper logs the fallbacks that led to this stream, and these of them, when it ends."""
+        self.fallback_hops = (*(self.fallback_hops or ()), *hops)
+
+    async def log_fallbacks(self, *, succeeded: bool) -> None:
+        hops: Final = self.fallback_hops or ()
+        if hops:
+            self.fallback_hops = ()
+        for hop in hops:
+            await hop(succeeded)
+
+    def log_fallbacks_sync(self, *, succeeded: bool) -> None:
+        if self.fallback_hops:
+            run_async_function(self.log_fallbacks, succeeded=succeeded)
+
+    def __del__(self) -> None:
+        if not self.fallback_hops:
+            return
+        try:
+            _ = asyncio.get_running_loop()
+        except RuntimeError:
+            self.log_fallbacks_sync(succeeded=True)
+            return
+        _ = _record_in_background(self.log_fallbacks(succeeded=True))
 
     def report_success(self, total_tokens: int, last: object = None, cache_read: int | None = None) -> None:
         """The stream ended: count its success and the tokens the attempt did not count, and re-pin
@@ -521,6 +550,49 @@ def _reported(attempt: StreamAttempt, items: Iterable[_ItemT]) -> Generator[_Ite
         attempt.report_failure_sync(error)
         raise
     attempt.report_success_sync()
+
+
+def _alogging_fallbacks(
+    attempt: StreamAttempt, items: AsyncGenerator[_ItemT, None], is_error: Callable[[_ItemT], bool] | None = None
+) -> AsyncGenerator[_ItemT, None]:
+    """``items``, logging the fallbacks that led to the stream once it ends: failed when it raises or
+    sends the caller an ``is_error`` event, successful when it finishes or its reader leaves."""
+    attempt.take_fallbacks()
+
+    async def logged() -> AsyncGenerator[_ItemT, None]:
+        try:
+            async for item in items:
+                if is_error is not None and attempt.fallback_hops and is_error(item):
+                    await attempt.log_fallbacks(succeeded=False)
+                yield item
+        except Exception:
+            with anyio.CancelScope(shield=True):
+                await attempt.log_fallbacks(succeeded=False)
+            raise
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await items.aclose()
+                finally:
+                    await attempt.log_fallbacks(succeeded=True)
+
+    return logged()
+
+
+def _logging_fallbacks(attempt: StreamAttempt, items: Generator[_ItemT, None, None]) -> Generator[_ItemT, None, None]:
+    """``_alogging_fallbacks`` for a sync stream."""
+    attempt.take_fallbacks()
+
+    def logged() -> Generator[_ItemT, None, None]:
+        try:
+            yield from items
+        except Exception:
+            attempt.log_fallbacks_sync(succeeded=False)
+            raise
+        finally:
+            attempt.log_fallbacks_sync(succeeded=True)
+
+    return logged()
 
 
 def _usage_total_tokens(usage: object) -> int:
@@ -1742,7 +1814,9 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                             "stream_with_fallbacks: error closing fallback_response: %s", close_error
                         )
 
-    wrapped_response: Final = _AsyncChatStream(stream_with_fallbacks(), model_response, attempt, close_attempt)
+    wrapped_response: Final = _AsyncChatStream(
+        _alogging_fallbacks(attempt, stream_with_fallbacks()), model_response, attempt, close_attempt
+    )
     attempt.hold_pod_lease()
     # weak, so the generator closing over it does not keep the wrapper alive
     wrapper_ref: Final[weakref.ref[FallbackAwareStreamWrapper]] = weakref.ref(wrapped_response)
@@ -1819,7 +1893,9 @@ def wrap_chat_stream_sync(
                     verbose_router_logger.debug("stream_with_fallbacks: error closing: %s", close_error)
             attempt.close_pod_lease()
 
-    wrapped_response: Final = _SyncChatStream(stream_with_fallbacks(), model_response, attempt)
+    wrapped_response: Final = _SyncChatStream(
+        _logging_fallbacks(attempt, stream_with_fallbacks()), model_response, attempt
+    )
     attempt.hold_pod_lease()
     wrapper_ref: Final[weakref.ref[FallbackAwareStreamWrapper]] = weakref.ref(wrapped_response)
     return wrapped_response
@@ -2411,7 +2487,13 @@ def wrap_anthropic_stream(
             await close_source(reads)
             await attempt.aclose_pod_lease()
 
-    wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator, attempt)
+    wrapper: Final = FallbackAwareAnthropicMessagesStream(
+        _alogging_fallbacks(
+            attempt, stream_with_fallbacks(), lambda frame: parse_anthropic_error_event(frame) is not None
+        ),
+        source_iterator,
+        attempt,
+    )
     attempt.hold_pod_lease()
     return wrapper
 
@@ -3098,7 +3180,13 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
             attempt.explain_failure = None  # it holds the walk, which holds this stream
             await _close_responses_source(attempt, source_iterator)
 
-    wrapper: Final = FallbackResponsesStreamWrapper(stream_with_fallbacks(), attempt, source_iterator)
+    wrapper: Final = FallbackResponsesStreamWrapper(
+        _alogging_fallbacks(
+            attempt, stream_with_fallbacks(), lambda item: getattr(item, "type", None) in _RESPONSES_FAILURE_EVENT_TYPES
+        ),
+        attempt,
+        source_iterator,
+    )
     wrapper_ref: Final[_ResponsesWrapperRef] = weakref.ref(wrapper)
     return wrapper
 
