@@ -76,6 +76,7 @@ from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import ReadTagCreationTimes, SpendUpdateQueue
+from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendTableName as _SpendTableName
 from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import (
     ToolDiscoveryQueue,
 )
@@ -431,29 +432,6 @@ class _DailySpendCommit(Protocol[_DailySpendTransactionT]):
         proxy_logging_obj: ProxyLogging,
         daily_spend_transactions: dict[str, _DailySpendTransactionT],
     ) -> None: ...
-
-
-_SpendTableName = Literal[
-    "app_group_list_transactions",
-    "app_group_customer_org_list_transactions",
-    "app_list_transactions",
-    "app_customer_org_list_transactions",
-    "app_customer_member_list_transactions",
-    "user_list_transactions",
-    "end_user_list_transactions",
-    "key_list_transactions",
-    "team_list_transactions",
-    "team_member_list_transactions",
-    "org_list_transactions",
-    "org_member_list_transactions",
-    "project_list_transactions",
-    "tag_list_transactions",
-    "model_access_group_list_transactions",
-    "agent_list_transactions",
-    "customer_org_list_transactions",
-    "customer_team_list_transactions",
-    "customer_member_list_transactions",
-]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -2427,6 +2405,32 @@ class DBSpendUpdateWriter:
             )
             await queue.add_update(transactions)
 
+    async def _commit_spend_or_requeue(
+        self,
+        prisma_client: PrismaClient,
+        n_retry_times: int,
+        proxy_logging_obj: ProxyLogging,
+        db_spend_update_transactions: DBSpendUpdateTransactions,
+    ) -> None:
+        """Commit spend, and put what was not saved back on the in-memory queue before raising"""
+        committed_spend_tables: Final[list[_SpendTableName]] = []  # mutable-ok: filled as each table lands
+        try:
+            await self._commit_spend_updates_to_db(
+                prisma_client=prisma_client,
+                n_retry_times=n_retry_times,
+                proxy_logging_obj=proxy_logging_obj,
+                db_spend_update_transactions=db_spend_update_transactions,
+                on_table_committed=committed_spend_tables.append,
+            )
+        except Exception as e:
+            left_to_send: Final = _spend_tables_left_to_send(db_spend_update_transactions, committed_spend_tables, e)
+            if left_to_send is not None:
+                await self.spend_update_queue.requeue_transactions(left_to_send)
+                spend_log_error(
+                    "Spend tracking - failed to save spend. Will retry on next tick. Error: %s", str(e), exc=e
+                )
+            raise
+
     async def _commit_spend_updates_to_db_without_redis_buffer(
         self,
         prisma_client: PrismaClient,
@@ -2448,14 +2452,14 @@ class DBSpendUpdateWriter:
                 hold_timed_tag_spend=True
             )
         )
-        await self._commit_spend_updates_to_db(
+        await self._commit_spend_or_requeue(
             prisma_client=prisma_client,
             n_retry_times=n_retry_times,
             proxy_logging_obj=proxy_logging_obj,
             db_spend_update_transactions=db_spend_update_transactions,
         )
         # tag spend goes last: reading tag creation times can be slow, and no other entity's spend may wait on it
-        await self._commit_spend_updates_to_db(
+        await self._commit_spend_or_requeue(
             prisma_client=prisma_client,
             n_retry_times=n_retry_times,
             proxy_logging_obj=proxy_logging_obj,
