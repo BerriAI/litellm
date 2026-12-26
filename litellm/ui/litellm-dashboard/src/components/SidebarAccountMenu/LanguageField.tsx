@@ -23,12 +23,14 @@ type LanguageFieldProps = {
   locales?: Locales;
   store?: LanguageStore;
   reload?: () => void;
+  compact?: boolean;
 };
 
 export default function LanguageField({
   locales = LOCALES,
   store = browserLanguageStore,
   reload = () => window.location.reload(),
+  compact = false,
 }: LanguageFieldProps) {
   const { t, i18n } = useTranslation();
   const languages = supportedLanguages(locales);
@@ -41,9 +43,13 @@ export default function LanguageField({
   };
 
   return (
-    <Field className="gap-1.5 px-3 pt-2 pb-2.5">
+    <Field className={compact ? "gap-1.5" : "gap-1.5 px-3 pt-2 pb-2.5"}>
       <FieldLabel htmlFor={CONTROL_ID} className="text-[13px] font-normal">
-        <BetaBadge>{t("shell.sidebarAccountMenu.language.label")}</BetaBadge>
+        {compact ? (
+          t("shell.sidebarAccountMenu.language.label")
+        ) : (
+          <BetaBadge>{t("shell.sidebarAccountMenu.language.label")}</BetaBadge>
+        )}
       </FieldLabel>
       <Select
         items={languages.map((language) => ({ value: language, label: nativeName(language) }))}
@@ -71,16 +77,18 @@ export default function LanguageField({
           ))}
         </SelectContent>
       </Select>
-      <FieldDescription className="text-xs">
-        <Trans
-          i18nKey="shell.sidebarAccountMenu.language.fallbackNote"
-          components={{
-            githubLink: (
-              <a href={TRANSLATIONS_URL} target="_blank" rel="noopener noreferrer" className="whitespace-nowrap" />
-            ),
-          }}
-        />
-      </FieldDescription>
+      {!compact && (
+        <FieldDescription className="text-xs">
+          <Trans
+            i18nKey="shell.sidebarAccountMenu.language.fallbackNote"
+            components={{
+              githubLink: (
+                <a href={TRANSLATIONS_URL} target="_blank" rel="noopener noreferrer" className="whitespace-nowrap" />
+              ),
+            }}
+          />
+        </FieldDescription>
+      )}
     </Field>
   );
 }
