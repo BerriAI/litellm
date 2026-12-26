@@ -429,3 +429,45 @@ fn a_bedrock_register_model_price_is_billed_like_main(
     );
     assert_eq!(found.then, then);
 }
+
+const AGENT_ROW: &str = "azure_ai/agents/asst_rowpriced";
+
+#[rstest]
+#[case::agent_with_its_own_row("agents/asst_rowpriced", true, AGENT_ROW)]
+#[case::agent_without_a_row("agents/asst_rowpriced", false, "gpt-4.1")]
+#[case::agent_named_like_a_catalog_model("agents/grok-3", false, "gpt-4.1")]
+fn an_azure_ai_agent_is_billed_at_its_own_row_before_the_model_it_ran_on(
+    #[case] request_model: &str,
+    #[case] registers_the_agent: bool,
+    #[case] first_row: &str,
+) {
+    let rows = bundled_rows();
+    let agent_row = TestRow::new(
+        [
+            ("input_cost_per_token".to_owned(), json!(1e-3)),
+            ("output_cost_per_token".to_owned(), json!(2e-3)),
+            ("litellm_provider".to_owned(), json!("azure_ai")),
+            ("mode".to_owned(), json!("chat")),
+        ]
+        .into_iter()
+        .collect(),
+        BTreeSet::from([
+            "input_cost_per_token".to_owned(),
+            "output_cost_per_token".to_owned(),
+        ]),
+    );
+    let table = Store::new(TestRows(
+        rows.0
+            .into_iter()
+            .chain(registers_the_agent.then(|| (AGENT_ROW.to_owned(), agent_row)))
+            .collect(),
+    ));
+    let context = context(names(&["azure_ai", "openai"]));
+
+    let found = candidates(
+        &CostLookup::new(&table, &context),
+        &call("azure_ai", request_model, "gpt-4.1"),
+    );
+
+    assert_eq!(keys(&found.rows).first().copied(), Some(first_row));
+}

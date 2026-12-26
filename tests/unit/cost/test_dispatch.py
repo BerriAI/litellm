@@ -1428,6 +1428,35 @@ def _cost_with_upstream_headers(
     return _price_chat_response(entry_point, _header_cost_chat_response(additional_headers), **overrides)
 
 
+@pytest.mark.parametrize("call_type", ("acompletion", "anthropic_messages", "aresponses"))
+def test_an_azure_ai_agents_own_row_beats_the_model_its_run_names_on_every_call_type(
+    monkeypatch: pytest.MonkeyPatch, call_type: str
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.register_model(
+        model_cost={
+            "azure_ai/agents/asst_rowpriced": {
+                "litellm_provider": "azure_ai",
+                "mode": "chat",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            }
+        }
+    )
+
+    cost: Final = completion_cost(
+        completion_response=litellm.ModelResponse(
+            model="gpt-4.1", usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+        ),
+        model="azure_ai/agents/asst_rowpriced",
+        custom_llm_provider="azure_ai",
+        call_type=call_type,
+    )
+
+    assert cost == pytest.approx(10 * 0.001 + 5 * 0.002)
+
+
 @pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
 @pytest.mark.parametrize("header_cost", ("-5", "not-a-number", "nan", "inf"))
 def test_prices_from_the_map_when_upstream_cost_header_is_not_billable(
