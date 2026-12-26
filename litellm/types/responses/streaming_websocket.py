@@ -73,6 +73,7 @@ class PresidioGuardrailCallback(Protocol):
         output_parse_pii: bool,
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],
+        exclude_restored_values: bool = False,
     ) -> str: ...
 
 

@@ -1932,6 +1932,50 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
 
 
 @pytest.mark.asyncio
+async def test_add_litellm_data_to_request_strips_client_pii_tokens():
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import _OPTIONAL_PresidioPIIMasking
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    planted: Final = {"<EMAIL_ADDRESS_1>": "planted@example.com"}
+    data = {
+        "model": "gpt-3.5-turbo",
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"pii_tokens": dict(planted), "safe_user_metadata": "kept"},
+        "litellm_metadata": {"pii_tokens": dict(planted)},
+    }
+
+    updated = await add_litellm_data_to_request(
+        data=data,
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert "pii_tokens" not in updated["metadata"]
+    assert "pii_tokens" not in (updated.get("litellm_metadata") or {})
+    assert "pii_tokens" not in updated["metadata"]["requester_metadata"]
+    assert "pii_tokens" not in updated["proxy_server_request"]["body"]["metadata"]
+    assert updated["metadata"]["safe_user_metadata"] == "kept"
+
+    updated["metadata"]["pii_tokens"] = {"<EMAIL_ADDRESS_1>": "alice@example.com"}
+    assert (
+        _OPTIONAL_PresidioPIIMasking._unmask_pii_text("contact <EMAIL_ADDRESS_1>", updated["metadata"]["pii_tokens"])
+        == "contact alice@example.com"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "key_value, expected",
     [(True, True), (False, False), ("yes", None), (None, None)],
