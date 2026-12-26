@@ -99,6 +99,58 @@ class TestLocalShellCall:
         assert out == [USER]
 
 
+class TestFunctionCallEncryptedArgs:
+    def test_adds_empty_arguments_when_only_encrypted_function_args_is_present(self):
+        item = {
+            "type": "function_call",
+            "name": "exec",
+            "call_id": "call_1",
+            "encrypted_function_args": "gAAAA==",
+        }
+        original = dict(item)
+        out, types = normalize([item, USER])
+        assert out[0] == {
+            "type": "function_call",
+            "name": "exec",
+            "call_id": "call_1",
+            "encrypted_function_args": "gAAAA==",
+            "arguments": "{}",
+        }
+        assert types == ("function_call",)
+        assert item == original
+
+    def test_replaces_none_arguments_when_encrypted_function_args_is_present(self):
+        item = {
+            "type": "function_call",
+            "name": "exec",
+            "call_id": "call_1",
+            "arguments": None,
+            "encrypted_function_args": "gAAAA==",
+        }
+        out, types = normalize([item, USER])
+        assert out[0]["arguments"] == "{}"
+        assert out[0]["encrypted_function_args"] == "gAAAA=="
+        assert types == ("function_call",)
+
+    def test_leaves_function_call_with_string_arguments_untouched(self):
+        item = {
+            "type": "function_call",
+            "name": "exec",
+            "call_id": "call_1",
+            "arguments": '{"cmd": "ls"}',
+            "encrypted_function_args": "gAAAA==",
+        }
+        out, types = normalize([item, USER])
+        assert out == [item, USER]
+        assert types == ()
+
+    def test_leaves_plain_function_call_without_encrypted_args_untouched(self):
+        item = {"type": "function_call", "name": "exec", "call_id": "call_1"}
+        out, types = normalize([item, USER])
+        assert out == [item, USER]
+        assert types == ()
+
+
 class TestPassthroughAndShape:
     def test_string_input_untouched(self):
         assert normalize("just a prompt") == ("just a prompt", ())
