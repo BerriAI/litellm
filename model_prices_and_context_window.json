@@ -58852,6 +58852,9 @@
         "supports_native_streaming": true
     },
     "oci/xai.grok-3": {
+        "deprecation_date": "2026-08-15",
+        "deprecation_source": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/deprecating-on-demand.htm",
+        "successor_model": "oci/xai.grok-4.3",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "oci",
         "max_input_tokens": 131072,
@@ -58864,6 +58867,9 @@
         "supports_native_streaming": true
     },
     "oci/xai.grok-3-fast": {
+        "deprecation_date": "2026-08-15",
+        "deprecation_source": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/deprecating-on-demand.htm",
+        "successor_model": "oci/xai.grok-4.3",
         "input_cost_per_token": 5e-06,
         "litellm_provider": "oci",
         "max_input_tokens": 131072,
@@ -58876,6 +58882,9 @@
         "supports_native_streaming": true
     },
     "oci/xai.grok-3-mini": {
+        "deprecation_date": "2026-08-15",
+        "deprecation_source": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/deprecating-on-demand.htm",
+        "successor_model": "oci/xai.grok-4.3",
         "input_cost_per_token": 3e-07,
         "litellm_provider": "oci",
         "max_input_tokens": 131072,
@@ -58888,6 +58897,9 @@
         "supports_native_streaming": true
     },
     "oci/xai.grok-3-mini-fast": {
+        "deprecation_date": "2026-08-15",
+        "deprecation_source": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/deprecating-on-demand.htm",
+        "successor_model": "oci/xai.grok-4.3",
         "input_cost_per_token": 6e-07,
         "litellm_provider": "oci",
         "max_input_tokens": 131072,
@@ -58900,6 +58912,9 @@
         "supports_native_streaming": true
     },
     "oci/xai.grok-4": {
+        "deprecation_date": "2026-08-15",
+        "deprecation_source": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/deprecating-on-demand.htm",
+        "successor_model": "oci/xai.grok-4.3",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "oci",
         "max_input_tokens": 128000,
@@ -59118,6 +59133,9 @@
         "supports_response_schema": false
     },
     "oci/xai.grok-4-fast": {
+        "deprecation_date": "2026-08-15",
+        "deprecation_source": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/deprecating-on-demand.htm",
+        "successor_model": "oci/xai.grok-4.3",
         "input_cost_per_token": 5e-06,
         "litellm_provider": "oci",
         "max_input_tokens": 131072,
@@ -59129,6 +59147,9 @@
         "supports_response_schema": false
     },
     "oci/xai.grok-4.1-fast": {
+        "deprecation_date": "2026-08-15",
+        "deprecation_source": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/deprecating-on-demand.htm",
+        "successor_model": "oci/xai.grok-4.3",
         "input_cost_per_token": 5e-06,
         "litellm_provider": "oci",
         "token_count_tool_template": "grok-4.1",
@@ -59232,6 +59253,9 @@
         "supports_reasoning": true
     },
     "oci/xai.grok-code-fast-1": {
+        "deprecation_date": "2026-08-15",
+        "deprecation_source": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/deprecating-on-demand.htm",
+        "successor_model": "oci/xai.grok-4.3",
         "input_cost_per_token": 5e-06,
         "litellm_provider": "oci",
         "max_input_tokens": 131072,
@@ -150872,17 +150896,11 @@
         "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 4.4e-06,
-        "reasoning_effort_levels": [
-            "low",
-            "high",
-            "max"
-        ],
         "source": "https://lyceum.technology/models/",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
