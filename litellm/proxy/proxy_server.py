@@ -8211,6 +8211,15 @@ class ProxyConfig:
             _enable_hc_routing = general_settings.get("enable_health_check_routing", False)
             _hc_staleness = general_settings.get("health_check_staleness_threshold", None)
             _hc_ignore_transient = general_settings.get("health_check_ignore_transient_errors", False)
+            # router_settings reaches the Router after these general_settings values and overrides them, so log the
+            # value the Router runs with, not only the general_settings one (BerriAI/litellm#50084)
+            _router_settings_config: Final = config.get("router_settings")
+            _hc_routing_for_router: Final = (
+                _router_settings_config["enable_health_check_routing"]
+                if isinstance(_router_settings_config, dict)
+                and "enable_health_check_routing" in _router_settings_config
+                else _enable_hc_routing
+            )
             verbose_proxy_logger.info(
                 "background_health_check_config enabled=%s shared=%s interval_seconds=%s max_concurrency=%s details=%s health_check_routing=%s model_groups=%s",
                 use_background_health_checks,
@@ -8218,7 +8227,7 @@ class ProxyConfig:
                 health_check_interval,
                 health_check_concurrency,
                 health_check_details,
-                _enable_hc_routing,
+                _hc_routing_for_router,
                 sorted(_bg_hc_model_groups) if _bg_hc_model_groups is not None else None,
             )
 

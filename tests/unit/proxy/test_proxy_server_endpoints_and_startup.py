@@ -4326,6 +4326,36 @@ async def test_load_config_warns_when_the_ignored_assistant_settings_is_configur
     assert all("/openai pass-through" in message for message in warnings), caplog.text
 
 
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        "general_settings:\n  enable_health_check_routing: true\n",
+        "general_settings:\n  background_health_checks: false\nrouter_settings:\n  enable_health_check_routing: true\n",
+        "general_settings:\n  enable_health_check_routing: true\nrouter_settings:\n  enable_health_check_routing: false\n",
+    ],
+    ids=["general_settings", "router_settings", "router_settings_overrides_general_settings"],
+)
+@pytest.mark.asyncio
+async def test_load_config_logs_the_health_check_routing_value_the_router_runs_with(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, config_text: str
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(config_text)
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        router, _models, _store = await proxy_server_module.ProxyConfig().load_config(
+            router=None, config_file_path=str(config_file)
+        )
+
+    logged: Final = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("background_health_check_config ")
+    ]
+    assert len(logged) == 1, caplog.text
+    assert f"health_check_routing={router.settings().enable_health_check_routing} " in logged[0], caplog.text
+
+
 def test_startup_hands_router_to_every_registered_prompt_injection_detector(monkeypatch):
     from litellm.proxy._types import LiteLLMPromptInjectionParams
     from litellm.proxy.hooks.prompt_injection_detection import OPTIONAL_PromptInjectionDetection
