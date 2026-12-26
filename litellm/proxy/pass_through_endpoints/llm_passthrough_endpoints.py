@@ -2881,9 +2881,14 @@ async def _relay_azure_router_model(
     is_streaming_request: bool,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> Response:
-    foreign_deployment: Final = foreign_azure_deployment(
-        endpoint, model, lambda: _models_served_by_group(llm_router, model)
+    upstream_paths: Final = dict.fromkeys(
+        (endpoint, *RouteChecks.routes_forwarded_under("/azure", f"/azure/{endpoint}"))
     )
+    foreign_deployments: Final = (
+        foreign_azure_deployment(path, model, lambda: _models_served_by_group(llm_router, model))
+        for path in upstream_paths
+    )
+    foreign_deployment: Final = next((name for name in foreign_deployments if name is not None), None)
     if foreign_deployment is not None:
         rejection: Final[RelayRejection] = {
             "error": f"deployment '{foreign_deployment}' in the path is not served by model group '{model}'; "

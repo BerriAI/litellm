@@ -10342,14 +10342,24 @@ class TestAzureRelayDeploymentSegment:
         return request
 
     @pytest.mark.asyncio
-    async def test_azure_relay_rejects_a_deployment_the_group_does_not_serve(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "gpt/openai/deployments/gpt-5.4/chat/completions",
+            "gpt/OpenAI/Deployments/gpt-5.4/chat/completions",
+            "openai/deployments/gpt/../gpt-5.4/chat/completions",
+            "gpt/openai/deployments/gpt/%2e%2e/gpt-5.4/chat/completions",
+            "gpt/openai%2Fdeployments%2Fgpt-5.4/chat/completions",
+        ],
+    )
+    async def test_azure_relay_rejects_a_deployment_the_group_does_not_serve(self, monkeypatch, endpoint):
         from fastapi import HTTPException
 
         captured = self._install(monkeypatch, {"model": "gpt", "messages": []})
 
         with pytest.raises(HTTPException) as exc_info:
             await azure_proxy_route(
-                endpoint="gpt/openai/deployments/gpt-5.4/chat/completions",
+                endpoint=endpoint,
                 request=self._request(),
                 fastapi_response=MagicMock(spec=Response),
                 user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token", models=["gpt"]),
