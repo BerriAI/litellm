@@ -468,6 +468,67 @@ async def test_a_spiffe_issuer_refuses_a_workload_from_another_trust_domain(jwt_
     assert accepted_without_trust_domain["sub"] == "spiffe://partner.example/agents/research-bot"
 
 
+class _AwsOidcHttp:
+    async def get(self, url: str, params: object = None, headers: object = None) -> httpx.Response:
+        if url.endswith("/.well-known/openid-configuration"):
+            issuer: Final = url.removesuffix("/.well-known/openid-configuration")
+            return httpx.Response(200, json={"jwks_uri": f"{issuer}/jwks.json"}, request=httpx.Request("GET", url))
+        if url.endswith("/jwks.json"):
+            key: Final = jwt.algorithms.RSAAlgorithm.to_jwk(_SIGNING_KEY.public_key(), as_dict=True)
+            return httpx.Response(200, json={"keys": [{**key, "kid": "k1"}]}, request=httpx.Request("GET", url))
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+
+@pytest.mark.asyncio
+async def test_aws_sts_wildcard_issuer_verifies_org_members_and_rejects_other_orgs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setattr(proxy_server, "jwt_http_handler", _AwsOidcHttp())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True},
+        LiteLLM_JWTAuth(
+            issuers=[
+                JWTIssuerConfig(
+                    issuer="https://*.tokens.sts.global.api.aws",
+                    audience="litellm",
+                    aws_org_id="o-abc1234567",
+                    user_id_jwt_field="sub",
+                )
+            ]
+        ),
+        core.HostFacts(master_key=None, premium=True, has_db=False),
+    )
+
+    role_arn: Final = "arn:aws:iam::111122223333:role/AppRole"
+    valid: Final = _signed(
+        {
+            "iss": "https://acct-one.tokens.sts.global.api.aws",
+            "sub": role_arn,
+            "aud": "litellm",
+            "https://sts.amazonaws.com/": {"org_id": "o-abc1234567"},
+        }
+    )
+    wrong_org: Final = _signed(
+        {
+            "iss": "https://acct-two.tokens.sts.global.api.aws",
+            "sub": "arn:aws:iam::444455556666:role/OtherRole",
+            "aud": "litellm",
+            "https://sts.amazonaws.com/": {"org_id": "o-other12345"},
+        }
+    )
+
+    verified: Final = await proxy_jwt.verify(settings, valid)
+    assert verified["_litellm_user_id"] == role_arn
+    assert verified["iss"] == "https://acct-one.tokens.sts.global.api.aws"
+
+    with pytest.raises(Exception, match="AWS Organization ID"):
+        _ = await proxy_jwt.verify(settings, wrong_org)
+
+
 _ENV_JWKS_URL: Final = "https://env.example/jwks"
 _ENV_SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 _ENVIRONMENT_JWT_SETTINGS: Final = {"JWT_PUBLIC_KEY_URL": _ENV_JWKS_URL, "JWT_AUDIENCE": "env-app"}

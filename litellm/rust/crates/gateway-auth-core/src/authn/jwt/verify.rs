@@ -1,4 +1,9 @@
-use std::{collections::HashSet, iter, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    iter,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{
@@ -24,6 +29,102 @@ const STALE_CACHE_KEY_PREFIX: &str = "litellm_stale_";
 const STALE_WRITTEN_AT_CACHE_KEY_PREFIX: &str = "litellm_stale_written_at_";
 const UNREACHABLE_CACHE_KEY_PREFIX: &str = "litellm_jwks_unreachable_";
 const OIDC_DISCOVERY_PATH: &str = ".well-known/openid-configuration";
+/// Aggregate pre-authentication bounds on uncached wildcard AWS STS discovery/JWKS fetches so
+/// anonymous callers rotating valid-syntax `iss` labels cannot crowd out the shared HTTP client.
+const MAX_CONCURRENT_WILDCARD_DISCOVERY: usize = 8;
+const MAX_WILDCARD_DISCOVERY_PER_WINDOW: usize = 60;
+const WILDCARD_DISCOVERY_WINDOW_SECS: i64 = 60;
+
+static WILDCARD_DISCOVERY_LIMITER: LazyLock<WildcardDiscoveryLimiter> = LazyLock::new(|| {
+    WildcardDiscoveryLimiter::new(
+        MAX_CONCURRENT_WILDCARD_DISCOVERY,
+        MAX_WILDCARD_DISCOVERY_PER_WINDOW,
+    )
+});
+
+struct WildcardDiscoveryState {
+    /// Active in-flight fetches keyed by cache key, tracking how many callers share each URL so
+    /// concurrent startup requests for the same AWS issuer coalesce under one permit.
+    in_flight_keys: HashMap<String, usize>,
+    window_start_secs: Option<i64>,
+    window_count: usize,
+}
+
+/// Process-wide concurrency and rate limiter for uncached wildcard OIDC discovery/JWKS fetches.
+struct WildcardDiscoveryLimiter {
+    max_concurrent: usize,
+    max_per_window: usize,
+    state: Mutex<WildcardDiscoveryState>,
+}
+
+struct WildcardDiscoveryPermit<'a> {
+    limiter: &'a WildcardDiscoveryLimiter,
+    cache_key: String,
+}
+
+impl Drop for WildcardDiscoveryPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .limiter
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(waiters) = state.in_flight_keys.get_mut(&self.cache_key) {
+            if *waiters <= 1 {
+                state.in_flight_keys.remove(&self.cache_key);
+            } else {
+                *waiters -= 1;
+            }
+        }
+    }
+}
+
+impl WildcardDiscoveryLimiter {
+    fn new(max_concurrent: usize, max_per_window: usize) -> Self {
+        Self {
+            max_concurrent,
+            max_per_window,
+            state: Mutex::new(WildcardDiscoveryState {
+                in_flight_keys: HashMap::new(),
+                window_start_secs: None,
+                window_count: 0,
+            }),
+        }
+    }
+
+    fn try_acquire(&self, cache_key: &str, now: Timestamp) -> Option<WildcardDiscoveryPermit<'_>> {
+        let now_secs = now.as_second();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(waiters) = state.in_flight_keys.get_mut(cache_key) {
+            *waiters += 1;
+            return Some(WildcardDiscoveryPermit {
+                limiter: self,
+                cache_key: cache_key.to_owned(),
+            });
+        }
+        let expired = state
+            .window_start_secs
+            .is_none_or(|start| now_secs.saturating_sub(start) >= WILDCARD_DISCOVERY_WINDOW_SECS);
+        if expired {
+            state.window_start_secs = Some(now_secs);
+            state.window_count = 0;
+        }
+        if state.in_flight_keys.len() >= self.max_concurrent
+            || state.window_count >= self.max_per_window
+        {
+            return None;
+        }
+        state.in_flight_keys.insert(cache_key.to_owned(), 1);
+        state.window_count += 1;
+        Some(WildcardDiscoveryPermit {
+            limiter: self,
+            cache_key: cache_key.to_owned(),
+        })
+    }
+}
 /// JWT-SVID 2.1: RS, ES and PS. ES512 is absent only because `verifier` cannot check it.
 const JWT_SVID_ALGORITHMS: [Algorithm; 8] = [
     Algorithm::RS256,
@@ -118,16 +219,11 @@ pub fn managed_issuer_is_trusted(issuer: &Value, settings: &JwtSettings) -> bool
     let Some(issuer) = issuer.as_str() else {
         return false;
     };
-    match settings
-        .config
-        .issuers
-        .iter()
-        .flatten()
-        .find(|config| config.issuer == issuer)
-    {
+    match settings.config.issuer(Some(issuer)) {
         Some(config) => {
             config.audience.as_ref().is_some_and(names_an_audience)
                 && !config.disable_audience_validation
+                && (!config.is_aws_sts_wildcard() || config.aws_org_id.is_some())
         }
         None => {
             settings.issuer.as_deref() == Some(issuer)
@@ -173,8 +269,21 @@ pub async fn verify_with_audience(
     }
     let leeway = leeway(settings);
 
-    if let Some(issuer) = configured_issuer(token, settings) {
-        let key = match issuer_key(host, issuer, header.kid.as_deref(), settings, now).await? {
+    if let Some(matched) = configured_issuer(token, settings) {
+        let issuer = matched.config;
+        if issuer.is_aws_sts_wildcard() && issuer.aws_org_id.is_none() {
+            return Err(VerifyDenial::Invalid(TokenError::AwsOrgIdRequired).into());
+        }
+        let key = match issuer_key(
+            host,
+            issuer,
+            &matched.token_issuer,
+            header.kid.as_deref(),
+            settings,
+            now,
+        )
+        .await?
+        {
             Ok(key) => key,
             Err(failure) => return Err(VerifyDenial::Key(failure).into()),
         };
@@ -185,14 +294,18 @@ pub async fn verify_with_audience(
         if audience.is_none() && issuer.spiffe_trust_domain.is_some() {
             return Err(VerifyDenial::Invalid(TokenError::SvidAudienceRequired).into());
         }
+        if audience.is_none() && (issuer.is_aws_sts_wildcard() || issuer.aws_org_id.is_some()) {
+            return Err(VerifyDenial::Invalid(TokenError::AwsAudienceRequired).into());
+        }
         if audience.is_none() && !issuer.disable_audience_validation {
             return Err(VerifyDenial::Invalid(TokenError::AudienceRequired).into());
         }
         let checks = Checks {
             audience,
-            issuer: Some(&issuer.issuer),
+            issuer: Some(&matched.token_issuer),
             require: &[],
             spiffe: issuer.spiffe_trust_domain.as_ref(),
+            aws_org_id: issuer.aws_org_id.as_deref(),
             leeway,
             now,
         };
@@ -217,6 +330,7 @@ pub async fn verify_with_audience(
         issuer: settings.issuer.as_deref(),
         require: &[],
         spiffe: None,
+        aws_org_id: None,
         leeway,
         now,
     };
@@ -246,25 +360,41 @@ pub async fn verify_assertion(
         Ok(header) => header,
         Err(error) => return reject(AssertionRejection::Malformed(error)),
     };
-    let issuer_config = configured_issuer(token, settings);
+    let matched_issuer = configured_issuer(token, settings);
     let claimed_issuer = unverified_claims(token).and_then(|claims| claims.0.get("iss").cloned());
-    let trusted_issuer = issuer_config
-        .map(|config| config.issuer.as_str())
-        .or(settings.issuer.as_deref())
-        .filter(|issuer| {
+    let trusted_issuer: Option<&str> = match matched_issuer.as_ref() {
+        Some(matched) => Some(matched.token_issuer.as_str()),
+        None => settings.issuer.as_deref().filter(|issuer| {
             !issuer.is_empty() && claimed_issuer.as_ref().and_then(Value::as_str) == Some(*issuer)
-        });
+        }),
+    };
     let Some(trusted_issuer) = trusted_issuer else {
         return reject(AssertionRejection::UntrustedIssuer);
     };
-    if issuer_config.is_none() && names_an_ungoverned_spiffe_id(token, settings) {
+    if let Some(matched) = matched_issuer.as_ref()
+        && matched.config.is_aws_sts_wildcard()
+        && matched.config.aws_org_id.is_none()
+    {
+        return reject(AssertionRejection::Invalid(TokenError::AwsOrgIdRequired));
+    }
+    if matched_issuer.is_none() && names_an_ungoverned_spiffe_id(token, settings) {
         return reject(AssertionRejection::Invalid(
             TokenError::SpiffeIssuerNotMatched,
         ));
     }
 
-    let key = match issuer_config {
-        Some(config) => issuer_key(host, config, header.kid.as_deref(), settings, now).await?,
+    let key = match matched_issuer.as_ref() {
+        Some(matched) => {
+            issuer_key(
+                host,
+                matched.config,
+                &matched.token_issuer,
+                header.kid.as_deref(),
+                settings,
+                now,
+            )
+            .await?
+        }
         None => global_key(host, header.kid.as_deref(), settings, now).await?,
     };
     let key = match key {
@@ -278,7 +408,12 @@ pub async fn verify_assertion(
         audience: Some(&expected.audience),
         issuer: Some(trusted_issuer),
         require: &expected.required_claims,
-        spiffe: issuer_config.and_then(|config| config.spiffe_trust_domain.as_ref()),
+        spiffe: matched_issuer
+            .as_ref()
+            .and_then(|matched| matched.config.spiffe_trust_domain.as_ref()),
+        aws_org_id: matched_issuer
+            .as_ref()
+            .and_then(|matched| matched.config.aws_org_id.as_deref()),
         leeway: leeway(settings),
         now,
     };
@@ -286,8 +421,8 @@ pub async fn verify_assertion(
         Ok(payload) => payload,
         Err(error) => return reject(AssertionRejection::Invalid(error)),
     };
-    let verified = match issuer_config {
-        Some(config) => apply_issuer_claim_mappings(&payload, config),
+    let verified = match matched_issuer.as_ref() {
+        Some(matched) => apply_issuer_claim_mappings(&payload, matched.config),
         None => without_internal_claims(&payload),
     };
     if !operator_accepts(host, &verified, settings).await? {
@@ -315,27 +450,31 @@ fn names_an_ungoverned_spiffe_id(token: &str, settings: &JwtSettings) -> bool {
         })
 }
 
-fn configured_issuer<'s>(token: &str, settings: &'s JwtSettings) -> Option<&'s JwtIssuerConfig> {
-    let issuers = settings
-        .config
-        .issuers
-        .as_deref()
-        .filter(|issuers| !issuers.is_empty())?;
+struct MatchedIssuer<'s> {
+    config: &'s JwtIssuerConfig,
+    token_issuer: String,
+}
+
+fn configured_issuer<'s>(token: &str, settings: &'s JwtSettings) -> Option<MatchedIssuer<'s>> {
     let claims = unverified_claims(token)?;
-    let issuer = claims
+    let token_issuer = claims
         .0
         .get("iss")?
         .as_str()
         .filter(|issuer| !issuer.is_empty())?;
-    issuers.iter().find(|config| config.issuer == issuer)
+    let config = settings.config.issuer(Some(token_issuer))?;
+    Some(MatchedIssuer {
+        config,
+        token_issuer: token_issuer.to_owned(),
+    })
 }
 
-fn jwks_url_for_issuer(issuer: &JwtIssuerConfig) -> String {
+fn jwks_url_for_issuer(issuer: &JwtIssuerConfig, token_issuer: &str) -> String {
     match issuer.jwks_url.as_deref().filter(|url| !url.is_empty()) {
         Some(url) => url.to_owned(),
         None => format!(
             "{}/{OIDC_DISCOVERY_PATH}",
-            issuer.issuer.trim_end_matches('/')
+            token_issuer.trim_end_matches('/')
         ),
     }
 }
@@ -355,7 +494,7 @@ pub(super) fn with_issuer_claim_mappings(
     claims: Map<String, Value>,
 ) -> Map<String, Value> {
     match configured_issuer(token.expose(), settings) {
-        Some(issuer) => apply_issuer_claim_mappings(&claims, issuer),
+        Some(matched) => apply_issuer_claim_mappings(&claims, matched.config),
         None => claims,
     }
 }
@@ -403,6 +542,7 @@ fn apply_issuer_claim_mappings(
 async fn issuer_key(
     host: &impl AuthHost,
     issuer: &JwtIssuerConfig,
+    token_issuer: &str,
     kid: Option<&str>,
     settings: &JwtSettings,
     now: Timestamp,
@@ -413,11 +553,14 @@ async fn issuer_key(
     };
     key_from_jwks_url(
         host,
-        &jwks_url_for_issuer(issuer),
+        &jwks_url_for_issuer(issuer, token_issuer),
         kid,
         usable,
         settings,
         now,
+        issuer
+            .is_aws_sts_wildcard()
+            .then_some(&*WILDCARD_DISCOVERY_LIMITER),
     )
     .await
 }
@@ -454,7 +597,7 @@ async fn global_key(
         return Ok(Err(KeyFailure::MissingUrl));
     }
     for url in &urls {
-        match key_from_jwks_url(host, url, kid, any_key, settings, now).await? {
+        match key_from_jwks_url(host, url, kid, any_key, settings, now, None).await? {
             Err(KeyFailure::NoMatch { .. }) => continue,
             found => return Ok(found),
         }
@@ -473,11 +616,19 @@ async fn key_from_jwks_url(
     usable: fn(&Map<String, Value>) -> bool,
     settings: &JwtSettings,
     now: Timestamp,
+    discovery_limiter: Option<&WildcardDiscoveryLimiter>,
 ) -> Lookup<Map<String, Value>> {
     let jwks_url = if url.contains(OIDC_DISCOVERY_PATH) {
         let cache_key = format!("litellm_oidc_discovery_{url}");
-        match cached_with_stale_fallback(host, &cache_key, Source::Discovery(url), settings, now)
-            .await?
+        match cached_with_stale_fallback(
+            host,
+            &cache_key,
+            Source::Discovery(url),
+            settings,
+            now,
+            discovery_limiter,
+        )
+        .await?
         {
             Ok(jwks_uri) => value::display(&jwks_uri),
             Err(failure) => return Ok(Err(failure)),
@@ -486,13 +637,19 @@ async fn key_from_jwks_url(
         url.to_owned()
     };
     let cache_key = format!("litellm_jwt_auth_keys_{jwks_url}");
-    let keys =
-        match cached_with_stale_fallback(host, &cache_key, Source::Jwks(&jwks_url), settings, now)
-            .await?
-        {
-            Ok(keys) => keys,
-            Err(failure) => return Ok(Err(failure)),
-        };
+    let keys = match cached_with_stale_fallback(
+        host,
+        &cache_key,
+        Source::Jwks(&jwks_url),
+        settings,
+        now,
+        discovery_limiter,
+    )
+    .await?
+    {
+        Ok(keys) => keys,
+        Err(failure) => return Ok(Err(failure)),
+    };
     Ok(parse_keys(&keys, kid, usable)
         .cloned()
         .ok_or_else(|| KeyFailure::NoMatch {
@@ -541,6 +698,7 @@ async fn cached_with_stale_fallback(
     source: Source<'_>,
     settings: &JwtSettings,
     now: Timestamp,
+    discovery_limiter: Option<&WildcardDiscoveryLimiter>,
 ) -> Lookup<Value> {
     if let Some(cached) = host.cached_document(cache_key).await? {
         return Ok(Ok(cached));
@@ -549,7 +707,16 @@ async fn cached_with_stale_fallback(
         settings.config.public_key_ttl,
         settings.config.public_key_stale_ttl,
     );
-    let error = match refresh_or_record_outage(host, cache_key, source, ttl, stale_ttl, now).await?
+    let error = match refresh_or_record_outage(
+        host,
+        cache_key,
+        source,
+        ttl,
+        stale_ttl,
+        now,
+        discovery_limiter,
+    )
+    .await?
     {
         Err(KeyFailure::Unreachable { error }) => error,
         refreshed => return Ok(refreshed),
@@ -582,6 +749,7 @@ async fn refresh_or_record_outage(
     ttl: f64,
     stale_ttl: f64,
     now: Timestamp,
+    discovery_limiter: Option<&WildcardDiscoveryLimiter>,
 ) -> Lookup<Value> {
     let unreachable_key = format!("{UNREACHABLE_CACHE_KEY_PREFIX}{cache_key}");
     if let Some(recent_failure) = host.cached_document(&unreachable_key).await? {
@@ -589,6 +757,17 @@ async fn refresh_or_record_outage(
             error: value::display(&recent_failure),
         }));
     }
+    let _permit = match discovery_limiter {
+        Some(limiter) => match limiter.try_acquire(cache_key, now) {
+            Some(permit) => Some(permit),
+            None => {
+                return Ok(Err(KeyFailure::Unreachable {
+                    error: "Wildcard AWS STS discovery rate limit exceeded".to_owned(),
+                }));
+            }
+        },
+        None => None,
+    };
     let refreshed = match refresh(host, source).await? {
         Ok(refreshed) => refreshed,
         Err(KeyFailure::Unreachable { error }) => {
@@ -705,6 +884,8 @@ struct Checks<'a> {
     require: &'a [String],
     /// The issuer's trust domain, which makes the token a JWT-SVID.
     spiffe: Option<&'a TrustDomain>,
+    /// AWS Organization ID required in `claims["https://sts.amazonaws.com/"]["org_id"]`.
+    aws_org_id: Option<&'a str>,
     leeway: SignedDuration,
     now: Timestamp,
 }
@@ -784,9 +965,32 @@ fn validate_claims(payload: &Map<String, Value>, checks: &Checks<'_>) -> Result<
     if payload.get("jti").is_some_and(|jti| !jti.is_string()) {
         return Err(TokenError::JtiNotString);
     }
-    match checks.spiffe {
-        Some(trust_domain) => validate_svid(payload, trust_domain),
-        None => Ok(()),
+    if let Some(trust_domain) = checks.spiffe {
+        validate_svid(payload, trust_domain)?;
+    }
+    if let Some(expected_org_id) = checks.aws_org_id {
+        validate_aws_org_id(payload, expected_org_id)?;
+    }
+    Ok(())
+}
+
+const AWS_STS_CLAIMS_NAMESPACE: &str = "https://sts.amazonaws.com/";
+
+fn validate_aws_org_id(
+    payload: &Map<String, Value>,
+    expected_org_id: &str,
+) -> Result<(), TokenError> {
+    let actual = payload
+        .get(AWS_STS_CLAIMS_NAMESPACE)
+        .and_then(Value::as_object)
+        .and_then(|claims| claims.get("org_id"))
+        .and_then(Value::as_str)
+        .filter(|org_id| !org_id.is_empty())
+        .ok_or(TokenError::MissingAwsOrgId)?;
+    if actual == expected_org_id {
+        Ok(())
+    } else {
+        Err(TokenError::WrongAwsOrgId)
     }
 }
 
@@ -2893,5 +3097,292 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             verified.map(|_| ()),
             expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
         );
+    }
+
+    fn aws_sts_settings() -> JwtSettings {
+        let config: JwtAuthSettings = serde_json::from_value(json!({
+            "issuers": [{
+                "issuer": "https://*.tokens.sts.global.api.aws",
+                "audience": "https://litellm.example.com",
+                "aws_org_id": "o-abc1234567",
+                "user_id_jwt_field": "sub"
+            }]
+        }))
+        .unwrap();
+        JwtSettings {
+            config,
+            ..JwtSettings::default()
+        }
+    }
+
+    #[rstest]
+    #[case::account_a(
+        "https://acct-a111.tokens.sts.global.api.aws",
+        "arn:aws:iam::111111111111:role/AppRoleA"
+    )]
+    #[case::account_b(
+        "https://acct-b222.tokens.sts.global.api.aws",
+        "arn:aws:iam::222222222222:role/AppRoleB"
+    )]
+    #[tokio::test]
+    async fn aws_sts_wildcard_verifies_multiple_accounts_and_maps_sub(
+        #[case] concrete_issuer: &str,
+        #[case] role_arn: &str,
+    ) {
+        let settings = aws_sts_settings();
+        let discovery = format!("{concrete_issuer}/.well-known/openid-configuration");
+        let jwks_uri = format!("{concrete_issuer}/.well-known/jwks.json");
+        let host = host(&[
+            (discovery.as_str(), Some(json!({"jwks_uri": jwks_uri}))),
+            (jwks_uri.as_str(), jwks(&[ec_jwk("aws-k1")])),
+        ]);
+        let tok = token(
+            Algorithm::ES256,
+            Signer::Ec,
+            Some("aws-k1"),
+            json!({
+                "iss": concrete_issuer,
+                "sub": role_arn,
+                "aud": "https://litellm.example.com",
+                "exp": AT.as_second() + 300,
+                "https://sts.amazonaws.com/": {
+                    "aws_account": "111111111111",
+                    "org_id": "o-abc1234567",
+                    "ou_path": "o-abc1234567/r-1234/ou-1234-56789012/"
+                }
+            }),
+        );
+
+        let verified = verify(&host, &tok, &settings, AT).await.unwrap();
+
+        assert_eq!(verified.0.get("_litellm_user_id"), Some(&json!(role_arn)));
+        assert_eq!(
+            verified.0.get(<&str>::from(InternalClaim::Issuer)),
+            Some(&json!("https://*.tokens.sts.global.api.aws"))
+        );
+    }
+
+    #[rstest]
+    #[case::wrong_org_id(
+        json!({"https://sts.amazonaws.com/": {"org_id": "o-other9999999"}}),
+        TokenError::WrongAwsOrgId
+    )]
+    #[case::missing_org_id_key(
+        json!({"https://sts.amazonaws.com/": {"aws_account": "111111111111"}}),
+        TokenError::MissingAwsOrgId
+    )]
+    #[case::missing_sts_namespace(json!({}), TokenError::MissingAwsOrgId)]
+    #[case::non_string_org_id(
+        json!({"https://sts.amazonaws.com/": {"org_id": 12345}}),
+        TokenError::MissingAwsOrgId
+    )]
+    #[case::empty_org_id(
+        json!({"https://sts.amazonaws.com/": {"org_id": ""}}),
+        TokenError::MissingAwsOrgId
+    )]
+    #[tokio::test]
+    async fn aws_sts_wildcard_fails_closed_on_missing_or_wrong_org_id(
+        #[case] extra_claims: Value,
+        #[case] expected: TokenError,
+    ) {
+        let settings = aws_sts_settings();
+        let concrete_issuer = "https://acct-a111.tokens.sts.global.api.aws";
+        let discovery = format!("{concrete_issuer}/.well-known/openid-configuration");
+        let jwks_uri = format!("{concrete_issuer}/.well-known/jwks.json");
+        let host = host(&[
+            (discovery.as_str(), Some(json!({"jwks_uri": jwks_uri}))),
+            (jwks_uri.as_str(), jwks(&[ec_jwk("aws-k1")])),
+        ]);
+        let mut payload = json!({
+            "iss": concrete_issuer,
+            "sub": "arn:aws:iam::111111111111:role/AppRoleA",
+            "aud": "https://litellm.example.com",
+            "exp": AT.as_second() + 300,
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra_claims.as_object().unwrap().clone());
+        let tok = token(Algorithm::ES256, Signer::Ec, Some("aws-k1"), payload);
+
+        let result = verify(&host, &tok, &settings, AT).await;
+
+        assert_eq!(result, Err(VerifyDenial::Invalid(expected).into()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn aws_sts_wildcard_rejects_disallowed_issuer_without_fetching_discovery() {
+        let settings = aws_sts_settings();
+        let host = host(&[]);
+        let tok = token(
+            Algorithm::ES256,
+            Signer::Ec,
+            Some("aws-k1"),
+            json!({
+                "iss": "https://evil.sub.tokens.sts.global.api.aws",
+                "sub": "arn:aws:iam::111111111111:role/AppRoleA",
+                "aud": "https://litellm.example.com",
+                "exp": AT.as_second() + 300,
+                "https://sts.amazonaws.com/": {"org_id": "o-abc1234567"}
+            }),
+        );
+
+        let result = verify(&host, &tok, &settings, AT).await;
+
+        assert!(result.is_err());
+        assert!(fetches(&host).is_empty());
+    }
+
+    #[rstest]
+    #[case::matching_org("o-abc1234567", Ok(()))]
+    #[case::wrong_org(
+        "o-other9999999",
+        Err(AssertionRejection::Invalid(TokenError::WrongAwsOrgId))
+    )]
+    #[tokio::test]
+    async fn aws_sts_wildcard_assertion_enforces_org_id(
+        #[case] org_id: &str,
+        #[case] expected: Result<(), AssertionRejection>,
+    ) {
+        let settings = aws_sts_settings();
+        let concrete_issuer = "https://acct-a111.tokens.sts.global.api.aws";
+        let discovery = format!("{concrete_issuer}/.well-known/openid-configuration");
+        let jwks_uri = format!("{concrete_issuer}/.well-known/jwks.json");
+        let host = host(&[
+            (discovery.as_str(), Some(json!({"jwks_uri": jwks_uri}))),
+            (jwks_uri.as_str(), jwks(&[ec_jwk("aws-k1")])),
+        ]);
+        let tok = token(
+            Algorithm::ES256,
+            Signer::Ec,
+            Some("aws-k1"),
+            json!({
+                "iss": concrete_issuer,
+                "sub": "arn:aws:iam::111111111111:role/AppRoleA",
+                "aud": "https://gw.example",
+                "jti": "j1",
+                "exp": AT.as_second() + 300,
+                "https://sts.amazonaws.com/": {"org_id": org_id}
+            }),
+        );
+
+        let verified = verify_assertion(&host, &tok, &expected_assertion(), &settings, AT).await;
+
+        assert_eq!(
+            verified.map(|_| ()),
+            expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
+        );
+    }
+
+    #[rstest]
+    #[case::valid_concrete_aws_issuer("https://acct-a111.tokens.sts.global.api.aws", true)]
+    #[case::disallowed_subdomain("https://a.b.tokens.sts.global.api.aws", false)]
+    fn managed_issuer_is_trusted_supports_aws_sts_wildcard(
+        #[case] issuer: &str,
+        #[case] trusted: bool,
+    ) {
+        let settings = aws_sts_settings();
+        assert_eq!(
+            managed_issuer_is_trusted(&Value::String(issuer.to_owned()), &settings),
+            trusted
+        );
+    }
+
+    #[rstest]
+    fn wildcard_discovery_limiter_bounds_concurrency_and_window_rate() {
+        let limiter = WildcardDiscoveryLimiter::new(1, 2);
+
+        let first = limiter.try_acquire("key-a", AT);
+        assert!(first.is_some());
+        // Concurrent callers for the same in-flight key coalesce under the first permit.
+        let coalesced = limiter.try_acquire("key-a", AT);
+        assert!(coalesced.is_some());
+        // A different uncached key is blocked by the concurrency cap until all permits for key-a drop.
+        assert!(limiter.try_acquire("key-b", AT).is_none());
+        drop(first);
+        assert!(limiter.try_acquire("key-b", AT).is_none());
+        drop(coalesced);
+
+        let second = limiter.try_acquire("key-b", AT);
+        assert!(second.is_some());
+        drop(second);
+
+        // Window budget (2 distinct uncached fetches) is now exhausted until 60 seconds elapse.
+        assert!(limiter.try_acquire("key-c", AT).is_none());
+        let after_window = AT
+            .checked_add(SignedDuration::from_secs(WILDCARD_DISCOVERY_WINDOW_SECS))
+            .unwrap();
+        assert!(limiter.try_acquire("key-c", after_window).is_some());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn wildcard_discovery_limiter_blocks_uncached_fetches_without_blocking_cached_issuers() {
+        let settings = aws_sts_settings();
+        let cached_issuer = "https://acct-cached.tokens.sts.global.api.aws";
+        let cached_discovery = format!("{cached_issuer}/.well-known/openid-configuration");
+        let cached_jwks = format!("{cached_issuer}/.well-known/jwks.json");
+        let uncached_discovery =
+            "https://acct-flood.tokens.sts.global.api.aws/.well-known/openid-configuration";
+        let host = host(&[
+            (
+                cached_discovery.as_str(),
+                Some(json!({"jwks_uri": cached_jwks})),
+            ),
+            (cached_jwks.as_str(), jwks(&[ec_jwk("aws-k1")])),
+            (
+                uncached_discovery,
+                Some(json!({"jwks_uri": "https://acct-flood.tokens.sts.global.api.aws/jwks.json"})),
+            ),
+        ]);
+
+        // Warm the cache for `cached_issuer` (2 uncached fetches: discovery + JWKS).
+        let limiter = WildcardDiscoveryLimiter::new(2, 2);
+        let warm = key_from_jwks_url(
+            &host,
+            &cached_discovery,
+            Some("aws-k1"),
+            any_key,
+            &settings,
+            AT,
+            Some(&limiter),
+        )
+        .await
+        .unwrap();
+        assert!(warm.is_ok());
+
+        // Limiter budget is now exhausted: a new uncached wildcard issuer fails closed with zero fetches.
+        let fetches_before = fetches(&host).len();
+        let blocked = key_from_jwks_url(
+            &host,
+            uncached_discovery,
+            Some("aws-k1"),
+            any_key,
+            &settings,
+            AT,
+            Some(&limiter),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            blocked,
+            Err(KeyFailure::Unreachable { ref error }) if error.contains("rate limit")
+        ));
+        assert_eq!(fetches(&host).len(), fetches_before);
+
+        // Already-cached wildcard issuer continues to verify from cache despite the exhausted limiter.
+        let still_cached = key_from_jwks_url(
+            &host,
+            &cached_discovery,
+            Some("aws-k1"),
+            any_key,
+            &settings,
+            AT,
+            Some(&limiter),
+        )
+        .await
+        .unwrap();
+        assert!(still_cached.is_ok());
     }
 }
