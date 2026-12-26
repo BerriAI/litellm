@@ -12682,7 +12682,7 @@ class ProviderConfigManager:
         return None
 
     @staticmethod
-    def get_provider_video_config(
+    def get_provider_video_config(  # noqa: C901  # provider dispatch table, one branch per provider
         model: str | None,
         provider: LlmProviders | str,
     ) -> BaseVideoConfig | None:
@@ -12725,6 +12725,10 @@ class ProviderConfigManager:
             from litellm.llms.fal_ai.videos.transformation import FalAIVideoConfig
 
             return FalAIVideoConfig()
+        elif LlmProviders.BOSON == provider:
+            from litellm.llms.boson.videos.transformation import BosonVideoConfig
+
+            return BosonVideoConfig()
         elif LlmProviders.REPLICATE == provider:
             from litellm.llms.replicate.videos.transformation import ReplicateVideoConfig
 
@@ -13098,7 +13102,7 @@ class ProviderConfigManager:
         return VertexAITextToSpeechConfig()
 
     @staticmethod
-    def get_provider_text_to_speech_config(
+    def get_provider_text_to_speech_config(  # noqa: C901  # provider dispatch table, one branch per provider
         model: str,
         provider: LlmProviders,
     ) -> BaseTextToSpeechConfig | None:
@@ -13134,6 +13138,10 @@ class ProviderConfigManager:
             )
 
             return GradiumTextToSpeechConfig()
+        elif litellm.LlmProviders.BOSON == provider:
+            from litellm.llms.boson.text_to_speech.transformation import BosonTextToSpeechConfig
+
+            return BosonTextToSpeechConfig()
         elif litellm.LlmProviders.RUNWAYML == provider:
             from litellm.llms.runwayml.text_to_speech.transformation import (
                 RunwayMLTextToSpeechConfig,
