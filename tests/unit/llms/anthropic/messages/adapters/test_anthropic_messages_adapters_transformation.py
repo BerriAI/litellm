@@ -3735,6 +3735,58 @@ def test_translate_completion_input_params_keeps_provider_native_tools():
     assert translated["tools"] == [{"googleMaps": {}}]
 
 
+def _anthropic_request_with_tool_result(**tool_result_fields: object) -> dict[str, object]:
+    return {
+        "model": "gemini/gemini-2.5-flash",
+        "max_tokens": 1024,
+        "tools": [
+            {
+                "name": "deploy",
+                "description": "deploy the service",
+                "input_schema": {"type": "object", "properties": {"env": {"type": "string"}}},
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": "deploy to prod"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "deploy", "input": {"env": "prod"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "exit code 1: migration failed",
+                        **tool_result_fields,
+                    },
+                ],
+            },
+        ],
+    }
+
+
+def test_translate_completion_input_params_keeps_tool_result_is_error():
+    """A tool_result with is_error=true keeps the flag on the translated tool message (#44979)."""
+    translated = AnthropicAdapter().translate_completion_input_params(_anthropic_request_with_tool_result(is_error=True))
+    assert translated is not None
+    tool_messages = [message for message in translated["messages"] if message.get("role") == "tool"]
+    assert tool_messages == [
+        {"role": "tool", "tool_call_id": "toolu_1", "content": "exit code 1: migration failed", "is_error": True}
+    ]
+
+
+def test_translate_completion_input_params_keeps_a_plain_tool_result_shape():
+    """A tool_result without is_error translates to the same plain tool message as before."""
+    translated = AnthropicAdapter().translate_completion_input_params(_anthropic_request_with_tool_result())
+    assert translated is not None
+    tool_messages = [message for message in translated["messages"] if message.get("role") == "tool"]
+    assert tool_messages == [{"role": "tool", "tool_call_id": "toolu_1", "content": "exit code 1: migration failed"}]
+
+
 def _gemini_request_with_budget(budget: object, **extra: object) -> dict[str, object]:
     return {
         "model": "gemini/gemini-2.5-flash",
