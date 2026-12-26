@@ -2547,10 +2547,10 @@ def _logs_as_litellm_credential(
     """Whether a logged header value holds what may be a LiteLLM credential, as sent, URL-decoded, or inside its Basic
     credential: a token shaped like a virtual key or a gateway bearer, the master key, or a JWT the master key signed
     or JWT auth may accept, found without a key table lookup. A value too long to scan cheaply, or past the request's
-    scan budget, counts as one when any credential marker appears in any of those forms at all, or when it is
-    percent-encoded or holds a Basic credential past the request's scan budget, and so does any JWT-shaped token once the headers hold more
-    than are checked, so decoding and pattern matching stop at a fixed number of bytes per request and the rest of
-    the headers cost only a substring search."""
+    scan budget, counts as one when any credential marker appears in any of those forms at all, or, once the
+    request's logged values pass the scan budget in total, when it holds `%` or starts with the word Basic. Any
+    JWT-shaped token counts as one once the headers hold more than are checked. So decoding and pattern matching stop
+    at a fixed number of bytes per request, and the rest of the headers cost only a substring search."""
     if over_budget or len(value) > _LOGGED_VALUE_SCAN_LIMIT:
         if not decodes and ("%" in value or _basic_encoded_part(value) != ""):
             return True

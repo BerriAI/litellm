@@ -9596,6 +9596,8 @@ def _litellm_credential(kind: str, master_key: str) -> str:
         "url-encoded-virtual-key": f"Bearer%20{virtual_key}%22",
         "basic-encoded-virtual-key": f"Basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
         "url-encoded-basic-virtual-key": f"Basic%20{base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
+        "lowercase-basic-virtual-key": f"basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
+        "tab-separated-basic-virtual-key": f"Basic\t{base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
         "master-key": master_key,
         "listed-master-key": f"trace-1, {master_key}",
         "master-signed-jwt": jwt.encode({"sub": uuid.uuid4().hex}, master_key, algorithm="HS256"),
@@ -9619,6 +9621,8 @@ _LITELLM_CREDENTIAL_KINDS: Final = (
     "url-encoded-virtual-key",
     "basic-encoded-virtual-key",
     "url-encoded-basic-virtual-key",
+    "lowercase-basic-virtual-key",
+    "tab-separated-basic-virtual-key",
     "master-key",
     "listed-master-key",
     "master-signed-jwt",
@@ -9848,22 +9852,25 @@ def test_a_long_percent_value_is_decoded_up_to_64_kb_of_headers_and_masked_past_
     assert redacted["x-long"] == (long_percent_value if expected == "decoded and kept" else "***REDACTED***")
 
 
-def test_logged_headers_full_of_percent_escapes_cost_no_more_than_plain_headers_of_that_size(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "crafted_value", ["%20" * 170_000, "Basic " + "QUFB" * 127_500], ids=["percent-escapes", "basic-credential"]
+)
+def test_oversized_encoded_headers_cost_no_more_than_plain_headers_of_that_size(
+    crafted_value: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
 
     monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
-    crafted: Final = {f"x-trace-{index}": "%20" * 170_000 for index in range(16)}
-    plain: Final = {f"x-trace-{index}": "a" * 510_000 for index in range(16)}
+    crafted: Final = {f"x-trace-{index}": crafted_value for index in range(16)}
+    plain: Final = {f"x-trace-{index}": "a" * len(crafted_value) for index in range(16)}
     redact_credential_headers({"x-warm-up": "kept"})
 
     crafted_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(crafted), number=1, repeat=3))
     plain_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(plain), number=1, repeat=3))
 
     assert set(redact_credential_headers(crafted).values()) == {"***REDACTED***"}
-    assert crafted_seconds < 2 * plain_seconds + 0.005
+    assert crafted_seconds < plain_seconds
 
 
 def test_logged_headers_full_of_jwt_starts_cost_about_what_plain_headers_of_that_size_cost(
