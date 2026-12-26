@@ -16,7 +16,9 @@ from litellm.types.llms.openai import ResponseInputParam
 
 UnfoldedDeveloperRole: TypeAlias = Literal["system", "user"]
 SystemItemPlacement: TypeAlias = Literal[
-    "leading_block_into_system_item",
+    "instruction_items_into_system_item",
+    "instruction_items_into_instructions",
+    "leading_block_beside_instructions",
     "every_item_in_place",
 ]
 _ConversationItemKind: TypeAlias = Literal["system", "tool_output", "other"]
@@ -155,6 +157,14 @@ def _conversation_with_system_items_as_user(
     return chain.from_iterable(map(emit, range(len(runs))))
 
 
+def _later_system_items_as_user(items: ResponseInputParam) -> ResponseInputParam:
+    conversation_start: Final = leading_instruction_block_length(tuple(map(_role, items)))
+    conversation: Final = items[conversation_start:]
+    if not any(_conversation_item_kind(item) == "system" for item in conversation):
+        return items
+    return [*items[:conversation_start], *_conversation_with_system_items_as_user(conversation)]
+
+
 def has_instruction_items(input: str | ResponseInputParam, from_index: int) -> bool:
     return isinstance(input, list) and any(_role(item) in _INSTRUCTION_ROLES for item in input[from_index:])
 
@@ -169,14 +179,24 @@ def leads_with_developer_item(input: str | ResponseInputParam) -> bool:
 
 def system_first_placement(input: str | ResponseInputParam, params: Mapping[str, object]) -> SystemItemPlacement | None:
     """
-    The template takes one leading system message. The caller's `instructions` take it when set, and a
-    `previous_response_id` turn's stored history already opens with it, so there every system and developer item
-    becomes a user turn in place, which the provider stores for later turns while it drops `instructions`.
-    Otherwise the first turn's leading block becomes that one system item, and a lone leading item stays as sent.
+    The template takes one leading system message. A `previous_response_id` turn's stored history already opens
+    with it, so that turn's system and developer items become user turns in place, which the provider stores for
+    later turns while it drops `instructions`. On a first turn the system slot holds the leading block and every
+    later text developer item, joined: as one system item, or in the caller's `instructions` when set. Beside
+    those `instructions` the leading block goes out as user turns instead, so it is stored for later turns,
+    unless `store` is false and no later turn can reach it. A lone leading item stays as sent.
     """
-    if params.get("previous_response_id") is not None or params.get("instructions"):
+    if params.get("previous_response_id") is not None:
         return "every_item_in_place" if has_instruction_items(input, 0) else None
-    return "leading_block_into_system_item" if has_instruction_items(input, 1) else None
+    if params.get("instructions"):
+        if not has_instruction_items(input, 0):
+            return None
+        return (
+            "instruction_items_into_instructions"
+            if params.get("store") is False
+            else "leading_block_beside_instructions"
+        )
+    return "instruction_items_into_system_item" if has_instruction_items(input, 1) else None
 
 
 def _items_as_user_turns(items: Sequence[ResponseInputItemParam]) -> ResponseInputParam:
@@ -187,25 +207,62 @@ def _instruction_items_as_user_turns(input: str | ResponseInputParam) -> str | R
     return input if isinstance(input, str) else _items_as_user_turns(input)
 
 
-def _leading_block_into_system_item(input: str | ResponseInputParam) -> str | ResponseInputParam:
+def _folds_only_the_first_item(items: tuple[ResponseInputItemParam, ...]) -> bool:
+    foldable: Final = tuple(
+        index
+        for index in hoisted_instruction_indices(tuple(map(_role, items)))
+        if _text_only_content(items[index]) is not None
+    )
+    return foldable == (0,)
+
+
+def _instruction_items_into_system_item(input: str | ResponseInputParam) -> str | ResponseInputParam:
     if isinstance(input, str):
         return input
+    match instruction_items_folded(input, MappingProxyType({}), "user"):
+        case None:
+            return input
+        case unfolded, {"instructions": str(text)}:
+            leading: Final = (
+                _developer_item_as(input[0], "system")
+                if _folds_only_the_first_item(tuple(input))
+                else EasyInputMessageParam(role="system", content=text, type="message")
+            )
+            return _later_system_items_as_user([leading, *unfolded])
+        case unfolded, _:
+            return _later_system_items_as_user(unfolded)
+
+
+def _instruction_items_into_instructions(
+    items: ResponseInputParam, params: Mapping[str, object]
+) -> tuple[ResponseInputParam, Mapping[str, object]]:
+    folded_items, folded_params = instruction_items_folded(items, params, "user") or (items, params)
+    return _later_system_items_as_user(folded_items), folded_params
+
+
+def _leading_block_beside_instructions(
+    input: str | ResponseInputParam, params: Mapping[str, object]
+) -> tuple[str | ResponseInputParam, Mapping[str, object]]:
+    if isinstance(input, str):
+        return input, params
     items: Final = tuple(input)
     conversation_start: Final = leading_instruction_block_length(tuple(map(_role, items)))
-    leading_block: Final = list(items[:conversation_start])
-    conversation: Final = _items_as_user_turns(items[conversation_start:])
-    if conversation_start == 1:
-        return [_developer_item_as(items[0], "system"), *conversation]
-    match instruction_items_folded(leading_block, MappingProxyType({}), "user"):
-        case unfolded, {"instructions": str(text)}:
-            return [EasyInputMessageParam(role="system", content=text, type="message"), *unfolded, *conversation]
-        case _:
-            return [*leading_block, *conversation]
+    leading_turns: Final = tuple(
+        _system_item_as_user(_developer_item_as(item, "system")) for item in items[:conversation_start]
+    )
+    conversation, folded_params = _instruction_items_into_instructions(list(items[conversation_start:]), params)
+    return [*leading_turns, *conversation], folded_params
 
 
-def system_first_input(input: str | ResponseInputParam, placement: SystemItemPlacement) -> str | ResponseInputParam:
+def system_first_input_and_params(
+    input: str | ResponseInputParam, params: Mapping[str, object], placement: SystemItemPlacement
+) -> tuple[str | ResponseInputParam, Mapping[str, object]]:
     match placement:
         case "every_item_in_place":
-            return _instruction_items_as_user_turns(input)
-        case "leading_block_into_system_item":
-            return _leading_block_into_system_item(input)
+            return _instruction_items_as_user_turns(input), params
+        case "instruction_items_into_system_item":
+            return _instruction_items_into_system_item(input), params
+        case "instruction_items_into_instructions":
+            return (input, params) if isinstance(input, str) else _instruction_items_into_instructions(input, params)
+        case "leading_block_beside_instructions":
+            return _leading_block_beside_instructions(input, params)

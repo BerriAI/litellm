@@ -211,7 +211,7 @@ def _sent_body(route: respx.Route) -> Mapping[str, object]:
 
 
 @respx.mock
-def test_hosted_vllm_responses_sends_a_later_developer_item_as_a_user_turn_in_place_for_a_system_first_model(
+def test_hosted_vllm_responses_folds_a_later_developer_item_into_instructions_for_a_system_first_model(
     declare_mid_conversation_system: Callable[[str, bool], None],
 ) -> None:
     declare_mid_conversation_system("hosted_vllm/Qwen/Qwen3.6-27B", False)
@@ -223,18 +223,12 @@ def test_hosted_vllm_responses_sends_a_later_developer_item_as_a_user_turn_in_pl
         api_base="https://test-vllm.example.com/v1",
     )
     body: Final = _sent_body(route)
-    assert body["instructions"] == "You are a terse assistant."
-    assert tuple(body["input"]) == (
-        _LATER_DEVELOPER_INPUT[0],
-        _reminder_as_user_item({"type": "input_text", "text": "Answer with exactly one word."}),
-        _LATER_DEVELOPER_INPUT[2],
-    )
+    assert body["instructions"] == "You are a terse assistant.\n\nAnswer with exactly one word."
+    assert tuple(body["input"]) == (_LATER_DEVELOPER_INPUT[0], _LATER_DEVELOPER_INPUT[2])
 
 
 @respx.mock
-def test_hosted_vllm_responses_sends_later_and_closing_developer_items_as_user_turns_on_a_system_first_deployment() -> (
-    None
-):
+def test_hosted_vllm_responses_folds_for_a_deployment_declared_system_first_and_sends_a_closing_developer_as_user() -> None:
     assistant_turn: Final = {"type": "message", "role": "assistant", "content": "Paris"}
     route: Final = _vllm_responses_route("PONG")
     litellm.responses(
@@ -245,13 +239,12 @@ def test_hosted_vllm_responses_sends_later_and_closing_developer_items_as_user_t
         api_base="https://test-vllm.example.com/v1",
     )
     body: Final = _sent_body(route)
-    assert body["instructions"] == "You are a terse assistant."
+    assert body["instructions"] == "You are a terse assistant.\n\nAnswer with exactly one word."
     assert tuple(body["input"]) == (
         _LATER_DEVELOPER_INPUT[0],
-        _reminder_as_user_item({"type": "input_text", "text": "Answer with exactly one word."}),
         _LATER_DEVELOPER_INPUT[2],
         assistant_turn,
-        _reminder_as_user_item({"type": "input_text", "text": "Reply with PONG."}),
+        {"role": "user", "content": "Reply with PONG.", "type": "message"},
     )
 
 
@@ -383,10 +376,9 @@ _REMINDER_AS_USER_ITEM: Final = _reminder_as_user_item({"type": "input_text", "t
             ),
             None,
             (
-                {"role": "system", "content": "You are terse."},
+                {"type": "message", "role": "system", "content": "You are terse.\n\nAnswer with exactly one word."},
                 _FIRST_USER_ITEM,
                 _ASSISTANT_ITEM,
-                _reminder_as_user_item({"type": "input_text", "text": "Answer with exactly one word."}),
                 _REMINDER_AS_USER_ITEM,
                 _NEXT_USER_ITEM,
             ),
@@ -463,16 +455,33 @@ _DEVELOPER_ITEM: Final = {"role": "developer", "content": "Keep answers short."}
         pytest.param(
             None,
             None,
-            (_TWO_PART_SYSTEM_ITEM, _FIRST_USER_ITEM, _ASSISTANT_ITEM, _DEVELOPER_ITEM, _NEXT_USER_ITEM),
-            None,
             (
                 _TWO_PART_SYSTEM_ITEM,
                 _FIRST_USER_ITEM,
                 _ASSISTANT_ITEM,
-                _reminder_as_user_item({"type": "input_text", "text": "Keep answers short."}),
+                {"role": "system", "content": "Reply in French."},
                 _NEXT_USER_ITEM,
             ),
-            id="first-turn-lone-system-item-keeps-its-parts-beside-a-later-developer-item",
+            None,
+            (_TWO_PART_SYSTEM_ITEM, _FIRST_USER_ITEM, _ASSISTANT_ITEM, _REMINDER_AS_USER_ITEM, _NEXT_USER_ITEM),
+            id="first-turn-lone-system-item-keeps-its-parts-beside-a-later-system-item",
+        ),
+        pytest.param(
+            None,
+            None,
+            (_TWO_PART_SYSTEM_ITEM, _FIRST_USER_ITEM, _ASSISTANT_ITEM, _DEVELOPER_ITEM, _NEXT_USER_ITEM),
+            None,
+            (
+                {
+                    "type": "message",
+                    "role": "system",
+                    "content": "You are a geography tutor.\n\nCite one source.\n\nKeep answers short.",
+                },
+                _FIRST_USER_ITEM,
+                _ASSISTANT_ITEM,
+                _NEXT_USER_ITEM,
+            ),
+            id="first-turn-later-developer-item-joins-the-leading-system-item",
         ),
         pytest.param(
             "Answer in one word.",
@@ -541,6 +550,24 @@ def test_hosted_vllm_responses_keeps_system_items_where_a_system_first_deploymen
     )
     body: Final = _sent_body(route)
     assert (body.get("instructions"), tuple(body["input"])) == (expected_instructions, expected_input)
+
+
+@respx.mock
+def test_hosted_vllm_responses_folds_a_first_turns_leading_block_into_caller_instructions_when_store_is_false() -> None:
+    route: Final = _vllm_responses_route("Paris")
+    litellm.responses(
+        model="hosted_vllm/Qwen/Qwen3.8-27B",
+        instructions="Answer in one word.",
+        store=False,
+        input=[dict(_SYSTEM_PROMPT_ITEM), dict(_DEVELOPER_ITEM), dict(_FIRST_USER_ITEM)],
+        model_info=_SYSTEM_FIRST_DEPLOYMENT,
+        api_base="https://test-vllm.example.com/v1",
+    )
+    body: Final = _sent_body(route)
+    assert (body["instructions"], tuple(body["input"])) == (
+        "Answer in one word.\n\nYou are a geography tutor.\n\nKeep answers short.",
+        (_FIRST_USER_ITEM,),
+    )
 
 
 _LATER_SYSTEM_INPUT: Final = (

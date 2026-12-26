@@ -5514,22 +5514,24 @@ def test_a_system_first_openai_compatible_deployment_sends_a_first_turns_leading
     )
 
 
-_GEOGRAPHY_TUTOR_SYSTEM_ITEM: Final = {"role": "system", "content": "You are a geography tutor."}
-
-
 @pytest.mark.parametrize(
     ("instructions", "instructions_sent", "leading_items_sent"),
     [
-        pytest.param(None, None, [_GEOGRAPHY_TUTOR_SYSTEM_ITEM], id="stored-system-item"),
+        pytest.param(
+            None,
+            None,
+            [{"type": "message", "role": "system", "content": "You are a geography tutor.\n\nReply in French."}],
+            id="stored-system-item",
+        ),
         pytest.param(
             "Answer in one word.",
-            "Answer in one word.",
+            "Answer in one word.\n\nReply in French.",
             [_as_user_turn("You are a geography tutor.")],
             id="instructions",
         ),
     ],
 )
-def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_later_developer_item_in_place(
+def test_a_system_first_openai_compatible_deployment_joins_a_first_turns_later_developer_item_to_its_system_slot(
     instructions: str | None, instructions_sent: str | None, leading_items_sent: list[Mapping[str, JsonValue]]
 ) -> None:
     request: Final = _responses_request_sent(
@@ -5546,7 +5548,7 @@ def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_later_d
 
     assert (request.get("instructions"), request["input"]) == (
         instructions_sent,
-        [*leading_items_sent, *_LATER_SYSTEM_INPUT[:2], _LATER_SYSTEM_ITEM_AS_USER, _LATER_SYSTEM_INPUT[3]],
+        [*leading_items_sent, *_LATER_SYSTEM_INPUT[:2], _LATER_SYSTEM_INPUT[3]],
     )
 
 

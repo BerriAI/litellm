@@ -86,7 +86,7 @@ class HostedVLLMResponsesAPIConfig(OpenAIResponsesAPIConfig):
     ) -> SystemItemPlacement | None:
         validated_input: Final = self._validate_input_param(input)
         placement: Final = system_first_placement(validated_input, request_params) or (
-            "leading_block_into_system_item" if leads_with_developer_item(validated_input) else None
+            "instruction_items_into_system_item" if leads_with_developer_item(validated_input) else None
         )
         if placement is None or not declares_system_first(
             model, self.custom_llm_provider.value, deployment_model_info(litellm_params)

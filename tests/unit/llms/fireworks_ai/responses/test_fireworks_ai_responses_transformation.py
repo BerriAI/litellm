@@ -272,7 +272,7 @@ def test_latest_router_alias_places_developer_items_like_the_model_it_points_to(
 
 
 @respx.mock
-def test_responses_call_sends_developer_items_as_user_turns_when_the_loaded_cost_map_turns_the_flag_off(
+def test_responses_call_moves_a_later_developer_item_into_a_leading_system_item_when_the_loaded_cost_map_turns_the_flag_off(
     declare_mid_conversation_system: Callable[[str, bool], None],
 ) -> None:
     declare_mid_conversation_system("fireworks_ai/accounts/fireworks/models/kimi-k3", False)
@@ -292,11 +292,11 @@ def test_responses_call_sends_developer_items_as_user_turns_when_the_loaded_cost
     assert ("instructions" in body, tuple(body["input"])) == (
         False,
         (
+            {"type": "message", "role": "system", "content": "Answer with exactly one word."},
             {"role": "user", "content": "Hi there"},
-            _fireworks_reminder_as_user_item("Answer with exactly one word."),
             {"role": "user", "content": "What is the capital of France?"},
             {"type": "message", "role": "assistant", "content": "Paris"},
-            _fireworks_reminder_as_user_item("Reply with PONG."),
+            {"role": "user", "content": "Reply with PONG.", "type": "message"},
         ),
     )
 
