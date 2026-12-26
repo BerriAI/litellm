@@ -35,7 +35,6 @@ import { CommandPaletteProvider } from "@/components/CommandPalette/CommandPalet
 import { recordUiEvent } from "@/lib/telemetry/uiEvents";
 import TelemetryEnvBanner from "@/app/(dashboard)/telemetry/_components/TelemetryEnvBanner";
 import { GatewayLensNavigationProvider } from "@/components/lens/GatewayLensNavigation";
-import { WrappedProvider } from "@/components/Wrapped/Wrapped";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { controlPlaneModeDestination, controlPlanePageReason, controlPlanePages } from "@/lib/controlPlaneNavigation";
 import { controlPlaneModeHref } from "@/lib/controlPlaneModeUrl";
@@ -127,6 +126,7 @@ const FULL_BLEED_SEGMENTS = new Set(["logs"]);
 
 const PAGE_FRAME_CLASS_NAMES = {
   default: "",
+  usage: "sm:p-8",
   fill: "h-full",
   fixed: "h-full overflow-hidden pb-0 sm:pb-0",
 } as const;
@@ -167,7 +167,7 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["telemetry", "default"],
   ["tool-policies", "default"],
   ["ui-theme", "default"],
-  ["usage", "default"],
+  ["usage", "usage"],
   ["users", "default"],
   ["vector-stores", "default"],
   ["workflows", "default"],
@@ -296,38 +296,36 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
         <CloseMobileSidebarOnNavigation navigationKey={navigationKey} />
         <AppSidebar />
         <CommandPaletteProvider>
-          <WrappedProvider accessToken={!controlPlane && mode === "ai-gateway" ? accessToken : null}>
-            <SidebarInset className="min-w-0 overflow-hidden">
-              <DashboardHeader
-                accessToken={accessToken}
-                title={controlPlane ? nativeTitle : undefined}
-                navigationTrigger={<SidebarTrigger className="size-11 md:hidden" />}
-                deploymentHealth={!controlPlane && <DeploymentHealthIcon handle={deploymentHealthHandle} />}
-                deploymentHealthLink={!controlPlane && <DeploymentHealthLink handle={deploymentHealthHandle} />}
-              />
-              {!controlPlane && (
-                <>
-                  <DeploymentHealthBanner handle={deploymentHealthHandle} />
-                  <DeploymentHealthPanel handle={deploymentHealthHandle} />
-                  <UserBanner accessToken={accessToken} />
-                </>
+          <SidebarInset className="min-w-0 overflow-hidden">
+            <DashboardHeader
+              accessToken={accessToken}
+              title={controlPlane ? nativeTitle : undefined}
+              navigationTrigger={<SidebarTrigger className="size-11 md:hidden" />}
+              deploymentHealth={!controlPlane && <DeploymentHealthIcon handle={deploymentHealthHandle} />}
+              deploymentHealthLink={!controlPlane && <DeploymentHealthLink handle={deploymentHealthHandle} />}
+            />
+            {!controlPlane && (
+              <>
+                <DeploymentHealthBanner handle={deploymentHealthHandle} />
+                <DeploymentHealthPanel handle={deploymentHealthHandle} />
+                <UserBanner accessToken={accessToken} />
+              </>
+            )}
+            <div
+              className={
+                routeSegment === "aria"
+                  ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                  : "min-h-0 min-w-0 flex-1 overflow-y-auto"
+              }
+            >
+              {!controlPlane && <TelemetryEnvBanner />}
+              {pageFrame === undefined ? (
+                visibleContent
+              ) : (
+                <Page className={PAGE_FRAME_CLASS_NAMES[pageFrame]}>{visibleContent}</Page>
               )}
-              <div
-                className={
-                  routeSegment === "aria"
-                    ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-                    : "min-h-0 min-w-0 flex-1 overflow-y-auto"
-                }
-              >
-                {!controlPlane && <TelemetryEnvBanner />}
-                {pageFrame === undefined ? (
-                  visibleContent
-                ) : (
-                  <Page className={PAGE_FRAME_CLASS_NAMES[pageFrame]}>{visibleContent}</Page>
-                )}
-              </div>
-            </SidebarInset>
-          </WrappedProvider>
+            </div>
+          </SidebarInset>
         </CommandPaletteProvider>
       </SidebarProvider>
     </LiteAdminFrame>

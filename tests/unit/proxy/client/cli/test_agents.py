@@ -1,3 +1,4 @@
+import errno
 import functools
 import inspect
 import json
@@ -5,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final
@@ -18,6 +20,7 @@ from click.testing import CliRunner
 from litellm.proxy.client.cli.commands.agents import (
     AgentRunError,
     ModelSyncArgs,
+    ModelSyncLaunch,
     ModelSyncSkipped,
     _hand_off,
     _replace_process,
@@ -28,6 +31,7 @@ from litellm.proxy.client.cli.commands.agents import (
     agent_profile,
     build_agent_env,
     codex_model_sync_args,
+    copilot_model_sync_env,
     opencode_model_sync_env,
     run_agent,
     verify_proxy_key,
@@ -292,6 +296,9 @@ class TestAgentProfile:
     def test_pi_is_litellm(self):
         assert agent_profile("pi") == ("pi", frozenset({"litellm"}))
 
+    def test_copilot_has_its_own_profile(self):
+        assert agent_profile("/usr/local/bin/copilot") == ("Copilot CLI", frozenset({"copilot"}))
+
     def test_unknown_command_gets_both_profiles(self):
         name, profiles = agent_profile("mytool")
         assert name == "mytool"
@@ -358,6 +365,50 @@ class TestBuildAgentEnv:
         assert "ANTHROPIC_BASE_URL" not in env
         assert "OPENAI_BASE_URL" not in env
         assert "OPENAI_API_KEY" not in env
+
+    def test_copilot_profile_points_its_provider_at_the_proxy_chat_completions_route(self):
+        env = build_agent_env({}, "http://localhost:4000/", "<API_KEY>", frozenset({"copilot"}))
+        assert env == {
+            "COPILOT_PROVIDER_TYPE": "openai",
+            "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
+            "COPILOT_PROVIDER_API_KEY": "<API_KEY>",
+            "COPILOT_PROVIDER_BEARER_TOKEN": "<API_KEY>",
+        }
+
+    def test_copilot_profile_keeps_a_requested_anthropic_wire_on_the_proxy_root(self):
+        env = build_agent_env(
+            {"COPILOT_PROVIDER_TYPE": "anthropic"}, "http://localhost:4000/", "<API_KEY>", frozenset({"copilot"})
+        )
+        assert env["COPILOT_PROVIDER_TYPE"] == "anthropic"
+        assert env["COPILOT_PROVIDER_BASE_URL"] == "http://localhost:4000"
+
+    @pytest.mark.parametrize("provider_type", ["azure", "google", ""])
+    def test_copilot_profile_replaces_a_provider_type_the_proxy_does_not_serve(self, provider_type):
+        env = build_agent_env(
+            {"COPILOT_PROVIDER_TYPE": provider_type}, "http://localhost:4000", "<API_KEY>", frozenset({"copilot"})
+        )
+        assert env["COPILOT_PROVIDER_TYPE"] == "openai"
+        assert env["COPILOT_PROVIDER_BASE_URL"] == "http://localhost:4000/v1"
+
+    def test_copilot_profile_drops_inherited_settings_that_would_bypass_the_proxy_or_its_key(self):
+        base = {
+            "COPILOT_PROVIDER_BASE_URL": "https://elsewhere.example.com/v1",
+            "COPILOT_PROVIDER_API_KEY": "other-key",
+            "COPILOT_PROVIDER_BEARER_TOKEN": "other-token",
+            "COPILOT_PROVIDER_API_KEY_COMMAND": "print-other-key",
+            "COPILOT_PROVIDERS_CONFIG": "/home/me/providers.json",
+            "COPILOT_PROVIDER_WIRE_API": "responses",
+            "COPILOT_MODEL": "my-model",
+        }
+        env = build_agent_env(base, "http://localhost:4000", "<API_KEY>", frozenset({"copilot"}))
+        assert env == {
+            "COPILOT_PROVIDER_TYPE": "openai",
+            "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
+            "COPILOT_PROVIDER_API_KEY": "<API_KEY>",
+            "COPILOT_PROVIDER_BEARER_TOKEN": "<API_KEY>",
+            "COPILOT_PROVIDER_WIRE_API": "responses",
+            "COPILOT_MODEL": "my-model",
+        }
 
     def test_preserves_unrelated_env_and_does_not_mutate_input(self):
         base = {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "real-key"}
@@ -503,9 +554,10 @@ http_headers = { "x-team" = "qa" }
         assert "env_key" not in launched
         assert launched["requires_openai_auth"] is True
         assert launched["base_url"] == "http://localhost:4000/v1"
-        assert config["model_providers"]["litellm_subscription"] == tomllib.loads(user_config)["model_providers"][
-            "litellm_subscription"
-        ]
+        assert (
+            config["model_providers"]["litellm_subscription"]
+            == tomllib.loads(user_config)["model_providers"]["litellm_subscription"]
+        )
 
     @pytest.mark.parametrize("agent", ["claude", "opencode", "pi", "mytool"])
     def test_subscription_adds_no_args_for_agents_without_a_proxy_provider(self, agent):
@@ -584,10 +636,38 @@ class TestOpencodeModelSync:
     def _listing(*models):
         return {"object": "list", "data": list(models)}
 
-    def _sync(self, listing, base_env=None, base_url="http://localhost:4000/", groups=()):
+    def _sync(
+        self,
+        listing,
+        base_env=None,
+        base_url="http://localhost:4000/",
+        groups=(),
+        resolved_config="{}",
+        version="opencode v2.6.7\n",
+        returncode=0,
+    ):
         captured = {}
-        env = opencode_model_sync_env(base_env or {}, base_url, "sk-key", get=_routed_get(captured, listing, groups))
+
+        def run(command, **kwargs):
+            if tuple(command) == ("opencode", "--version"):
+                return subprocess.CompletedProcess(command, 0, stdout=version, stderr="")
+            captured["command"] = tuple(command)
+            kwargs["stdout"].write(resolved_config if isinstance(resolved_config, bytes) else resolved_config.encode())
+            return subprocess.CompletedProcess(command, returncode)
+
+        env = opencode_model_sync_env(
+            base_env if base_env is not None else {},
+            base_url,
+            "sk-key",
+            get=_routed_get(captured, listing, groups),
+            run=run,
+        )
         return captured, env
+
+    def test_the_unrestricted_access_label_is_not_offered_as_a_model(self):
+        _, env = self._sync(self._listing({"id": "all-proxy-models"}, {"id": "gpt-5.5", "mode": "chat"}))
+        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        assert list(config["provider"]["litellm"]["models"]) == ["gpt-5.5"]
 
     def test_declares_proxy_as_litellm_provider_with_listed_models(self):
         listing = self._listing(
@@ -690,19 +770,157 @@ class TestOpencodeModelSync:
         models = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["litellm"]["models"]
         assert set(models) == {"chat", "resp"}
 
-    def test_existing_config_content_is_left_alone(self):
-        calls = []
+    @pytest.mark.parametrize(
+        "inherited",
+        [
+            {},
+            {"skills": {"paths": ["/opt/skills"]}, "compaction": {"background": False}},
+            {"provider": {"mine": {"name": "Mine", "models": {"a": {"name": "a"}}}}, "model": "mine/a"},
+            {"providers": {"mine": {"name": "Mine", "models": {"a": {"name": "a"}}}}},
+        ],
+    )
+    def test_existing_config_content_keeps_its_settings_and_gains_the_provider(self, inherited):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, alone = self._sync(listing)
+        _, merged = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": json.dumps(inherited)})
 
-        def fake_get(*a, **k):
-            calls.append(a)
-            return _FakeResponse(200, self._listing())
+        generated = json.loads(alone["OPENCODE_CONFIG_CONTENT"])["provider"]["litellm"]
+        assert json.loads(merged["OPENCODE_CONFIG_CONTENT"]) == {
+            **inherited,
+            "provider": {**inherited.get("provider", {}), "litellm": generated},
+        }
 
-        result = opencode_model_sync_env(
-            {"OPENCODE_CONFIG_CONTENT": "{}"}, "http://localhost:4000", "sk-key", get=fake_get
+    def test_non_ascii_file_reference_reaches_opencode_unescaped(self):
+        reference = "{file:/home/zoë/clé.txt}"
+        inherited = json.dumps({"model": reference}, ensure_ascii=False)
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": inherited})
+        assert reference in env["OPENCODE_CONFIG_CONTENT"]
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "",
+            "  ",
+            '{"enabled_providers": ["openai"]}',
+            '{"disabled_providers": ["litellm"]}',
+            '{"username": "\\u007benv:HOME}"}',
+            '{"username": "{env\\u003aHOME}"}',
+            '{"username": "{env:HOME\\u007d"}',
+            '{"compaction": {"reserved": 1e400}}',
+        ],
+    )
+    def test_inline_config_a_rewrite_would_change_or_that_turns_litellm_off_is_left_alone(self, content):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        captured, result = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": content})
+        assert isinstance(result, ModelSyncSkipped)
+        assert captured == {}
+
+    @pytest.mark.parametrize(
+        "resolved_config",
+        [
+            '{"provider": {"litellm": {"options": {"baseURL": "http://mine/v1"}}}}',
+            '[{"type": "document", "info": {}}, {"type": "document", "info": {"providers": {"litellm": {}}}}]',
+        ],
+    )
+    @pytest.mark.parametrize("content", ["{}", '{"skills": {}}'])
+    def test_inline_config_beside_the_users_own_litellm_provider_is_left_alone(self, resolved_config, content):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        captured, result = self._sync(
+            listing, base_env={"OPENCODE_CONFIG_CONTENT": content}, resolved_config=resolved_config
         )
         assert isinstance(result, ModelSyncSkipped)
+        assert captured == {"command": ("opencode", "debug", "config", "--standalone")}
+
+    @pytest.mark.parametrize(
+        ("version", "command"),
+        [
+            ("1.19.6\n", ("opencode", "debug", "config")),
+            ("opencode v2.6.7\n", ("opencode", "debug", "config", "--standalone")),
+            ("3.0.0\n", ("opencode", "debug", "config", "--standalone")),
+            ("", ("opencode", "debug", "config", "--standalone")),
+        ],
+    )
+    def test_config_check_never_starts_the_background_service_the_launch_would_share(self, version, command):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        captured, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": "{}"}, version=version)
+        assert captured["command"] == command
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
+
+    def test_a_large_non_ascii_config_with_the_users_own_litellm_provider_is_left_alone(self):
+        resolved = {
+            "agent": {f"助手{i}": {"prompt": "你是一个乐于助人的助手。" * 150} for i in range(60)},
+            "provider": {"litellm": {"options": {"baseURL": "http://mine/v1"}}},
+        }
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, result = self._sync(
+            listing,
+            base_env={"OPENCODE_CONFIG_CONTENT": "{}"},
+            resolved_config=json.dumps(resolved, ensure_ascii=False).encode(),
+            version="1.19.6\n",
+        )
+        assert isinstance(result, ModelSyncSkipped)
+
+    @pytest.mark.parametrize(
+        ("resolved_config", "returncode"),
+        [
+            ('{"agent": {"助手": {}}}'.encode()[:-5], 0),
+            ('{"provider": {"litellm": {}}}', 1),
+        ],
+    )
+    def test_inline_config_still_gains_the_provider_when_the_config_check_output_is_cut_off_or_failed(
+        self, resolved_config, returncode
+    ):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(
+            listing,
+            base_env={"OPENCODE_CONFIG_CONTENT": "{}"},
+            resolved_config=resolved_config,
+            returncode=returncode,
+        )
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
+
+    def test_inline_config_still_gains_the_provider_when_opencode_cannot_print_its_config(self):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"skills": {}}'}, resolved_config="oops")
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
+
+    def test_inline_config_still_gains_the_provider_when_the_config_check_has_no_temporary_storage(self, monkeypatch):
+        def no_space(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(tempfile, "TemporaryFile", no_space)
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": "{}"})
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
+
+    def test_config_stays_ascii_when_the_launch_environment_cannot_carry_other_text(self, monkeypatch):
+        def ascii_only(text):
+            return text.encode("ascii")
+
+        monkeypatch.setattr(os, "fsencode", ascii_only)
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"username": "caf\\u00e9"}'})
+        assert env["OPENCODE_CONFIG_CONTENT"].isascii()
+        assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["username"] == "caf\u00e9"
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            '{"provider": {"litellm": {"name": "secret-value"}}}',
+            '{"providers": {"litellm": {"name": "secret-value"}}}',
+            '{"model": "secret-value",}',
+            '["secret-value"]',
+            '{"provider": "secret-value"}',
+            '{"providers": ["secret-value"]}',
+        ],
+    )
+    def test_config_content_that_cannot_take_the_provider_is_left_alone(self, content):
+        captured, result = self._sync(self._listing(), base_env={"OPENCODE_CONFIG_CONTENT": content})
+        assert isinstance(result, ModelSyncSkipped)
         assert "OPENCODE_CONFIG_CONTENT" in result.reason
-        assert calls == []
+        assert "secret-value" not in result.reason
+        assert captured == {}
 
     def test_unreachable_proxy_is_reported_not_raised(self):
         def boom(*a, **k):
@@ -754,6 +972,529 @@ class TestOpencodeModelSync:
     def test_default_http_client_is_requests_get(self):
         assert _default_of(agent_model_sync_env, "get") is requests.get
         assert _default_of(opencode_model_sync_env, "get") is requests.get
+
+
+def _copilot_at(version):
+    def run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, stdout=f"GitHub Copilot CLI {version}.\n", stderr="")
+
+    return run
+
+
+_COPILOT_CURRENT = _copilot_at("1.0.129")
+
+
+class TestCopilotModelSync:
+    _CHAT_LISTING = {
+        "object": "list",
+        "data": [
+            {"id": "embed", "object": "model", "mode": "embedding"},
+            {"id": "first-chat", "object": "model", "mode": "chat", "max_input_tokens": 1000, "max_output_tokens": 100},
+            {"id": "second-chat", "object": "model"},
+        ],
+    }
+
+    @staticmethod
+    def _listing(*models):
+        return {"object": "list", "data": list(models)}
+
+    @staticmethod
+    def _sync(home, listing, env=None, args=(), os_name="posix", cwd=None):
+        return copilot_model_sync_env(
+            {"COPILOT_HOME": str(home), **(env or {})},
+            "http://localhost:4000/",
+            "<API_KEY>",
+            args,
+            get=lambda *a, **k: _FakeResponse(200, listing),
+            cwd=lambda: cwd or home,
+            os_name=os_name,
+            run=_COPILOT_CURRENT,
+        )
+
+    @staticmethod
+    def _providers_file(home):
+        (path,) = home.glob("litellm-providers-*.json")
+        return json.loads(path.read_text())
+
+    def test_the_picker_file_lists_the_chat_models_and_the_launch_starts_on_the_first(self, tmp_path):
+        captured = {}
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000/",
+            "<API_KEY>",
+            get=_routed_get(captured, self._CHAT_LISTING, ()),
+            os_name="posix",
+            run=_COPILOT_CURRENT,
+        )
+
+        (path,) = tmp_path.glob("litellm-providers-*.json")
+        assert result == ModelSyncLaunch(
+            {"COPILOT_PROVIDERS_CONFIG": str(path), "COPILOT_MODEL": "litellm/first-chat"}, ()
+        )
+        assert self._providers_file(tmp_path) == {
+            "providers": [
+                {
+                    "name": "litellm",
+                    "type": "openai",
+                    "baseUrl": "http://localhost:4000/v1",
+                    "apiKeyCommand": "printenv COPILOT_PROVIDER_API_KEY",
+                }
+            ],
+            "models": [
+                {
+                    "id": "first-chat",
+                    "provider": "litellm",
+                    "maxPromptTokens": 1000,
+                    "capabilities": {"limits": {"max_output_tokens": 100}},
+                },
+                {"id": "second-chat", "provider": "litellm"},
+            ],
+        }
+        assert captured["urls"] == ["http://localhost:4000/v1/models"]
+        assert captured["headers"] == {"Authorization": "Bearer <API_KEY>"}
+
+    @pytest.mark.parametrize(
+        ("version_output", "exit_code"),
+        (
+            pytest.param("GitHub Copilot CLI 1.0.100.\n", 0, id="1.0.100"),
+            pytest.param("GitHub Copilot CLI 1.0.112.\n", 0, id="1.0.112"),
+            pytest.param("no version here\n", 0, id="unreadable"),
+            pytest.param("GitHub Copilot CLI 1.0.129.\n", 1, id="version_command_failed"),
+        ),
+    )
+    def test_a_copilot_cli_that_sends_no_key_for_a_picker_file_stays_on_the_environment_provider(
+        self, tmp_path, version_output, exit_code
+    ):
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000",
+            "<API_KEY>",
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            os_name="posix",
+            run=lambda command, **kwargs: subprocess.CompletedProcess(command, exit_code, stdout=version_output),
+        )
+
+        assert result == {"COPILOT_MODEL": "first-chat"}
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_copilot_binary_that_cannot_run_stays_on_the_environment_provider(self, tmp_path):
+        def missing(command, **kwargs):
+            raise OSError("no such file")
+
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000",
+            "<API_KEY>",
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            os_name="posix",
+            run=missing,
+        )
+
+        assert result == {"COPILOT_MODEL": "first-chat"}
+
+    def test_the_first_copilot_cli_that_runs_the_key_command_gets_the_picker_file(self, tmp_path):
+        commands = []
+
+        def run(command, **kwargs):
+            commands.append(tuple(command))
+            return subprocess.CompletedProcess(command, 0, stdout="GitHub Copilot CLI 1.0.113.\n")
+
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000",
+            "<API_KEY>",
+            ("--no-auto-update", "-p", "hi"),
+            binary="/usr/local/bin/copilot",
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            os_name="posix",
+            run=run,
+        )
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert commands == [("/usr/local/bin/copilot", "--no-auto-update", "--version")]
+
+    def test_the_picker_file_carries_no_output_cap_for_copilot_to_send_as_max_tokens(self, tmp_path):
+        listing = self._listing(
+            {"id": "mistral-large-4", "mode": "chat", "max_input_tokens": 1048576, "max_output_tokens": 1048576}
+        )
+        self._sync(tmp_path, listing)
+
+        (model,) = self._providers_file(tmp_path)["models"]
+        assert "maxOutputTokens" not in model
+
+    def test_the_picker_file_tells_copilot_the_output_cap_so_it_summarizes_in_time(self, tmp_path):
+        listing = self._listing(
+            {"id": "capped", "mode": "chat", "max_input_tokens": 200000, "max_output_tokens": 64000},
+            {"id": "uncapped", "mode": "chat", "max_input_tokens": 200000},
+        )
+        self._sync(tmp_path, listing)
+
+        assert self._providers_file(tmp_path)["models"] == [
+            {
+                "id": "capped",
+                "provider": "litellm",
+                "maxPromptTokens": 200000,
+                "capabilities": {"limits": {"max_output_tokens": 64000}},
+            },
+            {"id": "uncapped", "provider": "litellm", "maxPromptTokens": 200000},
+        ]
+
+    def test_the_picker_file_lists_fifty_models_plus_the_one_the_launch_names(self, tmp_path):
+        listing = self._listing(
+            *({"id": f"model-{n}", "mode": "chat", "max_input_tokens": 1000 + n} for n in range(230))
+        )
+        result = self._sync(tmp_path, listing, args=("--model", "model-200"))
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert self._providers_file(tmp_path)["models"] == [
+            {"id": f"model-{n}", "provider": "litellm", "maxPromptTokens": 1000 + n} for n in (*range(50), 200)
+        ]
+        assert result.args == ("--model", "litellm/model-200")
+        assert result.notes == (
+            "/model lists the first 50 of the proxy's 230 chat models; start on any other with --model <name>",
+        )
+
+    @classmethod
+    def _added_past_the_picker(cls, home, cwd=None):
+        cls._sync(home, cls._listing(*({"id": f"team/model-{n}", "mode": "chat"} for n in range(80))), cwd=cwd)
+        return [m["id"] for m in cls._providers_file(home)["models"]][50:]
+
+    @staticmethod
+    def _write(path, *lines):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n")
+
+    def test_the_picker_file_lists_the_model_each_saved_session_resumes_on(self, tmp_path):
+        started = '{"type":"session.start","data":{"sessionId":"s","selectedModel":"litellm/team/model-60"}}'
+        switched = '{"type":"session.model_change","data":{"previousModel":"x","newModel":"litellm/team/model-70"}}'
+        self._write(tmp_path / "session-state" / "kept" / "events.jsonl", started)
+        self._write(tmp_path / "session-state" / "switched" / "events.jsonl", started.replace("60", "65"), switched)
+        self._write(
+            tmp_path / "session-state" / "elsewhere" / "events.jsonl",
+            started.replace("litellm/team/model-60", "gpt-5"),
+            '{"type":"assistant.message","data":{"content":"{\\"newModel\\":\\"litellm/team/model-75\\"}"}}',
+        )
+        self._write(tmp_path / "session-state" / "removed" / "events.jsonl", started.replace("model-60", "gone"))
+
+        assert self._added_past_the_picker(tmp_path) == ["team/model-60", "team/model-70"]
+
+    @pytest.mark.parametrize(
+        "file",
+        (
+            "home/agents/pinned.agent.md",
+            "home/settings.json",
+            "repo/.github/agents/pinned.agent.md",
+            "repo/.claude/agents/pinned.md",
+            "repo/sub/.github/agents/pinned.md",
+        ),
+    )
+    @pytest.mark.parametrize(
+        "pin",
+        ("model: litellm/team/model-60", "model: [gpt-5, litellm/team/model-60]", '"model": "litellm/team/model-60"'),
+    )
+    def test_the_picker_file_lists_the_model_an_agent_or_setting_pins(self, tmp_path, file, pin):
+        home, cwd = tmp_path / "home", tmp_path / "repo" / "sub"
+        (tmp_path / "repo" / ".git").mkdir(parents=True)
+        cwd.mkdir()
+        self._write(tmp_path / file, "---", "name: pinned", pin, "---")
+
+        assert self._added_past_the_picker(home, cwd) == ["team/model-60"]
+
+    def test_an_agent_outside_the_repo_adds_no_model(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        self._write(tmp_path / ".github" / "agents" / "pinned.md", "model: litellm/team/model-60")
+
+        assert self._added_past_the_picker(tmp_path / "home", repo) == []
+
+    @pytest.mark.parametrize(
+        ("env", "args", "launched_args"),
+        (
+            pytest.param({}, ("--model", "auto", "-p", "hi"), ("-p", "hi"), id="flag_then_value"),
+            pytest.param({}, ("--model=auto", "-p", "hi"), ("-p", "hi"), id="flag_equals_value"),
+            pytest.param({"COPILOT_MODEL": "auto"}, ("-p", "hi"), ("-p", "hi"), id="exported"),
+        ),
+    )
+    def test_auto_starts_on_the_first_listed_model_when_the_proxy_has_no_model_of_that_name(
+        self, tmp_path, env, args, launched_args
+    ):
+        result = self._sync(tmp_path, self._CHAT_LISTING, env=env, args=args)
+
+        (path,) = tmp_path.glob("litellm-providers-*.json")
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.env == {"COPILOT_PROVIDERS_CONFIG": str(path), "COPILOT_MODEL": "litellm/first-chat"}
+        assert result.args == launched_args
+        (note,) = result.notes
+        assert "--model litellm/auto" in note
+        assert [m["id"] for m in self._providers_file(tmp_path)["models"]] == ["first-chat", "second-chat"]
+
+    def test_a_proxy_model_named_auto_is_still_launched_by_name(self, tmp_path):
+        result = self._sync(tmp_path, self._listing({"id": "auto", "mode": "chat"}), args=("--model", "auto"))
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.args == ("--model", "litellm/auto")
+        assert result.notes == ()
+
+    def test_a_model_named_auto_the_proxy_does_not_list_launches_under_its_copilot_name(self, tmp_path):
+        result = self._sync(tmp_path, self._CHAT_LISTING, args=("--model", "litellm/auto"))
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.args == ("--model", "litellm/auto")
+        assert result.notes == ()
+        assert "auto" in [m["id"] for m in self._providers_file(tmp_path)["models"]]
+
+    @pytest.mark.parametrize(
+        ("models", "expected"),
+        ((("first-chat", "other"), {"COPILOT_MODEL": "first-chat"}), (("first-chat", "auto"), {})),
+    )
+    def test_an_exported_auto_starts_on_the_first_listed_model_on_the_environment_provider(
+        self, tmp_path, models, expected
+    ):
+        listing = self._listing(*({"id": m, "mode": "chat"} for m in models))
+
+        assert self._sync(tmp_path, listing, env={"COPILOT_MODEL": "auto"}, os_name="nt") == expected
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+    def test_a_copilot_home_this_creates_is_private_to_the_user(self, tmp_path):
+        home = tmp_path / "new" / ".copilot"
+        self._sync(home, self._CHAT_LISTING)
+
+        assert [stat.S_IMODE(p.stat().st_mode) for p in (home.parent, home)] == [0o700, 0o700]
+
+    def test_picker_files_older_than_a_week_are_removed_and_newer_ones_kept(self, tmp_path):
+        now = 1_800_000_000.0
+        old, recent, unrelated, users_own = (
+            tmp_path / "litellm-providers-0123456789abcdef.json",
+            tmp_path / "litellm-providers-fedcba9876543210.json",
+            tmp_path / "config.json",
+            tmp_path / "litellm-providers-mine.json",
+        )
+        for path, age_days in ((old, 8), (recent, 6), (unrelated, 30), (users_own, 30)):
+            path.write_text("{}")
+            os.utime(path, (now - age_days * 86400, now - age_days * 86400))
+
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000",
+            "<API_KEY>",
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            os_name="posix",
+            run=_COPILOT_CURRENT,
+            now=lambda: now,
+        )
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+            (Path(result.env["COPILOT_PROVIDERS_CONFIG"]).name, recent.name, unrelated.name, users_own.name)
+        )
+
+    def test_the_key_stays_out_of_the_picker_file(self, tmp_path):
+        key = "-".join(("only", "this", "launch", "knows", "me"))
+        result = copilot_model_sync_env(
+            {"COPILOT_HOME": str(tmp_path)},
+            "http://localhost:4000",
+            key,
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            os_name="posix",
+            run=_COPILOT_CURRENT,
+        )
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert key not in Path(result.env["COPILOT_PROVIDERS_CONFIG"]).read_text()
+
+    def test_a_launch_against_another_proxy_leaves_the_first_sessions_file_alone(self, tmp_path):
+        first, second = (
+            copilot_model_sync_env(
+                {"COPILOT_HOME": str(tmp_path)},
+                base_url,
+                "<API_KEY>",
+                get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+                os_name="posix",
+                run=_COPILOT_CURRENT,
+            )
+            for base_url in ("http://proxy-one:4000", "http://proxy-two:4000")
+        )
+
+        assert isinstance(first, ModelSyncLaunch) and isinstance(second, ModelSyncLaunch)
+        read_by_session = [
+            json.loads(Path(launch.env["COPILOT_PROVIDERS_CONFIG"]).read_text())["providers"][0]["baseUrl"]
+            for launch in (first, second)
+        ]
+        assert read_by_session == ["http://proxy-one:4000/v1", "http://proxy-two:4000/v1"]
+
+    def test_the_picker_file_defaults_to_the_copilot_folder_in_the_home_directory(self, tmp_path):
+        result = copilot_model_sync_env(
+            {},
+            "http://localhost:4000",
+            "<API_KEY>",
+            get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+            home=lambda: tmp_path,
+            os_name="posix",
+            run=_COPILOT_CURRENT,
+        )
+
+        assert isinstance(result, ModelSyncLaunch)
+        path = Path(result.env["COPILOT_PROVIDERS_CONFIG"])
+        assert path.parent == tmp_path / ".copilot"
+        assert path.is_file()
+
+    def test_the_unrestricted_access_label_is_never_the_starting_model(self, tmp_path):
+        listing = self._listing(
+            {"id": "all-proxy-models", "object": "model"},
+            {"id": "first-chat", "object": "model", "mode": "chat"},
+        )
+        result = self._sync(tmp_path, listing)
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.env["COPILOT_MODEL"] == "litellm/first-chat"
+        assert [m["id"] for m in self._providers_file(tmp_path)["models"]] == ["first-chat"]
+
+    def test_a_listing_of_only_the_unrestricted_access_label_is_reported(self, tmp_path):
+        result = self._sync(tmp_path, self._listing({"id": "all-proxy-models", "object": "model"}))
+
+        assert isinstance(result, ModelSyncSkipped)
+        assert "lists no chat model" in result.reason
+
+    @pytest.mark.parametrize(
+        ("exported", "starting_model"),
+        [
+            ("second-chat", "litellm/second-chat"),
+            ("litellm/second-chat", "litellm/second-chat"),
+            ("behind-a-wildcard", "litellm/behind-a-wildcard"),
+        ],
+        ids=["proxy_name", "picker_name", "unlisted"],
+    )
+    def test_an_exported_model_starts_the_session_under_its_picker_name(self, tmp_path, exported, starting_model):
+        result = self._sync(tmp_path, self._CHAT_LISTING, env={"COPILOT_MODEL": exported})
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.env["COPILOT_MODEL"] == starting_model
+
+    @pytest.mark.parametrize(
+        ("args", "rewritten"),
+        [
+            (("--model", "second-chat", "-p", "hi"), ("--model", "litellm/second-chat", "-p", "hi")),
+            (("--model=second-chat",), ("--model=litellm/second-chat",)),
+            (("--model", "litellm/second-chat"), ("--model", "litellm/second-chat")),
+            (("-p", "second-chat", "--resume"), ("-p", "second-chat", "--resume")),
+        ],
+        ids=["flag_then_value", "flag_equals_value", "already_a_picker_name", "not_a_model_flag"],
+    )
+    def test_only_the_model_flag_is_rewritten_to_the_picker_name(self, tmp_path, args, rewritten):
+        result = self._sync(tmp_path, self._CHAT_LISTING, args=args)
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.args == rewritten
+
+    def test_a_proxy_model_whose_own_name_starts_with_the_provider_name_still_gets_the_prefix(self, tmp_path):
+        listing = self._listing({"id": "litellm/tuned", "object": "model", "mode": "chat"})
+        result = self._sync(tmp_path, listing, args=("--model", "litellm/tuned"))
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.args == ("--model", "litellm/litellm/tuned")
+
+    @pytest.mark.parametrize(
+        ("env", "args"),
+        [
+            ({"COPILOT_MODEL": "behind-a-wildcard"}, ()),
+            ({}, ("--model", "behind-a-wildcard")),
+            ({}, ("--model=litellm/behind-a-wildcard",)),
+        ],
+        ids=["exported", "flag", "flag_with_picker_name"],
+    )
+    def test_a_named_model_the_listing_lacks_is_added_to_the_picker_file_once(self, tmp_path, env, args):
+        result = self._sync(tmp_path, self._CHAT_LISTING, env=env, args=(*args, *args))
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert [m["id"] for m in self._providers_file(tmp_path)["models"]] == [
+            "first-chat",
+            "second-chat",
+            "behind-a-wildcard",
+        ]
+
+    @pytest.mark.parametrize(
+        ("env", "os_name"),
+        [({"COPILOT_PROVIDER_TYPE": "anthropic"}, "posix"), ({}, "nt")],
+        ids=["exported_provider_setting", "windows"],
+    )
+    def test_a_launch_that_stays_on_the_environment_provider_gets_only_a_starting_model(self, tmp_path, env, os_name):
+        result = self._sync(tmp_path, self._CHAT_LISTING, env=env, args=("--model", "second-chat"), os_name=os_name)
+
+        assert result == {"COPILOT_MODEL": "first-chat"}
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_key_command_the_launch_discards_does_not_cost_the_picker(self, tmp_path):
+        result = self._sync(tmp_path, self._CHAT_LISTING, env={"COPILOT_PROVIDER_API_KEY_COMMAND": "print-my-key"})
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.env["COPILOT_MODEL"] == "litellm/first-chat"
+
+    def test_an_exported_model_on_the_environment_provider_is_kept_without_asking_the_proxy(self):
+        def boom(*a, **k):
+            raise AssertionError("an exported COPILOT_MODEL needs no listing on the environment provider")
+
+        env = {"COPILOT_MODEL": "mine", "COPILOT_PROVIDER_WIRE_API": "responses"}
+        assert (
+            copilot_model_sync_env(
+                env, "http://localhost:4000", "<API_KEY>", get=boom, os_name="posix", run=_COPILOT_CURRENT
+            )
+            == {}
+        )
+
+    @pytest.mark.parametrize(
+        ("env", "starting_model"),
+        [({}, "first-chat"), ({"COPILOT_MODEL": "second-chat"}, "second-chat")],
+        ids=["first_listed", "exported"],
+    )
+    def test_a_picker_file_that_cannot_be_written_still_starts_on_the_proxys_own_model_name(
+        self, tmp_path, env, starting_model
+    ):
+        blocker = tmp_path / "not-a-folder"
+        blocker.write_text("")
+        result = self._sync(blocker, self._CHAT_LISTING, env=env)
+
+        assert isinstance(result, ModelSyncSkipped)
+        assert "could not write" in result.reason
+        assert result.env == {"COPILOT_MODEL": starting_model}
+
+    def test_a_key_with_no_chat_model_is_reported(self, tmp_path):
+        result = self._sync(tmp_path, self._listing({"id": "embed", "object": "model", "mode": "embedding"}))
+
+        assert isinstance(result, ModelSyncSkipped)
+        assert "http://localhost:4000/v1/models lists no chat model" in result.reason
+
+    def test_unreachable_proxy_is_reported_not_raised(self):
+        def boom(*a, **k):
+            raise requests.ConnectionError("refused")
+
+        result = copilot_model_sync_env(
+            {}, "http://localhost:4000", "<API_KEY>", get=boom, os_name="posix", run=_COPILOT_CURRENT
+        )
+        assert isinstance(result, ModelSyncSkipped)
+        assert "refused" in result.reason
+
+    def test_full_path_copilot_syncs_with_the_users_arguments(self, tmp_path):
+        result = agent_model_sync_env(
+            "/opt/bin/copilot",
+            {"COPILOT_HOME": str(tmp_path), "COPILOT_PROVIDER_TYPE": "openai"},
+            "http://localhost:4000",
+            "<API_KEY>",
+            False,
+            ("--model", "m"),
+            get=lambda *a, **k: _FakeResponse(200, self._listing({"id": "m", "object": "model"})),
+        )
+        assert result == {"COPILOT_MODEL": "m"}
+
+    def test_skip_verify_keeps_the_launch_offline(self):
+        def boom(*a, **k):
+            raise AssertionError("--skip-verify must not touch the proxy")
+
+        result = agent_model_sync_env("copilot", {}, "http://localhost:4000", "<API_KEY>", True, get=boom)
+        assert isinstance(result, ModelSyncSkipped)
+        assert "--skip-verify" in result.reason
+
+    def test_default_http_client_is_requests_get(self):
+        assert _default_of(copilot_model_sync_env, "get") is requests.get
 
 
 class TestCodexModelSync:
@@ -1081,9 +1822,7 @@ class TestCodexModelSync:
                 self._deployment(**deployment, service_tiers=["flex"], display_name="Configured"),
                 self._deployment("plain"),
             ),
-            served=self._served(
-                (listed, "Served", served_tiers), ("plain", "Served Plain", [_generic_tier("flex")])
-            ),
+            served=self._served((listed, "Served", served_tiers), ("plain", "Served Plain", [_generic_tier("flex")])),
         )
 
         entries = self._entries(tmp_path)
@@ -1113,6 +1852,114 @@ class TestCodexModelSync:
 
         entry = self._entries(tmp_path)["gpt-5.5"]
         assert (entry["display_name"], entry["service_tiers"]) == expected
+
+    @staticmethod
+    def _served_in_order(*slugs: str) -> _FakeResponse:
+        return _FakeResponse(
+            200,
+            {
+                "models": [
+                    {"slug": slug, "display_name": slug, "priority": priority, "visibility": "list"}
+                    for priority, slug in enumerate(slugs)
+                ]
+            },
+        )
+
+    def _written_order(self, codex_home: Path) -> tuple[tuple[str, int], ...]:
+        written: Final = json.loads((codex_home / "litellm-models.json").read_text())["models"]
+        return tuple((model["slug"], model["priority"]) for model in written)
+
+    def test_a_configured_codex_priority_takes_the_order_the_proxy_serves_this_key(self, tmp_path: Path) -> None:
+        names: Final = ("first", "second", "prioritized-last")
+        self._sync(
+            self._listing(*(self._row(name) for name in names)),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("first"),
+                self._deployment("second"),
+                self._deployment("prioritized-last", codex_priority=0),
+            ),
+            served=self._served_in_order("prioritized-last", "first", "second"),
+        )
+
+        assert self._written_order(tmp_path) == (("prioritized-last", 0), ("first", 1), ("second", 2))
+
+    def test_a_key_alias_keeps_the_place_the_proxy_gives_it_once_a_priority_is_set(self, tmp_path: Path) -> None:
+        self._sync(
+            self._listing(*(self._row(name) for name in ("gpt-6.1-sol", "review-bot", "in-house-coder", "my-fast"))),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("gpt-6.1-sol"),
+                self._deployment("review-bot", codex_priority=1),
+                self._deployment("in-house-coder", codex_priority=0),
+            ),
+            served=self._served_in_order("in-house-coder", "my-fast", "review-bot", "gpt-6.1-sol"),
+        )
+
+        assert self._written_order(tmp_path) == (
+            ("in-house-coder", 0),
+            ("my-fast", 1),
+            ("review-bot", 2),
+            ("gpt-6.1-sol", 3),
+        )
+
+    def test_an_alias_whose_prioritized_target_the_key_cannot_see_keeps_the_place_the_proxy_gives_it(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("team-fast")),
+            tmp_path,
+            model_info=self._deployments(self._deployment("plain")),
+            served=self._served_in_order("team-fast", "plain"),
+        )
+
+        assert self._written_order(tmp_path) == (("team-fast", 0), ("plain", 1))
+
+    def test_a_priority_only_a_paused_deployment_sets_keeps_listing_order_for_models_the_proxy_left_out(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("cut"), self._row("paused-pri")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"),
+                self._deployment("cut"),
+                self._deployment("paused-pri", codex_priority=0, blocked=True),
+            ),
+            served=self._served_in_order("plain", "paused-pri"),
+        )
+
+        assert self._written_order(tmp_path) == (("plain", 0), ("cut", 1), ("paused-pri", 2))
+
+    def test_a_served_name_the_listing_lacks_does_not_reorder_the_catalog_when_no_priority_is_set(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("cut"), self._row("named")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"), self._deployment("cut"), self._deployment("named", display_name="Named")
+            ),
+            served=self._served_in_order("all-proxy-models", "plain", "named"),
+        )
+
+        assert self._written_order(tmp_path) == (("plain", 0), ("cut", 1), ("named", 2))
+
+    def test_a_teams_copy_with_a_priority_orders_the_catalog_the_proxy_serves_that_team(self, tmp_path: Path) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("coder")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"),
+                self._deployment("coder"),
+                self._deployment(
+                    "model_name_team-1_d1", team_id="team-1", team_public_model_name="coder", codex_priority=-10
+                ),
+            ),
+            served=self._served_in_order("coder", "plain"),
+        )
+
+        assert self._written_order(tmp_path) == (("coder", 0), ("plain", 1))
 
     @pytest.mark.parametrize(
         "configured",
@@ -1246,7 +2093,7 @@ class TestCodexModelSync:
                 _FakeResponse(500),
                 None,
                 [
-                    "litellm: Codex keeps its own display names and service tiers: "
+                    "litellm: Codex keeps its own display names, service tiers and model order: "
                     "http://localhost:4000/v1/models?client_version=0.165.0 served no Codex catalog"
                 ],
             ),
@@ -1254,7 +2101,10 @@ class TestCodexModelSync:
                 {"display_name": "Configured"},
                 None,
                 _FakeRun(version=None),
-                ["litellm: Codex keeps its own display names and service tiers: `codex --version` printed no version"],
+                [
+                    "litellm: Codex keeps its own display names, service tiers and model order: "
+                    "`codex --version` printed no version"
+                ],
             ),
         ],
         ids=["nothing_configured", "served_catalog_fails", "codex_version_unreadable"],
@@ -1355,7 +2205,16 @@ class TestCodexModelSync:
             (OSError("codex vanished"), ["low", "high"]),
             (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), ["low", "high"]),
         ],
-        ids=["current", "first-custom", "pre-custom", "pre-release", "no-number", "failed", "unrunnable", "undecodable"],
+        ids=[
+            "current",
+            "first-custom",
+            "pre-custom",
+            "pre-release",
+            "no-number",
+            "failed",
+            "unrunnable",
+            "undecodable",
+        ],
     )
     def test_unknown_model_offers_the_group_efforts_the_installed_codex_parses(self, tmp_path, version, levels):
         _, result = self._sync(
@@ -1645,6 +2504,26 @@ class TestRunAgent:
         assert calls["env"]["OPENAI_API_KEY"] == "sk-key"
         assert "model_catalog_json" not in json.dumps(calls["env"])
 
+    def test_a_model_list_too_large_to_pass_on_launches_with_the_config_it_started_with(self):
+        launches = []
+
+        def launcher(path, args, env):
+            launches.append(env.get("OPENCODE_CONFIG_CONTENT"))
+            if len(launches) == 1:
+                raise OSError(errno.E2BIG, "Argument list too long")
+
+        run_agent(
+            "http://localhost:4000",
+            "sk-key",
+            ["opencode"],
+            base_env={"OPENCODE_CONFIG_CONTENT": '{"skills":{}}'},
+            sync_models=lambda *a: {"OPENCODE_CONFIG_CONTENT": '{"skills":{},"provider":{}}'},
+            which=lambda name: "/usr/local/bin/opencode",
+            verify=lambda *a: None,
+            launcher=launcher,
+        )
+        assert launches == ['{"skills":{},"provider":{}}', '{"skills":{}}']
+
     def test_synced_model_config_reaches_the_agent_alongside_profile_env(self):
         calls = {}
         run_agent(
@@ -1662,19 +2541,55 @@ class TestRunAgent:
         assert calls["env"]["OPENAI_API_KEY"] == "sk-key"
         assert calls["env"]["HOME"] == "/home/me"
 
+    def test_copilot_launches_on_the_synced_picker_file_with_the_model_flag_renamed(self, tmp_path):
+        calls = {}
+        listing = {"object": "list", "data": [{"id": "proxy-model", "object": "model", "mode": "chat"}]}
+        run_agent(
+            "http://localhost:4000",
+            "<API_KEY>",
+            ["copilot", "--model", "proxy-model", "-p", "hi"],
+            base_env={"COPILOT_HOME": str(tmp_path), "COPILOT_PROVIDERS_CONFIG": "/home/me/providers.json"},
+            sync_models=lambda binary, env, base_url, api_key, skip_verify, args: agent_model_sync_env(
+                binary,
+                env,
+                base_url,
+                api_key,
+                skip_verify,
+                args,
+                get=lambda *a, **k: _FakeResponse(200, listing),
+                run=_COPILOT_CURRENT,
+            ),
+            which=lambda name: "/usr/local/bin/copilot",
+            verify=lambda *a: None,
+            launcher=lambda p, a, e: calls.update(binary=p, args=tuple(a), env=dict(e)),
+        )
+        assert calls == {
+            "binary": "/usr/local/bin/copilot",
+            "args": ("copilot", "--model", "litellm/proxy-model", "-p", "hi"),
+            "env": {
+                "COPILOT_HOME": str(tmp_path),
+                "COPILOT_PROVIDER_TYPE": "openai",
+                "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
+                "COPILOT_PROVIDER_API_KEY": "<API_KEY>",
+                "COPILOT_PROVIDER_BEARER_TOKEN": "<API_KEY>",
+                "COPILOT_PROVIDERS_CONFIG": str(next(tmp_path.glob("litellm-providers-*.json"))),
+                "COPILOT_MODEL": "litellm/proxy-model",
+            },
+        }
+
     def test_sync_gets_the_launch_inputs_and_runs_after_verify(self):
         order = []
         calls = {}
 
-        def fake_sync(command, base_env, base_url, api_key, skip_verify):
+        def fake_sync(command, base_env, base_url, api_key, skip_verify, args):
             order.append("sync")
-            calls["args"] = (command, dict(base_env), base_url, api_key, skip_verify)
+            calls["args"] = (command, dict(base_env), base_url, api_key, skip_verify, args)
             return {"OPENCODE_CONFIG_CONTENT": '{"provider":{"litellm":{}}}'}
 
         run_agent(
             "http://localhost:4000",
             "sk-key",
-            ["opencode"],
+            ["opencode", "run", "hi"],
             base_env={"HOME": "/home/me"},
             sync_models=fake_sync,
             which=lambda name: "/usr/local/bin/opencode",
@@ -1688,6 +2603,7 @@ class TestRunAgent:
             "http://localhost:4000",
             "sk-key",
             False,
+            ("run", "hi"),
         )
 
     def test_unreachable_proxy_is_not_asked_for_models(self):
@@ -1713,7 +2629,7 @@ class TestRunAgent:
         warnings = []
         calls = {}
 
-        def fake_sync(command, base_env, base_url, api_key, skip_verify):
+        def fake_sync(command, base_env, base_url, api_key, skip_verify, args):
             calls["skip_verify"] = skip_verify
             return ModelSyncSkipped("offline")
 
@@ -1749,6 +2665,22 @@ class TestRunAgent:
         assert calls["env"]["OPENAI_BASE_URL"] == "http://localhost:4000/v1"
         assert "OPENCODE_CONFIG_CONTENT" not in calls["env"]
         assert "proxy said no" in calls["warned"]
+
+    def test_a_skipped_sync_still_hands_over_the_starting_model_it_found(self):
+        calls = {}
+        run_agent(
+            "http://localhost:4000",
+            "<API_KEY>",
+            ["copilot"],
+            base_env={},
+            sync_models=lambda *a: ModelSyncSkipped("could not write", {"COPILOT_MODEL": "first-chat"}),
+            warn=lambda message: calls.setdefault("warned", message),
+            which=lambda name: "/usr/local/bin/copilot",
+            verify=lambda *a: None,
+            launcher=lambda p, a, e: calls.update(env=dict(e)),
+        )
+        assert calls["env"]["COPILOT_MODEL"] == "first-chat"
+        assert "could not write" in calls["warned"]
 
     def test_non_opencode_agent_is_not_warned_about_model_sync(self):
         warnings = []
@@ -2013,7 +2945,12 @@ class TestRunAgent:
     @pytest.mark.parametrize(
         ("args", "user", "key_from_stored_login", "expected_overlay"),
         [
-            ((), {"apiKeyHelper": LITE_HELPER}, False, {"apiKeyHelper": "", "env": {"ANTHROPIC_AUTH_TOKEN": "sk-key", "ANTHROPIC_BASE_URL": PROXY}}),
+            (
+                (),
+                {"apiKeyHelper": LITE_HELPER},
+                False,
+                {"apiKeyHelper": "", "env": {"ANTHROPIC_AUTH_TOKEN": "sk-key", "ANTHROPIC_BASE_URL": PROXY}},
+            ),
             ((), {"apiKeyHelper": LITE_HELPER.replace("/usr/local/bin/lite", "/opt/other-venv/bin/lite")}, True, None),
             (
                 (),
@@ -2030,19 +2967,29 @@ class TestRunAgent:
                 ("--settings", '{"model":"opus"}'),
                 {"apiKeyHelper": LITE_HELPER},
                 False,
-                {"apiKeyHelper": "", "model": "opus", "env": {"ANTHROPIC_AUTH_TOKEN": "sk-key", "ANTHROPIC_BASE_URL": PROXY}},
+                {
+                    "apiKeyHelper": "",
+                    "model": "opus",
+                    "env": {"ANTHROPIC_AUTH_TOKEN": "sk-key", "ANTHROPIC_BASE_URL": PROXY},
+                },
             ),
             (
                 ("--settings", '{"apiKeyHelper":"","env":{"FOO":"1"}}'),
                 {"apiKeyHelper": LITE_HELPER},
                 True,
-                {"apiKeyHelper": "", "env": {"ANTHROPIC_AUTH_TOKEN": "sk-key", "ANTHROPIC_BASE_URL": PROXY, "FOO": "1"}},
+                {
+                    "apiKeyHelper": "",
+                    "env": {"ANTHROPIC_AUTH_TOKEN": "sk-key", "ANTHROPIC_BASE_URL": PROXY, "FOO": "1"},
+                },
             ),
             (
                 ("--settings", '{"apiKeyHelper":"/opt/mine/helper","env":{"ANTHROPIC_AUTH_TOKEN":"sk-mine"}}'),
                 {"apiKeyHelper": LITE_HELPER},
                 False,
-                {"apiKeyHelper": "/opt/mine/helper", "env": {"ANTHROPIC_AUTH_TOKEN": "sk-mine", "ANTHROPIC_BASE_URL": PROXY}},
+                {
+                    "apiKeyHelper": "/opt/mine/helper",
+                    "env": {"ANTHROPIC_AUTH_TOKEN": "sk-mine", "ANTHROPIC_BASE_URL": PROXY},
+                },
             ),
         ],
         ids=[
@@ -2159,7 +3106,7 @@ class TestRunAgent:
                 read_settings=lambda path: {"apiKeyHelper": LITE_HELPER},
                 write_overlay=_overlay_writer(tmp_path),
                 project_dir=tmp_path / "repo",
-                )
+            )
         assert launched == {}
 
     def test_a_malformed_settings_file_still_launches_claude_with_the_key(self, tmp_path):
@@ -2268,9 +3215,7 @@ class TestRunAgent:
         assert launched["env"]["ANTHROPIC_CUSTOM_HEADERS"] == "x-litellm-api-key: Bearer sk-key"
         assert "ANTHROPIC_AUTH_TOKEN" not in launched["env"]
 
-    def test_subscription_launch_blanks_the_credentials_and_helper_claude_code_would_load_from_settings(
-        self, tmp_path
-    ):
+    def test_subscription_launch_blanks_the_credentials_and_helper_claude_code_would_load_from_settings(self, tmp_path):
         launched = {}
         run_agent(
             "http://localhost:4000",
@@ -2920,7 +3865,7 @@ class TestAgentCommands:
         self.runner = CliRunner()
 
     def test_one_command_per_known_agent(self):
-        assert {c.name for c in agent_commands()} == {"claude", "codex", "opencode", "pi"}
+        assert {c.name for c in agent_commands()} == {"claude", "codex", "opencode", "copilot", "pi"}
 
     @pytest.mark.parametrize("agent", [c.name for c in agent_commands()])
     def test_lite_runs_every_known_agent_command(self, agent):
@@ -2931,7 +3876,7 @@ class TestAgentCommands:
 
     def test_pi_is_hidden_from_help_but_still_registered(self):
         hidden_by_name = {c.name: c.hidden for c in agent_commands()}
-        assert hidden_by_name == {"claude": False, "codex": False, "opencode": False, "pi": True}
+        assert hidden_by_name == {"claude": False, "codex": False, "opencode": False, "copilot": False, "pi": True}
 
     def test_claude_launches_with_stored_key_and_forwards_args(self):
         captured = {}
@@ -2969,9 +3914,7 @@ class TestAgentCommands:
             f"{AGENTS_MODULE}.run_agent",
             side_effect=lambda b, k, c, **kw: captured.update(api_key=k, stored=kw.get("key_from_stored_login")),
         ):
-            result = self.runner.invoke(
-                _agent_command("claude"), [], obj={"base_url": "http://localhost:4000", **obj}
-            )
+            result = self.runner.invoke(_agent_command("claude"), [], obj={"base_url": "http://localhost:4000", **obj})
 
         assert result.exit_code == 0, result.output
         assert captured == {"api_key": obj["api_key"], "stored": key_from_stored_login}
@@ -3135,7 +4078,7 @@ class TestAgentCommands:
 
         @click.command()
         @click.option("--pkce", is_flag=True, default=None)
-        def fake_login(pkce):
+        def fake_login(pkce, team=None):
             pass
 
         with (
@@ -3179,7 +4122,7 @@ class TestAgentCommands:
 
         @click.command()
         @click.option("--pkce", is_flag=True, default=None)
-        def fake_login(pkce):
+        def fake_login(pkce, team=None):
             logins.append(pkce)
 
         with (
@@ -3196,6 +4139,50 @@ class TestAgentCommands:
 
         assert result.exit_code == 0, result.output
         assert logins == [expected_pkce]
+
+    @pytest.mark.parametrize(
+        ("env", "saved_pkce", "flow", "team"),
+        [
+            ({"LITELLM_PROXY_LOGIN_PKCE": "true", "LITELLM_PROXY_TEAM": "Team A"}, "false", "pkce", "Team A"),
+            ({"LITELLM_PROXY_TEAM": "Team B"}, "false", "classic", "team-b"),
+            ({"LITELLM_PROXY_LOGIN_PKCE": "false"}, "true", "classic", "team-a"),
+            ({}, "true", "pkce", None),
+        ],
+        ids=[
+            "pkce-and-team-from-env",
+            "team-from-env",
+            "env-pkce-off-beats-saved-setting",
+            "no-env-keeps-saved-setting",
+        ],
+    )
+    def test_the_login_lite_claude_starts_honors_the_login_env_vars(
+        self, secret_vault_factory, login_edges, env, saved_pkce, flow, team
+    ):
+        save_config({"pkce": saved_pkce})
+        with patch(f"{AGENTS_MODULE}._is_interactive", return_value=True):
+            result = self.runner.invoke(
+                _agent_command("claude"),
+                [],
+                obj={"base_url": "http://localhost:4000", "api_key": None, "secret_vault": secret_vault_factory()},
+                env=env,
+                input="1\n",
+            )
+
+        assert login_edges.login_reached == [(flow, team)], result.output
+        prompted = "Select a team by entering the index number" in result.output
+        assert prompted is (flow == "classic" and "LITELLM_PROXY_TEAM" not in env)
+
+    def test_an_invalid_pkce_env_var_is_named_in_the_error_lite_claude_shows(self, secret_vault_factory):
+        result = self.runner.invoke(
+            _agent_command("claude"),
+            [],
+            obj={"base_url": "http://localhost:4000", "api_key": None, "secret_vault": secret_vault_factory()},
+            env={"LITELLM_PROXY_LOGIN_PKCE": "maybe"},
+        )
+
+        assert result.exit_code != 0
+        assert "LITELLM_PROXY_LOGIN_PKCE" in result.output
+        assert "'maybe' is not a valid boolean" in result.output
 
     def test_child_exit_code_reaches_the_shell(self):
         with patch(f"{AGENTS_MODULE}.run_agent", side_effect=SystemExit(42)):

@@ -54,6 +54,7 @@ To qualify for a bounty, reports must include clear reproduction steps, a reprod
 - **Misconfigurations:** attacks that require misconfiguration of the application (e.g. not setting a `master_key` on the proxy configuration).
 - **Insecure configurations:** attacks that require deliberate configuration changes to disable security functionality. (e.g. IDOR on response IDs requiring configuration of `disable_responses_id_security` to `true`)
 - **Social engineering:** attacks that rely on social engineering as their primary mechanism (e.g. convincing a user's agent to install a malicious package we did not publish).
+- **Connection exhaustion:** denial of service by opening or holding many connections (e.g. slowloris or request floods). Mitigate these in front of the proxy, at your load balancer, firewall, or ingress. Denial of service caused by how LiteLLM processes a request is still in scope.
 
 ## Security Measures
 

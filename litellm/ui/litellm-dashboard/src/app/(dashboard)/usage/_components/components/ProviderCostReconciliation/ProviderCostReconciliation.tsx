@@ -238,14 +238,10 @@ export default function ProviderCostReconciliation() {
   const query = toCaptureRateQuery({ ...filters, start, end });
   const openai = useSpendCaptureRate("openai", query);
   const bedrock = useSpendCaptureRate("bedrock", query);
-  const azure = useSpendCaptureRate("azure", query);
-  const vertexAI = useSpendCaptureRate("vertex_ai", query);
   const anthropic = useSpendCaptureRate("anthropic", query);
   const results: Record<CaptureRateProvider, typeof openai> = {
     openai,
     bedrock,
-    azure,
-    vertex_ai: vertexAI,
     anthropic,
   };
   const numberOrNull = (value: string) => (value === "" ? null : Number(value));

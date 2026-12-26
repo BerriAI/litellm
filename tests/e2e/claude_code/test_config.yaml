@@ -30,15 +30,15 @@ model_list:
     litellm_params:
       model: anthropic/claude-haiku-5-5
       api_key: os.environ/ANTHROPIC_API_KEY
-  - model_name: claude-sonnet-5-5
+  - model_name: claude-sonnet-5-6
     litellm_params:
-      model: anthropic/claude-sonnet-5-5
+      model: anthropic/claude-sonnet-5-6
       api_key: os.environ/ANTHROPIC_API_KEY
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
-  - model_name: claude-opus-5-5
+  - model_name: claude-opus-5-6
     litellm_params:
-      model: anthropic/claude-opus-5-5
+      model: anthropic/claude-opus-5-6
       api_key: os.environ/ANTHROPIC_API_KEY
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
@@ -54,6 +54,7 @@ model_list:
     litellm_params:
       model: bedrock/us.anthropic.claude-haiku-5-5
       aws_region_name: us-east-1
+  # Bedrock Sonnet and Opus stay on 5.5: litellm-stage answers 5.6 with 403 "not authorized to perform the required AWS Marketplace actions (aws-marketplace:ViewSubscriptions, aws-marketplace:Subscribe)"
   - model_name: claude-sonnet-5-5-bedrock-invoke
     litellm_params:
       model: bedrock/us.anthropic.claude-sonnet-5-5
@@ -101,17 +102,17 @@ model_list:
       vertex_project: os.environ/VERTEXAI_PROJECT
       vertex_location: global
       use_in_pass_through: true
-  - model_name: claude-sonnet-5-5-vertex
+  - model_name: claude-sonnet-5-6-vertex
     litellm_params:
-      model: vertex_ai/claude-sonnet-5-5
+      model: vertex_ai/claude-sonnet-5-6
       vertex_project: os.environ/VERTEXAI_PROJECT
       vertex_location: global
       use_in_pass_through: true
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
-  - model_name: claude-opus-5-5-vertex
+  - model_name: claude-opus-5-6-vertex
     litellm_params:
-      model: vertex_ai/claude-opus-5-5
+      model: vertex_ai/claude-opus-5-6
       vertex_project: os.environ/VERTEXAI_PROJECT
       vertex_location: global
       use_in_pass_through: true
@@ -129,16 +130,16 @@ model_list:
       model: azure_ai/claude-haiku-5-5
       api_base: os.environ/AZURE_AI_API_BASE
       api_key: os.environ/AZURE_AI_API_KEY
-  - model_name: claude-sonnet-5-5-azure
+  - model_name: claude-sonnet-5-6-azure
     litellm_params:
-      model: azure_ai/claude-sonnet-5-5
+      model: azure_ai/claude-sonnet-5-6
       api_base: os.environ/AZURE_AI_API_BASE
       api_key: os.environ/AZURE_AI_API_KEY
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
-  - model_name: claude-opus-5-5-azure
+  - model_name: claude-opus-5-6-azure
     litellm_params:
-      model: azure_ai/claude-opus-5-5
+      model: azure_ai/claude-opus-5-6
       api_base: os.environ/AZURE_AI_API_BASE
       api_key: os.environ/AZURE_AI_API_KEY
       extra_headers:
@@ -170,7 +171,7 @@ model_list:
       api_key: os.environ/OPENAI_API_KEY
 
   # ---- Azure OpenAI (GPT-6) ----
-  # TODO: move Terra off gpt-5.6-terra once Azure lists a GPT-6 Terra. Its catalog stops at gpt-6.1-sol, gpt-6-luna and gpt-6-astra
+  # TODO: move Terra off gpt-5.6-terra once Azure lists a GPT-6 Terra.
   - model_name: gpt-6-1-sol-azure-openai
     litellm_params:
       model: azure/gpt-6.1-sol
@@ -186,9 +187,9 @@ model_list:
       model: azure/gpt-6-luna
       api_base: os.environ/AZURE_API_BASE
       api_key: os.environ/AZURE_API_KEY
-  - model_name: gpt-6-astra-azure-openai
+  - model_name: gpt-6-3-astra-azure-openai
     litellm_params:
-      model: azure/gpt-6-astra
+      model: azure/gpt-6.3-astra
       api_base: os.environ/AZURE_API_BASE
       api_key: os.environ/AZURE_API_KEY
 
@@ -207,6 +208,7 @@ model_list:
     litellm_params:
       model: bedrock_mantle/openai.gpt-6-luna
       aws_region_name: us-east-1
+  # TODO: Test Astra 6.3 again once stage resolves "AccessDenied" for "aws-marketplace:Subscribe" (litellm-e2e-pr 3372).
   - model_name: gpt-6-2-astra-bedrock-mantle
     litellm_params:
       model: bedrock_mantle/openai.gpt-6.2-astra

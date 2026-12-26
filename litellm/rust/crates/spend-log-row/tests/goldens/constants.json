@@ -87,6 +87,21 @@
   "retrievalQuery",
   "retrieval_query"
  ],
+ "_REDACTED_RERANK_REQUEST_FIELDS": [
+  "query",
+  "queries",
+  "documents",
+  "texts",
+  "passages",
+  "inputs",
+  "records",
+  "sources",
+  "instruction",
+  "task"
+ ],
+ "_REDACTED_SEARCH_REQUEST_FIELDS": [
+  "query"
+ ],
  "_NESTED_REQUEST_FIELDS": [
   "extra_body",
   "additional_args",
@@ -152,6 +167,16 @@
   "aretrieve_batch",
   "create_batch",
   "retrieve_batch"
+ ],
+ "_RERANK_CALL_TYPES": [
+  "arerank",
+  "rerank"
+ ],
+ "_SEARCH_CALL_TYPES": [
+  "asearch",
+  "avector_store_search",
+  "search",
+  "vector_store_search"
  ],
  "BATCH_COST_REQUEST_ID_SUFFIX": [
   "_batch_cost"

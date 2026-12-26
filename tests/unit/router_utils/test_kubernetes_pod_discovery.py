@@ -1672,13 +1672,15 @@ class _DrainingResponsesBody(httpx.AsyncByteStream):
 
 
 class _PendingImageBody(httpx.AsyncByteStream):
-    def __init__(self, completed: bytes) -> None:
+    def __init__(self, partial: bytes, completed: bytes) -> None:
+        self.partial: Final = partial
         self.completed: Final = completed
         self.reading: Final = asyncio.Event()
         self.finish: Final = asyncio.Event()
         self.closed: Final = asyncio.Event()
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.partial
         self.reading.set()
         await self.finish.wait()
         yield self.completed
@@ -1701,7 +1703,11 @@ async def test_routed_image_stream_preserves_its_type_and_lease(
         b'data: {"type":"image_generation.completed","created_at":1,"size":"1024x1024",'
         b'"quality":"low","background":"opaque","output_format":"png","b64_json":"AQ=="}\n\n'
     )
-    body: Final = _PendingImageBody(completed)
+    partial: Final = (
+        b'data: {"type":"image_generation.partial_image","created_at":1,"size":"1024x1024","quality":"low",'
+        b'"background":"opaque","output_format":"png","b64_json":"AQ==","partial_image_index":0}\n\n'
+    )
+    body: Final = _PendingImageBody(partial, completed)
 
     async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
         return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
@@ -1734,6 +1740,7 @@ async def test_routed_image_stream_preserves_its_type_and_lease(
             if end == "close":
                 await stream.aclose()
             elif end == "cancel":
+                _ = await anext(stream)
                 pending: Final = asyncio.create_task(anext(stream))
                 await asyncio.wait_for(body.reading.wait(), 5)
                 pending.cancel()

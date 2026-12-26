@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Mapping
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,6 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import files, limits, service, uploads
+from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.files import MAX_FILES
 from litellm.proxy.artifacts.limits import Audience, StoredLimit
 from litellm.proxy.artifacts.service import (
@@ -43,6 +45,8 @@ class ArtifactListResponse(BaseModel):
     allow_public_links: bool
     allow_sharing_with_everyone: bool
     recommend_object_storage: bool = False
+    viewer_policy: ArtifactDomains | None = None
+    managed_viewer_fields: tuple[str, ...] = ()
 
 
 async def _enabled(*, library: bool = False) -> "tuple[PrismaClient, ArtifactSettings]":
@@ -116,7 +120,10 @@ async def list_artifacts(
     page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
     if isinstance(page, Refused):
         _raise_public(page)
+    can_configure: Final = viewer.is_admin and offset == 0 and scope in ("library", "shared")
     return ArtifactListResponse(
+        viewer_policy=sharing.viewer_policy if can_configure else None,
+        managed_viewer_fields=tuple(sorted(settings.viewer_domains.model_fields_set)) if can_configure else (),
         artifacts=page.artifacts,
         has_more=page.has_more,
         next_offset=page.next_offset,
@@ -179,10 +186,10 @@ async def upload_artifact_files(
     Send one files field per file in the declared order. Do not send gateway credentials.
     To publish, pass the returned upload_id back to the same MCP tool as the original caller.
     """
+    await _enabled()
     reservation: Final = await uploads.pending(upload_id)
     if isinstance(reservation, Refused):
         _upload_error(reservation)
-    await _enabled()
     manifest: Final = reservation.manifest
     limit: Final = sum(file.size for file in manifest.files) + 64 * 1024
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "multipart/form-data":
@@ -280,6 +287,74 @@ _Caller: TypeAlias = Annotated[
     UserAPIKeyAuth,
     Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
 ]
+
+
+class ArtifactCommentInput(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    body: str = Field(min_length=1, max_length=4000, pattern=r"^[^\x00]+$")
+    parent_id: UUID | None = None
+    anchor: service.CommentAnchor | None = None
+
+
+class ArtifactResolution(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    resolved: bool
+
+
+async def _discussion(artifact_id: str, key: UserAPIKeyAuth) -> tuple[service.Discussion, ArtifactSettings]:
+    client, settings = await _enabled()
+    viewer: Final = await _viewer(client, key)
+    discussion: Final = await service.discussion_for(client, settings, viewer, artifact_id)
+    if discussion is None:
+        _raise_public(service.NOT_FOUND)
+    return discussion, settings
+
+
+@router.get("/artifact/{artifact_id}/comments", tags=["artifacts"], dependencies=_UNCACHED)
+async def list_artifact_comments(artifact_id: str, user_api_key_dict: _Caller) -> service.ArtifactThreads:
+    """List threads with their messages in posting order for a signed-in reader."""
+    discussion, _ = await _discussion(artifact_id, user_api_key_dict)
+    return await discussion.comments()
+
+
+@router.post("/artifact/{artifact_id}/comments", tags=["artifacts"], status_code=201)
+async def add_artifact_comment(
+    artifact_id: str, data: ArtifactCommentInput, user_api_key_dict: _Caller
+) -> Mapping[str, str]:
+    """Comment on the document or a Markdown passage, or reply to an existing thread."""
+    discussion, settings = await _discussion(artifact_id, user_api_key_dict)
+    if data.anchor:
+        if data.parent_id:
+            raise HTTPException(400, "A reply inherits its thread's passage")
+        page: Final = await _opened(discussion.client, settings, discussion.viewer, artifact_id)
+        if page.source.format != "markdown" or page.content_hash != data.anchor.content_hash:
+            raise HTTPException(409, "Select a passage in the current document")
+    saved: Final = await discussion.add(data.body, str(data.parent_id) if data.parent_id else None, data.anchor)
+    if isinstance(saved, Refused):
+        _raise_public(saved)
+    return {"comment_id": saved}
+
+
+@router.patch("/artifact/{artifact_id}/comments/{comment_id}", tags=["artifacts"])
+async def resolve_artifact_comment(
+    artifact_id: str, comment_id: UUID, data: ArtifactResolution, user_api_key_dict: _Caller
+) -> Mapping[str, bool]:
+    """Resolve or reopen a thread as a signed-in reader."""
+    discussion, _ = await _discussion(artifact_id, user_api_key_dict)
+    if not await discussion.resolve((str(comment_id),), data.resolved):
+        raise HTTPException(404, "Thread not found")
+    return {"resolved": data.resolved}
+
+
+@router.delete("/artifact/{artifact_id}/comments/{comment_id}", tags=["artifacts"])
+async def delete_artifact_comment(artifact_id: str, comment_id: UUID, user_api_key_dict: _Caller) -> Mapping[str, str]:
+    """Delete your comment while keeping replies. Artifact editors may also remove other readers' comments."""
+    discussion, _ = await _discussion(artifact_id, user_api_key_dict)
+    if not await discussion.remove(str(comment_id)):
+        raise HTTPException(404, "Comment not found")
+    return {"comment_id": str(comment_id)}
 
 
 async def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":
