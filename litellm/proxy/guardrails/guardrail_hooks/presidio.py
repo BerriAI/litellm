@@ -320,6 +320,10 @@ _MASKED_BLOCK_TEXT_KEYS: Final[Mapping[object, str]] = MappingProxyType(
 )
 
 
+def _request_metadata(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(request_data.get("metadata")) or {}
+
+
 def _reused_pii_tokens(metadata: Mapping[str, object]) -> _TokenCounts:
     """Input occurrence counts for placeholders issued more than once."""
     counts: Final = metadata.get("presidio_reused_tokens")
@@ -2489,15 +2493,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """
         texts: Final = inputs.get("texts", [])
 
-        metadata: Final = cast(  # cast-ok: guardrail request metadata is untyped
-            "Mapping[str, object]", (request_data.get("metadata") or {}) if request_data else {}
+        request_fields: Final = cast(  # cast-ok: apply_guardrail's request payload is untyped
+            "Mapping[str, object]", request_data or {}
         )
+        metadata: Final = _request_metadata(request_fields)
         pii_tokens: Final = _string_pii_tokens(metadata.get("pii_tokens"))
 
-        if input_type == "response" and (
-            self._callback_role == "restore"
-            or (self._callback_role is None and not self.apply_to_output and pii_tokens)
-        ):
+        if input_type == "response" and self.restores_response_text(request_fields):
             reused: Final = _reused_pii_tokens(metadata)
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
 
@@ -2514,6 +2516,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 list[ChatCompletionToolCallChunk], scanned_tool_calls
             ),
         }
+
+    def restores_response_text(self, request_data: Mapping[str, object]) -> bool:
+        return self._callback_role == "restore" or (
+            self._callback_role is None
+            and not self.apply_to_output
+            and bool(_string_pii_tokens(_request_metadata(request_data).get("pii_tokens")))
+        )
 
     def supports_scan_tool_descriptions_as_text(self) -> bool:
         return True

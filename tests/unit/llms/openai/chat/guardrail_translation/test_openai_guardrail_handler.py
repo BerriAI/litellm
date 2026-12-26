@@ -3302,3 +3302,110 @@ class TestSpeechMetadataInput:
                 data={"messages": [{"role": "user", "content": [spoken_text_with_style]}]},
                 guardrail_to_apply=_LastTextOnlyBlockingGuardrail(guardrail_name="last-only"),
             )
+
+
+class _TextCallRecordingEmailMaskingGuardrail(_EmailMaskingGuardrail):
+    def __init__(self, scans_all_texts_in_one_call: bool = False):
+        super().__init__(guardrail_name="email-call-recorder")
+        self.text_calls: list[tuple[str, ...]] = []
+        self.scans_all_texts_in_one_call = scans_all_texts_in_one_call
+
+    def scans_all_response_texts_in_one_call(self) -> bool:
+        return self.scans_all_texts_in_one_call
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.text_calls.append(tuple(inputs.get("texts", [])))
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+_REDACTED_THINKING_BLOCK: Final = {"type": "redacted_thinking", "data": "opaque"}
+
+
+def _reply_with_reasoning(content: str | None, reasoning: str | None) -> ModelResponse:
+    thinking_block: Final = {"type": "thinking", "thinking": reasoning, "signature": "sig-a"}
+    return ModelResponse(
+        id="chatcmpl-reasoning",
+        created=1,
+        model="claude-sonnet-5-5",
+        object="chat.completion",
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content=content,
+                    reasoning_content=reasoning,
+                    thinking_blocks=[thinking_block, dict(_REDACTED_THINKING_BLOCK)] if reasoning else None,
+                    provider_specific_fields=(
+                        {"thinking_blocks": [dict(thinking_block), dict(_REDACTED_THINKING_BLOCK)]}
+                        if reasoning
+                        else None
+                    ),
+                ),
+            )
+        ],
+    )
+
+
+class TestReasoningText:
+    @pytest.mark.asyncio
+    async def test_reasoning_is_scanned_once_and_every_copy_gets_the_masked_text(self):
+        response: Final = _reply_with_reasoning("Write to alice@example.com", "The user wants alice@example.com")
+        guardrail: Final = _TextCallRecordingEmailMaskingGuardrail()
+
+        await OpenAIChatCompletionsHandler().process_output_response(response=response, guardrail_to_apply=guardrail)
+
+        masked_block: Final = {"type": "thinking", "thinking": "The user wants <EMAIL>", "signature": "sig-a"}
+        message: Final = response.choices[0].message
+        assert message.content == "Write to <EMAIL>"
+        assert message.reasoning_content == "The user wants <EMAIL>"
+        assert message.thinking_blocks == [masked_block, _REDACTED_THINKING_BLOCK]
+        assert message.provider_specific_fields == {"thinking_blocks": [masked_block, _REDACTED_THINKING_BLOCK]}
+        assert guardrail.text_calls == [("Write to alice@example.com",), ("The user wants alice@example.com",)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("content", "reasoning", "scans_all_texts_in_one_call", "text_calls"),
+        [
+            (
+                "Write to alice@example.com",
+                "Think it over",
+                False,
+                [("Write to alice@example.com",), ("Think it over",)],
+            ),
+            (None, "Think it over", False, [("Think it over",)]),
+            ("Write to alice@example.com", None, False, [("Write to alice@example.com",)]),
+            ("Write to alice@example.com", "", False, [("Write to alice@example.com",)]),
+            ("Write to alice@example.com", "Think it over", True, [("Write to alice@example.com",)]),
+        ],
+        ids=["reply_and_reasoning", "reasoning_only", "no_reasoning", "empty_reasoning", "one_call_guardrail"],
+    )
+    async def test_reasoning_gets_a_guardrail_call_of_its_own_only_when_there_is_some(
+        self,
+        content: str | None,
+        reasoning: str | None,
+        scans_all_texts_in_one_call: bool,
+        text_calls: list[tuple[str, ...]],
+    ):
+        guardrail: Final = _TextCallRecordingEmailMaskingGuardrail(scans_all_texts_in_one_call)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=_reply_with_reasoning(content, reasoning), guardrail_to_apply=guardrail
+        )
+
+        assert guardrail.text_calls == text_calls
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_raises_on_reasoning_text_blocks_the_response(self):
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_response(
+                response=_reply_with_reasoning("Saved.", "The user wants alice@example.com"),
+                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+            )

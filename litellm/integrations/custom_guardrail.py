@@ -1663,6 +1663,9 @@ class CustomGuardrail(CustomLogger):
     def scans_all_response_texts_in_one_call(self) -> bool:
         return False
 
+    def restores_response_text(self, request_data: Mapping[str, object]) -> bool:
+        return False
+
     def scans_each_text_separately(self) -> bool:
         return True
 

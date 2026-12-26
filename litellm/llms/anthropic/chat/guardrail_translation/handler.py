@@ -70,6 +70,10 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamingScanKey,
     StreamTransformSink,
 )
+from litellm.llms.base_llm.guardrail_translation.reasoning import (
+    guardrailed_reasoning_texts,
+    write_reasoning_text,
+)
 from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_inline_tool_definitions,
     anthropic_mcp_server_name,
@@ -268,6 +272,13 @@ class _WebSearchString:
     result_idx: int | None
     field: str
     value: str
+
+
+def _thinking_block_text(block: object) -> str | None:
+    thinking: Final = stream_item_field(block, "thinking")
+    return (
+        thinking if stream_item_field(block, "type") == "thinking" and isinstance(thinking, str) and thinking else None
+    )
 
 
 def _legacy_hook_block(block: object) -> object:
@@ -1892,7 +1903,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         request_data: dict[str, object] | None = None,
     ) -> "AnthropicMessagesResponse":
         """
-        Process output response by applying guardrails to text content and tool calls.
+        Process output response by applying guardrails to text content and tool calls, and to thinking text in
+        calls of its own.
 
         Args:
             response: Anthropic MessagesResponse object
@@ -1983,9 +1995,43 @@ class AnthropicMessagesHandler(BaseTranslation):
             if unchanged_tool_use_ids is not None:
                 _redact_output_safeguard_results(response, unchanged_tool_use_ids)
 
+        await self._apply_guardrail_to_output_thinking(
+            response, response_content, guardrail_to_apply, litellm_logging_obj, user_api_key_dict, request_data
+        )
+
         verbose_proxy_logger.debug("Anthropic Messages: Processed output response: %s", response)
 
         return response
+
+    async def _apply_guardrail_to_output_thinking(
+        self,
+        response: "AnthropicMessagesResponse",
+        response_content: Sequence[object],
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None",
+        user_api_key_dict: "UserAPIKeyAuth | None",
+        request_data: dict[str, object] | None,  # mutable-ok: same contract as process_output_response
+    ) -> None:
+        thinking_blocks: Final = tuple(
+            (block, thinking) for block in response_content if (thinking := _thinking_block_text(block)) is not None
+        )
+        if not thinking_blocks or guardrail_to_apply.scans_all_response_texts_in_one_call():
+            return
+        scanned_request_data: Final = self._prepare_request_data(
+            request_data, response, user_api_key_dict, key="response"
+        )
+        if guardrail_to_apply.restores_response_text(scanned_request_data):
+            return
+        rewrites: Final = await guardrailed_reasoning_texts(
+            tuple(thinking for _, thinking in thinking_blocks),
+            model=stream_item_field(response, "model"),
+            guardrail_to_apply=guardrail_to_apply,
+            litellm_logging_obj=litellm_logging_obj,
+            request_data=scanned_request_data,
+        )
+        for block, scanned in thinking_blocks:
+            if rewrites[scanned] != scanned:
+                write_reasoning_text(block, "thinking", rewrites[scanned])
 
     async def process_output_streaming_response(
         self,

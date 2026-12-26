@@ -9,7 +9,7 @@ import json
 import os
 import re
 import tracemalloc
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from itertools import chain
@@ -44,7 +44,7 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
 from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
-from litellm.types.guardrails import LitellmParams, Mode, PiiAction, PiiEntityType
+from litellm.types.guardrails import GuardrailEventHooks, LitellmParams, Mode, PiiAction, PiiEntityType
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
     FunctionCallArgumentsDeltaEvent,
@@ -2559,6 +2559,123 @@ async def test_apply_to_output_chat_response_masks_reasoning_and_every_copy_of_i
     assert message.provider_specific_fields == {"thinking_blocks": [masked_block, redacted_block]}
 
 
+def _messages_reply_with_thinking(number: str) -> dict[str, object]:
+    return {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "model": "claude",
+        "content": [
+            {"type": "thinking", "thinking": f"Restating it: {number}.", "signature": "sig-a"},
+            {"type": "text", "text": f"Saved {number}."},
+        ],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+
+def _messages_reply_thinking(reply: dict[str, list[dict[str, str]]]) -> tuple[str, ...]:
+    return tuple(block["thinking"] for block in reply["content"] if block["type"] == "thinking")
+
+
+def _chat_reply_with_thinking(number: str) -> ModelResponse:
+    thinking_block: Final = {"type": "thinking", "thinking": f"Restating it: {number}.", "signature": "sig-a"}
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content=f"Saved {number}.",
+                    reasoning_content=f"Restating it: {number}.",
+                    thinking_blocks=[thinking_block],
+                    provider_specific_fields={"thinking_blocks": [dict(thinking_block)]},
+                ),
+            )
+        ]
+    )
+
+
+def _chat_reply_thinking(reply: ModelResponse) -> tuple[str, ...]:
+    message: Final = reply.choices[0].message
+    blocks: Final = (*message.thinking_blocks, *message.provider_specific_fields["thinking_blocks"])
+    return (message.reasoning_content, *(block["thinking"] for block in blocks))
+
+
+def _messages_reply_text(reply: dict[str, list[dict[str, str]]]) -> tuple[str, ...]:
+    return tuple(block["text"] for block in reply["content"] if block["type"] == "text")
+
+
+def _chat_reply_text(reply: ModelResponse) -> tuple[str, ...]:
+    return (reply.choices[0].message.content,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "reply", "thinking_of"),
+    [
+        ("/v1/messages", _messages_reply_with_thinking, _messages_reply_thinking),
+        ("/v1/chat/completions", _chat_reply_with_thinking, _chat_reply_thinking),
+    ],
+    ids=["messages", "chat_completions"],
+)
+async def test_post_call_presidio_masks_thinking_in_a_non_streamed_reply_on_the_proxy_route(
+    route: str, reply: Callable[[str], object], thinking_of: Callable[[object], tuple[str, ...]]
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+    from litellm.proxy.utils import routes_through_apply_guardrail
+
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PHONE_NUMBER,
+        _PHONE_PATTERN,
+        PiiAction.MASK,
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+    ) as guardrail:
+        assert routes_through_apply_guardrail(guardrail)
+        result: Final = await UnifiedLLMGuardrails().async_post_call_success_hook(
+            {"guardrail_to_apply": guardrail}, UserAPIKeyAuth(api_key="test-key", request_route=route), reply(_PHONE)
+        )
+
+    assert set(thinking_of(result)) == {"Restating it: <PHONE_NUMBER>."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "reply", "thinking_of", "text_of"),
+    [
+        ("/v1/messages", _messages_reply_with_thinking, _messages_reply_thinking, _messages_reply_text),
+        ("/v1/chat/completions", _chat_reply_with_thinking, _chat_reply_thinking, _chat_reply_text),
+    ],
+    ids=["messages", "chat_completions"],
+)
+async def test_output_parse_pii_restores_a_non_streamed_reply_but_leaves_its_thinking_as_the_model_wrote_it(
+    route: str,
+    reply: Callable[[str], object],
+    thinking_of: Callable[[object], tuple[str, ...]],
+    text_of: Callable[[object], tuple[str, ...]],
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+
+    placeholder: Final = "<PHONE_NUMBER_1>"
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        output_parse_pii=True,
+        mock_testing=True,
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+
+    result: Final = await UnifiedLLMGuardrails().async_post_call_success_hook(
+        {"guardrail_to_apply": guardrail, "metadata": {"pii_tokens": {placeholder: _PHONE}}},
+        UserAPIKeyAuth(api_key="test-key", request_route=route),
+        reply(placeholder),
+    )
+
+    assert set(text_of(result)) == {f"Saved {_PHONE}."}
+    assert set(thinking_of(result)) == {f"Restating it: {placeholder}."}
+
+
 @pytest.mark.asyncio
 async def test_apply_to_output_streaming_chat_masks_reasoning_split_across_deltas():
     def reasoning_chunk(text: str) -> ModelResponseStream:
@@ -2851,7 +2968,11 @@ def _regex_presidio_app(entity_type: PiiEntityType, pattern: re.Pattern[str]) ->
 
 @asynccontextmanager
 async def _guardrail_over_regex_presidio(
-    entity_type: PiiEntityType, pattern: re.Pattern[str], action: PiiAction
+    entity_type: PiiEntityType,
+    pattern: re.Pattern[str],
+    action: PiiAction,
+    event_hook: GuardrailEventHooks | None = None,
+    default_on: bool = False,
 ) -> AsyncIterator[OPTIONAL_PresidioPIIMasking]:
     async with TestServer(_regex_presidio_app(entity_type, pattern)) as server:
         guardrail: Final = OPTIONAL_PresidioPIIMasking(
@@ -2860,6 +2981,8 @@ async def _guardrail_over_regex_presidio(
             presidio_anonymizer_api_base=str(server.make_url("/")),
             pii_entities_config={entity_type: action},
             mask_tool_calls=True,
+            event_hook=event_hook,
+            default_on=default_on,
         )
         try:
             yield guardrail

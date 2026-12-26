@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Union, cast
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, Union, cast
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -44,6 +44,10 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
     StreamTransformSink,
+)
+from litellm.llms.base_llm.guardrail_translation.reasoning import (
+    guardrailed_reasoning_texts,
+    write_reasoning_text,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
@@ -103,6 +107,32 @@ if TYPE_CHECKING:
 _REFUSAL_CONTENT_POSITION: Final = -1
 _JSON_MODE_PREAMBLE_TEXT_POSITION: Final = -2
 _REFUSAL_FIELD: Final = "refusal"
+
+
+class _ReasoningCopy(NamedTuple):
+    holder: object
+    field: str
+    text: str
+
+
+def _message_reasoning_copies(message: object) -> tuple[_ReasoningCopy, ...]:
+    reasoning_content: Final = stream_item_field(message, "reasoning_content")
+    thinking_blocks: Final = (
+        *stream_item_items(message, "thinking_blocks"),
+        *stream_item_items(stream_item_field(message, "provider_specific_fields"), "thinking_blocks"),
+    )
+    return (
+        *(
+            (_ReasoningCopy(message, "reasoning_content", reasoning_content),)
+            if isinstance(reasoning_content, str) and reasoning_content
+            else ()
+        ),
+        *(
+            _ReasoningCopy(block, "thinking", thinking)
+            for block in thinking_blocks
+            if isinstance(thinking := stream_item_field(block, "thinking"), str) and thinking
+        ),
+    )
 
 
 class OpenAIChatCompletionsHandler(BaseTranslation):
@@ -497,6 +527,23 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         user_api_key_dict: "UserAPIKeyAuth | None" = None,
         request_data: dict[str, object] | None = None,
     ) -> ModelResponse:
+        """Apply the guardrail to the reply's text and tool calls, then to its reasoning text in calls of its own."""
+        await self._process_output_reply(
+            response, guardrail_to_apply, litellm_logging_obj, user_api_key_dict, request_data
+        )
+        await self._apply_guardrail_to_output_reasoning(
+            response, guardrail_to_apply, litellm_logging_obj, user_api_key_dict, request_data
+        )
+        return response
+
+    async def _process_output_reply(
+        self,
+        response: "ModelResponse",
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None",
+        user_api_key_dict: "UserAPIKeyAuth | None",
+        request_data: dict[str, object] | None,  # mutable-ok: same contract as process_output_response
+    ) -> ModelResponse:
         """
         Process output response by applying guardrails to text content.
 
@@ -616,6 +663,38 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         verbose_proxy_logger.debug("OpenAI Chat Completions: Processed output response: %s", response)
 
         return response
+
+    async def _apply_guardrail_to_output_reasoning(
+        self,
+        response: ModelResponse,
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None",
+        user_api_key_dict: "UserAPIKeyAuth | None",
+        request_data: dict[str, object] | None,  # mutable-ok: same contract as process_output_response
+    ) -> None:
+        copies: Final = tuple(
+            chain.from_iterable(_message_reasoning_copies(choice_payload(choice)) for choice in response.choices)
+        )
+        if not copies or guardrail_to_apply.scans_all_response_texts_in_one_call():
+            return
+        scanned_request_data: Final[dict[str, object]] = (  # mutable-ok: apply_guardrail takes the request payload
+            {"response": response} if request_data is None else request_data
+        )
+        if "response" not in scanned_request_data:
+            scanned_request_data["response"] = response
+        self.merge_user_api_key_metadata_into_request(scanned_request_data, user_api_key_dict)
+        if guardrail_to_apply.restores_response_text(scanned_request_data):
+            return
+        rewrites: Final = await guardrailed_reasoning_texts(
+            tuple(reasoning_copy.text for reasoning_copy in copies),
+            model=response.model,
+            guardrail_to_apply=guardrail_to_apply,
+            litellm_logging_obj=litellm_logging_obj,
+            request_data=scanned_request_data,
+        )
+        for reasoning_copy in copies:
+            if rewrites[reasoning_copy.text] != reasoning_copy.text:
+                write_reasoning_text(reasoning_copy.holder, reasoning_copy.field, rewrites[reasoning_copy.text])
 
     async def process_output_streaming_response(
         self,
@@ -779,7 +858,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         model_response: Final = self._rebuild_ended_stream_per_choice(responses_so_far, litellm_logging_obj)
         pre_guardrail_texts: Final = self._rewritable_choice_texts(model_response)
         pre_guardrail_tool_calls: Final = self._function_tool_call_shapes(model_response)
-        await self.process_output_response(
+        await self._process_output_reply(
             response=model_response,
             guardrail_to_apply=guardrail_to_apply,
             litellm_logging_obj=litellm_logging_obj,
