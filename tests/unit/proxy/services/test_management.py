@@ -81,6 +81,25 @@ async def test_a_service_can_not_name_litellms_own_secrets(proxy: Proxy) -> None
     assert proxy.stores.service.rows == {}
 
 
+@pytest.mark.parametrize(
+    ("source", "ref", "status"),
+    [
+        ("ops-1password", "ops/stripe/key", 201),
+        ("ops-1password", "private/stripe/key", 400),
+        ("ops-1password", "agent/stripe", 400),
+        ("default", "ops/stripe/key", 400),
+        ("other-1password", "ops/stripe/key", 400),
+    ],
+)
+async def test_a_service_can_only_name_secrets_its_own_manager_allows(
+    proxy: Proxy, source: str, ref: str, status: int
+) -> None:
+    ops: Final = {"name": "ops-1password", "type": "onepassword_connect", "url": "http://connect", "prefixes": ["ops/"]}
+    load_configured_services(None, [{**ops, "token": "<TOKEN>"}])
+    body: Final = {**STRIPE, "source": source, "auth": [{**STRIPE["auth"][0], "ref": ref}]}
+    assert (await admin(proxy, "POST", "/v1/services", body)).status_code == status
+
+
 @pytest.mark.parametrize(("method", "path"), MANAGING)
 async def test_only_a_proxy_admin_manages_services(proxy: Proxy, method: str, path: str) -> None:
     await admin(proxy, "POST", "/v1/services", STRIPE)

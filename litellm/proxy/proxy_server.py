@@ -8445,7 +8445,8 @@ class ProxyConfig:
 
             global_agent_registry.load_agents_from_config(agent_config)
 
-        load_configured_services(_RESOLVED_CONFIG.validate_python(config).get("services"))
+        file_config: Final = _RESOLVED_CONFIG.validate_python(config)
+        load_configured_services(file_config.get("services"), file_config.get("secret_managers"))
 
         mcp_servers_config: Final = config.get("mcp_servers", None)
         if mcp_servers_config:
