@@ -31,6 +31,13 @@ MAX_WEEKS: Final = 7  # Number of weeks to show in WAU analytics
 MAX_MONTHS: Final = 7  # Number of months to show in MAU analytics
 MAX_TAGS: Final = 250  # Maximum number of distinct tags to return
 
+_ACTIVE_USER_TAG_SQL: Final = r"""
+    CASE WHEN dts.tag ~* '^User-Agent:[[:space:]]*claude-cli(/|[[:space:]]*\(|$)'
+         THEN 'User-Agent: claude-cli'
+         ELSE dts.tag
+    END
+"""
+
 router: Final = APIRouter()
 
 
@@ -292,13 +299,13 @@ async def get_daily_active_users(
 
         sql_query: Final = f"""
         SELECT 
-            dts.tag,
+            {_ACTIVE_USER_TAG_SQL} AS tag,
             dts.date,
             COUNT(DISTINCT vt.user_id) as active_users
         FROM "LiteLLM_DailyTagSpend" dts
         INNER JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
         {where_clause}
-        GROUP BY dts.tag, dts.date
+        GROUP BY 1, dts.date
         ORDER BY dts.date DESC, active_users DESC
         """
 
@@ -391,7 +398,7 @@ async def get_weekly_active_users(
         sql_query: Final = f"""
         WITH weekly_data AS (
             SELECT 
-                dts.tag,
+                {_ACTIVE_USER_TAG_SQL} AS tag,
                 dts.date,
                 vt.user_id,
                 -- Calculate week number (0 = Week 1 most recent, 1 = Week 2, etc.)
@@ -512,7 +519,7 @@ async def get_monthly_active_users(
         sql_query: Final = f"""
         WITH monthly_data AS (
             SELECT 
-                dts.tag,
+                {_ACTIVE_USER_TAG_SQL} AS tag,
                 dts.date,
                 vt.user_id,
                 -- Calculate month number (0 = Month 1 most recent, 1 = Month 2, etc.)
