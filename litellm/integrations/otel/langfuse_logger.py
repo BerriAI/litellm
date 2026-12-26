@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
 )
+from litellm.litellm_core_utils.served_output_texts import async_sanitize_logged_output_str
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -95,7 +96,10 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
         user_api_key_dict: "UserAPIKeyAuth",
         response: object,
     ) -> None:
-        self._stamp_root_io(data, lambda: response_output(response))
+        async def _render_output() -> str | None:
+            return await async_sanitize_logged_output_str(data, response_output(response))
+
+        await self._stamp_root_io(data, _render_output)
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -113,10 +117,14 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
             if not masked:
                 relayed.append(chunk)
             yield chunk
-        self._stamp_root_io(
-            request_data,
-            (lambda: REDACTED_BY_LITELLM) if masked else (lambda: stream_output(tuple(relayed), request_data)),
-        )
+        async def _render_output() -> str | None:
+            if masked:
+                return REDACTED_BY_LITELLM
+            return await async_sanitize_logged_output_str(
+                request_data, stream_output(tuple(relayed), request_data)
+            )
+
+        await self._stamp_root_io(request_data, _render_output)
 
     def _stamps_root_io(self, data: Mapping[str, object]) -> bool:
         root: Final = request_root_span()
@@ -143,7 +151,9 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
     def _logs_message_content(logger: OpenTelemetryV2) -> bool:
         return logger._capture_span_content() and logger.message_logging is True and not logger.turn_off_message_logging
 
-    def _stamp_root_io(self, data: Mapping[str, object], render_output: Callable[[], str | None]) -> None:
+    async def _stamp_root_io(
+        self, data: Mapping[str, object], render_output: Callable[[], Awaitable[str | None]]
+    ) -> None:
         if not self._stamps_root_io(data):
             return
         root: Final = request_root_span()
@@ -152,7 +162,7 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
         masks: Final = caller_trace_controls(_call_details(data))
         excluded: Final = frozenset(litellm.standard_logging_payload_excluded_fields or ())
         try:
-            output: Final = render_output()
+            output: Final = await render_output()
             if output is None:
                 return
             if "response" not in excluded:
