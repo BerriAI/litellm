@@ -36,6 +36,7 @@ def image_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
         region_name=resolved.region_name,
         vertex_location=request.vertex_location,
         service_tier=service_tier,
+        data_residency=request.data_residency,
         logging_obj=request.litellm_logging_obj,
     )
 
@@ -71,6 +72,7 @@ def _image_cost_under(
         call_type=request.call_type,
         model_info=deployment_model_info(request.litellm_logging_obj, request.custom_pricing, request.router_model_id),
         vertex_location=request.vertex_location,
+        data_residency=request.data_residency,
         service_tier=service_tier,
         include_breakdown=request.litellm_logging_obj is not None,
     )

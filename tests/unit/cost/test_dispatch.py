@@ -2595,6 +2595,72 @@ def test_image_deployment_per_token_prices_bill_usage_whatever_the_model_is_name
     assert cost == pytest.approx(11 * input_cost_per_token + 186 * output_cost_per_token)
 
 
+@pytest.mark.parametrize("model", ["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.6-sunburst"])
+@pytest.mark.parametrize("data_residency", ["eu", "us", None])
+def test_gpt_image_cost_applies_the_regional_uplift_of_the_data_residency(
+    _local_model_cost_map: None, model: str, data_residency: str | None
+) -> None:
+    row: Final = litellm.model_cost[model]
+    usage: Final = ImageUsage(
+        input_tokens=108,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=100, image_tokens=8),
+        output_tokens=158,
+        total_tokens=266,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        model=model,
+        custom_llm_provider="openai",
+        call_type="image_generation",
+        data_residency=data_residency,
+    )
+
+    list_cost: Final = (
+        100 * row["input_cost_per_token"]
+        + 8 * row["input_cost_per_image_token"]
+        + 158 * row["output_cost_per_image_token"]
+    )
+    uplift: Final = row.get(f"regional_processing_uplift_multiplier_{data_residency}", 1.0)
+    assert cost == pytest.approx(list_cost * uplift)
+
+
+@pytest.mark.parametrize(
+    "deployment_prices",
+    [
+        {"input_cost_per_token": 6e-06, "output_cost_per_image_token": 4e-05},
+        {"input_cost_per_token": 6e-06},
+        {"output_cost_per_image_token": 4e-05},
+        {"output_cost_per_image": 0.5},
+    ],
+)
+def test_gpt_image_regional_uplift_applies_only_to_rates_the_deployment_leaves_published(
+    _local_model_cost_map: None, deployment_prices: ModelInfo
+) -> None:
+    row: Final = litellm.model_cost["gpt-image-2.5-flare"]
+    uplift: Final = row["regional_processing_uplift_multiplier_eu"]
+    usage: Final = ImageUsage(
+        input_tokens=100,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=100, image_tokens=0),
+        output_tokens=200,
+        total_tokens=300,
+    )
+
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model="gpt-image-2.5-flare",
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        custom_llm_provider="openai",
+        model_info=deployment_prices,
+        data_residency="eu",
+    )
+
+    assert uplift > 1.0
+    assert cost == pytest.approx(
+        100 * deployment_prices.get("input_cost_per_token", row["input_cost_per_token"] * uplift)
+        + 200 * deployment_prices.get("output_cost_per_image_token", row["output_cost_per_image_token"] * uplift)
+    )
+
+
 @pytest.mark.parametrize("provider", ["openai", "azure"])
 def test_image_deployment_with_token_and_pixel_prices_bills_pixels_when_usage_is_all_zero(
     _local_model_cost_map: None, provider: str
