@@ -17,7 +17,11 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY, USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY
+from litellm.constants import (
+    ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
+    USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
+    USAGE_BASED_ROUTING_TPM_RESERVATION_METADATA_KEY,
+)
 from litellm.integrations.clickhouse.clickhouse_batch_logger import ClickHouseBatchLogger
 from litellm.integrations.clickhouse.schema import SPEND_LOGS_TABLE
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload, SpendLogRecord
@@ -46,6 +50,7 @@ _INTERNAL_METADATA_KEYS: Final = frozenset(
         "proxy_server_request",
         ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
         USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
+        USAGE_BASED_ROUTING_TPM_RESERVATION_METADATA_KEY,
     )
 )
 
