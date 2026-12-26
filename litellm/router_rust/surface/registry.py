@@ -777,10 +777,8 @@ def _catalog_backend_keys(
 
 
 def own_token_limit_applies(model: str, custom_llm_provider: str | None, field: str) -> bool:
-    """Whether a deployment's own ``field`` is the limit for calls to ``model``: ``model`` names a cost map row,
-    and the catalog, without what routers register, sets no ``field`` under a name it may list ``model`` under."""
-    if model not in model_cost_table.published():
-        return False
+    """Whether a deployment's own ``field`` is the limit for its calls to ``model``: the catalog, without what
+    routers register, sets no ``field`` under a name it may list ``model`` under."""
     catalog: Final = catalog_with_runtime_registrations()
     return not any(
         (catalog.get(key) or {}).get(field) is not None

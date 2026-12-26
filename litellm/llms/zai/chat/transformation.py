@@ -46,9 +46,7 @@ def _json_field(value: object, key: str) -> object:
 
 def _exceeds_output_limit(model: str, max_tokens: object, own_max_output_tokens: int | None) -> bool:
     info: Final = lookup_model_info_for_registration(model=model, custom_llm_provider="zai")
-    if isinstance(info, ModelInfoLookupMiss):
-        return False
-    catalog_limit: Final = info.get("max_output_tokens")
+    catalog_limit: Final = None if isinstance(info, ModelInfoLookupMiss) else info.get("max_output_tokens")
     limit: Final = catalog_limit if isinstance(catalog_limit, int) else own_max_output_tokens
     return isinstance(max_tokens, int) and isinstance(limit, int) and max_tokens > limit
 

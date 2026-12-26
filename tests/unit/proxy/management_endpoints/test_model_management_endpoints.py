@@ -4203,13 +4203,18 @@ def provider_lookups(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Req
         yield received
 
 
+@pytest.mark.parametrize(
+    "catalog_row", [None, {"max_input_tokens": 128000}], ids=["unlisted", "listed-with-only-an-input-window"]
+)
 def test_saving_the_model_info_page_never_stores_the_max_tokens_it_derived_from_the_deployments_own_limits(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, catalog_row: Mapping[str, object] | None
 ) -> None:
     from litellm.proxy import proxy_server
 
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
     model: Final = f"hosted_vllm/unlisted-{uuid.uuid4().hex}"
+    if catalog_row is not None:
+        litellm.register_model({model: {**catalog_row, "litellm_provider": "hosted_vllm", "mode": "chat"}})
 
     def deployment(model_info: Mapping[str, object]) -> Deployment:
         return Deployment(
@@ -4258,7 +4263,9 @@ def test_saving_the_model_info_page_keeps_a_max_tokens_the_admin_typed_on_a_cata
 
     stored: Final = json.loads(
         update_db_model(
-            db_model=db_model, updated_patch=updateDeployment(model_info={**echoed, "max_tokens": 50}), llm_router=router
+            db_model=db_model,
+            updated_patch=updateDeployment(model_info={**echoed, "max_tokens": 50}),
+            llm_router=router,
         )["model_info"]
     )
 

@@ -231,7 +231,7 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import derived_max_tokens, get_utc_datetime
+from litellm.utils import derived_max_tokens, get_utc_datetime, shows_own_output_limit_as_max_tokens
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1549,10 +1549,14 @@ def _derived_max_tokens_entries(
     stored_model_info: Mapping[str, object],
     displayed_entry: Mapping[str, object],
     discovered_limits: tuple[Mapping[str, object], ...],
+    shows_own_output_limit: bool,
 ) -> tuple[Mapping[str, object], ...]:
-    """The ``max_tokens`` ``/model/info`` fills in from the deployment's own limits, which it does only when neither
-    the deployment, the cost map, nor discovery sets one."""
-    if any(source.get("max_tokens") is not None for source in (stored_model_info, displayed_entry, *discovered_limits)):
+    """The ``max_tokens`` ``/model/info`` fills in from the deployment's own limits, which it does when the
+    deployment sets none and either shows its own output limit or neither the cost map nor discovery sets one."""
+    sources: Final = (displayed_entry, *discovered_limits)
+    if stored_model_info.get("max_tokens") is not None or (
+        not shows_own_output_limit and any(source.get("max_tokens") is not None for source in sources)
+    ):
         return ()
     return tuple(
         {"max_tokens": derived_max_tokens(shown)}
@@ -1699,7 +1703,16 @@ def update_db_model(
             displayed_entry,
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
             *discovered_limits,
-            *_derived_max_tokens_entries(stored_model_info, displayed_entry, discovered_limits),
+            *_derived_max_tokens_entries(
+                stored_model_info,
+                displayed_entry,
+                discovered_limits,
+                shows_own_output_limit_as_max_tokens(
+                    stored_model_info,
+                    stored_litellm_params.get("model"),
+                    stored_litellm_params.get("custom_llm_provider"),
+                ),
+            ),
         )
         echoed_fields: Final = echoed_cost_map_fields(incoming_model_info, *cost_map_entries)
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)

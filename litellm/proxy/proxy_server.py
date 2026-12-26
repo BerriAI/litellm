@@ -1287,7 +1287,11 @@ from litellm.types.utils import (
     SelectTokenizerResponse,
     StandardLoggingPayload,
 )
-from litellm.utils import add_custom_logger_callback_to_specific_event, derived_max_tokens
+from litellm.utils import (
+    add_custom_logger_callback_to_specific_event,
+    derived_max_tokens,
+    shows_own_output_limit_as_max_tokens,
+)
 
 try:
     from litellm._version import version
@@ -19021,9 +19025,13 @@ def _enrich_model_info_with_litellm_data(
             if k not in stamped_model_info or (stamped_model_info[k] is None and k in discovered_model_info)
         },
     }
+    backend_params: Final = _model_info_mapping(model.get("litellm_params") or _EMPTY_MAPPING)
     merged_model_info: Final = (
         filled_model_info
         if filled_model_info.get("max_tokens") is not None
+        and not shows_own_output_limit_as_max_tokens(
+            model_info, backend_params.get("model"), backend_params.get("custom_llm_provider")
+        )
         else {**filled_model_info, "max_tokens": derived_max_tokens(filled_model_info)}
     )
     native_output_info: Final = {

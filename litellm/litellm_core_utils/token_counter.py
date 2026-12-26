@@ -116,6 +116,19 @@ def _deployment_token_limit(
     return own if own_token_limit_applies(model, custom_llm_provider, field) else None
 
 
+def _looked_up_max_input_tokens(
+    model: str, api_base: str | None, api_key: str | None, has_own_output_limit: bool
+) -> object:
+    from litellm.utils import get_model_info_for_call
+
+    try:
+        return get_model_info_for_call(model, None, api_base, api_key)["max_input_tokens"]
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
+        if has_own_output_limit:
+            return None
+        raise
+
+
 def get_modified_max_tokens(
     model: str,
     base_model: str,
@@ -135,14 +148,11 @@ def get_modified_max_tokens(
     - the size of input - for models where input + output can't exceed X
     - model max output tokens - for models where there is a separate output token limit
 
-    A limit the deployment's own ``model_info`` sets counts where ``model`` names a cost map row and the
-    catalog sets none for it.
+    A limit the deployment's own ``model_info`` sets counts where the catalog sets none for ``model``.
     """
     try:
         if user_max_tokens is None:
             return None
-
-        from litellm.utils import get_model_info_for_call
 
         own_max_output_tokens: Final = _deployment_token_limit(
             model, custom_llm_provider, deployment_model_info, "max_output_tokens"
@@ -175,7 +185,7 @@ def get_modified_max_tokens(
         max_input_tokens: Final = (
             own_max_input_tokens
             if own_max_input_tokens is not None
-            else get_model_info_for_call(model, None, api_base, api_key)["max_input_tokens"]
+            else _looked_up_max_input_tokens(model, api_base, api_key, own_max_output_tokens is not None)
         )
         if max_input_tokens == max_output_tokens:
             verbose_logger.debug("input_tokens: %s, max_output_tokens: %s", input_tokens, max_output_tokens)
