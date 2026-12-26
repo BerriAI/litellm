@@ -168,8 +168,10 @@ class PassThroughStreamingHandler:
         stream_context: PassThroughStreamContext,
         success_logging: Callable[[], Coroutine[None, None, None]],
     ) -> None:
-        superseded_error_event: Final = (
-            None if stream_ended else PassThroughStreamingHandler._error_frame_closed_at(endpoint_type, raw_bytes)
+        error_event: Final = (
+            PassThroughStreamingHandler._terminal_anthropic_error_event(endpoint_type, raw_bytes)
+            if stream_ended
+            else PassThroughStreamingHandler._error_frame_closed_at(endpoint_type, raw_bytes)
         )
         try:
             if cut_at_first_output_deadline():
@@ -186,7 +188,7 @@ class PassThroughStreamingHandler:
                 endpoint_type=endpoint_type,
                 request_body=request_body,
                 raw_bytes=raw_bytes,
-                error_event=superseded_error_event,
+                error_event=error_event,
                 success_logging=success_logging,
             )
         except Exception as e:
@@ -502,6 +504,23 @@ class PassThroughStreamingHandler:
             return None
 
         complete_frames, _ = split_complete_sse_frames(b"".join(raw_bytes))
+        return parse_anthropic_error_event(complete_frames)
+
+    @staticmethod
+    def _terminal_anthropic_error_event(
+        endpoint_type: EndpointType, raw_bytes: Sequence[bytes]
+    ) -> tuple[str, str, int] | None:
+        from litellm.llms.anthropic.messages.native.streaming_iterator import (
+            is_message_stop_chunk,  # pyright: ignore[reportPrivateUsage]
+            parse_anthropic_error_event,
+        )
+
+        if endpoint_type != EndpointType.ANTHROPIC:
+            return None
+
+        complete_frames, _ = split_complete_sse_frames(b"".join(raw_bytes))
+        if is_message_stop_chunk(complete_frames):
+            return None
         return parse_anthropic_error_event(complete_frames)
 
     @staticmethod
