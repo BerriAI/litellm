@@ -192,6 +192,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     configured_proxy_key_header,
     filter_iap_provider_headers,
     filter_iap_provider_query,
+    get_chain_id_from_headers,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
     guardrail_request_context,
     matches_proxy_key_header,
@@ -978,9 +979,18 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         if priced_model_info is not None:
             _metadata["model_info"] = dict(priced_model_info)
 
+        # Passthrough routes share the same session header contract as /v1
+        # endpoints. The OTel V2 model reads session_id from metadata, not
+        # from Logging.litellm_trace_id used by the spend logger.
+        session_id: Final = get_chain_id_from_headers(dict(request.headers))
+        if session_id:
+            _metadata["trace_id"] = session_id
+            _metadata["session_id"] = session_id
+
         kwargs: Final = {
             "litellm_params": {
                 **litellm_params_in_body,
+                **({"litellm_session_id": session_id, "litellm_trace_id": session_id} if session_id else {}),
                 "metadata": _metadata,
                 LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_dict),
                 COMMITTED_BUDGET_SPEND_PARAM: user_api_key_dict.committed_budget_spend or CommittedBudgetSpend(),
