@@ -68,10 +68,20 @@ pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> 
                 .record_request_body(body, max_base64_length)
         });
     }
-    serve::run(&call, body.map(|JsonObject(body)| body), |body| {
-        MessagesAttempt::new(&call, body)
-    })
-    .await
+    let streamed = body
+        .as_ref()
+        .is_ok_and(|JsonObject(body)| routing::is_stream_requested(body));
+    let served = async move {
+        serve::run(&call, body.map(|JsonObject(body)| body), |body| {
+            MessagesAttempt::new(&call, body)
+        })
+        .await
+    };
+    if streamed {
+        served.await
+    } else {
+        serve::to_its_end(served).await
+    }
 }
 
 /// Where a Messages stream names its model: the `message_start` event, the first one that is

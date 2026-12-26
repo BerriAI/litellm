@@ -3,7 +3,13 @@
 //! model its body names goes through router-core, the hooks hear the outcome that served it, the
 //! route renders it, and a call that ends on an error is answered in the route's error format.
 
-use std::{marker::PhantomData, sync::Arc, time::Duration};
+use std::{
+    future::{Future, pending},
+    marker::PhantomData,
+    panic::resume_unwind,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     extract::FromRequestParts,
@@ -16,6 +22,7 @@ use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_python_compat::unicode::decode_latin1;
 use litellm_router_core::{Op, parse_model_name};
 use serde_json::{Map, Value};
+use tracing::Instrument;
 
 use crate::{
     CallType, Ended, Error, Gateway, RequestId,
@@ -165,6 +172,21 @@ where
     hooks::around(gateway, identity, body, serve, raised)
         .await
         .unwrap_or_else(|ended| ended.response(E::ERRORS, call.request_id.as_deref()))
+}
+
+/// Runs `served`, a call answered in one piece, to its end even when the client leaves before it is
+/// answered. The provider works on such a call and bills it whoever still waits for it, so Python
+/// reads the answer and logs it too.
+pub(crate) async fn to_its_end(
+    served: impl Future<Output = Response> + Send + 'static,
+) -> Response {
+    match litellm_call_scope::spawn_in_call(served.in_current_span()).await {
+        Ok(response) => response,
+        Err(stopped) => match stopped.try_into_panic() {
+            Ok(panic) => resume_unwind(panic),
+            Err(_) => pending().await,
+        },
+    }
 }
 
 /// How the call of route `E` that `ended` failed, as the exception Python raises for it. How it
