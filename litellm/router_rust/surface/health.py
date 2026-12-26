@@ -291,7 +291,9 @@ class RustHealthCallbacks:
             and self._deployment_of(logged_id) is None
         )
 
-    def _caller_credential_failure(self, exception: object, sent: Mapping[str, object], deployment_id: object) -> bool:
+    def _caller_credential_failure(
+        self, exception: object, sent: Mapping[str, object], deployment_id: object, call_type: object
+    ) -> bool:
         """The call ran under a credential or target the caller sent in place of the deployment's own,
         so the failure is the caller's. ``sent`` holds the request's own values."""
         from litellm.router_utils.cooldown_handlers import (
@@ -303,7 +305,7 @@ class RustHealthCallbacks:
         if deployment is None or not isinstance(exception, BaseException):
             return False
         defaults: Final = {k: v for k, v in self._resolved.default_litellm_params.items() if v is not None}
-        details: Final = {"litellm_params": sent}
+        details: Final = {"litellm_params": sent, "call_type": call_type}
         status: Final[object] = raised_status(exception)
         if is_caller_credential_failure(deployment, defaults, details, status):
             return True
@@ -342,7 +344,7 @@ class RustHealthCallbacks:
                 exception=exception if isinstance(exception, BaseException) else None,
             )
             or is_caller_scoped_auth_failure(self._deployment_of(deployment_id), status)  # pyright: ignore[reportArgumentType]  # see above
-            or self._caller_credential_failure(exception, sent, deployment_id)
+            or self._caller_credential_failure(exception, sent, deployment_id, logged.get("call_type"))
         )
         return {
             "outside_deployment": outside,
@@ -460,7 +462,7 @@ class RustHealthCallbacks:
         deployment: Final = self._deployment_of(deployment_id)
         if is_caller_scoped_auth_failure(deployment, exception_status):  # pyright: ignore[reportArgumentType]  # see above
             return None
-        if self._caller_credential_failure(exception, kwargs, deployment_id):
+        if self._caller_credential_failure(exception, kwargs, deployment_id, model_call_details.get("call_type")):
             return None
         return self._handle.report_failure(
             deployment_id,

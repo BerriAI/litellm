@@ -123,27 +123,23 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
     }
 )
 _OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization", "openai-organization", "openai-project"})
-_AZURE_CREDENTIAL_HEADERS: Final = frozenset({"authorization", "api-key", "ocp-apim-subscription-key"})
-_AWS_CREDENTIAL_HEADERS: Final = frozenset({"authorization", "x-amz-security-token"})
 _CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
         "openai": _OPENAI_CREDENTIAL_HEADERS,
         "text-completion-openai": _OPENAI_CREDENTIAL_HEADERS,
-        "azure": _AZURE_CREDENTIAL_HEADERS,
-        "azure_text": _AZURE_CREDENTIAL_HEADERS,
-        "azure_ai": _AZURE_CREDENTIAL_HEADERS | {"x-api-key"},
-        "anthropic": frozenset({"authorization", "x-api-key"}),
-        "gemini": frozenset({"authorization", "x-goog-api-key"}),
-        "chatgpt": frozenset({"authorization", "chatgpt-account-id"}),
-        "bedrock": _AWS_CREDENTIAL_HEADERS,
-        "bedrock_mantle": _AWS_CREDENTIAL_HEADERS | {"openai-project"},
-        "sagemaker": _AWS_CREDENTIAL_HEADERS,
-        "sagemaker_chat": _AWS_CREDENTIAL_HEADERS,
-        "sagemaker_nova": _AWS_CREDENTIAL_HEADERS,
+        "gemini": frozenset({"x-goog-api-key"}),
     }
 )
-_PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(itertools.chain.from_iterable(_CREDENTIAL_HEADERS_BY_PROVIDER.values()))
-_GENERIC_KEY_HEADERS: Final = frozenset({"authorization", "x-api-key", "api-key"})
+_NATIVE_MESSAGES_CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {"anthropic": frozenset({"x-api-key"})}
+)
+_NATIVE_MESSAGES_CALL_TYPES: Final = frozenset({"anthropic_messages", "aanthropic_messages"})
+_NO_HEADERS: Final[frozenset[str]] = frozenset()
+_PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
+    itertools.chain.from_iterable(
+        (*_CREDENTIAL_HEADERS_BY_PROVIDER.values(), *_NATIVE_MESSAGES_CREDENTIAL_HEADERS_BY_PROVIDER.values())
+    )
+)
 _API_KEY_HEADERS: Final = ("x-api-key", "api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
 _HEADERS_ADAPTER: Final = TypeAdapter(Mapping[object, object])
@@ -1038,7 +1034,12 @@ def is_caller_credential_failure(
         for field in _CALLER_FIELDS_BY_PROVIDER.get(provider or "", ())
         if _blamed(field.blamed_for, status) and call_params.get(field.name)
     )
-    sent_headers: Final = _caller_credential_headers(call_params, provider) if _blamed(_AUTH_REJECTED, status) else ()
+    native_messages: Final = model_call_details.get("call_type") in _NATIVE_MESSAGES_CALL_TYPES
+    sent_headers: Final = (
+        _caller_credential_headers(call_params, provider or "", native_messages)
+        if _blamed(_AUTH_REJECTED, status)
+        else ()
+    )
     if not sent and not sent_headers:
         return False
     configured_by_precedence: Final = _configured_by_precedence(deployment, router_defaults)
@@ -1047,12 +1048,17 @@ def is_caller_credential_failure(
     ) or not _configured_credential_headers(configured_by_precedence).issuperset(sent_headers)
 
 
-def _caller_credential_headers(call_params: Mapping[str, object], provider: str | None) -> tuple[tuple[str, str], ...]:
-    read_by_provider: Final = _CREDENTIAL_HEADERS_BY_PROVIDER.get(provider or "", _GENERIC_KEY_HEADERS)
+def _caller_credential_headers(
+    call_params: Mapping[str, object], provider: str, native_messages: bool
+) -> tuple[tuple[str, str], ...]:
+    """The credential headers the caller sent that the provider authenticates the call with on this route."""
+    read_by_provider: Final = _CREDENTIAL_HEADERS_BY_PROVIDER.get(provider, _NO_HEADERS) | (
+        _NATIVE_MESSAGES_CREDENTIAL_HEADERS_BY_PROVIDER.get(provider, _NO_HEADERS) if native_messages else _NO_HEADERS
+    )
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))
         for entry in _provider_specific_entries(call_params.get("provider_specific_header"))
-        if provider is not None and provider in _entry_providers(entry)
+        if provider in _entry_providers(entry, native_messages)
     )
     sent: Final = itertools.chain.from_iterable(
         headers.items() for headers in (*_credential_header_mappings((call_params,)), *scoped)
@@ -1093,9 +1099,9 @@ def _provider_specific_entries(value: object) -> tuple[Mapping[str, object], ...
     return tuple(entry for entry in entries if entry is not None)
 
 
-def _entry_providers(entry: Mapping[str, object]) -> frozenset[str]:
+def _entry_providers(entry: Mapping[str, object], native_messages: bool) -> frozenset[str]:
     providers: Final = entry.get("custom_llm_provider")
-    if entry.get("native_anthropic_messages_only") is True or not isinstance(providers, str):
+    if (entry.get("native_anthropic_messages_only") is True and not native_messages) or not isinstance(providers, str):
         return frozenset()
     return frozenset(name.strip() for name in providers.split(","))
 

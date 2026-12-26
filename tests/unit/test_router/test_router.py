@@ -16852,50 +16852,10 @@ async def _shared_deployments_cooled_after(
             id="openai_authorization_in_extra_headers",
         ),
         pytest.param(
-            {"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"},
-            {"extra_headers": {"x-api-key": "caller-key"}},
-            litellm.AuthenticationError,
-            id="anthropic_x_api_key_in_extra_headers",
-        ),
-        pytest.param(
-            {"model": "azure/gpt-6.2-sol", **_AZURE_DEPLOYMENT},
-            {"extra_headers": {"api-key": "caller-key"}},
-            litellm.AuthenticationError,
-            id="azure_api_key_in_extra_headers",
-        ),
-        pytest.param(
-            {"model": "azure/gpt-6.2-sol", **_AZURE_DEPLOYMENT},
-            {"extra_headers": {"Ocp-Apim-Subscription-Key": "caller-key"}},
-            litellm.AuthenticationError,
-            id="azure_apim_subscription_key_in_extra_headers",
-        ),
-        pytest.param(
             {"model": "gemini/gemini-4-neon", "api_key": "configured-key"},
             {"extra_headers": {"x-goog-api-key": "caller-key"}},
             litellm.AuthenticationError,
             id="gemini_x_goog_api_key_in_extra_headers",
-        ),
-        pytest.param(
-            {"model": "openrouter/openai/gpt-6.2-sol", "api_key": "configured-key"},
-            {"extra_headers": {"Authorization": _CALLER_BEARER}},
-            litellm.AuthenticationError,
-            id="authorization_on_a_provider_without_its_own_header_list",
-        ),
-        pytest.param(
-            {"model": "deepseek/deepseek-chat", "api_key": "configured-key"},
-            {"extra_headers": {"x-api-key": "caller-key"}},
-            litellm.AuthenticationError,
-            id="key_header_on_a_provider_without_its_own_header_list",
-        ),
-        pytest.param(
-            {
-                "model": "azure_ai/claude-haiku-5-5",
-                "api_base": "https://litellm-qa.services.ai.azure.com",
-                "api_key": "configured-key",
-            },
-            {"extra_headers": {"x-api-key": "caller-key"}},
-            litellm.AuthenticationError,
-            id="azure_ai_claude_x_api_key_in_extra_headers",
         ),
     ],
 )
@@ -17096,6 +17056,34 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
             None,
             id="provider_account_header_on_a_provider_without_its_own_header_list",
         ),
+        pytest.param(
+            {"model": "deepseek/deepseek-chat", "api_key": "configured-key"},
+            {"extra_headers": {"x-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="key_header_on_a_provider_without_a_header_list",
+        ),
+        pytest.param(
+            {"model": "openrouter/openai/gpt-6.2-sol", "api_key": "configured-key"},
+            {"extra_headers": {"Authorization": _CALLER_BEARER}},
+            litellm.AuthenticationError,
+            None,
+            id="authorization_on_a_provider_without_a_header_list",
+        ),
+        pytest.param(
+            {"model": "azure/gpt-6.2-sol", **_AZURE_DEPLOYMENT},
+            {"extra_headers": {"api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="azure_chat_sends_its_own_key_beside_a_caller_api_key",
+        ),
+        pytest.param(
+            {"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"},
+            {"extra_headers": {"x-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="anthropic_chat_sends_its_own_key_over_a_caller_x_api_key",
+        ),
     ],
 )
 async def test_router_failure_a_caller_field_cannot_cause_cools_down_the_shared_deployment(
@@ -17143,22 +17131,42 @@ async def test_router_caller_organization_is_compared_with_the_deployment_creden
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-async def test_router_caller_chatgpt_account_header_leaves_the_shared_deployment_routable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("caller_fields", "cooled"),
+    [
+        pytest.param({"extra_headers": {"x-api-key": "caller-key"}}, False, id="caller_x_api_key"),
+        pytest.param(
+            {
+                "provider_specific_header": {
+                    "custom_llm_provider": "anthropic",
+                    "native_anthropic_messages_only": True,
+                    "extra_headers": {"x-api-key": "caller-key"},
+                }
+            },
+            False,
+            id="native_messages_provider_specific_header",
+        ),
+        pytest.param({"extra_headers": {"x-api-key": "configured-key"}}, True, id="echoed_deployment_key"),
+        pytest.param({"extra_headers": {"X-Request-Id": "req-caller"}}, True, id="no_credential_header"),
+    ],
+)
+async def test_router_messages_failure_under_a_caller_x_api_key_leaves_the_anthropic_deployment_routable(
+    caller_fields: Mapping[str, object], cooled: bool
 ) -> None:
-    monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
-    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
-    (tmp_path / "auth.json").write_text(
-        json.dumps({"access_token": "configured-token", "account_id": "account-configured", "expires_at": 4102444800})
-    )
-    router: Final = _shared_pair_router({"model": "chatgpt/gpt-6.2-sol"})
+    router: Final = _shared_pair_router({"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"})
 
-    assert (
-        await _shared_deployments_cooled_after(
-            router, litellm.AuthenticationError, {"extra_headers": {"ChatGPT-Account-Id": "account-caller"}}
+    with pytest.raises(litellm.AuthenticationError):
+        await router.aanthropic_messages(
+            model="shared-model",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            mock_response=litellm.AuthenticationError(
+                message="The provider refused the request.", llm_provider="anthropic", model="m"
+            ),
+            **caller_fields,
         )
-        is False
-    )
+
+    assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
