@@ -32,8 +32,10 @@ const python = (process.env.LITELLM_PYTHON ?? "python3").split(" ");
 // canonical form regardless of interpreter, so the generated file is stable.
 const dumpSpec = (appImports) =>
   [
-    "import inspect, json, sys",
+    "import asyncio, inspect, json, sys",
     ...appImports,
+    "from litellm.proxy._lazy_features import load_lazy_features",
+    "asyncio.run(load_lazy_features(app, frozenset({'skill_hub'})))",
     "from fastapi.routing import APIRoute",
     "for route in app.routes:",
     "    if isinstance(route, APIRoute):",

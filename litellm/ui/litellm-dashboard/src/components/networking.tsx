@@ -7033,11 +7033,20 @@ export const uploadSkillHubSkill = (
   accessToken: string,
   file: File,
   version: string,
-  { skill, metadata }: { skill?: components["schemas"]["SkillHubSkill"]; metadata?: SkillUploadMetadata } = {},
+  {
+    skill,
+    metadata,
+    visibility,
+  }: {
+    skill?: components["schemas"]["SkillHubSkill"];
+    metadata?: SkillUploadMetadata;
+    visibility?: "public" | "private";
+  } = {},
 ): Promise<SkillMutationResponse> => {
   const body = new FormData();
   body.append("file", file);
   if (version.trim()) body.append("version", version.trim());
+  if (!skill && visibility) body.append("visibility", visibility);
   if (!skill && metadata) body.append("metadata", JSON.stringify(metadata));
   if (skill?.updated_at) body.append("expected_updated_at", skill.updated_at);
   return skill
@@ -7048,9 +7057,15 @@ export const uploadSkillHubSkill = (
 export const deleteSkillHubSkill = (accessToken: string, name: string) =>
   apiClient.delete(`/skill-hub/skills/${encodeURIComponent(name)}`, { accessToken });
 
+export const setSkillHubVisibility = (accessToken: string, name: string, visibility: "public" | "private") =>
+  apiClient.post<components["schemas"]["SkillHubSkill"]>(
+    `/skill-hub/skills/${encodeURIComponent(name)}/${visibility === "public" ? "publish" : "unpublish"}`,
+    { accessToken },
+  );
+
 export const listSkillSubmissions = (
   accessToken: string,
-  query: { limit: number; offset: number },
+  query: { limit: number; offset: number; status?: "pending_review" },
 ): Promise<components["schemas"]["SkillHubSubmissionList"]> =>
   apiClient.get("/skill-hub/submissions", { accessToken, query });
 
@@ -7064,7 +7079,7 @@ export const reviewSkillSubmission = (
   accessToken: string,
   id: string,
   action: "approve" | "reject",
-  body?: components["schemas"]["SkillHubRejection"],
+  body?: components["schemas"]["SkillHubApproval"] | components["schemas"]["SkillHubRejection"],
 ): Promise<components["schemas"]["SkillHubReviewResponse"]> =>
   apiClient.put(`/skill-hub/submissions/${encodeURIComponent(id)}/${action}`, { accessToken, body });
 

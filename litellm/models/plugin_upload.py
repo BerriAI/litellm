@@ -3,7 +3,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from types import MappingProxyType
-from typing import Literal, Protocol
+from typing import Literal, Protocol, TypeAlias
+
+SkillVisibility: TypeAlias = Literal["public", "private"]
 
 
 def has_agent_skill_metadata(manifest: Mapping[str, object]) -> bool:
@@ -60,6 +62,7 @@ class PluginPublication:
     created_by: str | None
     content: bytes | None = None
     review: PluginReview | None = None
+    visibility: SkillVisibility | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +155,8 @@ class PluginUploadStore(Protocol):
     async def create(self, upload: PluginUpload) -> str | None: ...
 
     async def get_plugin(self, name: str) -> PluginSnapshot | None: ...
+
+    async def set_visibility(self, snapshot: PluginSnapshot, enabled: bool, owner_id: str | None) -> bool: ...
 
     async def publish(
         self, publication: PluginPublication, expected: PluginPublicationBase | None = None

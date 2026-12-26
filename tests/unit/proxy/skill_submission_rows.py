@@ -25,8 +25,9 @@ class SubmissionRows:
         return next((row for row in self.rows if row.id == where["id"]), None)
 
     async def find_first(self, where: Mapping[str, object]) -> prisma_models.LiteLLM_SkillSubmission | None:
-        row: Final = await self.find_unique(where)
-        return None if row is None or where.get("submitted_by", row.submitted_by) != row.submitted_by else row
+        return next(
+            (row for row in self.rows if all(getattr(row, key) == value for key, value in where.items())), None
+        )
 
     async def update(
         self,
