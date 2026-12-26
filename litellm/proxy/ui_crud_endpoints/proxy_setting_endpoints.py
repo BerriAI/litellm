@@ -3,7 +3,8 @@ import asyncio
 import json
 import os
 from collections import Counter
-from collections.abc import ItemsView, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, ItemsView, Mapping, MutableMapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -98,6 +99,8 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_ALLOWED_IPS: Final = TypeAdapter(tuple[JsonValue, ...])
+_SETTINGS_ROW: Final = TypeAdapter(dict[str, JsonValue])
 
 
 JsonSchemaItems: Final = TypedDict(
@@ -783,19 +786,44 @@ async def get_allowed_ips():
     return {"data": _allowed_ip}
 
 
+def _config_owned_allowed_ips(owned: ConfigOwnedKeyError) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={
+            "error": str(owned),
+            "keys": (owned.key,),
+            "section": owned.section,
+            "stored_database_value_ignored": owned.shadows_db_value,
+        },
+    )
+
+
 def _store_allowed_ips(general_settings: MutableMapping[str, object], allowed_ips: Sequence[str]) -> None:
     try:
         general_settings["allowed_ips"] = list(allowed_ips)
     except ConfigOwnedKeyError as owned:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": str(owned),
-                "keys": (owned.key,),
-                "section": owned.section,
-                "stored_database_value_ignored": owned.shadows_db_value,
-            },
-        ) from owned
+        raise _config_owned_allowed_ips(owned) from owned
+
+
+@dataclass(frozen=True, slots=True)
+class _AllowedIpRemoval:
+    row: Mapping[str, JsonValue]
+    before: tuple[JsonValue, ...]
+    after: tuple[JsonValue, ...]
+
+
+def _allowed_ip_removal(ip: str) -> Callable[[object], tuple[object, _AllowedIpRemoval | None]]:
+    def remove(stored: object) -> tuple[object, _AllowedIpRemoval | None]:
+        if not isinstance(stored, Mapping):
+            return None, None
+        row: Final = _SETTINGS_ROW.validate_python(stored)
+        before: Final = _ALLOWED_IPS.validate_python(row.get("allowed_ips") or ())
+        after: Final = tuple(address for address in before if address != ip)
+        kept: Final = {key: value for key, value in row.items() if key != "allowed_ips"}
+        saved: Final[Mapping[str, JsonValue]] = {**kept, "allowed_ips": list(after)} if after else kept
+        return (None if after == before else saved), _AllowedIpRemoval(row if after == before else saved, before, after)
+
+    return remove
 
 
 @router.post(
@@ -857,6 +885,7 @@ async def add_allowed_ip(
     return {
         "message": f"IP {ip_address.ip} address added successfully",
         "status": "success",
+        "allowed_ips": _ALLOWED_IPS.validate_python(config["general_settings"]["allowed_ips"]),
     }
 
 
@@ -872,40 +901,60 @@ async def delete_allowed_ip(
     from litellm.proxy.proxy_server import (
         create_config_audit_log,
         general_settings,
+        prisma_client,
         proxy_config,
+        store_model_in_db,
     )
 
     _allowed_ips: Final[Sequence[str]] = general_settings.get("allowed_ips") or ()
     if ip_address.ip not in _allowed_ips:
         raise HTTPException(status_code=404, detail="IP address not found")
-    _store_allowed_ips(general_settings, tuple(ip for ip in _allowed_ips if ip != ip_address.ip))
-
-    # Load existing config
-    config: Final = await proxy_config.get_config()
-    verbose_proxy_logger.debug("Loaded config: %s", config)
-    if "general_settings" not in config:
-        config["general_settings"] = {}
-
-    if "allowed_ips" not in config["general_settings"]:
-        config["general_settings"]["allowed_ips"] = []
-
-    before_allowed_ips: Final = list(config["general_settings"]["allowed_ips"])
-    if ip_address.ip in config["general_settings"]["allowed_ips"]:
-        config["general_settings"]["allowed_ips"].remove(ip_address.ip)
-
-    await proxy_config.save_config(new_config=config)
-
-    asyncio.create_task(
-        create_config_audit_log(
-            param_name="general_settings",
-            action="deleted",
-            before_value={"allowed_ips": before_allowed_ips},
-            after_value={"allowed_ips": config["general_settings"]["allowed_ips"]},
-            user_api_key_dict=user_api_key_dict,
+    if isinstance(general_settings, SettingsStore) and general_settings.owned_by_config("allowed_ips"):
+        raise _config_owned_allowed_ips(
+            ConfigOwnedKeyError(
+                "general_settings", "allowed_ips", shadows_db_value=general_settings.shadows_db_value("allowed_ips")
+            )
         )
-    )
 
-    return {"message": f"IP {ip_address.ip} deleted successfully", "status": "success"}
+    stores_settings: Final = store_model_in_db is True or general_settings.get("store_model_in_db") is True
+    removal: Final = (
+        await ConfigRepository(prisma_client, use_writer=True).edit_param(
+            "general_settings", _allowed_ip_removal(ip_address.ip)
+        )
+        if stores_settings
+        else _allowed_ip_removal(ip_address.ip)({"allowed_ips": list(_allowed_ips)})[1]
+    )
+    if removal is None:
+        raise HTTPException(
+            status_code=409,
+            detail="general_settings is missing from the database or is not a JSON object there, "
+            "so the allowed IP was not deleted. Fix that row and try again.",
+        )
+    if stores_settings:
+        proxy_config.settings.apply_db_row("general_settings", removal.row)
+    if "allowed_ips" in removal.row:
+        general_settings["allowed_ips"] = removal.row["allowed_ips"]
+    elif "allowed_ips" in general_settings:
+        del general_settings["allowed_ips"]
+    if stores_settings:
+        await invalidate_config_param("general_settings")
+
+    if removal.after != removal.before:
+        asyncio.create_task(
+            create_config_audit_log(
+                param_name="general_settings",
+                action="deleted",
+                before_value={"allowed_ips": list(removal.before)},
+                after_value={"allowed_ips": removal.row.get("allowed_ips")},
+                user_api_key_dict=user_api_key_dict,
+            )
+        )
+
+    return {
+        "message": f"IP {ip_address.ip} deleted successfully",
+        "status": "success",
+        "allowed_ips": removal.row.get("allowed_ips"),
+    }
 
 
 def _resolve_non_null_variant(field_info: JsonSchemaNode) -> JsonSchemaNode:
