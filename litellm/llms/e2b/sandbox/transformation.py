@@ -81,6 +81,7 @@ class E2BSandboxConfig(BaseSandboxConfig):
         if metadata:
             body["metadata"] = metadata
 
+        expires_at: Final = time.time() + lifetime_seconds
         response: Final = await self._http(client).post(
             url=join_api_base(base, "sandboxes"),
             headers={"X-API-Key": key, "Content-Type": "application/json"},
@@ -100,7 +101,7 @@ class E2BSandboxConfig(BaseSandboxConfig):
             "traffic_access_token": data.get("trafficAccessToken"),
             "api_key": key,
             "api_base": base,
-            SANDBOX_EXPIRES_AT_KEY: time.time() + lifetime_seconds,
+            SANDBOX_EXPIRES_AT_KEY: expires_at,
         }
         return handle
 

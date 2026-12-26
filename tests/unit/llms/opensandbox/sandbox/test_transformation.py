@@ -63,12 +63,23 @@ async def test_acreate_sandbox_builds_the_handle_from_a_running_create_response(
 
 
 @pytest.mark.asyncio
-async def test_acreate_sandbox_records_when_the_requested_lifetime_ends(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(opensandbox_transformation.time, "time", lambda: 1_000.0)
-    client, _ = _sandbox_api(RUNNING)
+async def test_acreate_sandbox_counts_the_requested_lifetime_from_before_the_readiness_wait(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = [1_000.0]
+    monkeypatch.setattr(opensandbox_transformation.time, "time", lambda: clock[0])
+
+    def respond_ten_seconds_later(request: httpx.Request) -> httpx.Response:
+        clock[0] += 10
+        if request.method == "POST":
+            return httpx.Response(202, json=PENDING)
+        return httpx.Response(200, json=EXECD_ENDPOINT if "/endpoints/" in request.url.path else RUNNING)
 
     handle = await OpenSandboxSandboxConfig().acreate_sandbox(
-        api_key="osb_key", api_base=API_BASE, timeout=45, client=client
+        api_key="osb_key",
+        api_base=API_BASE,
+        timeout=45,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond_ten_seconds_later)),
     )
 
     assert handle.hidden_params["expires_at"] == 1_045.0

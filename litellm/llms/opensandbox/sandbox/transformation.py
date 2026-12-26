@@ -106,6 +106,7 @@ class OpenSandboxSandboxConfig(BaseSandboxConfig):
             secure_access=secure_access,
         )
 
+        expires_at: Final = time.time() + (timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT)
         response: Final = await self._http(client).post(
             url=join_api_base(base, "sandboxes"),
             headers=self._lifecycle_headers(key),
@@ -141,7 +142,7 @@ class OpenSandboxSandboxConfig(BaseSandboxConfig):
             "execd_endpoint": endpoint,
             "execd_headers": endpoint_headers,
             "use_server_proxy": use_server_proxy,
-            SANDBOX_EXPIRES_AT_KEY: time.time() + (timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT),
+            SANDBOX_EXPIRES_AT_KEY: expires_at,
         }
         return handle
 
