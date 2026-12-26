@@ -1,13 +1,17 @@
 pub mod anthropic;
+pub mod anthropic_google_cloud;
 pub mod aws_textract;
 pub mod azure_ai;
 pub mod base_llm;
 pub mod bedrock;
 pub mod bedrock_mantle;
+pub mod bigmodel;
 pub mod cohere;
+pub mod databricks;
 pub mod deepseek;
 pub mod edenai;
 mod error;
+pub mod github_copilot;
 pub mod minimax;
 pub mod mistral;
 pub mod nace;

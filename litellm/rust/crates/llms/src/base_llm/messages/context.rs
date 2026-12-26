@@ -59,6 +59,8 @@ pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub supports_per_turn_effort: bool,
     #[serde(default)]
+    pub supports_server_side_fallback: bool,
+    #[serde(default)]
     pub effort_tiers: SupportedEffortTiers,
     #[serde(default)]
     pub bedrock: BedrockCapabilities,
@@ -133,6 +135,7 @@ impl Default for MessagesModelCapabilities {
             supports_speed: false,
             supports_mid_conversation_system: false,
             supports_per_turn_effort: false,
+            supports_server_side_fallback: false,
             effort_tiers: SupportedEffortTiers::default(),
             bedrock: BedrockCapabilities::default(),
         }
@@ -198,6 +201,9 @@ pub struct ThinkingContext {
     /// a model that always thinks.
     pub warns_dropped_disabled_thinking: bool,
     pub keeps_clear_thinking_edits: bool,
+    /// The provider reads `reasoning_effort`, `output_config.effort` and `temperature` itself, so
+    /// they are sent as given.
+    pub keeps_effort_params: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -230,6 +236,7 @@ impl MessagesTransformContext {
                 keeps_display_updates: false,
                 warns_dropped_disabled_thinking: false,
                 keeps_clear_thinking_edits: false,
+                keeps_effort_params: false,
             },
             drop_params,
             drops_unsupported_params: false,
@@ -260,6 +267,17 @@ impl MessagesTransformContext {
         Self {
             thinking: ThinkingContext {
                 keeps_clear_thinking_edits: true,
+                ..self.thinking
+            },
+            ..*self
+        }
+    }
+
+    #[must_use]
+    pub fn keeping_effort_params(&self) -> Self {
+        Self {
+            thinking: ThinkingContext {
+                keeps_effort_params: true,
                 ..self.thinking
             },
             ..*self

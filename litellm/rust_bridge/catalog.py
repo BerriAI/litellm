@@ -98,6 +98,8 @@ class Feature(str, Enum):
     MODEL_ALIAS_MAP = "model_alias_map"
     """A model that litellm.model_alias_map rewrites before the call."""
     LATEST_ALIAS = "latest_alias"
+    GITHUB_COPILOT_SESSION = "github_copilot_session"
+    """A named credential or GitHub App login, whose session Python attaches and refreshes."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,12 +206,30 @@ RULES: Final[Rules] = (
         targets=frozenset({Target.CHAT_COMPLETIONS, Target.RESPONSES, Target.MESSAGES_PASSTHROUGH}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY, features=MESSAGES_PYTHON_FEATURES),
+    RouteRule(
+        Route.MESSAGES,
+        Rollout.PYTHON_ONLY,
+        providers=frozenset({"github_copilot"}),
+        features=frozenset({Feature.GITHUB_COPILOT_SESSION}),
+    ),
     # Outside anthropic, these providers serve native Messages only for Claude, so the target, not the provider,
     # decides: their other models translate on Python, also when `_rust_only_refusal` has no target.
     RouteRule(
         Route.MESSAGES,
         Rollout.RUST_REQUIRED,
-        providers=frozenset({"anthropic", "azure_ai", "bedrock", "bedrock_mantle", "vertex_ai"}),
+        providers=frozenset(
+            {
+                "anthropic",
+                "anthropic_google_cloud",
+                "azure_ai",
+                "bedrock",
+                "bedrock_mantle",
+                "bigmodel",
+                "databricks",
+                "github_copilot",
+                "vertex_ai",
+            }
+        ),
         targets=frozenset({Target.MESSAGES}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY),

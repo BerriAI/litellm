@@ -5,7 +5,12 @@
 //! that split: `validate_environment` shapes the forwarded headers and names the credential
 //! as an [`AuthScheme`], and [`resolve_auth`] turns the scheme into headers and a signer.
 
-use litellm_auth::{AuthServices, CredentialPlacement, TokenProviderHandle};
+use std::{fmt, sync::Arc};
+
+use futures_util::future::BoxFuture;
+use litellm_auth::{
+    AuthServices, CredentialPlacement, TokenProviderHandle, client_credentials::ClientCredentials,
+};
 use litellm_auth_azure::AzureAuthInputs;
 use litellm_secret_value::SecretValue;
 
@@ -55,6 +60,13 @@ pub enum AuthScheme {
     /// Vertex params. [`log_in_to_vertex`] runs it before the URL is built, since the login can
     /// name the project the URL is addressed to.
     GcpAccessToken { params: Box<VertexParams> },
+    /// The same Google login for a route that names its own credentials and project, so none of
+    /// Vertex AI's environment variables apply.
+    GoogleLogin(Box<GoogleLogin>),
+    /// A bearer from an OAuth client credentials exchange, set under Python's `Authorization` key.
+    ClientCredentials(Box<ClientCredentials>),
+    /// A login only Python implements, such as the provider's own SDK, asked of the host.
+    HostLogin(Box<HostLogin>),
     /// AWS SigV4 over the bytes that go on the wire, so the handler signs after the body is
     /// serialized.
     AwsSigV4 {
@@ -63,6 +75,61 @@ pub enum AuthScheme {
         credentials: Box<AwsCredentialSource>,
         caller_headers: CallerSigningHeaders,
     },
+}
+
+/// What a Google login outside Vertex AI runs from, and what it must resolve.
+#[derive(Clone, Debug)]
+pub struct GoogleLogin {
+    /// The credentials JSON or its path. Without any, application default credentials log in.
+    pub credentials: Option<SecretValue>,
+    pub project: Option<String>,
+    /// A token to send in place of the one the login mints, which then only names the project.
+    pub token: Option<SecretValue>,
+    /// The error when neither the call nor its credentials name a project.
+    pub missing_project: litellm_auth::Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostLogin {
+    pub provider: &'static str,
+    pub model: String,
+    pub key: Option<SecretValue>,
+    pub api_base: Option<String>,
+    /// The error of a call without a host to log it in.
+    pub unhosted: litellm_auth::Error,
+}
+
+/// What a host's login settled: every header the call goes out with, and its base.
+#[derive(Clone, PartialEq, Eq, veil::Redact)]
+pub struct HostSession {
+    #[redact(with = "[REDACTED]")]
+    pub headers: Headers,
+    pub api_base: String,
+}
+
+pub trait HostLogins: Send + Sync {
+    fn log_in(
+        &self,
+        login: HostLogin,
+        headers: Headers,
+    ) -> BoxFuture<'static, Result<HostSession, litellm_auth::Error>>;
+}
+
+/// The logins a call's host runs: Entra ID token sources and the providers only Python logs in.
+#[derive(Clone, Default)]
+pub struct AuthHosts {
+    pub azure_ad_tokens: AzureAdTokenHosts,
+    pub logins: Option<Arc<dyn HostLogins>>,
+}
+
+impl fmt::Debug for AuthHosts {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthHosts")
+            .field("azure_ad_tokens", &self.azure_ad_tokens)
+            .field("logins", &self.logins.is_some())
+            .finish()
+    }
 }
 
 impl AuthScheme {
@@ -152,10 +219,11 @@ pub struct Authenticated {
 }
 
 /// What a login before the URL resolved about where the call goes: the project a Vertex AI
-/// login names.
+/// login names, or the base a host's login found.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoggedIn {
     pub project: Option<String>,
+    pub api_base: Option<String>,
 }
 
 /// The scheme steps that must run before the URL is built: an Entra ID scheme takes the token
@@ -163,12 +231,57 @@ pub struct LoggedIn {
 pub async fn prepare_auth(
     services: &AuthServices,
     validated: ValidatedEnvironment,
-    azure_ad_token_hosts: AzureAdTokenHosts,
+    hosts: AuthHosts,
     secrets: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<(ValidatedEnvironment, LoggedIn), crate::Error> {
-    let validated = validated.with_azure_ad_token_hosts(azure_ad_token_hosts)?;
-    let (validated, project) = log_in_to_vertex(services, validated, secrets).await?;
-    Ok((validated, LoggedIn { project }))
+    let ValidatedEnvironment { headers, auth } =
+        validated.with_azure_ad_token_hosts(hosts.azure_ad_tokens)?;
+    match auth {
+        AuthScheme::ClientCredentials(credentials) => {
+            let token = services
+                .client_credentials
+                .exchange(&credentials)
+                .await
+                .map_err(|failure| {
+                    litellm_http::Error::upstream(
+                        failure.status,
+                        format!("OAuth M2M token request failed: {failure}"),
+                    )
+                })?;
+            Ok((
+                ValidatedEnvironment {
+                    headers: with_python_authorization_bearer(headers, token.expose()),
+                    auth: AuthScheme::Forwarded,
+                },
+                LoggedIn::default(),
+            ))
+        }
+        AuthScheme::HostLogin(login) => {
+            let logins = hosts.logins.ok_or_else(|| login.unhosted.clone())?;
+            let session = logins.log_in(*login, headers).await?;
+            Ok((
+                ValidatedEnvironment {
+                    headers: session.headers,
+                    auth: AuthScheme::Forwarded,
+                },
+                LoggedIn {
+                    api_base: Some(session.api_base),
+                    ..LoggedIn::default()
+                },
+            ))
+        }
+        auth => {
+            let (validated, project) =
+                log_in_to_vertex(services, ValidatedEnvironment { headers, auth }, secrets).await?;
+            Ok((
+                validated,
+                LoggedIn {
+                    project,
+                    ..LoggedIn::default()
+                },
+            ))
+        }
+    }
 }
 
 /// Logs a Claude on Vertex AI call in before its URL is built, as Python's
@@ -181,8 +294,10 @@ pub async fn log_in_to_vertex(
     secrets: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<(ValidatedEnvironment, Option<String>), litellm_auth::Error> {
     let ValidatedEnvironment { headers, auth } = validated;
-    let AuthScheme::GcpAccessToken { params } = auth else {
-        return Ok((ValidatedEnvironment { headers, auth }, None));
+    let params = match auth {
+        AuthScheme::GcpAccessToken { params } => params,
+        AuthScheme::GoogleLogin(login) => return log_in_to_google(services, headers, *login).await,
+        auth => return Ok((ValidatedEnvironment { headers, auth }, None)),
     };
     let login = services
         .vertex_login
@@ -200,6 +315,31 @@ pub async fn log_in_to_vertex(
             auth: AuthScheme::Forwarded,
         },
         Some(login.project_id),
+    ))
+}
+
+async fn log_in_to_google(
+    services: &AuthServices,
+    headers: Headers,
+    login: GoogleLogin,
+) -> Result<(ValidatedEnvironment, Option<String>), litellm_auth::Error> {
+    let minted = services
+        .vertex_login
+        .token(
+            login.credentials.map(|text| text.expose().to_owned()),
+            login.project,
+        )
+        .await?;
+    let project = minted.project_id.ok_or(login.missing_project)?;
+    Ok((
+        ValidatedEnvironment {
+            headers,
+            auth: AuthScheme::Credential {
+                placement: CredentialPlacement::Bearer,
+                secret: login.token.unwrap_or(minted.token),
+            },
+        },
+        Some(project),
     ))
 }
 
@@ -261,12 +401,17 @@ pub async fn resolve_auth(
                 subject: "Azure AD token without a Python host",
             },
         )),
-        // `log_in_to_vertex` logs in and forwards the token before auth resolves.
-        AuthScheme::GcpAccessToken { .. } => Err(litellm_auth::Error::CredentialAcquisition(
-            litellm_auth::ErrorDetail::Unresolved {
-                subject: "Vertex AI token without its login",
-            },
-        )),
+        // `prepare_auth` logs in and forwards the token before auth resolves.
+        AuthScheme::ClientCredentials(_) | AuthScheme::HostLogin(_) => Err(
+            litellm_auth::Error::CredentialAcquisition(litellm_auth::ErrorDetail::Unresolved {
+                subject: "bearer without its login",
+            }),
+        ),
+        AuthScheme::GcpAccessToken { .. } | AuthScheme::GoogleLogin(_) => Err(
+            litellm_auth::Error::CredentialAcquisition(litellm_auth::ErrorDetail::Unresolved {
+                subject: "Google token without its login",
+            }),
+        ),
         AuthScheme::AwsSigV4 {
             region,
             service,
@@ -379,6 +524,121 @@ mod tests {
         let authenticated = resolve(forwarded.clone(), AuthScheme::Forwarded).await;
         assert_eq!(authenticated.headers, forwarded);
         assert!(authenticated.signer.is_none());
+    }
+
+    struct EchoingHost;
+
+    impl HostLogins for EchoingHost {
+        fn log_in(
+            &self,
+            login: HostLogin,
+            headers: Headers,
+        ) -> BoxFuture<'static, Result<HostSession, litellm_auth::Error>> {
+            Box::pin(async move {
+                Ok(HostSession {
+                    headers: headers
+                        .into_iter()
+                        .chain([("x-provider".to_owned(), login.provider.to_owned())])
+                        .collect(),
+                    api_base: "https://host.test".to_owned(),
+                })
+            })
+        }
+    }
+
+    #[rstest]
+    fn a_host_session_hides_its_headers_from_debug_output() {
+        let printed = format!(
+            "{:?}",
+            HostSession {
+                headers: headers(&[("Authorization", "credential-value")]),
+                api_base: "https://host.test".to_owned(),
+            }
+        );
+        assert!(!printed.contains("credential-value"), "{printed}");
+        assert!(printed.contains("[REDACTED]"), "{printed}");
+    }
+
+    fn missing_key() -> litellm_auth::Error {
+        litellm_auth::Error::MissingApiKey {
+            provider: "Test",
+            environment_variable: "TEST_API_KEY",
+        }
+    }
+
+    async fn prepare(
+        auth: AuthScheme,
+        hosts: AuthHosts,
+    ) -> Result<(ValidatedEnvironment, LoggedIn), crate::Error> {
+        prepare_auth(
+            &AuthServices::default(),
+            ValidatedEnvironment {
+                headers: headers(&[("x-trace", "1")]),
+                auth,
+            },
+            hosts,
+            &no_env,
+        )
+        .await
+    }
+
+    fn host_login() -> AuthScheme {
+        AuthScheme::HostLogin(Box::new(HostLogin {
+            provider: "test",
+            model: "m".into(),
+            key: None,
+            api_base: None,
+            unhosted: missing_key(),
+        }))
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_host_login_settles_the_headers_and_the_base() {
+        let hosts = AuthHosts {
+            logins: Some(Arc::new(EchoingHost)),
+            ..AuthHosts::default()
+        };
+        let (validated, logged_in) = prepare(host_login(), hosts).await.unwrap();
+        assert!(matches!(validated.auth, AuthScheme::Forwarded));
+        assert_eq!(
+            validated.headers,
+            headers(&[("x-trace", "1"), ("x-provider", "test")])
+        );
+        assert_eq!(logged_in.api_base.as_deref(), Some("https://host.test"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_host_login_without_a_host_is_its_missing_credential() {
+        assert_eq!(
+            prepare(host_login(), AuthHosts::default())
+                .await
+                .unwrap_err(),
+            crate::Error::Auth(missing_key())
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_exchange_is_an_upstream_failure() {
+        let failure = prepare(
+            AuthScheme::ClientCredentials(Box::new(ClientCredentials {
+                token_url: "not a url".into(),
+                client_id: "client".into(),
+                client_secret: SecretValue::new("hidden"),
+                scope: "all-apis",
+            })),
+            AuthHosts::default(),
+        )
+        .await
+        .unwrap_err();
+        let crate::Error::Http(failure) = failure else {
+            panic!("the exchange answered for the provider")
+        };
+        let (status, body) = failure.upstream_response().unwrap();
+        assert_eq!(status, 500);
+        assert!(body.starts_with("OAuth M2M token request failed: "));
     }
 
     #[derive(Debug)]

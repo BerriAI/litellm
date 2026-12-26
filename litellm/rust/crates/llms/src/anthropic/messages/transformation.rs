@@ -538,6 +538,18 @@ pub(crate) fn update_headers_with_anthropic_beta(
     merge_beta_headers(headers, feature_betas(request))
 }
 
+/// [`update_headers_with_anthropic_beta`] for a host outside Python's `NATIVE_COMPACTION_PROVIDERS`.
+pub(crate) fn update_headers_without_compaction_beta(
+    headers: Headers,
+    request: &MessagesRequest,
+) -> Headers {
+    let betas = feature_betas(request)
+        .into_iter()
+        .filter(|beta| *beta != AnthropicBeta::Compact20260904)
+        .collect();
+    merge_beta_headers(headers, betas)
+}
+
 pub(crate) fn update_headers_with_safeguards_beta(
     headers: Headers,
     request: &MessagesRequest,
@@ -1954,6 +1966,7 @@ mod tests {
                         keeps_display_updates: false,
                         warns_dropped_disabled_thinking: false,
                         keeps_clear_thinking_edits: false,
+                        keeps_effort_params: false,
                     },
                     drop_params: true,
                     drops_unsupported_params: false,

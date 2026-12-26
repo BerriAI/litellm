@@ -404,6 +404,7 @@ async fn azure_username_and_password_come_from_the_process_environment(
 
 #[rstest]
 #[case::anthropic("anthropic")]
+#[case::bigmodel("bigmodel")]
 #[case::deepseek("deepseek")]
 #[case::minimax("minimax")]
 #[tokio::test]

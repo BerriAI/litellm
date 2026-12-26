@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.get_model_cost_map import FALLBACK_GENERALIZATIO
 from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_UNPREFIXED_PROVIDERS: Final = frozenset({"anthropic_google_cloud", "databricks", "github_copilot"})
 
 
 class _Held:
@@ -84,7 +85,7 @@ def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str)
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
     from litellm.utils import is_known_non_reasoning_model
 
-    model: Final = fingerprint[0]
+    model: Final = resolved_model if provider in _UNPREFIXED_PROVIDERS else fingerprint[0]
 
     def supports(flag: str) -> bool:
         return AnthropicModelInfo._supports_model_capability(model, flag, provider)  # pyright: ignore[reportPrivateUsage]  # same probes the Python transform runs; forking them would drift

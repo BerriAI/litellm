@@ -11,6 +11,8 @@ pub struct CustomLlmProvider<'a> {
 pub enum LlmProviders {
     #[strum(serialize = "anthropic")]
     Anthropic,
+    #[strum(serialize = "anthropic_google_cloud")]
+    AnthropicGoogleCloud,
     #[strum(serialize = "aws_textract")]
     AwsTextract,
     #[strum(serialize = "azure_ai")]
@@ -19,12 +21,18 @@ pub enum LlmProviders {
     Bedrock,
     #[strum(serialize = "bedrock_mantle")]
     BedrockMantle,
+    #[strum(serialize = "bigmodel")]
+    Bigmodel,
     #[strum(serialize = "cohere")]
     Cohere,
+    #[strum(serialize = "databricks")]
+    Databricks,
     #[strum(serialize = "deepseek")]
     Deepseek,
     #[strum(serialize = "edenai")]
     Edenai,
+    #[strum(serialize = "github_copilot")]
+    GithubCopilot,
     #[strum(serialize = "minimax")]
     Minimax,
     #[strum(serialize = "mistral")]

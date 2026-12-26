@@ -1444,7 +1444,9 @@ def map_failure(
             ),
             request_provider,
         )
-    google_login_failure: Final = _google_login_failure(error) if request_provider == "vertex_ai" else None
+    google_login_failure: Final = (
+        _google_login_failure(error) if request_provider in ("anthropic_google_cloud", "vertex_ai") else None
+    )
     if google_login_failure is not None:
         return map_token_failure(_raised(google_login_failure), request, request_provider, asynchronous)
     credential_failure: Final = (
@@ -1909,6 +1911,68 @@ def inject_stream_cost(frames: bytes, model: str, request: Mapping[str, object])
             as_str_mapping(logging_obj.model_call_details.get("litellm_params")) if logging_obj else None
         ),
     )
+
+
+def databricks_settings(arguments: Mapping[str, object], model: str) -> Mapping[str, object]:
+    """What the Databricks config resolves outside the call: `litellm.databricks_key` and `litellm.api_base`,
+    the partner `User-Agent`, and the model's fallback support, which its beta filter reads."""
+    from litellm.llms.anthropic.common_utils import supports_server_side_fallback
+    from litellm.llms.databricks.common_utils import DatabricksBase
+
+    params: Final = _handler_params(arguments)
+    return {
+        "api_key": DatabricksBase.resolve_api_key(params.api_key),
+        "api_base": DatabricksBase.resolve_api_base(params.api_base),
+        "user_agent": DatabricksBase._build_user_agent(  # pyright: ignore[reportPrivateUsage]  # the provider's own header
+            DatabricksBase.configured_user_agent(params.model_dump())
+        ),
+        "supports_server_side_fallback": supports_server_side_fallback(
+            model, "databricks", as_str_mapping(arguments.get("model_info"))
+        ),
+    }
+
+
+def host_login(
+    provider: str,
+    model: str,
+    api_key: str | None,
+    api_base: str | None,
+    headers: Mapping[str, str],
+) -> tuple[str, Sequence[tuple[str, str]]]:
+    """The base and headers of a call whose login only Python implements."""
+    if provider == "github_copilot":
+        return _github_copilot_login(model, headers)
+    if provider != "databricks":
+        raise ValueError(f"no host login for {provider}")
+    from litellm.llms.databricks.common_utils import DatabricksBase
+
+    base, logged_in = DatabricksBase()._get_databricks_credentials(  # pyright: ignore[reportPrivateUsage]  # the provider's own SDK login
+        api_key=api_key, api_base=api_base, headers=dict(headers)
+    )
+    bearer: Final = {} if api_key is None else {"Authorization": f"Bearer {api_key}"}
+    return base, tuple({**logged_in, **bearer}.items())
+
+
+def _github_copilot_login(model: str, headers: Mapping[str, str]) -> tuple[str, Sequence[tuple[str, str]]]:
+    from litellm.llms.github_copilot.authenticator import Authenticator
+    from litellm.llms.github_copilot.common_utils import (
+        DEFAULT_GITHUB_COPILOT_API_BASE,
+        GetAccessTokenError,
+        get_copilot_default_headers,
+        pin_session_authorization,
+    )
+
+    authenticator: Final = Authenticator()
+    api_base: Final = (authenticator.get_api_base() or DEFAULT_GITHUB_COPILOT_API_BASE).rstrip("/")
+    try:
+        token: Final = authenticator.get_api_key()
+    except GetAccessTokenError as error:
+        raise litellm.AuthenticationError(message=str(error), llm_provider="github_copilot", model=model)
+    named: Final = frozenset(name.lower() for name in headers)
+    defaults: Final = get_copilot_default_headers(token)
+    sent: Final = {**headers, **{name: value for name, value in defaults.items() if name.lower() not in named}}
+    pin_session_authorization(sent, token)
+    return api_base, tuple(sent.items())
 
 
 def azure_ad_token(arguments: Mapping[str, object]) -> str:

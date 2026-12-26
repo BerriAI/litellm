@@ -1,5 +1,7 @@
 import inspect
+import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Final, cast  # noqa: TID251  # narrows legacy callable signatures for inspect
 
 import httpx
@@ -15,6 +17,8 @@ from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.anthropic.messages.native import interceptors as messages_interceptors
 from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.github_copilot import authenticator
+from litellm.llms.github_copilot.authenticator import Authenticator
 from litellm.messages import dispatch
 from litellm.messages.dispatch import (
     _ADISPATCH,  # pyright: ignore[reportPrivateUsage]  # tests configured dispatch
@@ -29,6 +33,7 @@ from litellm.rust_bridge.messages.entrypoints import NATIVE_AMESSAGES, NATIVE_ME
 from litellm.rust_bridge.public_call import NativeCall
 from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
+from litellm.types.utils import CredentialItem
 from tests.test_litellm_rust.support.isolation import rebound
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
 from tests.test_litellm_rust.support.routing import routed
@@ -1105,6 +1110,106 @@ async def test_azure_ai_runs_on_rust_only_where_its_claude_config_serves_the_cal
     assert (shipped_native, result is python_result) == (
         (["async" if asynchronous else "sync"], False) if native else ([], True)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", (False, True), ids=("sync", "async"))
+@pytest.mark.parametrize(
+    ("credential_base", "kwargs", "native"),
+    (
+        pytest.param("https://workspace.test/serving-endpoints", {}, True, id="workspace"),
+        pytest.param("https://relay.test/v1", {}, False, id="other-host"),
+        pytest.param(
+            "https://relay.test/v1", {"api_base": "https://workspace.test/serving-endpoints"}, True, id="own-base-wins"
+        ),
+    ),
+)
+async def test_databricks_named_credential_base_picks_the_path(
+    monkeypatch: pytest.MonkeyPatch,
+    shipped_native: list[str],
+    asynchronous: bool,
+    credential_base: str,
+    kwargs: Mapping[str, object],
+    native: bool,
+) -> None:
+    monkeypatch.delenv("DATABRICKS_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="team", credential_values={"api_base": credential_base}, credential_info={})],
+    )
+    model: Final = "databricks/databricks-claude-sonnet-4-5"
+    python_result: Final = response(model)
+
+    def python(*call_args: object, **call_kwargs: object) -> AnthropicMessagesResponse:  # kwargs-ok: stub
+        return python_result
+
+    async def apython(*call_args: object, **call_kwargs: object) -> AnthropicMessagesResponse:  # kwargs-ok: stub
+        return python_result
+
+    with rebound(dispatch, "_PYTHON_MESSAGES", python), rebound(dispatch, "_PYTHON_AMESSAGES", apython):
+        result: Final = await _public(asynchronous, model, {"litellm_credential_name": "team", **kwargs})
+
+    assert (shipped_native, result is python_result) == (
+        (["async" if asynchronous else "sync"], False) if native else ([], True)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "kwargs", "native"),
+    (
+        pytest.param("github_copilot/claude-opus-5.5", {}, True, id="shared-login"),
+        pytest.param("github_copilot/gpt-5.5", {}, False, id="non-claude"),
+        pytest.param("github_copilot/claude-opus-5.5", {"github_copilot_app_id": "1"}, False, id="github-app"),
+        pytest.param(
+            "github_copilot/claude-opus-5.5", {"litellm_credential_name": "team"}, False, id="named-credential"
+        ),
+    ),
+)
+async def test_copilot_keeps_python_for_the_sessions_it_attaches(
+    monkeypatch: pytest.MonkeyPatch,
+    shipped_native: list[str],
+    model: str,
+    kwargs: Mapping[str, object],
+    native: bool,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "access-token").write_text("stored")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda _self: None)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    python_result: Final = response(model)
+
+    async def apython(*call_args: object, **call_kwargs: object) -> AnthropicMessagesResponse:  # kwargs-ok: stub
+        return python_result
+
+    with rebound(dispatch, "_PYTHON_AMESSAGES", apython):
+        result: Final = await _public(True, model, kwargs)
+
+    assert (shipped_native, result is python_result) == ((["async"], False) if native else ([], True))
+
+
+@pytest.mark.asyncio
+async def test_copilot_endpoint_is_looked_up_once_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, shipped_native: list[str], tmp_path: Path
+) -> None:
+    (tmp_path / "access-token").write_text("stored")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(litellm, "callbacks", [])
+    lookups: Final[list[bool]] = []
+
+    class RefusingGithub:
+        def get(self, url: str, *, headers: Mapping[str, str]) -> httpx.Response:
+            lookups.append(threading.current_thread() is threading.main_thread())
+            return httpx.Response(403)
+
+    monkeypatch.setattr(authenticator, "get_httpx_client", RefusingGithub)
+
+    await _public(True, "github_copilot/claude-opus-5.5", {})
+
+    assert (shipped_native, lookups) == (["async"], [False])
 
 
 @pytest.mark.asyncio

@@ -34,8 +34,7 @@ use litellm_inference::context::CallContext;
 use litellm_llms::anthropic::messages::transformation::is_claude_model;
 use litellm_llms::base_llm::{
     auth::{
-        AuthScheme, AzureAdTokenHosts, Headers, LoggedIn, ValidatedEnvironment, prepare_auth,
-        resolve_auth,
+        AuthHosts, AuthScheme, Headers, LoggedIn, ValidatedEnvironment, prepare_auth, resolve_auth,
     },
     messages::{
         context::MessagesTransformContext,
@@ -83,11 +82,11 @@ pub(super) struct ProviderCall {
 }
 
 /// What a provider call may authenticate with beyond its config: the shared token caches, a
-/// workload identity federation host and the Entra ID token sources of the caller and host.
+/// workload identity federation host and the logins the caller and host run.
 pub(super) struct CallerCredentials<'a> {
     pub(super) auth: &'a AuthServices,
     pub(super) workload_identity: Option<&'a dyn WorkloadIdentity>,
-    pub(super) azure_ad_token_hosts: AzureAdTokenHosts,
+    pub(super) hosts: AuthHosts,
     pub(super) deferred_secrets: Option<&'a dyn SecretSource>,
 }
 
@@ -488,7 +487,7 @@ async fn authenticated_call(
     let deferred = read_deferred_secrets(
         credentials.deferred_secrets,
         config.deferred_secret_names(
-            credentials.azure_ad_token_hosts.host.is_some(),
+            credentials.hosts.azure_ad_tokens.host.is_some(),
             &input.forwarded,
             input.configured_key,
             input.api_base,
@@ -501,13 +500,7 @@ async fn authenticated_call(
         let env_lookup = secret_lookup(secrets, deferred.as_ref());
         let validated =
             resolve_environment(config, input, credentials.workload_identity, &env_lookup).await?;
-        prepare_auth(
-            credentials.auth,
-            validated,
-            credentials.azure_ad_token_hosts,
-            &env_lookup,
-        )
-        .await?
+        prepare_auth(credentials.auth, validated, credentials.hosts, &env_lookup).await?
     };
     Ok(AuthenticatedCall {
         validated,
@@ -1052,7 +1045,7 @@ mod tests {
             CallerCredentials {
                 auth: &auth,
                 workload_identity,
-                azure_ad_token_hosts: AzureAdTokenHosts::default(),
+                hosts: AuthHosts::default(),
                 deferred_secrets: None,
             },
             config,

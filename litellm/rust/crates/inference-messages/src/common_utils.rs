@@ -3,11 +3,17 @@ use litellm_llms::ErrorDetail;
 use litellm_llms::tencent::messages::transformation::TENCENT_MESSAGES_CONFIG;
 use litellm_llms::{
     anthropic::messages::transformation::ANTHROPIC_MESSAGES_CONFIG,
+    anthropic_google_cloud::messages::transformation::ANTHROPIC_GOOGLE_CLOUD_MESSAGES_CONFIG,
     azure_ai::messages::transformation::AZURE_AI_MESSAGES_CONFIG,
     base_llm::messages::transformation::BaseMessagesConfig,
     bedrock::messages::invoke::transformation::BEDROCK_INVOKE_MESSAGES_CONFIG,
+    bigmodel::messages::transformation::BIGMODEL_MESSAGES_CONFIG,
+    databricks::messages::transformation::{
+        DATABRICKS_MESSAGES_CONFIG, serves_native_anthropic_messages,
+    },
     deepseek::messages::transformation::DEEPSEEK_MESSAGES_CONFIG,
     edenai::messages::transformation::EDENAI_MESSAGES_CONFIG,
+    github_copilot::messages::transformation::GITHUB_COPILOT_MESSAGES_CONFIG,
     minimax::messages::transformation::MINIMAX_MESSAGES_CONFIG,
     vertex_ai::messages::transformation::VERTEX_AI_MESSAGES_CONFIG,
 };
@@ -46,7 +52,10 @@ impl MessagesProvider {
     pub(crate) fn accepts_service_tier(self) -> bool {
         matches!(
             self.provider,
-            LlmProviders::Anthropic | LlmProviders::AzureAi | LlmProviders::BedrockMantle
+            LlmProviders::Anthropic
+                | LlmProviders::AnthropicGoogleCloud
+                | LlmProviders::AzureAi
+                | LlmProviders::BedrockMantle
         )
     }
 }
@@ -59,6 +68,7 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
     let config: &'static dyn BaseMessagesConfig = match provider {
         LlmProviders::Tencent => &TENCENT_MESSAGES_CONFIG,
         LlmProviders::Anthropic => &ANTHROPIC_MESSAGES_CONFIG,
+        LlmProviders::AnthropicGoogleCloud => &ANTHROPIC_GOOGLE_CLOUD_MESSAGES_CONFIG,
         LlmProviders::AzureAi if model.to_ascii_lowercase().contains("claude") => {
             &AZURE_AI_MESSAGES_CONFIG
         }
@@ -75,8 +85,15 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
             &BEDROCK_MANTLE_MESSAGES_CONFIG
         }
         LlmProviders::BedrockMantle => return None,
+        LlmProviders::Bigmodel => &BIGMODEL_MESSAGES_CONFIG,
+        LlmProviders::Databricks if serves_native_anthropic_messages(model) => {
+            &DATABRICKS_MESSAGES_CONFIG
+        }
         LlmProviders::Deepseek => &DEEPSEEK_MESSAGES_CONFIG,
         LlmProviders::Edenai => &EDENAI_MESSAGES_CONFIG,
+        LlmProviders::GithubCopilot if model.to_ascii_lowercase().contains("claude") => {
+            &GITHUB_COPILOT_MESSAGES_CONFIG
+        }
         LlmProviders::Minimax => &MINIMAX_MESSAGES_CONFIG,
         LlmProviders::VertexAi if model.to_ascii_lowercase().contains("claude") => {
             &VERTEX_AI_MESSAGES_CONFIG
@@ -142,11 +159,14 @@ mod tests {
     #[rstest]
     #[case::tencent(LlmProviders::Tencent, "tencent")]
     #[case::anthropic(LlmProviders::Anthropic, "anthropic")]
+    #[case::anthropic_google_cloud(LlmProviders::AnthropicGoogleCloud, "anthropic_google_cloud")]
     #[case::azure_ai(LlmProviders::AzureAi, "azure_ai")]
     #[case::bedrock(LlmProviders::Bedrock, "bedrock")]
     #[case::bedrock_mantle(LlmProviders::BedrockMantle, "bedrock_mantle")]
+    #[case::bigmodel(LlmProviders::Bigmodel, "bigmodel")]
     #[case::deepseek(LlmProviders::Deepseek, "deepseek")]
     #[case::edenai(LlmProviders::Edenai, "edenai")]
+    #[case::github_copilot(LlmProviders::GithubCopilot, "github_copilot")]
     #[case::minimax(LlmProviders::Minimax, "minimax")]
     #[case::vertex_ai(LlmProviders::VertexAi, "vertex_ai")]
     #[case::openrouter(LlmProviders::Openrouter, "openrouter")]
@@ -160,11 +180,22 @@ mod tests {
     #[case::vertex_gemini(LlmProviders::VertexAi, "gemini-2.5-pro")]
     #[case::bedrock_mantle_non_claude(LlmProviders::BedrockMantle, "openai.gpt-oss-120b")]
     #[case::azure_ai_non_claude(LlmProviders::AzureAi, "gpt-5.5")]
+    #[case::github_copilot_non_claude(LlmProviders::GithubCopilot, "gpt-5.5")]
+    #[case::databricks_hosted_open_model(LlmProviders::Databricks, "databricks-gpt-oss-120b")]
+    #[case::databricks_custom_endpoint(LlmProviders::Databricks, "claude-sonnet-4-5")]
     fn provider_without_a_messages_config_is_rejected(
         #[case] provider: LlmProviders,
         #[case] model: &str,
     ) {
         assert!(messages_provider(provider, model).is_none());
+    }
+
+    #[rstest]
+    #[case::endpoint("databricks-claude-sonnet-4-5")]
+    #[case::prefixed("databricks/databricks-claude-sonnet-4-5")]
+    #[case::unity_catalog("system.ai.Claude-sonnet-4-5")]
+    fn databricks_serves_messages_for_its_own_claude_endpoints(#[case] model: &str) {
+        assert!(messages_provider(LlmProviders::Databricks, model).is_some());
     }
 
     #[rstest]

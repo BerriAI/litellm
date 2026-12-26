@@ -74,7 +74,14 @@ fn provider(name: &str, upstream: &MockServer) -> Provider {
     };
     match name {
         "anthropic" => keyed(Some("anthropic"), MODEL, json!({})),
+        "anthropic_google_cloud" => keyed(Some("anthropic_google_cloud"), MODEL, json!({})),
         "azure_ai" => keyed(Some("azure_ai"), MODEL, json!({})),
+        "bigmodel" => keyed(Some("bigmodel"), MODEL, json!({})),
+        "databricks" => keyed(
+            Some("databricks"),
+            "databricks-claude-sonnet-4-5",
+            json!({}),
+        ),
         "deepseek" => keyed(Some("deepseek"), MODEL, json!({})),
         "edenai" => keyed(Some("edenai"), MODEL, json!({})),
         "minimax" => keyed(Some("minimax"), MODEL, json!({})),
@@ -378,12 +385,15 @@ fn compare_with_golden(provider: &str, case: &str, recorded: &Value) {
 async fn every_provider_sends_and_decodes_each_case_as_main_does(
     #[values(
         "anthropic",
+        "anthropic_google_cloud",
         "azure_ai",
         "bedrock_invoke",
         "bedrock_mantle_route",
         "bedrock_claude_platform",
         "bedrock_mantle",
         "vertex_ai",
+        "bigmodel",
+        "databricks",
         "deepseek",
         "tencent",
         "minimax",

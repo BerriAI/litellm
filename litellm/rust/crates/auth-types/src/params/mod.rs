@@ -51,6 +51,7 @@ impl ParamSpec {
         let env = self.env.join(" or ");
         match self.module_global {
             Some(global) => format!("pass {wire}, set litellm.{global}, or set {env}"),
+            None if self.env.is_empty() => format!("pass {wire}"),
             None => format!("pass {wire} or set {env}"),
         }
     }

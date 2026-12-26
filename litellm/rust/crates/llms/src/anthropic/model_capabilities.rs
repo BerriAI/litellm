@@ -106,6 +106,7 @@ pub fn anthropic_model_capabilities(
             && flag(exact(catalog, name), "supports_speed") == Some(true),
         supports_mid_conversation_system: probe.supports("supports_mid_conversation_system"),
         supports_per_turn_effort: probe.supports(PER_TURN_EFFORT),
+        supports_server_side_fallback: probe.supports("supports_server_side_fallback"),
         effort_tiers: SupportedEffortTiers {
             minimal: probe.supports("supports_minimal_reasoning_effort"),
             low: probe.supports("supports_low_reasoning_effort"),

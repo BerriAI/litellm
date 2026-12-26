@@ -338,6 +338,97 @@ def test_azure_ad_token_is_the_one_python_mints(
 
 
 @pytest.mark.parametrize(
+    ("arguments", "api_key", "api_base", "user_agent_prefix", "fallback"),
+    [
+        pytest.param({}, "module-key", "https://module.test", "litellm/", True, id="module-settings"),
+        pytest.param(
+            {
+                "api_key": "call-key",
+                "api_base": "https://call.test",
+                "user_agent": "acme/1.0",
+                "model_info": {"supports_server_side_fallback": False},
+            },
+            "call-key",
+            "https://call.test",
+            "acme_litellm/",
+            False,
+            id="call",
+        ),
+    ],
+)
+def test_databricks_settings_are_what_its_python_config_resolves(
+    arguments: dict[str, object],
+    api_key: str,
+    api_base: str,
+    user_agent_prefix: str,
+    fallback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "databricks_key", "module-key")
+    monkeypatch.setattr(litellm, "api_base", "https://module.test")
+    for name in ("LITELLM_USER_AGENT", "DATABRICKS_USER_AGENT"):
+        monkeypatch.delenv(name, raising=False)
+    settings: Final = messages_host.databricks_settings(arguments, "databricks-claude-sonnet-4-5")
+    assert (settings["api_key"], settings["api_base"]) == (api_key, api_base)
+    assert str(settings["user_agent"]).startswith(user_agent_prefix)
+    assert settings["supports_server_side_fallback"] is fallback
+
+
+@pytest.mark.parametrize(
+    ("api_key", "authorization"),
+    [pytest.param(None, "Bearer sdk", id="sdk-login"), pytest.param("key", "Bearer key", id="key-outranks-it")],
+)
+def test_databricks_host_login_joins_the_sdk_login_with_the_call(
+    api_key: str | None, authorization: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.databricks.common_utils import DatabricksBase
+
+    def credentials(
+        _self: DatabricksBase, api_key: str | None, api_base: str | None, headers: dict[str, str]
+    ) -> tuple[str, dict[str, str]]:
+        return api_base or "https://sdk.test/serving-endpoints", {"Authorization": "Bearer sdk", **headers}
+
+    monkeypatch.setattr(DatabricksBase, "_get_databricks_credentials", credentials)
+    base, headers = messages_host.host_login("databricks", "m", api_key, None, {"x-trace": "1"})
+    assert base == "https://sdk.test/serving-endpoints"
+    assert dict(headers) == {"x-trace": "1", "Authorization": authorization}
+
+
+@pytest.mark.parametrize(
+    ("advertised", "expected"),
+    [
+        pytest.param("https://api.business.githubcopilot.com/", "https://api.business.githubcopilot.com", id="own"),
+        pytest.param(None, "https://api.githubcopilot.com", id="default"),
+    ],
+)
+def test_copilot_host_login_owns_the_base_and_authorization(
+    advertised: str | None, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.github_copilot.authenticator import Authenticator
+
+    (tmp_path / "access-token").write_text("stored\n")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda _self: advertised)
+    base, headers = messages_host.host_login(
+        "github_copilot", "claude-opus-5.5", None, None, {"authorization": "caller", "Editor-Version": "mine"}
+    )
+    sent: Final = {name.lower(): value for name, value in headers}
+    assert base == expected
+    assert len(sent) == len(headers)
+    assert (sent["authorization"], sent["editor-version"]) == ("Bearer stored", "mine")
+    assert sent["x-request-id"]
+
+
+def test_copilot_host_login_without_a_token_is_an_authentication_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    with ThreadPoolExecutor(1) as pool, pytest.raises(litellm.AuthenticationError, match="device-code login"):
+        pool.submit(messages_host.host_login, "github_copilot", "claude-opus-5.5", None, None, {}).result()
+
+
+@pytest.mark.parametrize(
     ("model", "provider", "expected"),
     [
         pytest.param("anthropic/claude-sonnet-4-5", "anthropic", False, id="anthropic"),

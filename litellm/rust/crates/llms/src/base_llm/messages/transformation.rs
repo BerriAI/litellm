@@ -232,6 +232,11 @@ pub trait MessagesReply {
     fn stream_decoder(&self) -> Option<StreamDecoder> {
         None
     }
+    /// What a host already speaking Anthropic SSE changes inside its events. Unlike a decoded
+    /// stream, one that ends early is relayed as it ended, with no error event after it.
+    fn stream_rewriter(&self) -> Option<StreamDecoder> {
+        None
+    }
     fn reported_cost(&self, _response: &MessagesResponse) -> Option<serde_json::Number> {
         None
     }

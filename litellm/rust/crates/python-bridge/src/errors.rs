@@ -359,6 +359,7 @@ pub(crate) fn route_failure(
                         | litellm_llms::ErrorDetail::NonNumericThinkingBudget { .. }
                         | litellm_llms::ErrorDetail::UnsupportedVertexAnthropicVersion { .. }
                         | litellm_llms::ErrorDetail::NonObjectVertexOutputFormat { .. }
+                        | litellm_llms::ErrorDetail::CitedTextDocuments { .. }
                 )
             ) {
                 value.setattr(MESSAGES_UNSUPPORTED_PARAM, true)?;
@@ -369,6 +370,7 @@ pub(crate) fn route_failure(
                     litellm_llms::ErrorDetail::NonNumericThinkingBudget { .. }
                         | litellm_llms::ErrorDetail::UnsupportedVertexAnthropicVersion { .. }
                         | litellm_llms::ErrorDetail::NonObjectVertexOutputFormat { .. }
+                        | litellm_llms::ErrorDetail::CitedTextDocuments { .. }
                 )
             ) {
                 value.setattr(MESSAGES_LATE_REJECTION, true)?;
@@ -382,10 +384,10 @@ pub(crate) fn route_failure(
             ) {
                 value.setattr(MESSAGES_UNRESOLVED_REJECTION, true)?;
             }
-            if let Some(litellm_llms::ErrorDetail::UnsupportedVertexAnthropicVersion {
-                model,
-                ..
-            }) = detail
+            if let Some(
+                litellm_llms::ErrorDetail::UnsupportedVertexAnthropicVersion { model, .. }
+                | litellm_llms::ErrorDetail::CitedTextDocuments { model },
+            ) = detail
             {
                 value.setattr(MESSAGES_UNSUPPORTED_PARAM_MODEL, model.as_str())?;
             }
