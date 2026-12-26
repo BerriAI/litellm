@@ -17030,6 +17030,19 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
         ),
         pytest.param(
             {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {
+                "provider_specific_header": {
+                    "custom_llm_provider": "openai",
+                    "native_anthropic_messages_only": 1,
+                    "extra_headers": {**_CALLER_ORGANIZATION_HEADER},
+                }
+            },
+            litellm.AuthenticationError,
+            None,
+            id="provider_specific_header_marked_native_messages_only_with_a_truthy_value",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
             {"extra_headers": {"OpenAI-Organization": "org-configured"}},
             litellm.AuthenticationError,
             None,

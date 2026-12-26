@@ -3544,4 +3544,36 @@ def test_caller_credential_headers_of_any_shape_are_read_without_raising(
         model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
     )
 
-    assert is_caller_credential_failure(deployment, {}, {"litellm_params": sent}, 401) is caller_failure
+    assert (
+        is_caller_credential_failure(deployment, {}, {"litellm_params": sent, "call_type": "acompletion"}, 401)
+        is caller_failure
+    )
+
+
+@pytest.mark.parametrize(
+    ("call_type", "caller_failure"),
+    [
+        pytest.param("acompletion", True, id="chat_sends_the_entry"),
+        pytest.param("aresponses", True, id="responses_sends_the_entry"),
+        pytest.param("aembedding", False, id="embeddings_never_send_the_entry"),
+        pytest.param("aimage_generation", False, id="images_never_send_the_entry"),
+        pytest.param(None, False, id="unknown_route"),
+    ],
+)
+def test_a_provider_specific_header_counts_only_on_routes_that_send_it(
+    call_type: str | None, caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
+    )
+    sent: Final = {
+        "provider_specific_header": {
+            "custom_llm_provider": "openai",
+            "extra_headers": {"OpenAI-Organization": "org-caller"},
+        }
+    }
+
+    assert (
+        is_caller_credential_failure(deployment, {}, {"litellm_params": sent, "call_type": call_type}, 401)
+        is caller_failure
+    )

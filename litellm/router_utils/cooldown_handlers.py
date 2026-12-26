@@ -134,6 +134,10 @@ _NATIVE_MESSAGES_CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[st
     {"anthropic": frozenset({"x-api-key"})}
 )
 _NATIVE_MESSAGES_CALL_TYPES: Final = frozenset({"anthropic_messages", "aanthropic_messages"})
+_PROVIDER_SPECIFIC_HEADER_CALL_TYPES: Final = frozenset(
+    {"completion", "acompletion", "text_completion", "atext_completion", "responses", "aresponses"}
+    | _NATIVE_MESSAGES_CALL_TYPES
+)
 _NO_HEADERS: Final[frozenset[str]] = frozenset()
 _PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
     itertools.chain.from_iterable(
@@ -1034,11 +1038,9 @@ def is_caller_credential_failure(
         for field in _CALLER_FIELDS_BY_PROVIDER.get(provider or "", ())
         if _blamed(field.blamed_for, status) and call_params.get(field.name)
     )
-    native_messages: Final = model_call_details.get("call_type") in _NATIVE_MESSAGES_CALL_TYPES
+    call_type: Final = model_call_details.get("call_type")
     sent_headers: Final = (
-        _caller_credential_headers(call_params, provider or "", native_messages)
-        if _blamed(_AUTH_REJECTED, status)
-        else ()
+        _caller_credential_headers(call_params, provider or "", call_type) if _blamed(_AUTH_REJECTED, status) else ()
     )
     if not sent and not sent_headers:
         return False
@@ -1049,15 +1051,18 @@ def is_caller_credential_failure(
 
 
 def _caller_credential_headers(
-    call_params: Mapping[str, object], provider: str, native_messages: bool
+    call_params: Mapping[str, object], provider: str, call_type: object
 ) -> tuple[tuple[str, str], ...]:
     """The credential headers the caller sent that the provider authenticates the call with on this route."""
+    native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES
     read_by_provider: Final = _CREDENTIAL_HEADERS_BY_PROVIDER.get(provider, _NO_HEADERS) | (
         _NATIVE_MESSAGES_CREDENTIAL_HEADERS_BY_PROVIDER.get(provider, _NO_HEADERS) if native_messages else _NO_HEADERS
     )
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))
-        for entry in _provider_specific_entries(call_params.get("provider_specific_header"))
+        for entry in _provider_specific_entries(
+            call_params.get("provider_specific_header") if call_type in _PROVIDER_SPECIFIC_HEADER_CALL_TYPES else None
+        )
         if provider in _entry_providers(entry, native_messages)
     )
     sent: Final = itertools.chain.from_iterable(
@@ -1101,7 +1106,7 @@ def _provider_specific_entries(value: object) -> tuple[Mapping[str, object], ...
 
 def _entry_providers(entry: Mapping[str, object], native_messages: bool) -> frozenset[str]:
     providers: Final = entry.get("custom_llm_provider")
-    if (entry.get("native_anthropic_messages_only") is True and not native_messages) or not isinstance(providers, str):
+    if (entry.get("native_anthropic_messages_only") and not native_messages) or not isinstance(providers, str):
         return frozenset()
     return frozenset(name.strip() for name in providers.split(","))
 
