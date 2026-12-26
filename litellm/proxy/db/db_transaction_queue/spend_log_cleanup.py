@@ -45,7 +45,7 @@ from litellm.proxy.db.scheduled_job_runs import (
     cron_schedule,
     interval_schedule,
 )
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
 from litellm.types.llms.base import LiteLLMBaseModel
 
 StopReason: TypeAlias = Literal["exhausted", "target_reached", "budget_exhausted", "batch_cap_reached", "aborted"]
@@ -382,6 +382,48 @@ class _OffsetRow(LiteLLMBaseModel):
 _OFFSET_ROWS: Final = TypeAdapter(list[_OffsetRow])
 
 _SPEND_LOG_TABLES: Final = ("LiteLLM_SpendLogs", "LiteLLM_SpendLogToolIndex")
+_DAILY_SPEND_ROLLUP_TABLES: Final = (
+    "LiteLLM_DailyUserSpend",
+    "LiteLLM_DailyTeamSpend",
+    "LiteLLM_DailyOrganizationSpend",
+    "LiteLLM_DailyAgentSpend",
+    "LiteLLM_DailyCustomerMemberSpend",
+    "LiteLLM_DailyGlobalSpend",
+)
+
+
+class _PrunedBeforeRow(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+    day: str
+
+
+_PRUNED_BEFORE_ROWS: Final = TypeAdapter(tuple[_PrunedBeforeRow, ...])
+DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM: Final = "daily_spend_rollups_pruned_before"
+_PRUNED_BEFORE_SQL: Final = """SELECT param_value #>> '{}' AS day FROM "LiteLLM_Config" WHERE param_name = $1"""
+_RECORD_PRUNED_BEFORE_SQL: Final = """
+    INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ($1, to_jsonb($2::text))
+    ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value
+    WHERE "LiteLLM_Config".param_value #>> '{}' < EXCLUDED.param_value #>> '{}'
+    """
+
+
+async def daily_spend_rollups_pruned_before(prisma_client: PrismaClient) -> str | None:
+    """
+    The day before which the cleanup has pruned the entity daily spend rollups, or None when it never pruned any.
+
+    The cleanup records it before the rows go and never moves it back, so it still holds after
+    maximum_daily_spend_retention_period is lengthened or unset.
+    """
+    rows: Final = _PRUNED_BEFORE_ROWS.validate_python(
+        await query_raw_within_statement_timeout(
+            prisma_client,
+            _PRUNED_BEFORE_SQL,
+            DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM,
+            what="Daily spend retention boundary",
+        )
+    )
+    return rows[0].day if rows else None
+
 
 # Partition children are counted with their parent: a partitioned parent has no storage of its own.
 _STORAGE_SQL: Final = """
@@ -1415,6 +1457,64 @@ class SpendLogCleanup:
         verbose_proxy_logger.info("Deleted %s expired daily tag spend rows", result.rows_deleted)
         return (result,)
 
+    async def _record_daily_spend_rollups_pruned_before(
+        self, prisma_client: PrismaClient, cutoff_day: str, deadline: float
+    ) -> StopReason | None:
+        """
+        None once `daily_spend_rollups_pruned_before` reports `cutoff_day` or a later day, else why it could not
+        be recorded. Rows may only be deleted after this returns None.
+        """
+        if self._clock() >= deadline:
+            return "budget_exhausted"
+        timeout_ms: Final = self._timeout_ms(deadline)
+        try:
+            async with (
+                db_span("record_daily_spend_rollups_pruned_before", "LiteLLM_Config"),
+                bounded_tx(prisma_client, timeout_ms) as tx,
+            ):
+                await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
+                await tx.execute_raw(
+                    trusted_sql(_RECORD_PRUNED_BEFORE_SQL), DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM, cutoff_day
+                )
+        except Exception as e:  # noqa: BLE001  # an unrecorded day skips this group, it must not fail the other groups
+            if self._clock() >= deadline:
+                return "budget_exhausted"
+            verbose_proxy_logger.warning(
+                "Could not record the day the daily spend rollups are pruned before, deleting none of them: %s: %s",
+                type(e).__name__,
+                e,
+            )
+            return "aborted"
+        return None
+
+    async def _clean_daily_spend_rollups(
+        self, prisma_client: PrismaClient, retention_seconds: int, deadline: float
+    ) -> tuple[TableCleanupResult, ...]:
+        """
+        Prune per-day entity spend rows whose ISO day sorts before the horizon day; the horizon day itself is kept.
+        """
+        horizon: Final = datetime.now(timezone.utc) - timedelta(seconds=float(retention_seconds))
+        cutoff_day: Final = horizon.date().isoformat()
+        unrecorded: Final = await self._record_daily_spend_rollups_pruned_before(prisma_client, cutoff_day, deadline)
+        if unrecorded is not None:
+            return tuple(
+                TableCleanupResult(table_name=table_name, rows_deleted=0, stop_reason=unrecorded)
+                for table_name in _DAILY_SPEND_ROLLUP_TABLES
+            )
+        return tuple(
+            [
+                await self._delete_old_rows_batched(
+                    prisma_client,
+                    cutoff_day,
+                    table_name=table_name,
+                    key_columns=("id",),
+                    time_column="date",
+                    deadline=self._group_deadline(deadline, len(_DAILY_SPEND_ROLLUP_TABLES) - index, self._clock()),
+                )
+                for index, table_name in enumerate(_DAILY_SPEND_ROLLUP_TABLES)
+            ]
+        )
+
     @staticmethod
     def _run_outcome(results: tuple[TableCleanupResult, ...]) -> RunOutcome:
         """
@@ -1513,11 +1613,15 @@ class SpendLogCleanup:
             daily_tag_spend_retention_seconds: Final = (
                 self._retention_seconds_for("maximum_daily_tag_spend_retention_period") if age_rules else None
             )
+            daily_spend_retention_seconds: Final = (
+                self._retention_seconds_for("maximum_daily_spend_retention_period") if age_rules else None
+            )
             if (
                 not delete_spend_logs
                 and autorouter_retention_seconds is None
                 and health_check_retention_seconds is None
                 and daily_tag_spend_retention_seconds is None
+                and daily_spend_retention_seconds is None
                 and active_size_rule is None
             ):
                 SpendLogCleanupMetrics.record_run("skipped_disabled")
@@ -1535,6 +1639,7 @@ class SpendLogCleanup:
                 + int(autorouter_retention_seconds is not None)
                 + int(health_check_retention_seconds is not None)
                 + int(daily_tag_spend_retention_seconds is not None)
+                + int(daily_spend_retention_seconds is not None)
                 + size_group
             )
 
@@ -1550,11 +1655,13 @@ class SpendLogCleanup:
                 int(autorouter_retention_seconds is not None)
                 + int(health_check_retention_seconds is not None)
                 + int(daily_tag_spend_retention_seconds is not None)
+                + int(daily_spend_retention_seconds is not None)
                 + size_group
             )
             remaining_groups_after_sessions: Final = (
                 int(health_check_retention_seconds is not None)
                 + int(daily_tag_spend_retention_seconds is not None)
+                + int(daily_spend_retention_seconds is not None)
                 + size_group
             )
             session_results: Final = (
@@ -1579,9 +1686,20 @@ class SpendLogCleanup:
                 await self._clean_daily_tag_spend(
                     prisma_client,
                     daily_tag_spend_retention_seconds,
-                    self._group_deadline(deadline, 1 + size_group, self._clock()),
+                    self._group_deadline(
+                        deadline, 1 + int(daily_spend_retention_seconds is not None) + size_group, self._clock()
+                    ),
                 )
                 if daily_tag_spend_retention_seconds is not None
+                else ()
+            )
+            daily_spend_results: Final = (
+                await self._clean_daily_spend_rollups(
+                    prisma_client,
+                    daily_spend_retention_seconds,
+                    self._group_deadline(deadline, 1 + size_group, self._clock()),
+                )
+                if daily_spend_retention_seconds is not None
                 else ()
             )
             size_report: Final = (
@@ -1592,7 +1710,12 @@ class SpendLogCleanup:
             size_results: Final = size_report.results if size_report is not None else ()
 
             results: Final = (
-                spend_log_results + session_results + health_check_results + daily_tag_spend_results + size_results
+                spend_log_results
+                + session_results
+                + health_check_results
+                + daily_tag_spend_results
+                + daily_spend_results
+                + size_results
             )
             outcome: Final = self._run_outcome(results)
             SpendLogCleanupMetrics.record_run(outcome)
