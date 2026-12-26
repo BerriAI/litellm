@@ -1,6 +1,15 @@
 //! A database url's query: the keys this crate reads, and the pairs a url wrote.
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::form_urlencoded;
+
+/// Every byte RFC 3986 does not call unreserved. The `url` crate and libpq both percent-decode a query, and
+/// libpq reads `+` as itself, so this set is safe for every reader.
+const NOT_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
 #[strum(serialize_all = "kebab-case")]
@@ -15,7 +24,9 @@ pub(crate) enum SslModeText {
 
 /// Every query key this crate reads, spelled in snake case. A key is named through its variant, so an error
 /// or an ignored setting names it the way the url does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::EnumString, strum::IntoStaticStr,
+)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum Key {
     Host,
@@ -50,6 +61,20 @@ impl Query {
         )
     }
 
+    /// Every pair, decoded, empty values included.
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    pub(crate) fn encoded(&self) -> String {
+        self.pairs()
+            .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
     /// The last value the url gives `key` that is not empty.
     pub(crate) fn get(&self, key: Key) -> Option<&str> {
         let wanted: &'static str = key.into();
@@ -68,12 +93,16 @@ impl Query {
     }
 }
 
-impl FromIterator<(Key, String)> for Query {
-    fn from_iter<I: IntoIterator<Item = (Key, String)>>(pairs: I) -> Self {
+fn encode(text: &str) -> String {
+    utf8_percent_encode(text, NOT_UNRESERVED).to_string()
+}
+
+impl<Name: ToString> FromIterator<(Name, String)> for Query {
+    fn from_iter<I: IntoIterator<Item = (Name, String)>>(pairs: I) -> Self {
         Self(
             pairs
                 .into_iter()
-                .map(|(key, value)| (key.to_string(), value))
+                .map(|(name, value)| (name.to_string(), value))
                 .collect(),
         )
     }
