@@ -50,6 +50,11 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.customer_spend import settle_customer_spend
+from litellm.proxy.auth.resolvers.divergence import (
+    ConsumedSpendMetadata,
+    consumed_identity_from_metadata,
+    log_identity_divergence,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import (
@@ -1530,6 +1535,9 @@ class _ProxyDBLogger(CustomLogger):
                         if user_api_key_cache.default_in_memory_ttl is None
                         else user_api_key_cache.default_in_memory_ttl,
                     ),
+                )
+                log_identity_divergence(
+                    key_obj, consumed_identity_from_metadata(ConsumedSpendMetadata.model_validate(metadata))
                 )
                 if metadata.get("user_api_key_alias") is None:
                     metadata["user_api_key_alias"] = key_obj.key_alias
