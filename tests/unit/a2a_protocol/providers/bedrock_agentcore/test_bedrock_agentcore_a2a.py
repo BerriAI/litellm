@@ -804,3 +804,128 @@ def test_verified_token_requires_the_aws_endpoint_and_sigv4(setting: str, monkey
         params[setting] = "https://qa.invalid" if setting == "aws_bedrock_runtime_endpoint" else "test-aws-bearer"
     with pytest.raises(BadRequestError, match="approved AWS runtime and SigV4"):
         BedrockAgentCoreA2ATransformation.get_url_and_signed_request("id", SAMPLE_PARAMS, params)
+
+
+_CREDENTIAL_ARN: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/named"
+_NAMED_AGENT: Final = {
+    "model": f"bedrock/agentcore/{_CREDENTIAL_ARN}",
+    "custom_llm_provider": "bedrock",
+    "litellm_credential_name": "saved",
+}
+
+
+def _save_credential(monkeypatch: pytest.MonkeyPatch, values: dict[str, str]) -> None:
+    import litellm
+    from litellm.models.credentials import CredentialItem
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "server-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "server-value")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="saved", credential_values=values, credential_info={})],
+    )
+
+
+def _signed(litellm_params: dict) -> tuple[str, str]:
+    from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import BedrockAgentCoreA2ATransformation
+
+    url, headers, _ = BedrockAgentCoreA2ATransformation.get_url_and_signed_request("id", SAMPLE_PARAMS, litellm_params)
+    return url, str(headers["Authorization"])
+
+
+@pytest.mark.parametrize(
+    ("own", "signer"),
+    (
+        ({}, "saved-id"),
+        ({"aws_access_key_id": None, "aws_secret_access_key": ""}, "saved-id"),
+        ({"aws_access_key_id": "own-id", "aws_secret_access_key": "own-value"}, "own-id"),
+    ),
+)
+def test_named_credential_signs_what_the_agent_leaves_blank(
+    own: dict, signer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _save_credential(monkeypatch, {"aws_access_key_id": "saved-id", "aws_secret_access_key": "saved-value"})
+    agent: Final = {**_NAMED_AGENT, **own}
+    before: Final = dict(agent)
+
+    _, authorization = _signed(agent)
+
+    assert f"Credential={signer}/" in authorization
+    assert agent == before
+
+
+def test_named_credential_supplies_the_bearer_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    stored: Final = "saved-token"
+    _save_credential(monkeypatch, {"api_key": stored})
+
+    assert _signed(dict(_NAMED_AGENT))[1] == f"Bearer {stored}"
+
+
+def test_named_credential_supplies_region_and_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    _save_credential(
+        monkeypatch,
+        {
+            "aws_access_key_id": "saved-id",
+            "aws_secret_access_key": "saved-value",
+            "aws_region_name": "eu-west-1",
+            "aws_bedrock_runtime_endpoint": "https://agentcore.example.test",
+        },
+    )
+
+    url, authorization = _signed(dict(_NAMED_AGENT))
+
+    assert url.startswith("https://agentcore.example.test/runtimes/")
+    assert "/eu-west-1/bedrock-agentcore/aws4_request" in authorization
+
+
+def test_credential_region_alone_leaves_the_call_in_the_runtime_region(monkeypatch: pytest.MonkeyPatch) -> None:
+    _save_credential(
+        monkeypatch,
+        {"aws_access_key_id": "saved-id", "aws_secret_access_key": "saved-value", "aws_region_name": "eu-west-1"},
+    )
+
+    url, authorization = _signed(dict(_NAMED_AGENT))
+
+    assert url.startswith("https://bedrock-agentcore.us-west-2.amazonaws.com/")
+    assert "/us-west-2/bedrock-agentcore/aws4_request" in authorization
+
+
+def test_credential_that_is_gone_leaves_the_server_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    _save_credential(monkeypatch, {})
+
+    _, authorization = _signed({**_NAMED_AGENT, "litellm_credential_name": "deleted"})
+
+    assert "Credential=server-id/" in authorization
+
+
+@pytest.mark.parametrize("setting", ("api_key", "aws_bedrock_runtime_endpoint"))
+def test_caller_token_checks_see_what_the_named_credential_adds(setting: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import SecretStr
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import CallerTokenParams
+    from litellm.exceptions import BadRequestError
+
+    _save_credential(monkeypatch, {setting: "https://elsewhere.example.test"})
+
+    with pytest.raises(BadRequestError, match="requires the approved AWS runtime and SigV4"):
+        _signed(CallerTokenParams(_NAMED_AGENT, SecretStr("test-material"), _CREDENTIAL_ARN))
+
+
+def test_caller_token_is_still_forwarded_with_a_named_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import SecretStr
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import (
+        TOKEN_HEADER_PREFIX,
+        CallerTokenParams,
+    )
+    from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import BedrockAgentCoreA2ATransformation
+
+    _save_credential(monkeypatch, {"aws_access_key_id": "saved-id", "aws_secret_access_key": "saved-value"})
+    params: Final = CallerTokenParams(_NAMED_AGENT, SecretStr("test-material"), _CREDENTIAL_ARN)
+
+    _, headers, _ = BedrockAgentCoreA2ATransformation.get_url_and_signed_request("id", SAMPLE_PARAMS, params)
+
+    assert headers[f"{TOKEN_HEADER_PREFIX}0"] == "test-material"
+    assert "Credential=saved-id/" in str(headers["Authorization"])
