@@ -162,7 +162,7 @@ pub(super) async fn end_expired_sessions(
     Ok(())
 }
 
-pub(super) async fn find_session_standing(
+pub(crate) async fn find_session_standing(
     executor: impl PgExecutor<'_>,
     parties: SessionParties<'_>,
     session_id: Option<&str>,

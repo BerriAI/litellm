@@ -88,8 +88,9 @@ mod _rust {
         RustAuditLogRepository, RustBudgetRepository, RustEndUserRepository,
         RustJwtKeyMappingRepository, RustKeyOwnersRepository, RustKeyRepository,
         RustModelAccessGroupRepository, RustObjectPermissionRepository, RustOrganizationRepository,
-        RustProjectRepository, RustServiceRepository, RustSpendLogRepository, RustTagRepository,
-        RustTeamMembershipRepository, RustTeamRepository, RustUserRepository,
+        RustProjectRepository, RustServiceConnectionRepository, RustServiceRepository,
+        RustSpendLogRepository, RustTagRepository, RustTeamMembershipRepository,
+        RustTeamRepository, RustUserRepository,
     };
     #[cfg(feature = "panic-test")]
     #[pymodule_export]
@@ -307,6 +308,7 @@ mod tests {
                 "RustAuditLogRepository",
                 "RustObjectPermissionRepository",
                 "RustProjectRepository",
+                "RustServiceConnectionRepository",
                 "RustServiceRepository",
                 "RustTagRepository",
                 "RustSpendLogRepository",

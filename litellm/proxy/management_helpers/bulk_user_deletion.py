@@ -51,6 +51,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import user_counter
+from litellm.repositories.service_connection_repository import SERVICE_CONNECTION_PROVIDER
 from litellm.repositories.table_repositories import (
     OrganizationMembershipRepository,
 )
@@ -215,6 +216,10 @@ def _invitation_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_Invit
 
 def _org_membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_OrganizationMembership]":
     return tx.litellm_organizationmembership  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
+
+
+def _saved_key_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_UserProviderCredentials]":
+    return tx.litellm_userprovidercredentials  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
 def _same_email(email: str | None, request: MemberDeleteRequest) -> bool:
@@ -481,6 +486,9 @@ async def _delete_user_rows(
             _in_filter("created_by", user_ids),
             _in_filter("updated_by", user_ids),
         )
+    )
+    await _saved_key_tx_db(tx).delete_many(
+        where={**_in_filter("user_id", user_ids), **_eq_filter("provider", SERVICE_CONNECTION_PROVIDER)}
     )
     await _org_membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     await _membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
