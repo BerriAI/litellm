@@ -4284,6 +4284,53 @@ def test_translate_openai_usage_to_anthropic_ignores_bool_cache_tokens():
     assert "cache_creation_input_tokens" not in anthropic_usage
 
 
+def test_translate_openai_usage_to_anthropic_reports_reasoning_tokens_as_thinking_tokens():
+    from litellm.types.utils import CompletionTokensDetailsWrapper
+
+    usage: Final = Usage(
+        prompt_tokens=15,
+        completion_tokens=100,
+        total_tokens=115,
+        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=68),
+    )
+
+    anthropic_usage: Final = LiteLLMAnthropicMessagesAdapter.translate_openai_usage_to_anthropic_usage_delta(usage)
+    full_usage: Final = LiteLLMAnthropicMessagesAdapter.translate_openai_usage_to_anthropic_usage(usage)
+
+    assert anthropic_usage["output_tokens"] == 100
+    assert anthropic_usage["output_tokens_details"] == {"thinking_tokens": 68}
+    assert full_usage["output_tokens_details"] == {"thinking_tokens": 68}
+
+
+def test_translate_openai_usage_to_anthropic_reports_output_tokens_details_reasoning():
+    usage: Final = Usage(
+        prompt_tokens=15,
+        completion_tokens=100,
+        total_tokens=115,
+        output_tokens_details={"reasoning_tokens": 68},
+    )
+
+    anthropic_usage: Final = LiteLLMAnthropicMessagesAdapter.translate_openai_usage_to_anthropic_usage_delta(usage)
+
+    assert anthropic_usage["output_tokens_details"] == {"thinking_tokens": 68}
+
+
+def test_translate_openai_usage_to_anthropic_omits_zero_thinking_tokens():
+    from litellm.types.utils import CompletionTokensDetailsWrapper
+
+    usage: Final = Usage(
+        prompt_tokens=15,
+        completion_tokens=100,
+        total_tokens=115,
+        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=0),
+    )
+
+    anthropic_usage: Final = LiteLLMAnthropicMessagesAdapter.translate_openai_usage_to_anthropic_usage_delta(usage)
+
+    assert anthropic_usage["output_tokens"] == 100
+    assert "output_tokens_details" not in anthropic_usage
+
+
 def test_translate_openai_response_to_anthropic_cache_creation_from_prompt_tokens_details():
     from litellm.types.utils import PromptTokensDetailsWrapper
 

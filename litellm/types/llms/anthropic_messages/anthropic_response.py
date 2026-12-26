@@ -7,6 +7,7 @@ from litellm.types.llms.anthropic import (
     AnthropicResponseContentBlockText,
     AnthropicResponseContentBlockToolUse,
     AnthropicStopDetails,
+    AnthropicUsageOutputTokensDetails,
     CompactionBlock,
     ContextManagementResponse,
     SafeguardResult,
@@ -83,6 +84,7 @@ class AnthropicUsage(TypedDict, total=False):
     Server-side tool usage (e.g. web search request counts)
     """
     server_tool_use: NotRequired[ReadOnly[ServerToolUsage]]
+    output_tokens_details: NotRequired[ReadOnly[AnthropicUsageOutputTokensDetails]]
 
 
 class AnthropicMessagesResponse(TypedDict, total=False):
