@@ -28,6 +28,7 @@ import { toast } from "@/lib/toast";
 import { isPendingSkill, type SkillHubSkill, type SkillMutationResponse } from "@/components/claude_code_plugins/types";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import SkillSubmissions from "./SkillSubmissions";
+import { LoadedSkillPreview } from "./LoadedSkillPreview";
 import { useUserIdentityLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 
 interface ClaudeCodePluginsPanelProps {
@@ -121,6 +122,14 @@ function CatalogSkillDetail({
   );
 }
 
+const importedSkillBanner = (
+  response: SkillMutationResponse,
+  editingSkill: SkillHubSkill | undefined,
+): SkillHubSkill | null => {
+  if (isPendingSkill(response) || editingSkill || !response.import_source) return null;
+  return response;
+};
+
 const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
   accessToken,
   userRole = "",
@@ -137,6 +146,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
     displayName: string;
   } | null>(null);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
+  const [loadedSkill, setLoadedSkill] = useState<SkillHubSkill | null>(null);
   const { readOnly, canWrite, isAdmin, adminView } = skillPermissions(accessToken, userRole, isViewOnly);
   const queryScope = ["skill-hub", accessToken, userRole, readOnly] as const;
   const showForm = Boolean(isAddModalVisible || editingSkill) && canWrite;
@@ -173,7 +183,14 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
       await queryClient.invalidateQueries({ queryKey: [...queryScope, "submissions"], refetchType: "all" });
       return;
     }
+    const imported = importedSkillBanner(response, editingSkill);
+    if (imported) setLoadedSkill(imported);
     await refreshSkills();
+  };
+  const openLoadedSkill = () => {
+    if (!loadedSkill) return;
+    setSelectedSkillId(loadedSkill.id);
+    setLoadedSkill(null);
   };
 
   const handleDeleteClick = (pluginName: string, displayName: string) => {
@@ -226,6 +243,13 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
               </Button>
             </PageHeaderControls>
           </PageHeader>
+
+          <LoadedSkillPreview
+            skill={loadedSkill}
+            accessToken={accessToken}
+            onOpen={openLoadedSkill}
+            onDismiss={() => setLoadedSkill(null)}
+          />
 
           <Tabs
             value={tab}

@@ -2533,7 +2533,14 @@
         "mySubmissions": "我的提交"
       },
       "loadFailed": "无法刷新已发布的技能，上次加载的列表可能已过时",
-      "detailFailed": "无法加载最新的技能详情，请在编辑前重试"
+      "detailFailed": "无法加载最新的技能详情，请在编辑前重试",
+      "loadedBanner": "已将 {{name}} 加载到 LiteLLM。团队成员无需 GitHub 账号即可下载和安装。",
+      "loadedTitle": "已将 {{name}} 加载到 LiteLLM",
+      "loadedSubtitle": "团队成员无需 {{provider}} 账号即可下载和安装。",
+      "loadedPreviewLabel": "SKILL.md 预览",
+      "loadingPreview": "正在加载技能预览…",
+      "viewAndInstall": "查看并安装",
+      "dismiss": "关闭"
     },
     "table": {
       "empty": {
@@ -2654,6 +2661,7 @@
         "invalidVersion": "版本必须使用语义化版本格式（例如 1.0.0）",
         "invalidEmail": "邮箱格式无效",
         "registered": "技能已注册",
+        "imported": "已将 {{name}} 加载到 LiteLLM，团队成员无需 GitHub 账号即可安装",
         "registerFailed": "注册技能失败",
         "submitted": "已提交，等待管理员审批。已发布的技能保持不变",
         "updated": "技能已成功更新"
@@ -2689,6 +2697,9 @@
         "import": "在 LiteLLM 中存储副本"
       },
       "urlStorageHint": "将公开的 GitHub 或 skills.sh 内容存储在 LiteLLM 中，或让客户端从外部仓库或压缩包安装。skills.sh 链接需要存储副本。",
+      "importShortHint": "LiteLLM 会下载并存储副本，团队成员无需 GitHub 账号即可安装。",
+      "advancedImportOptions": "高级选项（可选）",
+      "loadingFromProvider": "正在从 {{provider}} 加载...",
       "importHint": "从公开的 GitHub 或 skills.sh 存储可移植技能，以便在受支持的智能体中下载和安装。对于包含多个技能的仓库，请使用选择器或路径。浏览器 URL 自带修订版本；仓库 URL 默认使用 HEAD，除非您设置了 ref。",
       "registerHint": "注册 Git 仓库、子文件夹或 HTTPS ZIP，供客户端安装。LiteLLM 仅存储引用，不会下载其内容。",
       "replaceHint": "用此引用替换已发布的来源。发布后，将移除当前托管的压缩包和可移植描述符。之前的版本仍然可用。",

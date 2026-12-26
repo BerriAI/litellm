@@ -26,6 +26,7 @@ import {
   parseSkillSource,
   requiresBrowserRefConfirmation,
 } from "@/components/claude_code_plugins/helpers";
+import { detectGitProvider, GitProviderIcon, gitProviderLabel } from "@/components/claude_code_plugins/GitProviderIcon";
 import {
   isPendingSkill,
   type SkillHubSkill,
@@ -46,7 +47,7 @@ import {
 const EDIT_SKILL_SOURCES = ["metadata", "upload", "replace"] as const;
 const SUBMISSION_SOURCES = ["metadata", "upload"] as const;
 const NEW_SKILL_SOURCES = ["upload", "register"] as const;
-const URL_SKILL_SOURCES = ["register", "import"] as const;
+const URL_SKILL_SOURCES = ["import", "register"] as const;
 const GIT_HOST_OPTIONS = ["gitlab", "github"] as const;
 
 const ADVANCED_FIELDS = [
@@ -58,6 +59,20 @@ const ADVANCED_FIELDS = [
   "keywords",
   "homepage",
 ] as const;
+
+const IMPORT_ADVANCED_FIELDS = [
+  "skill",
+  "ref",
+  "path",
+  "gitHost",
+  "accessToken",
+  "name",
+  "description",
+  "version",
+  ...ADVANCED_FIELDS,
+] as const;
+
+const URL_PLACEHOLDER = "https://github.com/org/repo/tree/main/skills/my-skill";
 
 interface AddPluginFormProps {
   visible: boolean;
@@ -137,7 +152,7 @@ function resolveSourceSelectorMeta(
   sourceRef: string,
 ) {
   const sourcePreview = source?.preview;
-  const needsRef = requiresBrowserRefConfirmation(sourcePreview, sourceRef);
+  const needsRef = mode !== "import" && requiresBrowserRefConfirmation(sourcePreview, sourceRef);
   const displayPreview = needsRef ? null : sourcePreview;
   const isArchive = sourcePreview?.parsed.source === "archive";
   const archivePathLock: "archive" | undefined = isArchive ? "archive" : undefined;
@@ -192,8 +207,8 @@ function SkillSourceSelectors({ form, mode }: SkillSourceSelectorsProps) {
         </FormField>
       ))}
       {mode === "import" && <SkillImportAuthFields form={form} sourceUrl={sourceUrl} />}
-      <p className="text-sm text-muted-foreground">{t(`skills.addForm.${mode}Hint`)}</p>
-      {displayPreview && (
+      {mode !== "import" && <p className="text-sm text-muted-foreground">{t(`skills.addForm.${mode}Hint`)}</p>}
+      {mode !== "import" && displayPreview && (
         <p className="text-sm text-muted-foreground">
           {t("skills.addForm.detected", { source: displayPreview.label })}
         </p>
@@ -202,19 +217,71 @@ function SkillSourceSelectors({ form, mode }: SkillSourceSelectorsProps) {
   );
 }
 
+function SkillUrlStorageField({
+  form,
+  sourceUrl,
+  changeMode,
+}: {
+  form: UseFormReturn<SkillFormValues>;
+  sourceUrl: string;
+  changeMode: (value: string) => void;
+}) {
+  const { t } = useTranslation();
+  const urlModes = availableSkillUrlModes(sourceUrl);
+  return (
+    <FormField
+      control={form.control}
+      name="mode"
+      label={t("skills.addForm.urlStorage")}
+      description={t("skills.addForm.urlStorageHint")}
+    >
+      {({ value }) => (
+        <RadioGroup
+          value={value}
+          onValueChange={changeMode}
+          aria-label={t("skills.addForm.urlStorage")}
+          className="gap-3"
+        >
+          {URL_SKILL_SOURCES.map((option) => (
+            <label key={option} className="flex items-center gap-2 text-sm has-[[aria-disabled=true]]:opacity-50">
+              <RadioGroupItem value={option} disabled={!urlModes.some((mode) => mode === option)} />
+              {t(`skills.addForm.urlModes.${option}`)}
+            </label>
+          ))}
+        </RadioGroup>
+      )}
+    </FormField>
+  );
+}
+
 function SkillSourceFields({
   form,
   skill,
+  submission,
   changeMode,
-}: SkillFormFieldsProps & { changeMode: (value: string) => void }) {
+}: SkillFormFieldsProps & Pick<AddPluginFormProps, "submission"> & { changeMode: (value: string) => void }) {
   const { t } = useTranslation();
   const mode = form.watch("mode");
   const sourceUrl = form.watch("url");
-  const urlModes = availableSkillUrlModes(sourceUrl);
-  const changeSourceMode = (url: string) => {
+  const sourcePath = form.watch("path");
+  const sourceRef = form.watch("ref");
+  const gitHost = form.watch("gitHost");
+  const changeSourceMode = (previousUrl: string, nextUrl: string) => {
     if (skill) return;
-    const available = availableSkillUrlModes(url);
-    if (available.length === 1 && available[0] !== mode) changeMode(available[0]);
+    const previous = availableSkillUrlModes(previousUrl);
+    const next = availableSkillUrlModes(nextUrl);
+    if (!next.some((option) => option === mode)) {
+      changeMode(next[0]);
+      return;
+    }
+    if (!previous.some((option) => option === "import") && next[0] === "import" && mode !== "import") {
+      changeMode("import");
+    }
+  };
+  const handleUrlChange = (fieldOnChange: (value: string) => void, nextUrl: string) => {
+    const previousUrl = form.getValues("url");
+    fieldOnChange(nextUrl);
+    changeSourceMode(previousUrl, nextUrl);
   };
   if (mode === "metadata") return null;
   if (mode === "upload") {
@@ -237,44 +304,54 @@ function SkillSourceFields({
       </FormField>
     );
   }
+  const importPreview =
+    mode === "import" ? parseSkillImportSource(sourceUrl, sourcePath, sourceRef, { gitHost })?.preview : null;
+  const detectedProvider = mode === "import" ? detectGitProvider(sourceUrl, gitHost) : null;
+  const hasImportAdvancedOpen =
+    IMPORT_ADVANCED_FIELDS.some((field) => form.formState.errors[field]) || isCustomGitImportHost(sourceUrl);
   return (
     <>
-      <FormField key="url" control={form.control} name="url" label={t("skills.addForm.neutralLabels.url")}>
+      <FormField
+        key="url"
+        control={form.control}
+        name="url"
+        label={t("skills.addForm.neutralLabels.url")}
+        description={mode === "import" ? t("skills.addForm.importShortHint") : undefined}
+      >
         {(field) => (
           <Input
             {...field}
-            onChange={(event) => {
-              field.onChange(event);
-              changeSourceMode(event.target.value);
-            }}
+            placeholder={mode === "import" ? URL_PLACEHOLDER : undefined}
+            onChange={(event) => handleUrlChange(field.onChange, event.target.value)}
           />
         )}
       </FormField>
-      {!skill && (
-        <FormField
-          control={form.control}
-          name="mode"
-          label={t("skills.addForm.urlStorage")}
-          description={t("skills.addForm.urlStorageHint")}
-        >
-          {({ value }) => (
-            <RadioGroup
-              value={value}
-              onValueChange={changeMode}
-              aria-label={t("skills.addForm.urlStorage")}
-              className="gap-3"
-            >
-              {URL_SKILL_SOURCES.map((option) => (
-                <label key={option} className="flex items-center gap-2 text-sm has-[[aria-disabled=true]]:opacity-50">
-                  <RadioGroupItem value={option} disabled={!urlModes.some((mode) => mode === option)} />
-                  {t(`skills.addForm.urlModes.${option}`)}
-                </label>
-              ))}
-            </RadioGroup>
+      {mode === "import" ? (
+        <>
+          {importPreview && (
+            <p className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
+              {detectedProvider && <GitProviderIcon provider={detectedProvider} className="size-4 shrink-0" />}
+              <span>{t("skills.addForm.detected", { source: importPreview.label })}</span>
+            </p>
           )}
-        </FormField>
+          <details open={hasImportAdvancedOpen || undefined} className="space-y-4">
+            <summary className="cursor-pointer text-sm font-medium text-muted-foreground">
+              {t("skills.addForm.advancedImportOptions")}
+            </summary>
+            <FieldGroup>
+              {!skill && <SkillUrlStorageField form={form} sourceUrl={sourceUrl} changeMode={changeMode} />}
+              <SkillSourceSelectors form={form} mode={mode} />
+              <SkillMetadataFields form={form} skill={skill} />
+              <SkillVersionField form={form} skill={skill} submission={submission} />
+            </FieldGroup>
+          </details>
+        </>
+      ) : (
+        <>
+          {!skill && <SkillUrlStorageField form={form} sourceUrl={sourceUrl} changeMode={changeMode} />}
+          <SkillSourceSelectors form={form} mode={mode} />
+        </>
       )}
-      <SkillSourceSelectors form={form} mode={mode} />
     </>
   );
 }
@@ -406,25 +483,35 @@ export default function AddPluginForm({
       };
       const response = await write();
       if (!response) return;
-      const publishedMessage = skill ? "skills.addForm.toasts.updated" : "skills.addForm.toasts.registered";
-      toast.success(t(isPendingSkill(response) ? "skills.addForm.toasts.submitted" : publishedMessage));
+      if (isPendingSkill(response)) {
+        toast.success(t("skills.addForm.toasts.submitted"));
+      } else if (!skill && values.mode === "import") {
+        toast.success(t("skills.addForm.toasts.imported", { name: response.name }));
+      } else {
+        toast.success(t(skill ? "skills.addForm.toasts.updated" : "skills.addForm.toasts.registered"));
+      }
       onSuccess?.(response);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err : new Error(t("skills.addForm.toasts.registerFailed")));
     }
   };
-  const changeMode = (value: string) => {
+  const selectMode = (value: string) => {
     const nextMode = [...EDIT_SKILL_SOURCES, ...URL_SKILL_SOURCES].find((option) => option === value);
     if (!nextMode) return;
-    form.setValue("mode", nextMode === "register" ? availableSkillUrlModes(form.getValues("url"))[0] : nextMode);
+    form.setValue("mode", nextMode);
     form.setValue("archiveFile", null);
     form.clearErrors();
     setError(null);
   };
+  const changeSourceTab = (value: string) => {
+    selectMode(value === "register" ? availableSkillUrlModes(form.getValues("url"))[0] : value);
+  };
   const labels = formLabels(Boolean(skill), Boolean(submission), requiresApproval);
   const editSources = submission ? SUBMISSION_SOURCES : EDIT_SKILL_SOURCES;
   const sources = skill ? editSources : NEW_SKILL_SOURCES;
+  const activeMode = form.watch("mode");
+  const loadingProvider = activeMode === "import" ? detectGitProvider(form.watch("url"), form.watch("gitHost")) : null;
   return (
     <Dialog open={visible} onOpenChange={(open) => !open && !isSubmitting && onClose()}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
@@ -439,7 +526,7 @@ export default function AddPluginForm({
               {({ value }) => (
                 <RadioGroup
                   value={value === "import" ? "register" : value}
-                  onValueChange={changeMode}
+                  onValueChange={changeSourceTab}
                   aria-label={t("skills.addForm.labels.source")}
                   className="flex flex-wrap gap-5"
                 >
@@ -453,9 +540,13 @@ export default function AddPluginForm({
               )}
             </FormField>
             <FieldGroup>
-              <SkillSourceFields form={form} skill={skill} changeMode={changeMode} />
-              <SkillMetadataFields form={form} skill={skill} />
-              <SkillVersionField form={form} skill={skill} submission={submission} />
+              <SkillSourceFields form={form} skill={skill} submission={submission} changeMode={selectMode} />
+              {form.watch("mode") !== "import" && (
+                <>
+                  <SkillMetadataFields form={form} skill={skill} />
+                  <SkillVersionField form={form} skill={skill} submission={submission} />
+                </>
+              )}
               {accessToken && <DraftSkillScan form={form} accessToken={accessToken} />}
             </FieldGroup>
           </fieldset>
@@ -482,7 +573,14 @@ export default function AddPluginForm({
               {t("skills.addForm.cancel")}
             </Button>
             <Button type="submit" disabled={isSubmitting} aria-busy={isSubmitting}>
-              {t(isSubmitting ? "skills.addForm.saving" : labels.submit)}
+              {isSubmitting && loadingProvider ? (
+                <>
+                  <GitProviderIcon provider={loadingProvider} className="size-4 shrink-0 text-current" />
+                  {t("skills.addForm.loadingFromProvider", { provider: gitProviderLabel(loadingProvider) })}
+                </>
+              ) : (
+                t(isSubmitting ? "skills.addForm.saving" : labels.submit)
+              )}
             </Button>
           </div>
         </form>
