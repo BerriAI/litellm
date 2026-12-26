@@ -1084,10 +1084,10 @@ def test_multi_root_bundle_is_pinned_to_the_root_the_server_chains_to(
 
     _apply()
 
-    (sslmode, sslcert, sslaccept, _) = _params(os.environ["DATABASE_URL"])
-    assert (sslmode, sslaccept) == (("sslmode", "require"), ("sslaccept", "strict"))
-    assert sslcert[0] == "sslcert" and sslcert[1] != str(rds_like_pki.bundle)
-    assert Path(sslcert[1]).read_bytes() == rds_like_pki.root.read_bytes()
+    params: Final = dict(_params(os.environ["DATABASE_URL"]))
+    assert (params["sslmode"], params["sslaccept"]) == ("require", "strict")
+    assert params["sslcert"] != str(rds_like_pki.bundle)
+    assert Path(params["sslcert"]).read_bytes() == rds_like_pki.root.read_bytes()
 
 
 def test_pinned_root_replaces_a_planted_symlink_instead_of_writing_through_it(

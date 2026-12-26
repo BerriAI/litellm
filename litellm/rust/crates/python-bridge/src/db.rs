@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
 use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
-use litellm_db_resolve::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, Setting};
+use litellm_db_resolve::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, Setting, quaint};
 use litellm_host_python::PythonContext;
 use litellm_secret_value::SecretValue;
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -70,26 +70,39 @@ impl Observer for PythonEvents {
     }
 }
 
+type Pairs = Vec<(String, String)>;
+type Values = Vec<(String, Vec<String>)>;
+type Milliseconds = Vec<(String, i64)>;
+
 fn resolve_error(error: litellm_db_resolve::Error) -> PyErr {
     PyValueError::new_err(litellm_error::Report::new(&error).to_string())
 }
 
 /// The url quaint, and so Prisma, connects with for `url`, read from the variable `setting` names: libpq's TLS
 /// settings moved into the keys quaint reads, with each CA `sslrootcert` names handed to
-/// `resolve_root_cert(path, host, port)` first. Every other setting keeps its value, and
-/// everything outside the query stays as the operator wrote it.
+/// `resolve_root_cert(path, host, port)` first. `config` holds the values of each key that win over the url and
+/// the server timeouts in milliseconds, and `defaults` fill the keys the url leaves out. Every other
+/// setting keeps its value, and everything outside the query stays as the operator wrote it.
 #[pyfunction]
+#[pyo3(signature = (url, setting, resolve_root_cert, *, config = None, defaults = Vec::new()))]
 pub(crate) fn quaint_url(
     url: &str,
     setting: &str,
     resolve_root_cert: &Bound<'_, PyAny>,
+    config: Option<(Values, Option<Milliseconds>)>,
+    defaults: Pairs,
 ) -> PyResult<String> {
     let setting = setting
         .parse::<Setting>()
         .map_err(|_| PyValueError::new_err(format!("{setting} is not a database url setting")))?;
-    let Some(unpinned) =
-        litellm_db_resolve::quaint::rewrite(setting, url).map_err(resolve_error)?
-    else {
+    let overlay = quaint::Overlay {
+        config: config.map(|(set, session_timeouts)| quaint::Config {
+            set,
+            session_timeouts,
+        }),
+        defaults,
+    };
+    let Some(unpinned) = quaint::rewrite(setting, url, &overlay).map_err(resolve_error)? else {
         return Ok(url.to_owned());
     };
     let sslcerts = unpinned
