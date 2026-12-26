@@ -26,6 +26,7 @@ pub struct AuthFacts {
     pub team_id: Value,
     pub team_rpm_limit: Value,
     pub team_tpm_limit: Value,
+    pub team_max_parallel_requests: Value,
     pub team_member_rpm_limit: Value,
     pub team_member_tpm_limit: Value,
     pub end_user_id: Value,
@@ -91,7 +92,7 @@ fn either_set(requests: &Value, tokens: &Value) -> bool {
     !requests.is_null() || !tokens.is_null()
 }
 
-/// A user's saved parallel cap of zero or below means no cap, as it did before user caps were enforced.
+/// A user's or team's saved parallel cap of zero or below means no cap, as it did before those caps were enforced.
 fn positive_cap(cap: &Value) -> Option<&Value> {
     cap.as_f64().is_some_and(|limit| limit > 0.0).then_some(cap)
 }
@@ -133,16 +134,19 @@ pub fn auth_descriptors(facts: &AuthFacts) -> Result<AuthDescriptors, Arithmetic
         }
         leading.push(descriptor("user", facts.user_id.clone(), rate_limit));
     }
-    if truthy(&facts.team_id) && either_set(&facts.team_rpm_limit, &facts.team_tpm_limit) {
-        leading.push(descriptor(
-            "team",
-            facts.team_id.clone(),
-            limits(
-                &facts.team_rpm_limit,
-                &facts.team_tpm_limit,
-                &facts.window_size,
-            ),
-        ));
+    let team_parallel = positive_cap(&facts.team_max_parallel_requests);
+    if truthy(&facts.team_id)
+        && (either_set(&facts.team_rpm_limit, &facts.team_tpm_limit) || team_parallel.is_some())
+    {
+        let mut rate_limit = limits(
+            &facts.team_rpm_limit,
+            &facts.team_tpm_limit,
+            &facts.window_size,
+        );
+        if let Some(cap) = team_parallel {
+            rate_limit.insert("max_parallel_requests".to_owned(), cap.clone());
+        }
+        leading.push(descriptor("team", facts.team_id.clone(), rate_limit));
     }
     if truthy(&facts.user_id)
         && either_set(&facts.team_member_rpm_limit, &facts.team_member_tpm_limit)
@@ -319,6 +323,32 @@ mod tests {
             vec![json!({"key": "organization", "value": "", "rate_limit": {
                 "requests_per_unit": 3, "tokens_per_unit": null, "window_size": 60}})]
         );
+    }
+
+    #[rstest::rstest]
+    #[case::parallel_only(json!(null), json!(4), vec![json!({"key": "team", "value": "team-a", "rate_limit": {
+        "requests_per_unit": null, "tokens_per_unit": null, "max_parallel_requests": 4, "window_size": 60}})])]
+    #[case::parallel_with_rpm(json!(10), json!(4), vec![json!({"key": "team", "value": "team-a", "rate_limit": {
+        "requests_per_unit": 10, "tokens_per_unit": null, "max_parallel_requests": 4, "window_size": 60}})])]
+    #[case::rpm_only(json!(10), json!(null), vec![json!({"key": "team", "value": "team-a", "rate_limit": {
+        "requests_per_unit": 10, "tokens_per_unit": null, "window_size": 60}})])]
+    #[case::cap_of_zero(json!(null), json!(0), vec![])]
+    #[case::negative_cap(json!(null), json!(-1), vec![])]
+    #[case::cap_of_zero_beside_rpm(json!(10), json!(0), vec![json!({"key": "team", "value": "team-a", "rate_limit": {
+        "requests_per_unit": 10, "tokens_per_unit": null, "window_size": 60}})])]
+    fn a_team_descriptor_carries_the_team_parallel_limit(
+        #[case] team_rpm_limit: Value,
+        #[case] team_max_parallel_requests: Value,
+        #[case] expected: Vec<Value>,
+    ) {
+        let facts = AuthFacts {
+            team_id: json!("team-a"),
+            team_rpm_limit,
+            team_max_parallel_requests,
+            window_size: json!(60),
+            ..AuthFacts::default()
+        };
+        assert_eq!(auth_descriptors(&facts).unwrap().leading, expected);
     }
 
     #[rstest::rstest]

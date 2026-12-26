@@ -190,6 +190,7 @@ mod tests {
         state.stash().parallel_slot = Some(SlotAcquisition {
             slot_id: "slot".to_owned(),
             gauges: Vec::new(),
+            force_grouping: false,
         });
         state
     }
