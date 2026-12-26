@@ -566,6 +566,7 @@ class ContentThinkingBlockDelta(TypedDict):
 
     type: Literal["thinking_delta"]
     thinking: str
+    estimated_tokens: NotRequired[ReadOnly[int | None]]
 
 
 class ContentThinkingSignatureBlockDelta(TypedDict):

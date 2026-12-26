@@ -1266,6 +1266,10 @@ class ModelResponseIterator:
                 ]
                 provider_specific_fields["thinking_blocks"] = thinking_blocks
 
+            estimated_tokens: Final = content_block["delta"].get("estimated_tokens")
+            if isinstance(estimated_tokens, int) and not isinstance(estimated_tokens, bool) and estimated_tokens >= 0:
+                provider_specific_fields["estimated_thinking_tokens"] = estimated_tokens
+
             signature: Final = content_block["delta"].get("signature")
             if isinstance(signature, str) and signature:
                 thinking_blocks = [

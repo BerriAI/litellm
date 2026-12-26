@@ -1018,6 +1018,180 @@ def test_streaming_relays_a_chunk_for_each_empty_thinking_delta_sent_while_the_m
     assert relayed == [("", ""), ("", ""), ("", ""), ("Summary.", ""), (None, "42")]
 
 
+@respx.mock
+def test_streaming_relays_estimated_thinking_tokens_in_provider_specific_fields():
+    from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
+
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_est_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 0},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 150},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": None},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": True},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": -5},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": "999"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Summary.", "estimated_tokens": 500},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "42"}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    )
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode(),
+        )
+    )
+
+    chunks: Final = list(
+        litellm.completion(
+            model="anthropic/claude-opus-5-6",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            api_key="anthropic-test-key",
+        )
+    )
+
+    relayed: Final = [
+        (
+            getattr(chunk.choices[0].delta, "reasoning_content", None),
+            chunk.choices[0].delta.provider_specific_fields,
+        )
+        for chunk in chunks
+        if chunk.choices[0].finish_reason is None
+    ]
+    assert relayed == [
+        ("", {"estimated_thinking_tokens": 0}),
+        ("", {"estimated_thinking_tokens": 150}),
+        ("", None),
+        ("", None),
+        ("", None),
+        ("", None),
+        (
+            "Summary.",
+            {
+                "thinking_blocks": [{"type": "thinking", "thinking": "Summary.", "index": 0}],
+                "estimated_thinking_tokens": 500,
+            },
+        ),
+        (None, None),
+    ]
+
+    rebuilt: Final = stream_chunk_builder(chunks)
+    assert rebuilt is not None
+    rebuilt_fields: Final = getattr(rebuilt.choices[0].message, "provider_specific_fields", None)
+    assert isinstance(rebuilt_fields, dict)
+    assert rebuilt_fields["estimated_thinking_tokens"] == 500
+    assert rebuilt_fields["thinking_blocks"] == [{"type": "thinking", "thinking": "Summary.", "index": 0}]
+
+
+@respx.mock
+def test_streaming_estimated_thinking_tokens_survive_azure_ai_and_merge_reasoning():
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_est_2",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 150},
+        },
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Summary."}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "42"}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    )
+    sse: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+    respx.post("https://example.services.ai.azure.com/anthropic/v1/messages").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+    )
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+    )
+
+    azure_chunks: Final = list(
+        litellm.completion(
+            model="azure_ai/claude-opus-5-6",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            api_base="https://example.services.ai.azure.com",
+            api_key="azure-test-key",
+        )
+    )
+    assert azure_chunks[0].choices[0].delta.provider_specific_fields == {"estimated_thinking_tokens": 150}
+
+    merged_stream: Final = litellm.completion(
+        model="anthropic/claude-opus-5-6",
+        messages=[{"role": "user", "content": "think hard"}],
+        stream=True,
+        merge_reasoning_content_in_choices=True,
+        api_key="anthropic-test-key",
+    )
+    first_chunk: Final = next(merged_stream)
+    assert first_chunk.choices[0].delta.provider_specific_fields == {"estimated_thinking_tokens": 150}
+    assert merged_stream._first_token_time_recorded is False
+    remaining_chunks: Final = list(merged_stream)
+    assert merged_stream._first_token_time_recorded is True
+    assert [chunk.choices[0].delta.content for chunk in remaining_chunks if chunk.choices[0].delta.content] == [
+        "<think>Summary.",
+        "</think>42",
+    ]
+
+
 def test_streaming_unsigned_thinking_deltas_keep_reasoning_content():
     model_response_iterator = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
     chunks = [
