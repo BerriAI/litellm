@@ -24,6 +24,7 @@ from litellm.exceptions import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
 from litellm.llms.gemini.empty_image_response import (
     billed_deployment_tokens,
@@ -332,7 +333,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
     def log_success_event(
         self, kwargs: _SuccessEventKwargs, response_obj: object, start_time: object, end_time: object
     ) -> None:
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or served_from_cache(response_obj):
             return
         try:
             """
@@ -378,7 +379,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
     async def async_log_success_event(
         self, kwargs: _SuccessEventKwargs, response_obj: object, start_time: object, end_time: object
     ) -> None:
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or served_from_cache(response_obj):
             return
         try:
             """

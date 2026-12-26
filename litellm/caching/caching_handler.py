@@ -794,6 +794,9 @@ class LLMCachingHandler:
                         args=args,
                         stored_model_prefix=_stored_model_prefix(cached_result),
                     )
+                    logging_obj.model_call_details["original_response"] = str(  # rebind-ok: callbacks read it later
+                        converted_result
+                    )
 
                     cache_hit: Final = True
                     end_time: Final = datetime.datetime.now()

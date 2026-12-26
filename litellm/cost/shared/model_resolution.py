@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+from litellm.llms.fireworks_ai.common_utils import resolve_fireworks_resource_name
 from litellm.types.utils import LlmProvidersSet, ModelInfo, ModelInfoBase, is_server_derived_pricing_key
 from litellm.utils import (
     ModelInfoLookupMiss,
@@ -206,6 +207,10 @@ def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None
     no rates for it (e.g. chatgpt/ subscription rows) but the base model's own row does"""
     if custom_llm_provider is None or _declares_rates(cost_map_model_info(base_model, custom_llm_provider)):
         return None
+    return base_model_own_pricing_provider(base_model)
+
+
+def base_model_own_pricing_provider(base_model: str) -> str | None:
     own_model_info: Final = cost_map_model_info(base_model, None)
     if own_model_info is None or not _declares_rates(own_model_info):
         return None
@@ -443,7 +448,7 @@ def _served_or_priced_requested_model(
     pricing_provider: Final = get_provider_for_cost_calc(requested, custom_llm_provider)
     requested_sets_the_price: Final = _is_bedrock_cross_region_profile_of(
         requested_model, served_model, pricing_provider
-    ) or _is_fireworks_router(requested_model, pricing_provider)
+    ) or _is_fireworks_router(requested_model, requested, pricing_provider)
     if requested_sets_the_price and _resolves_to_rates(requested, pricing_provider):
         return requested
     if _resolves_to_rates(served, pricing_provider):
@@ -451,8 +456,13 @@ def _served_or_priced_requested_model(
     return requested if _resolves_to_rates(requested, pricing_provider) else served
 
 
-def _is_fireworks_router(requested_model: str, custom_llm_provider: str | None) -> bool:
-    return custom_llm_provider == "fireworks_ai" and "/routers/" in f"/{requested_model}"
+def _is_fireworks_router(requested_model: str, cost_map_name: str, custom_llm_provider: str | None) -> bool:
+    if custom_llm_provider != "fireworks_ai":
+        return False
+    if "/routers/" in f"/{requested_model}":
+        return True
+    router: Final = resolve_fireworks_resource_name(requested_model)
+    return "/routers/" in f"/{router}" and resolve_fireworks_resource_name(cost_map_name) == router
 
 
 def _is_bedrock_cross_region_profile_of(profile: str, served_model: str, custom_llm_provider: str | None) -> bool:
@@ -636,6 +646,16 @@ def _rates_by_origin(entry: Mapping[str, object]) -> tuple[frozenset[str], froze
     registered: Final = entry.registered_fields if isinstance(entry, AliasedCostEntry) else frozenset[str]()
     rates: Final = frozenset(field for field, value in entry.items() if value is not None and _is_rate_field(field))
     return (rates & registered, rates - registered) if registered else (rates, frozenset())
+
+
+def deployment_rates_by_origin(
+    router_model_id: str | None, custom_pricing: bool | None
+) -> tuple[frozenset[str], frozenset[str]]:
+    """The rate fields under ``router_model_id``, split into those the deployment set and those the catalog set."""
+    entry: Final = (
+        raw_cost_map_entry(router_model_id) if custom_pricing is True and router_model_id is not None else None
+    )
+    return _rates_by_origin(entry) if entry is not None else (frozenset(), frozenset())
 
 
 def foreign_deployment_model_info(

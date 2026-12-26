@@ -100,6 +100,7 @@ from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
+    routes_to_snowflake,
     with_compaction_items_as_params,
 )
 from litellm.responses.mcp.request_context import MCPRequestContext, resolve_inference_mcp_auth
@@ -650,6 +651,7 @@ async def aresponses_api_with_mcp(
                         tool_results=tool_results,
                         original_input=input,
                         preserve_reasoning=not chains_on_first_round,
+                        text_before_reasoning=routes_to_snowflake(model, custom_llm_provider),
                     )
 
                     # Prepare parameters for follow-up call (restores original stream setting)
@@ -2371,9 +2373,12 @@ def responses(
         if not _is_router_deployment(deployment_model_info):
             litellm_logging_obj.custom_cost_per_token = _per_call_cost_per_token(litellm_params)
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
-        elif custom_llm_provider is not None and request_set_prices(request_kwargs):
+        elif custom_llm_provider is not None:
+            sets_prices: Final = request_set_prices(request_kwargs)
             litellm_logging_obj.set_per_call_pricing(
-                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"), True
+                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"),
+                sets_prices,
+                beats_provider_total=sets_prices,
             )
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         input = cast(  # cast-ok: LiteLLM's deadline items are plain Responses input items

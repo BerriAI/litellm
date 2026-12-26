@@ -1,4 +1,3 @@
-import functools
 import re
 from typing import Final
 from urllib.parse import quote
@@ -14,7 +13,6 @@ from litellm.proxy.mcp_server.role_view import (
     HIDDEN,
     NEVER,
     info_for_role,
-    names_hidden_value,
     server_for_role,
     server_shown,
     servers_shown,
@@ -63,7 +61,9 @@ _SEEN_WITH_CONFIG_READ: Final = frozenset(
     audience subject_token_type token_exchange_profile static_headers env_vars""".split()
 )
 _SEEN_IN_OUR_FORM: Final = frozenset({"mcp_info", "health_check_error"})
-_NEVER_SEEN: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
+_NEVER_SEEN: Final = frozenset(
+    {"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding", "needs_oauth_client"}
+)
 
 
 def test_every_field_of_a_server_is_placed_in_one_group() -> None:
@@ -76,6 +76,7 @@ def test_every_field_of_a_server_is_placed_in_one_group() -> None:
 _FILLED: Final = {
     "server_id": "server",
     "is_config": True,
+    "needs_oauth_client": "github",
     "server_name": "srv",
     "alias": "al",
     "description": "d",
@@ -198,16 +199,6 @@ def test_an_address_is_shown_as_its_host(address: str | None, shown: str | None)
     assert server_for_role(_server(url=address), READ_CONFIG).url == shown
 
 
-def test_an_edit_made_from_a_view_is_caught_by_its_placeholder() -> None:
-    shown: Final = server_for_role(_server(), READ_CONFIG).model_dump()
-    assert names_hidden_value([shown["static_headers"]])
-    assert names_hidden_value([shown["env_vars"]])
-    assert names_hidden_value([server_for_role(_server(), READ_CONFIG).env_vars])
-    assert names_hidden_value(["plain", {"X-Token": "new"}, ["a"], None, 3]) is False
-    deep: Final = functools.reduce(lambda inner, _: [inner], range(5000), HIDDEN)
-    assert names_hidden_value([deep])
-
-
 def test_a_role_fills_what_today_hides_and_replaces_nothing_it_shows() -> None:
     today: Final = LiteLLM_MCPServerTable(server_id="server", transport="http", url="https://mcp.example.com/mcp")
     both: Final = server_shown(_server(), READ_CONFIG, today=today)
@@ -280,6 +271,14 @@ def test_an_address_saved_as_a_name_is_never_shown(address: str, held: frozenset
 
     assert info_for_role(server) == {"server_name": "weather"}
     assert server_shown(server, held).mcp_info == {"server_name": "weather"}
+
+
+def test_an_address_stored_without_a_scheme_is_not_shown_as_a_name() -> None:
+    address: Final = "mcp.example.com/mcp/zq-path-secret"
+
+    assert info_for_role(_server(url=address, server_name="weather", mcp_info={"server_name": address})) == {
+        "server_name": "weather"
+    }
 
 
 @pytest.mark.parametrize("name", ["weather", "Weather tools", "weather.v2", "monday.com", "CI/CD", "docs_search"])

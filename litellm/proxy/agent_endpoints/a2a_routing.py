@@ -18,6 +18,7 @@ from litellm.a2a_protocol.litellm_completion_bridge.handler import (
     bridge_model_name,
 )
 from litellm.constants import A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS
+from litellm.litellm_core_utils.clientside_credential_handler import blank_request_credentials_over_configured
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, callable_of, require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
@@ -105,13 +106,14 @@ def _bridge_request_data(
 ) -> Mapping[str, object]:
     agent_kwargs: Final = agent_completion_kwargs(litellm_params)
     pinned: Final = {key: agent_kwargs[key] for key in _AGENT_PINNED_KWARGS if key in agent_kwargs}
-    with_agent_static: Final = merge_agent_headers(
-        dynamic_headers=_client_extra_headers(data, litellm_params),
-        static_headers=static_headers,
+    blank_credentials: Final = blank_request_credentials_over_configured(data, agent_kwargs)
+    agent_headers: Final = merge_agent_headers(
+        dynamic_headers=static_headers,
+        static_headers=_agent_extra_headers(agent_kwargs),
     )
     extra_headers: Final = merge_agent_headers(
-        dynamic_headers=with_agent_static,
-        static_headers=_agent_extra_headers(agent_kwargs),
+        dynamic_headers=_client_extra_headers(data, litellm_params),
+        static_headers=agent_headers,
     )
     layered: Final = {
         key: _agent_keys_over_client(data[key], agent_kwargs[key])
@@ -121,7 +123,7 @@ def _bridge_request_data(
     return _with_headers(
         {
             **agent_kwargs,
-            **data,
+            **{key: value for key, value in data.items() if key not in blank_credentials},
             **layered,
             **pinned,
             "model": bridge_model_name(litellm_params),
