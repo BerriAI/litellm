@@ -7099,6 +7099,7 @@ def get_optional_params(
             non_default_params=non_default_params,
             optional_params=optional_params,
             drop_params=bool(drop_params),
+            deployment_model_info=model_info,
         )
     elif custom_llm_provider == "ai21_chat" or custom_llm_provider == "ai21":
         optional_params = litellm.AI21ChatConfig().map_openai_params(

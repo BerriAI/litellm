@@ -225,10 +225,10 @@ class XAIChatConfig(OpenAIGPTConfig):
         return True
 
     @staticmethod
-    def _refuses_reasoning_effort(model: str, value: object) -> bool:
+    def _refuses_reasoning_effort(model: str, value: object, deployment_model_info: object) -> bool:
         effort_options: Final = as_str_mapping(value)
         effort: Final = effort_options.get("effort") if effort_options is not None else value
-        return effort == "none" and not xai_takes_reasoning_effort_none(model)
+        return effort == "none" and not xai_takes_reasoning_effort_none(model, deployment_model_info)
 
     def map_openai_params(
         self,
@@ -236,6 +236,7 @@ class XAIChatConfig(OpenAIGPTConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool = False,
+        deployment_model_info: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         supported_openai_params: Final = self.get_supported_openai_params(model=model)
         for param, value in non_default_params.items():
@@ -244,7 +245,9 @@ class XAIChatConfig(OpenAIGPTConfig):
             elif (
                 param == "reasoning_effort"
                 and drops_unsupported_params(drop_params)
-                and self._refuses_reasoning_effort(model, effort := _REQUESTED_VALUE.validate_python(value))
+                and self._refuses_reasoning_effort(
+                    model, effort := _REQUESTED_VALUE.validate_python(value), deployment_model_info
+                )
             ):
                 warn_dropped_reasoning(
                     "reasoning_effort", effort, model, "xAI refuses it on this model", drop_params_gated=True

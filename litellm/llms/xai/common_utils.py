@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterable, Mapping
 from typing import Final
 
@@ -5,6 +6,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.secret_managers.main import get_secret_str
@@ -15,12 +17,23 @@ USD_TICKS_PER_DOLLAR: Final = 10_000_000_000
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_VALUES: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
 _MODEL_ID: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
-# api.x.ai answered 200 to reasoning_effort none on these and 400 on grok-4.5, 4.6 and 4.7, checked 2026-12-25
-_MODELS_TAKING_REASONING_EFFORT_NONE: Final = frozenset(("grok-4.3", "grok-4.3-latest"))
+_GROK_VERSION: Final = re.compile(r"grok-(\d+)\.(\d+)")
+# api.x.ai answered 400 to reasoning_effort none on grok-4.5, 4.6 and 4.7, and 200 on grok-4.3 and on unversioned
+# names like grok-latest, which it serves with grok-4.3 for none, checked 2026-12-26
+_FIRST_GROK_REFUSING_REASONING_EFFORT_NONE: Final = (4, 5)
 
 
-def xai_takes_reasoning_effort_none(model: str) -> bool:
-    return model.removeprefix("xai/") in _MODELS_TAKING_REASONING_EFFORT_NONE
+def xai_takes_reasoning_effort_none(model: str, deployment_model_info: object = None) -> bool:
+    from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
+
+    declared_levels: Final = deployment_reasoning_effort_levels(deployment_model_info)
+    if declared_levels is not None:
+        return "none" in declared_levels
+    declared_none: Final = (as_str_mapping(deployment_model_info) or {}).get("supports_none_reasoning_effort")
+    if isinstance(declared_none, bool):
+        return declared_none
+    version: Final = _GROK_VERSION.match(model.removeprefix("xai/"))
+    return version is None or (int(version[1]), int(version[2])) < _FIRST_GROK_REFUSING_REASONING_EFFORT_NONE
 
 
 def xai_reported_cost_in_usd(cost_in_usd_ticks: object) -> float | None:

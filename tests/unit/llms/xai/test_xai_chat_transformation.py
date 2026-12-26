@@ -635,6 +635,8 @@ def test_xai_tools_are_rewritten_without_touching_the_callers_tool() -> None:
         ("grok-4.7", "xhigh", True, True),
         ("grok-4.7", {"summary": "auto"}, True, True),
         ("grok-4.3", "none", True, True),
+        ("grok-code-fast-1", "none", True, True),
+        ("grok-5", "none", True, False),
     ],
 )
 def test_drop_params_drops_only_a_reasoning_effort_xai_refuses(
@@ -661,3 +663,26 @@ def test_the_proxy_wide_drop_params_drops_a_reasoning_effort_xai_refuses(monkeyp
     )
 
     assert "reasoning_effort" not in params
+
+
+@pytest.mark.parametrize(
+    "model, deployment_model_info, forwarded",
+    [
+        ("grok-4.7", {"supports_none_reasoning_effort": True}, True),
+        ("grok-4.7", {"reasoning_effort_levels": ["none", "low", "high"]}, True),
+        ("grok-4.3", {"supports_none_reasoning_effort": False}, False),
+        ("grok-4.3", {"reasoning_effort_levels": ["low", "high"]}, False),
+    ],
+)
+def test_a_deployments_own_declaration_decides_whether_drop_params_drops_none(
+    model: str, deployment_model_info: dict[str, object], forwarded: bool
+) -> None:
+    params: Final = XAIChatConfig().map_openai_params(
+        non_default_params={"reasoning_effort": "none"},
+        optional_params={},
+        model=model,
+        drop_params=True,
+        deployment_model_info=deployment_model_info,
+    )
+
+    assert ("reasoning_effort" in params) == forwarded

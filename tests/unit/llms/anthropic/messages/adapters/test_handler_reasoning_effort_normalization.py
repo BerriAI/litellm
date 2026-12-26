@@ -1150,7 +1150,7 @@ class TestThinkingOffOnXai:
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("model", ["xai/grok-4.7", "xai/grok-4.7-latest", "xai/grok-latest", "xai/grok-4.5"])
+    @pytest.mark.parametrize("model", ["xai/grok-4.7", "xai/grok-4.7-latest", "xai/grok-4.5"])
     @pytest.mark.parametrize("drop_params", [False, True], ids=["no-drop_params", "drop_params"])
     async def test_disabled_sends_the_lowest_level_the_model_accepts(
         self, respx_mock: respx.MockRouter, local_model_cost_map: None, model: str, drop_params: bool
@@ -1168,12 +1168,13 @@ class TestThinkingOffOnXai:
         assert sent["reasoning_effort"] == "low"
 
     @pytest.mark.asyncio
-    async def test_disabled_sends_none_to_grok_4_3_which_takes_it(
-        self, respx_mock: respx.MockRouter, local_model_cost_map: None
+    @pytest.mark.parametrize("model", ["xai/grok-4.3", "xai/grok-latest", "xai/grok-code-fast-1"])
+    async def test_disabled_sends_none_to_a_grok_older_than_4_5_or_an_unversioned_name(
+        self, respx_mock: respx.MockRouter, local_model_cost_map: None, model: str
     ) -> None:
         sent: Final = await _body_sent_upstream(
             respx_mock,
-            {"model": "xai/grok-4.3", "api_key": "fake-key"},
+            {"model": model, "api_key": "fake-key"},
             {},
             _XAI_CHAT_COMPLETIONS,
             _CHAT_COMPLETION,
@@ -1183,12 +1184,13 @@ class TestThinkingOffOnXai:
         assert sent["reasoning_effort"] == "none"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("drop_params", [False, True], ids=["no-drop_params", "drop_params"])
     async def test_disabled_sends_none_to_a_deployment_that_confirms_it(
-        self, respx_mock: respx.MockRouter, local_model_cost_map: None
+        self, respx_mock: respx.MockRouter, local_model_cost_map: None, drop_params: bool
     ) -> None:
         sent: Final = await _body_sent_upstream(
             respx_mock,
-            {"model": "xai/grok-4.7", "api_key": "fake-key"},
+            {"model": "xai/grok-4.7", "api_key": "fake-key", "drop_params": drop_params},
             {"supports_none_reasoning_effort": True},
             _XAI_CHAT_COMPLETIONS,
             _CHAT_COMPLETION,
