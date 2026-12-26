@@ -230,7 +230,9 @@ class _ResultFileUploader(Protocol):
 
 
 class _TagBudgetCheck(Protocol):
-    def __call__(self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, /) -> Awaitable[None]: ...
+    def __call__(
+        self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, model: str, route: str, /
+    ) -> Awaitable[None]: ...
 
 
 @runtime_checkable
@@ -696,13 +698,13 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         body: Final = _without_proxy_owned_metadata(line.body)
-        own_tags: Final = tuple(
-            tag
-            for tag in get_tags_from_request_kwargs(body, metadata_variable_name="litellm_metadata")
-            if tag not in run.request_tags
+        row_tags: Final = tuple(
+            dict.fromkeys(
+                (*run.request_tags, *get_tags_from_request_kwargs(body, metadata_variable_name="litellm_metadata"))
+            )
         )
-        if own_tags:
-            await self.check_tag_budgets(own_tags, run.user_api_key_dict)
+        if row_tags:
+            await self.check_tag_budgets(row_tags, run.user_api_key_dict, run.model, run.endpoint)
         params: Final = MappingProxyType(
             _with_batch_request_tags(
                 {

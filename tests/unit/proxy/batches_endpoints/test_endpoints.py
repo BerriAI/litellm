@@ -4220,8 +4220,9 @@ def test_a_rejected_batches_request_logs_the_batches_call_type(
 
 
 @pytest.mark.asyncio
-async def test_the_executed_batch_runners_tag_budget_check_refuses_a_tag_over_its_max_budget(
-    rust_auth_stores, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("price", "refused"), [(1e-05, True), (0.0, False)], ids=["priced-model", "free-model"])
+async def test_the_executed_batch_runners_tag_budget_check_refuses_a_tag_over_its_max_budget_unless_the_model_is_free(
+    rust_auth_stores, monkeypatch: pytest.MonkeyPatch, price: float, refused: bool
 ) -> None:
     budget: Final = LiteLLM_BudgetTable(max_budget=1.0)
     rust_auth_stores.tag.seed(
@@ -4232,8 +4233,27 @@ async def test_the_executed_batch_runners_tag_budget_check_refuses_a_tag_over_it
         return 1.5 if counter_key == "spend:tag:paid-tag" else fallback_spend
 
     monkeypatch.setattr(proxy_server, "get_current_spend", current_spend)
-    check: Final = endpoints._tag_budget_check(MagicMock(), UserApiKeyCache(), ProxyLogging(user_api_key_cache=None))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "batch-model",
+                "litellm_params": {
+                    "model": "hosted_vllm/batch-model",
+                    "api_base": "http://vllm.invalid/v1",
+                    "input_cost_per_token": price,
+                    "output_cost_per_token": price,
+                },
+            }
+        ]
+    )
+    check: Final = endpoints._tag_budget_check(
+        MagicMock(), UserApiKeyCache(), ProxyLogging(user_api_key_cache=None), router
+    )
+    tags: Final = ("paid-tag", "free-tag")
 
-    with pytest.raises(litellm.BudgetExceededError) as refused:
-        await check(("paid-tag", "free-tag"), UserAPIKeyAuth(token="test-token"))
-    assert refused.value.entity_id == "paid-tag"
+    if not refused:
+        await check(tags, UserAPIKeyAuth(token="test-token"), "batch-model", "/v1/chat/completions")
+        return
+    with pytest.raises(litellm.BudgetExceededError) as refusal:
+        await check(tags, UserAPIKeyAuth(token="test-token"), "batch-model", "/v1/chat/completions")
+    assert refusal.value.entity_id == "paid-tag"

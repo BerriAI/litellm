@@ -379,7 +379,7 @@ class FakeTagBudgets:
         self.spent = spent
         self.checked: list[tuple[str, ...]] = []
 
-    async def __call__(self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth) -> None:
+    async def __call__(self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, model: str, route: str) -> None:
         self.checked.append(tuple(tags))
         over_budget: Final = [tag for tag in tags if tag in self.spent]
         if over_budget:
@@ -1510,6 +1510,19 @@ async def test_a_row_naming_a_tag_whose_tag_budget_is_spent_fails_before_the_pro
     ]
 
 
+async def test_rows_are_refused_once_a_tag_the_batch_carries_runs_over_its_tag_budget() -> None:
+    rows: Final = (chat_row("row-own-tags", "hi 1", litellm_metadata={"tags": ["fast"]}), chat_row("row-plain", "hi 2"))
+    harness: Final = make_runner(content=jsonl(*rows), tag_budgets=FakeTagBudgets(spent=frozenset({"tag-a"})))
+    await harness.create_and_finish()
+
+    lines: Final = {custom_id: line for call in harness.uploads.calls for custom_id, line in call.lines().items()}
+    assert ["Budget has been exceeded! Tag=tag-a" in str(lines[row]["response"]) for row in ("row-own-tags", "row-plain")] == [
+        True,
+        True,
+    ]
+    assert harness.router.acompletion.await_count == 0
+
+
 @pytest.mark.parametrize("litellm_metadata", [[], 5, True, "not json", '["fast"]'])
 async def test_a_row_whose_litellm_metadata_is_not_an_object_fails_with_a_direct_calls_400_before_the_provider(
     litellm_metadata: object,
@@ -1526,7 +1539,7 @@ async def test_a_row_whose_litellm_metadata_is_a_json_object_string_counts_its_o
     harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi", litellm_metadata='{"tags": ["fast"]}')))
     await harness.create_and_finish()
 
-    assert harness.tag_budgets.checked == [("fast",)]
+    assert harness.tag_budgets.checked == [("tag-a", "fast")]
     assert harness.uploads.calls[0].lines()["row-1"]["response"]["status_code"] == 200
 
 

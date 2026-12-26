@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attri
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.proxy._types import *
-from litellm.proxy.auth.auth_checks import tag_max_budget_check_for_tags
+from litellm.proxy.auth.auth_checks import request_skips_budget_checks, tag_max_budget_check_for_tags
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.batches_endpoints.common_utils import validate_batch_list_limit
@@ -123,9 +123,14 @@ def _require_batch_response(response: LLMResponseTypes) -> LiteLLMBatch:
 
 
 def _tag_budget_check(
-    prisma_client: PrismaClient, user_api_key_cache: UserApiKeyCache, proxy_logging_obj: ProxyLogging
-) -> Callable[[Sequence[str], UserAPIKeyAuth], Awaitable[None]]:
-    async def check(tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth) -> None:
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+    llm_router: Router,
+) -> Callable[[Sequence[str], UserAPIKeyAuth, str, str], Awaitable[None]]:
+    async def check(tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, model: str, route: str) -> None:
+        if request_skips_budget_checks(route, model, llm_router):
+            return
         await tag_max_budget_check_for_tags(
             tags=tags,
             prisma_client=prisma_client,
@@ -153,7 +158,7 @@ def _litellm_executed_batch_runner(llm_router: Router, proxy_logging_obj: ProxyL
         batches=ManagedBatchRepository(prisma_client),
         proxy_logging_obj=proxy_logging_obj,
         general_settings=general_settings,
-        check_tag_budgets=_tag_budget_check(prisma_client, user_api_key_cache, proxy_logging_obj),
+        check_tag_budgets=_tag_budget_check(prisma_client, user_api_key_cache, proxy_logging_obj, llm_router),
     )
 
 
