@@ -478,9 +478,24 @@ _DEVELOPER_ITEM: Final = {"role": "developer", "content": "Keep answers short."}
             "Answer in one word.",
             None,
             (_SYSTEM_PROMPT_ITEM, _DEVELOPER_ITEM, _FIRST_USER_ITEM),
-            "Answer in one word.\n\nYou are a geography tutor.\n\nKeep answers short.",
-            (_FIRST_USER_ITEM,),
-            id="first-turn-leading-block-folds-into-caller-instructions",
+            "Answer in one word.",
+            (
+                _reminder_as_user_item({"type": "input_text", "text": "You are a geography tutor."}),
+                _reminder_as_user_item({"type": "input_text", "text": "Keep answers short."}),
+                _FIRST_USER_ITEM,
+            ),
+            id="first-turn-leading-block-becomes-user-turns-beside-caller-instructions",
+        ),
+        pytest.param(
+            "",
+            None,
+            (_SYSTEM_PROMPT_ITEM, _DEVELOPER_ITEM, _FIRST_USER_ITEM),
+            "",
+            (
+                {"type": "message", "role": "system", "content": "You are a geography tutor.\n\nKeep answers short."},
+                _FIRST_USER_ITEM,
+            ),
+            id="first-turn-empty-instructions-leave-the-leading-block-as-one-system-item",
         ),
         pytest.param(
             None,

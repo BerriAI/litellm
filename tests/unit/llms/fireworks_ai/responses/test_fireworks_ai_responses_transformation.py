@@ -536,9 +536,13 @@ _CAPITAL_ITEM: Final = {"role": "user", "content": "What is the capital of Franc
             "Answer in one word.",
             None,
             (_GEOGRAPHY_TUTOR_ITEM, _KEEP_SHORT_ITEM, _HI_ITEM),
-            "Answer in one word.\n\nYou are a geography tutor.\n\nKeep answers short.",
-            (_HI_ITEM,),
-            id="first-turn-leading-block-folds-into-caller-instructions",
+            "Answer in one word.",
+            (
+                _fireworks_reminder_as_user_item("You are a geography tutor."),
+                _fireworks_reminder_as_user_item("Keep answers short."),
+                _HI_ITEM,
+            ),
+            id="first-turn-leading-block-becomes-user-turns-beside-caller-instructions",
         ),
         pytest.param(
             None,
