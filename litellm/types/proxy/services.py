@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 
+from litellm.types.secret_managers.named import DEFAULT_MANAGER, SecretManagerName
+
 SERVICE_PATH_PREFIX: Final = "/apis"
 SERVICES_ROUTE: Final = "/v1/services"
 SERVICE_HOST_HEADER: Final = "x-litellm-service-host"
@@ -116,9 +118,10 @@ class ServiceDefinition(BaseModel):
         description=f"Other hosts of the same API. A request picks one with the {SERVICE_HOST_HEADER} header",
     )
     allow: tuple[ServiceRule, ...] = Field(default=_READ_ONLY, min_length=1)
-    source: Literal["default", "user"] = Field(
-        default="default",
-        description="`default` for a key everyone shares, in the secret manager. `user` when each person connects theirs",
+    source: SecretManagerName = Field(
+        default=DEFAULT_MANAGER,
+        description="Where the key is. `default` for one everyone shares, in the proxy's own secret manager, or the "
+        "name of a manager in `secret_managers`. `user` when each person connects theirs",
     )
     auth: tuple[Placement, ...] = Field(min_length=1, max_length=8)
     how_to_use: str = Field(default="", max_length=4000)

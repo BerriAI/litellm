@@ -35803,6 +35803,11 @@ export interface components {
             /** @description litellm router object settings. See router.py __init__ for all, example router.num_retries=5, router.timeout=5, router.max_retries=5, router.retry_after=5 */
             router_settings?: components["schemas"]["UpdateRouterConfig"] | null;
             /**
+             * Secret Managers
+             * @description Secret managers that services can name as their source, beside the one in key_management_system
+             */
+            secret_managers?: components["schemas"]["OnePasswordConnectSettings"][] | null;
+            /**
              * Services
              * @description APIs that agent sessions can call at /apis/{name}, with a key that LiteLLM adds on the way
              */
@@ -46914,6 +46919,35 @@ export interface components {
             /** User Id */
             user_id?: string | null;
         };
+        /**
+         * OnePasswordConnectSettings
+         * @description A 1Password Connect server. A service names a secret in it as ``vault/item/field``.
+         */
+        OnePasswordConnectSettings: {
+            /**
+             * Name
+             * @description What a service writes as its `source`
+             */
+            name: string;
+            /**
+             * Prefixes
+             * @description Where the keys of services may be stored, like `ops/` for everything in that vault
+             */
+            prefixes: string[];
+            /**
+             * Token
+             * Format: password
+             * @description An access token of the Connect server
+             */
+            token: string;
+            /**
+             * Type
+             * @constant
+             */
+            type: "onepassword_connect";
+            /** Url */
+            url: string;
+        };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
             /** @description Null when the model finds no such object in the image */
@@ -53211,11 +53245,10 @@ export interface components {
             name: string;
             /**
              * Source
-             * @description `default` for a key everyone shares, in the secret manager. `user` when each person connects theirs
+             * @description Where the key is. `default` for one everyone shares, in the proxy's own secret manager, or the name of a manager in `secret_managers`. `user` when each person connects theirs
              * @default default
-             * @enum {string}
              */
-            source: "default" | "user";
+            source: string;
             /**
              * Type
              * @default http

@@ -115,6 +115,7 @@ from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
 from litellm.types.router import AllowedModelRegion, CodexPriority, RouterErrors, UpdateRouterConfig
 from litellm.types.router_weights import validate_router_settings_dict
 from litellm.types.secret_managers.main import KeyManagementSystem
+from litellm.types.secret_managers.named import NamedSecretManager
 from litellm.types.utils import (
     OTEL_DESTINATION_VARS,
     AzureSpillover,
@@ -3602,6 +3603,10 @@ class ConfigYAML(LiteLLMPydanticObjectBase):
             "Setting it makes this a control plane, which serves the UI and does not route LLM requests. "
             "Enterprise-only"
         ),
+    )
+    secret_managers: tuple[NamedSecretManager, ...] | None = Field(
+        None,
+        description="Secret managers that services can name as their source, beside the one in key_management_system",
     )
     services: tuple[ServiceDefinition, ...] | None = Field(
         None,

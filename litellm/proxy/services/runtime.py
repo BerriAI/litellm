@@ -13,16 +13,18 @@ from litellm.proxy.agent_sessions.lifecycle import ActingFor
 from litellm.proxy.services.approvals import Approvals
 from litellm.proxy.services.call_log import log_service_call
 from litellm.proxy.services.catalog import service_access, usable_services
-from litellm.proxy.services.configured import configured_services
+from litellm.proxy.services.configured import configured_services, named_managers
 from litellm.proxy.services.connections import PersonalKeys, connect_url
 from litellm.proxy.services.keys import ServiceKeys, SharedKeys
 from litellm.proxy.services.relay import ServiceRelay
+from litellm.proxy.services.sources import KeySource
 from litellm.repositories.agent_approval_repository import AgentApprovalRepository
 from litellm.repositories.service_connection_repository import ServiceConnectionRepository
 from litellm.repositories.service_repository import ServiceRepository
 from litellm.secret_managers.main import async_read_secret_without_env_fallback
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.proxy.services import ServiceAccess
+from litellm.types.secret_managers.named import DEFAULT_MANAGER
 
 SECRET_PREFIXES_SETTING: Final = "service_secret_prefixes"
 _PREFIXES: Final = TypeAdapter(tuple[str, ...])
@@ -37,6 +39,12 @@ def secret_prefixes() -> tuple[str, ...]:
     return _PREFIXES.validate_python(general_settings_view().get(SECRET_PREFIXES_SETTING) or ())
 
 
+def key_source(name: str) -> KeySource | None:
+    if name == DEFAULT_MANAGER:
+        return KeySource(async_read_secret_without_env_fallback, secret_prefixes())
+    return named_managers().get(name)
+
+
 def proxy_master_key() -> str | None:
     from litellm.proxy.proxy_server import master_key
 
@@ -48,7 +56,7 @@ def _client() -> httpx.AsyncClient:
 
 
 RELAY: Final = ServiceRelay(
-    keys=ServiceKeys(SharedKeys(async_read_secret_without_env_fallback, secret_prefixes), PERSONAL_KEYS.find),
+    keys=ServiceKeys(SharedKeys(key_source), PERSONAL_KEYS.find),
     approvals=Approvals(AgentApprovalRepository(), proxy_master_key),
     configured=configured_services,
     client=_client,

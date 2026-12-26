@@ -1,29 +1,50 @@
-"""The services written in the config file, read once when it loads."""
+"""The services and the named secret managers written in the config file, read once when it loads."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
 from litellm.proxy.services.catalog import Service, parse_config_services, read_stored_service
+from litellm.proxy.services.sources import KeySource, parse_named_managers
 from litellm.repositories.service_repository import ServiceRepository
+from litellm.types.secret_managers.named import RESERVED_NAMES
+
+
+@dataclass(frozen=True, slots=True)
+class _FromFile:
+    services: Mapping[str, Service]
+    managers: Mapping[str, KeySource]
 
 
 class _Configured:
-    __slots__ = ("services",)
+    __slots__ = ("current",)
 
     def __init__(self) -> None:
-        self.services: Mapping[str, Service] = MappingProxyType({})
+        self.current: _FromFile = _FromFile(MappingProxyType({}), MappingProxyType({}))
 
 
 _configured: Final = _Configured()
 
 
-def load_configured_services(raw: object) -> None:
-    _configured.services = parse_config_services(raw)
+def load_configured_services(services: object, secret_managers: object = None) -> None:
+    managers: Final = parse_named_managers(secret_managers)
+    named: Final = parse_config_services(services)
+    for service in named.values():
+        if service.definition.source not in RESERVED_NAMES | managers.keys():
+            raise ValueError(
+                f"services in the config file: {service.definition.name} names a secret manager that is not in "
+                f"secret_managers, {service.definition.source}"
+            )
+    _configured.current = _FromFile(named, managers)
 
 
 def configured_services() -> Mapping[str, Service]:
-    return _configured.services
+    return _configured.current.services
+
+
+def named_managers() -> Mapping[str, KeySource]:
+    return _configured.current.managers
 
 
 async def find_service(name: str, repository: ServiceRepository) -> Service | None:
@@ -35,9 +56,10 @@ async def find_service(name: str, repository: ServiceRepository) -> Service | No
 
 async def refuse_names_in_config_and_database(repository: ServiceRepository) -> None:
     """Stops a proxy whose config file names a service the database also has, since only one of them could be meant."""
-    if not _configured.services:
+    configured: Final = configured_services()
+    if not configured:
         return
-    stored: Final = await repository.find(tuple(_configured.services))
+    stored: Final = await repository.find(tuple(configured))
     if stored:
         names: Final = ", ".join(service.name for service in stored)
         raise ValueError(f"services in the config file are also in the database, remove one of each: {names}")
