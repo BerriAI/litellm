@@ -668,6 +668,7 @@ class AWSEventStreamDecoder:
         self._thinking_ran = False
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
+        self._unsent_thinking_text_offset = 0
         self._provider_reasoning_tokens: int | None = None
         self._llama_prompt_tokens: int | None = None
         self._streamed_content_length = 0
@@ -720,7 +721,8 @@ class AWSEventStreamDecoder:
 
         thinking_blocks_list: Final[list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = []
         _thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock | None = None
-        starts_block: Final = self._thinking_content_block_index != content_block_index
+        if self._thinking_content_block_index != content_block_index:
+            self._unsent_thinking_text_offset = self._streamed_content_length
         index: Final = self._thinking_block_index_for(content_block_index)
 
         if "text" in thinking_block:
@@ -738,13 +740,21 @@ class AWSEventStreamDecoder:
             )
         if _thinking_block is not None:
             # A thinking block is signed over the text written before it, so a block
-            # that follows text carries the length of that text on its first fragment.
-            if not (starts_block and self._streamed_content_length):
+            # that follows text carries the length of that text on its first fragment
+            # that has content. An empty fragment with a length reads as a block placed
+            # after it ended.
+            has_content: Final = bool(
+                thinking_block.get("text") or thinking_block.get("signature") or "redactedContent" in thinking_block
+            )
+            text_offset: Final = self._unsent_thinking_text_offset if has_content else 0
+            if has_content:
+                self._unsent_thinking_text_offset = 0
+            if not text_offset:
                 thinking_blocks_list.append(_thinking_block)
             elif _thinking_block["type"] == "thinking":
-                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
+                thinking_blocks_list.append({**_thinking_block, "text_offset": text_offset})
             else:
-                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
+                thinking_blocks_list.append({**_thinking_block, "text_offset": text_offset})
         return thinking_blocks_list
 
     def _initialize_converse_response_id(self, chunk_data: dict):
