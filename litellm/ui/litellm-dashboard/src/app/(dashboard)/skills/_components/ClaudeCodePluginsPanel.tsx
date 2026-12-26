@@ -1,7 +1,8 @@
 import type { SkillListQuery } from "@/components/claude_code_plugins/types";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
-import { Blocks } from "lucide-react";
+import { ArrowLeft, Blocks } from "lucide-react";
+import { uiHref } from "@/utils/uiHref";
 import { AdminSkillRefreshSchedule } from "@/components/claude_code_plugins/SkillRefreshSchedule";
 import { SkillFilters } from "@/components/claude_code_plugins/SkillFilters";
 import { useSkillFilters, skillSortQuery } from "@/components/claude_code_plugins/skillCatalog";
@@ -40,7 +41,7 @@ const scanResultFilter = (scan: string): boolean | undefined => (scan === "all" 
 
 const SKILLS_TABS = ["skills", "submissions"] as const;
 
-function skillPermissions(accessToken: string | null, userRole: string, isViewOnly: boolean) {
+export function skillPermissions(accessToken: string | null, userRole: string, isViewOnly: boolean) {
   const readOnly =
     isViewOnly || isViewOnlySessionRole(userRole) || ["Admin Viewer", "Internal Viewer"].includes(userRole);
   const canWrite = Boolean(accessToken && userRole) && !readOnly;
@@ -214,10 +215,17 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
         />
       ) : (
         <>
+          <a
+            href={uiHref("skills")}
+            className="inline-flex items-center gap-1.5 self-start text-sm text-muted-foreground hover:text-foreground"
+          >
+            <ArrowLeft className="size-3" />
+            {t("skills.panel.title")}
+          </a>
           <PageHeader>
             <PageHeaderTitle>
               <Blocks />
-              {t("skills.panel.title")}
+              {t("skills.manage.title")}
             </PageHeaderTitle>
             <PageHeaderDescription>{t("skills.panel.intro")}</PageHeaderDescription>
             <PageHeaderControls>

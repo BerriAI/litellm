@@ -7017,6 +7017,9 @@ export const getSkillHubSkill = (accessToken: string, name: string) =>
     accessToken,
   });
 
+export const getSkillHubSkillContent = (accessToken: string, name: string) =>
+  apiClient.getText(`/skill-hub/skills/${encodeURIComponent(name)}/content`, { accessToken });
+
 export const importSkillHubSkill = (accessToken: string, body: SkillImport | SkillHubRegisterRequest) =>
   apiClient.post<SkillMutationResponse>("/skill-hub/skills/import", { accessToken, body });
 

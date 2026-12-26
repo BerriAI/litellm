@@ -3094,6 +3094,50 @@
       "notScanned": "Security scan: No",
       "search": "Search skills, tags, or user IDs…",
       "clear": "Clear filters"
+    },
+    "manage": {
+      "title": "Manage skills"
+    },
+    "leaderboard": {
+      "title": "Skills Hub",
+      "tagline": "Agent skills on your gateway",
+      "description": "Skills are reusable capabilities for AI agents. Install them with a single command to give your agents procedural knowledge your team already shares.",
+      "tryIt": "Try it now",
+      "hubCommand": "Install command for every public skill",
+      "copyCommand": "Copy install command",
+      "commandCopied": "Install command copied",
+      "manage": "Manage",
+      "submit": "Submit a skill",
+      "heading": "Skills leaderboard",
+      "search": "Search skills...",
+      "tabs": {
+        "all": "All Time",
+        "allWithCount": "All Time ({{count, number}})",
+        "recent": "Recently added"
+      },
+      "columns": {
+        "skill": "Skill",
+        "downloads": "Downloads"
+      },
+      "private": "Private",
+      "moreFromSource_one": "+{{count}} more from {{source}} ({{total}} total)",
+      "moreFromSource_other": "+{{count}} more from {{source}} ({{total}} total)",
+      "noMatches": "No skills match your search"
+    },
+    "hubDetail": {
+      "breadcrumb": "Breadcrumb",
+      "installation": "Installation",
+      "summary": "Summary",
+      "repository": "Repository",
+      "firstSeen": "First seen",
+      "visibility": "Visibility",
+      "public": "Public",
+      "scanPassed": "Passed",
+      "scanMissing": "Not scanned",
+      "installOptions": "More install options",
+      "privateInstall": "This skill is private, so installing it needs your LiteLLM API key. Open the install options to get a command for your agent.",
+      "installUnavailable": "This skill has no portable archive to install.",
+      "contentFailed": "Could not load SKILL.md."
     }
   },
   "claudeCodePlugins": {
