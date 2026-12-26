@@ -117,6 +117,13 @@ class ExceptionCheckers:
             return False
         if "invalid 'user'" in _error_str_lowercase and "string too long" in _error_str_lowercase:
             return False
+        # Exclude HTTP body-size rejections (HTTP 413) that reuse the
+        # context_length_exceeded code — the request body exceeded a byte
+        # limit, not the model's token context window.
+        if "request bodies must be at most" in _error_str_lowercase or (
+            "body" in _error_str_lowercase and "must be at most" in _error_str_lowercase
+        ):
+            return False
         known_exception_substrings: Final = [
             "exceed context limit",
             "this model's maximum context length is",
