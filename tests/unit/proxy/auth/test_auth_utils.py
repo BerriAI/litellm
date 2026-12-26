@@ -8,6 +8,7 @@ import logging
 import time
 import traceback
 from collections.abc import Callable, Mapping
+from functools import partial
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional
 from unittest.mock import MagicMock, patch
@@ -4079,7 +4080,9 @@ class TestIsRequestBodySafeBlocksFallbackSmuggle:
             is_request_body_safe(
                 request_body={
                     "model": "gpt-4",
-                    "fallbacks": [{"gpt-4": [{"model": "byok", "api_base": "https://my-byok.example"}]}],
+                    "fallbacks": [
+                        {"gpt-4": [{"model": "byok", "api_base": "https://my-byok.example", "api_key": "byok-key"}]}
+                    ],
                 },
                 general_settings={"allow_client_side_credentials": True},
                 llm_router=None,
@@ -4272,6 +4275,189 @@ def test_extra_body_without_fallbacks_is_allowed() -> None:
     )
 
 
+_CALLER_HOST: Final = "https://caller.example/v1"
+_PINNED_HOST: Final = "https://pinned.example/v1"
+_PIN: Final = {"api_base": r"https://pinned\.example/.*"}
+_PROXY_WIDE: Final = {"allow_client_side_credentials": True}
+_NEEDS_OWN_KEY: Final = "must also send its own api_key"
+
+
+def _gpt_router(*deployment_opt_ins: list[str | dict[str, str]]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "server-held-key",
+                    "configurable_clientside_auth_params": opt_ins,
+                },
+            }
+            for opt_ins in deployment_opt_ins
+        ]
+    )
+
+
+def _assert_gpt_request(
+    request_body: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    error: str | None,
+    defer_model_checks: bool = False,
+) -> None:
+    check: Final = partial(
+        is_request_body_safe,
+        request_body={"model": "gpt-5.6", **request_body},
+        general_settings=general_settings,
+        llm_router=llm_router,
+        model="gpt-5.6",
+        defer_model_checks=defer_model_checks,
+    )
+    if error is None:
+        assert check() is True
+        return
+    with pytest.raises(ValueError, match=error):
+        check()
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "general_settings", "opt_ins"),
+    [
+        pytest.param("api_base", {}, ["api_base"], id="api_base_deployment_opt_in"),
+        pytest.param("base_url", {}, ["base_url"], id="base_url_deployment_opt_in"),
+        pytest.param("api_base", _PROXY_WIDE, [], id="api_base_proxy_wide_opt_in"),
+        pytest.param("base_url", _PROXY_WIDE, [_PIN], id="base_url_proxy_wide_opt_in"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("caller_key", "is_allowed"),
+    [
+        pytest.param({}, False, id="no_api_key"),
+        pytest.param({"api_key": None}, False, id="null_api_key"),
+        pytest.param({"api_key": ""}, False, id="empty_api_key"),
+        pytest.param({"api_key": "   "}, False, id="whitespace_api_key"),
+        pytest.param({"api_key": "caller-key"}, True, id="own_api_key"),
+    ],
+)
+def test_a_caller_chosen_endpoint_is_allowed_only_with_the_callers_own_api_key(
+    endpoint: str,
+    general_settings: Mapping[str, object],
+    opt_ins: list[str | dict[str, str]],
+    caller_key: Mapping[str, object],
+    is_allowed: bool,
+) -> None:
+    _assert_gpt_request(
+        {endpoint: _PINNED_HOST, **caller_key},
+        general_settings,
+        _gpt_router(opt_ins),
+        None if is_allowed else f"sets {endpoint} {_NEEDS_OWN_KEY}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("general_settings", "deployment_opt_ins", "api_base", "error"),
+    [
+        pytest.param({}, ([_PIN],), _PINNED_HOST, None, id="pinned_host"),
+        pytest.param(_PROXY_WIDE, ([_PIN],), _PINNED_HOST, None, id="pinned_host_under_proxy_wide_opt_in"),
+        pytest.param({}, (["api_base", _PIN],), _PINNED_HOST, None, id="pinned_host_beside_a_bare_opt_in"),
+        pytest.param({}, ([_PIN],), _CALLER_HOST, "api_base is not allowed in request body", id="host_outside_the_pin"),
+        pytest.param({}, ([_PIN], ["api_base"]), _PINNED_HOST, _NEEDS_OWN_KEY, id="one_of_two_deployments_pinned"),
+        pytest.param(_PROXY_WIDE, ([_PIN],), _CALLER_HOST, _NEEDS_OWN_KEY, id="proxy_wide_host_outside_the_pin"),
+        pytest.param({}, (["api_base"],), _PINNED_HOST, _NEEDS_OWN_KEY, id="bare_opt_in_only"),
+    ],
+)
+def test_only_an_admin_pinned_api_base_gets_the_deployment_key(
+    general_settings: Mapping[str, object],
+    deployment_opt_ins: tuple[list[str | dict[str, str]], ...],
+    api_base: str,
+    error: str | None,
+) -> None:
+    _assert_gpt_request({"api_base": api_base}, general_settings, _gpt_router(*deployment_opt_ins), error)
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "is_allowed"),
+    [
+        pytest.param({"extra_body": {"api_base": _CALLER_HOST}}, False, id="extra_body_without_api_key"),
+        pytest.param(
+            {"api_key": "caller-key", "extra_body": {"api_base": _CALLER_HOST}}, True, id="extra_body_with_root_api_key"
+        ),
+        pytest.param(
+            {"extra_body": {"api_base": _CALLER_HOST, "api_key": "caller-key"}}, True, id="extra_body_with_own_api_key"
+        ),
+        pytest.param(
+            {"api_key": " ", "litellm_embedding_config": {"base_url": _CALLER_HOST}},
+            False,
+            id="embedding_config_with_whitespace_root_api_key",
+        ),
+        pytest.param({"metadata": {"api_base": _CALLER_HOST}}, True, id="metadata_that_never_routes"),
+        pytest.param({"metadata[api_base]": _CALLER_HOST}, True, id="form_metadata_that_never_routes"),
+        pytest.param(
+            {"litellm_params": {"metadata": {"base_url": _CALLER_HOST}}},
+            True,
+            id="litellm_params_metadata_that_never_routes",
+        ),
+        pytest.param(
+            {"api_key": "caller-key", "fallbacks": [{"model": "gpt-5.6-mini", "api_base": _CALLER_HOST}]},
+            False,
+            id="fallback_target_with_only_the_root_api_key",
+        ),
+        pytest.param(
+            {"fallbacks": [{"model": "gpt-5.6-mini", "api_base": _CALLER_HOST, "api_key": "caller-key"}]},
+            True,
+            id="fallback_target_with_own_api_key",
+        ),
+    ],
+)
+def test_a_nested_caller_chosen_endpoint_needs_a_caller_key_that_reaches_it(
+    request_fields: Mapping[str, object], is_allowed: bool
+) -> None:
+    _assert_gpt_request(request_fields, _PROXY_WIDE, None, None if is_allowed else _NEEDS_OWN_KEY)
+
+
+_CONFIGURED_HOST: Final = "https://configured.example/v1"
+
+
+@pytest.mark.parametrize(
+    ("deployment_api_bases", "api_base", "error"),
+    [
+        pytest.param((_CONFIGURED_HOST,), _CONFIGURED_HOST, None, id="the_deployments_own_api_base"),
+        pytest.param((_CONFIGURED_HOST,), f"{_CONFIGURED_HOST}/", None, id="the_own_api_base_with_a_trailing_slash"),
+        pytest.param(
+            (_CONFIGURED_HOST,), "HTTPS://Configured.Example/v1", None, id="the_own_api_base_in_other_letter_case"
+        ),
+        pytest.param((_CONFIGURED_HOST,), "https://configured.example/V1", _NEEDS_OWN_KEY, id="another_path_case"),
+        pytest.param((_CONFIGURED_HOST,), _CALLER_HOST, _NEEDS_OWN_KEY, id="another_api_base"),
+        pytest.param((_CONFIGURED_HOST, None), _CONFIGURED_HOST, _NEEDS_OWN_KEY, id="one_of_two_deployments_set_it"),
+    ],
+)
+@pytest.mark.parametrize("endpoint", ["api_base", "base_url"])
+def test_a_request_naming_the_deployments_own_api_base_keeps_the_deployment_key(
+    deployment_api_bases: tuple[str | None, ...], api_base: str, error: str | None, endpoint: str
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "server-held-key",
+                    "configurable_clientside_auth_params": [endpoint],
+                    **({} if deployment_api_base is None else {"api_base": deployment_api_base}),
+                },
+            }
+            for deployment_api_base in deployment_api_bases
+        ]
+    )
+    _assert_gpt_request({endpoint: api_base}, {}, router, error)
+
+
+def test_the_deferred_body_check_leaves_the_api_key_check_to_the_second_pass() -> None:
+    router: Final = _gpt_router(["api_base"])
+    _assert_gpt_request({"api_base": _CALLER_HOST}, {}, router, None, defer_model_checks=True)
+    _assert_gpt_request({"api_base": _CALLER_HOST}, {}, router, _NEEDS_OWN_KEY)
+
+
 class TestIsRequestBodySafeRejectsUrlValuedFallback:
     @pytest.mark.parametrize("fallback_field", ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks"])
     def test_url_valued_string_fallback_is_rejected(self, fallback_field):
@@ -4401,7 +4587,7 @@ class TestIsRequestBodySafeBlocksEndpointTargetingFields:
         # the documented proxy-wide BYOK opt-in.
         assert (
             is_request_body_safe(
-                request_body={"model": "gpt-4", "api_base": "https://my-byok.example"},
+                request_body={"model": "gpt-4", "api_base": "https://my-byok.example", "api_key": "byok-key"},
                 general_settings={"allow_client_side_credentials": True},
                 llm_router=None,
                 model="gpt-4",
@@ -4938,7 +5124,9 @@ class TestIsRequestBodySafeNestedConfig:
         keep the existing escape hatch — same UX as for root-level."""
         assert (
             is_request_body_safe(
-                request_body={"litellm_embedding_config": {"api_base": "https://my-azure.example.com"}},
+                request_body={
+                    "litellm_embedding_config": {"api_base": "https://my-azure.example.com", "api_key": "own-key"}
+                },
                 general_settings={"allow_client_side_credentials": True},
                 llm_router=None,
                 model="milvus-store",

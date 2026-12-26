@@ -41,6 +41,8 @@ from litellm.constants import (
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
+    is_blank_credential,
+    is_whitespace_only,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
@@ -464,6 +466,34 @@ def _allow_model_level_clientside_configurable_parameters(
             configurable_clientside_auth_params=deployment_clientside_auth_params(deployment["litellm_params"]),
         )
         for deployment in deployments
+    )
+
+
+def _pins_api_base(api_base: str, configurable_clientside_auth_params: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS) -> bool:
+    return any(
+        isinstance(item, dict) and check_regex_or_str_match(request_body_value=api_base, regex_str=item["api_base"])
+        for item in configurable_clientside_auth_params or ()
+    )
+
+
+def _endpoint_key(url: str) -> str:
+    scheme, separator, rest = url.strip().rstrip("/").partition("://")
+    host, slash, path = rest.partition("/")
+    return f"{scheme.lower()}{separator}{host.lower() if host.isascii() else host}{slash}{path}"
+
+
+def _deployment_chose_endpoint(litellm_params: LiteLLMParamsTypedDict, param: str, endpoint: str) -> bool:
+    match litellm_params:
+        case {"api_base": str(configured)} if _endpoint_key(configured) == _endpoint_key(endpoint):
+            return True
+        case _:
+            return param == "api_base" and _pins_api_base(endpoint, deployment_clientside_auth_params(litellm_params))
+
+
+def _model_group_chose_endpoint(model: str, param: str, endpoint: str, llm_router: Router, team_id: str | None) -> bool:
+    deployments: Final = _model_group_deployments(model, llm_router, team_id)
+    return bool(deployments) and all(
+        _deployment_chose_endpoint(deployment["litellm_params"], param, endpoint) for deployment in deployments
     )
 
 
@@ -970,6 +1000,73 @@ def reject_unopted_credential_document(api_key: object, general_settings: Mappin
         )
 
 
+_CALLER_ENDPOINT_PARAMS: Final[tuple[str, ...]] = ("api_base", "base_url")
+_PIN_EXAMPLE: Final = '{"api_base": "^https://your-host\\.example/v1$"}'
+
+
+def _caller_endpoint_without_own_key_error(param: str) -> ValueError:
+    as_api_base: Final = "" if param == "api_base" else "send it as api_base and "
+    return ValueError(
+        f"Rejected Request: a request that sets {param} must also send its own api_key, so the model's own key is "
+        f"never sent to an endpoint the request chose. Send api_key with {param}, or {as_api_base}ask the admin to "
+        f"pin the endpoint with {_PIN_EXAMPLE} in configurable_clientside_auth_params."
+    )
+
+
+def _sends_caller_key(params: Mapping[str, object]) -> bool:
+    api_key: Final = params.get("api_key")
+    return not is_blank_credential(api_key) and not is_whitespace_only(api_key)
+
+
+def _admin_chose_endpoint(
+    param: str, value: object, *, llm_router: Router | None, opt_in_groups: Callable[[], _OptInGroups]
+) -> bool:
+    if llm_router is None or not isinstance(value, str):
+        return False
+    groups: Final = opt_in_groups()
+    return bool(groups.every) and all(
+        _model_group_chose_endpoint(group, param, value, llm_router, groups.team_id) for group in groups.every
+    )
+
+
+def _caller_endpoint_levels(
+    request_body: Mapping[str, object], root_body: Mapping[str, object]
+) -> Iterator[tuple[Mapping[str, object], bool]]:
+    root_key: Final = _sends_caller_key(request_body)
+    yield root_body, root_key
+    nested_levels: Final = (_coerce_metadata_to_dict(request_body.get(key)) for key in _NESTED_CONFIG_KEYS)
+    yield from ((level, root_key or _sends_caller_key(level)) for level in nested_levels if level is not None)
+    fallback_targets: Final = iter_request_fallback_targets(request_body)
+    yield from ((target, _sends_caller_key(target)) for target in fallback_targets if isinstance(target, dict))
+
+
+def _unkeyed_caller_endpoints(
+    request_body: Mapping[str, object], root_body: Mapping[str, object], admin_chose: Callable[[str, object], bool]
+) -> Iterator[str]:
+    for params, has_caller_key in _caller_endpoint_levels(request_body, root_body):
+        if has_caller_key:
+            continue
+        yield from (
+            param
+            for param in _CALLER_ENDPOINT_PARAMS
+            if not is_blank_credential(params.get(param)) and not admin_chose(param, params[param])
+        )
+
+
+def _reject_caller_endpoints_without_own_key(
+    request_body: Mapping[str, object],
+    root_body: Mapping[str, object],
+    *,
+    admin_chose: Callable[[str, object], bool],
+    defer_model_checks: bool,
+) -> None:
+    if defer_model_checks:
+        return
+    unkeyed: Final = next(_unkeyed_caller_endpoints(request_body, root_body, admin_chose), None)
+    if unkeyed is not None:
+        raise _caller_endpoint_without_own_key_error(unkeyed)
+
+
 def _check_banned_params(
     body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -1324,6 +1421,12 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
+    _reject_caller_endpoints_without_own_key(
+        request_body,
+        root_body,
+        admin_chose=partial(_admin_chose_endpoint, llm_router=llm_router, opt_in_groups=opt_in_groups),
+        defer_model_checks=defer_model_checks,
+    )
     return True
 
 

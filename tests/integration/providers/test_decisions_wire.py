@@ -21,6 +21,7 @@ import litellm
 
 _API_KEY: Final = "synthetic-decisions-key"
 _ENV_KEY: Final = "synthetic-decisions-env-key"
+_CALLER_KEY: Final = "synthetic-decisions-caller-key"
 _AZURE_AI_ENTRA_SCENARIO: Final = "providers"
 _AZURE_AI_ENTRA_TOKEN: Final = "synthetic-decisions-entra-token"
 _AZURE_AI_MISSING_CREDENTIALS_MESSAGE: Final = (
@@ -727,8 +728,8 @@ def test_a_deployment_opted_into_client_api_base_sends_decisions_and_chat_to_the
             api_key=_API_KEY,
             configurable_clientside_auth_params=["api_base"],
         )
-        decisions: Final = _decide(gateway, model, api_base=decisions_target.api_base())
-        chat: Final = _chat(gateway, model, api_base=chat_target.api_base())
+        decisions: Final = _decide(gateway, model, api_base=decisions_target.api_base(), api_key=_CALLER_KEY)
+        chat: Final = _chat(gateway, model, api_base=chat_target.api_base(), api_key=_CALLER_KEY)
         assert decisions.status_code == 200, decisions.text
         assert chat.status_code == 200, chat.text
         observed: Final = _observed_requests(gateway)
