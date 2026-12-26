@@ -9595,6 +9595,7 @@ def _litellm_credential(kind: str, master_key: str) -> str:
         "underscore-joined-virtual-key": f"token_{virtual_key}",
         "url-encoded-virtual-key": f"Bearer%20{virtual_key}%22",
         "basic-encoded-virtual-key": f"Basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
+        "url-encoded-basic-virtual-key": f"Basic%20{base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
         "master-key": master_key,
         "listed-master-key": f"trace-1, {master_key}",
         "master-signed-jwt": jwt.encode({"sub": uuid.uuid4().hex}, master_key, algorithm="HS256"),
@@ -9617,6 +9618,7 @@ _LITELLM_CREDENTIAL_KINDS: Final = (
     "underscore-joined-virtual-key",
     "url-encoded-virtual-key",
     "basic-encoded-virtual-key",
+    "url-encoded-basic-virtual-key",
     "master-key",
     "listed-master-key",
     "master-signed-jwt",
@@ -9698,6 +9700,7 @@ def test_an_outside_jwt_in_a_logged_header_is_masked_only_while_jwt_auth_may_acc
         "x-trace": "eyJunk.part.two",
         "x-auth-hint": "Basic not-base64!",
         "x-title": "Basic Café Assistant",
+        "x-encoded-auth-hint": "Basic%20" + base64.b64encode(b"team:plain-words").decode(),
     }
 
     redacted: Final = redact_credential_headers({"x-id-token": f"Bearer {identity_token}", **plain})
@@ -9745,23 +9748,24 @@ def test_a_logged_value_too_long_to_scan_is_masked_only_when_it_holds_a_marker(
     }
 
     key_inside_oversized: Final = "a" * 100_000 + " " + "-".join(("sk", uuid.uuid4().hex))
-    encoded_key_inside_oversized: Final = "a" * 100_000 + "%20" + "".join(
+    encoded_key_inside_long: Final = "a" * 9000 + "%20" + "".join(
         f"%{byte:02X}" for byte in "-".join(("sk", uuid.uuid4().hex)).encode()
     )
-    oversized: Final = redact_credential_headers(
-        {
-            "x-big": "a" * 100_000,
-            "x-big-with-key": key_inside_oversized,
-            "x-big-with-encoded-key": encoded_key_inside_oversized,
-            "x-plain": "kept",
-        }
-    )
+    long_values: Final = {
+        "x-big": "a" * 100_000,
+        "x-big-with-key": key_inside_oversized,
+        "x-long-with-encoded-key": encoded_key_inside_long,
+        "x-long-encoded-plain": "a" * 9000 + "%20done",
+        "x-plain": "kept",
+    }
+    oversized: Final = {name: redact_credential_headers({name: value})[name] for name, value in long_values.items()}
     many_jwts: Final = redact_credential_headers(outside_tokens)
 
     assert oversized == {
         "x-big": "a" * 100_000,
         "x-big-with-key": "***REDACTED***",
-        "x-big-with-encoded-key": "***REDACTED***",
+        "x-long-with-encoded-key": "***REDACTED***",
+        "x-long-encoded-plain": "a" * 9000 + "%20done",
         "x-plain": "kept",
     }
     assert set(many_jwts.values()) == {"***REDACTED***"}
@@ -9774,7 +9778,7 @@ def test_logged_values_past_the_request_scan_budget_are_masked_only_when_they_ho
     from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
 
     monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
-    large_plain_values: Final = {f"x-note-{index}": "a" * 8000 for index in range(20)}
+    large_plain_values: Final = {f"x-note-{index}": "a" * 8000 for index in range(9)}
     late_key: Final = "trace-" + "-".join(("sk", uuid.uuid4().hex))
     late_basic: Final = "Basic " + base64.b64encode(f"user:{late_key}".encode()).decode()
     late_encoded: Final = "".join(f"%{byte:02X}" for byte in late_key.encode())
@@ -9792,12 +9796,48 @@ def test_logged_values_past_the_request_scan_budget_are_masked_only_when_they_ho
     )
 
     assert redacted["x-first"] == "kept"
-    assert redacted["x-note-19"] == "a" * 8000
+    assert redacted["x-note-8"] == "a" * 8000
     assert redacted["x-litellm-disable-callbacks"] == "langfuse"
     assert redacted["x-late-key"] == "***REDACTED***"
     assert redacted["x-late-basic"] == "***REDACTED***"
     assert redacted["x-late-encoded"] == "***REDACTED***"
     assert redacted["x-late-plain-basic"] == "Basic " + base64.b64encode(b"team:plain-words").decode()
+
+
+def test_percent_encoded_values_past_the_request_scan_budget_are_masked_without_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    large_plain_values: Final = {f"x-note-{index}": "a" * 8000 for index in range(20)}
+
+    redacted: Final = redact_credential_headers(
+        {**large_plain_values, "x-litellm-disable-callbacks": "langfuse", "x-progress": "100% done"}
+    )
+
+    assert redacted["x-note-19"] == "a" * 8000
+    assert redacted["x-litellm-disable-callbacks"] == "langfuse"
+    assert redacted["x-progress"] == "***REDACTED***"
+
+
+def test_logged_headers_full_of_percent_escapes_cost_no_more_than_plain_headers_of_that_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    crafted: Final = {f"x-trace-{index}": "%20" * 170_000 for index in range(16)}
+    plain: Final = {f"x-trace-{index}": "a" * 510_000 for index in range(16)}
+    redact_credential_headers({"x-warm-up": "kept"})
+
+    crafted_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(crafted), number=1, repeat=3))
+    plain_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(plain), number=1, repeat=3))
+
+    assert set(redact_credential_headers(crafted).values()) == {"***REDACTED***"}
+    assert crafted_seconds < 2 * plain_seconds + 0.005
 
 
 def test_logged_headers_full_of_jwt_starts_cost_about_what_plain_headers_of_that_size_cost(

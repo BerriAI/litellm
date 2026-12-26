@@ -2528,19 +2528,28 @@ def _basic_credential(value: str) -> str:
 
 def _decoded_forms(value: str) -> tuple[str, ...]:
     decoded: Final = unquote(value) if "%" in value else ""
-    return tuple(form for form in (decoded, _basic_credential(value)) if form != "")
+    return tuple(form for form in (decoded, _basic_credential(decoded or value)) if form != "")
 
 
 def _logs_as_litellm_credential(
-    value: str, master_key: str | None, *, verify_jwts: bool, over_budget: bool, jwt_tokens: tuple[str, ...]
+    value: str,
+    master_key: str | None,
+    *,
+    verify_jwts: bool,
+    over_budget: bool,
+    url_decodes: bool,
+    jwt_tokens: tuple[str, ...],
 ) -> bool:
     """Whether a logged header value holds what may be a LiteLLM credential, as sent, URL-decoded, or inside its Basic
     credential: a token shaped like a virtual key or a gateway bearer, the master key, or a JWT the master key signed
     or JWT auth may accept, found without a key table lookup. A value too long to scan cheaply, or past the request's
-    scan budget, counts as one when any credential marker appears in any of those forms at all, and so does any
-    JWT-shaped token once the headers hold more than are checked, so no request makes logging cost more than a fixed
-    amount."""
+    scan budget, counts as one when any credential marker appears in any of those forms at all, or when it is
+    percent-encoded past the request's scan budget, and so does any JWT-shaped token once the headers hold more
+    than are checked, so decoding and pattern matching stop at a fixed number of bytes per request and the rest of
+    the headers cost only a substring search."""
     if over_budget or len(value) > _LOGGED_VALUE_SCAN_LIMIT:
+        if not url_decodes and "%" in value:
+            return True
         return any(_holds_credential_marker(form, master_key) for form in (value, *_decoded_forms(value)))
     if _shows_litellm_credential(value, master_key, verify_jwts=verify_jwts, jwt_tokens=jwt_tokens):
         return True
@@ -2559,10 +2568,21 @@ def _skips_scan(header: str, value: str, custom: str | None) -> bool:
 
 
 def _logged_value(
-    value: str, master_key: str | None, *, verify_jwts: bool, over_budget: bool, jwt_tokens: tuple[str, ...]
+    value: str,
+    master_key: str | None,
+    *,
+    verify_jwts: bool,
+    over_budget: bool,
+    url_decodes: bool,
+    jwt_tokens: tuple[str, ...],
 ) -> str:
     shows_credential: Final = _logs_as_litellm_credential(
-        value, master_key, verify_jwts=verify_jwts, over_budget=over_budget, jwt_tokens=jwt_tokens
+        value,
+        master_key,
+        verify_jwts=verify_jwts,
+        over_budget=over_budget,
+        url_decodes=url_decodes,
+        jwt_tokens=jwt_tokens,
     )
     return REDACTED_HEADER_VALUE if shows_credential else value
 
@@ -2608,6 +2628,9 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     scanned_through: Final = tuple(
         itertools.accumulate(0 if _skips_scan(header, value, custom) else len(value) for header, value in entries)
     )
+    decoded_through: Final = tuple(
+        itertools.accumulate(0 if _masked_by_name(header, custom) else len(value) for header, value in entries)
+    )
     jwt_tokens: Final = tuple(
         () if scanned > _LOGGED_HEADERS_SCAN_BUDGET or _skips_scan(header, value, custom) else _jwt_tokens(value)
         for (header, value), scanned in zip(entries, scanned_through)
@@ -2622,10 +2645,11 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
                 master_key,
                 verify_jwts=verify_jwts,
                 over_budget=scanned > _LOGGED_HEADERS_SCAN_BUDGET,
+                url_decodes=decoded <= _LOGGED_HEADERS_SCAN_BUDGET,
                 jwt_tokens=tokens,
             )
         )
-        for (header, value), scanned, tokens in zip(entries, scanned_through, jwt_tokens)
+        for (header, value), scanned, decoded, tokens in zip(entries, scanned_through, decoded_through, jwt_tokens)
     }
 
 
