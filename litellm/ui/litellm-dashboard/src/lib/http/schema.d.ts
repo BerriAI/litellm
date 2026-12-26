@@ -6211,8 +6211,9 @@ export interface paths {
          *     Example Curl:
          *     ```
          *     curl http://localhost:4000/v1/fine_tuning/jobs       -H "Content-Type: application/json"       -H "Authorization: Bearer $LITELLM_MASTER_KEY"       -d '{
-         *         "model": "gpt-3.5-turbo",
+         *         "model": "gpt-4.1-mini-2025-04-14",
          *         "training_file": "file-abc123",
+         *         "custom_llm_provider": "azure",
          *         "hyperparameters": {
          *           "n_epochs": 4
          *         }
@@ -6266,9 +6267,11 @@ export interface paths {
          *
          *     This is the equivalent of POST https://api.openai.com/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel
          *
-         *     Supported Query Params:
-         *     - `custom_llm_provider`: Name of the LiteLLM provider
+         *     Supported Path Params:
          *     - `fine_tuning_job_id`: The ID of the fine-tuning job to cancel.
+         *
+         *     Supported Body Params:
+         *     - `custom_llm_provider`: Name of the LiteLLM provider
          */
         post: operations["cancel_fine_tuning_job_fine_tuning_jobs__fine_tuning_job_id__cancel_post"];
         delete?: never;
@@ -23148,8 +23151,9 @@ export interface paths {
          *     Example Curl:
          *     ```
          *     curl http://localhost:4000/v1/fine_tuning/jobs       -H "Content-Type: application/json"       -H "Authorization: Bearer $LITELLM_MASTER_KEY"       -d '{
-         *         "model": "gpt-3.5-turbo",
+         *         "model": "gpt-4.1-mini-2025-04-14",
          *         "training_file": "file-abc123",
+         *         "custom_llm_provider": "azure",
          *         "hyperparameters": {
          *           "n_epochs": 4
          *         }
@@ -23203,9 +23207,11 @@ export interface paths {
          *
          *     This is the equivalent of POST https://api.openai.com/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel
          *
-         *     Supported Query Params:
-         *     - `custom_llm_provider`: Name of the LiteLLM provider
+         *     Supported Path Params:
          *     - `fine_tuning_job_id`: The ID of the fine-tuning job to cancel.
+         *
+         *     Supported Body Params:
+         *     - `custom_llm_provider`: Name of the LiteLLM provider
          */
         post: operations["cancel_fine_tuning_job_v1_fine_tuning_jobs__fine_tuning_job_id__cancel_post"];
         delete?: never;
