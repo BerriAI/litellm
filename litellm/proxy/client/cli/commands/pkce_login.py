@@ -124,16 +124,25 @@ class LoopbackServer(HTTPServer):
     that opens and then sends nothing is dropped after ``connection_timeout_seconds`` so it
     cannot hold the single-threaded wait past its deadline."""
 
-    def __init__(self, expected_state: str, connection_timeout_seconds: float = 5) -> None:
+    def __init__(
+        self,
+        expected_state: str,
+        connection_timeout_seconds: float = 5,
+        *,
+        callback_path: str = CALLBACK_PATH,
+        callback_message: str = "Signed in to LiteLLM. You can close this window and return to the terminal.",
+    ) -> None:
         super().__init__(("127.0.0.1", 0), _CallbackHandler)
         self.expected_state: Final = expected_state
+        self.callback_path: Final = callback_path
+        self.callback_message: Final = callback_message
         self.connection_timeout_seconds: Final = connection_timeout_seconds
         self.outcome: CallbackOutcome | None = None
         self.timeout = 1
 
     @property
     def redirect_uri(self) -> str:
-        return f"http://127.0.0.1:{self.server_address[1]}{CALLBACK_PATH}"
+        return f"http://127.0.0.1:{self.server_address[1]}{self.callback_path}"
 
     def get_request(self) -> tuple[socket.socket, object]:
         accepted: Final[tuple[socket.socket, object]] = super().get_request()
@@ -156,7 +165,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed: Final = urlparse(self.path)
-        if parsed.path != CALLBACK_PATH:
+        if parsed.path != self.server.callback_path:
             self._respond(404, "Not found.")
             return
         params: Final = parse_qs(parsed.query)
@@ -173,7 +182,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             self._respond(400, "The sign-in response carried no authorization code; still waiting.")
             return
         self.server.outcome = CallbackCode(code=code)
-        self._respond(200, "Signed in to LiteLLM. You can close this window and return to the terminal.")
+        self._respond(200, self.server.callback_message)
 
     def log_message(self, format: str, *args: object) -> None:
         return

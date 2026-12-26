@@ -1171,7 +1171,7 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     return Tls(keyfile=ssl_keyfile_path, certfile=ssl_certfile_path)
 
 
-@click.command()
+@click.command(epilog="Run litellm chatgpt-oauth login to sign in to ChatGPT in your browser using PKCE.")
 @click.argument("cli_args", nargs=-1)
 @click.option("--host", default="0.0.0.0", help="Host for the server to listen on.", envvar="HOST")
 @click.option("--port", default=4000, help="Port to bind the server to.", envvar="PORT")
@@ -1607,6 +1607,11 @@ def run_server(
 ):
     dependencies: Final = ctx.find_object(CliDependencies) or CliDependencies()
     if cli_args:
+        if cli_args == ("chatgpt-oauth", "login"):
+            from litellm.proxy.client.cli.commands.chatgpt_login import login
+
+            login()
+            return
         if cli_args == ("xai-oauth", "login"):
             from litellm.llms.xai.oauth import XAIOAuthAuthenticator
 

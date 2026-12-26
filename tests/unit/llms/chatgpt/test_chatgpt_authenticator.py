@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Final
 from unittest.mock import MagicMock, mock_open, patch
 
-import pytest
 import httpx
+import pytest
 import respx
 
 import litellm
@@ -333,3 +333,42 @@ def test_refresh_keeps_saved_workspace(tmp_path: Path, monkeypatch: pytest.Monke
         assert authenticator.get_access_token() == token
     assert authenticator.get_account_id(token) == "acct-selected-workspace"
     assert json.loads(auth_file.read_text())["refresh_token"] == "example-rotated-refresh"
+
+
+def test_device_login_redeems_the_verifier_with_the_device_callback(tmp_path: Path) -> None:
+    from urllib.parse import parse_qs
+
+    from litellm.llms.chatgpt.common_utils import (
+        CHATGPT_AUTH_BASE,
+        CHATGPT_DEVICE_CODE_URL,
+        CHATGPT_DEVICE_TOKEN_URL,
+        CHATGPT_OAUTH_TOKEN_URL,
+    )
+
+    auth: Final = Authenticator(str(tmp_path / "login.json"))
+    with respx.mock as transport:
+        transport.post(CHATGPT_DEVICE_CODE_URL).respond(json={"device_auth_id": "device", "user_code": "user"})
+        transport.post(CHATGPT_DEVICE_TOKEN_URL).respond(
+            json={"authorization_code": "code+value", "code_verifier": "verifier", "code_challenge": "challenge"}
+        )
+        exchange: Final = transport.post(CHATGPT_OAUTH_TOKEN_URL).respond(
+            json={"access_token": "access", "refresh_token": "refresh", "id_token": "identity"}
+        )
+        assert auth.get_access_token() == "access"
+        form: Final = parse_qs(exchange.calls.last.request.content.decode())
+        assert form["redirect_uri"] == [f"{CHATGPT_AUTH_BASE}/deviceauth/callback"]
+        assert form["code_verifier"] == ["verifier"]
+        assert form["code"] == ["code+value"]
+
+
+def test_incomplete_exchange_does_not_disclose_tokens_or_replace_a_login(tmp_path: Path) -> None:
+    from litellm.llms.chatgpt.common_utils import CHATGPT_OAUTH_TOKEN_URL
+
+    path: Final = tmp_path / "login.json"
+    path.write_text("previous login")
+    with respx.mock as transport:
+        transport.post(CHATGPT_OAUTH_TOKEN_URL).respond(json={"access_token": "private value"})
+        with pytest.raises(GetAccessTokenError) as error:
+            Authenticator(str(path)).finish_browser_login("code", "verifier", "http://127.0.0.1/auth/callback")
+    assert "private value" not in str(error.value)
+    assert path.read_text() == "previous login"
