@@ -102,7 +102,7 @@ impl StreamEncoder for Adapter {
         Ok(chunk)
     }
 
-    fn encode_stream_error(&self, error: Error<TestError>) -> Bytes {
+    fn encode_stream_error(&self, error: Error<TestError>, _sent: &[u8]) -> Bytes {
         Bytes::from(format!("event: error\ndata: {error:?}\n\n"))
     }
 }

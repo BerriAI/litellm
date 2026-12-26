@@ -167,8 +167,9 @@ impl<H: Host> Endpoint for MessagesAttempt<'_, H> {
     }
 
     fn render(ran: Self::Output, reported: ReportedModel<'_>) -> Result<Response, Error> {
-        let stream =
-            Sse::<Messages, _, _>::new(Json, |error| Bytes::from(Error::from(error).sse_frame()));
+        let stream = Sse::<Messages, _, _>::new(Json, |error, sent: &[u8]| {
+            Bytes::from(seal_open_frame(sent).to_owned() + &Error::from(error).sse_frame())
+        });
         let ran = reported.restamp(ran, message_start);
         Ok(litellm_host_http::render(
             stream,
@@ -522,6 +523,21 @@ impl From<MessagesStreamUsage> for Counts {
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             cache_read_input_tokens: usage.cache_read_input_tokens,
         }
+    }
+}
+
+/// Python's `seal_open_sse_frame`. A provider that drops its connection inside a frame leaves the
+/// client a frame with no end, which an error frame would run into. Clients ignore a `ping`, and the
+/// last `event` line names the frame, so ending it as one keeps the error frame readable.
+fn seal_open_frame(sent: &[u8]) -> &'static str {
+    let ended = sent.is_empty()
+        || [b"\r\n\r\n".as_slice(), b"\n\n", b"\r\r"]
+            .iter()
+            .any(|delimiter| sent.ends_with(delimiter));
+    match sent.last() {
+        _ if ended => "",
+        Some(b'\n' | b'\r') => "event: ping\ndata: {\"type\": \"ping\"}\n\n",
+        _ => "\nevent: ping\ndata: {\"type\": \"ping\"}\n\n",
     }
 }
 

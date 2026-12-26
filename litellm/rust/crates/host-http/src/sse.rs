@@ -40,7 +40,7 @@ impl<P, C, F, R> StreamEncoder for Sse<P, C, F>
 where
     P: Protocol<Chunk = Bytes>,
     C: Fn(P::Response) -> R + Send + Sync + 'static,
-    F: Fn(Error<P::Error>) -> Bytes + Send + Sync + 'static,
+    F: Fn(Error<P::Error>, &[u8]) -> Bytes + Send + Sync + 'static,
     R: IntoResponse,
 {
     fn encode_stream_head(&self, _: P::StreamHead) -> Result<http::Response<()>, P::Error> {
@@ -59,7 +59,7 @@ where
         Ok(chunk)
     }
 
-    fn encode_stream_error(&self, error: Error<P::Error>) -> Bytes {
-        (self.stream_error)(error)
+    fn encode_stream_error(&self, error: Error<P::Error>, sent: &[u8]) -> Bytes {
+        (self.stream_error)(error, sent)
     }
 }
