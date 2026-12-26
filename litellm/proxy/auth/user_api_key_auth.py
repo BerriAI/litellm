@@ -475,7 +475,7 @@ async def _resolve_router_settings_model_group_alias(
     """
     from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
 
-    if request is None or llm_router is None or not RouteChecks.is_llm_api_route(route=route):
+    if request is None or llm_router is None or not RouteChecks.runs_inference_checks(route=route):
         return
     if request.scope.get(MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY) is True:
         return
