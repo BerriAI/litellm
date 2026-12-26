@@ -125,7 +125,7 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
     }
 )
 _ACCOUNT_HEADERS: Final = frozenset({"openai-organization", "openai-project"})
-_OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"Authorization", "OpenAI-Organization", "OpenAI-Project"})
+_OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization"}) | _ACCOUNT_HEADERS
 _ACCOUNT_REJECTION_CODES_BY_HEADER: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
         "openai-organization": frozenset({"mismatched_organization"}),
@@ -148,51 +148,35 @@ _IMAGE_GENERATION_CALL_TYPES: Final = frozenset({"image_generation", "aimage_gen
 _PROVIDER_SPECIFIC_HEADER_CALL_TYPES: Final = (
     _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _TEXT_COMPLETION_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES
 )
+_OPENAI_HEADER_CALL_TYPES: Final = (
+    _PROVIDER_SPECIFIC_HEADER_CALL_TYPES | _EMBEDDING_CALL_TYPES | _IMAGE_GENERATION_CALL_TYPES
+)
 _OWN_AUTHORIZATION_HANDLER_CALL_TYPES: Final = _CHAT_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES
+_PROXY_AUTH_CALL_TYPES: Final = (
+    _CHAT_CALL_TYPES | _TEXT_COMPLETION_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES | _EMBEDDING_CALL_TYPES
+)
 
 
 @dataclass(frozen=True, slots=True)
 class _CallerHeaders:
-    """The header spellings a route's handler lets replace the deployment's own value. A route that merges caller
-    headers case-insensitively takes ``any_case``, while one that merges them as plain dict keys sends another
-    spelling beside the deployment's value, which the provider then reads first."""
-
-    spellings: frozenset[str]
+    names: frozenset[str]
     call_types: frozenset[str]
-    any_case: bool = False
-
-    def replaces_deployment_value(self, name: str) -> bool:
-        return name in self.spellings or (self.any_case and name.lower() in map(str.lower, self.spellings))
 
 
-_OPENAI_CALLER_HEADERS: Final = (
-    _CallerHeaders(
-        _OPENAI_CREDENTIAL_HEADERS,
-        _CHAT_CALL_TYPES
-        | _TEXT_COMPLETION_CALL_TYPES
-        | _EMBEDDING_CALL_TYPES
-        | _NATIVE_MESSAGES_CALL_TYPES
-        | _IMAGE_GENERATION_CALL_TYPES,
-    ),
-    _CallerHeaders(_OPENAI_CREDENTIAL_HEADERS, _RESPONSES_CALL_TYPES, any_case=True),
-)
-_CALLER_HEADERS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerHeaders, ...]]] = MappingProxyType(
+_OPENAI_CALLER_HEADERS: Final = _CallerHeaders(_OPENAI_CREDENTIAL_HEADERS, _OPENAI_HEADER_CALL_TYPES)
+_CALLER_HEADERS_BY_PROVIDER: Final[Mapping[str, _CallerHeaders]] = MappingProxyType(
     {
         "openai": _OPENAI_CALLER_HEADERS,
         "text-completion-openai": _OPENAI_CALLER_HEADERS,
-        "gemini": (
-            _CallerHeaders(
-                frozenset({"x-goog-api-key"}), _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _EMBEDDING_CALL_TYPES
-            ),
+        "gemini": _CallerHeaders(
+            frozenset({"x-goog-api-key"}), _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _EMBEDDING_CALL_TYPES
         ),
-        "anthropic": (_CallerHeaders(frozenset({"x-api-key"}), _NATIVE_MESSAGES_CALL_TYPES, any_case=True),),
+        "anthropic": _CallerHeaders(frozenset({"x-api-key"}), _NATIVE_MESSAGES_CALL_TYPES),
     }
 )
+_NO_HEADERS: Final[frozenset[str]] = frozenset()
 _PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
-    spelling.lower()
-    for spelling in itertools.chain.from_iterable(
-        rule.spellings for rule in itertools.chain.from_iterable(_CALLER_HEADERS_BY_PROVIDER.values())
-    )
+    itertools.chain.from_iterable(headers.names for headers in _CALLER_HEADERS_BY_PROVIDER.values())
 )
 _API_KEY_HEADERS: Final = ("x-api-key", "api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
@@ -1126,14 +1110,15 @@ def _caller_credential_headers(
 ) -> tuple[tuple[str, str], ...]:
     """The credential headers the caller sent that the provider authenticates the call with on this route: only
     the provider and route pairs whose handler sends the caller's value in place of the deployment's own."""
-    route: Final = next(
-        (rule for rule in _CALLER_HEADERS_BY_PROVIDER.get(provider, ()) if call_type in rule.call_types), None
-    )
-    if route is None:
-        return ()
     native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
+    caller_headers: Final = _CALLER_HEADERS_BY_PROVIDER.get(provider)
+    read_by_provider: Final = (
+        caller_headers.names - (_KEY_HEADERS if sends_own_credential else _NO_HEADERS)
+        if caller_headers is not None and call_type in caller_headers.call_types
+        else _NO_HEADERS
+    )
     scoped: Final = tuple(
-        entry.get("extra_headers")
+        _credential_headers(entry.get("extra_headers"))
         for entry in _provider_specific_entries(
             call_params.get("provider_specific_header") if call_type in _PROVIDER_SPECIFIC_HEADER_CALL_TYPES else None
         )
@@ -1141,19 +1126,15 @@ def _caller_credential_headers(
     )
     headers_field: Final = tuple(
         header
-        for header in _named_headers(call_params.get("headers"))
-        if header[0].lower() not in deployment_header_names
+        for header in _credential_headers(call_params.get("headers")).items()
+        if header[0] not in deployment_header_names
     )
     sent: Final = itertools.chain(
-        _named_headers(call_params.get("extra_headers")),
+        _credential_headers(call_params.get("extra_headers")).items(),
         headers_field,
-        itertools.chain.from_iterable(map(_named_headers, scoped)),
+        itertools.chain.from_iterable(headers.items() for headers in scoped),
     )
-    return tuple(
-        (name.lower(), value)
-        for name, value in sent
-        if route.replaces_deployment_value(name) and not (sends_own_credential and name.lower() in _KEY_HEADERS)
-    )
+    return tuple(header for header in sent if header[0] in read_by_provider)
 
 
 def _configured_credential_headers(sources: Sequence[Mapping[str, object]]) -> frozenset[tuple[str, str]]:
@@ -1201,19 +1182,18 @@ def _credential_header_mappings(sources: Sequence[Mapping[str, object]]) -> tupl
 
 
 def _credential_headers(headers: object) -> Mapping[str, str]:
-    return MappingProxyType(
-        {name.lower(): value for name, value in _named_headers(headers) if name.lower() in _PROVIDER_CREDENTIAL_HEADERS}
-    )
-
-
-def _named_headers(headers: object) -> tuple[tuple[str, str], ...]:
     mapping: Final = as_str_mapping(headers)
     if mapping is None:
-        return ()
-    return tuple(
-        (name, value)
-        for name, value in _HEADERS_ADAPTER.validate_python(mapping).items()
-        if isinstance(name, str) and isinstance(value, str) and value.strip()
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            name.lower(): value
+            for name, value in _HEADERS_ADAPTER.validate_python(mapping).items()
+            if isinstance(name, str)
+            and name.lower() in _PROVIDER_CREDENTIAL_HEADERS
+            and isinstance(value, str)
+            and value.strip()
+        }
     )
 
 
@@ -1237,7 +1217,8 @@ def _rejected_account_headers(exception: object) -> frozenset[str]:
 def _sends_its_own_credential(deployment: Deployment, provider: str, call_type: object) -> bool:
     """The deployment's handler drops or overwrites a caller's key header with a credential of its own: an OAuth
     client-credentials or workload identity deployment, an Anthropic deployment on a Claude OAuth token or
-    subscription, or OpenAI's experimental HTTP handler, which only chat completions use."""
+    subscription, OpenAI's experimental HTTP handler, which only chat completions use, or the SDK's
+    ``litellm.proxy_auth`` token on the routes that send it."""
     from litellm.secret_managers.main import get_secret_bool, get_secret_str
 
     params: Final = deployment.litellm_params
@@ -1251,6 +1232,7 @@ def _sends_its_own_credential(deployment: Deployment, provider: str, call_type: 
         or not WIF_SECRET_BEARING_KEYS.isdisjoint(configured)
         or configured.get("anthropic_auth_type") == "claude_subscription"
         or (provider == "anthropic" and isinstance(own_key, str) and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX))
+        or (litellm.proxy_auth is not None and call_type in _PROXY_AUTH_CALL_TYPES)
         or (
             provider in _OPENAI_PROVIDERS
             and call_type in _OWN_AUTHORIZATION_HANDLER_CALL_TYPES

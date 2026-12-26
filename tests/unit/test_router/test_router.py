@@ -16814,6 +16814,12 @@ async def _shared_deployments_cooled_after(
         ),
         pytest.param(
             {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"headers": {"openai-organization": "org-caller"}},
+            litellm.AuthenticationError,
+            id="lowercase_openai_organization_in_headers",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
             {
                 "provider_specific_header": {
                     "custom_llm_provider": "openai",
@@ -17092,20 +17098,6 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
             None,
             id="anthropic_chat_sends_its_own_key_over_a_caller_x_api_key",
         ),
-        pytest.param(
-            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
-            {"extra_headers": {"authorization": _CALLER_BEARER}},
-            litellm.AuthenticationError,
-            None,
-            id="openai_chat_sends_its_own_key_beside_a_lowercase_caller_authorization",
-        ),
-        pytest.param(
-            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
-            {"headers": {"openai-organization": "org-caller"}},
-            litellm.AuthenticationError,
-            None,
-            id="openai_chat_sends_its_own_organization_beside_a_lowercase_caller_one",
-        ),
     ],
 )
 async def test_router_failure_a_caller_field_cannot_cause_cools_down_the_shared_deployment(
@@ -17125,9 +17117,8 @@ async def test_router_failure_a_caller_field_cannot_cause_cools_down_the_shared_
     [
         pytest.param({"organization": "org-credential"}, True, id="echoed"),
         pytest.param({"organization": "org-caller"}, False, id="caller_own"),
-        pytest.param({"extra_headers": {"OpenAI-Project": "proj-credential"}}, True, id="echoed_header"),
-        pytest.param({"extra_headers": {"OpenAI-Project": "proj-caller"}}, False, id="caller_own_header"),
-        pytest.param({"extra_headers": {"openai-project": "proj-caller"}}, True, id="caller_header_sent_beside_its_own"),
+        pytest.param({"extra_headers": {"openai-project": "proj-credential"}}, True, id="echoed_header"),
+        pytest.param({"extra_headers": {"openai-project": "proj-caller"}}, False, id="caller_own_header"),
     ],
 )
 async def test_router_caller_organization_is_compared_with_the_deployment_credential(
@@ -17218,6 +17209,12 @@ _COMPATIBLE_UPSTREAM_KEY_REJECTED: Final = "OpenAIException - Invalid API Key"
         ),
         pytest.param(
             {"extra_headers": {"Authorization": _CALLER_BEARER}}, _OPENAI_KEY_REJECTED, False, id="caller_key_header"
+        ),
+        pytest.param(
+            {"organization": "org-caller", "extra_headers": {"authorization": _CALLER_BEARER}},
+            _OPENAI_KEY_REJECTED,
+            False,
+            id="body_org_beside_a_caller_key_header_in_another_spelling",
         ),
     ],
 )

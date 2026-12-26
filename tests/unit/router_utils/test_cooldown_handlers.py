@@ -3619,32 +3619,30 @@ _KEY_REJECTED: Final = litellm.AuthenticationError(
 
 
 @pytest.mark.parametrize(
-    ("model", "header", "call_type", "rejection", "caller_failure"),
+    ("model", "header", "call_type", "rejection"),
     [
-        pytest.param("openai/gpt-6.2-sol", "authorization", "acompletion", _KEY_REJECTED, False, id="openai_chat_key"),
+        pytest.param("openai/gpt-6.2-sol", "authorization", "acompletion", _KEY_REJECTED, id="openai_chat_key"),
         pytest.param(
-            "openai/gpt-6.2-sol", "openai-organization", "acompletion", _ORGANIZATION_REJECTED, False, id="openai_chat_org"
+            "openai/gpt-6.2-sol", "openai-organization", "acompletion", _ORGANIZATION_REJECTED, id="openai_chat_org"
         ),
-        pytest.param("openai/gpt-6.2-sol", "authorization", "aembedding", _KEY_REJECTED, False, id="openai_embeddings"),
-        pytest.param(
-            "openai/gpt-6.2-sol", "authorization", "aanthropic_messages", _KEY_REJECTED, False, id="openai_messages"
-        ),
-        pytest.param("openai/gpt-6.2-sol", "AUTHORIZATION", "aresponses", _KEY_REJECTED, True, id="openai_responses"),
-        pytest.param("gemini/gemini-4-neon", "X-Goog-Api-Key", "acompletion", _KEY_REJECTED, False, id="gemini_chat"),
-        pytest.param(
-            "anthropic/claude-opus-5-5", "X-Api-Key", "aanthropic_messages", _KEY_REJECTED, True, id="anthropic_messages"
-        ),
+        pytest.param("openai/gpt-6.2-sol", "AUTHORIZATION", "aembedding", _KEY_REJECTED, id="openai_embeddings"),
+        pytest.param("openai/gpt-6.2-sol", "authorization", "aanthropic_messages", _KEY_REJECTED, id="openai_messages"),
+        pytest.param("openai/gpt-6.2-sol", "authorization", "aresponses", _KEY_REJECTED, id="openai_responses"),
+        pytest.param("gemini/gemini-4-neon", "X-Goog-Api-Key", "acompletion", _KEY_REJECTED, id="gemini_chat"),
+        pytest.param("anthropic/claude-opus-5-5", "X-Api-Key", "aanthropic_messages", _KEY_REJECTED, id="anthropic"),
     ],
 )
-def test_a_caller_header_counts_only_in_a_spelling_that_replaces_the_deployment_value(
-    model: str, header: str, call_type: str, rejection: object, caller_failure: bool
+def test_a_caller_header_counts_in_any_spelling_because_a_second_spelling_still_reaches_the_provider(
+    model: str, header: str, call_type: str, rejection: object
 ) -> None:
     deployment: Final = Deployment(
         model_name="shared-model", litellm_params={"model": model, "api_key": "configured-key"}
     )
     details: Final = {"litellm_params": {"extra_headers": {header: "caller-value"}}, "call_type": call_type}
 
-    assert is_caller_credential_failure(deployment, {}, details, 401, rejection) is caller_failure
+    assert is_caller_credential_failure(deployment, {}, details, 401, rejection) is True
+
+
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
     message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
 )
@@ -3680,6 +3678,12 @@ _PROJECT_MISMATCHED: Final = litellm.AuthenticationError(
             _PROJECT_MISMATCHED,
             True,
             id="project_header_naming_a_project_the_key_is_not_in",
+        ),
+        pytest.param(
+            {"organization": "org-caller", "extra_headers": {"authorization": "caller-token"}},
+            _KEY_REJECTED,
+            True,
+            id="body_org_beside_a_caller_key_header_in_another_spelling",
         ),
         pytest.param(
             {"extra_headers": {"OpenAI-Organization": "org-caller"}},
@@ -3782,6 +3786,26 @@ def test_the_experimental_openai_handler_drops_a_caller_authorization_only_on_th
     call_type: str, caller_failure: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
+    )
+    details: Final = {"litellm_params": {"extra_headers": {"Authorization": "caller-token"}}, "call_type": call_type}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    ("call_type", "caller_failure"),
+    [
+        pytest.param("acompletion", False, id="chat_sends_the_proxy_auth_token"),
+        pytest.param("aembedding", False, id="embeddings_send_the_proxy_auth_token"),
+        pytest.param("aresponses", True, id="responses_send_the_caller_key"),
+    ],
+)
+def test_the_sdk_proxy_auth_token_replaces_a_caller_authorization_on_the_routes_that_send_it(
+    call_type: str, caller_failure: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "proxy_auth", object())
     deployment: Final = Deployment(
         model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
     )
