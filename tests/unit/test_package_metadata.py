@@ -22,6 +22,12 @@ AIOHTTP_POOL_POISONING_RELEASES: Final = ("3.14.0", "3.14.1")
 AIOHTTP_POOL_POISONING_SOURCE: Final = "aio-libs/aiohttp#12953, fixed in aiohttp 3.14.2"
 ANYIO_STRANDED_LOCK_WAITER_FIX: Final = Version("4.14.0")
 ANYIO_STRANDED_LOCK_WAITER_SOURCE: Final = "agronholm/anyio#1145, fixed in anyio 4.14.0 released 2026-06-15"
+ADVISORY_FLOORS: Final = (
+    ("aiohttp", Version("3.14.4"), "GHSA-5wr8-gcqf-gqf3 and 17 more, fixed in aiohttp 3.14.4"),
+    ("starlette", Version("1.3.1"), "GHSA-82w8-qh3p-5jfq, fixed in starlette 1.3.1"),
+    ("pyjwt", Version("2.15.0"), "GHSA-ffc3-869f-jxw9, fixed in PyJWT 2.15.0"),
+    ("python-multipart", Version("0.0.31"), "GHSA-5rvq-cxj2-64vf, fixed in python-multipart 0.0.31"),
+)
 CLI_RUNTIME_DEPENDENCIES: Final = frozenset({"rich", "pyyaml", "requests"})
 PROXY_INSTALL_PLATFORMS: Final = (
     ("linux", "Linux", "posix"),
@@ -145,6 +151,27 @@ def test_declared_anyio_floor_is_at_or_above_stranded_lock_waiter_fix() -> None:
         specifier.operator == ">=" and Version(specifier.version) >= ANYIO_STRANDED_LOCK_WAITER_FIX
         for specifier in declared[0].specifier
     ), ANYIO_STRANDED_LOCK_WAITER_SOURCE
+
+
+@pytest.mark.parametrize(("name", "floor", "source"), ADVISORY_FLOORS)
+def test_declared_dependency_floors_exclude_advisory_releases(name: str, floor: Version, source: str) -> None:
+    core_manifest: Final = tomllib.loads((PROJECT_ROOT / "litellm/packaging/litellm-core/pyproject.toml").read_text())
+    declared: Final = tuple(
+        Requirement(requirement)
+        for requirements in (
+            PYPROJECT["project"]["dependencies"],
+            OPTIONAL_DEPENDENCIES["proxy"],
+            PYPROJECT["tool"]["uv"]["constraint-dependencies"],
+            core_manifest["project"]["dependencies"],
+        )
+        for requirement in requirements
+        if canonicalize_name(Requirement(requirement).name) == name
+    )
+    assert declared, source
+    assert all(
+        any(specifier.operator == ">=" and Version(specifier.version) >= floor for specifier in requirement.specifier)
+        for requirement in declared
+    ), source
 
 
 def test_semantic_cache_supported_redisvl_range_matches_the_declared_proxy_extra() -> None:
