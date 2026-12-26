@@ -148,6 +148,19 @@ class PassthroughEndpointRouter:
         )
         return _resolve_oidc_reference(get_secret_str(_env_variable_name))
 
+    def get_region_route_credentials(self, custom_llm_provider: str, region_name: str) -> str | None:
+        """
+        Key for a route that names its region: a shared deployment in that region, else the key the default route uses
+        """
+        deployment_credentials: Final = self._get_deployment_credentials(
+            custom_llm_provider=custom_llm_provider,
+            region_name=region_name,
+            include_team_deployments=False,
+        )
+        if deployment_credentials is not None:
+            return _resolve_oidc_reference(deployment_credentials.api_key)
+        return self.get_credentials(custom_llm_provider=custom_llm_provider, region_name=None)
+
     def get_proxy_wide_credentials(self, custom_llm_provider: str) -> _PassThroughCredentials | None:
         deployment_credentials: Final = self._get_deployment_credentials(
             custom_llm_provider=custom_llm_provider,

@@ -96,6 +96,7 @@ def test_is_assemblyai_route():
     assert handler.is_assemblyai_route("https://api.assemblyai.com/v2/transcript") == True
     assert handler.is_assemblyai_route("https://api.assemblyai.com/other/path") == True
     assert handler.is_assemblyai_route("https://api.assemblyai.com/transcript") == True
+    assert handler.is_assemblyai_route("https://api.eu.assemblyai.com/v2/upload") == True
 
     # Test negative cases
     assert handler.is_assemblyai_route("https://example.com/other") == False

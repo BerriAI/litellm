@@ -55,10 +55,7 @@ def test_credential_loaded_after_deployment_registration_still_resolves():
 
     CredentialAccessor.upsert_credentials([_credential("cred_openai", "sk-loaded-after-boot")])
 
-    assert (
-        passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None)
-        == "sk-loaded-after-boot"
-    )
+    assert passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-loaded-after-boot"
 
 
 def test_proxy_wide_credentials_pair_a_deployment_key_with_that_deployment_base() -> None:
@@ -111,17 +108,11 @@ def test_credential_rotation_is_reflected_without_deployment_update():
     )
     passthrough_router = _passthrough_router(llm_router)
 
-    assert (
-        passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None)
-        == "sk-before-rotation"
-    )
+    assert passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-before-rotation"
 
     CredentialAccessor.upsert_credentials([_credential("cred_openai", "sk-after-rotation")])
 
-    assert (
-        passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None)
-        == "sk-after-rotation"
-    )
+    assert passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-after-rotation"
 
 
 def test_deleted_deployment_stops_serving_its_key(monkeypatch):
@@ -133,9 +124,7 @@ def test_deleted_deployment_stops_serving_its_key(monkeypatch):
     llm_router.set_model_list([])
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
 
-    assert (
-        passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-from-env"
-    )
+    assert passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-from-env"
 
 
 def test_inline_api_key_resolves_without_credential_name():
@@ -144,10 +133,7 @@ def test_inline_api_key_resolves_without_credential_name():
     )
     passthrough_router = _passthrough_router(llm_router)
 
-    assert (
-        passthrough_router.get_credentials(custom_llm_provider="anthropic", region_name=None)
-        == "sk-ant-inline"
-    )
+    assert passthrough_router.get_credentials(custom_llm_provider="anthropic", region_name=None) == "sk-ant-inline"
 
 
 def test_missing_credential_and_no_inline_key_falls_back_to_env(monkeypatch):
@@ -157,9 +143,7 @@ def test_missing_credential_and_no_inline_key_falls_back_to_env(monkeypatch):
     passthrough_router = _passthrough_router(llm_router)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
 
-    assert (
-        passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-from-env"
-    )
+    assert passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-from-env"
 
 
 def test_deployment_for_other_provider_does_not_match():
@@ -200,9 +184,7 @@ def test_first_matching_deployment_wins():
 def test_assemblyai_region_matching():
     llm_router = litellm.Router(
         model_list=[
-            _flagged_deployment(
-                "assemblyai/best", api_key="sk-eu", api_base="https://api.eu.assemblyai.com"
-            ),
+            _flagged_deployment("assemblyai/best", api_key="sk-eu", api_base="https://api.eu.assemblyai.com"),
             _flagged_deployment("assemblyai/best", api_key="sk-us", api_base="https://api.assemblyai.com"),
         ]
     )
@@ -210,6 +192,44 @@ def test_assemblyai_region_matching():
 
     assert passthrough_router.get_credentials(custom_llm_provider="assemblyai", region_name="eu") == "sk-eu"
     assert passthrough_router.get_credentials(custom_llm_provider="assemblyai", region_name=None) == "sk-us"
+
+
+@pytest.mark.parametrize("api_base", ["https://api.assemblyai.com", None])
+def test_assemblyai_eu_uses_the_only_configured_key(api_base: str | None) -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[_flagged_deployment("assemblyai/best", api_key="only-key", api_base=api_base)]
+    )
+
+    assert (
+        _passthrough_router(llm_router).get_region_route_credentials(custom_llm_provider="assemblyai", region_name="eu")
+        == "only-key"
+    )
+
+
+def test_assemblyai_eu_does_not_hand_a_team_deployment_key_to_every_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "env-key")
+    team_deployment: Final = {
+        **_flagged_deployment("assemblyai/best", api_key="team-key", api_base="https://api.eu.assemblyai.com"),
+        "model_info": {"team_id": "team-a"},
+    }
+    llm_router: Final = litellm.Router(model_list=[team_deployment])
+
+    assert (
+        _passthrough_router(llm_router).get_region_route_credentials(custom_llm_provider="assemblyai", region_name="eu")
+        == "env-key"
+    )
+
+
+def test_assemblyai_eu_keeps_using_the_only_deployment_over_the_env_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "env-key")
+    llm_router: Final = litellm.Router(
+        model_list=[_flagged_deployment("assemblyai/best", api_key="us-key", api_base="https://api.assemblyai.com")]
+    )
+
+    assert (
+        _passthrough_router(llm_router).get_region_route_credentials(custom_llm_provider="assemblyai", region_name="eu")
+        == "us-key"
+    )
 
 
 def test_azure_speech_dashboard_credential_resolves_through_flagged_deployment(monkeypatch):
@@ -232,9 +252,7 @@ def test_env_fallback_when_no_router(monkeypatch):
     passthrough_router = _passthrough_router(None)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
 
-    assert (
-        passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-from-env"
-    )
+    assert passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-from-env"
 
 
 def test_returns_none_when_no_router_and_no_env():
@@ -254,10 +272,6 @@ def _vertex_deployment(model_name: str, model: str, **litellm_params) -> dict:
     }
 
 
-
-
-
-
 def _two_vertex_deployments_router() -> litellm.Router:
     return litellm.Router(
         model_list=[
@@ -275,20 +289,6 @@ def _two_vertex_deployments_router() -> litellm.Router:
             ),
         ]
     )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _token_file(tmp_path, monkeypatch, value: str):
@@ -410,11 +410,13 @@ async def _drain_logging_worker():
     await GLOBAL_LOGGING_WORKER.stop()
     yield
 
+
 @pytest.fixture()
 def _vcr_outcome_gate(request, vcr):
     install_live_call_probe(request, vcr)
     yield
     record_vcr_outcome(request, vcr)
+
 
 passthrough_endpoint_router = PassthroughEndpointRouter()
 
@@ -430,6 +432,7 @@ passthrough_endpoint_router = PassthroughEndpointRouter()
 
 3. Unit test for _get_default_env_variable_name_passthrough_endpoint
 """
+
 
 @pytest.mark.usefixtures("_drain_logging_worker", "_vcr_outcome_gate")
 class TestPassthroughEndpointRouter(unittest.TestCase):
