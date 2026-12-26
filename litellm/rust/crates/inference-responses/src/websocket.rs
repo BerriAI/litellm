@@ -53,7 +53,14 @@ impl ResponsesWebSocketConnection {
                     ))
                 })
                 .collect::<Result<HeaderMap, Error>>()?;
-            let socket = websocket::connect(client, url, headers, timeout).await?;
+            let socket = websocket::connect(
+                client,
+                url,
+                headers,
+                timeout,
+                websocket::MessageLimit::Transport,
+            )
+            .await?;
             Ok(Self {
                 socket: Arc::new(Mutex::new(Some(socket))),
             })
