@@ -341,6 +341,13 @@ CLAUDE_CLI_DIR="${WORKDIR}/claude-cli"
 # 4. Boot the proxy
 # ---------------------------------------------------------------------------
 
+if [[ -n "${AZURE_AI_API_BASE:-}" && -n "${AZURE_AI_API_KEY:-}" ]]; then
+  export COMPAT_FOUNDRY_PASSTHROUGH=1
+  sed -i.bak 's|os.environ/AZURE_API_|os.environ/COMPAT_AZURE_OPENAI_API_|g' "${PROXY_CONFIG}"
+elif [[ -z "${PYTEST_K}" ]]; then
+  die "the full matrix requires AZURE_AI_API_BASE and AZURE_AI_API_KEY for Foundry"
+fi
+
 log "starting proxy on 127.0.0.1:${PROXY_PORT}"
 # Bind the proxy to loopback only. The populator proxy is talked to
 # exclusively by the pytest run on the same host (the health check and
@@ -357,6 +364,13 @@ log "starting proxy on 127.0.0.1:${PROXY_PORT}"
 setsid env LITELLM_MASTER_KEY="${PROXY_API_KEY}" bash -c '
   echo "$$" > "$0"
   cd "$1"
+  if [[ "${COMPAT_FOUNDRY_PASSTHROUGH:-}" == 1 ]]; then
+    export COMPAT_AZURE_OPENAI_API_BASE="${AZURE_API_BASE:-}"
+    export COMPAT_AZURE_OPENAI_API_KEY="${AZURE_API_KEY:-}"
+    base="${AZURE_AI_API_BASE%/}"
+    export AZURE_API_BASE="${base%/anthropic*}/anthropic"
+    export AZURE_API_KEY="${AZURE_AI_API_KEY}"
+  fi
   exec "$2" run --no-sync litellm --config "$3" --host 127.0.0.1 --port "$4"
 ' "${PROXY_PID_FILE}" "${WORKTREE}" "${WORKTREE_UV}" "${PROXY_CONFIG}" "${PROXY_PORT}" \
   >"${WORKDIR}/proxy.log" 2>&1 &
@@ -424,6 +438,16 @@ log "building ${MATRIX_JSON}"
 # ---------------------------------------------------------------------------
 # 7. Open a docs-repo PR
 # ---------------------------------------------------------------------------
+
+if [[ -z "${PYTEST_K}" || "${SKIP_PUBLISH}" != "1" ]]; then
+  missing="$(jq -r '
+    .features[] as $feature
+    | ("anthropic", "bedrock_invoke", "bedrock_converse", "vertex_ai", "azure") as $provider
+    | select(($feature.providers[$provider].status // "not_tested") == "not_tested")
+    | "\($feature.id)/\($provider)"
+  ' "${MATRIX_JSON}")"
+  [[ -z "${missing}" ]] || die "refusing to publish untested Claude cells: ${missing}"
+fi
 
 if [[ "${SKIP_PUBLISH}" == "1" ]]; then
   cp "${MATRIX_JSON}" "${HOME}/compatibility-matrix.json"

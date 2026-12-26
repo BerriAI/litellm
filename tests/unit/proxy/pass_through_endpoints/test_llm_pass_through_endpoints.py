@@ -4550,6 +4550,40 @@ def test_azure_passthrough_keeps_its_own_openai_beta_rule(
         assert route.calls.last.request.headers.get_list("openai-beta") == upstream_openai_beta
 
 
+@pytest.mark.parametrize(
+    ("prefix", "path", "forwarded"),
+    [
+        ("azure", "v1/messages", True),
+        ("azure_ai", "anthropic/v1/messages", True),
+        ("azure", "v1/messages/count_tokens", True),
+        ("azure", "openai/v1/fine_tuning/jobs", False),
+    ],
+)
+def test_azure_fallback_only_relays_messages_protocol_headers(
+    openai_passthrough_client: TestClient, monkeypatch: pytest.MonkeyPatch, prefix: str, path: str, forwarded: bool
+) -> None:
+    monkeypatch.setenv("AZURE_API_BASE", "https://upstream.example.com")
+    monkeypatch.setenv("AZURE_API_KEY", "upstream")
+    protocol: Final = {"anthropic-version": "2023-06-01", "anthropic-beta": "prompt-caching-2024-07-31"}
+    caller: Final = {
+        "anthropic-custom": "ignored",
+        "authorization": "caller",
+        "x-api-key": "caller",
+        "cookie": "private",
+    }
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(f"https://upstream.example.com/{path}").respond(200, json={"id": "result"})
+        response: Final = openai_passthrough_client.post(f"/{prefix}/{path}", headers={**protocol, **caller}, json={})
+
+    assert (response.status_code, response.json()) == (200, {"id": "result"})
+    sent: Final = route.calls.last.request.headers
+    assert {k: v for k, v in sent.items() if k in protocol or k in caller or k == "api-key"} == {
+        "authorization": "Bearer upstream",
+        "api-key": "upstream",
+        **(protocol if forwarded else {}),
+    }
+
+
 @pytest.fixture
 def openai_wif_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     from litellm.llms.openai.workload_identity import _workload_identity_auth
