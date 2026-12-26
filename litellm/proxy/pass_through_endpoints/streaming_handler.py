@@ -25,7 +25,7 @@ from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
-from litellm.types.utils import StandardPassThroughResponseObject, Usage
+from litellm.types.utils import LlmProviders, StandardPassThroughResponseObject, Usage
 
 from .background_response_creator import (
     NOT_A_SETTLEMENT,
@@ -711,6 +711,7 @@ class PassThroughStreamingHandler:
                 url=url_route,
                 request_body=request_body,
                 body=_json_body(raw_bytes) or EMPTY_MAPPING,
+                lines=all_chunks,
                 headers={},
                 logging_obj=litellm_logging_obj,
             )
@@ -807,6 +808,13 @@ class PassThroughStreamingHandler:
             kwargs = (  # rebind-ok: branch bind in shared if/elif dispatch
                 interactions_logging_result[1]
             )
+        elif (
+            cohere_by_url := declared_bill(
+                LlmProviders.COHERE.value, url_route, read_reply, kwargs, start_time, end_time
+            )
+        ) is not None:
+            standard_logging_response_object = cohere_by_url["result"]  # rebind-ok: elif-chain
+            kwargs = _REQUEST_FIELDS.validate_python(cohere_by_url["kwargs"])  # rebind-ok: elif-chain
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(

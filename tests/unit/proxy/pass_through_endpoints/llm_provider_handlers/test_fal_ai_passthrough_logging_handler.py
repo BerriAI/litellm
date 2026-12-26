@@ -44,7 +44,7 @@ def _bill(
     settles_job: bool = False,
 ) -> PassThroughEndpointLoggingTypedDict:
     logging_obj.model_call_details[USAGE_ONLY_SETTLEMENT_KEY] = settles_job
-    reply: Final = Reply(url_route, request_body, response_body, response_headers, logging_obj)
+    reply: Final = Reply(url_route, request_body, response_body, (), response_headers, logging_obj)
     logged: Final = declared_bill("fal_ai", url_route, lambda: reply, kwargs, datetime.now(), datetime.now())
     assert logged is not None
     return logged

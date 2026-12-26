@@ -1,6 +1,6 @@
 """What a declared provider's reply cost: its entry's reader says so, and every logging path records it the same way."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
@@ -20,6 +20,8 @@ class Reply:
     request_body: Mapping[str, object]
     body: Mapping[str, object]
     """Empty when the reply is not one JSON object."""
+    lines: Sequence[str]
+    """What a streamed reply sent, line by line."""
     headers: Mapping[str, str]
     logging_obj: LiteLLMLoggingObj
 

@@ -309,6 +309,7 @@ def _reply_of(
         url=url_route,
         request_body=request_body,
         body=response_body if isinstance(response_body, dict) else EMPTY_MAPPING,
+        lines=(),
         headers=httpx_response.headers,
         logging_obj=logging_obj,
     )
