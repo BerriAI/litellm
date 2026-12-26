@@ -6,7 +6,10 @@ from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
-from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm._logging import verbose_logger
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, DROP_UNSUPPORTED_PARAMS_HINT
+from litellm.exceptions import MalformedRequestFieldError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, dict_from_pairs
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.model_retirement import is_past_deprecation_date
 
@@ -143,6 +146,41 @@ def ensure_extra_body_is_safe(extra_body: dict[str, object] | None) -> dict[str,
 
 
 _ensure_extra_body_is_safe = ensure_extra_body_is_safe
+
+
+def object_extra_body(
+    extra_body: object, *, custom_llm_provider: str, drop_params: bool, reads_key_value_pairs: bool
+) -> Mapping[str, object] | None:
+    if extra_body is None:
+        return None
+    fields: Final = _extra_body_fields(extra_body, reads_key_value_pairs)
+    if fields is not None:
+        return fields
+    if drop_params:
+        verbose_logger.warning(
+            "drop_params dropped an extra_body that is not an object, got %s", type(extra_body).__name__
+        )
+        return None
+    from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+
+    raise MalformedRequestFieldError(
+        message=f"{invalid_type_message('extra_body', extra_body, expected='an object')}. {DROP_UNSUPPORTED_PARAMS_HINT}",
+        model=None,
+        llm_provider=custom_llm_provider,
+        body={"type": "invalid_request_error", "param": "extra_body"},
+    )
+
+
+def _extra_body_fields(extra_body: object, reads_key_value_pairs: bool) -> Mapping[str, object] | None:
+    mapping: Final = as_str_mapping(extra_body)
+    if mapping is not None or isinstance(extra_body, str) or not reads_key_value_pairs:
+        return mapping
+    try:
+        pairs: Final = dict_from_pairs(extra_body)
+    except (TypeError, ValueError):
+        return None
+    str_keyed: Final = {key: value for key, value in pairs.items() if isinstance(key, str)}
+    return str_keyed if len(str_keyed) == len(pairs) else None
 
 
 def pick_cheapest_chat_models_from_llm_provider(custom_llm_provider: str, n: int = 1):

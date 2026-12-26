@@ -27,6 +27,7 @@ from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
+import pydantic
 import pytest
 import respx
 from jsonschema import Draft7Validator, validate
@@ -3897,9 +3898,10 @@ def test_completion_keeps_vector_store_routing_keys_out_of_provider_requests(
             "bedrock/invoke/mistral.mistral-large-2402-v1:0",
             {"aws_access_key_id": "test", "aws_secret_access_key": "test", "aws_region_name": "us-east-1"},
         ),
+        ("gemini/gemini-3.5-flash", {"api_key": "test-key"}),
     ),
 )
-@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', ["top_k", 5], 5))
+@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', "", ["top_k", 5], 5, False))
 def test_a_non_object_extra_body_answers_400_naming_it_before_any_provider_call(
     model: str, provider_kwargs: Mapping[str, str], extra_body: object, respx_mock: respx.MockRouter
 ) -> None:
@@ -3935,20 +3937,44 @@ _ANTHROPIC_REPLY: Final = {
     "stop_sequence": None,
     "usage": {"input_tokens": 1, "output_tokens": 1},
 }
+_BEDROCK_MISTRAL_REPLY: Final = {"outputs": [{"text": "ok", "stop_reason": "stop"}]}
+_BEDROCK_MISTRAL_URL: Final = (
+    "https://bedrock-runtime.us-east-1.amazonaws.com/model/mistral.mistral-large-2402-v1:0/invoke"
+)
+_FAKE_AWS: Final = MappingProxyType(
+    {"aws_access_key_id": "test", "aws_secret_access_key": "test", "aws_region_name": "us-east-1"}
+)
 
 
 @pytest.mark.parametrize(
-    ("model", "url", "reply"),
+    ("model", "url", "reply", "provider_kwargs"),
     (
-        ("openai/gpt-6.1-terra", "https://api.openai.com/v1/chat/completions", _OPENAI_REPLY),
-        ("anthropic/claude-sonnet-5-5", "https://api.anthropic.com/v1/messages", _ANTHROPIC_REPLY),
+        (
+            "openai/gpt-6.1-terra",
+            "https://api.openai.com/v1/chat/completions",
+            _OPENAI_REPLY,
+            MappingProxyType({"api_key": "test-key"}),
+        ),
+        ("bedrock/invoke/mistral.mistral-large-2402-v1:0", _BEDROCK_MISTRAL_URL, _BEDROCK_MISTRAL_REPLY, _FAKE_AWS),
+        (
+            "anthropic/claude-sonnet-5-5",
+            "https://api.anthropic.com/v1/messages",
+            _ANTHROPIC_REPLY,
+            MappingProxyType({"api_key": "test-key"}),
+        ),
     ),
+    ids=("openai-compatible", "bedrock-invoke", "anthropic"),
 )
-@pytest.mark.parametrize("drop_setting", ({"drop_params": True}, {"additional_drop_params": ["extra_body"]}))
+@pytest.mark.parametrize(
+    "drop_setting",
+    ({"drop_params": True}, {"additional_drop_params": ["extra_body"]}),
+    ids=("drop_params", "additional_drop_params"),
+)
 def test_a_non_object_extra_body_is_dropped_when_the_caller_drops_it(
     model: str,
     url: str,
     reply: Mapping[str, object],
+    provider_kwargs: Mapping[str, str],
     drop_setting: Mapping[str, object],
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -3958,8 +3984,8 @@ def test_a_non_object_extra_body_is_dropped_when_the_caller_drops_it(
         model=model,
         messages=[{"role": "user", "content": "Say hi"}],
         max_tokens=16,
-        api_key="test-key",
         extra_body='{"top_k": 5}',
+        **provider_kwargs,
         **drop_setting,
     )
 
@@ -3969,9 +3995,23 @@ def test_a_non_object_extra_body_is_dropped_when_the_caller_drops_it(
     assert "extra_body" not in sent
 
 
-@pytest.mark.parametrize("pairs", ([["top_k", 5]], (("top_k", 5),)))
-def test_a_key_value_pair_extra_body_still_reaches_an_openai_compatible_provider_as_an_object(
-    pairs: object, respx_mock: respx.MockRouter
+class _TopK(pydantic.BaseModel):
+    top_k: int = 5
+
+
+@pytest.mark.parametrize(
+    "object_like",
+    (
+        [["top_k", 5]],
+        (("top_k", 5),),
+        _TopK(),
+        MappingProxyType({"top_k": 5}),
+        {"top_k": 5}.items(),
+    ),
+    ids=("pair-list", "pair-tuple", "pydantic-model", "mapping-proxy", "dict-items"),
+)
+def test_an_object_like_extra_body_still_reaches_an_openai_compatible_provider_as_an_object(
+    object_like: object, respx_mock: respx.MockRouter
 ) -> None:
     upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(200, json=dict(_OPENAI_REPLY))
 
@@ -3979,10 +4019,41 @@ def test_a_key_value_pair_extra_body_still_reaches_an_openai_compatible_provider
         model="openai/gpt-6.1-terra",
         messages=[{"role": "user", "content": "Say hi"}],
         api_key="test-key",
-        extra_body=pairs,
+        extra_body=object_like,
     )
 
     assert json.loads(upstream.calls.last.request.content)["top_k"] == 5
+
+
+_EMBEDDING_REPLY: Final = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "model": "text-embedding-3-small",
+    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+}
+
+
+def test_a_string_extra_body_on_an_openai_compatible_embedding_answers_400_before_any_provider_call(
+    respx_mock: respx.MockRouter,
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.embedding(model="openai/text-embedding-3-small", input=["hi"], api_key="test-key", extra_body="x")
+
+    assert raised.value.status_code == 400
+    assert "Invalid type for 'extra_body': expected an object, got str" in str(raised.value)
+    assert not respx_mock.calls
+
+
+def test_a_string_extra_body_on_an_openai_compatible_embedding_is_dropped_under_drop_params(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/embeddings").respond(200, json=_EMBEDDING_REPLY)
+
+    litellm.embedding(
+        model="openai/text-embedding-3-small", input=["hi"], api_key="test-key", extra_body="x", drop_params=True
+    )
+
+    assert set(json.loads(upstream.calls.last.request.content)) <= {"model", "input", "encoding_format"}
 
 
 class TestExtraBodyCannotOverrideModel:
