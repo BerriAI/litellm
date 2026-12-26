@@ -1211,10 +1211,13 @@ def test_a_listing_after_the_refresh_interval_answers_from_what_it_has_while_the
     upstream: Final = _HuggingFaceConfigs(max_position_embeddings=4096)
     lister: Final = threading.current_thread()
     server_answers: Final = threading.Event()
+    answered_refreshes: Final[list[str]] = []
 
     def get(url: str, **kwargs: object) -> object:
-        if threading.current_thread() is not lister:
-            server_answers.wait(timeout=30)
+        if threading.current_thread() is lister:
+            return upstream.get(url, **kwargs)
+        _ = server_answers.wait(timeout=30)
+        answered_refreshes.append(url)
         return upstream.get(url, **kwargs)
 
     monkeypatch.setattr(litellm.module_level_client, "get", get)
@@ -1225,13 +1228,14 @@ def test_a_listing_after_the_refresh_interval_answers_from_what_it_has_while_the
         upstream.down = server_is_down
         clock.now += SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
 
-        while_the_server_is_silent: Final = (_huggingface_max_tokens(), server_answers.is_set())
+        while_the_server_is_silent: Final = (_huggingface_max_tokens(), list(answered_refreshes))
         server_answers.set()
         _wait_for_model_info_refreshes()
 
-        assert (while_the_server_is_silent, _huggingface_max_tokens()) == (
-            ({4096}, False),
+        assert (while_the_server_is_silent, _huggingface_max_tokens(), len(answered_refreshes) > 0) == (
+            ({4096}, []),
             {None if server_is_down else 8192},
+            True,
         )
     finally:
         server_answers.set()
