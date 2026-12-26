@@ -9332,6 +9332,7 @@ class ProxyConfig:
             "store_prompts_in_spend_logs",
             "disable_error_logs",
             "disable_auto_add_proxy_admin_to_teams",
+            "strict_organization_membership",
             "apply_user_budget_to_team_keys",
         ):
             if key not in db_values or self.settings.owned_by_config(key):
@@ -23343,6 +23344,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "mcp_disabled_capabilities": "List",
         "cancel_on_disconnect": "Boolean",
         "disable_auto_add_proxy_admin_to_teams": "Boolean",
+        "strict_organization_membership": "Boolean",
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
         "enable_change_requests": "Boolean",

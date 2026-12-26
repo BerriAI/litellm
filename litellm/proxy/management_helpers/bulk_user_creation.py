@@ -43,7 +43,9 @@ from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.common_utils import (
+    caller_org_admin_scope,
     opted_out_global_guardrails_denial,
+    strict_org_membership_enabled,
     validate_budget_duration,
 )
 from litellm.proxy.management_endpoints.internal_user_endpoints import (
@@ -323,7 +325,17 @@ async def _load_teams(prisma_client: PrismaClient, team_ids: frozenset[str]) -> 
     return MappingProxyType({row.team_id: LiteLLM_TeamTable.model_validate(row.model_dump()) for row in rows})
 
 
-async def _team_permission_error(team: LiteLLM_TeamTable, user_api_key_dict: UserAPIKeyAuth) -> str | None:
+async def _team_permission_error(
+    team: LiteLLM_TeamTable,
+    user_api_key_dict: UserAPIKeyAuth,
+    strict: bool,
+    admin_scope: frozenset[str] | None,
+) -> str | None:
+    if strict and team.organization_id is not None and not (admin_scope is None or team.organization_id in admin_scope):
+        return (
+            f"Call not allowed. Adding a member to a team in organization {team.organization_id} requires a "
+            f"proxy admin or an org admin of that organization. team_id={team.team_id}"
+        )
     if await get_team_access().allows(user_api_key_dict, team, TEAM_OR_ORG_ADMIN):
         return None
     return f"Call not allowed. User not proxy admin OR team admin. team_id={team.team_id}"
@@ -333,12 +345,14 @@ async def _unusable_teams(
     prisma_client: PrismaClient,
     pending: Sequence[_PendingUser],
     user_api_key_dict: UserAPIKeyAuth,
+    strict: bool,
+    admin_scope: frozenset[str] | None,
 ) -> tuple[Mapping[str, LiteLLM_TeamTable], Mapping[str, str]]:
     """Load every referenced team once and explain, per team id, why rows naming it cannot proceed."""
     team_ids: Final = frozenset(team.team_id for user in pending for team in user.teams)
     teams: Final = await _load_teams(prisma_client, team_ids)
     permission_errors: Final = await asyncio.gather(
-        *(_team_permission_error(team, user_api_key_dict) for team in teams.values())
+        *(_team_permission_error(team, user_api_key_dict, strict, admin_scope) for team in teams.values())
     )
     missing: Final = tuple(
         (team_id, f"Team id={team_id} does not exist") for team_id in team_ids if team_id not in teams
@@ -726,16 +740,35 @@ _KEY_FIELDS: Final = MappingProxyType(
 )
 
 
-async def _generate_key(prepared: _PreparedUser, generate_key: KeyGenerator) -> str:
+async def _generate_key(prepared: _PreparedUser, generate_key: KeyGenerator, with_team: bool = True) -> str:
+    fields: Final = _KEY_FIELDS if with_team else {name: True for name in _KEY_FIELDS if name != "team_id"}
     response: Final = _KEY_RESPONSE.validate_python(
         await generate_key(
             request_type="key",
             table_name="key",
             allowed_ips=None if prepared.allowed_ips is None else list(prepared.allowed_ips),
-            **prepared.row.model_dump(include=_KEY_FIELDS, exclude_none=True),
+            **prepared.row.model_dump(include=fields, exclude_none=True),
         )
     )
     return response.token
+
+
+def _assignment_org_id(assignment: NewUserRequestTeam, teams: Mapping[str, LiteLLM_TeamTable]) -> str | None:
+    team: Final = teams.get(assignment.team_id)
+    return team.organization_id if team is not None else None
+
+
+def _organizations_for_user(
+    user: _PreparedUser, teams: Mapping[str, LiteLLM_TeamTable], strict: bool
+) -> tuple[str, ...]:
+    """The organizations the row asked for, plus the organization of each of its teams under strict membership."""
+    explicit: Final = tuple(user.row.organizations or ())
+    if not strict:
+        return explicit
+    team_orgs: Final = frozenset(
+        org_id for assignment in user.pending.teams if (org_id := _assignment_org_id(assignment, teams)) is not None
+    )
+    return tuple(sorted(frozenset(explicit) | team_orgs))
 
 
 async def _add_to_organizations(
@@ -799,11 +832,11 @@ def _row_teams(prepared: _PreparedUser, writes: Mapping[str, _TeamWrite]) -> tup
     """Split a user's requested teams into the ones they landed in and the errors for the ones they did not."""
     requested: Final = tuple(team.team_id for team in prepared.pending.teams)
     return (
-        tuple(team_id for team_id in requested if prepared.row.user_id in writes[team_id].added),
+        tuple(team_id for team_id in requested if team_id in writes and prepared.row.user_id in writes[team_id].added),
         tuple(
             writes[team_id].failed[prepared.row.user_id]
             for team_id in requested
-            if prepared.row.user_id in writes[team_id].failed
+            if team_id in writes and prepared.row.user_id in writes[team_id].failed
         ),
     )
 
@@ -839,7 +872,9 @@ async def bulk_create_users(
     """
     pending, request_failures = _partition_rows(users, user_api_key_dict)
     existing_ids, existing_emails = await _existing_user_conflicts(prisma_client, pending)
-    teams, team_errors = await _unusable_teams(prisma_client, pending, user_api_key_dict)
+    strict: Final = strict_org_membership_enabled()
+    admin_scope: Final = await caller_org_admin_scope(user_api_key_dict, prisma_client) if strict else None
+    teams, team_errors = await _unusable_teams(prisma_client, pending, user_api_key_dict, strict, admin_scope)
     db_failures: Final = tuple(
         failure
         for user in pending
@@ -867,12 +902,24 @@ async def bulk_create_users(
         prisma_client, tuple(o for o in prepared_outcomes if isinstance(o, _PreparedUser))
     )
 
+    org_outcomes: Final = await _run_per_user(
+        created,
+        lambda user: bool(_organizations_for_user(user, teams, strict)),
+        lambda user: _add_to_organizations(user, _organizations_for_user(user, teams, strict), user_api_key_dict),
+    )
+    org_failed: Final = frozenset(
+        user_id for user_id, outcome in org_outcomes.items() if isinstance(outcome, BaseException)
+    )
+    team_candidates: Final = (
+        tuple(user for user in created if user.row.user_id not in org_failed) if strict else created
+    )
+
     team_writes: Final = MappingProxyType(
         {
             team_id: await _write_team_roster(
                 prisma_client, teams[team_id], members, user_api_key_dict, litellm_proxy_admin_name
             )
-            for team_id, members in _assignments_by_team(created).items()
+            for team_id, members in _assignments_by_team(team_candidates).items()
         }
     )
     await _detach_failed_teams(prisma_client, created, team_writes)
@@ -881,12 +928,7 @@ async def bulk_create_users(
     keys: Final = await _run_per_user(
         created,
         lambda user: user.pending.request.auto_create_key,
-        lambda user: _generate_key(user, generate_key),
-    )
-    org_outcomes: Final = await _run_per_user(
-        created,
-        lambda user: bool(user.row.organizations),
-        lambda user: _add_to_organizations(user, user.row.organizations or (), user_api_key_dict),
+        lambda user: _generate_key(user, generate_key, with_team=not (strict and user.row.user_id in org_failed)),
     )
     await _write_audit_logs(prisma_client, created, user_api_key_dict, litellm_proxy_admin_name)
 
@@ -908,6 +950,14 @@ async def bulk_create_users(
                 *(
                     (f"Failed to add user to organizations: {_error_message(org_outcome)}",)
                     if isinstance(org_outcome, BaseException)
+                    else ()
+                ),
+                *(
+                    (
+                        "Skipped teams because the organization add failed: "
+                        + ", ".join(team.team_id for team in prepared.pending.teams),
+                    )
+                    if strict and prepared.row.user_id in org_failed and prepared.pending.teams
                     else ()
                 ),
             ),
