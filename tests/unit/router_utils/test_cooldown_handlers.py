@@ -3746,3 +3746,48 @@ def test_a_caller_x_api_key_on_messages_counts_only_when_the_deployment_does_not
 
     assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
 
+
+_CLAUDE_OAUTH_TOKEN: Final = "-".join(("sk", "ant", "oat01", "configured"))
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "caller_failure"),
+    [
+        pytest.param(
+            {"model": "anthropic/claude-opus-5-5", "api_key": _CLAUDE_OAUTH_TOKEN}, False, id="claude_oauth_token_key"
+        ),
+        pytest.param(
+            {"model": "anthropic/claude-opus-5-5", "anthropic_auth_type": "claude_subscription"},
+            False,
+            id="claude_subscription_deployment",
+        ),
+    ],
+)
+def test_a_caller_x_api_key_does_not_count_when_the_deployment_sends_its_claude_token(
+    litellm_params: Mapping[str, object], caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(model_name="shared-model", litellm_params={**litellm_params})
+    sent: Final = {"extra_headers": {"x-api-key": "caller-key"}}
+    details: Final = {"litellm_params": sent, "call_type": "aanthropic_messages"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    ("sent", "caller_failure"),
+    [
+        pytest.param({"headers": {"Authorization": "caller-token"}}, False, id="headers_field_under_deployment_header"),
+        pytest.param({"extra_headers": {"Authorization": "caller-token"}}, True, id="extra_headers_replace_deployment"),
+    ],
+)
+def test_a_caller_header_the_deployment_extra_headers_override_does_not_count(
+    sent: Mapping[str, object], caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={"model": "openai/gpt-6.2-sol", "extra_headers": {"Authorization": "deployment-token"}},
+    )
+    details: Final = {"litellm_params": sent, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+

@@ -42,7 +42,7 @@ from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_deprecated import renamed_router_param
 from litellm.router_utils.cooldown_cache import CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
-from litellm.types.llms.anthropic import MESSAGE_THREAD_NOT_FOUND_ERROR_CODE
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX, MESSAGE_THREAD_NOT_FOUND_ERROR_CODE
 from litellm.types.router import Deployment
 from litellm.types.utils import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
@@ -131,6 +131,7 @@ _ACCOUNT_REJECTION_CODE_BY_HEADER: Final[Mapping[str, str]] = MappingProxyType(
 )
 _OWN_AUTHORIZATION_HANDLER_FLAG: Final = "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
 _KEY_HEADERS: Final = frozenset({"authorization", "x-api-key", "x-goog-api-key"})
+_ENV_REFERENCE_PREFIX: Final = "os.environ/"
 _OPENAI_PROVIDERS: Final = frozenset({"openai", "text-completion-openai"})
 _KEY_REJECTION_CODE: Final = "invalid_api_key"
 _KEY_REJECTION_MESSAGE: Final = "Incorrect API key provided"
@@ -1069,7 +1070,11 @@ def is_caller_credential_failure(
         header
         for header in (
             _caller_credential_headers(
-                call_params, provider or "", call_type, _sends_its_own_credential(deployment, provider or "")
+                call_params,
+                provider or "",
+                call_type,
+                _sends_its_own_credential(deployment, provider or ""),
+                _deployment_extra_header_names(deployment),
             )
             if _blamed(_AUTH_REJECTED, status)
             else ()
@@ -1085,7 +1090,11 @@ def is_caller_credential_failure(
 
 
 def _caller_credential_headers(
-    call_params: Mapping[str, object], provider: str, call_type: object, sends_own_credential: bool
+    call_params: Mapping[str, object],
+    provider: str,
+    call_type: object,
+    sends_own_credential: bool,
+    deployment_header_names: frozenset[str],
 ) -> tuple[tuple[str, str], ...]:
     """The credential headers the caller sent that the provider authenticates the call with on this route: only
     the provider and route pairs whose handler sends the caller's value in place of the deployment's own."""
@@ -1103,8 +1112,15 @@ def _caller_credential_headers(
         )
         if provider in _entry_providers(entry, native_messages)
     )
-    sent: Final = itertools.chain.from_iterable(
-        headers.items() for headers in (*_credential_header_mappings((call_params,)), *scoped)
+    headers_field: Final = tuple(
+        header
+        for header in _credential_headers(call_params.get("headers")).items()
+        if header[0] not in deployment_header_names
+    )
+    sent: Final = itertools.chain(
+        _credential_headers(call_params.get("extra_headers")).items(),
+        headers_field,
+        itertools.chain.from_iterable(headers.items() for headers in scoped),
     )
     return tuple(header for header in sent if header[0] in read_by_provider)
 
@@ -1188,15 +1204,28 @@ def _rejected_account_headers(exception: object) -> frozenset[str]:
 
 def _sends_its_own_credential(deployment: Deployment, provider: str) -> bool:
     """The deployment's handler drops or overwrites a caller's key header with a credential of its own: an OAuth
-    client-credentials or workload identity deployment, or OpenAI's experimental HTTP handler."""
-    from litellm.secret_managers.main import get_secret_bool
+    client-credentials or workload identity deployment, an Anthropic deployment on a Claude OAuth token or
+    subscription, or OpenAI's experimental HTTP handler."""
+    from litellm.secret_managers.main import get_secret_bool, get_secret_str
 
     params: Final = deployment.litellm_params
+    configured: Final = params.model_dump(exclude_none=True)
+    api_key: Final = configured.get("api_key")
+    own_key: Final = (
+        get_secret_str(api_key) if isinstance(api_key, str) and api_key.startswith(_ENV_REFERENCE_PREFIX) else api_key
+    )
     return (
         params.oauth_client_credentials is True
-        or not WIF_SECRET_BEARING_KEYS.isdisjoint(params.model_dump(exclude_none=True))
+        or not WIF_SECRET_BEARING_KEYS.isdisjoint(configured)
+        or configured.get("anthropic_auth_type") == "claude_subscription"
+        or (provider == "anthropic" and isinstance(own_key, str) and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX))
         or (provider in _OPENAI_PROVIDERS and get_secret_bool(_OWN_AUTHORIZATION_HANDLER_FLAG) is True)
     )
+
+
+def _deployment_extra_header_names(deployment: Deployment) -> frozenset[str]:
+    """The headers the deployment's own ``extra_headers`` set, which litellm applies over a caller's ``headers``."""
+    return frozenset(_credential_headers(deployment.litellm_params.model_dump(exclude_none=True).get("extra_headers")))
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:
