@@ -5058,6 +5058,7 @@ class LlmProviders(str, Enum):
     AIAND = "aiand"
     PARASAIL = "parasail"
     XIAOMI_MIMO = "xiaomi_mimo"
+    TENSORX = "tensorx"
     TENSORMESH = "tensormesh"
     LIBERTAI = "libertai"
     RESETDATA = "resetdata"
