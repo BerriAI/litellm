@@ -661,8 +661,16 @@ def test_semantic_cache_scope_does_not_change_exact_cache_keys() -> None:
 @pytest.mark.parametrize(
     ("semantic_cache_scope", "expected_key"),
     [
-        ("key", "8e23cc69c894f3df39074877876a38a34439ef4ad5898e9f4a788532d6eb67b1"),
-        ("end_user", "6f91b5bde65d90b1bf6bedeac184ba008918f093695c5548bea5b84a46f6c814"),
+        (
+            "key",
+            "f4aa8caaaee8b98d7d50b405845c7a50b50c2f49825b6af8ea5a6f9df0084abc"
+            ":42b0ead466c7b4621b8a75ad1aefa4e395739bf019a3cc75b1ceb7e3dfeba688",
+        ),
+        (
+            "end_user",
+            "f4aa8caaaee8b98d7d50b405845c7a50b50c2f49825b6af8ea5a6f9df0084abc"
+            ":caa0d1ab0bf827ea5800cea1a7d5fc515d5ed243bf81a5661ee8d5df17365179",
+        ),
     ],
 )
 def test_semantic_cache_key_ignores_the_exact_cache_partition(semantic_cache_scope: str, expected_key: str) -> None:
@@ -706,6 +714,162 @@ async def test_async_reads_scope_a_caller_chosen_cache_key_like_sync_reads() -> 
     assert await cache.async_get_cache(cache_key="release-notes", metadata=team_a) == {"answer": "team a"}
     assert await cache.async_get_cache(cache_key="release-notes") is None
     assert await cache.async_get_cache(cache_key="release-notes", metadata=_proxy_stamp("team-b-partition")) is None
+
+
+_QDRANT_TEST_BASE: Final = "http://qdrant.test"
+
+
+def _semantic_cache_over_a_keyed_backend(cache_type: LiteLLMCacheType, semantic_cache_scope: str = "key") -> Cache:
+    with respx.mock(assert_all_called=False) as qdrant:
+        qdrant.get(f"{_QDRANT_TEST_BASE}/collections/semantic-scope/exists").respond(json={"result": {"exists": True}})
+        qdrant.get(f"{_QDRANT_TEST_BASE}/collections/semantic-scope").respond(json={"result": {}})
+        qdrant.put(f"{_QDRANT_TEST_BASE}/collections/semantic-scope/index").respond(json={"result": True})
+        cache: Final = Cache(
+            type=cache_type,
+            redis_url="redis://localhost:6379",
+            qdrant_api_base=_QDRANT_TEST_BASE,
+            qdrant_api_key="qdrant-test-key",
+            qdrant_collection_name="semantic-scope",
+            similarity_threshold=0.8,
+            semantic_cache_scope=semantic_cache_scope,
+        )
+    cache.cache = InMemoryCache()
+    return cache
+
+
+_SEMANTIC_CACHE_TYPES: Final = (
+    LiteLLMCacheType.REDIS_SEMANTIC,
+    LiteLLMCacheType.VALKEY_SEMANTIC,
+    LiteLLMCacheType.QDRANT_SEMANTIC,
+)
+
+
+def _identity(key_hash: str, team_id: str, end_user_id: str | None = None) -> Mapping[str, object]:
+    return {"user_api_key": key_hash, "user_api_key_team_id": team_id, "user_api_key_end_user_id": end_user_id}
+
+
+@pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
+@pytest.mark.parametrize("caller_key_field", ["cache_key", "preset_cache_key"])
+async def test_semantic_cache_keeps_a_caller_chosen_cache_key_inside_the_callers_tenant(
+    cache_type: LiteLLMCacheType, caller_key_field: str
+) -> None:
+    cache: Final = _semantic_cache_over_a_keyed_backend(cache_type)
+
+    def chosen(identity: Mapping[str, object]) -> dict[str, object]:
+        caller_key: Final = (
+            {"cache_key": "release-notes"}
+            if caller_key_field == "cache_key"
+            else {"litellm_params": {"preset_cache_key": "release-notes"}}
+        )
+        return {"model": "gpt-5.6", "messages": _SKY_QUESTION, "metadata": dict(identity), **caller_key}
+
+    team_a: Final = _identity("hash-a", "team-a")
+    team_b: Final = _identity("hash-b", "team-b")
+    cache.add_cache({"answer": "team a"}, **chosen(team_a))
+    assert cache.get_cache(**chosen(team_a)) == {"answer": "team a"}
+    assert cache.get_cache(**chosen(team_b)) is None
+    assert await cache.async_get_cache(**chosen(team_b)) is None
+    assert cache.get_cache(**chosen({})) is None
+
+    await cache.async_add_cache({"answer": "team b"}, **chosen(team_b))
+    assert await cache.async_get_cache(**chosen(team_b)) == {"answer": "team b"}
+    assert await cache.async_get_cache(**chosen(team_a)) == {"answer": "team a"}
+
+    cache.add_cache({"answer": "sdk"}, cache_key="release-notes")
+    assert cache.get_cache(cache_key="release-notes") == {"answer": "sdk"}
+    assert cache.get_cache(**chosen(team_a)) == {"answer": "team a"}
+
+
+@pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
+def test_semantic_cache_end_user_scope_keeps_a_caller_chosen_cache_key_per_end_user(
+    cache_type: LiteLLMCacheType,
+) -> None:
+    cache: Final = _semantic_cache_over_a_keyed_backend(cache_type, semantic_cache_scope="end_user")
+    alice: Final = {"metadata": dict(_identity("hash-a", "team-a", "alice"))}
+    bob: Final = {"metadata": dict(_identity("hash-a", "team-a", "bob"))}
+    cache.add_cache({"answer": "alice"}, cache_key="release-notes", **alice)
+    assert cache.get_cache(cache_key="release-notes", **alice) == {"answer": "alice"}
+    assert cache.get_cache(cache_key="release-notes", **bob) is None
+
+
+@pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
+@pytest.mark.parametrize("caller_key_field", ["cache_key", "preset_cache_key"])
+async def test_semantic_cache_writes_an_empty_cache_key_inside_the_callers_tenant(
+    cache_type: LiteLLMCacheType, caller_key_field: str
+) -> None:
+    cache: Final = _semantic_cache_over_a_keyed_backend(cache_type)
+
+    def empty_key(identity: Mapping[str, object]) -> dict[str, object]:
+        caller_key: Final = (
+            {"cache_key": ""} if caller_key_field == "cache_key" else {"litellm_params": {"preset_cache_key": ""}}
+        )
+        return {"model": "gpt-5.6", "messages": _SKY_QUESTION, "metadata": dict(identity), **caller_key}
+
+    team_a: Final = _identity("hash-a", "team-a")
+    team_b: Final = _identity("hash-b", "team-b")
+    await cache.async_add_cache({"answer": "team a"}, **empty_key(team_a))
+    assert cache.get_cache(**empty_key(team_b)) is None
+    assert await cache.async_get_cache(**empty_key(team_b)) is None
+    assert cache.get_cache(**empty_key(team_a)) == {"answer": "team a"}
+
+    cache.add_cache({"answer": "team b"}, **empty_key(team_b))
+    assert await cache.async_get_cache(**empty_key(team_b)) == {"answer": "team b"}
+    assert await cache.async_get_cache(**empty_key(team_a)) == {"answer": "team a"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
+async def test_semantic_cache_never_answers_one_model_with_another_models_reply_for_an_empty_cache_key(
+    monkeypatch: pytest.MonkeyPatch, cache_type: LiteLLMCacheType
+) -> None:
+    monkeypatch.setattr(litellm, "cache", _semantic_cache_over_a_keyed_backend(cache_type))
+
+    async def ask(model: str, mock_response: str) -> tuple[str, object]:
+        response: Final = await acompletion(
+            model=model,
+            messages=_SKY_QUESTION,
+            cache_key="",
+            metadata=dict(_identity("hash-a", "team-a")),
+            mock_response=mock_response,
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert isinstance(response, litellm.ModelResponse), response
+        return _completion_text(response), response._hidden_params.get("cache_hit")
+
+    assert await ask("gpt-5.6", "FIRST MODEL") == ("FIRST MODEL", None)
+    assert await ask("gpt-5.4-mini", "SECOND MODEL") == ("SECOND MODEL", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_async", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
+async def test_semantic_cache_serves_a_repeat_of_a_clamped_request_with_an_empty_cache_key(
+    monkeypatch: pytest.MonkeyPatch, cache_type: LiteLLMCacheType, call_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "cache", _semantic_cache_over_a_keyed_backend(cache_type))
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model: Final = "gpt-5.6"
+    max_output_tokens: Final = litellm.get_model_info(model)["max_output_tokens"]
+    assert max_output_tokens is not None
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": f"clamped {uuid.uuid4()}"}],
+        "max_tokens": max_output_tokens * 10,
+        "cache_key": "",
+        "metadata": dict(_identity("hash-a", "team-a")),
+        "mock_response": "fresh",
+    }
+
+    async def send() -> ModelResponse:
+        response: Final = await acompletion(**request) if call_async else completion(**request)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert isinstance(response, ModelResponse), response
+        return response
+
+    first: Final = await send()
+    repeat: Final = await send()
+
+    assert repeat.id == first.id
 
 
 def test_an_entry_written_before_partitioning_is_not_read_by_a_partitioned_caller() -> None:

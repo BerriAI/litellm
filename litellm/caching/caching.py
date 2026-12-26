@@ -856,24 +856,40 @@ class Cache:
     def _first_set_value(field: str, sources: Sequence[Mapping[str, object]]) -> object:
         return next((source[field] for source in sources if source.get(field) is not None), None)
 
+    def _semantic_cache_tenant_partition(self, kwargs: Mapping[str, object]) -> str | None:
+        tenant_scope: Final = self._get_semantic_cache_tenant_scope(kwargs)
+        return _hash_cache_key_fragments((tenant_scope,)) if tenant_scope else None
+
     def scoped_cache_key(self, cache_key: str, kwargs: Mapping[str, object]) -> str:
-        """Place ``cache_key`` inside the exact-cache partition stamped on ``kwargs``.
+        """Place ``cache_key`` inside the caller's partition: its tenant scope on a semantic cache, else the
+        exact-cache partition stamped on ``kwargs``.
 
         Every key in a partition ends with ``:<partition>``, so a key the caller chose, or one already scoped,
-        stays in the caller's own partition. Semantic caches and unstamped requests keep ``cache_key`` as is.
+        stays in the caller's own partition. Requests with no tenant scope or stamp keep ``cache_key`` as is, and so
+        does an empty key on a semantic cache, which then falls back to the request's own derived key.
         """
-        partition: Final = None if self._is_semantic_cache() else stamped_exact_cache_partition(kwargs)
+        partition: Final = self._cache_key_partition(cache_key, kwargs)
         if partition is None or cache_key.endswith(f":{partition}"):
             return cache_key
         return f"{cache_key}:{partition}"
 
+    def _cache_key_partition(self, cache_key: str, kwargs: Mapping[str, object]) -> str | None:
+        if not self._is_semantic_cache():
+            return stamped_exact_cache_partition(kwargs)
+        if not cache_key:
+            return None
+        return self._semantic_cache_tenant_partition(kwargs)
+
     def _exact_cache_withheld(self, kwargs: Mapping[str, object]) -> bool:
         return stamped_exact_cache_partition(kwargs) == EXACT_CACHE_NO_PARTITION and not self._is_semantic_cache()
+
+    def uses_the_derived_key_instead(self, caller_key: object) -> bool:
+        return caller_key == "" and self._is_semantic_cache()
 
     def resolve_cache_key(self, kwargs: Mapping[str, object]) -> object:
         if self._exact_cache_withheld(kwargs):
             return None
-        if "cache_key" not in kwargs:
+        if "cache_key" not in kwargs or self.uses_the_derived_key_instead(kwargs["cache_key"]):
             return self.get_cache_key(**kwargs)
         caller_key: Final = kwargs["cache_key"]
         return caller_key if caller_key is None else self.scoped_cache_key(str(caller_key), kwargs)
@@ -889,7 +905,7 @@ class Cache:
             str: The cache key generated from the arguments, or None if no cache key could be generated.
         """
         preset_cache_key: Final = self.get_preset_cache_key_from_kwargs(**kwargs)
-        if preset_cache_key is not None:
+        if preset_cache_key is not None and not self.uses_the_derived_key_instead(preset_cache_key):
             verbose_logger.debug("\nReturning preset cache key: %s", preset_cache_key)
             return self.scoped_cache_key(str(preset_cache_key), kwargs)
 
@@ -936,12 +952,9 @@ class Cache:
                 yield param, forwarded
 
     def _cache_key_fragments(self, kwargs: dict[str, object]) -> Iterator[str]:
-        is_semantic_cache: Final = self._is_semantic_cache()
-        for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
+        for param, param_value in self._keyed_param_values(kwargs, self._is_semantic_cache()):
             yield f"{param}: "
             yield from _format_fragments(param_value)
-        if is_semantic_cache:
-            yield self._get_semantic_cache_tenant_scope(kwargs)
         yield _keyed_provider_params_in_extra_body(kwargs)
         reasoning_summary: Final = peek_reasoning_summary_aliases(kwargs)
         if reasoning_summary is not None:

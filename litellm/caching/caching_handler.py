@@ -373,6 +373,12 @@ def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
     return litellm.cache.scoped_cache_key(str(caller_key), request_kwargs)
 
 
+def _caller_names_the_cache_key(request_kwargs: Mapping[str, object]) -> bool:
+    if "cache_key" not in request_kwargs:
+        return False
+    return litellm.cache is None or not litellm.cache.uses_the_derived_key_instead(request_kwargs["cache_key"])
+
+
 def _is_cache_miss(cached_result: object) -> bool:
     return cached_result is None or isinstance(cached_result, list)
 
@@ -742,7 +748,7 @@ class LLMCachingHandler:
             logging_obj.reset_caching_details()
             with response_cache_phase("get"):
                 cached_result = litellm.cache.get_cache(
-                    **_CacheCallKwargs(**new_kwargs, **self._known_cache_key_kwargs(new_kwargs))
+                    **_CacheCallKwargs(**self._with_the_lookup_cache_key(new_kwargs))
                 )
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
@@ -841,10 +847,10 @@ class LLMCachingHandler:
         if self.should_store_result_in_cache(original_function=original_function, kwargs=call_kwargs):
             self._remember_lookup_cache_key(call_kwargs)
 
-    def _known_cache_key_kwargs(self, kwargs: Mapping[str, object]) -> Mapping[str, object]:
-        if self.preset_cache_key is None or "cache_key" in kwargs:
-            return {}
-        return {"cache_key": self.preset_cache_key}
+    def _with_the_lookup_cache_key(self, kwargs: Mapping[str, object]) -> Mapping[str, object]:
+        if self.preset_cache_key is None or _caller_names_the_cache_key(kwargs):
+            return kwargs
+        return {**kwargs, "cache_key": self.preset_cache_key}
 
     def handle_kwargs_input_list_or_str(self, kwargs: dict[str, object]) -> list[EmbeddingCacheInputElement]:
         """
@@ -1521,7 +1527,7 @@ class LLMCachingHandler:
         parent_otel_span: Final = get_parent_otel_span_from_kwargs(new_kwargs)
         new_kwargs["parent_otel_span"] = parent_otel_span
         # [OPTIONAL] ADD TO CACHE
-        lookup_cache_key: Final = self._known_cache_key_kwargs(new_kwargs)
+        write_kwargs: Final = self._with_the_lookup_cache_key(new_kwargs)
         if self.should_store_result_in_cache(original_function=original_function, kwargs=new_kwargs):
             if (
                 isinstance(result, litellm.ModelResponse)
@@ -1545,15 +1551,14 @@ class LLMCachingHandler:
                         lambda: cache.async_add_cache(
                             stored_response,
                             dynamic_cache_object=self.dual_cache,
-                            **new_kwargs,
-                            **lookup_cache_key,
+                            **write_kwargs,
                         )
                     )
             else:
                 create_cache_write_task(
                     lambda: cache.async_add_cache(
                         _with_bridged_model_prefix(result, new_kwargs.get("litellm_logging_obj")),
-                        **_CacheCallKwargs(**new_kwargs, **lookup_cache_key),
+                        **_CacheCallKwargs(**write_kwargs),
                     )
                 )
 
@@ -1582,7 +1587,7 @@ class LLMCachingHandler:
 
         if self.should_store_result_in_cache(original_function=self.original_function, kwargs=new_kwargs):
             with response_cache_phase("set"):
-                litellm.cache.add_cache(result, **new_kwargs, **self._known_cache_key_kwargs(new_kwargs))
+                litellm.cache.add_cache(result, **self._with_the_lookup_cache_key(new_kwargs))
 
         return
 
