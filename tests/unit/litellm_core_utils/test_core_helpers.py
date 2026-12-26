@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.core_helpers import (
     joined,
     json_contains,
     json_loaded,
+    json_type_description,
     keyword_arguments,
     length_of,
     map_finish_reason,
@@ -1422,3 +1423,21 @@ def test_safe_deep_copy_copies_a_request_whose_metadata_bucket_is_none(bucket: s
 
     assert copied == {bucket: None, "tags": ["a"]}
     assert copied["tags"] is not data["tags"]
+
+
+@pytest.mark.parametrize(
+    ("value", "described"),
+    [
+        (None, "null"),
+        (True, "a boolean"),
+        (12345, "an integer"),
+        (1.5, "a decimal"),
+        ("text", "a string"),
+        (["listed"], "an array"),
+        (MappingProxyType({"text": "nested"}), "an object"),
+        (datetime.date(2024, 1, 1), "date"),
+    ],
+    ids=["null", "boolean", "integer", "decimal", "string", "array", "object", "yaml-date"],
+)
+def test_json_type_description_names_the_json_type_or_else_the_python_type(value: object, described: str) -> None:
+    assert json_type_description(value) == described

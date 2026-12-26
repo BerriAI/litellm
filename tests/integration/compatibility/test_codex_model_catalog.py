@@ -464,6 +464,39 @@ def test_invalid_tiers_offer_nothing_and_keep_listing(gateway: Gateway) -> None:
         assert catalog[control]["service_tiers"] == [_generic_tier("priority")], catalog[control]
 
 
+def _model_groups(gateway: Gateway, names: frozenset[str]) -> dict[str, dict[str, JsonValue]]:
+    groups: Final = gateway.get("/model_group/info")["data"]
+    assert isinstance(groups, list), groups
+    infos: Final = (object_value(group) for group in groups)
+    return {string_value(info["model_group"]): info for info in infos if info["model_group"] in names}
+
+
+def test_models_whose_model_info_the_group_cannot_read_keep_listing(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        numbered: Final = _model_name("codex-numbered-description")
+        rate_limited: Final = _model_name("codex-unreadable-tpm")
+        unreadable_context: Final = _model_name("codex-unreadable-context")
+        control: Final = _model_name("codex-readable-control")
+        _new_model(scenario, numbered, model_info={"description": 12345})
+        _new_model(scenario, rate_limited, model_info={"tpm": "many"})
+        _new_model(scenario, unreadable_context, model_info={"max_input_tokens": "lots"})
+        _new_model(scenario, control)
+        written_at: Final = time.monotonic()
+        names: Final = frozenset({numbered, rate_limited, unreadable_context, control})
+
+        listed: Final = _settled_on_every_worker(
+            lambda: _by_slug(_catalog(gateway)), lambda catalog: names <= set(catalog), written_at=written_at
+        )
+        groups: Final = _settled_on_every_worker(
+            lambda: _model_groups(gateway, names), lambda found: set(found) == names, written_at=written_at
+        )
+
+        assert names <= set(listed), sorted(listed)
+        assert (groups[numbered]["description"], groups[rate_limited]["tpm"]) == (None, None), groups
+        assert groups[control]["max_input_tokens"] is not None, groups[control]
+        assert groups[unreadable_context]["max_input_tokens"] == groups[control]["max_input_tokens"], groups
+
+
 def test_blocked_deployment_tiers_are_ignored(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         name: Final = _model_name("codex-blockable")

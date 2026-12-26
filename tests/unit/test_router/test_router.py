@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 import threading
+import uuid
 import warnings
 import wave
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -102,6 +103,7 @@ from litellm.scheduler import FlowItem
 from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
 from litellm.router_api import RoutingContext as RouterContext
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.types.router import (
     CustomRoutingStrategyBase,
     Deployment,
@@ -2213,6 +2215,348 @@ def test_model_group_info_description_from_model_info():
     result = router.get_model_group_info("gpt-4")
     assert result is not None
     assert result.description == "State-of-the-art language model."
+
+
+def _named_group(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex}"
+
+
+def _group_deployment(
+    model_group: str, model: str, model_info: Mapping[str, object], index: int = 0
+) -> dict[str, object]:
+    return {
+        "model_name": model_group,
+        "litellm_params": {"model": model, "api_base": f"https://{model_group}-{index}.example/v1"},
+        "model_info": dict(model_info),
+    }
+
+
+def _built_group(router: Router, model_group: str) -> ModelGroupInfo:
+    info: Final = router.registry().group(model_group)
+    assert info is not None
+    return info
+
+
+def _model_info_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if " for model_info." in record.getMessage()]
+
+
+@pytest.mark.parametrize(
+    ("descriptions", "expected"),
+    [
+        ((12345, "Fast default for code review"), "Fast default for code review"),
+        ((None, 2024, "Fast default for code review"), "Fast default for code review"),
+        ((12345,), None),
+        (({"text": "nested"}, ["listed"]), None),
+    ],
+    ids=["number-then-string", "null-then-number-then-string", "number-only", "mapping-and-list-only"],
+)
+def test_model_group_info_description_is_the_first_string_one(
+    descriptions: tuple[object, ...], expected: str | None
+) -> None:
+    model_group: Final = _named_group("reviewer")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, f"hosted_vllm/{model_group}-{index}", {"description": description}, index)
+            for index, description in enumerate(descriptions)
+        ]
+    )
+
+    assert _built_group(router, model_group).description == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "field", "unreadable"),
+    [
+        ("gpt-4o", "max_input_tokens", "lots"),
+        ("gpt-4.1", "supports_vision", "maybe"),
+        ("gpt-4o-2024-08-06", "max_output_tokens", "abc"),
+    ],
+    ids=["max_input_tokens", "supports_vision", "max_output_tokens"],
+)
+def test_model_group_info_reads_a_value_it_cannot_read_as_the_catalog_has_it(
+    model: str, field: str, unreadable: object
+) -> None:
+    model_group: Final = _named_group("catalog-coder")
+    router: Final = Router(model_list=[_group_deployment(model_group, f"openai/{model}", {field: unreadable})])
+    catalog_value: Final = GetModelCostMap.loaded_model_cost_map()[model][field]
+
+    info: Final = _built_group(router, model_group)
+
+    assert catalog_value is not None
+    assert getattr(info, field) == catalog_value
+
+
+@pytest.mark.parametrize("provider", ["openai", "hosted_vllm"], ids=["catalog-model", "no-catalog-row"])
+def test_model_group_info_reads_unreadable_supported_openai_params_as_the_provider_lists_them(provider: str) -> None:
+    model_group: Final = _named_group("params-coder")
+    bare_model: Final = "gpt-4.1-mini" if provider == "openai" else model_group
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, f"{provider}/{bare_model}", {"supported_openai_params": "temperature"})
+        ]
+    )
+    provider_params: Final = litellm.get_supported_openai_params(model=bare_model, custom_llm_provider=provider)
+
+    info: Final = _built_group(router, model_group)
+
+    assert provider_params
+    assert info.supported_openai_params == provider_params
+
+
+@pytest.mark.parametrize(
+    ("field", "unreadable", "unset"),
+    [
+        ("max_input_tokens", "lots", None),
+        ("supports_vision", "maybe", False),
+        ("supports_function_calling", "maybe", False),
+        ("input_cost_per_pixel", "abc", None),
+        ("tpm", "many", None),
+        ("rpm", "many", None),
+        ("itpm", "many", None),
+        ("otpm", "many", None),
+    ],
+    ids=[
+        "max_input_tokens",
+        "supports_vision",
+        "supports_function_calling",
+        "input_cost_per_pixel",
+        "tpm",
+        "rpm",
+        "itpm",
+        "otpm",
+    ],
+)
+def test_model_group_info_leaves_a_value_it_cannot_read_unset_without_a_catalog_row(
+    field: str, unreadable: object, unset: object
+) -> None:
+    model_group: Final = _named_group("local-coder")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, f"hosted_vllm/{model_group}", {field: unreadable, "max_output_tokens": 4096})
+        ]
+    )
+
+    info: Final = _built_group(router, model_group)
+
+    assert (getattr(info, field), info.max_output_tokens) == (unset, 4096)
+
+
+def test_model_group_info_totals_a_tpm_given_as_a_numeric_string_with_the_others() -> None:
+    model_group: Final = _named_group("local-coder")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, f"hosted_vllm/{model_group}-{index}", {"tpm": tpm}, index)
+            for index, tpm in enumerate(("7", 5))
+        ]
+    )
+
+    assert _built_group(router, model_group).tpm == 12
+
+
+def test_model_group_info_does_not_keep_a_fractional_tpm() -> None:
+    model_group: Final = _named_group("local-coder")
+    router: Final = Router(model_list=[_group_deployment(model_group, f"hosted_vllm/{model_group}", {"tpm": 5.5})])
+
+    assert _built_group(router, model_group).tpm is None
+
+
+@pytest.mark.parametrize(
+    ("field", "readable", "unreadable"),
+    [("max_output_tokens", 4096, "abc"), ("max_input_tokens", 8192, "lots"), ("tpm", 5, "many")],
+    ids=["max_output_tokens", "max_input_tokens", "tpm"],
+)
+def test_model_group_info_ignores_and_logs_a_value_it_cannot_read_on_a_later_deployment(
+    caplog: pytest.LogCaptureFixture, field: str, readable: object, unreadable: object
+) -> None:
+    model_group: Final = _named_group("local-coder")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, f"hosted_vllm/{model_group}-{index}", {field: value}, index)
+            for index, value in enumerate((readable, unreadable))
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        info: Final = _built_group(router, model_group)
+
+    assert getattr(info, field) == readable
+    assert _model_info_warnings(caplog) == [
+        f"A deployment of {model_group} reads a string for model_info.{field}"
+        f" from its model_info or its cost map row, which the model group cannot read, "
+        "so it leaves it unset"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model_info", "overrides"),
+    [
+        ({"model_group": "renamed", "providers": ["made-up"]}, True),
+        ({"model_group": 123, "providers": "made-up"}, False),
+    ],
+    ids=["renamed", "numbered"],
+)
+def test_model_group_info_takes_a_readable_model_group_and_providers_from_model_info(
+    model_info: Mapping[str, object], overrides: bool
+) -> None:
+    model_group: Final = _named_group("real-name")
+    router: Final = Router(model_list=[_group_deployment(model_group, f"hosted_vllm/{model_group}", model_info)])
+
+    info: Final = _built_group(router, model_group)
+
+    assert (info.model_group, info.providers) == (
+        ("renamed", ["made-up"]) if overrides else (model_group, ["hosted_vllm"])
+    )
+
+
+def test_a_clean_deployment_sharing_a_base_model_with_an_unreadable_value_reads_the_catalog_value() -> None:
+    unreadable: Final = _named_group("vision-unreadable")
+    clean: Final = _named_group("vision-clean")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(unreadable, "openai/gpt-4o-mini", {"supports_vision": "maybe"}),
+            _group_deployment(clean, "openai/gpt-4o-mini", {}),
+        ]
+    )
+    catalog_value: Final = GetModelCostMap.loaded_model_cost_map()["gpt-4o-mini"]["supports_vision"]
+
+    reads: Final = tuple(
+        _built_group(router, model_group).supports_vision for model_group in (clean, unreadable, clean, unreadable)
+    )
+
+    assert reads == (catalog_value,) * 4
+
+
+@pytest.mark.parametrize("later_deployment", [False, True], ids=["first-deployment", "later-deployment"])
+@pytest.mark.parametrize(
+    ("field", "lax", "read"),
+    [("max_output_tokens", "8192", 8192), ("max_input_tokens", "16384", 16384)],
+    ids=["max_output_tokens", "max_input_tokens"],
+)
+def test_model_group_info_reads_a_number_its_validation_accepts_the_same_on_every_deployment(
+    field: str, lax: object, read: object, later_deployment: bool
+) -> None:
+    model_group: Final = _named_group("local-coder")
+    model_infos: Final = ({}, {field: lax}) if later_deployment else ({field: lax},)
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, f"hosted_vllm/{model_group}-{index}", model_info, index)
+            for index, model_info in enumerate(model_infos)
+        ]
+    )
+
+    assert getattr(_built_group(router, model_group), field) == read
+
+
+def _vision_catalog_models() -> tuple[str, ...]:
+    rows: Final = GetModelCostMap.loaded_model_cost_map()
+    return tuple(
+        name
+        for name, row in rows.items()
+        if row.get("litellm_provider") == "openai"
+        and row.get("mode") == "chat"
+        and row.get("supports_vision") is True
+        and "deprecation_date" not in row
+    )
+
+
+_VISION_CATALOG_MODEL, _OTHER_VISION_CATALOG_MODEL = _vision_catalog_models()[:2]
+
+
+@pytest.mark.parametrize(
+    ("catalog_model", "model_infos", "read", "outcome"),
+    [
+        (None, ({"supports_vision": "yes"},), True, None),
+        (None, ({"supports_vision": "true"},), True, None),
+        (None, ({"supports_vision": 1},), True, None),
+        (_VISION_CATALOG_MODEL, ({"supports_vision": "false"},), False, None),
+        (_VISION_CATALOG_MODEL, ({"supports_vision": 0},), False, None),
+        (None, ({}, {"supports_vision": "yes"}), False, None),
+        (_VISION_CATALOG_MODEL, ({"supports_vision": "maybe"},), True, "uses the catalog's value"),
+        (None, ({"supports_vision": "maybe"},), False, "leaves it unset"),
+    ],
+    ids=[
+        "yes-on-the-first-deployment",
+        "true-text-on-the-first-deployment",
+        "one-on-the-first-deployment",
+        "false-text-on-a-vision-model",
+        "zero-on-a-vision-model",
+        "yes-on-a-later-deployment",
+        "unreadable-on-a-vision-model",
+        "unreadable-without-a-catalog-row",
+    ],
+)
+def test_model_group_info_reads_a_boolean_field_as_model_group_info_validates_it(
+    caplog: pytest.LogCaptureFixture,
+    catalog_model: str | None,
+    model_infos: tuple[Mapping[str, object], ...],
+    read: bool,
+    outcome: str | None,
+) -> None:
+    model_group: Final = _named_group("vision-coder")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(
+                model_group,
+                f"openai/{catalog_model}" if catalog_model else f"hosted_vllm/{model_group}-{index}",
+                model_info,
+                index,
+            )
+            for index, model_info in enumerate(model_infos)
+        ]
+    )
+    if catalog_model:
+        assert GetModelCostMap.loaded_model_cost_map()[catalog_model]["supports_vision"] is True
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        info: Final = _built_group(router, model_group)
+        _built_group(router, model_group)
+
+    assert info.supports_vision is read
+    assert _model_info_warnings(caplog) == (
+        []
+        if outcome is None
+        else [
+            f"A deployment of {model_group} reads a string for model_info.supports_vision"
+            f" from its model_info or its cost map row, "
+            f"which the model group cannot read, so it {outcome}"
+        ]
+    )
+
+
+def test_model_group_info_warns_once_per_unreadable_field_naming_what_it_reads_instead(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    catalog_group: Final = _named_group("warned-catalog")
+    local_group: Final = _named_group("warned-local")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(
+                catalog_group,
+                f"openai/{_OTHER_VISION_CATALOG_MODEL}",
+                {"supports_vision": "maybe", "description": {"text": "nested"}},
+            ),
+            _group_deployment(local_group, f"hosted_vllm/{local_group}", {"tpm": 5.5}),
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        for model_group in (catalog_group, local_group, catalog_group, local_group):
+            _built_group(router, model_group)
+
+    assert sorted(_model_info_warnings(caplog)) == sorted(
+        [
+            f"A deployment of {catalog_group} reads a string for model_info.supports_vision"
+            f" from its model_info or its cost map row, "
+            "which the model group cannot read, so it uses the catalog's value",
+            f"A deployment of {catalog_group} reads an object for model_info.description"
+            f" from its model_info or its cost map row, "
+            "which the model group cannot read, so it leaves it unset",
+            f"A deployment of {local_group} reads a decimal for model_info.tpm"
+            f" from its model_info or its cost map row, "
+            "which the model group cannot read, so it leaves it unset",
+        ]
+    )
 
 
 @pytest.mark.parametrize("chat_deployment_first", [True, False])
