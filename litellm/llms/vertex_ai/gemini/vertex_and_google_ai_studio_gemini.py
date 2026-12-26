@@ -94,6 +94,8 @@ from litellm.types.llms.vertex_ai import (
     GeminiImageURLListItem,
     GeminiThinkingConfig,
     GenerateContentResponseBody,
+    GroundingSegment,
+    GroundingSupport,
     HttpxContentType,
     HttpxPartType,
     LogprobsResult,
@@ -414,6 +416,31 @@ def _candidate_finish_fields(candidate: Candidates) -> Mapping[str, str] | None:
 
 def _char_offset(utf8_text: bytes, byte_offset: int) -> int:
     return len(utf8_text[:byte_offset].decode(errors="ignore")) + max(0, byte_offset - len(utf8_text))
+
+
+def _occurrences(utf8_text: bytes, needle: bytes) -> Iterator[int]:
+    return (match.start() for match in re.finditer(b"(?=" + re.escape(needle) + b")", utf8_text))
+
+
+def _segment_origin(utf8_text: bytes, segments: Sequence[GroundingSegment]) -> int:
+    """
+    The byte of the answer that ``segments`` are counted from. Some Gemini models count
+    from the last text part when thinking splits the answer, and the response does not
+    say so, only each segment's own text shows it.
+    """
+    placed: Final = tuple(
+        (segment.get("startIndex", 0), text.encode()) for segment in segments if (text := segment.get("text"))
+    )
+    if not placed:
+        return 0
+    anchor_start, anchor_text = max(placed, key=lambda segment: len(segment[1]))
+    later_origins: Final = tuple(
+        found - anchor_start for found in _occurrences(utf8_text, anchor_text) if found > anchor_start
+    )
+    return max(
+        (0, *reversed(later_origins)),
+        key=lambda origin: sum(utf8_text.startswith(text, origin + start) for start, text in placed),
+    )
 
 
 def _candidate_parts(candidate: Candidates) -> Sequence[HttpxPartType]:
@@ -3598,7 +3625,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
 
         for metadata in grounding_metadata:
             # Extract groundingSupports - these map text segments to sources
-            grounding_supports = metadata.get("groundingSupports", [])
+            grounding_supports = cast(  # cast-ok: Candidates types these supports, the caller only widens them
+                Sequence[GroundingSupport], metadata.get("groundingSupports", [])
+            )
             grounding_chunks = metadata.get("groundingChunks", [])
 
             # Build a map of chunk indices to web URIs
@@ -3610,6 +3639,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         "url": web_data.get("uri", ""),
                         "title": web_data.get("title", ""),
                     }
+
+            origin = (
+                0
+                if utf8_text is None
+                else _segment_origin(utf8_text, tuple(support.get("segment", {}) for support in grounding_supports))
+            )
 
             # Process each grounding support to create annotations
             for support in grounding_supports:
@@ -3627,8 +3662,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         uri_info = chunk_to_uri_map[chunk_index]
 
                         url_citation: ChatCompletionAnnotationURLCitation = {
-                            "start_index": start_index if utf8_text is None else _char_offset(utf8_text, start_index),
-                            "end_index": end_index if utf8_text is None else _char_offset(utf8_text, end_index),
+                            "start_index": start_index
+                            if utf8_text is None
+                            else _char_offset(utf8_text, origin + start_index),
+                            "end_index": end_index
+                            if utf8_text is None
+                            else _char_offset(utf8_text, origin + end_index),
                             "url": uri_info["url"],
                             "title": uri_info["title"],
                         }
