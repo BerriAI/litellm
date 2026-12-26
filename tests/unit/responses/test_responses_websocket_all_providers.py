@@ -10,7 +10,7 @@ Tests that:
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
@@ -702,6 +702,76 @@ class TestManagedWebSocketHandlerIntegration:
 
         second_turn_input: Final = json.loads(provider.calls[1].request.read())["input"]
         assert second_turn_input[1:] == [call, answer]
+
+    @pytest.mark.asyncio
+    async def test_every_turn_sends_the_provider_the_deployments_own_copy_of_a_managed_file(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ) -> None:
+        import base64
+
+        import litellm
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        managed_file_id: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned;target_model_names,a,b"
+                b";llm_output_file_id,file-on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
+        uploaded_for_a_only: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned-too;target_model_names,a"
+                b";llm_output_file_id,other-file-on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[_provider_turn_answering(()), _provider_turn_answering(())]
+        )
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            mapping: Final = {
+                managed_file_id: {"deployment-a": "file-on-a", "deployment-b": "file-on-b"},
+                uploaded_for_a_only: {"deployment-a": "other-file-on-a"},
+            }
+            return GuardedResponsesWsFrame(frame=frame, model_file_id_mapping=mapping if managed_file_id in frame else {})
+
+        file_turn: Final = {
+            "type": "response.create",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_file", "file_id": managed_file_id},
+                        {"type": "input_file", "file_id": uploaded_for_a_only},
+                    ],
+                }
+            ],
+        }
+        await _relay_turns_to(
+            monkeypatch,
+            "openai/gpt-5-mini",
+            _rate_limit_check(_memory_usage()),
+            (
+                json.dumps(file_turn),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "and again"}),
+            ),
+            None,
+            {},
+            api_key="sk-fake",
+            frame_guard=guard,
+            model_info={"id": "deployment-b"},
+        )
+
+        sent_file_ids: Final = [tuple(_input_file_ids(call.request)) for call in provider.calls]
+        assert sent_file_ids == [("file-on-b", "other-file-on-a"), ("file-on-b", "other-file-on-a")]
 
     @pytest.mark.asyncio
     async def test_next_turn_leaves_out_items_no_later_turn_answers(
@@ -2977,6 +3047,12 @@ def _connection_logged_through(rate_limits: CustomLogger, opened_with: Mapping[s
 
 def _provider_turn_stream(_request: httpx.Request) -> httpx.Response:
     return _provider_turn_answering(())
+
+
+def _input_file_ids(request: httpx.Request) -> Iterator[str]:
+    for item in json.loads(request.read())["input"]:
+        content = item.get("content")
+        yield from (part["file_id"] for part in content if "file_id" in part) if isinstance(content, list) else ()
 
 
 def _provider_turn_answering(

@@ -55,6 +55,8 @@ struct Walked {
     /// The targets the chains above the attempt's level had left, which a take-over runs after its
     /// own level's.
     pending: Vec<Pending>,
+    /// The request continues an answer the stream already sent part of.
+    resumes_output: bool,
 }
 
 /// A [`StreamOrigin`] as the Python host hands it back. It carries the deployments
@@ -80,6 +82,7 @@ struct Document {
     failover_excluded: Vec<String>,
     attempted_targets: Vec<FallbackTarget>,
     pending: Vec<Pending>,
+    resumes_output: bool,
 }
 
 impl From<Document> for StreamOrigin {
@@ -103,6 +106,7 @@ impl From<Document> for StreamOrigin {
             walked: Box::new(Walked {
                 attempted_targets: document.attempted_targets,
                 pending: document.pending,
+                resumes_output: document.resumes_output,
             }),
         }
     }
@@ -179,6 +183,7 @@ impl StreamOrigin {
             walked: Box::new(Walked {
                 attempted_targets: attempt.attempted_targets.clone(),
                 pending: attempt.pending.clone(),
+                resumes_output: false,
             }),
         }
     }
@@ -193,6 +198,7 @@ impl StreamOrigin {
         LevelFailures {
             first: self.deployment_id.clone(),
             ids: self.deployment_id.iter().cloned().collect(),
+            resumes_output: self.walked.resumes_output,
         }
     }
 

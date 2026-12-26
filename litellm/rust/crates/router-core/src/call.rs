@@ -210,6 +210,9 @@ struct LevelFailures {
     /// The one its first attempt failed on, or the one whose stream failed.
     first: Option<String>,
     ids: Vec<String>,
+    /// The level's stream failed after sending part of its answer, which only a deployment
+    /// can finish.
+    resumes_output: bool,
 }
 
 impl LevelFailures {
@@ -1242,7 +1245,12 @@ impl<H: RouterHost> Call<'_, H> {
             .iter()
             .filter(|d| !excluded.contains(&d.id))
             .filter_map(|d| d.order())
-            .collect();
+            .collect::<Vec<_>>();
+        // A stream cut after part of its answer has nothing else to finish it, so the walk
+        // takes every tier again, the stream's own deployment included.
+        if level.failures.resumes_output && untried.is_empty() {
+            return None;
+        }
         Some(PassedTiers {
             started,
             untried,

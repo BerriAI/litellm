@@ -30,7 +30,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter, ValidationError
-from starlette.datastructures import FormData, Headers, QueryParams
+from starlette.datastructures import URL, FormData, Headers, QueryParams
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import Message
 
@@ -41,6 +41,7 @@ from litellm.constants import (
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    REDACTED_HEADER_VALUE,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -1298,6 +1299,48 @@ async def test_sync_keeps_serving_a_broken_route_beside_a_working_route_on_the_s
         _registered_pass_through_routes.update(saved_registry)
 
 
+@pytest.mark.asyncio
+async def test_sync_stops_serving_a_deleted_route_that_shared_its_path_with_a_broken_route_keeping_its_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Match
+
+    from litellm.proxy import proxy_server
+
+    reads: Final[dict[str, object]] = {
+        "id": "reads-id",
+        "path": "/sync-deleted-sibling",
+        "target": "http://example.com",
+        "methods": ["GET"],
+    }
+    writes: Final[dict[str, object]] = {**reads, "id": "writes-id", "methods": ["POST"]}
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        app: Final = FastAPI()
+        monkeypatch.setattr(proxy_server, "app", app)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints([dict(reads), dict(writes)])
+
+        await initialize_pass_through_endpoints([{**reads, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}])
+
+        served_methods: Final = [
+            method
+            for method in ("GET", "POST")
+            if any(
+                route.matches({"type": "http", "path": "/sync-deleted-sibling", "method": method})[0] is Match.FULL
+                for route in app.router.routes
+            )
+        ]
+        assert (served_methods, len(_registered_pass_through_routes)) == (["GET"], 1)
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
 @pytest.mark.parametrize("kept_methods", [["GET", "POST"], ["get", "post"]])
 @pytest.mark.asyncio
 async def test_sync_serves_a_working_replacement_ahead_of_the_kept_version_of_a_broken_route_on_its_methods(
@@ -1479,7 +1522,11 @@ async def test_sync_keeps_a_child_route_ahead_of_a_working_parent_route_added_be
         "include_subpath": True,
         "methods": ["GET"],
     }
-    narrow: Final[dict[str, object]] = {"path": "/sync-scope/narrow", "target": "http://narrow.test", "methods": ["POST"]}
+    narrow: Final[dict[str, object]] = {
+        "path": "/sync-scope/narrow",
+        "target": "http://narrow.test",
+        "methods": ["POST"],
+    }
     saved_registry: Final = dict(_registered_pass_through_routes)
     try:
         _registered_pass_through_routes.clear()
@@ -2493,7 +2540,7 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
             )
 
     hooked_body: Final = mock_proxy_logging.pre_call_hook.call_args.kwargs["data"]
-    assert hooked_body["metadata"] == {"trace_id": "keep-me", "user_api_key_team_id": None}
+    assert hooked_body["metadata"] == {"trace_id": "keep-me", "user_api_key_team_id": None, "headers": {}}
     assert ("input_cost_per_token" in hooked_body) is allow_client_pricing_override
 
 
@@ -7082,6 +7129,201 @@ async def test_pass_through_request_propagates_active_trace_context(span_source:
     assert propagated.get_span_context().span_id == span.get_span_context().span_id
 
 
+def _client_json_request(path: str, query: bytes, headers: Sequence[tuple[bytes, bytes]], body: object) -> Request:
+    payload: Final = json.dumps(body).encode()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "server": ("proxy.test", 80),
+            "path": path,
+            "query_string": query,
+            "headers": [(b"content-type", b"application/json"), *headers],
+        },
+        receive,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PassThroughHookView:
+    pre_call_context: object
+    pre_call_metadata: Mapping[str, object]
+    post_call_context: object
+    post_call_metadata: Mapping[str, object]
+    logged_metadata: Mapping[str, object]
+    upstream_body: Mapping[str, object]
+
+
+class _HeaderRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="header-guardrail",
+            event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+            default_on=True,
+        )
+        self.pre_call_data: list[dict[str, object]] = []
+        self.post_call_data: list[dict[str, object]] = []
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        context: Final = data.get("proxy_server_request")
+        if isinstance(context, dict):
+            context["headers"]["hl-roundtrip-id"] = "stamped-by-pre-call"
+        self.pre_call_data.append(copy.copy(data))
+        return data
+
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        self.post_call_data.append(copy.copy(data))
+        return response
+
+
+async def _send_through_pass_through(
+    request: Request, strip_litellm_params: bool, auth: UserAPIKeyAuth, monkeypatch: pytest.MonkeyPatch
+) -> _PassThroughHookView:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    guardrail: Final = _HeaderRecordingGuardrail()
+    upstream_bodies: Final[list[bytes]] = []
+
+    def logged_metadata() -> Mapping[str, object]:
+        logging_obj: Final = guardrail.pre_call_data[0]["litellm_logging_obj"]
+        assert isinstance(logging_obj, LiteLLMLoggingObj)
+        return dict(logging_obj.model_call_details["litellm_params"]["metadata"])
+
+    def upstream(upstream_request: httpx.Request) -> httpx.Response:
+        upstream_bodies.append(upstream_request.read())
+        return httpx.Response(200, json={"ok": True}, request=upstream_request)
+
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(
+                    "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "litellm.proxy.pass_through_endpoints.pass_through_endpoints.pass_through_endpoint_logging.pass_through_async_success_handler",
+                    new=AsyncMock(return_value=None),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    GLOBAL_LOGGING_WORKER,
+                    "ensure_initialized_and_enqueue",
+                    new=MagicMock(side_effect=lambda async_coroutine: async_coroutine.close()),
+                )
+            )
+            response: Final = await pass_through_request(
+                request=request,
+                target="http://upstream.test/v1/messages",
+                custom_headers={},
+                user_api_key_dict=auth,
+                guardrails_config=["header-guardrail"],
+                strip_litellm_params=strip_litellm_params,
+            )
+    finally:
+        cleanup()
+        await fake_client.aclose()
+
+    assert response.status_code == 200
+    return _PassThroughHookView(
+        pre_call_context=guardrail.pre_call_data[0].get("proxy_server_request"),
+        pre_call_metadata=dict(guardrail.pre_call_data[0].get("metadata") or {}),
+        post_call_context=guardrail.post_call_data[0].get("proxy_server_request"),
+        post_call_metadata=dict(guardrail.post_call_data[0].get("metadata") or {}),
+        logged_metadata=logged_metadata(),
+        upstream_body=json.loads(upstream_bodies[0]),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strip_litellm_params", [True, False])
+@pytest.mark.parametrize("client_sent_context", [False, True])
+async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes_upstream(
+    strip_litellm_params: bool, client_sent_context: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "master_key", f"sk-{uuid.uuid4().hex}")
+    virtual_key: Final = f"sk-{uuid.uuid4().hex}"
+    forged: Final = {"url": "http://forged.test", "headers": {"x-moderate-images": "from-body"}}
+    client_metadata: Final = {"headers": {"x-moderate-images": "from-body"}, "tag": "keep"}
+    body: Final = {
+        "model": "claude-haiku-5-5",
+        **({"proxy_server_request": forged, "metadata": client_metadata} if client_sent_context else {}),
+    }
+    request: Final = _client_json_request(
+        "/anthropic/v1/messages",
+        b"beta=true",
+        [
+            (b"x-moderate-images", b"yes"),
+            (b"x-api-key", virtual_key.encode()),
+            (b"litellm_user_api_key", virtual_key.encode()),
+            (b"x-tenant-key", virtual_key.encode()),
+            (b"x-pass-x-service-key", b"upstream-only-secret"),
+        ],
+        body,
+    )
+
+    view: Final = await _send_through_pass_through(
+        request, strip_litellm_params, UserAPIKeyAuth(api_key=virtual_key), monkeypatch
+    )
+    hook_context: Final = view.pre_call_context
+
+    assert isinstance(hook_context, dict)
+    assert hook_context["url"] == "http://proxy.test/anthropic/v1/messages?beta=***REDACTED***"
+    assert hook_context["method"] == "POST"
+    assert hook_context["headers"]["x-moderate-images"] == "yes"
+    assert virtual_key not in json.dumps(hook_context)
+    assert "upstream-only-secret" not in json.dumps(hook_context)
+    assert view.post_call_context == hook_context
+    assert view.post_call_context["headers"]["hl-roundtrip-id"] == "stamped-by-pre-call"
+    assert view.pre_call_metadata["headers"] == hook_context["headers"]
+    assert view.post_call_metadata["headers"] == hook_context["headers"]
+    assert view.pre_call_metadata.get("tag") == ("keep" if client_sent_context else None)
+    assert "headers" not in view.logged_metadata
+    assert view.logged_metadata.get("tag") == ("keep" if client_sent_context else None)
+    client_value_forwarded: Final = client_sent_context and not strip_litellm_params
+    assert view.upstream_body.get("proxy_server_request") == (forged if client_value_forwarded else None)
+    assert view.upstream_body.get("metadata") == (client_metadata if client_value_forwarded else None)
+
+
+@pytest.mark.asyncio
+async def test_pass_through_pre_call_hook_url_hides_every_query_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    virtual_key: Final = f"sk-{uuid.uuid4().hex}"
+    request: Final = _client_json_request(
+        "/gemini/v1beta/models/gemini-3.8-flash:generateContent",
+        f"alt=sse&key={virtual_key}&api_key={virtual_key}-upstream".encode(),
+        [],
+        {"contents": []},
+    )
+
+    hook_context: Final = (
+        await _send_through_pass_through(
+            request, strip_litellm_params=True, auth=UserAPIKeyAuth(), monkeypatch=monkeypatch
+        )
+    ).pre_call_context
+
+    assert isinstance(hook_context, dict)
+    hook_url: Final = httpx.URL(hook_context["url"])
+    assert virtual_key not in hook_context["url"]
+    assert hook_url.path == "/gemini/v1beta/models/gemini-3.8-flash:generateContent"
+    assert dict(hook_url.params) == {
+        "alt": REDACTED_HEADER_VALUE,
+        "key": REDACTED_HEADER_VALUE,
+        "api_key": REDACTED_HEADER_VALUE,
+    }
+
+
 async def _relay_with_trace_headers(
     inbound_headers: dict[str, str] | Headers, forward_headers: bool, *, preserve_trace_context: bool = False
 ):
@@ -8945,6 +9187,46 @@ def _patched_websocket_passthrough_environment(upstream_ws):
 
 async def _pending_receive():
     await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_websocket_pass_through_pre_call_hook_sees_the_real_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "master_key", f"sk-{uuid.uuid4().hex}")
+    virtual_key: Final = f"sk-{uuid.uuid4().hex}"
+    websocket: Final = _client_websocket(AsyncMock(return_value={"type": "websocket.disconnect"}))
+    websocket.url = URL("ws://proxy.test/openai/v1/realtime?model=gpt-realtime")
+    websocket.query_params = QueryParams("model=gpt-realtime")
+    websocket.headers = Headers(
+        {
+            "x-moderate-images": "yes",
+            "authorization": f"Bearer {virtual_key}",
+            "x-pass-openai-key": "upstream-only-secret",
+            "sec-websocket-protocol": f"realtime, openai-insecure-api-key.{virtual_key}",
+        }
+    )
+
+    with _patched_websocket_passthrough_environment(FakeUpstreamWebSocket()) as mock_proxy_logging:
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
+            custom_headers={"Authorization": f"Bearer {uuid.uuid4().hex}"},
+            user_api_key_dict=UserAPIKeyAuth(api_key=virtual_key),
+            forward_headers=False,
+            endpoint="/openai/v1/realtime",
+            accept_websocket=True,
+        )
+
+    hook_context: Final = mock_proxy_logging.pre_call_hook.call_args.kwargs["data"]["proxy_server_request"]
+    assert hook_context["url"] == "ws://proxy.test/openai/v1/realtime?model=***REDACTED***"
+    assert hook_context["method"] == "GET"
+    assert hook_context["headers"]["x-moderate-images"] == "yes"
+    assert hook_context["headers"]["sec-websocket-protocol"].startswith("realtime, ")
+    assert virtual_key not in json.dumps(hook_context)
+    assert "upstream-only-secret" not in json.dumps(hook_context)
+    session_end_data: Final = mock_proxy_logging.post_call_success_hook.call_args.kwargs["data"]
+    assert session_end_data["proxy_server_request"] == hook_context
 
 
 @pytest.mark.asyncio
@@ -13645,7 +13927,9 @@ _BUSY_PROXY_REJECTION: Final = ProxyException(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"])
+@pytest.mark.parametrize(
+    "rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"]
+)
 async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
     rejection: Exception,
     monkeypatch: pytest.MonkeyPatch,
@@ -13822,6 +14106,8 @@ async def test_chat_completion_pass_through_endpoint_without_a_model_answers_mod
     logged_exception: Final = proxy_logging.post_call_failure_hook.call_args.kwargs["original_exception"]
     assert isinstance(logged_exception, ProxyModelNotFoundError)
     assert raised.value.code == "400"
+
+
 @pytest.mark.parametrize(
     "content_type, general_settings, expected_body_read, expected_seen",
     [
@@ -13843,7 +14129,9 @@ async def test_chat_completion_pass_through_endpoint_reads_the_body_sign_in_read
     expected_seen: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    add_litellm_data: Final = AsyncMock(side_effect=HTTPException(status_code=400, detail="stop after the body is read"))
+    add_litellm_data: Final = AsyncMock(
+        side_effect=HTTPException(status_code=400, detail="stop after the body is read")
+    )
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
     proxy_logging.post_call_failure_hook = AsyncMock()
@@ -15968,7 +16256,11 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_is_not_
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert (raised.value.code, raised.value.type, raised.value.param) == (
+        "400",
+        "invalid_request_error",
+        "request_body",
+    )
     assert raised.value.message == "Invalid JSON payload: expected an object"
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -15990,7 +16282,11 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_does_no
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert (raised.value.code, raised.value.type, raised.value.param) == (
+        "400",
+        "invalid_request_error",
+        "request_body",
+    )
     assert raised.value.message.startswith("Invalid JSON payload: ")
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -16361,4 +16657,3 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
     )
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
-
