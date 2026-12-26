@@ -41,6 +41,8 @@ from pydantic import ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.agent_sessions.permissions import applies_user_budget
+from litellm.proxy.agent_sessions.settings import proxy_general_settings
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _is_model_cost_zero,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_model_cost_zero,  # pyright: ignore[reportPrivateUsage]  # the zero-cost predicate the auth-time budget checks use; no public equivalent
@@ -143,15 +145,7 @@ def _user_api_key_auth_from_request(request_kwargs: Mapping[str, object]) -> Use
 
 
 def _enforced_by_general_settings() -> bool:
-    from litellm.proxy.proxy_server import general_settings
-
-    return _FallbackBudgetSettings.model_validate(general_settings).enforce_fallback_budget
-
-
-def _applies_user_budget_to_team_keys() -> bool:
-    from litellm.proxy.proxy_server import general_settings
-
-    return general_settings.get("apply_user_budget_to_team_keys") is True
+    return _FallbackBudgetSettings.model_validate(proxy_general_settings()).enforce_fallback_budget
 
 
 async def _counter_spend(counter_key: str, fallback_spend: float, max_budget: float) -> float:
@@ -205,7 +199,7 @@ async def is_token_within_budget_for_model(
     if (
         user_budget is not None
         and valid_token.user_id is not None
-        and (valid_token.team_id is None or _applies_user_budget_to_team_keys())
+        and (valid_token.team_id is None or applies_user_budget(valid_token, proxy_general_settings()))
     ):
         user_spend: Final = await _counter_spend(
             counter_key=user_counter(valid_token.user_id),

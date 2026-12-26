@@ -1074,6 +1074,10 @@ from litellm.integrations.lens.config import LensController
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream
+from litellm.proxy.agent_sessions.endpoints import router as agent_sessions_router
+from litellm.proxy.agent_sessions.gate import AdmittedSession
+from litellm.proxy.agent_sessions.model_access import callable_session_models
+from litellm.proxy.agent_sessions.request_auth import admitted_session
 from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlMiddleware,
     admission_control_state,
@@ -14338,6 +14342,14 @@ class _KeyModelListing:
     entries: tuple[tuple[str, str], ...]
     labels: tuple[tuple[str, str], ...]
 
+    async def for_session(self, session: AdmittedSession) -> "_KeyModelListing":
+        kept: Final = await callable_session_models(session, tuple(response_id for response_id, _ in self.entries))
+        return _KeyModelListing(
+            rows=tuple(row for row in self.rows if row["id"] in kept),
+            entries=tuple(entry for entry in self.entries if entry[0] in kept),
+            labels=tuple(label for label in self.labels if label[0] in kept),
+        )
+
 
 def _listed_model_info(
     response_id: str, lookup_id: str, include_metadata: bool, fallback_type: str | None, team_id: str | None
@@ -14562,9 +14574,11 @@ async def model_list(
             detail=f"Invalid scope parameter. Only 'expand' is currently supported. Received: {scope}",
         )
 
+    session: Final = admitted_session(http_request, user_api_key_dict) if http_request is not None else None
+
     # Check if scope=expand is requested and user has admin privileges
     should_expand_scope = False
-    if scope == "expand":
+    if scope == "expand" and session is None:
         should_expand_scope = user_api_key_has_admin_view(  # rebind-ok: pre-existing rebinding on a rename-only line
             user_api_key_dict
         ) or await user_has_admin_privileges(
@@ -14670,7 +14684,7 @@ async def model_list(
             object="list",
         )
 
-    key_listing: Final = await _key_model_listing(
+    full_listing: Final = await _key_model_listing(
         user_api_key_dict,
         caller_aliases,
         hidden_names,
@@ -14682,6 +14696,7 @@ async def model_list(
         fallback_type=fallback_type,
         healthy_only=healthy_only,
     )
+    key_listing: Final = await full_listing.for_session(session) if session is not None else full_listing
     listing: Final = key_listing.rows
     entries: Final = key_listing.entries
     labels: Final = key_listing.labels
@@ -25283,6 +25298,7 @@ include_router(app, debugging_endpoints_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, rust_control_plane_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, ui_crud_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, moyai_router, RouteCategory.AUTH)
+include_router(app, agent_sessions_router, RouteCategory.AUTH)
 include_router(app, user_banner_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, reference_rates_endpoints_router, RouteCategory.MANAGEMENT)

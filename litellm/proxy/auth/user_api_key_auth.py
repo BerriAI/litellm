@@ -53,6 +53,9 @@ from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
 from litellm.proxy._types import *
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_from_headers
+from litellm.proxy.agent_sessions.model_access import check_session_models
+from litellm.proxy.agent_sessions.permissions import applies_user_budget, is_session
+from litellm.proxy.agent_sessions.request_auth import admit_session_request, admitted_session, session_denial
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
@@ -2649,7 +2652,7 @@ async def user_api_key_auth_builder(
 
     except Exception as e:
         return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
-            e=e,
+            e=session_denial(e, api_key),
             request=request,
             request_data=request_data,
             route=route,
@@ -3601,7 +3604,7 @@ async def _reserve_budget_after_common_checks(
             proxy_logging_obj=proxy_logging_obj,
             end_user_id=end_user_id,
             end_user_object=end_user_object,
-            apply_user_budget_to_team_keys=general_settings.get("apply_user_budget_to_team_keys") is True,
+            apply_user_budget_to_team_keys=applies_user_budget(user_api_key_auth_obj, general_settings),
             fail_closed_budget_enforcement=(
                 general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
@@ -3722,6 +3725,8 @@ async def _authorize_authenticated_request(
     resolution. Returns a dashboard billing projection or recovered auth object,
     otherwise ``None``.
     """
+    if is_session(user_api_key_auth_obj):
+        await _admit_session(user_api_key_auth_obj, request, request_data, route, api_key)
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
     key_metadata: Final = as_str_mapping(attribute_or_none(user_api_key_auth_obj, "metadata"))
@@ -3752,6 +3757,24 @@ async def _authorize_authenticated_request(
         billing_auth, request, request_data, route, api_key, force_virtual_key_checks=force_virtual_key_checks
     )
     return (recovered or billing_auth) if billing_auth is not user_api_key_auth_obj else recovered
+
+
+async def _admit_session(
+    session_auth: UserAPIKeyAuth, request: Request, request_data: Mapping[str, object], route: str, api_key: str
+) -> None:
+    try:
+        await admit_session_request(session_auth, request, request_data, route)
+    except Exception as e:
+        await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            e=e,
+            request=request,
+            request_data=request_data,
+            route=route,
+            parent_otel_span=session_auth.parent_otel_span,
+            api_key=api_key,
+            resolved_identity=session_auth,
+        )
+        raise
 
 
 async def _authorize_authenticated_request_checks(
@@ -3871,7 +3894,8 @@ async def _authorize_authenticated_request_checks(
             )
 
         store: Final = AgentIdentityStore.from_client(prisma_client) if prisma_client is not None else None
-        if user_api_key_auth_obj.agent_id is not None:
+        session: Final = admitted_session(request, user_api_key_auth_obj)
+        if user_api_key_auth_obj.agent_id is not None and session is None:
             await admit_managed_actor(user_api_key_auth_obj, store)
         if user_api_key_auth_obj.managed_agent_policy is not None and not managed_agent_route_allowed(
             route, request.method
@@ -3886,9 +3910,10 @@ async def _authorize_authenticated_request_checks(
                 request.path_params.get("model") or request.path_params.get("model_name"),
                 request.query_params.get("model"),
             )
-            if user_api_key_auth_obj.managed_agent_policy is not None
+            if user_api_key_auth_obj.managed_agent_policy is not None or session is not None
             else request_data
         )
+        await check_session_models(session, route, authorized_data)
         target_name: Final = invocation_target(route, authorized_data)
         if target_name is not None:
             await prepare_agent_invocation(
@@ -3920,7 +3945,7 @@ async def _authorize_authenticated_request_checks(
         )
     except Exception as e:
         return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
-            e=e,
+            e=session_denial(e, api_key),
             request=request,
             request_data=request_data,
             route=route,

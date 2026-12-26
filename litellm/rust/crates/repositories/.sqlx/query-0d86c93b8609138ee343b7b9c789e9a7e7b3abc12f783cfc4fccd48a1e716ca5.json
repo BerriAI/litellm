@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ended AS (\n    UPDATE \"LiteLLM_AgentSession\"\n    SET ended_at = COALESCE(ended_at, NOW() AT TIME ZONE 'UTC'),\n        end_reason = COALESCE(end_reason, $2)\n    WHERE id = $1\n    RETURNING key_hash\n)\nDELETE FROM \"LiteLLM_VerificationToken\" AS k\nUSING ended\nWHERE k.token = ended.key_hash\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0d86c93b8609138ee343b7b9c789e9a7e7b3abc12f783cfc4fccd48a1e716ca5"
+}

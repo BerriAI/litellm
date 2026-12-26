@@ -97,6 +97,8 @@ from litellm.proxy._types import (
     is_per_server_oauth_discovery_eligible,
 )
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+from litellm.proxy.agent_sessions.mcp_servers import session_mcp_servers
+from litellm.proxy.agent_sessions.permissions import is_session
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
@@ -4458,7 +4460,12 @@ class MCPServerManager:
             access=access,
             general_settings=general_settings,
         )
-        return list(self._filter_native_tools_for_caller(allowed, user_api_key_auth))
+        granted: Final = (
+            await session_mcp_servers(user_api_key_auth, allowed, self)
+            if user_api_key_auth is not None and is_session(user_api_key_auth)
+            else allowed
+        )
+        return list(self._filter_native_tools_for_caller(granted, user_api_key_auth))
 
     async def _get_allowed_mcp_servers_unfiltered(
         self,

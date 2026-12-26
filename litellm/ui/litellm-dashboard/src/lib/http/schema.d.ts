@@ -21815,6 +21815,88 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agent_sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Agent Session
+         * @description Start a session for one run. The key needs `start_agent_sessions` in its `permissions`, set by a proxy admin.
+         *
+         *     Models and MCP servers left out of the request are not given. The token is only ever shown in this reply.
+         */
+        post: operations["start_agent_session_v1_agent_sessions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agent_sessions/{session_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * End Agent Session
+         * @description End a session. It is safe to repeat, and a call already running finishes.
+         */
+        delete: operations["end_agent_session_v1_agent_sessions__session_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agent_sessions/{session_id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Agent Session Logs
+         * @description The session's calls, newest first, refused ones included.
+         */
+        get: operations["agent_session_logs_v1_agent_sessions__session_id__logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agent_sessions/{session_id}/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Renew Agent Session
+         * @description Give a live session a new end time. The token stays the same, and an ended session can't come back.
+         */
+        post: operations["renew_agent_session_v1_agent_sessions__session_id__renew_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents": {
         parameters: {
             query?: never;
@@ -34798,6 +34880,12 @@ export interface components {
              */
             disable_spend_logs: boolean;
             /**
+             * Enable Agent Sessions
+             * @description Let an agent key that a proxy admin marked start short-lived agent sessions at /v1/agent_sessions. When false, no session starts and every session token is refused.
+             * @default false
+             */
+            enable_agent_sessions: boolean;
+            /**
              * Enable Change Requests
              * @description Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.
              * @default false
@@ -37470,6 +37558,18 @@ export interface components {
             user: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** EndSessionResponse */
+        EndSessionResponse: {
+            /** End Reason */
+            end_reason: string;
+            /**
+             * Ended At
+             * Format: date-time
+             */
+            ended_at: string;
+            /** Id */
+            id: string;
         };
         /** EndpointProvider */
         EndpointProvider: {
@@ -46490,6 +46590,15 @@ export interface components {
             /** Workload Principal Id */
             workload_principal_id?: string | null;
         };
+        /** OnBehalfOf */
+        OnBehalfOf: {
+            /** Email */
+            email?: string | null;
+            /** Sso User Id */
+            sso_user_id?: string | null;
+            /** User Id */
+            user_id?: string | null;
+        };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
             /** @description Null when the model finds no such object in the image */
@@ -49731,6 +49840,29 @@ export interface components {
              */
             open: string;
         };
+        /** RenewSessionRequest */
+        RenewSessionRequest: {
+            /**
+             * Ttl
+             * @default 10m
+             */
+            ttl: string;
+        };
+        /** RenewSessionResponse */
+        RenewSessionResponse: {
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Id */
+            id: string;
+            /**
+             * Max Expires At
+             * Format: date-time
+             */
+            max_expires_at: string;
+        };
         /**
          * RequestComplexityRouterConfig
          * @description The part of a complexity-router config a request can carry.
@@ -52711,10 +52843,40 @@ export interface components {
              */
             storage_ready: boolean;
         };
+        /** SessionLogEntry */
+        SessionLogEntry: {
+            /** Mcp Tool */
+            mcp_tool?: string | null;
+            /** Model */
+            model?: string | null;
+            /**
+             * Outcome
+             * @description The HTTP status of the call, or `failed` when it has none
+             */
+            outcome: string;
+            /** Request */
+            request: string;
+            /** Service */
+            service?: string | null;
+            /** Spend */
+            spend: number;
+            /**
+             * Time
+             * Format: date-time
+             */
+            time: string;
+        };
         /** SessionLogoutResponse */
         SessionLogoutResponse: {
             /** Message */
             message: string;
+        };
+        /** SessionLogsResponse */
+        SessionLogsResponse: {
+            /** Id */
+            id: string;
+            /** Logs */
+            logs: components["schemas"]["SessionLogEntry"][];
         };
         /**
          * ShadowEvalGradePair
@@ -54330,6 +54492,53 @@ export interface components {
             medium_complex: number;
             /** Simple Medium */
             simple_medium: number;
+        };
+        /** StartSessionRequest */
+        StartSessionRequest: {
+            /** Max Budget */
+            max_budget?: number | null;
+            /**
+             * Mcp Servers
+             * @default []
+             */
+            mcp_servers: string[];
+            /**
+             * Metadata
+             * @default {}
+             */
+            metadata: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Models
+             * @default []
+             */
+            models: string[];
+            on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+            /** Team Id */
+            team_id: string;
+            /**
+             * Ttl
+             * @default 10m
+             */
+            ttl: string;
+        };
+        /** StartSessionResponse */
+        StartSessionResponse: {
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Id */
+            id: string;
+            /**
+             * Max Expires At
+             * Format: date-time
+             */
+            max_expires_at: string;
+            /** Token */
+            token: string;
         };
         /**
          * StartShadowEvalRequest
@@ -92236,6 +92445,136 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_agent_session_v1_agent_sessions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StartSessionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    end_agent_session_v1_agent_sessions__session_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EndSessionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_session_logs_v1_agent_sessions__session_id__logs_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionLogsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    renew_agent_session_v1_agent_sessions__session_id__renew_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RenewSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RenewSessionResponse"];
+                };
             };
             /** @description Validation Error */
             422: {

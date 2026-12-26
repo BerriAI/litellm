@@ -1,0 +1,61 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.agent_id IS NOT NULL AND a.enabled AND NOT a.identity_managed AS \"agent_usable!\",\n       COALESCE(p.models, '{}') AS \"agent_models!\",\n       t.team_id IS NOT NULL AND NOT t.blocked AS \"team_usable!\",\n       u.user_id IS NOT NULL\n           AND u.metadata ->> 'scim_active' IS DISTINCT FROM 'false'\n           AND u.user_role IS DISTINCT FROM 'proxy_admin'\n           AND u.user_role IS DISTINCT FROM 'proxy_admin_viewer' AS \"person_usable!\",\n       COALESCE(\n           jsonb_typeof(t.members_with_roles) = 'array'\n               AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $3::text)),\n           FALSE\n       ) AS \"person_in_team!\",\n       EXISTS (\n           SELECT 1\n           FROM \"LiteLLM_AgentSession\" AS s\n           WHERE s.id = $4\n             AND s.ended_at IS NULL\n             AND s.expires_at > NOW() AT TIME ZONE 'UTC'\n       ) AS \"session_live!\"\nFROM (SELECT 1) AS one\nLEFT JOIN \"LiteLLM_AgentsTable\" AS a ON a.agent_id = $1\nLEFT JOIN \"LiteLLM_ObjectPermissionTable\" AS p ON p.object_permission_id = a.object_permission_id\nLEFT JOIN \"LiteLLM_TeamTable\" AS t ON t.team_id = $2\nLEFT JOIN \"LiteLLM_UserTable\" AS u ON u.user_id = $3\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "agent_usable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "agent_models!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_usable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "person_usable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "person_in_team!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "session_live!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "ed4d86e3e56e8d4f8d828d70b2a7b87e30952bdb6b6d6933e91073deb2202de7"
+}

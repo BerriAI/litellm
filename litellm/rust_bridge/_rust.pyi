@@ -1,6 +1,6 @@
 from asyncio import Future
 from collections.abc import Callable, Container, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import (
     ClassVar,
     Final,
@@ -2519,6 +2519,35 @@ class RustAgentIdentityRepository:
     def record_authentication(self, agent_id: str, revision: str) -> Future[bool]: ...
 
 @final
+class RustAgentSessionRepository:
+    def __new__(cls, database: RustDatabase) -> RustAgentSessionRepository: ...
+    def insert(
+        self,
+        session_id: str,
+        key_hash: str,
+        *,
+        agent_id: str,
+        team_id: str,
+        user_id: str | None,
+        models: Sequence[str],
+        mcp_servers: Sequence[str],
+        metadata: str,
+        lifetime: timedelta,
+        max_lifetime: timedelta,
+    ) -> Future[str]: ...
+    def find(self, session_id: str) -> Future[str | None]: ...
+    def renew(self, session_id: str, lifetime: timedelta) -> Future[str | None]: ...
+    def end(self, session_id: str, reason: str) -> Future[None]: ...
+    def end_expired(self, agent_id: str, limit: int) -> Future[None]: ...
+    def find_standing(
+        self, agent_id: str, team_id: str, user_id: str | None, session_id: str | None
+    ) -> Future[str]: ...
+    def find_up_to_two_people(
+        self, kind: Literal["user_id", "sso_user_id", "email"], value: str
+    ) -> Future[list[str]]: ...
+    def find_logs(self, key_hash: str, limit: int) -> Future[list[str]]: ...
+
+@final
 class RustAccessGroupRepository:
     def __new__(cls, database: RustDatabase) -> RustAccessGroupRepository: ...
     def find_by_access_group_id(self, access_group_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
@@ -2874,6 +2903,7 @@ __all__ = [
     "RustAccessGroupRepository",
     "RustAdmission",
     "RustAgentIdentityRepository",
+    "RustAgentSessionRepository",
     "RustAuditLogRepository",
     "RustAuth",
     "RustAuthOutcome",

@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_AgentSession\" (\n    id,\n    key_hash,\n    agent_id,\n    team_id,\n    user_id,\n    requested_models,\n    requested_mcp_servers,\n    metadata,\n    created_at,\n    expires_at,\n    max_expires_at\n)\nVALUES (\n    $1, $2, $3, $4, $5, $6, $7, $8,\n    NOW() AT TIME ZONE 'UTC',\n    NOW() AT TIME ZONE 'UTC' + make_interval(secs => $9),\n    NOW() AT TIME ZONE 'UTC' + make_interval(secs => $10)\n)\nRETURNING expires_at, max_expires_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "expires_at",
+        "type_info": "Timestamp",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AgentSession\"",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "max_expires_at",
+        "type_info": "Timestamp",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AgentSession\"",
+            "name": "max_expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Float8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "c0b4ffc6b0c0367488bb96f086784ab34029618cf5e6cc6338080d4d3158ec63"
+}
