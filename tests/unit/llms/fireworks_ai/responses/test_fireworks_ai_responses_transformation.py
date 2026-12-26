@@ -552,9 +552,9 @@ _CAPITAL_ITEM: Final = {"role": "user", "content": "What is the capital of Franc
             "Answer in one word.",
             "resp_turn_1",
             ({"role": "developer", "content": "Reply in French."}, _CAPITAL_ITEM),
-            "Answer in one word.\n\nReply in French.",
-            (_CAPITAL_ITEM,),
-            id="continued-turn-developer-item-folds-into-caller-instructions",
+            "Answer in one word.",
+            (_fireworks_reminder_as_user_item("Reply in French."), _CAPITAL_ITEM),
+            id="continued-turn-developer-item-becomes-a-user-turn-beside-caller-instructions",
         ),
         pytest.param(
             None,

@@ -494,9 +494,9 @@ _DEVELOPER_ITEM: Final = {"role": "developer", "content": "Keep answers short."}
             "Answer in one word.",
             "resp_turn_1",
             ({"role": "developer", "content": "Reply in French."}, _NEXT_USER_ITEM),
-            "Answer in one word.\n\nReply in French.",
-            (_NEXT_USER_ITEM,),
-            id="continued-turn-developer-item-folds-into-caller-instructions",
+            "Answer in one word.",
+            (_REMINDER_AS_USER_ITEM, _NEXT_USER_ITEM),
+            id="continued-turn-developer-item-becomes-a-user-turn-beside-caller-instructions",
         ),
         pytest.param(
             None,

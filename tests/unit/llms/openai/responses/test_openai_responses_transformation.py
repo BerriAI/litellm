@@ -5412,7 +5412,7 @@ def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_lone_de
     assert ("instructions" in request, request["input"]) == (False, list(lone_developer_input))
 
 
-def test_a_system_first_openai_compatible_deployment_folds_a_continued_turns_instruction_item_into_caller_instructions() -> (
+def test_a_system_first_openai_compatible_deployment_sends_a_continued_turns_system_item_as_a_user_turn_beside_caller_instructions() -> (
     None
 ):
     request: Final = _responses_request_sent(
@@ -5424,8 +5424,18 @@ def test_a_system_first_openai_compatible_deployment_folds_a_continued_turns_ins
     )
 
     assert (request["instructions"], request["input"]) == (
-        "Answer in one word.\n\nReply in French.",
-        [_CONTINUED_TURN_INPUT[1]],
+        "Answer in one word.",
+        [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": CONVERTED_SYSTEM_NOTE},
+                    {"type": "input_text", "text": "Reply in French."},
+                ],
+            },
+            _CONTINUED_TURN_INPUT[1],
+        ],
     )
 
 

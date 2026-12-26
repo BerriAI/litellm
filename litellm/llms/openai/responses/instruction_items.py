@@ -170,16 +170,16 @@ def leads_with_developer_item(input: str | ResponseInputParam) -> bool:
 
 def system_first_placement(input: str | ResponseInputParam, params: Mapping[str, object]) -> SystemItemPlacement | None:
     """
-    The template takes one leading system message. The caller's `instructions` take it when set, so the leading
-    block folds into them. Without them a `previous_response_id` turn's stored history already opens with it, so
-    system and developer items become user turns in place, and a first turn's leading block becomes that one
-    system item, which the provider stores for later turns while it drops `instructions`. A lone leading item
-    stays as sent.
+    The template takes one leading system message. A `previous_response_id` turn's stored history already opens
+    with it, so that turn's system and developer items become user turns in place, which the provider stores for
+    later turns while it drops `instructions`. On a first turn the caller's `instructions` take it when set, so the
+    leading block folds into them, and otherwise the leading block becomes that one system item. A lone leading
+    item stays as sent.
     """
-    if params.get("instructions"):
-        return "leading_block_into_instructions" if has_instruction_items(input, 0) else None
     if params.get("previous_response_id") is not None:
         return "every_item_in_place" if has_instruction_items(input, 0) else None
+    if params.get("instructions"):
+        return "leading_block_into_instructions" if has_instruction_items(input, 0) else None
     return "leading_block_into_system_item" if has_instruction_items(input, 1) else None
 
 
