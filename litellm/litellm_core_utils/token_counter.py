@@ -2902,7 +2902,8 @@ def _google_declaration_definition(declaration: Mapping[str, object]) -> Mapping
     parameters: Final = next(
         (declaration[key] for key in _GOOGLE_DECLARATION_PARAMETERS_KEYS if declaration.get(key)), None
     )
-    return {**declaration, "parameters": parameters}
+    fields: Final = {key: value for key, value in declaration.items() if key not in _GOOGLE_DECLARATION_PARAMETERS_KEYS}
+    return fields if parameters is None else {**fields, "parameters": parameters}
 
 
 def _format_single_function_definition(function: Mapping[str, object]) -> tuple[str, ...]:

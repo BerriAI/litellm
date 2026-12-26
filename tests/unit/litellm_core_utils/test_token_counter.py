@@ -1005,6 +1005,20 @@ def test_token_counter_counts_function_tools_like_chat_completions_tools_for_cha
     ) == token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[_openai_tool(function)])
 
 
+@pytest.mark.parametrize("model", ["DeepSeek-V4-Flash-0731", "databricks-qwen35-122b-a10b"])
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema", None])
+def test_token_counter_counts_a_gemini_declaration_schema_once_for_chat_template_families(
+    model: str, schema_key: str | None
+):
+    header: Final = {"name": _WEATHER_FUNCTION["name"], "description": _WEATHER_FUNCTION["description"]}
+    declaration: Final = header if schema_key is None else {**header, schema_key: _WEATHER_FUNCTION["parameters"]}
+    chat_function: Final = header if schema_key is None else _WEATHER_FUNCTION
+
+    assert token_counter_new(
+        model=model, messages=list(_USER_MESSAGES), tools=[_gemini_tool(declaration)]
+    ) == token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[_openai_tool(chat_function)])
+
+
 @pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])
 def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters(schema_key: str):
     json_schema_function: Final = {
