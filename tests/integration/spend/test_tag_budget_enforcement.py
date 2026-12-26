@@ -11,6 +11,15 @@ import yaml
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.database import read_rows
 from integration._support.process import OwnedState, owned_proxy
+from integration.spend._background_responses import (
+    ONE_POLL_SECONDS,
+    PRICE,
+    PROMPT,
+    background_routes,
+    create_background_response,
+    managed_rows,
+    scripted_upstream,
+)
 from pydantic import JsonValue
 from redis import Redis
 
@@ -690,3 +699,41 @@ def test_tag_partial_update_keeps_description_and_models(gateway: Gateway) -> No
             "description": object_value(tag_info)["description"],
             "models": object_value(tag_info)["models"],
         } == {"description": "description", "models": [model]}, info.text
+
+
+@pytest.mark.timeout(300)
+def test_a_tag_created_while_a_customer_organizations_background_response_runs_is_charged_when_it_finishes(
+    gateway: Gateway,
+) -> None:
+    tag: Final = f"tag-created-mid-job-{uuid.uuid4().hex}"
+    organization: Final = f"tag-mid-job-org-{uuid.uuid4().hex}"
+    with gateway.scenario() as scenario:
+        upstream: Final = scripted_upstream(scenario, background_routes("completed"))
+        key: Final = scenario.key(metadata={"customer_org_id": organization})
+        scenario.cleanups.callback(
+            gateway.request,
+            "DELETE",
+            f"/management/v1/customer_organizations/{organization}",
+            params={"cascade": "true"},
+        )
+        response_id: Final = create_background_response(
+            scenario,
+            key,
+            upstream.model,
+            body={
+                "model": upstream.model,
+                "input": PROMPT,
+                "background": True,
+                "store": False,
+                "litellm_metadata": {"tags": [tag]},
+            },
+            headers={"x-litellm-customer-org-alias": organization},
+        )
+        gateway.post("/tag/new", {"name": tag})
+        scenario.cleanups.callback(gateway.post, "/tag/delete", {"name": tag})
+        assert [row["status"] for row in managed_rows(response_id)] == ["queued"], "the tag must exist before the job ends"
+        eventually(
+            lambda: read_rows('SELECT spend FROM "LiteLLM_TagTable" WHERE tag_name=%s', (tag,)),
+            lambda rows: [float(row["spend"]) for row in rows] == [pytest.approx(PRICE)],
+            seconds=ONE_POLL_SECONDS + 70,
+        )

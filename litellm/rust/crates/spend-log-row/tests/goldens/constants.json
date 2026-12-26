@@ -281,6 +281,7 @@
   "customer_member_id",
   "customer_org_id",
   "customer_team_id",
+  "endTime",
   "end_user",
   "mcp_namespaced_tool_name",
   "model",
