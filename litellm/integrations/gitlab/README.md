@@ -6,7 +6,7 @@ A powerful prompt management system for LiteLLM that fetches `.prompt` files fro
 
 - **🏢 Team-based access control**: Leverage gitlab's workspace and repository permissions
 - **📁 Repository-based prompt storage**: Store prompts in gitlab repositories
-- **🔐 Multiple authentication methods**: Support for access tokens and basic auth
+- **🔐 Multiple authentication methods**: Support for access tokens and OAuth tokens
 - **🎯 YAML frontmatter**: Define model, parameters, and schemas in file headers
 - **🔧 Handlebars templating**: Use `{{variable}}` syntax with Jinja2 backend
 - **✅ Input validation**: Automatic validation against defined schemas
@@ -68,16 +68,17 @@ gitlab_config = {
 litellm.set_global_gitlab_config(gitlab_config)
 ```
 
-#### Option B: Basic Authentication
+#### Option B: OAuth Token
 
 ```python
 import litellm
 
-# Configure gitlab access with basic auth
+# Configure gitlab access with an OAuth token (sent as "Authorization: Bearer")
 gitlab_config = {
     "project": "a/b/<repo_name>",
     "base_url": "base url",
-    "access_token": "your-app-password",  # Use app password for basic auth
+    "access_token": "your-oauth-token",
+    "auth_method": "oauth",
     "branch": "main",
     "prompts_path": "src/prompts", # folder to point to, defaults to root
 }
@@ -131,8 +132,7 @@ model_list:
 
 litellm_settings:
   global_gitlab_config:
-    workspace: "your-workspace"
-    repository: "your-repo"
+    project: "group/subgroup/your-repo"
     access_token: "your-access-token"
     branch: "main"
 ```
@@ -241,14 +241,13 @@ gitlab's built-in permission system provides team-based access control:
 
 ```python
 gitlab_config = {
-    "workspace": str,           # Required: gitlab workspace name
-    "repository": str,          # Required: Repository name
-    "access_token": str,        # Required: gitlab access token or app password
+    "project": str | int,       # Required: project path ("group/subgroup/repo") or numeric project ID
+    "access_token": str,        # Required: gitlab personal/access token or OAuth token
+    "auth_method": str,         # Optional: "token" (sends Private-Token) or "oauth" (sends Authorization: Bearer) (default: "token")
     "branch": str,              # Optional: Branch to fetch from (default: "main")
-    "base_url": str,            # Optional: Custom gitlab API URL
-    "auth_method": str,         # Optional: "token" or "basic" (default: "token")
-    "username": str,            # Optional: Username for basic auth
-    "base_url" : str            # Optional: Incase where the base url is not https://api.gitlab.org/2.0
+    "tag": str,                 # Optional: Tag to fetch from (takes precedence over branch)
+    "base_url": str,            # Optional: gitlab API URL (default: "https://gitlab.com/api/v4")
+    "prompts_path": str,        # Optional: folder that holds the .prompt files (default: repository root)
 }
 ```
 
