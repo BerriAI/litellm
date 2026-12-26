@@ -1002,3 +1002,232 @@ async def test_update_spend_logs_retries_and_requeues_batch_when_postgres_restar
 
     assert [row["request_id"] for row in mock_prisma_client.spend_log_transactions] == ["a", "b", "c"]
     assert mock_prisma_client.db.litellm_spendlogs.create_many.await_count == 3
+
+
+def _dropped_spend_logs_counter_value(reason: str) -> float:
+    from litellm.proxy.spend_tracking.spend_log_drop_metrics import SpendLogDropMetrics
+
+    SpendLogDropMetrics._ensure_initialized()
+    assert SpendLogDropMetrics.dropped is not None
+    return float(SpendLogDropMetrics.dropped.labels(reason=reason)._value.get())
+
+
+@pytest.mark.asyncio
+async def test_enqueue_spend_logs_increments_drop_metric_and_logs_error_when_budget_exceeded(
+    mock_prisma_client: Any,
+    make_spend_log_row: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Trimming oldest spend logs at SPEND_LOG_QUEUE_MAX_BYTES must increment the dropped
+    counter with reason='queue_budget_exceeded' and emit an ERROR log."""
+    import logging
+
+    from litellm._logging import verbose_proxy_logger
+
+    budget: Final = 2 * spend_log_row_bytes(make_spend_log_row(request_id="row0"))
+    mock_prisma_client.spend_log_transactions = []
+    before: Final = _dropped_spend_logs_counter_value("queue_budget_exceeded")
+
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+            await enqueue_spend_logs(
+                mock_prisma_client,
+                [make_spend_log_row(request_id=f"row{i}") for i in range(4)],
+                max_bytes=budget,
+            )
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+    after: Final = _dropped_spend_logs_counter_value("queue_budget_exceeded")
+    assert after - before == 2.0
+    assert any("dropped the 2 oldest spend logs" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_update_spend_logs_logs_error_and_increments_drop_metric_on_non_retryable_write_error(
+    mock_prisma_client: Any,
+    make_spend_log_row: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Non-Prisma, non-transient errors drop the dequeued batch; they must log at ERROR
+    and increment litellm_spend_logs_dropped_total{reason='non_retryable_write_error'}."""
+    import logging
+
+    from litellm._logging import verbose_proxy_logger
+
+    mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=ValueError("bad payload"))
+    proxy_logging: Final = MagicMock()
+    proxy_logging.failure_handler = AsyncMock()
+    mock_prisma_client.spend_log_transactions = []
+    before: Final = _dropped_spend_logs_counter_value("non_retryable_write_error")
+
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+            with pytest.raises(ValueError, match="bad payload"):
+                await ProxyUpdateSpend.update_spend_logs(
+                    n_retry_times=1,
+                    prisma_client=mock_prisma_client,
+                    db_writer_client=None,
+                    proxy_logging_obj=proxy_logging,
+                    logs_to_process=[make_spend_log_row(request_id="a"), make_spend_log_row(request_id="b")],
+                )
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+    after: Final = _dropped_spend_logs_counter_value("non_retryable_write_error")
+    assert after - before == 2.0
+    assert mock_prisma_client.spend_log_transactions == []
+    assert any("dropping 2 spend log rows after non-retryable write error" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_poison_isolation_increments_drop_metric_for_rejected_row_and_exhausted_budget(
+    mock_prisma_client: Any,
+    make_spend_log_row: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Poison isolation must record rejected_row for isolated rows and
+    isolation_budget_exhausted when the per-flush failure budget runs out."""
+    written: Final[list[str]] = []
+
+    async def _reject_bad_row(*, data: Any, skip_duplicates: bool) -> None:
+        if any(row["request_id"] == "bad" for row in data):
+            raise _data_error("invalid byte sequence for encoding UTF8: 0x00")
+        written.extend(row["request_id"] for row in data)
+
+    mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=_reject_bad_row)
+    proxy_logging: Final = MagicMock()
+    proxy_logging.failure_handler = AsyncMock()
+    rejected_before: Final = _dropped_spend_logs_counter_value("rejected_row")
+
+    await ProxyUpdateSpend.update_spend_logs(
+        n_retry_times=0,
+        prisma_client=mock_prisma_client,
+        db_writer_client=None,
+        proxy_logging_obj=proxy_logging,
+        logs_to_process=[
+            make_spend_log_row(request_id="ok1"),
+            make_spend_log_row(request_id="bad"),
+            make_spend_log_row(request_id="ok2"),
+        ],
+    )
+
+    assert written == ["ok1", "ok2"]
+    assert _dropped_spend_logs_counter_value("rejected_row") - rejected_before == 1.0
+
+    monkeypatch.setattr(utils_mod, "MAX_SPEND_LOG_ISOLATION_FAILURES_PER_BATCH", 2)
+
+    async def _always_reject(*, data: Any, skip_duplicates: bool) -> None:
+        raise _data_error("invalid byte sequence for encoding UTF8: 0x00")
+
+    mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=_always_reject)
+    rejected_mid: Final = _dropped_spend_logs_counter_value("rejected_row")
+    exhausted_before: Final = _dropped_spend_logs_counter_value("isolation_budget_exhausted")
+
+    await ProxyUpdateSpend.update_spend_logs(
+        n_retry_times=0,
+        prisma_client=mock_prisma_client,
+        db_writer_client=None,
+        proxy_logging_obj=proxy_logging,
+        logs_to_process=[make_spend_log_row(request_id=f"p{i}") for i in range(8)],
+    )
+
+    rejected_delta: Final = _dropped_spend_logs_counter_value("rejected_row") - rejected_mid
+    exhausted_delta: Final = _dropped_spend_logs_counter_value("isolation_budget_exhausted") - exhausted_before
+    assert exhausted_delta > 0.0
+    assert rejected_delta + exhausted_delta == 8.0
+
+
+@pytest.mark.asyncio
+async def test_insert_spend_log_to_db_logs_error_and_increments_metric_when_client_none_under_db_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When a DB is configured and allow_requests_on_db_unavailable=True left prisma_client=None,
+    dropping a spend log must log at ERROR and increment db_unavailable_no_client."""
+    import logging
+
+    import litellm.proxy.proxy_server as proxy_server_mod
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+
+    monkeypatch.setattr(proxy_server_mod, "general_settings", {"allow_requests_on_db_unavailable": True})
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.internal:5432/litellm")
+    monkeypatch.delenv("DATABASE_HOST", raising=False)
+
+    writer: Final = DBSpendUpdateWriter()
+    before: Final = _dropped_spend_logs_counter_value("db_unavailable_no_client")
+
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+            result: Final = await writer._insert_spend_log_to_db(
+                payload={"request_id": "req-drop-1", "spend": 0.25},
+                prisma_client=None,
+            )
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+    assert result is None
+    assert _dropped_spend_logs_counter_value("db_unavailable_no_client") - before == 1.0
+    assert any(
+        "req-drop-1" in r.getMessage() and "allow_requests_on_db_unavailable" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_insert_spend_log_to_db_stays_silent_without_configured_database(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A DB-less proxy (no DATABASE_URL/DATABASE_HOST/database_url) must not emit drop
+    errors or increment litellm_spend_logs_dropped_total when prisma_client is None."""
+    import logging
+
+    import litellm.proxy.proxy_server as proxy_server_mod
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+
+    monkeypatch.setattr(proxy_server_mod, "general_settings", {"allow_requests_on_db_unavailable": True})
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_HOST", raising=False)
+
+    writer: Final = DBSpendUpdateWriter()
+    before: Final = _dropped_spend_logs_counter_value("db_unavailable_no_client")
+
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+            result: Final = await writer._insert_spend_log_to_db(
+                payload={"request_id": "req-nodb-1", "spend": 0.25},
+                prisma_client=None,
+            )
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+    assert result is None
+    assert _dropped_spend_logs_counter_value("db_unavailable_no_client") - before == 0.0
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+@pytest.mark.asyncio
+async def test_park_remaining_spend_logs_increments_shutdown_unparked_metric(
+    mock_prisma_client: Any,
+    make_spend_log_row: Any,
+) -> None:
+    """Queued rows that cannot be parked in Redis on shutdown must increment shutdown_unparked."""
+    proxy_logging: Final = MagicMock()
+    proxy_logging.db_spend_update_writer.redis_update_buffer.buffer = None
+    mock_prisma_client.spend_log_transactions = [
+        make_spend_log_row(request_id="s1"),
+        make_spend_log_row(request_id="s2"),
+    ]
+    before: Final = _dropped_spend_logs_counter_value("shutdown_unparked")
+
+    await utils_mod._park_remaining_spend_logs(mock_prisma_client, proxy_logging)
+
+    assert _dropped_spend_logs_counter_value("shutdown_unparked") - before == 2.0
+    assert [row["request_id"] for row in mock_prisma_client.spend_log_transactions] == ["s1", "s2"]
