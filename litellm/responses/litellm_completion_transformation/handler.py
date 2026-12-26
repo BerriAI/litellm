@@ -527,6 +527,13 @@ class LiteLLMCompletionTransformationHandler:
         without_code_steps: Callable[[], Mapping[str, object]] | None = None,
     ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
         previous_response_id: Final[str | None] = responses_api_request.get("previous_response_id")
+        turns: Final = (
+            await ResponsesSessionHandler.get_stored_turns_for_previous_response_id(
+                previous_response_id, previous_response_client_ids
+            )
+            if previous_response_id and stored_turns is None and without_code_steps is not None
+            else stored_turns
+        )
 
         async def completion_kwargs_for(
             chat_request: Mapping[str, object], replays_claude_code_steps: bool
@@ -538,7 +545,7 @@ class LiteLLMCompletionTransformationHandler:
                     instructions=responses_api_request.get("instructions"),
                     request_kwargs=request_kwargs,
                     previous_response_client_ids=previous_response_client_ids,
-                    stored_turns=stored_turns,
+                    stored_turns=turns,
                     input_replaces_history=holds_compaction_summary(with_compaction_items_as_params(request_input)),
                     request_input=request_input,
                     reuses_claude_container=requests_openai_code_interpreter(responses_api_request.get("tools")),

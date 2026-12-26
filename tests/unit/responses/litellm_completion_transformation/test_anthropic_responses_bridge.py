@@ -4960,6 +4960,37 @@ async def test_a_previous_response_id_turn_whose_resend_would_match_it_answers_a
     assert len(failure_log.failures) == 1
 
 
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_that_replays_a_claude_code_step_reads_its_stored_turns_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    code_turn: Final = _stored_claude_turn(
+        respx_mock,
+        [_CODE_INTERPRETER],
+        (_thinking("sig-1"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+    )
+    plain_turn: Final = _stored_claude_turn(
+        respx_mock, [_CODE_INTERPRETER], (_thinking("sig-1"), {"type": "text", "text": "2**100 is large."})
+    )
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message({"type": "text", "text": "Yes."}))
+
+    async def spend_log_reads(stored_turn: Mapping[str, object]) -> int:
+        prisma_client: Final = _FakePrismaClient([stored_turn])
+        with patch("litellm.proxy.proxy_server.prisma_client", prisma_client):
+            await litellm.aresponses(
+                model=_MODEL,
+                previous_response_id="chatcmpl-search-turn",
+                input=[{"role": "user", "content": "Is that right?"}],
+                tools=[_CODE_INTERPRETER],
+                reasoning={"effort": "high"},
+                api_key="mock_api_key",
+            )
+        return prisma_client.db.queries
+
+    assert await spend_log_reads(code_turn) == await spend_log_reads(plain_turn)
+
+
 def test_a_client_field_named_like_the_bridges_own_argument_reaches_claude_without_a_500(
     respx_mock: respx.MockRouter,
 ) -> None:
