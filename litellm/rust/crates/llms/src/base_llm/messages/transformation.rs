@@ -138,6 +138,13 @@ pub trait MessagesDialect {
     ) -> MessagesRequest {
         request
     }
+    fn dropping_mismatched_thinking(
+        &self,
+        request: MessagesRequest,
+        _capabilities: &MessagesModelCapabilities,
+    ) -> MessagesRequest {
+        request
+    }
     /// The requested params the call logs as its model parameters.
     fn logged_params(
         &self,

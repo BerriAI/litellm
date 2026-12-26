@@ -19,7 +19,7 @@ use litellm_python_compat::{
     scalar::{python_number, python_value},
     truthy::truthy,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::base_llm::messages::context::{
     MessagesModelCapabilities, ThinkingBudgets, ThinkingContext,
@@ -397,6 +397,83 @@ pub fn without_dropped_thinking(
     request
 }
 
+pub fn dropping_mismatched_thinking(
+    request: MessagesRequest,
+    capabilities: &MessagesModelCapabilities,
+) -> MessagesRequest {
+    if !capabilities.supports_adaptive_thinking {
+        return request;
+    }
+    let thinking = match request.params.thinking {
+        None => thinking_without_a_setting(request.params.reasoning_effort.as_ref(), capabilities)
+            .map(|thinking| Recognized::Known(dropping_mismatched_blocks(thinking))),
+        Some(Recognized::Known(ThinkingConfig::Disabled(_)))
+            if ignores_disabled_thinking(capabilities) =>
+        {
+            Some(Recognized::Known(dropping_mismatched_blocks(
+                ThinkingConfig::adaptive(None),
+            )))
+        }
+        thinking => thinking.map(|thinking| thinking.map_known(dropping_mismatched_blocks)),
+    };
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            thinking,
+            ..request.params
+        },
+        ..request
+    }
+}
+
+fn thinking_without_a_setting(
+    reasoning_effort: Option<&Recognized<ReasoningEffort>>,
+    capabilities: &MessagesModelCapabilities,
+) -> Option<ThinkingConfig> {
+    match reasoning_effort {
+        Some(Recognized::Known(ReasoningEffort::None)) => None,
+        Some(Recognized::Known(_)) => Some(effort_thinking()),
+        _ => capabilities
+            .thinking_on_by_default
+            .then(|| ThinkingConfig::adaptive(None)),
+    }
+}
+
+fn ignores_disabled_thinking(capabilities: &MessagesModelCapabilities) -> bool {
+    capabilities.thinking_always_on && !capabilities.supports_between_tools_thinking
+}
+
+fn effort_thinking() -> ThinkingConfig {
+    ThinkingConfig::adaptive(Some(ThinkingDisplay::Summarized))
+}
+
+fn dropping_mismatched_blocks(thinking: ThinkingConfig) -> ThinkingConfig {
+    match thinking {
+        ThinkingConfig::Enabled(thinking) => ThinkingConfig::Enabled(EnabledThinking {
+            extra: with_drop_block_binding(thinking.extra),
+            ..thinking
+        }),
+        ThinkingConfig::Adaptive(thinking) => ThinkingConfig::Adaptive(AdaptiveThinking {
+            extra: with_drop_block_binding(thinking.extra),
+            ..thinking
+        }),
+        other @ (ThinkingConfig::Disabled(_) | ThinkingConfig::BetweenTools(_)) => other,
+    }
+}
+
+fn with_drop_block_binding(extra: Map<String, Value>) -> Map<String, Value> {
+    if extra.contains_key("block_binding") {
+        return extra;
+    }
+    let drop_block = Map::from_iter([(
+        "prefix_mismatch_behavior".to_owned(),
+        Value::from("drop_block"),
+    )]);
+    extra
+        .into_iter()
+        .chain([("block_binding".to_owned(), Value::Object(drop_block))])
+        .collect()
+}
+
 fn effort_decides_thinking(
     request: &MessagesRequest,
     capabilities: &MessagesModelCapabilities,
@@ -487,7 +564,7 @@ fn translate_reasoning_effort(
         if !accepts_effort(capabilities, level) {
             return Err(unsupported_effort(level, &request.model));
         }
-        let adaptive = ThinkingConfig::adaptive(Some(ThinkingDisplay::Summarized));
+        let adaptive = effort_thinking();
         return Ok(MessagesRequest {
             params: MessagesOptionalParams {
                 thinking: Some(

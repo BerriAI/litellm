@@ -478,6 +478,76 @@ async fn a_rejected_native_output_is_sent_again_without_it_as_main_does(
     compare_with_golden(provider_name, case, &recorded);
 }
 
+#[rstest]
+#[tokio::test]
+async fn every_provider_lets_claude_drop_thinking_bound_to_another_prefix_when_litellm_runs_a_tool(
+    #[values(
+        "anthropic",
+        "azure_ai",
+        "bedrock_invoke",
+        "bedrock_mantle_route",
+        "bedrock_claude_platform",
+        "bedrock_mantle",
+        "vertex_ai",
+        "openrouter",
+        "edenai"
+    )]
+    provider_name: &str,
+) {
+    assert_eq!(
+        thinking_sent_when_litellm_runs_a_tool(provider_name).await,
+        json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+        "{provider_name}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_provider_serving_no_claude_model_keeps_the_thinking_when_litellm_runs_a_tool(
+    #[values("deepseek", "tencent", "minimax")] provider_name: &str,
+) {
+    assert_eq!(
+        thinking_sent_when_litellm_runs_a_tool(provider_name).await,
+        json!({"type": "adaptive"}),
+        "{provider_name}"
+    );
+}
+
+async fn thinking_sent_when_litellm_runs_a_tool(provider_name: &str) -> Value {
+    let server = MockServer::start().await;
+    let Provider {
+        route,
+        call,
+        streams_aws_events,
+    } = provider(provider_name, &server);
+    let requested = with_fields(
+        call,
+        json!({"max_tokens": 4096, "thinking": {"type": "adaptive"}}),
+    );
+    let recorded = exchange(
+        &server,
+        route,
+        MessagesCall {
+            shaping: MessagesShaping {
+                settings: MessagesSettings {
+                    litellm_runs_a_tool: true,
+                    ..requested.shaping.settings
+                },
+                capabilities: MessagesModelCapabilities {
+                    supports_adaptive_thinking: true,
+                    supports_legacy_thinking: true,
+                    ..MessagesModelCapabilities::default()
+                },
+                ..requested.shaping
+            },
+            ..requested
+        },
+        [upstream_response(false, streams_aws_events)],
+    )
+    .await;
+    recorded["requests"][0]["body"]["thinking"].clone()
+}
+
 async fn exchange(
     server: &MockServer,
     route: litellm_inference_messages::MessagesRoute,

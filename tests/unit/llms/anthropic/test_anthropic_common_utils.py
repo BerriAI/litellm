@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -33,6 +33,7 @@ from litellm.llms.anthropic.common_utils import (
     ToolsWithoutStrict,
     is_claude_tool_target,
     process_anthropic_headers,
+    send_dropping_mismatched_thinking,
     strip_advisor_blocks_from_messages,
     tools_without_strict,
     without_stale_tool_search_results,
@@ -5491,3 +5492,198 @@ def test_process_anthropic_headers_prefers_the_anthropic_rate_limit_when_both_na
 
     assert processed["x-ratelimit-remaining-tokens"] == "11999000"
     assert processed["llm_provider-x-ratelimit-remaining-tokens"] == "49900"
+
+
+_STALE_THINKING_TURN: Final = (
+    {"role": "user", "content": "hi"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Greet back.", "signature": "sig-stale"},
+            {"type": "text", "text": "Hello."},
+        ],
+    },
+    {"role": "user", "content": "And now?"},
+)
+_TEXT_ONLY_TURN: Final = ({"role": "user", "content": "hi"},)
+_BOUND_TO_ANOTHER_CONVERSATION: Final = (
+    "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+)
+
+
+def _bad_request(message: str) -> litellm.BadRequestError:
+    return litellm.BadRequestError(message=message, model="claude-fable-5-2", llm_provider="anthropic")
+
+
+@pytest.mark.parametrize(
+    ("request_body", "rejection"),
+    [
+        ({"messages": list(_STALE_THINKING_TURN)}, "max_tokens: 99999999 is greater than the model's limit"),
+        (
+            {
+                "messages": list(_STALE_THINKING_TURN),
+                "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+            },
+            _BOUND_TO_ANOTHER_CONVERSATION,
+        ),
+        ({"messages": list(_TEXT_ONLY_TURN)}, _BOUND_TO_ANOTHER_CONVERSATION),
+    ],
+    ids=["another_bad_request", "caller_pinned_error", "nothing_to_strip"],
+)
+async def test_send_dropping_mismatched_thinking_raises_a_rejection_it_cannot_recover_without_resending(
+    request_body: dict[str, object], rejection: str
+) -> None:
+    send: Final = AsyncMock(side_effect=_bad_request(rejection))
+
+    with pytest.raises(litellm.BadRequestError, match=rejection.split(":")[0]):
+        await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body)
+
+    assert send.await_count == 1
+
+
+_DROP_BLOCK: Final = {"prefix_mismatch_behavior": "drop_block"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "thinking", "sent_thinking"),
+    [
+        (
+            "us.anthropic.claude-opus-4-1-20250805-v1:0",
+            "bedrock",
+            {"type": "enabled", "budget_tokens": 1024},
+            {"type": "enabled", "budget_tokens": 1024},
+        ),
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            "bedrock",
+            {"type": "enabled", "budget_tokens": 1024},
+            {"type": "enabled", "budget_tokens": 1024, "block_binding": _DROP_BLOCK},
+        ),
+        ("claude-fable-5-2", "vertex_ai", None, {"type": "adaptive", "block_binding": _DROP_BLOCK}),
+        ("anthropic/claude-fable-5-2", None, None, {"type": "adaptive", "block_binding": _DROP_BLOCK}),
+        ("claude-sonnet-4-6", "anthropic", None, None),
+        ("claude-fable-5-2", "anthropic", {"type": "between_tools"}, {"type": "between_tools"}),
+    ],
+    ids=[
+        "no_adaptive_thinking",
+        "enabled_on_adaptive_model",
+        "omitted_on_model_thinking_by_default",
+        "provider_from_model_prefix",
+        "omitted_on_model_thinking_when_asked",
+        "thinking_off",
+    ],
+)
+async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_model_checks_the_prefix(
+    model: str,
+    custom_llm_provider: str | None,
+    thinking: dict[str, object] | None,
+    sent_thinking: dict[str, object] | None,
+) -> None:
+    request_body: Final = {
+        "model": model,
+        "messages": list(_STALE_THINKING_TURN),
+        **({} if custom_llm_provider is None else {"custom_llm_provider": custom_llm_provider}),
+        **({} if thinking is None else {"thinking": thinking}),
+    }
+    send: Final = AsyncMock(return_value="sent")
+
+    assert await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body) == "sent"
+
+    assert send.await_args.args[0].get("thinking") == sent_thinking
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "fields", "sent_thinking"),
+    [
+        (
+            "claude-fable-5-2",
+            "anthropic",
+            {"reasoning_effort": "high"},
+            {"type": "adaptive", "display": "summarized", "block_binding": _DROP_BLOCK},
+        ),
+        (
+            "claude-sonnet-4-6",
+            "anthropic",
+            {"reasoning_effort": "low"},
+            {"type": "adaptive", "display": "summarized", "block_binding": _DROP_BLOCK},
+        ),
+        (
+            "claude-fable-5-2",
+            "anthropic",
+            {"thinking": {"type": "disabled"}},
+            {"type": "adaptive", "block_binding": _DROP_BLOCK},
+        ),
+        ("claude-sonnet-5-5", "anthropic", {"thinking": {"type": "disabled"}}, {"type": "disabled"}),
+        ("anthropic/claude-sonnet-5", "deepinfra", {"reasoning_effort": "high"}, None),
+        ("anthropic/claude-fable-5", "deepinfra", {}, None),
+        ("anthropic/claude-sonnet-5", "deepinfra", {"thinking": {"type": "adaptive"}}, {"type": "adaptive"}),
+        (
+            "databricks/databricks-claude-sonnet-5",
+            "databricks",
+            {"api_base": "https://adb-1.azuredatabricks.net/serving-endpoints"},
+            {"type": "adaptive", "block_binding": _DROP_BLOCK},
+        ),
+        ("databricks/databricks-claude-sonnet-5", "databricks", {"api_base": "https://gateway.example.com"}, None),
+        ("claude-opus-5.5", "github_copilot", {"thinking": {"type": "adaptive"}}, {"type": "adaptive"}),
+        ("minimax-m3", "tencent", {"thinking": {"type": "adaptive"}}, {"type": "adaptive"}),
+    ],
+    ids=[
+        "effort_on_model_thinking_by_default",
+        "effort_on_model_thinking_when_asked",
+        "disabled_on_model_that_cannot_turn_thinking_off",
+        "disabled_on_model_that_thinks_between_tools",
+        "effort_through_a_chat_adapter",
+        "omitted_through_a_chat_adapter",
+        "adaptive_through_a_chat_adapter",
+        "omitted_on_a_workspace_route",
+        "omitted_on_a_gateway_route",
+        "adaptive_on_github_copilot",
+        "adaptive_on_tencent_minimax",
+    ],
+)
+async def test_send_dropping_mismatched_thinking_drops_on_the_thinking_the_call_sends(
+    model: str,
+    custom_llm_provider: str,
+    fields: dict[str, object],
+    sent_thinking: dict[str, object] | None,
+) -> None:
+    request_body: Final = {
+        "model": model,
+        "custom_llm_provider": custom_llm_provider,
+        "messages": list(_STALE_THINKING_TURN),
+        **fields,
+    }
+    send: Final = AsyncMock(return_value="sent")
+
+    assert await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body) == "sent"
+
+    assert send.await_args.args[0].get("thinking") == sent_thinking
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("custom_llm_provider", ["tencent", "minimax", "deepseek"])
+async def test_send_dropping_mismatched_thinking_keeps_the_thinking_of_a_provider_serving_no_claude_model(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str
+) -> None:
+    model: Final = "a-model-thinking-adaptively"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{custom_llm_provider}/{model}",
+        {"litellm_provider": custom_llm_provider, "mode": "chat", "supports_adaptive_thinking": True},
+    )
+    request_body: Final = {
+        "model": model,
+        "custom_llm_provider": custom_llm_provider,
+        "messages": list(_STALE_THINKING_TURN),
+        "thinking": {"type": "adaptive"},
+    }
+    send: Final = AsyncMock(return_value="sent")
+
+    assert await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body) == "sent"
+
+    assert send.await_args.args[0].get("thinking") == {"type": "adaptive"}

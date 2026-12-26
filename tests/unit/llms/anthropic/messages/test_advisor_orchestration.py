@@ -8,10 +8,12 @@ Tests:
 4. strip_advisor_blocks_from_messages with replace_with_text=True
 """
 
+import datetime
 import json
 import logging
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import suppress
 from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
@@ -20,7 +22,16 @@ import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.router import Router
+from tests.unit.llms.anthropic.messages.conftest import (
+    DROP_MISMATCHED_THINKING,
+    ClaudeReply,
+    ClaudeTurn,
+    ClaudeUpstream,
+    returning_a_bad_request,
+    signed_by,
+)
 
 ADVISOR_TOOL = {
     "type": "advisor_20260301",
@@ -659,6 +670,70 @@ async def test_advisor_creds_honored_when_proxy_opt_in_enabled():
         captured = await _run_advisor_and_capture_subcall_kwargs()
     assert captured["api_key"] == "sk-other"
     assert captured["api_base"] == "https://other.example"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("api_base", "sent_thinking"),
+    [
+        ("https://gateway.example.com", None),
+        (
+            "https://adb-1.azuredatabricks.net/serving-endpoints",
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+        ),
+    ],
+    ids=["gateway_route", "workspace_route"],
+)
+async def test_advisor_with_its_own_api_base_drops_thinking_only_on_a_native_route(
+    api_base: str, sent_thinking: dict[str, object] | None
+):
+    from litellm.llms.anthropic.messages.native.interceptors.advisor import (
+        AdvisorOrchestrationHandler,
+    )
+
+    advisor_tool = {
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "databricks/databricks-claude-sonnet-5",
+        "api_base": api_base,
+        "api_key": "sk-other",
+    }
+    responses = iter(
+        (
+            _make_advisor_tool_use_response(tool_id="toolu_01"),
+            _make_text_response("advice", model="databricks-claude-sonnet-5"),
+            _make_text_response("final answer"),
+        )
+    )
+    calls = []
+
+    async def mock_call(**kwargs):
+        calls.append(kwargs)
+        return next(responses)
+
+    with (
+        patch(
+            "litellm.llms.anthropic.messages.native.interceptors.advisor._call_messages_handler",
+            side_effect=mock_call,
+        ),
+        patch("litellm.llms.anthropic.messages.native.interceptors.advisor.validate_url"),
+        patch(
+            "litellm.llms.anthropic.messages.native.interceptors.advisor._allow_client_side_advisor_credentials",
+            return_value=True,
+        ),
+    ):
+        await AdvisorOrchestrationHandler().handle(
+            model="openai/gpt-4o-mini",
+            messages=MESSAGES,
+            tools=[advisor_tool],
+            stream=False,
+            max_tokens=512,
+            custom_llm_provider="openai",
+        )
+
+    assert calls[1]["api_base"] == api_base
+    assert calls[1].get("thinking") == sent_thinking
 
 
 # ---------------------------------------------------------------------------
@@ -1411,6 +1486,284 @@ async def test_advisor_context_excludes_in_sequence_system_rows():
     assert advisor_messages[-1]["role"] == "user"
     executor_roles = [m["role"] for m in sub_calls[0]["messages"]]
     assert "system" in executor_roles
+
+
+_EXECUTOR: Final = "claude-fable-5-2"
+_ADVISOR: Final = "claude-opus-5-6"
+_ADVISOR_THINKING_WHEN_ASKED: Final = "claude-sonnet-4-6"
+_DROPPING_MISMATCHED_THINKING: Final = {"type": "adaptive", "block_binding": DROP_MISMATCHED_THINKING}
+
+_EXECUTOR_THINKING_HISTORY: Final = (
+    *MESSAGES,
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Trial division up to sqrt(n).", "signature": signed_by(_EXECUTOR)},
+            {"type": "text", "text": "Here is a first draft."},
+        ],
+    },
+    {"role": "user", "content": "Make it faster."},
+)
+
+
+def _advised_turn(request: Mapping[str, object]) -> ClaudeTurn:
+    if request.get("model") != _EXECUTOR:
+        return "end_turn", ({"type": "text", "text": "Use a sieve."},)
+    if "tool_result" in json.dumps(request["messages"]):
+        return "end_turn", ({"type": "text", "text": "Final answer."},)
+    return "tool_use", (
+        {"type": "tool_use", "id": "toolu_advisor_01", "name": "advisor", "input": {"question": "How to speed it up?"}},
+    )
+
+
+async def _advise_on_executor_thinking(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+    thinking: Mapping[str, object],
+    litellm_logging_obj: LitellmLogging | None = None,
+    advisor: str = _ADVISOR,
+) -> tuple[ClaudeUpstream, object]:
+    from litellm.llms.anthropic.messages.native.interceptors.advisor import AdvisorOrchestrationHandler
+
+    upstream: Final = claude_binding_thinking(_advised_turn)
+    result: Final = await returning_a_bad_request(
+        AdvisorOrchestrationHandler().handle(
+            model=f"anthropic/{_EXECUTOR}",
+            messages=list(_EXECUTOR_THINKING_HISTORY),
+            tools=[{**ADVISOR_TOOL, "model": advisor}],
+            stream=False,
+            max_tokens=2048,
+            custom_llm_provider="anthropic",
+            thinking=thinking,
+            litellm_logging_obj=litellm_logging_obj,
+        )
+    )
+    return upstream, result
+
+
+def _sent(upstream: ClaudeUpstream) -> list[tuple[object, object, bool]]:
+    return [
+        (request.body.get("model"), request.body.get("thinking"), "signature" in json.dumps(request.body["messages"]))
+        for request in upstream.requests
+    ]
+
+
+async def test_advisor_executor_and_an_advisor_thinking_by_default_drop_mismatched_thinking(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
+    upstream, result = await _advise_on_executor_thinking(claude_binding_thinking, {"type": "adaptive"})
+
+    assert _sent(upstream) == [
+        (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
+        (_ADVISOR, _DROPPING_MISMATCHED_THINKING, True),
+        (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
+    ]
+    assert isinstance(result, dict)
+    assert result["content"][0]["text"] == "Final answer."
+
+
+async def test_advisor_thinking_only_when_asked_is_resent_without_the_executors_thinking(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
+    upstream, result = await _advise_on_executor_thinking(
+        claude_binding_thinking, {"type": "adaptive"}, advisor=_ADVISOR_THINKING_WHEN_ASKED
+    )
+
+    assert _sent(upstream) == [
+        (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
+        (_ADVISOR_THINKING_WHEN_ASKED, None, True),
+        (_ADVISOR_THINKING_WHEN_ASKED, None, False),
+        (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
+    ]
+    assert isinstance(result, dict)
+    assert result["content"][0]["text"] == "Final answer."
+
+
+async def test_advisor_resend_without_thinking_is_reported_as_a_recovered_provider_error(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
+    logging_obj: Final = LitellmLogging(
+        model=f"anthropic/{_EXECUTOR}",
+        messages=list(_EXECUTOR_THINKING_HISTORY),
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="advisor-recovery",
+        function_id="advisor-recovery",
+    )
+
+    await _advise_on_executor_thinking(
+        claude_binding_thinking, {"type": "adaptive"}, logging_obj, advisor=_ADVISOR_THINKING_WHEN_ASKED
+    )
+
+    assert [(error["attempt"], error["trigger"]) for error in logging_obj.recovered_provider_errors or ()] == [
+        (1, "thinking_strip")
+    ]
+
+
+async def test_advisor_returns_a_binding_mismatch_when_the_caller_pinned_error(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
+    pinned: Final = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}
+
+    upstream, result = await _advise_on_executor_thinking(claude_binding_thinking, pinned)
+
+    assert _sent(upstream) == [(_EXECUTOR, pinned, True), (_ADVISOR, None, True)]
+    assert isinstance(result, litellm.BadRequestError)
+    assert "bound to a different conversation" in str(result)
+
+
+_ADVISOR_GROUP: Final = "advisor-group"
+_ADVISOR_THINKING_UNLESS_DISABLED: Final = "claude-haiku-5-5"
+_THINKING_OFF: Final = {"type": "disabled"}
+_THINKING_BUDGET: Final = {"type": "enabled", "budget_tokens": 1024}
+
+
+def _router_serving(model_name: str, *deployments: Mapping[str, object]) -> Router:
+    return Router(
+        model_list=[{"model_name": model_name, "litellm_params": dict(params)} for params in deployments],
+        num_retries=0,
+    )
+
+
+def _deployment_of(model: str, **settings: object) -> Mapping[str, object]:
+    return {"model": f"anthropic/{model}", **settings}
+
+
+@pytest.mark.parametrize(
+    ("group", "deployments", "advisor", "advisor_sends"),
+    [
+        pytest.param(
+            _ADVISOR_GROUP,
+            (_deployment_of(_ADVISOR),),
+            _ADVISOR_GROUP,
+            ((_DROPPING_MISMATCHED_THINKING, None, True),),
+            id="every_deployment_thinks_by_default",
+        ),
+        pytest.param(
+            _ADVISOR_GROUP,
+            (_deployment_of(_ADVISOR_THINKING_WHEN_ASKED),),
+            _ADVISOR_GROUP,
+            ((None, None, True), (None, None, False)),
+            id="a_deployment_thinks_only_when_asked",
+        ),
+        pytest.param(
+            _ADVISOR_GROUP,
+            (_deployment_of(_ADVISOR, thinking=_THINKING_BUDGET),),
+            _ADVISOR_GROUP,
+            ((_DROPPING_MISMATCHED_THINKING, {"effort": "low"}, True),),
+            id="a_deployment_sets_its_own_thinking",
+        ),
+        pytest.param(
+            _ADVISOR_GROUP,
+            (_deployment_of(_ADVISOR_THINKING_UNLESS_DISABLED, thinking=_THINKING_OFF),),
+            _ADVISOR_GROUP,
+            ((_THINKING_OFF, None, True), (_THINKING_OFF, None, False)),
+            id="a_deployment_turns_thinking_off",
+        ),
+        pytest.param(
+            "anthropic/*",
+            ({"model": "anthropic/*", "thinking": _THINKING_OFF},),
+            f"anthropic/{_ADVISOR_THINKING_UNLESS_DISABLED}",
+            ((_THINKING_OFF, None, True), (_THINKING_OFF, None, False)),
+            id="a_wildcard_route_turns_thinking_off",
+        ),
+    ],
+)
+async def test_advisor_routed_by_the_proxy_drops_mismatched_thinking_only_as_every_deployment_would_send_it(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+    group: str,
+    deployments: tuple[Mapping[str, object], ...],
+    advisor: str,
+    advisor_sends: tuple[tuple[object, object, bool], ...],
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    with patch.object(proxy_server, "llm_router", _router_serving(group, *deployments)):
+        upstream, result = await _advise_on_executor_thinking(
+            claude_binding_thinking, {"type": "adaptive"}, advisor=advisor
+        )
+
+    assert [
+        (request.body.get("thinking"), request.body.get("output_config"), "signature" in json.dumps(request.body["messages"]))
+        for request in upstream.requests
+    ] == [
+        (_DROPPING_MISMATCHED_THINKING, None, True),
+        *advisor_sends,
+        (_DROPPING_MISMATCHED_THINKING, None, True),
+    ]
+    assert isinstance(result, dict)
+    assert result["content"][0]["text"] == "Final answer."
+
+
+_ADVISOR_FALLBACK_GROUP: Final = "advisor-fallback-group"
+
+
+@pytest.mark.parametrize(
+    ("fallback", "fallback_sends"),
+    [
+        pytest.param(_deployment_of(_ADVISOR_THINKING_WHEN_ASKED), None, id="fallback_thinks_only_when_asked"),
+        pytest.param(
+            _deployment_of(_ADVISOR_THINKING_UNLESS_DISABLED, thinking=_THINKING_OFF),
+            _THINKING_OFF,
+            id="fallback_turns_thinking_off",
+        ),
+        pytest.param(_deployment_of(_ADVISOR), _DROPPING_MISMATCHED_THINKING, id="fallback_thinks_by_default"),
+    ],
+)
+async def test_advisor_router_fallback_gets_the_drop_only_as_its_own_deployment_sends_thinking(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+    fallback: Mapping[str, object],
+    fallback_sends: object,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.messages.native.interceptors.advisor import AdvisorOrchestrationHandler
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": _ADVISOR_GROUP, "litellm_params": dict(_deployment_of(_ADVISOR, api_base="http://127.0.0.1:9"))},
+            {"model_name": _ADVISOR_FALLBACK_GROUP, "litellm_params": dict(fallback)},
+        ],
+        fallbacks=[{_ADVISOR_GROUP: [_ADVISOR_FALLBACK_GROUP]}],
+        num_retries=0,
+    )
+    upstream: Final = claude_binding_thinking(_advised_turn)
+
+    with patch.object(proxy_server, "llm_router", router), suppress(litellm.InternalServerError):
+        _ = await AdvisorOrchestrationHandler().handle(
+            model=f"anthropic/{_EXECUTOR}",
+            messages=list(_EXECUTOR_THINKING_HISTORY),
+            tools=[{**ADVISOR_TOOL, "model": _ADVISOR_GROUP}],
+            stream=False,
+            max_tokens=2048,
+            custom_llm_provider="anthropic",
+            thinking={"type": "adaptive"},
+        )
+
+    assert [(thinking, signed) for _, thinking, signed in _sent(upstream)][:2] == [
+        (_DROPPING_MISMATCHED_THINKING, True),
+        (fallback_sends, True),
+    ]
+
+
+async def test_advisor_group_returns_a_binding_mismatch_when_its_deployment_pinned_error(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    pinned: Final = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}
+    pinned_router: Final = _router_serving(_ADVISOR_GROUP, _deployment_of(_ADVISOR, thinking=pinned))
+
+    with patch.object(proxy_server, "llm_router", pinned_router):
+        upstream, result = await _advise_on_executor_thinking(
+            claude_binding_thinking, {"type": "adaptive"}, advisor=_ADVISOR_GROUP
+        )
+
+    assert [(thinking, signed) for _, thinking, signed in _sent(upstream)] == [
+        (_DROPPING_MISMATCHED_THINKING, True),
+        (pinned, True),
+    ]
+    assert isinstance(result, litellm.BadRequestError)
+    assert "bound to a different conversation" in str(result)
 
 
 def _chat_completion(message: dict[str, object], finish_reason: str) -> httpx.Response:

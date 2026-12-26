@@ -2416,63 +2416,221 @@ _BOUND_THINKING_ERROR: Final = (
 )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "thinking",
-    (
-        {"type": "adaptive"},
-        {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
-    ),
-    ids=("unpinned", "pinned"),
-)
-async def test_anthropic_post_returns_a_thinking_binding_mismatch_without_stripping_and_retrying(
-    thinking: Mapping[str, object],
-) -> None:
+_BOUND_THINKING_BLOCK: Final = {"type": "thinking", "thinking": "", "signature": "sig"}
+_WEB_SEARCH_TOOL: Final = {"name": "litellm_web_search", "input_schema": {"type": "object"}}
+_RETRIEVE_TOOL: Final = {"name": "headroom_retrieve", "input_schema": {"type": "object"}}
+
+
+class _RetrievalCallback(CustomLogger):
+    server_fulfilled_tool_names = frozenset({"headroom_retrieve"})
+
+
+async def _post_bound_thinking(
+    request_body: dict[str, object], http_client: Mock, callbacks: Sequence[CustomLogger] = ()
+) -> httpx.Response:
     from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 
-    handler = BaseLLMHTTPHandler()
-    thinking_block = {"type": "thinking", "thinking": "", "signature": "sig"}
-    request_body = {
-        "model": "claude-opus-5-5",
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": [thinking_block, {"type": "text", "text": "hello"}]},
-        ],
-        "thinking": thinking,
-    }
     request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
-    http_client = Mock()
     http_client.post = AsyncMock(
         side_effect=[
             httpx.Response(400, request=request, text=_BOUND_THINKING_ERROR),
             httpx.Response(200, request=request, json={"type": "message", "content": []}),
         ]
     )
-    logging_obj: Final = Mock(baseline_cache_context=None)
+    logging_obj: Final = Mock(baseline_cache_context=None, dynamic_success_callbacks=list(callbacks))
     logging_obj.model_call_details = {}
+    return await BaseLLMHTTPHandler()._async_post_anthropic_messages_with_http_error_retry(
+        async_httpx_client=http_client,
+        request_url="https://api.anthropic.com/v1/messages",
+        headers={},
+        signed_json_body=None,
+        request_body=request_body,
+        stream=False,
+        logging_obj=logging_obj,
+        provider_config=AnthropicMessagesConfig(),
+        litellm_params=GenericLiteLLMParams(),
+        api_key="k",
+        model="claude-opus-5-5",
+    )
 
-    async def _post() -> httpx.Response:
-        return await handler._async_post_anthropic_messages_with_http_error_retry(
-            async_httpx_client=http_client,
-            request_url="https://api.anthropic.com/v1/messages",
-            headers={},
-            signed_json_body=None,
-            request_body=request_body,
-            stream=False,
-            logging_obj=logging_obj,
-            provider_config=AnthropicMessagesConfig(),
-            litellm_params=GenericLiteLLMParams(),
-            api_key="k",
-            model="claude-opus-5-5",
-        )
+
+def _bound_thinking_request(thinking: Mapping[str, object], tools: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    return {
+        "model": "claude-opus-5-5",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [_BOUND_THINKING_BLOCK, {"type": "text", "text": "hello"}]},
+        ],
+        "thinking": thinking,
+        **({"tools": list(tools)} if tools else {}),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thinking", "tools"),
+    (
+        ({"type": "adaptive"}, ()),
+        ({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}, ()),
+        ({"type": "adaptive"}, (_WEB_SEARCH_TOOL,)),
+        ({"type": "adaptive"}, (_RETRIEVE_TOOL,)),
+        ({"type": "adaptive"}, ({"name": "Bash", "input_schema": {"type": "object"}},)),
+    ),
+    ids=("unpinned", "pinned", "web_search_interception", "callback_retrieval_tool", "client_tool"),
+)
+async def test_anthropic_post_returns_a_thinking_binding_mismatch_without_stripping_and_retrying(
+    thinking: Mapping[str, object], tools: Sequence[Mapping[str, object]]
+) -> None:
+    request_body: Final = _bound_thinking_request(thinking, tools)
+    http_client: Final = Mock()
 
     with pytest.raises(BaseLLMException) as raised:
-        await _post()
+        await _post_bound_thinking(request_body, http_client, (_RetrievalCallback(),))
     assert raised.value.status_code == 400
     assert "bound to a different conversation" in raised.value.message
-    assert request_body["messages"][1]["content"][0] == thinking_block
+    assert request_body["messages"][1]["content"][0] == _BOUND_THINKING_BLOCK
     assert request_body["thinking"] == thinking
     assert http_client.post.await_count == 1
+
+
+_DROP_MISMATCHED_BLOCKS: Final = {"prefix_mismatch_behavior": "drop_block"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "thinking", "tool", "sent_thinking", "binding_beta_sent"),
+    (
+        (
+            "claude-sonnet-5-5",
+            {"type": "adaptive"},
+            _WEB_SEARCH_TOOL,
+            {"type": "adaptive", "block_binding": _DROP_MISMATCHED_BLOCKS},
+            True,
+        ),
+        (
+            "claude-sonnet-4-6",
+            {"type": "enabled", "budget_tokens": 1024},
+            _RETRIEVE_TOOL,
+            {"type": "enabled", "budget_tokens": 1024, "block_binding": _DROP_MISMATCHED_BLOCKS},
+            True,
+        ),
+        (
+            "claude-haiku-4-5",
+            {"type": "enabled", "budget_tokens": 1024},
+            _RETRIEVE_TOOL,
+            {"type": "enabled", "budget_tokens": 1024},
+            False,
+        ),
+        (
+            "claude-fable-5-2",
+            None,
+            _WEB_SEARCH_TOOL,
+            {"type": "adaptive", "block_binding": _DROP_MISMATCHED_BLOCKS},
+            True,
+        ),
+        ("claude-sonnet-4-6", None, _WEB_SEARCH_TOOL, None, False),
+        (
+            "claude-sonnet-5-5",
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+            _WEB_SEARCH_TOOL,
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+            True,
+        ),
+        ("claude-sonnet-5-5", {"type": "disabled"}, _WEB_SEARCH_TOOL, {"type": "between_tools"}, False),
+        (
+            "claude-sonnet-5-5",
+            {"type": "adaptive"},
+            {"name": "Bash", "input_schema": {"type": "object"}},
+            {"type": "adaptive"},
+            False,
+        ),
+    ),
+    ids=(
+        "web_search_interception",
+        "callback_retrieval_tool",
+        "no_adaptive_thinking",
+        "omitted_on_model_thinking_by_default",
+        "omitted_on_model_thinking_when_asked",
+        "caller_binding",
+        "thinking_off",
+        "client_tool",
+    ),
+)
+async def test_anthropic_messages_carrying_a_tool_litellm_runs_let_the_provider_drop_mismatched_thinking(
+    model: str,
+    thinking: Mapping[str, object] | None,
+    tool: Mapping[str, object],
+    sent_thinking: object,
+    binding_beta_sent: bool,
+) -> None:
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.types.llms.anthropic import ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER
+
+    upstream: Final = Mock(return_value=httpx.Response(200, json=_messages_reply("msg_1", 10, 1)))
+    logging_obj: Final = _first_round([{"role": "user", "content": "hi"}])
+    logging_obj.dynamic_success_callbacks = [_RetrievalCallback()]
+
+    await BaseLLMHTTPHandler().async_anthropic_messages_handler(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_provider_config=AnthropicMessagesConfig(),
+        anthropic_messages_optional_request_params={
+            "max_tokens": 4096,
+            "tools": [tool],
+            **({} if thinking is None else {"thinking": thinking}),
+        },
+        custom_llm_provider="anthropic",
+        litellm_params=GenericLiteLLMParams(),
+        logging_obj=logging_obj,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(upstream)),
+        api_key="test-key",
+        kwargs={},
+    )
+
+    sent: Final[httpx.Request] = upstream.call_args.args[0]
+    assert json.loads(sent.content).get("thinking") == sent_thinking
+    assert (ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER in sent.headers.get("anthropic-beta", "")) is (
+        binding_beta_sent
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "thinking", "drop_path", "sent_thinking"),
+    (
+        ("claude-fable-5-2", None, "thinking", None),
+        ("claude-sonnet-5-5", {"type": "adaptive"}, "thinking.block_binding", {"type": "adaptive"}),
+    ),
+    ids=("thinking", "block_binding"),
+)
+async def test_a_deployment_dropping_thinking_keeps_it_out_of_a_request_carrying_a_tool_litellm_runs(
+    model: str, thinking: Mapping[str, object] | None, drop_path: str, sent_thinking: object
+) -> None:
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.types.llms.anthropic import ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER
+
+    upstream: Final = Mock(return_value=httpx.Response(200, json=_messages_reply("msg_1", 10, 1)))
+
+    await BaseLLMHTTPHandler().async_anthropic_messages_handler(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_provider_config=AnthropicMessagesConfig(),
+        anthropic_messages_optional_request_params={
+            "max_tokens": 4096,
+            "tools": [_WEB_SEARCH_TOOL],
+            **({} if thinking is None else {"thinking": thinking}),
+        },
+        custom_llm_provider="anthropic",
+        litellm_params=GenericLiteLLMParams(additional_drop_params=[drop_path]),
+        logging_obj=_first_round([{"role": "user", "content": "hi"}]),
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(upstream)),
+        api_key="test-key",
+        kwargs={},
+    )
+
+    sent: Final[httpx.Request] = upstream.call_args.args[0]
+    assert json.loads(sent.content).get("thinking") == sent_thinking
+    assert ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER not in sent.headers.get("anthropic-beta", "")
 
 
 @pytest.mark.asyncio
@@ -6527,6 +6685,100 @@ async def test_anthropic_agentic_follow_up_keeps_the_first_rounds_spend_row_on_i
     first_round_row: Final = first_round._anthropic_messages_logged_response(result=served).model_dump()
     first_round_id: Final = get_spend_logs_id("anthropic_messages", first_round_row, {"litellm_call_id": "first-round"})
     assert first_round_id == "msg_first_round"
+
+
+_THINKING_BOUND_ELSEWHERE: Final = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "message": "messages.1.content.0: The thinking block is bound to a different conversation.",
+    },
+}
+
+
+def _first_round(messages: Sequence[Mapping[str, object]]) -> LiteLLMLoggingObj:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-5-5",
+        messages=list(messages),
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="first-round",
+        function_id="first-round",
+    )
+    logging_obj.optional_params = {}
+    return logging_obj
+
+
+def _sent_block_types(body: Mapping[str, object]) -> list[str]:
+    messages: Final = TypeAdapter(list[dict[str, object]]).validate_python(body["messages"])
+    contents: Final = [message["content"] for message in messages if isinstance(message["content"], list)]
+    return [block["type"] for block in TypeAdapter(list[dict[str, object]]).validate_python(list(chain(*contents)))]
+
+
+_SEARCHED_ROUND: Final = (
+    {"role": "user", "content": "search"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "look it up", "signature": "sig-first-round"},
+            {"type": "tool_use", "id": "toolu_1", "name": "litellm_web_search", "input": {"query": "q"}},
+        ],
+    },
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "result"}]},
+)
+
+
+async def _serve_follow_up(
+    upstream: Callable[[httpx.Request], httpx.Response], optional_params: Mapping[str, object]
+) -> object:
+    return await BaseLLMHTTPHandler()._execute_anthropic_agentic_plan(
+        plan=AgenticLoopPlan(
+            run_agentic_loop=True, request_patch=AgenticLoopRequestPatch(messages=list(_SEARCHED_ROUND))
+        ),
+        model="anthropic/claude-sonnet-5-5",
+        messages=list(_SEARCHED_ROUND[:1]),
+        anthropic_messages_optional_request_params=optional_params,
+        logging_obj=_first_round(_SEARCHED_ROUND[:1]),
+        kwargs={"api_key": "test-key", "client": AsyncHTTPHandler(transport=httpx.MockTransport(upstream))},
+        depth=0,
+        max_loops=3,
+        fingerprints=[],
+        fingerprint="fp",
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_agentic_follow_up_lets_the_provider_drop_thinking_bound_to_the_first_round() -> None:
+    upstream: Final = Mock(return_value=httpx.Response(200, json=_messages_reply("msg_follow_up", 300, 30)))
+
+    served: Final = await _serve_follow_up(upstream, {"thinking": {"type": "adaptive"}})
+
+    assert isinstance(served, dict)
+    assert served["id"] == "msg_follow_up"
+    sent: Final = json.loads(upstream.call_args.args[0].content)
+    assert sent["thinking"] == {"type": "adaptive", "block_binding": _DROP_MISMATCHED_BLOCKS}
+    assert _sent_block_types(sent) == ["thinking", "tool_use", "tool_result"]
+    assert upstream.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_agentic_follow_up_without_a_thinking_setting_is_sent_again_without_thinking() -> None:
+    upstream: Final = Mock(
+        side_effect=(
+            httpx.Response(400, json=_THINKING_BOUND_ELSEWHERE),
+            httpx.Response(200, json=_messages_reply("msg_follow_up", 300, 30)),
+        )
+    )
+
+    served: Final = await _serve_follow_up(upstream, {})
+
+    assert isinstance(served, dict)
+    assert served["id"] == "msg_follow_up"
+    assert [_sent_block_types(json.loads(call.args[0].content)) for call in upstream.call_args_list] == [
+        ["thinking", "tool_use", "tool_result"],
+        ["tool_use", "tool_result"],
+    ]
 
 
 class _PlannedChatLoop(CustomLogger):

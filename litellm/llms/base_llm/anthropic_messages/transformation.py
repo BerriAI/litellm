@@ -161,6 +161,9 @@ class BaseAnthropicMessagesConfig(ABC):
     def is_native_messages_route(self) -> bool:
         return True
 
+    def takes_thinking_block_binding(self) -> bool:
+        return True
+
     def handles_web_search_natively(self) -> bool:
         """
         Whether the upstream this config routes to executes ``web_search`` tools

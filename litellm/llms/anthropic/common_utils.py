@@ -7,7 +7,8 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Container, Iterable, Mapping, MutableMapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse, takewhile
@@ -20,7 +21,7 @@ from pydantic import BeforeValidator, ConfigDict, Field, JsonValue, StrictBool, 
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._internal_context import in_unsent_transform
+from litellm._internal_context import in_unsent_transform, litellm_built_history
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers, resolve_beta_provider
 from litellm.constants import (
     ADVISOR_NATIVE_PROVIDERS,
@@ -119,6 +120,7 @@ if TYPE_CHECKING:
     from litellm.router_api import RouterRegistry
 
 _MessageT = TypeVar("_MessageT")
+_SentT = TypeVar("_SentT")
 
 DROP_FORCED_TOOL_CHOICE_WARNING: Final = (
     "Downgrading forced tool_choice to 'auto' for model=%s (drop_params=True): this model rejects tool_choice type "
@@ -1550,6 +1552,17 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         )
 
     @staticmethod
+    def ignores_disabled_thinking(thinking: Mapping[str, object] | None, model: str, custom_llm_provider: str) -> bool:
+        return (
+            thinking is not None
+            and thinking.get("type") == "disabled"
+            and AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider)
+            and not AnthropicModelInfo.supports_model_capability(
+                model, "supports_between_tools_thinking", custom_llm_provider
+            )
+        )
+
+    @staticmethod
     def map_disabled_thinking(
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in _maybe_drop_speed_param
@@ -2217,6 +2230,16 @@ def _native_advisor_upstream(model: object, provider: object) -> str | None:
     return model.removeprefix(f"{declared}/") if declared in ADVISOR_NATIVE_PROVIDERS else None
 
 
+def routed_advisor_deployments(
+    registry: "RouterRegistry", advisor_model: str, request: Mapping[str, object]
+) -> Sequence[Mapping[str, object]]:
+    """The deployments the proxy router can send an advisor call to: the group it names for this caller, else
+    the wildcard routes it matches, each with the settings the router merges into the call."""
+    return _deployments_for_request(registry, advisor_model, request) or registry.deployments(
+        advisor_model, source="wildcard", team_id=get_request_team_id(request)
+    )
+
+
 def _deployments_for_request(
     registry: "RouterRegistry", advisor_model: str, request: Mapping[str, object] | None
 ) -> Sequence[Mapping[str, object]]:
@@ -2736,6 +2759,15 @@ def is_anthropic_thinking_strip_error(error_text: str) -> bool:
     )
 
 
+def anthropic_request_errors_on_thinking_binding_mismatch(request_body: object) -> bool:
+    """``thinking.block_binding.prefix_mismatch_behavior: error`` is the caller asking
+    for the 400, so a retry that strips thinking must not override it."""
+    body: Final = validated_object_mapping(request_body)
+    thinking: Final = validated_object_mapping(body.get("thinking")) if body is not None else None
+    binding: Final = validated_object_mapping(thinking.get("block_binding")) if thinking is not None else None
+    return binding is not None and binding.get("prefix_mismatch_behavior") == "error"
+
+
 def stripped_thinking_after(earlier_error_texts: Iterable[str]) -> bool:
     return any(is_anthropic_thinking_strip_error(earlier) for earlier in earlier_error_texts)
 
@@ -3084,6 +3116,140 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
         data["messages"] = strip_thinking_blocks_from_anthropic_messages(msgs)
     if not has_clear_thinking_edit(data):
         data.pop("thinking", None)
+
+
+def anthropic_messages_request_without_thinking(request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = as_object_list(request.get("messages"))
+    keeps_thinking: Final = has_clear_thinking_edit(request)
+    return MappingProxyType(
+        {
+            **{key: value for key, value in request.items() if key != "thinking" or keeps_thinking},
+            **({} if messages is None else {"messages": strip_thinking_blocks_from_anthropic_messages(messages)}),
+        }
+    )
+
+
+_ADAPTIVE_THINKING: Final[Mapping[str, object]] = MappingProxyType({"type": "adaptive"})
+
+
+def _thinking_the_call_sends(
+    request: Mapping[str, object], model: str, custom_llm_provider: str
+) -> Mapping[str, object] | None:
+    """A request that sets no thinking sends what its ``reasoning_effort`` maps to, and a model that thinks by default
+    reads a missing setting, or a ``disabled`` one it cannot honor, as adaptive."""
+    requested: Final = request.get("thinking")
+    thinking: Final = as_str_mapping(requested)
+    if requested is not None and not AnthropicModelInfo.ignores_disabled_thinking(thinking, model, custom_llm_provider):
+        return thinking
+    reasoning_effort: Final = request.get("reasoning_effort")
+    if requested is None and isinstance(reasoning_effort, str):
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+        return (
+            None
+            if reasoning_effort == "none"
+            else AnthropicConfig.map_reasoning_effort(reasoning_effort, model, custom_llm_provider)
+        )
+    return _ADAPTIVE_THINKING if AnthropicModelInfo.thinks_by_default(model, custom_llm_provider) else None
+
+
+def _sent_on_native_messages(model: str, custom_llm_provider: str, api_base: str | None) -> bool:
+    from litellm.llms.anthropic.messages.native.utils import provider_messages_config
+
+    config: Final = provider_messages_config(model, custom_llm_provider or inferred_provider(model), api_base)
+    return config is not None and config.is_native_messages_route() and config.takes_thinking_block_binding()
+
+
+def anthropic_request_dropping_mismatched_thinking(
+    request: Mapping[str, object], model: str, custom_llm_provider: str, api_base: str | None
+) -> Mapping[str, object]:
+    """The provider drops only the thinking blocks bound to another prefix, keeping a binding the caller set. Only
+    Claude's adaptive thinking models check the prefix, and only a native Messages route to a provider that serves
+    Claude sends the setting as written, since a chat adapter rejects or rewrites ``thinking``."""
+    if not AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider) or not _sent_on_native_messages(
+        model, custom_llm_provider, api_base
+    ):
+        return request
+    thinking: Final = _thinking_the_call_sends(request, model, custom_llm_provider)
+    if thinking is None or thinking.get("type") not in ("adaptive", "enabled") or "block_binding" in thinking:
+        return request
+    return MappingProxyType(
+        {**request, "thinking": {**thinking, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}}
+    )
+
+
+def _litellm_params_of(deployment: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = deployment.get("litellm_params")
+    return _REQUEST_MAPPING.validate_python(params) if isinstance(params, dict) else MappingProxyType({})
+
+
+def _as_routed_to(request: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
+    """The router fills a thinking setting the request leaves out from the deployment's own."""
+    params: Final = _litellm_params_of(deployment)
+    if "thinking" in request or "thinking" not in params:
+        return request
+    return MappingProxyType({**request, "thinking": params["thinking"]})
+
+
+def _requested_route(request: Mapping[str, object]) -> tuple[str, str, str | None]:
+    model: Final = request.get("model")
+    custom_llm_provider: Final = request.get("custom_llm_provider")
+    api_base: Final = request.get("api_base")
+    return (
+        model if isinstance(model, str) else "",
+        custom_llm_provider if isinstance(custom_llm_provider, str) else "",
+        api_base if isinstance(api_base, str) else None,
+    )
+
+
+async def send_dropping_mismatched_thinking(
+    send: Callable[[Mapping[str, object]], Awaitable[_SentT]],
+    request: Mapping[str, object],
+    *,
+    caller_request: Mapping[str, object],
+    deployments: Sequence[Mapping[str, object]] | None = None,
+) -> _SentT:
+    """For a request LiteLLM built, whose thinking the provider binds to a prefix the caller never sent. One
+    with no thinking setting to carry the binding is resent once without thinking. A request the proxy router
+    sends to one of ``deployments`` gets the drop at send time on the deployment the router picks, a fallback
+    included, with that deployment's own thinking setting, and no resend when any of them asks for the binding
+    error."""
+    pinned: Final = anthropic_request_errors_on_thinking_binding_mismatch(caller_request) or any(
+        anthropic_request_errors_on_thinking_binding_mismatch(_as_routed_to(request, deployment))
+        for deployment in deployments or ()
+    )
+    routed: Final = deployments is not None
+    bound: Final = (
+        request
+        if pinned or routed
+        else anthropic_request_dropping_mismatched_thinking(request, *_requested_route(request))
+    )
+    with litellm_built_history() if routed and not pinned else nullcontext():
+        try:
+            return await send(bound)
+        except litellm.BadRequestError as error:
+            unbound: Final = anthropic_messages_request_without_thinking(bound)
+            if not is_anthropic_thinking_binding_mismatch_error(str(error)) or pinned or unbound == bound:
+                raise
+            _record_thinking_strip(caller_request.get("litellm_logging_obj"), error)
+            return await send(unbound)
+
+
+def _record_thinking_strip(logging_obj: object, error: Exception) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.recovered_provider_errors import build_recovered_provider_error_from_exception
+
+    if not isinstance(logging_obj, Logging):
+        return
+    existing: Final = tuple(logging_obj.recovered_provider_errors or ())
+    logging_obj.record_recovered_provider_errors(
+        (
+            *existing,
+            build_recovered_provider_error_from_exception(
+                error=error, attempt=len(existing) + 1, trigger="thinking_strip"
+            ),
+        )
+    )
 
 
 _THINKING_BLOCK_LOCATION: Final = re.compile(r"messages\.(\d+)\.content\.(\d+)")

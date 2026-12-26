@@ -143,7 +143,10 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
     snapshot_original_request_before_retry,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
+from litellm.llms.anthropic.common_utils import (
+    anthropic_request_dropping_mismatched_thinking,
+    merge_anthropic_beta_headers,
+)
 from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
@@ -765,6 +768,22 @@ class _SignedBodyKwargs(TypedDict, total=False):
 
 class _AgenticLoopParamsView(TypedDict):
     agentic_loop_params: ReadOnly[AgenticLoopParams]
+
+
+async def _acreate_anthropic_messages(
+    request: Mapping[str, object],
+) -> AnthropicMessagesResponse | AsyncIterator[object]:
+    from litellm.anthropic_interface import messages as anthropic_messages
+
+    return await anthropic_messages.acreate(**request)
+
+
+async def _acreate_anthropic_agentic_follow_up(
+    request: Mapping[str, object],
+) -> AnthropicMessagesResponse | AsyncIterator[object]:
+    from litellm.llms.anthropic.common_utils import send_dropping_mismatched_thinking
+
+    return await send_dropping_mismatched_thinking(_acreate_anthropic_messages, request, caller_request=request)
 
 
 _GOAWAY_RETRY_MESSAGE: Final = "Vector store search connection was closed by an HTTP/2 GOAWAY, retrying once"
@@ -3260,19 +3279,31 @@ class BaseLLMHTTPHandler:
         merged_headers: Final = _merge_messages_header_sources(
             _header_items(forwarded_headers), _header_items(extra_headers_from_kwargs), provider_specific_headers
         )
-        filtered_params: Final = reduce(
-            delete_nested_value,
-            (path for path in iter_items(litellm_params.get("additional_drop_params") or ()) if isinstance(path, str)),
-            anthropic_messages_optional_request_params,
+        drop_paths: Final = tuple(
+            path for path in iter_items(litellm_params.get("additional_drop_params") or ()) if isinstance(path, str)
+        )
+        filtered_params: Final = reduce(delete_nested_value, drop_paths, anthropic_messages_optional_request_params)
+        bound_params: Final = (
+            reduce(
+                delete_nested_value,
+                drop_paths,
+                dict(
+                    anthropic_request_dropping_mismatched_thinking(
+                        anthropic_messages_optional_request_params, model, custom_llm_provider, api_base
+                    )
+                ),
+            )
+            if self.sends_history_litellm_built(logging_obj, filtered_params.get("tools"))
+            else filtered_params
         )
         stamp: Final = current_messages_key_hash_stamp()
         request_params: Final = (
             {
-                **filtered_params,
-                "metadata": {**(as_str_mapping(filtered_params.get("metadata")) or {}), "user_id": stamp.key_hash},
+                **bound_params,
+                "metadata": {**(as_str_mapping(bound_params.get("metadata")) or {}), "user_id": stamp.key_hash},
             }
             if stamp is not None and anthropic_messages_provider_config.is_native_messages_route()
-            else filtered_params
+            else bound_params
         )
         filters_beta_headers: Final = anthropic_messages_provider_config.should_filter_anthropic_beta_headers()
         if request_params.get("safeguards") is not None and filters_beta_headers:
@@ -6724,6 +6755,23 @@ class BaseLLMHTTPHandler:
         )
 
     @staticmethod
+    def sends_history_litellm_built(logging_obj: LiteLLMLoggingObj | None, tools: object) -> bool:
+        """A call LiteLLM makes with a history it built, or one carrying web search interception or a
+        server-fulfilled callback tool, whose loop edits the history it resends."""
+        from litellm._internal_context import in_litellm_built_history
+        from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+        from litellm.litellm_core_utils.prompt_templates.factory import has_tool_with_name
+
+        return (
+            in_litellm_built_history()
+            or has_tool_with_name(tools, LITELLM_WEB_SEARCH_TOOL_NAME)
+            or (
+                logging_obj is not None
+                and bool(BaseLLMHTTPHandler._server_fulfilled_tools_in_request(logging_obj, tools))
+            )
+        )
+
+    @staticmethod
     def _check_agentic_loop_safety(
         tool_calls: object,
         fingerprints: Sequence[str],
@@ -6835,8 +6883,6 @@ class BaseLLMHTTPHandler:
         stream: bool = False,
         callback: Optional["CustomLogger"] = None,
     ) -> object:
-        from litellm.anthropic_interface import messages as anthropic_messages
-
         patch: Final = plan.request_patch or AgenticLoopRequestPatch()
         if patch.messages is None:
             raise ValueError("Agentic loop plan missing patched messages")
@@ -6875,8 +6921,8 @@ class BaseLLMHTTPHandler:
         kwargs_for_followup["max_agentic_loops"] = max_loops
         kwargs_for_followup["_agentic_loop_fingerprints"] = [*fingerprints, fingerprint]
 
-        response: Final[AnthropicMessagesResponse | AsyncIterator[object]] = await anthropic_messages.acreate(
-            **{
+        response: Final = await _acreate_anthropic_agentic_follow_up(
+            {
                 "max_tokens": max_tokens,
                 "messages": patch.messages,
                 "model": patch.model or full_model_name,
