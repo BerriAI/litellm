@@ -16,6 +16,10 @@ from litellm.types.utils import StandardCallbackDynamicParams
 LITELLM_AGENT_PREFIX: Final = "litellm_agent/"
 
 
+def routes_behind_the_agent_prefix(model: object, custom_llm_provider: object) -> bool:
+    return isinstance(model, str) and model.startswith(LITELLM_AGENT_PREFIX) and custom_llm_provider is None
+
+
 class LiteLLMAgentModelResolver(CustomLogger):
     """
     CustomLogger that strips litellm_agent/ prefix from model names.

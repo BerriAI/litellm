@@ -10267,6 +10267,231 @@ async def test_acompletion_falls_back_to_a_model_behind_a_prompt_routing_prefix(
     assert tuple(body["model"] for body in _sent_bodies(requests)) == ("primary", "backup")
 
 
+_OPENAI_BLUE_REPLY: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-blue",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Blue"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+)
+_ANTHROPIC_BLUE_REPLY: Final = MappingProxyType(
+    {
+        "id": "msg_blue",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "Blue"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_a_litellm_agent_model_without_a_prompt_id_reaches_the_model_after_its_prefix(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async, model="litellm_agent/openai/gpt-4.1-mini", messages=[SKY_QUESTION], api_key="test-key"
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in openai_route.calls] == ["gpt-4.1-mini"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "litellm_proxy"])
+async def test_a_litellm_agent_model_name_sent_to_a_named_provider_keeps_its_prefix(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, custom_llm_provider: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    gateway_route: Final = respx_mock.post("https://gateway.test/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/support-bot",
+        messages=[SKY_QUESTION],
+        custom_llm_provider=custom_llm_provider,
+        api_base="https://gateway.test/v1",
+        api_key="gateway-key",
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in gateway_route.calls] == ["litellm_agent/support-bot"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_a_prompt_template_for_a_named_provider_keeps_the_full_litellm_agent_model_name(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    gateway_route: Final = respx_mock.post("https://gateway.test/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/support-bot",
+        messages=[SKY_QUESTION],
+        custom_llm_provider="litellm_proxy",
+        api_base="https://gateway.test/v1",
+        api_key="gateway-key",
+        prompt_id="one-word",
+        callbacks=[_SyncOnlyPromptManager()],
+    )
+
+    assert [json.loads(call.request.content) for call in gateway_route.calls] == [
+        {"model": "litellm_agent/support-bot", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_prompt_caching_for_a_named_provider_keeps_the_full_litellm_agent_model_name(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    anthropic_route: Final = respx_mock.post("https://gateway.test/v1/messages").respond(
+        200, json=dict(_ANTHROPIC_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/support-bot",
+        messages=[{"role": "system", "content": "You answer in colors. " * 400}, SKY_QUESTION],
+        custom_llm_provider="anthropic",
+        api_base="https://gateway.test",
+        api_key="gateway-key",
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+    )
+
+    sent: Final = [json.loads(call.request.content) for call in anthropic_route.calls]
+    assert [body["model"] for body in sent] == ["litellm_agent/support-bot"]
+    assert sent[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.asyncio
+async def test_a_router_reaches_the_provider_behind_an_agent_group_of_several_deployments_and_through_a_fallback(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        401, json={"error": {"message": "invalid key", "type": "authentication_error", "param": None, "code": None}}
+    )
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        200, json=dict(_ANTHROPIC_BLUE_REPLY)
+    )
+    agent: Final = {"model": "litellm_agent/anthropic/claude-haiku-5-5", "api_key": "anthropic-key"}
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "agent", "litellm_params": agent},
+            {"model_name": "agent", "litellm_params": agent},
+            {"model_name": "broken", "litellm_params": {"model": "openai/gpt-4.1-mini", "api_key": "bad-key"}},
+        ],
+        fallbacks=[{"broken": ["agent"]}],
+        num_retries=0,
+    )
+
+    await router.acompletion(model="agent", messages=[SKY_QUESTION])
+    await router.acompletion(model="broken", messages=[SKY_QUESTION])
+
+    assert len(openai_route.calls) == 1
+    assert [json.loads(call.request.content)["model"] for call in anthropic_route.calls] == [
+        "claude-haiku-5-5",
+        "claude-haiku-5-5",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_fallbacks_between_litellm_agent_models_reach_each_provider_without_a_prompt_id(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        401, json={"error": {"message": "invalid key", "type": "authentication_error", "param": None, "code": None}}
+    )
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        200, json=dict(_ANTHROPIC_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/openai/gpt-4.1-mini",
+        messages=[SKY_QUESTION],
+        api_key="bad-openai-key",
+        fallbacks=[{"model": "litellm_agent/anthropic/claude-haiku-5-5", "api_key": "anthropic-key"}],
+        max_retries=0,
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in openai_route.calls] == ["gpt-4.1-mini"]
+    assert [json.loads(call.request.content)["model"] for call in anthropic_route.calls] == ["claude-haiku-5-5"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_a_prompt_template_applies_behind_a_litellm_agent_prefix_on_sync_and_async_calls(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/openai/backup",
+        messages=[SKY_QUESTION],
+        prompt_id="one-word",
+        callbacks=[_SyncOnlyPromptManager()],
+        api_key="test-key",
+    )
+
+    assert [json.loads(call.request.content) for call in openai_route.calls] == [
+        {"model": "backup", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize(
+    "caching_params",
+    [{"cache_control_injection_points": [{"location": "message", "role": "system"}]}, {"enable_prompt_caching": True}],
+    ids=["injection-points", "enable-prompt-caching"],
+)
+async def test_prompt_caching_applies_behind_a_litellm_agent_prefix_on_sync_and_async_calls(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, caching_params: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        200, json=dict(_ANTHROPIC_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/anthropic/claude-haiku-5-5",
+        messages=[{"role": "system", "content": "You answer in colors. " * 400}, SKY_QUESTION],
+        api_key="anthropic-key",
+        **caching_params,
+    )
+
+    sent: Final = [json.loads(call.request.content) for call in anthropic_route.calls]
+    assert [body["model"] for body in sent] == ["claude-haiku-5-5"]
+    assert sent[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
 @pytest.mark.asyncio
 async def test_acompletion_without_a_model_raises_a_bad_request_error() -> None:
     with pytest.raises(litellm.BadRequestError):
