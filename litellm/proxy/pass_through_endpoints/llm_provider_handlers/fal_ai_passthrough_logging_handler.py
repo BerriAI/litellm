@@ -8,6 +8,7 @@ import httpx
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.image.providers.fal_ai import (
+    fal_ai_job_endpoint,
     fal_ai_passthrough_cost,
     fal_ai_passthrough_result_cost,
     fal_ai_queue_base,
@@ -33,11 +34,6 @@ def _upstream_path(url_route: str) -> str:
     return raw_path.removeprefix(f"{base_path}/") if base_path else raw_path
 
 
-def _is_result_path(upstream_path: str) -> bool:
-    request_path: Final = upstream_path.partition("/requests/")[2]
-    return bool(request_path) and "/" not in request_path
-
-
 class FalAIPassthroughLoggingHandler:
     @staticmethod
     def is_fal_ai_route(url_route: str, custom_llm_provider: str | None) -> bool:
@@ -54,11 +50,10 @@ class FalAIPassthroughLoggingHandler:
         settles_job: bool = False,
     ) -> PassThroughEndpointLoggingTypedDict:
         upstream_path: Final = _upstream_path(url_route)
-        app: Final = upstream_path.partition("/requests/")[0]
+        job: Final = fal_ai_job_endpoint(upstream_path)
+        app: Final = upstream_path if job is None else job.app
         submitted_model: Final = request_body.get("model")
         model: Final = submitted_model if settles_job and isinstance(submitted_model, str) else app
-        is_submit: Final = "/requests/" not in upstream_path
-        is_result: Final = settles_job and _is_result_path(upstream_path)
         response: Final = ImageResponse(
             data=tuple(
                 ImageObject(url=url)
@@ -69,9 +64,9 @@ class FalAIPassthroughLoggingHandler:
         )
         response_cost: Final = (
             fal_ai_passthrough_cost(model, request_body)
-            if is_submit
+            if job is None
             else fal_ai_passthrough_result_cost(app, response_headers)
-            if is_result
+            if settles_job and job.is_result
             else None
         )
         response._hidden_params["response_cost"] = response_cost  # pyright: ignore[reportPrivateUsage]  # the logger reads a precomputed cost off the response's hidden params

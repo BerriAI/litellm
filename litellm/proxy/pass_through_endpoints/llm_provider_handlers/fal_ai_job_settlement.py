@@ -7,6 +7,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.cost.image.providers.fal_ai import (
     FAL_BILLABLE_UNITS_HEADER,
+    fal_ai_job_endpoint,
     fal_ai_passthrough_bills_from_result,
     fal_ai_queue_base,
     fal_ai_reports_billable_units,
@@ -40,7 +41,7 @@ def _pass_through_client() -> httpx.AsyncClient:
 
 def _queue_path(url: httpx.URL) -> str:
     base_path: Final = httpx.URL(fal_ai_queue_base()).path.strip("/")
-    path: Final = url.path.strip("/")
+    path: Final = url.raw_path.partition(b"?")[0].decode("ascii").strip("/")
     return path.removeprefix(f"{base_path}/") if base_path else path
 
 
@@ -50,7 +51,7 @@ def fal_ai_job_submitted(
     """The (model, request id, requests collection URL) of a submit whose price fal only reports once it finishes."""
     model: Final = _queue_path(create_request.url)
     request_id: Final = None if response_body is None else response_body.get("request_id")
-    if create_request.method != "POST" or "/requests/" in f"/{model}/":
+    if create_request.method != "POST" or fal_ai_job_endpoint(model) is not None:
         return None
     if not isinstance(request_id, str) or not is_pollable_response_id(request_id):
         return None
@@ -66,13 +67,16 @@ def is_fal_ai_job(creator: BackgroundResponseCreator) -> bool:
 
 def fal_ai_job_result_read(response: httpx.Response) -> tuple[str, Mapping[str, object]] | None:
     """The (request id, settlement body) of a finished result a client read, which bills a job the polls gave up on."""
-    app, _, request_id = _queue_path(response.request.url).partition("/requests/")
+    job: Final = fal_ai_job_endpoint(_queue_path(response.request.url))
     headers: Final = dict(response.headers)
     if response.request.method != "GET" or not response.is_success or not fal_ai_reports_billable_units(headers):
         return None
-    if not app or not is_pollable_response_id(request_id):
+    if job is None or not job.is_result or not is_pollable_response_id(job.request_id):
         return None
-    return request_id, {"status": FAL_AI_JOB_COMPLETED, FAL_BILLABLE_UNITS_HEADER: headers[FAL_BILLABLE_UNITS_HEADER]}
+    return job.request_id, {
+        "status": FAL_AI_JOB_COMPLETED,
+        FAL_BILLABLE_UNITS_HEADER: headers[FAL_BILLABLE_UNITS_HEADER],
+    }
 
 
 def fal_ai_settlement_headers(creator: BackgroundResponseCreator, polled: Mapping[str, object]) -> Mapping[str, str]:

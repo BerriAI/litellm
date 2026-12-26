@@ -56,6 +56,7 @@ from litellm.constants import (
     REDACTED_HEADER_VALUE,
 )
 from litellm.cost.image.providers.fal_ai import (
+    fal_ai_job_endpoint,
     fal_ai_passthrough_bills_from_result,
     fal_ai_passthrough_cost,
     fal_ai_queue_base,
@@ -923,7 +924,7 @@ async def fal_ai_proxy_route(
         )
     upstream_endpoint: Final = _fal_upstream_endpoint(updated_url)
     if (
-        "/requests/" not in upstream_endpoint
+        fal_ai_job_endpoint(upstream_endpoint) is None
         and not fal_ai_passthrough_bills_from_result(upstream_endpoint)
         and fal_ai_passthrough_cost(upstream_endpoint, await read_request_body(request)) is None
     ):
