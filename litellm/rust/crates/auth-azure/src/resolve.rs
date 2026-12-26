@@ -385,6 +385,20 @@ pub(crate) fn select_auth_plan(
     );
 
     if inputs.azure_ad_token_provider.is_none()
+        && let Some(configured_token) = token.as_ref().filter(|token| {
+            token.source() != InputSource::Environment
+                && !token.value().expose().starts_with("oidc/")
+        })
+    {
+        return Ok(AzureCredentialPlan::Supplied(configured_token.clone().map(
+            |token| ResolvedCredential::AccessToken {
+                token,
+                expires_on: None,
+            },
+        )));
+    }
+
+    if inputs.azure_ad_token_provider.is_none()
         && let (Some(tenant_id), Some(client_id), Some(client_secret)) =
             (tenant_id.clone(), client_id.clone(), client_secret)
     {
@@ -808,6 +822,63 @@ mod tests {
             select_auth_plan(&inputs, &|_| None).unwrap(),
             AzureCredentialPlan::Supplied(_)
         ));
+    }
+
+    #[rstest::rstest]
+    #[case::a_deployment_token_outranks_client_secret_from_the_environment(
+        json!({"azure_ad_token": "token"}),
+        InputSource::Deployment,
+        &[("AZURE_TENANT_ID", "tenant"), ("AZURE_CLIENT_ID", "client"), ("AZURE_CLIENT_SECRET", "secret")],
+        "supplied:token"
+    )]
+    #[case::a_request_token_outranks_client_secret_from_the_environment(
+        json!({"azure_ad_token": "token"}),
+        InputSource::Request,
+        &[("AZURE_TENANT_ID", "tenant"), ("AZURE_CLIENT_ID", "client"), ("AZURE_CLIENT_SECRET", "secret")],
+        "supplied:token"
+    )]
+    #[case::a_token_outranks_a_configured_client_secret(
+        json!({"azure_ad_token": "token", "tenant_id": "tenant", "client_id": "client", "client_secret": "secret"}),
+        InputSource::Deployment,
+        &[],
+        "supplied:token"
+    )]
+    #[case::an_environment_token_does_not_outrank_client_secret(
+        json!({"tenant_id": "tenant", "client_id": "client", "client_secret": "secret"}),
+        InputSource::Deployment,
+        &[("AZURE_AD_TOKEN", "environment-token")],
+        "native"
+    )]
+    fn a_configured_token_comes_before_client_secret(
+        #[case] params: serde_json::Value,
+        #[case] token_source: InputSource,
+        #[case] environment: &[(&str, &str)],
+        #[case] expected: &str,
+    ) {
+        let sources =
+            std::collections::BTreeMap::from([("azure_ad_token".to_string(), token_source)]);
+        let inputs =
+            AzureAuthInputs::from_sourced_optional_params(params.as_object().unwrap(), &sources)
+                .unwrap();
+        let plan = select_auth_plan(&inputs, &|name| {
+            environment
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+        .unwrap();
+
+        let observed = match plan {
+            AzureCredentialPlan::Supplied(credential) => match credential.value() {
+                ResolvedCredential::AccessToken { token, .. }
+                | ResolvedCredential::Static(token) => {
+                    format!("supplied:{}", token.expose())
+                }
+            },
+            AzureCredentialPlan::Native(_) => "native".to_string(),
+            _ => "other".to_string(),
+        };
+        assert_eq!(observed, expected);
     }
 
     #[test]

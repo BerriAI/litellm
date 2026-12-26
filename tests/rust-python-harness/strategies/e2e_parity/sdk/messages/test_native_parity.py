@@ -3501,12 +3501,24 @@ AZURE_AUTH_CASES: Final = (
         upstream=(),
     ),
     Case(
-        "azure_ai_token_refresh_outranks_a_static_token",
+        "azure_ai_static_token_outranks_token_refresh",
         _kw(api_key=None, azure_ad_token="entra-token"),
         model=AZURE_CLAUDE,
         settings=MappingProxyType({"enable_azure_ad_token_refresh": True}),
         env=MappingProxyType({"AZURE_CREDENTIAL": "ClientSecretCredential"}),
-        upstream=(),
+    ),
+    Case(
+        "azure_ai_static_token_outranks_the_host_client_secret",
+        _kw(api_key=None, azure_ad_token="entra-token"),
+        model=AZURE_CLAUDE,
+        env=MappingProxyType(
+            {
+                "AZURE_TENANT_ID": "t",
+                "AZURE_CLIENT_ID": "c",
+                "AZURE_CLIENT_SECRET": "s",
+                "AZURE_AUTHORITY_HOST": "http://127.0.0.1:9",
+            }
+        ),
     ),
     Case(
         "azure_ai_username_and_password_are_minted_by_python",
