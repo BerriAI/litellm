@@ -1,0 +1,48 @@
+# With check_url_model_against_key_models off, the proxy no longer holds a model the URL runs in place
+# of the body's to the caller's models. The Rust app serves no route that takes its model from the
+# URL, so it still holds the body's model to them, and a request naming one in the URL goes to Python.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+    - model_name: claude-down
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    check_url_model_against_key_models: false
+  general_settings:
+    master_key: gateway-key
+
+keys:
+  sk-claude: {models: [claude]}
+
+requests:
+  - name: a model on the key's list
+    headers: {authorization: Bearer sk-claude}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a model off the key's list
+    headers: {authorization: Bearer sk-claude}
+    body: {model: claude-down, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: models
+
+  - name: a model in the query
+    path: /v1/messages?model=claude-down
+    headers: {authorization: Bearer sk-claude}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: query
+
+  - name: a model in the path
+    path: /openai/deployments/claude-down/chat/completions
+    headers: {authorization: Bearer sk-claude}
+    body: {model: claude, messages: []}
+    expect: python
+    reason: route

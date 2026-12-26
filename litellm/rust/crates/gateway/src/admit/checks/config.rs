@@ -554,6 +554,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
         return_response_headers: _,
+        check_url_model_against_key_models: _,
         blog_posts_url: _,
         autorouter_presets_url: _,
         priority_reservation: _,
@@ -1024,6 +1025,16 @@ mod tests {
     #[case::response_headers_on_as_text("litellm_settings:\n  return_response_headers: \"True\"\n")]
     #[case::response_headers_off_as_text(
         "litellm_settings:\n  return_response_headers: \"false\"\n"
+    )]
+    #[case::url_models_checked("litellm_settings:\n  check_url_model_against_key_models: true\n")]
+    #[case::url_models_unchecked(
+        "litellm_settings:\n  check_url_model_against_key_models: false\n"
+    )]
+    #[case::url_models_unchecked_as_text(
+        "litellm_settings:\n  check_url_model_against_key_models: \"false\"\n"
+    )]
+    #[case::url_models_with_a_word_that_is_no_flag(
+        "litellm_settings:\n  check_url_model_against_key_models: \"maybe\"\n"
     )]
     #[case::s3_v2_alone("litellm_settings:\n  callbacks: [s3_v2]\n")]
     #[case::s3_v2_beside_the_dynamic_rate_limiter(

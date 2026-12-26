@@ -467,6 +467,8 @@ pub struct LiteLlmSettings {
     pub gemini_live_defer_setup: Option<bool>,
     #[serde_as(as = "LaxBool")]
     pub return_response_headers: Option<bool>,
+    #[serde_as(as = "LaxBool")]
+    pub check_url_model_against_key_models: Option<bool>,
     pub anthropic_prompt_caching_ttl: Option<String>,
     pub model_cost_map_url: Option<SecretValue>,
     pub blog_posts_url: Option<SecretValue>,
