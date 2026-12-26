@@ -116,4 +116,5 @@ async with client:
 
 export const marketplaceCommand = (): string => `/plugin marketplace add ${gatewayUrl()}/claude-code/marketplace.json`;
 
-export const skillInstallCommand = (skill: Plugin): string => formatInstallCommand(skill);
+export const skillInstallCommand = (skill: Plugin, marketplaceName: string): string =>
+  formatInstallCommand(skill, marketplaceName);

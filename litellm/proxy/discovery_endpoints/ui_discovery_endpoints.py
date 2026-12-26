@@ -6,6 +6,7 @@ from fastapi import APIRouter, Request, Response
 
 from litellm.proxy.auth.user_api_key_auth import has_iap_jwt
 from litellm.proxy.common_utils.claude_code_marketplace_auth import marketplace_auth_required
+from litellm.proxy.common_utils.claude_code_marketplace_name import marketplace_name
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_enabled
 from litellm.types.proxy.discovery_endpoints.ui_discovery_endpoints import (
@@ -64,4 +65,5 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
         mcp_stdio_enabled=is_mcp_stdio_enabled(),
         use_si_terminology=use_si_terminology,
         claude_code_marketplace_auth_required=marketplace_auth_required(),
+        claude_code_marketplace_name=marketplace_name(),
     )

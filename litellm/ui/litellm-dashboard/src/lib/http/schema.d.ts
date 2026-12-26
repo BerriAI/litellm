@@ -2808,6 +2808,9 @@ export interface paths {
          *     the key is authenticated and the catalog also holds the disabled plugins granted
          *     to it through `object_permission.skills` or an access group on the key or its team.
          *
+         *     The catalog is named `general_settings.claude_code_marketplace_name`, `litellm` by
+         *     default, and that name is the `<marketplace>` in install ids.
+         *
          *     With `general_settings.claude_code_marketplace_auth_required: true` the key must come
          *     in the `Authorization` or `x-litellm-api-key` header (Claude Code sends them from the
          *     marketplace source's `headers`), `?key=` is ignored, and a caller with no valid key
@@ -34662,6 +34665,12 @@ export interface components {
              */
             claude_code_marketplace_auth_required: boolean;
             /**
+             * Claude Code Marketplace Name
+             * @description The marketplace name GET /claude-code/marketplace.json reports. Claude Code registers the marketplace under it, and users type it after the @ in plugin install ids such as my-plugin@<name>. Letters, digits, '.', '_', and '-', starting with a letter or digit, with no '..'. Default is 'litellm'.
+             * @default litellm
+             */
+            claude_code_marketplace_name: string;
+            /**
              * Completion Model
              * @description proxy level default model for all chat completion calls
              */
@@ -56935,6 +56944,11 @@ export interface components {
              * @default false
              */
             claude_code_marketplace_auth_required: boolean;
+            /**
+             * Claude Code Marketplace Name
+             * @default litellm
+             */
+            claude_code_marketplace_name: string;
             /** Gateway Base Url */
             gateway_base_url?: string | null;
             /**

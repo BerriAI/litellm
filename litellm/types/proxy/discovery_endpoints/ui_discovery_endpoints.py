@@ -3,6 +3,7 @@ from typing import Final, Literal
 from pydantic import ConfigDict, Field
 
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.proxy.claude_code_endpoints import DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME
 from litellm.types.proxy.control_plane_endpoints import WorkerRegistryEntry
 
 UI_CONFIG_PATH: Final = "/.well-known/litellm-ui-config"
@@ -21,6 +22,7 @@ class UiDiscoveryEndpoints(LiteLLMBaseModel):
     mcp_stdio_enabled: bool = False
     use_si_terminology: bool = False
     claude_code_marketplace_auth_required: bool = False
+    claude_code_marketplace_name: str = DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME
     workers: list[WorkerRegistryEntry] = Field(default=[])
 
 

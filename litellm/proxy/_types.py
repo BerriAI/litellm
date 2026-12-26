@@ -106,6 +106,7 @@ from litellm.types.proxy.carried_budget_state import (
 from litellm.types.proxy.carried_budget_state import (
     UserBudgetSnapshot as UserBudgetSnapshot,  # noqa: PLC0414  # public re-export
 )
+from litellm.types.proxy.claude_code_endpoints import DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME, ClaudeCodeMarketplaceName
 from litellm.types.proxy.control_plane_endpoints import WorkerRegistryEntry
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
@@ -3186,6 +3187,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     claude_code_marketplace_auth_required: bool = Field(
         False,
         description="If True, GET /claude-code/marketplace.json requires a LiteLLM key in the Authorization or x-litellm-api-key header (?key= is not accepted) and answers 401 with WWW-Authenticate: Bearer without one, and GET /public/skill_hub returns an empty list. Default is False, which serves the enabled plugins to anyone.",
+    )
+    claude_code_marketplace_name: ClaudeCodeMarketplaceName = Field(
+        DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME,
+        description="The marketplace name GET /claude-code/marketplace.json reports. Claude Code registers the marketplace under it, and users type it after the @ in plugin install ids such as my-plugin@<name>. Letters, digits, '.', '_', and '-', starting with a letter or digit, with no '..'. Default is 'litellm'.",
     )
     disable_requester_ip_address_logging: bool | None = Field(
         None,

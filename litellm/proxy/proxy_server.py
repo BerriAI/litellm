@@ -7976,6 +7976,7 @@ class ProxyConfig:
                         "vector_store_deny_by_default",
                         "search_tool_deny_by_default",
                         "claude_code_marketplace_auth_required",
+                        "claude_code_marketplace_name",
                         "vertex_ai_pass_through_drop_anthropic_betas",
                         "request_tag_mappings",
                         "access_group_rules",
