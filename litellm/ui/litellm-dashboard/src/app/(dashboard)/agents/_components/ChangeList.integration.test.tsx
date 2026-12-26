@@ -86,6 +86,19 @@ describe("ChangeList", () => {
     await waitFor(() => expect(lookups().map((url) => url.searchParams.get("user_ids"))).toEqual(["kim,sam", "lee"]));
   });
 
+  it("wraps a long author email inside a width limit, so it cannot push the date out of view", async () => {
+    const email = "maximilian.alexander.featherstonehaugh+agent-change-requests@engineering.subsidiary.example.com";
+    answering(() => Response.json({ users: [{ user_id: "sam", user_email: email }] }));
+    renderWithProviders(<ChangeList admin userId="alex" onSelect={vi.fn()} />);
+
+    const [stacked, column] = await screen.findAllByText(email);
+    // Stacked under the title until the dialog is at its full width, where the column takes over.
+    expect(stacked).toHaveClass("md:hidden");
+    const cell = screen.getAllByRole("cell").find((item) => item.textContent === email);
+    expect(cell).toHaveClass("hidden", "md:table-cell");
+    expect(column).toHaveClass("max-w-44", "whitespace-normal", "wrap-anywhere");
+  });
+
   it("shows IDs when the people cannot be looked up", async () => {
     answering(() => Response.json({ detail: "no" }, { status: 403 }));
     renderWithProviders(<ChangeList admin userId="alex" onSelect={vi.fn()} />);
