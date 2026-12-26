@@ -6577,6 +6577,15 @@ def test_get_model_from_request_vertex_ai_passthrough(request_data, route, expec
     assert model == expected_model
 
 
+@pytest.mark.parametrize(
+    "route", ["/vertex_ai/v1/interactions", "/vertex-ai/v1beta1/projects/demo/locations/global/interactions/"]
+)
+@pytest.mark.parametrize("outer", [{}, {"model": "other"}])
+def test_vertex_interactions_authorize_the_forwarded_model(route: str, outer: dict[str, str]) -> None:
+    request_data: Final = {**outer, "custom_body": {"model": "named-model"}}
+    assert get_model_from_request(request_data, route) == "named-model"
+
+
 def test_request_cannot_select_subscription_billing() -> None:
     with pytest.raises(ValueError, match="anthropic_auth_type"):
         is_request_body_safe(

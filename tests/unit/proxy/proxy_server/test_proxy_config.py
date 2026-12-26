@@ -10125,3 +10125,43 @@ async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac
         start_as_fips_build(monkeypatch, False)
 
     assert set(sign_log.read_text().splitlines()) == {f"MY_PROVIDER_KEY {sign_module}"}
+
+
+@pytest.mark.asyncio
+async def test_startup_registers_vertex_passthrough_with_only_a_named_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import passthrough_endpoint_router
+
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr(passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
+    monkeypatch.setattr(passthrough_endpoint_router, "default_vertex_config", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setenv("TEST_VERTEX_PROJECT", "named-project")
+    config: Final = tmp_path / "vertex.yaml"
+    config.write_text(
+        """credential_list:
+  - credential_name: video
+    credential_info: {}
+    credential_values:
+      vertex_project: os.environ/TEST_VERTEX_PROJECT
+      vertex_location: global
+model_list:
+  - model_name: video
+    litellm_params:
+      model: vertex_ai/gemini-omni-flash-preview
+      use_in_pass_through: true
+      litellm_credential_name: video
+"""
+    )
+    router, _, _ = await ProxyConfig().load_config(router=None, config_file_path=str(config))
+    try:
+        deployment: Final = await router.select("video", kind="pass_through")
+        assert deployment["model_name"] == "video"
+        credentials: Final = passthrough_endpoint_router.get_vertex_credentials("named-project", "global")
+        assert credentials is not None
+        assert (credentials.vertex_project, credentials.vertex_location) == ("named-project", "global")
+    finally:
+        router.retire()

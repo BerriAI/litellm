@@ -29,12 +29,14 @@ from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
+    enums_fit,
     gemini_row_flag,
+    get_vertex_interaction_id_from_url,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
-    enums_fit,
     get_vertex_url,
     has_const,
+    is_vertex_interactions_route,
     needs_parameters_json_schema,
     parameters_json_schema_for,
     pop_vertex_request_labels,
@@ -4323,3 +4325,39 @@ def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -
     declared: Final = mapped["tools"][0]["function_declarations"][0]["parameters"]
     object_branch: Final = declared["properties"]["source"]["anyOf"][1]
     assert "evidence" in object_branch["properties"]
+
+
+@pytest.mark.parametrize(
+    "prefix", ["v1beta1", "/vertex_ai/v1beta1/projects/p/locations/global", "/vertex_ai/v1/projects/p/locations/global"]
+)
+@pytest.mark.parametrize(
+    ("suffix", "expected_id"),
+    [
+        ("", None),
+        ("?alt=sse", None),
+        ("/video-abc", "video-abc"),
+        ("/video-abc?alt=json", "video-abc"),
+        ("/video-abc/cancel", "video-abc"),
+        ("/video-abc/cancel?alt=json", "video-abc"),
+        ("/video-abc:cancel", "video-abc"),
+        ("/video-abc:cancel?alt=json", "video-abc"),
+    ],
+)
+def test_vertex_interactions_url_identifies_only_the_item_id(prefix: str, suffix: str, expected_id: str | None) -> None:
+    url: Final = f"{prefix}/interactions{suffix}"
+    assert is_vertex_interactions_route(url)
+    assert get_vertex_interaction_id_from_url(url) == expected_id
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/vertex_ai/v1/projects/p/locations/us/publishers/google/models/gemini-3.8-flash:generateContent",
+        "/vertex_ai/v1beta1/projects/interactions/locations/global/publishers/google/models/m:generateContent",
+        "v1/interactions/id/other",
+        "v1/models/test?next=/interactions/id/cancel",
+    ],
+)
+def test_other_routes_cannot_supply_an_interaction_id(url: str) -> None:
+    assert not is_vertex_interactions_route(url)
+    assert get_vertex_interaction_id_from_url(url) is None
