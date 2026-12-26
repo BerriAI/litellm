@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.litellm_core_utils.clientside_credential_handler import CALLER_ENDPOINTS, caller_connections
+from litellm.types.utils import CredentialItem
 from litellm.llms.bedrock.base_aws_llm import Boto3CredentialsInfo
 from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -557,6 +558,8 @@ PROXY_SESSION_TOKEN = "proxy-identity-session-token"
 CALLER_KEY_ID = "caller-own-key-id"
 CALLER_HOST = "https://caller-chosen.example"
 CALLER_PAIR = {"aws_access_key_id": CALLER_KEY_ID, "aws_secret_access_key": "caller-own-secret"}
+GATEWAY = "https://gw.corp.example"
+GATEWAY_PIN = {"api_base": "^https://gw\\.corp\\.example$"}
 
 
 @pytest.fixture
@@ -597,10 +600,6 @@ def _signing_key_id(request: httpx.Request) -> str:
         _through_proxy({"api_base": CALLER_HOST, "api_key": "caller-api-key"}),
         _through_proxy({"api_base": CALLER_HOST, "aws_access_key_id": CALLER_KEY_ID}),
         _through_proxy({"api_base": CALLER_HOST, **CALLER_PAIR, "aws_role_name": "caller-role"}),
-        _through_proxy(
-            {"api_base": CALLER_HOST, **CALLER_PAIR, "litellm_credential_name": "saved-aws-keys"},
-            {"api_base": CALLER_HOST, **CALLER_PAIR},
-        ),
         _through_proxy({"aws_bedrock_runtime_endpoint": CALLER_HOST}),
         _through_proxy({"api_base": CALLER_HOST, "aws_bedrock_runtime_endpoint": ""}),
         _through_proxy({"api_base": CALLER_HOST}, {"model": "fallback", "api_base": "HTTPS://CALLER-CHOSEN.EXAMPLE/"}),
@@ -610,18 +609,25 @@ def _signing_key_id(request: httpx.Request) -> str:
             {"model": "decoy", "api_base": CALLER_HOST, **CALLER_PAIR},
         ),
         _through_proxy({"api_base": "http://bedrock-agent-runtime.us-west-2.amazonaws.com"}),
+        _through_proxy({"api_base": "https://bedrock-agent-runtime.eu-central-1.amazonaws.com"}),
+        _through_proxy(
+            {"api_base": CALLER_HOST, "configurable_clientside_auth_params": [GATEWAY_PIN]}, {"api_base": CALLER_HOST}
+        ),
+        _through_proxy({"api_base": GATEWAY, "configurable_clientside_auth_params": [{"api_base": ".*"}]}),
     ],
     ids=[
         "no-credentials",
         "api-key-only",
         "key-id-only",
         "with-a-role",
-        "model-signs-with-a-saved-credential",
         "caller-runtime-endpoint",
         "caller-blanks-the-runtime-endpoint",
         "fallback-target-endpoint",
         "decoy-fallback-target-keys-beside-the-model-keys",
         "plain-http-aws-host",
+        "aws-host-without-a-pin",
+        "api-base-outside-the-admins-pin",
+        "pin-the-caller-sent-itself",
     ],
 )
 def test_a_caller_chosen_endpoint_without_only_the_callers_own_aws_key_pair_sends_nothing(proxy_aws_identity, call):
@@ -713,11 +719,62 @@ def test_a_fallback_target_endpoint_is_signed_with_the_callers_keys_sent_at_the_
     assert _signing_key_id(sent[0]) == CALLER_KEY_ID
 
 
-def test_a_caller_api_base_on_an_aws_bedrock_host_keeps_the_ambient_aws_identity(proxy_aws_identity):
+@pytest.mark.parametrize(
+    "endpoint, pin",
+    [
+        (GATEWAY, GATEWAY_PIN),
+        (
+            "https://bedrock-agent-runtime.us-west-2.amazonaws.com",
+            {"api_base": "^https://bedrock-agent-runtime\\.us-west-2\\.amazonaws\\.com/?$"},
+        ),
+    ],
+    ids=["admin-gateway", "aws-host"],
+)
+def test_an_api_base_the_admin_pinned_keeps_the_ambient_aws_identity(proxy_aws_identity, endpoint, pin):
     sent: list[httpx.Request] = []
-    aws_host = "https://bedrock-agent-runtime.us-west-2.amazonaws.com"
 
-    _assert_is_the_bedrock_ranking(_rerank(sent, **_through_proxy({"api_base": aws_host})))
+    _assert_is_the_bedrock_ranking(
+        _rerank(
+            sent,
+            **_through_proxy(
+                {"api_base": endpoint, "configurable_clientside_auth_params": [pin]}, {"api_base": endpoint}
+            ),
+        )
+    )
 
-    assert [str(request.url) for request in sent] == [f"{aws_host}/rerank"]
+    assert [str(request.url) for request in sent] == [f"{endpoint}/rerank"]
     assert _signing_key_id(sent[0]) == PROXY_KEY_ID
+
+
+def test_a_model_on_a_saved_credential_signs_a_caller_endpoint_with_only_the_callers_own_keys(
+    proxy_aws_identity, monkeypatch
+):
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="saved-aws-keys",
+                credential_info={},
+                credential_values={
+                    "aws_access_key_id": "saved-key-id",
+                    "aws_secret_access_key": "saved-secret",
+                    "aws_session_token": "saved-session-token",
+                },
+            )
+        ],
+    )
+    sent: list[httpx.Request] = []
+
+    _assert_is_the_bedrock_ranking(
+        _rerank(
+            sent,
+            **_through_proxy(
+                {"api_base": CALLER_HOST, "litellm_credential_name": "saved-aws-keys", **CALLER_PAIR},
+                {"api_base": CALLER_HOST, **CALLER_PAIR},
+            ),
+        )
+    )
+
+    assert _signing_key_id(sent[0]) == CALLER_KEY_ID
+    assert "x-amz-security-token" not in sent[0].headers

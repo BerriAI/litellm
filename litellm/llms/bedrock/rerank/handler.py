@@ -1,16 +1,16 @@
 import json
+import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
-from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.clientside_credential_handler import (
     caller_aws_key_pair,
+    caller_sent_clientside_auth_params,
     caller_sent_endpoint,
-    is_blank_credential,
     sent_aws_session_token,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from botocore.credentials import Credentials
 
 _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
+_PINS: Final = TypeAdapter(list[str | dict[str, object]], config=ConfigDict(hide_input_in_errors=True))
 _CALLER_ENDPOINT_WITHOUT_OWN_KEYS: Final = (
     "Rejected Request: a Bedrock rerank request sent to its own api_base or aws_bedrock_runtime_endpoint must sign "
     "with only its own aws_access_key_id and aws_secret_access_key (plus an optional aws_session_token), so the "
@@ -60,13 +61,36 @@ def _endpoint_source(api_base: str | None, runtime_endpoint: object) -> tuple[st
     return "api_base", api_base
 
 
+def _admin_pinned_api_base(endpoint: str, pins: object) -> bool:
+    try:
+        entries: Final = _PINS.validate_python(pins or [])
+    except ValidationError:
+        return False
+    patterns: Final = (entry.get("api_base") for entry in entries if isinstance(entry, Mapping))
+    return any(isinstance(pattern, str) and _matches_pin(endpoint, pattern) for pattern in patterns)
+
+
+def _matches_pin(endpoint: str, pattern: str) -> bool:
+    try:
+        return pattern == endpoint or re.match(pattern, endpoint) is not None
+    except re.error:
+        return False
+
+
 def _caller_chose_endpoint(api_base: str | None, optional_params: Mapping[str, object], request: object) -> bool:
     source: Final = _endpoint_source(api_base, optional_params.get("aws_bedrock_runtime_endpoint"))
     if source is None:
         return False
     field, endpoint = source
-    aws_host: Final = endpoint.lower().startswith("https://") and get_bedrock_host_region(endpoint) is not None
-    return not aws_host and caller_sent_endpoint(as_str_mapping(request), field, endpoint)
+    proxy_request: Final = as_str_mapping(request)
+    if not caller_sent_endpoint(proxy_request, field, endpoint):
+        return False
+    admin_pinned: Final = (
+        field == "api_base"
+        and not caller_sent_clientside_auth_params(proxy_request)
+        and _admin_pinned_api_base(endpoint, optional_params.get("configurable_clientside_auth_params"))
+    )
+    return not admin_pinned
 
 
 def _caller_key_pair(optional_params: Mapping[str, object], request: object) -> "Credentials | None":
@@ -76,8 +100,6 @@ def _caller_key_pair(optional_params: Mapping[str, object], request: object) -> 
     secret: Final = optional_params.get("aws_secret_access_key")
     token: Final = optional_params.get("aws_session_token")
     if not isinstance(key_id, str) or not isinstance(secret, str):
-        return None
-    if not is_blank_credential(optional_params.get("litellm_credential_name")):
         return None
     pair: Final = caller_aws_key_pair(as_str_mapping(request), key_id, secret)
     if pair is None or not frozenset(pair["aws_fields"]) <= _CALLER_SIGNING_FIELDS:

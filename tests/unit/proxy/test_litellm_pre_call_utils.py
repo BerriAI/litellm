@@ -1486,6 +1486,7 @@ async def test_credential_fields_name_the_stripped_fields_the_caller_sent(
                                 "aws_access_key_id": "caller-key-id",
                                 "aws_secret_access_key": "x",
                                 "aws_session_token": "t",
+                                "configurable_clientside_auth_params": [{"api_base": ".*"}],
                             },
                         }
                     ]
@@ -1517,6 +1518,7 @@ async def test_the_proxy_records_the_endpoints_and_key_pairs_the_caller_sent(
         (pair["aws_fields"], pair["aws_session_token_sha256"] is not None) for pair in recorded["aws_key_pairs"]
     ] == key_pairs
     assert "caller-key-id" not in json.dumps(recorded)
+    assert recorded.get("sent_clientside_auth_params", False) is ("user_config" in sent)
 
 
 async def _request_data_added_by_the_proxy(

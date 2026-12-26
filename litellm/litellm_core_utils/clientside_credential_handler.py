@@ -12,6 +12,8 @@ Ensures cooldowns are applied correctly.
 """
 
 import hashlib
+import hmac
+import secrets
 from collections.abc import Iterable, Mapping, MutableMapping
 from itertools import chain
 from types import MappingProxyType
@@ -110,13 +112,17 @@ class CallerAwsKeyPair(TypedDict):
 class CallerConnections(TypedDict):
     endpoints: ReadOnly[tuple[CallerEndpoint, ...]]
     aws_key_pairs: ReadOnly[tuple[CallerAwsKeyPair, ...]]
+    sent_clientside_auth_params: ReadOnly[bool]
 
 
 _CALLER_CONNECTIONS: Final = TypeAdapter(CallerConnections)
 
 
+_DIGEST_KEY: Final = secrets.token_bytes(32)
+
+
 def _sha256(*parts: str) -> str:
-    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+    return hmac.new(_DIGEST_KEY, "\0".join(parts).encode(), hashlib.sha256).hexdigest()
 
 
 def _sent_str(level: Mapping[str, object], key: str) -> str | None:
@@ -148,14 +154,19 @@ def _level_key_pair(level: Mapping[str, object]) -> tuple[CallerAwsKeyPair, ...]
 
 def caller_connections(levels: Iterable[Mapping[str, object]]) -> CallerConnections | None:
     """The endpoints and AWS key pairs the caller itself sent, at each level of its request body that can carry them
-    (the root, each fallback target, each user_config deployment). A key pair is kept only as digests of its exact
-    values, never the values. None when the caller sent no endpoint."""
+    (the root, each fallback target, each user_config deployment), and whether it sent its own
+    configurable_clientside_auth_params anywhere. A key pair is kept only as keyed digests of its exact values that
+    only this process can recompute, never the values. None when the caller sent no endpoint."""
     collected: Final = tuple(levels)
     endpoints: Final = tuple(chain.from_iterable(_level_endpoints(level) for level in collected))
     if not endpoints:
         return None
     return CallerConnections(
-        endpoints=endpoints, aws_key_pairs=tuple(chain.from_iterable(_level_key_pair(level) for level in collected))
+        endpoints=endpoints,
+        aws_key_pairs=tuple(chain.from_iterable(_level_key_pair(level) for level in collected)),
+        sent_clientside_auth_params=any(
+            not is_blank_credential(level.get("configurable_clientside_auth_params")) for level in collected
+        ),
     )
 
 
@@ -194,6 +205,11 @@ def caller_aws_key_pair(
     digest: Final = _sha256(key_id, secret)
     pairs: Final = recorded["aws_key_pairs"] if recorded is not None else ()
     return next((pair for pair in pairs if pair["aws_key_pair_sha256"] == digest), None)
+
+
+def caller_sent_clientside_auth_params(proxy_server_request: Mapping[str, object] | None) -> bool:
+    recorded: Final = _recorded(proxy_server_request)
+    return recorded is None or recorded["sent_clientside_auth_params"]
 
 
 def sent_aws_session_token(pair: CallerAwsKeyPair, token: str) -> bool:
