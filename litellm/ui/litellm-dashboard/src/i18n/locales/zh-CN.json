@@ -2194,6 +2194,124 @@
       }
     }
   },
+  "services": {
+    "title": "服务",
+    "intro": "智能体在会话中可以使用的 API 和数据库。LiteLLM 会为每个请求添加密钥，智能体不会看到密钥。",
+    "add": "添加服务",
+    "edit": "编辑",
+    "view": "查看",
+    "delete": "删除",
+    "actions": "打开 {{name}} 的操作菜单",
+    "loading": "正在加载服务…",
+    "inConfigFile": "配置文件",
+    "on": "已开启",
+    "off": "已关闭",
+    "turnOn": "要使用服务，请在代理的配置文件中设置 {{setting}}，然后重启代理。",
+    "columns": {
+      "service": "服务",
+      "type": "类型",
+      "address": "地址",
+      "key": "密钥",
+      "status": "状态",
+      "actions": "操作"
+    },
+    "types": {
+      "http": "HTTP API",
+      "postgres": "Postgres 数据库"
+    },
+    "sources": {
+      "default": "代理的密钥管理器",
+      "user": "每个人自己的密钥"
+    },
+    "places": {
+      "header": "请求头",
+      "basic": "Basic 认证",
+      "query": "查询参数"
+    },
+    "empty": {
+      "title": "暂无服务",
+      "body": "添加 API 或数据库，然后允许智能体和团队使用。"
+    },
+    "sections": {
+      "key": "密钥",
+      "requests": "允许的请求"
+    },
+    "fields": {
+      "name": "名称",
+      "type": "类型",
+      "url": "URL",
+      "extraHosts": "其他主机",
+      "host": "主机",
+      "database": "数据库",
+      "tls": "使用 TLS 加密连接",
+      "caCert": "CA 证书",
+      "source": "密钥来源",
+      "place": "密钥位置",
+      "headerName": "请求头名称",
+      "queryName": "参数名称",
+      "prefix": "密钥前的文本",
+      "username": "用户名",
+      "ref": "密钥名称",
+      "usernameRef": "用户名的密钥名称",
+      "passwordRef": "密码的密钥名称",
+      "methods": "方法",
+      "paths": "路径",
+      "needsApproval": "每次请求前先询问用户",
+      "howToUse": "给智能体的说明",
+      "enabled": "开启"
+    },
+    "hints": {
+      "name": "可使用小写字母、数字、连字符和下划线。之后无法更改。",
+      "extraHosts": "同一 API 的其他主机，每行一个。密钥也会发送到这些主机。",
+      "host": "如果端口不是 5432，请加上端口。",
+      "tls": "仅当数据库位于受信任的网络中时才关闭。",
+      "caCert": "PEM 文本。如果代理已信任该证书，请留空。",
+      "prefixes": "请输入已存储密钥的名称，切勿输入密钥本身。名称必须以下列之一开头：{{prefixes}}",
+      "noPrefixes": "目前还不能使用此处的密钥。请先在 general_settings 中设置 service_secret_prefixes。",
+      "eachPerson": "智能体首次需要密钥时，会请每个人连接自己的密钥。",
+      "eachPersonEdit": "更改地址或密钥位置会断开所有已连接密钥的用户。",
+      "username": "如果密钥同时包含两者（user:password），请留空。",
+      "requests": "智能体只能发送符合其中一条规则的请求。",
+      "paths": "每行一个。* 匹配路径的一段，位于末尾时匹配其下的所有内容。",
+      "howToUse": "会显示给智能体，例如何时使用它。"
+    },
+    "editor": {
+      "createTitle": "添加服务",
+      "readOnly": "此服务在代理的配置文件中设置，只能在那里更改。",
+      "cancel": "取消",
+      "close": "关闭",
+      "save": "保存",
+      "addKey": "再添加一个密钥",
+      "removeKey": "移除密钥 {{number}}",
+      "addRule": "再添加一条规则",
+      "removeRule": "移除规则 {{number}}"
+    },
+    "errors": {
+      "required": "必填",
+      "name": "请使用小写字母、数字、连字符和下划线，最多 64 个字符",
+      "url": "请输入 https 地址",
+      "refPrefix": "必须以下列之一开头：{{prefixes}}",
+      "noPrefixes": "此来源尚未允许任何密钥名称",
+      "methods": "请至少选择一种方法",
+      "paths": "请至少输入一个路径，且每个路径都必须以 / 开头"
+    },
+    "deleteModal": {
+      "title": "删除服务",
+      "message": "智能体会立即失去访问权限，用户为其连接的密钥也会被移除。",
+      "information": "服务信息"
+    },
+    "toasts": {
+      "saved": "已保存 {{name}}",
+      "deleted": "已删除 {{name}}"
+    },
+    "grant": {
+      "label": "允许的服务",
+      "agentHint": "此智能体在会话中可以使用的 API 和数据库。它所服务的团队也必须获准使用。",
+      "teamHint": "智能体为此团队工作时可以使用的 API 和数据库。智能体也必须获准使用。",
+      "placeholder": "选择服务（留空则不允许）",
+      "title": "服务"
+    }
+  },
   "artifacts": {
     "browse": {
       "library": "资料库",
@@ -9421,6 +9539,7 @@
         "agentic": "智能体应用",
         "agents": "智能体",
         "workflowRuns": "工作流运行记录",
+        "services": "服务",
         "memory": "记忆",
         "artifacts": "制品",
         "mcpServers": "MCP 服务器",
@@ -9473,6 +9592,7 @@
       "guardrails": "配置内容审核和安全护栏",
       "policies": "制定访问控制和使用策略",
       "searchTools": "配置 RAG 搜索和检索工具",
+      "services": "智能体无需查看密钥即可使用的 API 和数据库",
       "toolPolicies": "配置工具使用策略和权限",
       "vectorStores": "管理嵌入向量数据库",
       "newUsage": "查看用量分析和指标",

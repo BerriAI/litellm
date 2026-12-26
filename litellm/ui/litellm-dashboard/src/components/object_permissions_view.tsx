@@ -42,6 +42,7 @@ export function ObjectPermissionsView({
   const agentAccessGroups = objectPermission?.agent_access_groups || [];
   const searchTools = objectPermission?.search_tools || [];
   const skills = objectPermission?.skills || [];
+  const services = objectPermission?.services || [];
   const showsInheritedSkills = inheritedSkills !== undefined;
   const missingAccessGroupIds = unresolvedAccessGroupIds ?? [];
   const inheritedOnlySkills = (inheritedSkills ?? []).filter((grant) => !skills.includes(grant.id));
@@ -117,6 +118,12 @@ export function ObjectPermissionsView({
         <p className="text-sm font-medium text-foreground">{t("objectPermissionsView.skills.title")}</p>
         {skillsContent}
       </div>
+      {services.length > 0 && (
+        <div className="min-w-0 rounded-md border border-border p-4">
+          <p className="text-sm font-medium text-foreground">{t("services.grant.title")}</p>
+          <p className="mt-1 block text-xs break-words text-foreground">{services.join(", ")}</p>
+        </div>
+      )}
     </div>
   );
 

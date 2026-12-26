@@ -1,3 +1,4 @@
+import { serviceGrantChange } from "@/components/services/serviceGrant";
 import type { Agent } from "@/components/agents/types";
 import type { AgentCreateInfo } from "@/components/networking";
 import {
@@ -118,6 +119,7 @@ export const mapAgentCreate = (
     ...(Object.keys(toolPermissions).length ? { mcp_tool_permissions: toolPermissions } : {}),
     ...(entitlementModels.length ? { models: entitlementModels } : {}),
     ...(entitlementAgents.length ? { agents: entitlementAgents } : {}),
+    ...serviceGrantChange([], values.allowed_services),
   };
   if (Object.keys(objectPermission).length > 0) {
     agentData.object_permission = objectPermission;
@@ -185,7 +187,10 @@ export const mapAgentEdit = (
   if (typeof payload === "string") return payload;
   return {
     ...payload,
-    object_permission: buildMcpObjectPermission(values),
+    object_permission: {
+      ...buildMcpObjectPermission(values),
+      ...serviceGrantChange(agent.object_permission?.services, values.allowed_services),
+    },
     access_group_ids: values.access_group_ids ?? [],
   };
 };

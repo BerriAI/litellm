@@ -348,6 +348,7 @@ export const parseMcpPermissionsForForm = (agent: any) => ({
     toolsets: agent.object_permission?.mcp_toolsets ?? [],
   },
   mcp_tool_permissions: agent.object_permission?.mcp_tool_permissions ?? {},
+  allowed_services: agent.object_permission?.services ?? [],
 });
 
 /**

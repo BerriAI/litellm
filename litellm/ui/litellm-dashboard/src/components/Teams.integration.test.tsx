@@ -26,6 +26,9 @@ const responseFor = (url: string): object | object[] => {
   if (url.includes("/policies/list")) return { policies: [] };
   if (url.includes("/organization/list")) return { organizations: [] };
   if (url.includes("/team/new")) return { team_id: "new-team-1" };
+  if (url.includes("/management/v1/services")) {
+    return { services: [{ definition: { name: "stripe" }, in_config_file: false }], sources: [] };
+  }
   if (url.includes("/lens/service")) return { configured: true };
   if (url.includes("/default")) return { values: {} };
   if (url.includes("/litellm-ui-config")) return { server_root_path: "", proxy_base_url: "" };
@@ -50,6 +53,22 @@ afterEach(() => {
 });
 
 describe("Teams creation integration", () => {
+  it("grants the chosen services to the new team", async () => {
+    renderWithProviders(<Teams accessToken="sk-session-test" userID="test-admin" userRole="Admin" premiumUser />);
+    fireEvent.click(screen.getAllByRole("button", { name: /create team/i })[0]);
+    fireEvent.change(await screen.findByLabelText(/team name/i), { target: { value: "payments" } });
+    await userEvent.click(await screen.findByLabelText(/allowed services/i));
+    await userEvent.click(await screen.findByRole("option", { name: "stripe" }));
+    await userEvent.keyboard("{Escape}");
+    fireEvent.click(screen.getAllByRole("button", { name: /create team/i }).at(-1)!);
+
+    await waitFor(() =>
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/team/new"))).toBe(true),
+    );
+    const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes("/team/new"));
+    expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({ object_permission: { services: ["stripe"] } });
+  });
+
   it("defaults Lens tracing on without stamping a team override", async () => {
     renderWithProviders(<Teams accessToken="sk-session-test" userID="test-admin" userRole="Admin" premiumUser />);
     fireEvent.click(screen.getAllByRole("button", { name: /create team/i })[0]);

@@ -161,6 +161,7 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["prompts", "default"],
   ["router-settings", "default"],
   ["search-tools", "fill"],
+  ["services", "default"],
   ["skills", "default"],
   ["tag-management", "fill"],
   ["teams", "fill"],

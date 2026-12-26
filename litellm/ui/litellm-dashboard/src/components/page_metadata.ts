@@ -19,6 +19,7 @@ export const pageDescriptions: Record<string, ParseKeys> = {
   artifacts: "shell.pageDescriptions.artifacts",
   guardrails: "shell.pageDescriptions.guardrails",
   policies: "shell.pageDescriptions.policies",
+  services: "shell.pageDescriptions.services",
   "search-tools": "shell.pageDescriptions.searchTools",
   "tool-policies": "shell.pageDescriptions.toolPolicies",
   "vector-stores": "shell.pageDescriptions.vectorStores",

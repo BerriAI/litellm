@@ -11155,6 +11155,26 @@ export interface paths {
         patch: operations["update_customer_team_management_v1_customer_teams__customer_team_id__patch"];
         trace?: never;
     };
+    "/management/v1/services": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Manage Services
+         * @description Every service with its settings, and where the keys of new ones may be stored. Never a key.
+         */
+        get: operations["manage_services_management_v1_services_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/management/v1/spend_logs/end_users": {
         parameters: {
             query?: never;
@@ -44829,6 +44849,23 @@ export interface components {
             /** Last Authenticated At */
             last_authenticated_at?: string | null;
         };
+        /** ManagedService */
+        ManagedService: {
+            /** Definition */
+            definition: components["schemas"]["HttpService"] | components["schemas"]["PostgresService"];
+            /**
+             * In Config File
+             * @description Set in the config file, so it can only be changed there
+             */
+            in_config_file: boolean;
+        };
+        /** ManagedServicesResponse */
+        ManagedServicesResponse: {
+            /** Services */
+            services: components["schemas"]["ManagedService"][];
+            /** Sources */
+            sources: components["schemas"]["ServiceKeySource"][];
+        };
         /**
          * Mcp
          * @description Give the model access to additional tools via remote Model Context Protocol
@@ -53333,6 +53370,22 @@ export interface components {
             connected: boolean;
             /** Name */
             name: string;
+        };
+        /**
+         * ServiceKeySource
+         * @description A place where the shared keys of services can be stored.
+         */
+        ServiceKeySource: {
+            /**
+             * Name
+             * @description What a service writes as its `source`
+             */
+            name: string;
+            /**
+             * Prefixes
+             * @description Every `ref` has to start with one of these
+             */
+            prefixes: string[];
         };
         /** ServiceListing */
         ServiceListing: {
@@ -78614,6 +78667,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    manage_services_management_v1_services_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManagedServicesResponse"];
                 };
             };
         };
