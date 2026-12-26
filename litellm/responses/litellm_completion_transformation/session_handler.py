@@ -160,15 +160,13 @@ def _offers_remote_mcp(proxy_server_request: Mapping[str, object] | None) -> boo
     return any((as_str_mapping(tool) or {}).get("type") == "mcp" for tool in tools)
 
 
-def _may_hold_an_unreplayed_remote_mcp_step(
-    spend_log: Mapping[str, object], proxy_server_request: Mapping[str, object] | None
-) -> bool:
+def _ran_on_a_model_that_binds_thinking_blocks(spend_log: Mapping[str, object]) -> bool:
     from litellm.responses.litellm_completion_transformation.transformation import target_binds_thinking_blocks
 
     fields: Final = as_str_mapping(spend_log) or {}
     model: Final = fields.get("model")
     provider: Final = fields.get("custom_llm_provider")
-    return _offers_remote_mcp(proxy_server_request) and not target_binds_thinking_blocks(
+    return target_binds_thinking_blocks(
         model if isinstance(model, str) else "", provider if isinstance(provider, str) else None
     )
 
@@ -1012,6 +1010,10 @@ class ResponsesSessionHandler:
                     [_response_input_param],
                 )
 
+        offered_remote_mcp: Final = _offers_remote_mcp(proxy_server_request_dict)
+        ran_on_a_model_that_binds_thinking_blocks: Final = (
+            offered_remote_mcp and _ran_on_a_model_that_binds_thinking_blocks(spend_log)
+        )
         output_messages: Final = ResponsesSessionHandler._stored_output_messages(
             _stored_response(spend_log),
             tool_names,
@@ -1021,7 +1023,7 @@ class ResponsesSessionHandler:
             _custom_tool_names_declared_in(proxy_server_request_dict)
             if custom_tool_names is None
             else custom_tool_names,
-            _may_hold_an_unreplayed_remote_mcp_step(spend_log, proxy_server_request_dict),
+            offered_remote_mcp and not ran_on_a_model_that_binds_thinking_blocks,
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -1034,7 +1036,8 @@ class ResponsesSessionHandler:
                 replay_tool_search=True,
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
-                request_has_remote_mcp=_may_hold_an_unreplayed_remote_mcp_step(spend_log, proxy_server_request_dict),
+                request_has_remote_mcp=offered_remote_mcp,
+                target_binds_thinking_blocks=ran_on_a_model_that_binds_thinking_blocks,
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(

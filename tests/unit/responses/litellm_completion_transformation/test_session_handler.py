@@ -1,3 +1,4 @@
+import base64
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
@@ -3754,10 +3755,40 @@ def test_a_stored_turn_that_offered_remote_mcp_replays_every_block_of_a_model_th
         },
         proxy_server_request_dict={
             "input": [{"role": "user", "content": "Count the solutions, then record the result."}],
-            "tools": [_REMOTE_MCP_TOOL, {"type": "function", "name": "record_result", "parameters": {"type": "object"}}],
+            "tools": [
+                _REMOTE_MCP_TOOL,
+                {"type": "function", "name": "record_result", "parameters": {"type": "object"}},
+            ],
         },
         chat_completion_message_history=[],
     )
 
     assistants: Final = [message for message in history if message["role"] == "assistant"]
     assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+
+
+def test_a_stored_turn_whose_input_resent_an_older_models_remote_mcp_turn_replays_its_newest_thinking_block() -> None:
+    signature: Final = base64.b64encode(b"\x0a\x15\x32\x11claude-sonnet-4-6\x38\x00").decode()
+    blocks: Final = [
+        {"type": "thinking", "thinking": "Look first.", "signature": signature},
+        {"type": "thinking", "thinking": "Now pick one.", "signature": signature},
+    ]
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={"model": "claude-sonnet-5-6", "custom_llm_provider": "anthropic", "response": {}},
+        proxy_server_request_dict={
+            "input": [
+                {"role": "user", "content": "Read the wiki, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            "tools": [
+                _REMOTE_MCP_TOOL,
+                {"type": "function", "name": "record_result", "parameters": {"type": "object"}},
+            ],
+        },
+        chat_completion_message_history=[],
+    )
+
+    assistants: Final = [message for message in history if message["role"] == "assistant"]
+    assert [message["thinking_blocks"] for message in assistants] == [blocks[-1:]]
