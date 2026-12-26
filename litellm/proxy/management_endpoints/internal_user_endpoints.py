@@ -95,7 +95,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     resolve_key_allowed_ips,
     validated_customer_key_metadata,
 )
-from litellm.proxy.management_helpers.audit_logs import track_audit_task, with_audit_actor
+from litellm.proxy.management_helpers.audit_logs import is_audit_logging_enabled, track_audit_task, with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
 from litellm.proxy.management_helpers.bulk_user_deletion import delete_scope_error, delete_users_from_current_teams
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
@@ -2285,15 +2285,46 @@ def _audit_document(values: Mapping[str, object]) -> object:
     return safe_json_structure(jsonable_or_str(values), non_finite_as_null=True)
 
 
+def _canonical_json(document: object) -> str:
+    return json.dumps(json.loads(json.dumps(document), parse_int=float), sort_keys=True)
+
+
 def _bulk_user_audit_change(
     prior: "prisma_models.LiteLLM_UserTable", written: Mapping[str, object]
 ) -> UserAuditChange | None:
-    fields: Final = tuple(field for field in written if field != "user_id")
-    before: Final = _audit_document({field: attribute_or_none(prior, field) for field in fields})
-    after: Final = _audit_document({field: written[field] for field in fields})
-    if before == after:
+    before_row: Final = LiteLLM_UserTable.model_validate(prior.model_dump(exclude_none=True)).model_dump(
+        exclude_none=True
+    )
+    before: Final = _audit_document(before_row)
+    after: Final = _audit_document({**before_row, **written})
+    if _canonical_json(before) == _canonical_json(after):
         return None
     return UserAuditChange(user_id=prior.user_id, before_value=json.dumps(before), after_value=json.dumps(after))
+
+
+def _bulk_user_audit_changes(
+    prior_rows: "Sequence[prisma_models.LiteLLM_UserTable]", results: Sequence[UserUpdateResult]
+) -> tuple[UserAuditChange, ...]:
+    changes: Final = (
+        _bulk_user_audit_change(prior, result.updated_user or {})
+        for prior, result in zip(prior_rows, results, strict=True)
+    )
+    return tuple(change for change in changes if change is not None)
+
+
+async def _audit_bulk_user_update(
+    prior_rows: "Sequence[prisma_models.LiteLLM_UserTable]",
+    results: Sequence[UserUpdateResult],
+    litellm_changed_by: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    litellm_proxy_admin_name: str | None,
+) -> None:
+    await UserManagementEventHooks.create_internal_users_updated_audit_logs(
+        changes=await asyncio.to_thread(_bulk_user_audit_changes, prior_rows, results),
+        litellm_changed_by=litellm_changed_by,
+        user_api_key_dict=user_api_key_dict,
+        litellm_proxy_admin_name=litellm_proxy_admin_name,
+    )
 
 
 @router.post(
@@ -2523,15 +2554,12 @@ async def bulk_user_update(
                 )
                 successful_updates += 1
 
-            try:
-                audit_changes: Final = tuple(
-                    _bulk_user_audit_change(user, result.updated_user or {})
-                    for user, result in zip(locked_users, results, strict=True)
-                )
+            if is_audit_logging_enabled():
                 track_audit_task(
                     asyncio.create_task(
-                        UserManagementEventHooks.create_internal_users_updated_audit_logs(
-                            changes=tuple(change for change in audit_changes if change is not None),
+                        _audit_bulk_user_update(
+                            prior_rows=locked_users,
+                            results=tuple(results),
                             litellm_changed_by=litellm_changed_by or user_api_key_dict.user_id,
                             user_api_key_dict=user_api_key_dict,
                             litellm_proxy_admin_name=litellm_proxy_admin_name,
@@ -2539,8 +2567,6 @@ async def bulk_user_update(
                         name=f"{len(results)} bulk updated user audit logs",
                     )
                 )
-            except Exception as audit_error:
-                verbose_proxy_logger.warning("Failed to create bulk audit log: %s", audit_error)
 
         except HTTPException:
             raise
