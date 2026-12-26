@@ -38,9 +38,7 @@ def test_updating_an_unattached_budget_persists_its_limits(gateway: Gateway) -> 
         budget: Final = gateway.post("/budget/new", {"max_budget": 10, "rpm_limit": 20})
         budget_id: Final = string_value(budget["budget_id"])
         scenario.cleanups.callback(gateway.post, "/budget/delete", {"id": budget_id})
-        updated: Final = gateway.post(
-            "/budget/update", {"budget_id": budget_id, "max_budget": 15, "rpm_limit": 30}
-        )
+        updated: Final = gateway.post("/budget/update", {"budget_id": budget_id, "max_budget": 15, "rpm_limit": 30})
         assert (updated["budget_id"], updated["max_budget"], updated["rpm_limit"]) == (budget_id, 15, 30)
         assert read_rows(
             'SELECT max_budget, rpm_limit FROM "LiteLLM_BudgetTable" WHERE budget_id=%s', (budget_id,)
@@ -234,9 +232,7 @@ def test_tags_created_while_earlier_requests_are_still_being_counted_start_from_
         candidate.post("/tag/delete", {"name": name})
 
     with (
-        owned_proxy(
-            gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.SHARED_WITH_WORKER
-        ) as candidate,
+        owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.SHARED_WITH_WORKER) as candidate,
         candidate.scenario() as scenario,
         ThreadPoolExecutor(max_workers=8) as pool,
     ):
@@ -731,7 +727,9 @@ def test_a_tag_created_while_a_customer_organizations_background_response_runs_i
         )
         gateway.post("/tag/new", {"name": tag})
         scenario.cleanups.callback(gateway.post, "/tag/delete", {"name": tag})
-        assert [row["status"] for row in managed_rows(response_id)] == ["queued"], "the tag must exist before the job ends"
+        assert [row["status"] for row in managed_rows(response_id)] == ["queued"], (
+            "the tag must exist before the job ends"
+        )
         eventually(
             lambda: read_rows('SELECT spend FROM "LiteLLM_TagTable" WHERE tag_name=%s', (tag,)),
             lambda rows: [float(row["spend"]) for row in rows] == [pytest.approx(PRICE)],
