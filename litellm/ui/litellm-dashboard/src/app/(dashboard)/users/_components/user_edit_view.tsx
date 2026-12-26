@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import React, { useMemo, useState } from "react";
+import React, { useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { availableRoleDisplayLabel, all_admin_roles, isProxyAdminRole } from "@/utils/roles";
@@ -69,7 +69,6 @@ const MCP_SELECTION_SHAPE = z.object({
 // antd forwarded whatever it was handed, so nullish is what keeps a loaded user
 // editable at all.
 const userEditShape = (t: TFunction) => ({
-  user_id: z.string().nullish(),
   user_email: z.string().nullish(),
   user_alias: z.string().nullish(),
   user_role: z.string().nullish(),
@@ -132,7 +131,6 @@ const toFormValues = (
     ...(isBulkEdit
       ? {}
       : {
-          user_id: userData.user_id,
           user_email: userData.user_info?.user_email,
           ...limitFormValues(userData.user_info),
         }),
@@ -214,6 +212,7 @@ export function UserEditView({
   premiumUser = false,
 }: UserEditViewProps) {
   const { t } = useTranslation();
+  const userIdFieldId = useId();
   const canEditPermissions = !isBulkEdit && isProxyAdminRole(userRole || "");
   const [unlimitedBudget, setUnlimitedBudget] = useState(false);
   const [budgetLimits, setBudgetLimits] = useSeededState<BudgetWindowEntry[]>(userData.user_id, () =>
@@ -269,6 +268,7 @@ export function UserEditView({
     const maxParallelRequests = changedLimit(maxParallelRequestsInput, userData.user_info?.max_parallel_requests);
     const payload = {
       ...formValues,
+      ...(!isBulkEdit && { user_id: userData.user_id }),
       ...("metadata" in values ? { metadata: metadata.value } : {}),
       ...(budgetLimitsPayload !== undefined && { budget_limits: budgetLimitsPayload }),
       ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
@@ -299,15 +299,24 @@ export function UserEditView({
       <form onSubmit={form.handleSubmit(handleSubmit)}>
         <FieldGroup>
           {!isBulkEdit && (
-            <FormField control={form.control} name="user_id" label={t("users.editView.fields.userId")}>
-              {({ ref, value, ...control }) => <Input {...control} ref={ref} value={value ?? ""} disabled />}
-            </FormField>
-          )}
+            <>
+              <Field>
+                <FieldLabel htmlFor={userIdFieldId}>{t("users.editView.fields.userId")}</FieldLabel>
+                <Input
+                  id={userIdFieldId}
+                  value={userData.user_id ?? ""}
+                  disabled
+                  readOnly
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                />
+              </Field>
 
-          {!isBulkEdit && (
-            <FormField control={form.control} name="user_email" label={t("users.editView.fields.email")}>
-              {({ ref, value, ...control }) => <Input {...control} ref={ref} value={value ?? ""} />}
-            </FormField>
+              <FormField control={form.control} name="user_email" label={t("users.editView.fields.email")}>
+                {({ ref, value, ...control }) => <Input {...control} ref={ref} value={value ?? ""} />}
+              </FormField>
+            </>
           )}
 
           <FormField control={form.control} name="user_alias" label={t("users.editView.fields.userAlias")}>
