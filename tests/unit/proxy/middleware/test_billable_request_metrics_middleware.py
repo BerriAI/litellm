@@ -149,7 +149,7 @@ def test_is_pure_asgi_not_base_http_middleware():
         ),
         # /openai_passthrough is served ahead of the native batch routes, so its cancel shape is read as forwarded
         ("/openai_passthrough/v1/batches/b/../../responses?/cancel", (BillableCategory.LLM, "/openai_passthrough")),
-        # the pass-through parses a first segment with a colon as a scheme and a leading // as a host
+        # a pass-through may read a first segment with a colon, or a leading //, as part of a URL
         ("/openai_passthrough/files:responses/compact", (BillableCategory.LLM, "/openai_passthrough")),
         ("/openai_passthrough//files/responses/compact", (BillableCategory.LLM, "/openai_passthrough")),
         # a grader run can call a model
