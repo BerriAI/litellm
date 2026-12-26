@@ -38,6 +38,13 @@ pub enum Error {
         #[source]
         source: Source,
     },
+    #[error(
+        "no AWS credentials were found, set aws_access_key_id and aws_secret_access_key, aws_profile_name or AWS_PROFILE"
+    )]
+    NoCredentialsFound {
+        #[source]
+        source: Source,
+    },
     #[error("the environment sets {set} without {missing}, set both or neither")]
     PartialEnvironmentKeys {
         set: &'static str,
@@ -162,6 +169,7 @@ impl Error {
             | Self::SsoLoginRequired { .. }
             | Self::PartialProfileKeys { .. }
             | Self::PartialEnvironmentKeys { .. }
+            | Self::NoCredentialsFound { .. }
             | Self::ProfileWithoutCredentials { .. } => true,
             Self::Credentials { .. } => self.is_empty_default_chain(),
             Self::ExpiredCredentials
@@ -261,6 +269,7 @@ mod tests {
         Error::ProfileWithoutCredentials { profile: "region-only".into(), source: process_failure() },
         true
     )]
+    #[case::no_credentials_found(Error::NoCredentialsFound { source: process_failure() }, true)]
     #[case::partial_environment_keys(
         Error::PartialEnvironmentKeys {
             set: "AWS_ACCESS_KEY_ID",

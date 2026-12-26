@@ -63,6 +63,22 @@ region = us-east-1
 role_arn = arn:aws:iam::123456789012:role/litellm-qa
 source_profile = litellm-qa-partial-keys
 region = us-east-1
+
+[profile litellm-qa-process-with-stray-key]
+credential_process = /bin/false
+aws_access_key_id = litellm-qa-access-key-id
+region = us-east-1
+
+[profile litellm-qa-imds-source-with-stray-key]
+credential_source = Ec2InstanceMetadata
+aws_access_key_id = litellm-qa-access-key-id
+region = us-east-1
+
+[profile litellm-qa-role-imds-source-with-stray-key]
+role_arn = arn:aws:iam::123456789012:role/litellm-qa
+credential_source = Ec2InstanceMetadata
+aws_access_key_id = litellm-qa-access-key-id
+region = us-east-1
 """
 SSO_START_URL: Final = "https://litellm-qa-never-logged-in.awsapps.com/start"
 SSO_SESSION: Final = "litellm-qa-never-logged-in"
@@ -726,3 +742,94 @@ async def test_ocr_contract_half_of_an_environment_key_pair_is_an_authentication
         await call_textract(server, asynchronous)
     assert caught.value.status_code == 401
     assert cause in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "aws_profile_name",
+    [
+        "litellm-qa-process-with-stray-key",
+        "litellm-qa-imds-source-with-stray-key",
+        "litellm-qa-role-imds-source-with-stray-key",
+    ],
+)
+async def test_ocr_contract_a_stray_access_key_does_not_hide_the_profile_credential_source(
+    server: RecordingServer, asynchronous: bool, aws_profile_name: str, aws_config_file: None
+) -> None:
+    server.expected_requests = 0
+    with pytest.raises(litellm.APIConnectionError) as caught:
+        await call_textract(server, asynchronous, aws_profile_name=aws_profile_name)
+    assert caught.value.status_code == 500
+    assert "set both keys or neither" not in str(caught.value)
+
+
+def serve_instance_metadata(server: RecordingServer, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    monkeypatch.delenv("AWS_EC2_METADATA_DISABLED")
+    monkeypatch.setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", server.base_url)
+    server.expected_requests = None
+    server.default_response = ResponseSpec(body=f"litellm-qa instance metadata answered {status}", status=status)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("status", "public_error_type", "public_status", "cause"),
+    [
+        (405, litellm.AuthenticationError, 401, "no AWS credentials were found"),
+        (404, litellm.AuthenticationError, 401, "no AWS credentials were found"),
+        (500, litellm.APIConnectionError, 500, "failed to load IMDS session token"),
+    ],
+    ids=["method-not-allowed", "not-found", "server-error"],
+)
+async def test_ocr_contract_an_instance_metadata_service_that_is_not_aws_s_means_no_credentials(
+    server: RecordingServer,
+    asynchronous: bool,
+    status: int,
+    public_error_type: type[litellm.APIConnectionError | litellm.AuthenticationError],
+    public_status: int,
+    cause: str,
+    aws_config_file: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve_instance_metadata(server, monkeypatch, status)
+    with pytest.raises(public_error_type) as caught:
+        await call_textract(server, asynchronous, aws_session_name=tmp_path.name)
+    assert caught.value.status_code == public_status
+    assert cause in str(caught.value)
+    assert {(request.method, request.path) for request in server.requests} == {("PUT", "/latest/api/token")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_ocr_contract_half_an_environment_key_pair_is_named_on_a_host_without_aws_instance_metadata(
+    server: RecordingServer,
+    asynchronous: bool,
+    aws_config_file: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve_instance_metadata(server, monkeypatch, 405)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "litellm-qa-environment-key")
+    with pytest.raises(litellm.AuthenticationError) as caught:
+        await call_textract(server, asynchronous, aws_session_name=tmp_path.name)
+    assert caught.value.status_code == 401
+    assert "the environment sets AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY" in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_ocr_contract_an_assumed_role_with_no_source_credentials_is_an_authentication_error(
+    server: RecordingServer, asynchronous: bool, aws_config_file: None, tmp_path: Path
+) -> None:
+    server.expected_requests = 0
+    with pytest.raises(litellm.AuthenticationError) as caught:
+        await call_textract(
+            server,
+            asynchronous,
+            aws_role_name="arn:aws:iam::123456789012:role/litellm-qa",
+            aws_session_name=tmp_path.name,
+        )
+    assert caught.value.status_code == 401
+    assert "no AWS credentials were found" in str(caught.value)

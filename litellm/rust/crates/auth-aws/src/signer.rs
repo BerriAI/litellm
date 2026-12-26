@@ -302,6 +302,7 @@ impl RequestSigner for SigV4Signer {
             | Error::SsoLoginRequired { .. }
             | Error::PartialProfileKeys { .. }
             | Error::PartialEnvironmentKeys { .. }
+            | Error::NoCredentialsFound { .. }
             | Error::ProfileWithoutCredentials { .. }
             | Error::WebIdentityTokenReference
             | Error::MissingWebIdentityToken
