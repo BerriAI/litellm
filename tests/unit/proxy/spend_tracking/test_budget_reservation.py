@@ -694,6 +694,32 @@ def test_an_alias_name_is_held_at_the_price_of_the_model_it_resolves_to(caller: 
 @pytest.mark.parametrize(
     ("caller", "model"),
     [
+        (UserAPIKeyAuth(team_id="team-a", aliases={"chain": "team-flash", "team-flash": "reference-flash"}), "chain"),
+        (UserAPIKeyAuth(team_id="team-a"), "global-alias"),
+        (UserAPIKeyAuth(team_id="team-a"), "hidden-alias"),
+        (UserAPIKeyAuth(), "hidden-alias"),
+    ],
+)
+def test_a_name_is_held_at_the_model_request_preparation_serves_it_with(
+    caller: UserAPIKeyAuth, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {"global-alias": "reference-flash"})
+    expected: Final = _reference_hold()
+    router: Final = Router(
+        model_list=[_priced_group("reference-flash", 1e-03), _priced_group("team-flash", 1e-06, team_id="team-a")],
+        model_group_alias={"hidden-alias": {"model": "reference-flash", "hidden": True}},
+    )
+
+    reserved: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": model}, route="/chat/completions", llm_router=router, caller=caller
+    )
+
+    assert expected is not None and reserved == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("caller", "model"),
+    [
         (UserAPIKeyAuth(team_id="team-a"), "team-flash"),
         (UserAPIKeyAuth(aliases={"voice": "reference-flash"}), "voice"),
     ],

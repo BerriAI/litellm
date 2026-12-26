@@ -1473,7 +1473,7 @@ def _routed_groups(
     models: Sequence[str], route: str, llm_router: Router | None, caller: UserAPIKeyAuth | None
 ) -> Mapping[str, tuple[str, ...]]:
     """Each requested model's router groups, the ones routing can send this caller's request to. The name is resolved
-    through the key's and team's aliases first, as the request will be, and a team's model is held under the internal
+    through every alias request preparation applies first, and a team's model is held under the internal
     group name each of its deployments has, since routing sends the team's public name, or a teamless proxy admin's
     call to it, only to those deployments. A pass-through route forwards the name as sent, so it is priced as sent."""
     if _forwards_the_name_as_sent(route):
@@ -1492,9 +1492,9 @@ def _forwards_the_name_as_sent(route: str) -> bool:
 def _caller_groups(model: str, llm_router: Router | None, caller: UserAPIKeyAuth | None) -> tuple[str, ...]:
     if caller is None:
         return (model,)
-    from litellm.proxy.litellm_pre_call_utils import caller_alias_target
+    from litellm.proxy.litellm_pre_call_utils import request_served_model
 
-    target: Final = caller_alias_target(model, caller, llm_router)
+    target: Final = request_served_model(model, caller, None, llm_router)
     return _team_model_groups(target, llm_router, caller) or (target,)
 
 
@@ -1502,7 +1502,7 @@ def _team_model_groups(model: str, llm_router: Router | None, caller: UserAPIKey
     if llm_router is None:
         return ()
     registry: Final = llm_router.registry()
-    if not _may_route_to_team_deployments(registry, model, caller.team_id):
+    if not _routing_may_leave_the_group(registry, model, caller.team_id):
         return ()
     try:
         deployments: Final = registry.deployments(model, source="for_request", request=_routing_request(caller))
@@ -1517,10 +1517,12 @@ def _routing_request(caller: UserAPIKeyAuth) -> Mapping[str, object]:
     )
 
 
-def _may_route_to_team_deployments(registry: RouterRegistry, model: str, team_id: str | None) -> bool:
-    if team_id is not None:
-        return (team_id, model) in registry.index("team_model")
-    return model not in registry.index("model_name")
+def _routing_may_leave_the_group(registry: RouterRegistry, model: str, team_id: str | None) -> bool:
+    """Whether routing can send `model` anywhere but the router group of that name: a team's own public name, or a
+    name no group has (a router alias, a team's public name for a teamless proxy admin)."""
+    return model not in registry.index("model_name") or (
+        team_id is not None and (team_id, model) in registry.index("team_model")
+    )
 
 
 def max_cost_for_cost_info(
