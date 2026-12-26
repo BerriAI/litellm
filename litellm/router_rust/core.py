@@ -81,7 +81,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
 )
 from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
 from litellm.litellm_core_utils.secret_redaction import redact_string
-from litellm.litellm_core_utils.token_counter import begin_image_pick, end_image_pick, image_urls_sized_once_per_call
+from litellm.litellm_core_utils.token_counter import image_urls_sized_once_per_call
 from litellm.litellm_core_utils.total_deadline import (
     TotalTimeoutNotApplicable,
     async_total_deadline,
@@ -3266,13 +3266,9 @@ class RustCore(
             # runs what a served call still has pending.
             if step["kind"] != "done":
                 await await_all(driver.outcomes.take_pending())
-            _follow_image_pick(step["kind"])
             match step["kind"]:
                 case "attempt":
-                    try:
-                        outcome = await driver.attempt(step)
-                    finally:
-                        end_image_pick()
+                    outcome = await driver.attempt(step)
                 case "sleep":
                     if (outlasted := _error_outlasting_total_timeout(driver, _sleep_seconds(step))) is not None:
                         driver.close_route_phase()
@@ -3360,15 +3356,11 @@ class RustCore(
             driver.take_events(step.get("events"))
             if step["kind"] != "done":  # see _run
                 driver.log_outcomes_sync()
-            _follow_image_pick(step["kind"])
             match step["kind"]:
                 case "attempt":
-                    try:
-                        if isinstance(attempted := driver.attempt_sync(step), BaseException):
-                            raise attempted
-                        outcome = attempted
-                    finally:
-                        end_image_pick()
+                    if isinstance(attempted := driver.attempt_sync(step), BaseException):
+                        raise attempted
+                    outcome = attempted
                 case "sleep":
                     if _outlasts_total_timeout(_sleep_seconds(step)):
                         raise _total_timeout_error(driver)
@@ -4949,13 +4941,6 @@ def _params_base_model(core: RustCore, deployment_id: str) -> str | None:
 
 def _deployment_id(deployment: Mapping[str, object]) -> object:
     return (as_str_mapping(deployment.get("model_info")) or {}).get("id")
-
-
-def _follow_image_pick(kind: str) -> None:
-    if kind in ("select", "pre_route"):
-        begin_image_pick()
-    elif kind != "attempt":
-        end_image_pick()
 
 
 class _Driver:

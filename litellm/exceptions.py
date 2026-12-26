@@ -674,6 +674,15 @@ class SyncRequestOverDeploymentTpmError(RequestOverDeploymentTpmError, ValueErro
     """The sync ``Router``'s form, still a ``ValueError`` as the sync refusal was before."""
 
 
+class RequestOverDeploymentItpmError(RateLimitError):
+    """429 raised when one request alone is estimated over the itpm limit of the deployment it
+    was sent to, so the router tries the group's other deployments at once before raising it.
+    Loggers and Prometheus keep naming it ``RateLimitError``, as they named this refusal before."""
+
+    logged_error_class: Final = "RateLimitError"
+    prometheus_exception_class_name: Final = "RateLimitError"
+
+
 def logged_class_name(error: BaseException) -> str:
     logged: Final[object] = getattr(error, "logged_error_class", None)
     return logged if isinstance(logged, str) else type(error).__name__

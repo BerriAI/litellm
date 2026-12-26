@@ -3241,6 +3241,32 @@ async def test_a_fallback_picks_by_the_image_it_downloads_again_after_the_primar
     assert image.call_count == 2
 
 
+def _pair_too_tight_for_the_image(routing: Mapping[str, object]) -> Router:
+    return Router(
+        model_list=[
+            _weighted_deployment("pair", "tight", weight=1_000_000, itpm=600),
+            _weighted_deployment("pair", "roomy", weight=1, itpm=1_000_000),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+        **routing,
+    )
+
+
+async def _answer_and_image_fetches(
+    router: Router, first_answer: httpx.Response | Exception
+) -> tuple[object, int]:
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(
+            side_effect=[first_answer, httpx.Response(200, content=image_bytes), httpx.Response(200, content=image_bytes)]
+        )
+        answer: Final = await router.acompletion(model="pair", messages=messages)
+    return answer.choices[0].message.content, image.call_count
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "first_answer",
@@ -3252,30 +3278,31 @@ async def test_a_fallback_picks_by_the_image_it_downloads_again_after_the_primar
     ],
     ids=["503", "page-that-is-not-an-image", "dropped", "timed-out"],
 )
-async def test_the_itpm_check_counts_an_image_from_the_download_its_pick_made(
+async def test_a_request_too_big_for_its_picked_deployment_goes_to_one_in_its_group_it_fits(
     first_answer: httpx.Response | Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
-    url: Final = f"https://images.example.com/{uuid4().hex}.png"
-    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
-    router: Final = Router(
-        model_list=[
-            _weighted_deployment("pair", "tight", weight=1_000_000, itpm=600),
-            _weighted_deployment("pair", "roomy", weight=1, itpm=1_000_000),
-        ],
-        optional_pre_call_checks=["enforce_model_rate_limits"],
-        num_retries=0,
+
+    served: Final = await _answer_and_image_fetches(_pair_too_tight_for_the_image({}), first_answer)
+
+    assert served == ("roomy", 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routing_strategy",
+    ["cost-based-routing", "usage-based-routing-v2", "latency-based-routing"],
+)
+async def test_a_token_counting_routing_strategy_sends_an_image_too_big_for_one_deployment_to_another(
+    routing_strategy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+
+    content, _fetches = await _answer_and_image_fetches(
+        _pair_too_tight_for_the_image({"routing_strategy": routing_strategy}), httpx.Response(503, text="busy")
     )
-    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
 
-    with respx.mock(assert_all_called=True) as mock:
-        image: Final = mock.get(url).mock(
-            side_effect=[first_answer, httpx.Response(200, content=image_bytes), httpx.Response(200, content=image_bytes)]
-        )
-        answer: Final = await router.acompletion(model="pair", messages=messages)
-
-    assert answer.choices[0].message.content == "tight"
-    assert image.call_count == 1
+    assert content == "roomy"
 
 
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:

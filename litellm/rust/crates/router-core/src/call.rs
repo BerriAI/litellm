@@ -1049,7 +1049,9 @@ impl<H: RouterHost> Call<'_, H> {
 
     /// `_maybe_run_weighted_failover`'s hop for a failed deployment, when it applies: the
     /// simple-shuffle group re-picked without every deployment already excluded, while one
-    /// that is not cooling down remains.
+    /// that is not cooling down remains. A request alone over the picked deployment's itpm limit
+    /// (`RequestOverDeploymentItpmError`) takes that hop in any group, whatever its strategy and
+    /// `enable_weighted_failover`, since another deployment of the group may fit it.
     async fn weighted_failover(
         &self,
         level: &Level<'_>,
@@ -1062,7 +1064,9 @@ impl<H: RouterHost> Call<'_, H> {
             target,
             ..
         } = level;
-        if !snapshot.settings.enable_weighted_failover {
+        let over_this_deployment = retried_failure(error)
+            .is_some_and(|failure| failure.is_a("RequestOverDeploymentItpmError"));
+        if !snapshot.settings.enable_weighted_failover && !over_this_deployment {
             return Ok(None);
         }
         if retried_failure(error).is_some_and(|failure| {
@@ -1073,7 +1077,9 @@ impl<H: RouterHost> Call<'_, H> {
         }
         // `_get_routing_context` runs first, whatever failed: a stale routing-group member map
         // raises its `KeyError` here.
-        snapshot.missing_routing_group(request, &target.group)?;
+        if snapshot.settings.enable_weighted_failover {
+            snapshot.missing_routing_group(request, &target.group)?;
+        }
         if request.skip_weighted_failover || error.attempt().is_none() {
             return Ok(None);
         }
@@ -1088,7 +1094,8 @@ impl<H: RouterHost> Call<'_, H> {
             &kind,
             &target.group,
         );
-        if strategy != litellm_router_types::RoutingStrategy::SimpleShuffle {
+        if strategy != litellm_router_types::RoutingStrategy::SimpleShuffle && !over_this_deployment
+        {
             return Ok(None);
         }
         let Some(failed_id) = failed_id else {

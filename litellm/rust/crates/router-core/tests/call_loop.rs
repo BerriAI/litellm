@@ -2344,6 +2344,91 @@ async fn weighted_failover_serves_every_failure_but_a_context_window_error(
     assert_eq!(response.model_group, served_by);
 }
 
+fn over_the_picked_deployments_itpm() -> AttemptError {
+    let mut failed = failure(FailureKind::RateLimit, 429);
+    failed.classes = [
+        "RequestOverDeploymentItpmError".into(),
+        "RateLimitError".into(),
+    ]
+    .into();
+    failed.num_retries = Some(0);
+    failed
+}
+
+fn plain_rate_limit() -> AttemptError {
+    let mut failed = failure(FailureKind::RateLimit, 429);
+    failed.num_retries = Some(0);
+    failed
+}
+
+#[rstest]
+#[case::over_itpm_simple_shuffle(over_the_picked_deployments_itpm(), json!({}), "primary")]
+#[case::over_itpm_least_busy(
+    over_the_picked_deployments_itpm(),
+    json!({"routing_strategy": "least-busy"}),
+    "primary"
+)]
+#[case::plain_rate_limit_falls_back(plain_rate_limit(), json!({}), "backup")]
+#[tokio::test]
+async fn a_request_over_one_deployments_itpm_goes_to_another_deployment_of_its_group(
+    #[case] first: AttemptError,
+    #[case] settings: serde_json::Value,
+    #[case] served_by: &str,
+) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![first]));
+    let mut config = json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/c"}, "model_info": {"id": "b1"}},
+        ],
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(settings.as_object().unwrap().clone());
+    let router = router(
+        serde_json::from_value(config).unwrap(),
+        json!({"fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let response = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    let selected = host.selected();
+    assert_eq!(response.model_group, served_by);
+    assert_eq!(selected.len(), 2);
+    assert_ne!(selected[0], selected[1]);
+}
+
+#[tokio::test]
+async fn a_request_over_every_deployments_itpm_raises_the_refusal() {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![
+            over_the_picked_deployments_itpm(),
+            over_the_picked_deployments_itpm(),
+        ],
+    ));
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
+        ],
+    }))
+    .unwrap();
+    let router = router(config, json!({}), host.clone());
+    let refused = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(&refused, Err(Error::Attempt { failure, .. }) if failure.is_a("RequestOverDeploymentItpmError")),
+        "{refused:?}"
+    );
+    let selected = host.selected();
+    assert_eq!(selected.len(), 2);
+    assert_ne!(selected[0], selected[1]);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_context_window_error_retries_on_a_deployment_that_has_not_refused(config: RouterConfig) {

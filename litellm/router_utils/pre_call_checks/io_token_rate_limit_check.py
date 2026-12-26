@@ -34,6 +34,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm._uuid import uuid
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
+from litellm.exceptions import RequestOverDeploymentItpmError
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
 from litellm.litellm_core_utils.core_helpers import as_object_list, coerce_token_limit
 from litellm.litellm_core_utils.deployment_pricing import deployment_media_models
@@ -770,8 +771,13 @@ def _reservation_value(value: int, limit: int | None) -> int:
     return 1
 
 
-def _rate_limit_error(limit_label: str, limit: int, current: float) -> litellm.RateLimitError:
-    return litellm.RateLimitError(
+def _rate_limit_error(
+    limit_label: str,
+    limit: int,
+    current: float,
+    refusal: type[litellm.RateLimitError] = litellm.RateLimitError,
+) -> litellm.RateLimitError:
+    return refusal(
         message=f"Model rate limit exceeded. {limit_label} limit={limit}, current usage={current}",
         llm_provider="",
         model="",
@@ -792,7 +798,12 @@ def _rate_limit_error(limit_label: str, limit: int, current: float) -> litellm.R
 
 
 def _oversized_request_error(limit_label: str, limit: int, value: int) -> litellm.RateLimitError:
-    refusal: Final = _rate_limit_error(limit_label, limit, value)
+    refusal: Final = _rate_limit_error(
+        limit_label,
+        limit,
+        value,
+        RequestOverDeploymentItpmError if limit_label == "ITPM" else litellm.RateLimitError,
+    )
     refusal.deployment_has_itpm_room = limit_label == "ITPM"  # pyright: ignore[reportAttributeAccessIssue]  # read by the router's refusal handling
     return refusal
 
@@ -839,13 +850,6 @@ def _reserves_output_tokens(request: _IoTokenRateLimitRequest | None) -> bool:
     return request is None or request.produces_output_tokens
 
 
-def _attempt_input_tokens(
-    request_kwargs: Mapping[str, object] | None, deployment: Mapping[str, object], model: str
-) -> int:
-    with image_download_failures_shared():
-        return _estimate_input_tokens(request_kwargs, deployment, model=model)
-
-
 @with_service_target(ROUTER_USAGE_TARGET)
 def io_token_pre_call_check(
     usage: RouterUsage,
@@ -859,7 +863,7 @@ def io_token_pre_call_check(
 
     request_kwargs: Final = None if request is None else request.kwargs
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = _attempt_input_tokens(request_kwargs, deployment, _model)
+    estimated_input: Final = _estimate_input_tokens(request_kwargs, deployment, model=_model)
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )
@@ -930,7 +934,7 @@ async def async_io_token_pre_call_check(
         )
         return deployment
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = await offload_token_count(_attempt_input_tokens)(request_kwargs, deployment, _model)
+    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(request_kwargs, deployment, model=_model)
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )

@@ -304,28 +304,16 @@ _SIZED_IMAGE_TYPES: Final = frozenset({"png", "gif", "jpeg", "webp"})
 _image_sizes_this_call: Final[  # mutable-ok: call-scoped
     contextvars.ContextVar[dict[str, _Sizing] | None]
 ] = contextvars.ContextVar("image_sizes_this_call", default=None)
-_image_pick: Final[contextvars.ContextVar[object | None]] = contextvars.ContextVar("image_pick", default=None)
 
 
 @contextlib.contextmanager
 def image_urls_sized_once_per_call() -> Generator[None]:
     sizes: Final = _image_sizes_this_call.get()
-    sizes_token: Final = _image_sizes_this_call.set({} if sizes is None else sizes)
-    pick_token: Final = _image_pick.set(None)
+    token: Final = _image_sizes_this_call.set({} if sizes is None else sizes)
     try:
         yield
     finally:
-        _image_pick.reset(pick_token)
-        _image_sizes_this_call.reset(sizes_token)
-
-
-def begin_image_pick() -> None:
-    if _image_pick.get() is None:
-        _ = _image_pick.set(object())
-
-
-def end_image_pick() -> None:
-    _ = _image_pick.set(None)
+        _image_sizes_this_call.reset(token)
 
 
 _image_failure_sharing_batch: Final[contextvars.ContextVar[object | None]] = contextvars.ContextVar(
@@ -335,7 +323,7 @@ _image_failure_sharing_batch: Final[contextvars.ContextVar[object | None]] = con
 
 @contextlib.contextmanager
 def image_download_failures_shared() -> Generator[None]:
-    token: Final = _image_failure_sharing_batch.set(_image_pick.get() or object())
+    token: Final = _image_failure_sharing_batch.set(object())
     try:
         yield
     finally:
