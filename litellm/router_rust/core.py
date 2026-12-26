@@ -4230,6 +4230,9 @@ class RustCore(
             # `async_get_cooldown_deployments_with_debug_info`: every deployment cooling, in any group.
             listed: Final = self._cooldowns.get_active_cooldowns(list(self.registry().names(kind="ids")), None)  # pyright: ignore[reportArgumentType]  # a list of ids
             cooling: Final = [id for id, _ in listed]
+            unauthorized: Final = _authentication_cooldown_error(active, ids, self._process_renamed(model, str(group)))
+            if unauthorized is not None:
+                return unauthorized
             min_cooldown: Final = min(
                 (_seconds(entry.get("cooldown_time"), self._cooldowns.default_cooldown_time) for _, entry in active),
                 default=_seconds(None, self._cooldowns.default_cooldown_time),
@@ -4271,6 +4274,21 @@ def _lookup_error(kind: object, model: str, default_deployment: object) -> BaseE
         # `_get_routing_context` reads the stale member map's group from the replaced groups.
         return KeyError(model)
     return None
+
+
+def _authentication_cooldown_error(
+    active: Sequence[tuple[str, Mapping[str, object]]], ids: Sequence[str], model: str
+) -> BaseException | None:
+    """The recorded 401 as an AuthenticationError when every deployment of the group cools down on a 401, else None."""
+    if not active or {id for id, _ in active} != set(ids):
+        return None
+    if any(entry.get("status_code") != "401" for _, entry in active):
+        return None
+    import litellm.exceptions as litellm_exceptions
+
+    return litellm_exceptions.AuthenticationError(
+        message=str(active[0][1].get("exception_received")), llm_provider="", model=model
+    )
 
 
 def _origin_level(origin: Mapping[str, object]) -> int:

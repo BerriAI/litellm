@@ -16324,14 +16324,14 @@ async def test_router_configured_entra_credential_rejection_cools_down_the_deplo
             ),
         )
 
-    with pytest.raises(litellm.RouterRateLimitError) as excinfo:
+    with pytest.raises(litellm.AuthenticationError) as excinfo:
         await router.acompletion(
             model="entra-model",
             messages=[{"role": "user", "content": "hi"}],
             mock_response="hi",
         )
 
-    assert excinfo.value.all_deployments_in_cooldown is True
+    assert excinfo.value.status_code == 401
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
@@ -16378,14 +16378,14 @@ async def test_router_caller_entra_field_that_changes_nothing_still_cools_down_a
             **caller_fields,
         )
 
-    with pytest.raises(litellm.RouterRateLimitError) as excinfo:
+    with pytest.raises(litellm.AuthenticationError) as excinfo:
         await router.acompletion(
             model="entra-model",
             messages=[{"role": "user", "content": "hi"}],
             mock_response="hi",
         )
 
-    assert excinfo.value.all_deployments_in_cooldown is True
+    assert excinfo.value.status_code == 401
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
@@ -16423,14 +16423,14 @@ async def test_router_caller_repeating_the_secret_an_empty_router_default_select
             client_secret="environment-secret",
         )
 
-    with pytest.raises(litellm.RouterRateLimitError) as excinfo:
+    with pytest.raises(litellm.AuthenticationError) as excinfo:
         await router.acompletion(
             model="entra-model",
             messages=[{"role": "user", "content": "hi"}],
             mock_response="hi",
         )
 
-    assert excinfo.value.all_deployments_in_cooldown is True
+    assert excinfo.value.status_code == 401
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
@@ -16496,14 +16496,14 @@ async def test_router_auth_failure_entra_did_not_cause_cools_down_despite_a_call
             **{caller_entra_field: "caller-value"},
         )
 
-    with pytest.raises(litellm.RouterRateLimitError) as excinfo:
+    with pytest.raises(litellm.AuthenticationError) as excinfo:
         await router.acompletion(
             model="shared-model",
             messages=[{"role": "user", "content": "hi"}],
             mock_response="hi",
         )
 
-    assert excinfo.value.all_deployments_in_cooldown is True
+    assert excinfo.value.status_code == 401
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
@@ -16553,14 +16553,14 @@ async def test_router_fallback_auth_failure_after_an_entra_rejection_still_cools
                 client_secret="not-the-credential",
             )
 
-        with pytest.raises(litellm.RouterRateLimitError) as excinfo:
+        with pytest.raises(litellm.AuthenticationError) as excinfo:
             await router.acompletion(
                 model="key-model",
                 messages=[{"role": "user", "content": "hi"}],
             )
 
     assert fallback_route.call_count == 1
-    assert excinfo.value.all_deployments_in_cooldown is True
+    assert excinfo.value.status_code == 401
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
