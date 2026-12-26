@@ -1369,7 +1369,14 @@ def _redacted_proxy_server_request(
     body: Final = _as_mapping(request.get("body"))
     if not redact_body or body is None:
         return without_classifier_audit(request)
-    redacted_body: Final = {**body}
+    redacted_body: Final = {
+        **body,
+        **(
+            {field: REDACTED_BY_LITELLM for field in ("json", "data") if body.get(field) is not None}
+            if call_type == CallTypes.allm_passthrough_route.value
+            else {}
+        ),
+    }
     perform_redaction(redacted_body, result=None, call_type=call_type)
     return {**without_classifier_audit(request), "body": redacted_body}
 

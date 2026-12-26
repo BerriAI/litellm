@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final
 from uuid import uuid4
 
@@ -1717,11 +1718,11 @@ async def test_pass_through_batch_create_forwards_an_input_file_the_caller_may_u
     assert json.loads(upstream.calls[0].request.content)["input_file_id"] == input_file_id
 
 
-class _RecordingAzureRouter:
-    def __init__(self) -> None:
-        self.relayed: tuple[Mapping[str, object], ...] = ()
+@dataclass(slots=True)
+class _RelayedCalls:
+    relayed: tuple[Mapping[str, object], ...] = ()
 
-    async def allm_passthrough_route(self, **kwargs: object) -> httpx.Response:
+    async def answer(self, **kwargs: object) -> httpx.Response:
         self.relayed = (*self.relayed, kwargs)
         return httpx.Response(200, json={"id": "batch_1"})
 
@@ -1732,8 +1733,9 @@ async def _create_batch_through_azure_model_group(
     monkeypatch: pytest.MonkeyPatch,
     input_file_id: str = _TEAM_A_BATCH_INPUT_FILE,
     model_group: str = "azgroup",
-) -> tuple[object, _RecordingAzureRouter]:
-    """What ``caller`` gets back, and what the router relayed, creating a batch on the ``azgroup`` model group"""
+    calls: _RelayedCalls | None = None,
+) -> object:
+    """What ``caller`` gets back creating a batch on the ``azgroup`` model group, recording relayed calls in ``calls``"""
     from fastapi import Request, Response
     from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
 
@@ -1750,7 +1752,15 @@ async def _create_batch_through_azure_model_group(
         team_id="team-a",
     )
     hook: Final = _PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_ManagedFilesPrismaClient([team_a_file]))
-    router: Final = _RecordingAzureRouter()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": model_group,
+                "litellm_params": {"model": "azure/gpt-5.4", "api_key": "k", "api_base": "https://up.test"},
+            }
+        ]
+    )
+    router.allm_passthrough_route = (calls or _RelayedCalls()).answer
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(
@@ -1778,13 +1788,12 @@ async def _create_batch_through_azure_model_group(
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
 
-    response: Final = await llm_passthrough_endpoints.azure_proxy_route(
+    return await llm_passthrough_endpoints.azure_proxy_route(
         endpoint=endpoint,
         request=Request(scope, receive),
         fastapi_response=Response(),
         user_api_key_dict=caller,
     )
-    return response, router
 
 
 @pytest.mark.asyncio
@@ -1814,15 +1823,14 @@ async def test_azure_model_group_batch_create_refuses_an_input_file_another_team
 ) -> None:
     from fastapi import HTTPException
 
-    from litellm.proxy import proxy_server
-
+    calls: Final = _RelayedCalls()
     with pytest.raises(HTTPException) as refused:
         await _create_batch_through_azure_model_group(
-            endpoint, UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"), monkeypatch
+            endpoint, UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"), monkeypatch, calls=calls
         )
 
     assert refused.value.status_code == 403
-    assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+    assert calls.relayed == (), "the batch must not reach the provider"
 
 
 _SEGMENT_ENCODED_TOO_MANY_TIMES: Final = f"%{'25' * 9}41"
@@ -1841,15 +1849,14 @@ async def test_azure_model_group_batch_create_rejects_a_path_encoded_too_many_ti
 ) -> None:
     from fastapi import HTTPException
 
-    from litellm.proxy import proxy_server
-
+    calls: Final = _RelayedCalls()
     with pytest.raises(HTTPException) as rejected:
         await _create_batch_through_azure_model_group(
-            endpoint, UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"), monkeypatch
+            endpoint, UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"), monkeypatch, calls=calls
         )
 
     assert rejected.value.status_code == 400
-    assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+    assert calls.relayed == (), "the batch must not reach the provider"
 
 
 @pytest.mark.asyncio
@@ -1857,16 +1864,18 @@ async def test_azure_model_group_batch_create_rejects_a_path_encoded_too_many_ti
 async def test_azure_model_group_relays_a_double_slash_path_whose_first_segment_has_a_colon(
     endpoint: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    response, router = await _create_batch_through_azure_model_group(
+    calls: Final = _RelayedCalls()
+    response: Final = await _create_batch_through_azure_model_group(
         endpoint,
         UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"),
         monkeypatch,
         input_file_id="file-notTracked",
         model_group="azgroup:prod",
+        calls=calls,
     )
 
     assert response.status_code == 200
-    assert len(router.relayed) == 1
+    assert len(calls.relayed) == 1
 
 
 @pytest.mark.asyncio
@@ -1882,12 +1891,13 @@ async def test_azure_model_group_relays_a_double_slash_path_whose_first_segment_
 async def test_azure_model_group_batch_create_relays_an_input_file_the_caller_may_use(
     caller_fields: Mapping[str, str], input_file_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    response, router = await _create_batch_through_azure_model_group(
-        "azgroup/openai/batches", UserAPIKeyAuth(**caller_fields), monkeypatch, input_file_id=input_file_id
+    calls: Final = _RelayedCalls()
+    response: Final = await _create_batch_through_azure_model_group(
+        "azgroup/openai/batches", UserAPIKeyAuth(**caller_fields), monkeypatch, input_file_id=input_file_id, calls=calls
     )
 
     assert response.status_code == 200
-    assert [relayed["json"]["input_file_id"] for relayed in router.relayed] == [input_file_id]
+    assert [relayed["json"]["input_file_id"] for relayed in calls.relayed] == [input_file_id]
 
 
 def test_router_model_passthrough_metadata_keeps_key_and_team_spend_logs_metadata() -> None:

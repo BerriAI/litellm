@@ -794,7 +794,9 @@ async def test_burst_with_dropped_upstream_connections_lands_every_completed_cal
         failed: Final = tuple(outcome for outcome in outcomes if outcome.identity not in completed)
         assert len(completed) >= 12, outcomes
         assert all(outcome.status != 200 for outcome in failed), failed
-        rows: Final = _rows(model, len(completed))
-        assert sorted(str(row["request_id"]) for row in rows) == sorted(completed), rows
+        rows: Final = _rows(model, len(calls))
+        succeeded: Final = tuple(str(row["request_id"]) for row in rows if row["status"] == "success")
+        assert sorted(succeeded) == sorted(completed), rows
+        assert [row["status"] for row in rows if row["status"] != "success"] == ["failure"] * len(failed), rows
         health: Final = gateway.request("GET", "/health/liveliness")
         assert health.status_code == 200, health.text
