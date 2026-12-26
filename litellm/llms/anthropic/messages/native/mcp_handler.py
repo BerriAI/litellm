@@ -41,6 +41,46 @@ def _extract_tool_use_blocks(response: AnthropicMessagesResponse) -> Sequence[Ma
     return tuple(block for block in _get_response_content(response) if block.get("type") == "tool_use")
 
 
+def _split_owned_tool_use_blocks(
+    tool_use_blocks: Sequence[Mapping[str, object]], tool_server_map: Mapping[str, str]
+) -> tuple[Sequence[Mapping[str, object]], Sequence[Mapping[str, object]]]:
+    """
+    Split a turn's ``tool_use`` blocks into the ones the proxy owns and the ones the client owns.
+
+    A block is proxy-owned when its name resolves in ``tool_server_map``, i.e. the proxy injected that tool and is
+    the only party that can run it. Every other block belongs to the client (``Read``, ``Bash``, ...): the proxy has
+    no server for it, and running it here is what produced the swallowed ``Error executing tool: '<name>'``.
+    """
+    owned: list[Mapping[str, object]] = []
+    client_owned: list[Mapping[str, object]] = []
+    for block in tool_use_blocks:
+        name: Final = block.get("name")
+        (owned if isinstance(name, str) and name in tool_server_map else client_owned).append(block)
+    return tuple(owned), tuple(client_owned)
+
+
+def _without_owned_blocks(
+    response: AnthropicMessagesResponse, tool_server_map: Mapping[str, str]
+) -> AnthropicMessagesResponse:
+    """Return the response as the client must see it: with the proxy's injected ``tool_use`` blocks removed."""
+    content: Final = response.get("content")
+    if not isinstance(content, list):
+        return response
+    visible: Final = [
+        block
+        for block in content
+        if not (
+            isinstance(block, dict)
+            and block.get("type") == "tool_use"
+            and isinstance(block.get("name"), str)
+            and block["name"] in tool_server_map
+        )
+    ]
+    if len(visible) == len(content):
+        return response
+    return {**response, "content": visible}  # type: ignore[return-value]
+
+
 def _get_stop_reason(response: AnthropicMessagesResponse) -> str | None:
     stop_reason: Final = response.get("stop_reason")
     return stop_reason if isinstance(stop_reason, str) else None
@@ -162,10 +202,18 @@ async def anthropic_messages_with_mcp(
         if not tool_use_blocks:
             break
 
+        owned_blocks, client_owned_blocks = _split_owned_tool_use_blocks(tool_use_blocks, tool_server_map)
+        # The turn goes back to the client whenever it carries a call the client owns, and also when it carries
+        # none of ours. Running our subset here would spend a call whose result cannot reach the model before the
+        # client answers its own, so the injected work waits for the client's next request, where the model can
+        # re-issue it. This is the case that used to reach the executor and fail on a name it has no server for.
+        if client_owned_blocks or not owned_blocks:
+            break
+
         tool_results = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
             tool_server_map=tool_server_map,
             served_tools=deduplicated_mcp_tools,
-            tool_calls=list(tool_use_blocks),
+            tool_calls=list(owned_blocks),
             user_api_key_auth=context.user_api_key_auth,
             mcp_auth_header=context.mcp_auth_header,
             mcp_server_auth_headers=context.mcp_server_auth_headers,
@@ -198,10 +246,15 @@ async def anthropic_messages_with_mcp(
             model,
         )
 
-    client_response: Final = (
-        await with_safeguard_results(response, request_safeguards_evaluator(kwargs, working_messages))
-        if classified_here
-        else response
+    # Whatever path ended the loop, the client must never see a ``tool_use`` block for a tool it cannot run: the
+    # injected tools are the gateway's, and their results stay in the conversation upstream.
+    client_response: Final = _without_owned_blocks(
+        (
+            await with_safeguard_results(response, request_safeguards_evaluator(kwargs, working_messages))
+            if classified_here
+            else response
+        ),
+        tool_server_map,
     )
     if stream:
         from litellm.llms.anthropic.messages.native.fake_stream_iterator import (
