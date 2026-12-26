@@ -318,6 +318,35 @@ async def test_streaming_ttft_ranking_ignores_completion_length(sync_mode: bool)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("call_start_seconds", "first_token_seconds", "expected_ttft"),
+    [(5.0, 5.5, 0.5), (3.0, 1.0, 1.0)],
+    ids=["fallback_after_a_failed_attempt", "tool_round_after_the_first_token"],
+)
+async def test_streaming_ttft_counts_from_the_call_that_sent_the_first_token(
+    sync_mode: bool, call_start_seconds: float, first_token_seconds: float, expected_ttft: float
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    start_time: Final = datetime(2026, 1, 1, 12, 0, 0)
+    end_time: Final = start_time + timedelta(seconds=10)
+    kwargs: Final = {
+        **_streaming_kwargs(FAST_TTFT_ID, start_time, first_token_seconds),
+        "api_call_start_time": start_time + timedelta(seconds=call_start_seconds),
+    }
+    response_obj: Final = _chat_response(completion_tokens=1)
+    if sync_mode:
+        handler.log_success_event(response_obj=response_obj, kwargs=kwargs, start_time=start_time, end_time=end_time)
+    else:
+        await handler.async_log_success_event(
+            response_obj=response_obj, kwargs=kwargs, start_time=start_time, end_time=end_time
+        )
+
+    assert _recorded_ttft(cache, FAST_TTFT_ID) == [pytest.approx(expected_ttft)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
 async def test_ttft_window_keeps_newest_samples_when_full(sync_mode: bool):
     """Float timestamps, as the SDK passes them. Once max_latency_list_size
     samples exist the oldest TTFT is dropped so the window slides."""

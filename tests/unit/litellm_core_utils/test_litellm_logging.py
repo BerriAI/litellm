@@ -4633,6 +4633,39 @@ def test_reused_logging_obj_does_not_report_the_previous_attempts_first_token(lo
     )
 
 
+def test_a_follow_up_round_keeps_the_first_token_the_caller_already_received() -> None:
+    class FirstTokenRecorder(CustomLogger):
+        seen: tuple[object, ...] = ()
+
+        def log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: dt_object, end_time: dt_object
+        ) -> None:
+            self.seen = (*self.seen, kwargs["completion_start_time"])
+
+    recorder: Final = FirstTokenRecorder()
+    request_start: Final = datetime.datetime(2026, 1, 1, 12, 0, 0)
+    first_token: Final = request_start + datetime.timedelta(seconds=1)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=request_start,
+        litellm_call_id="mcp-follow-up-round",
+        function_id="f",
+        dynamic_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini", user=None, optional_params={}, litellm_params={}, custom_llm_provider="openai"
+    )
+    logging_obj.pre_call(input="Hey", api_key="")
+    logging_obj.update_completion_start_time(first_token)
+    logging_obj.pre_call(input="Hey", api_key="")
+    logging_obj.success_handler(result=_success_response(), start_time=request_start, end_time=None)
+
+    assert recorder.seen == (first_token,)
+
+
 def test_is_sync_litellm_request():
     assert LitellmLogging.is_sync_litellm_request({}) is True
     assert LitellmLogging.is_sync_litellm_request({"acompletion": True}) is False
