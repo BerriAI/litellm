@@ -1,7 +1,7 @@
 import json
 import math
 import re
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -1325,6 +1325,9 @@ def build_vertex_schema(
     )
 
 
+_VALID_SCHEMA_FIELDS: Final = frozenset(get_type_hints(Schema))
+
+
 def build_vertex_schema_within(
     parameters: dict[str, object],
     merge_budget: AnyOfMergeBudget,
@@ -1332,9 +1335,6 @@ def build_vertex_schema_within(
     send_integer_enums: bool = False,
     pin_consts: bool = True,
 ) -> tuple[dict[str, object], AnyOfMergeBudget]:
-    # Get valid fields from Schema TypedDict
-    valid_schema_fields: Final = set(get_type_hints(Schema).keys())
-
     defs: Final = parameters.pop("$defs", {})
     # Expand $ref references in parameters using the definitions
     # Note: We don't pre-flatten defs as that causes exponential memory growth
@@ -1371,7 +1371,7 @@ def build_vertex_schema_within(
     # Postprocessing
     # Filter out fields that don't exist in Schema
 
-    filtered: Final = filter_schema_fields(converted_parameters, valid_schema_fields)
+    filtered: Final = filter_schema_fields(converted_parameters, _VALID_SCHEMA_FIELDS)
 
     if add_property_ordering:
         set_schema_property_ordering(filtered)
@@ -1657,7 +1657,7 @@ def set_schema_property_ordering(schema: dict[str, object], depth: int = 0) -> d
 
 
 def filter_schema_fields(
-    schema_dict: dict[str, object], valid_fields: set[str], processed: set[int] | None = None
+    schema_dict: dict[str, object], valid_fields: Set[str], processed: set[int] | None = None
 ) -> dict[str, object]:
     """
     Recursively filter a schema dictionary to keep only valid fields.
