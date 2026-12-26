@@ -2264,7 +2264,7 @@ def _serve_two_text_completion_events_then_drop_the_connection(respx_mock: respx
 @pytest.mark.usefixtures("_a_fresh_prometheus_registry")
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.asyncio
-async def test_a_stream_the_proxy_refused_after_the_provider_answered_marks_no_deployment_unhealthy(
+async def test_a_stream_the_proxy_refused_after_the_provider_answered_still_counts_as_a_deployment_failure_in_prometheus(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     deployment: Mapping[str, object],
@@ -2289,7 +2289,14 @@ async def test_a_stream_the_proxy_refused_after_the_provider_answered_marks_no_d
     events, _ = await _stream_through_the_proxy(monkeypatch, router, [*refusal, prometheus, daily_report], body)
 
     assert "error" in events[-1]
-    assert _deployment_health_series(prometheus) == ()
+    assert [
+        [value for _, value in _counted(series)]
+        for series in (
+            prometheus.litellm_deployment_state,
+            prometheus.litellm_deployment_failure_responses,
+            prometheus.litellm_deployment_total_requests,
+        )
+    ] == [[1.0], [1.0], [1.0]]
     assert [
         (labels["model"], value) for labels, value in _counted(prometheus.litellm_llm_api_failed_requests_metric)
     ] == [("luna", 1.0)]
