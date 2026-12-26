@@ -3,13 +3,16 @@ import io
 import json
 import os
 import subprocess
-from collections.abc import Mapping
+import sys
+import textwrap
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import Final, Literal, NoReturn
 
 import pytest
 from prisma import Prisma
+from prisma.client import QueryBuilder
 from prisma.engine.errors import EngineConnectionError
 from prisma.engine.query import QueryEngine
 from prisma.types import DatasourceOverride
@@ -20,6 +23,7 @@ from litellm.proxy.db.prisma_engine import (
     _engine_http_options,
     _listening_url,
     initialize_query_engine,
+    keep_unicode_line_breaks_in_query_values,
 )
 
 
@@ -194,3 +198,67 @@ async def test_spawn_reports_an_engine_that_never_listens_as_a_timeout_caused_by
         os.close(process.write_end)
 
     assert isinstance(raised.value.__cause__, asyncio.TimeoutError)
+
+
+class _QuerySent(Exception):
+    def __init__(self, content: str) -> None:
+        super().__init__(content)
+        self.content: Final = content
+
+
+class _EngineThatRecordsTheQuery:
+    async def query(self, content: str, *, tx_id: object) -> NoReturn:
+        raise _QuerySent(content)
+
+
+async def _graphql_sent(send: Callable[[Prisma], Awaitable[object]]) -> str:
+    client: Final = Prisma()
+    client._engine = _EngineThatRecordsTheQuery()  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # stands in for the query engine process
+    with pytest.raises(_QuerySent) as sent:
+        await send(client)
+    payload: Final = json.loads(sent.value.content)
+    return "\n".join(entry["query"] for entry in payload["batch"]) if "batch" in payload else payload["query"]
+
+
+async def _spend_update_batch(client: Prisma, user_id: str) -> None:
+    async with client.batch_() as batcher:
+        batcher.litellm_usertable.update_many(where={"user_id": user_id}, data={"spend": {"increment": 1.0}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line_break", ("\u0085", "\u2028", "\u2029"), ids=("U+0085", "U+2028", "U+2029"))
+async def test_a_value_holding_a_unicode_line_break_reaches_the_query_engine_unchanged(line_break: str) -> None:
+    keep_unicode_line_breaks_in_query_values()
+    user_id: Final = f"user{line_break}end"
+
+    created: Final = await _graphql_sent(lambda client: client.litellm_usertable.create(data={"user_id": user_id}))
+    batched: Final = await _graphql_sent(lambda client: _spend_update_batch(client, user_id))
+    raw: Final = await _graphql_sent(lambda client: client.execute_raw("SELECT $1", user_id))
+
+    literal: Final = json.dumps(user_id, ensure_ascii=False)
+    assert literal in created
+    assert literal in batched
+    assert json.dumps(json.dumps([user_id], ensure_ascii=False), ensure_ascii=False) in raw
+
+
+@pytest.mark.asyncio
+async def test_connecting_through_the_wrapper_keeps_unicode_line_breaks_in_later_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(vars(sys.modules[QueryBuilder.__module__]), "indent", textwrap.indent)
+
+    def unavailable_engine(_: QueryEngine) -> NoReturn:
+        raise EngineConnectionError("engine startup failed")
+
+    monkeypatch.setattr(QueryEngine, "_ensure_file", unavailable_engine)
+    client: Final = PrismaWrapper(Prisma(datasource={"url": "postgresql://unused@localhost/unused"}))
+    try:
+        with pytest.raises(EngineConnectionError):
+            await client.connect()
+    finally:
+        await client.disconnect()
+    user_id: Final = "user\u2028end"
+
+    created: Final = await _graphql_sent(lambda prisma: prisma.litellm_usertable.create(data={"user_id": user_id}))
+
+    assert json.dumps(user_id, ensure_ascii=False) in created
