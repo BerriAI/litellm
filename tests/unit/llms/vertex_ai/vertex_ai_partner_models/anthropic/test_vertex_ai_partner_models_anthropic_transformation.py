@@ -70,6 +70,45 @@ def test_vertex_anthropic_labels_move_from_body_to_header(
     assert (None if sent_labels is None else json.loads(base64.b64decode(sent_labels))) == expected_header
 
 
+def test_vertex_anthropic_turns_start_with_the_same_prompt_bytes() -> None:
+    tools: Final = [{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}]
+    first_turn: Final = [
+        {"role": "system", "content": "You are an AI assistant."},
+        {"role": "user", "content": "Hello"},
+    ]
+    second_turn: Final = [
+        *first_turn,
+        {"role": "assistant", "content": "Hi, how can I help?"},
+        {"role": "user", "content": "What is the weather?"},
+    ]
+    sent: Final = tuple(
+        json.dumps(
+            VertexAIAnthropicConfig().transform_request(
+                model="claude-sonnet-5-5",
+                messages=messages,
+                optional_params={
+                    "max_tokens": max_tokens,
+                    "tools": tools,
+                    "anthropic_version": "vertex-2023-10-16",
+                },
+                litellm_params={},
+                headers={},
+            )
+        )
+        for messages, max_tokens in ((first_turn, 16), (second_turn, 32))
+    )
+    shared_prompt: Final = json.dumps(
+        {
+            "tools": tools,
+            "system": [{"type": "text", "text": "You are an AI assistant."}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+        }
+    ).removesuffix("]}")
+
+    assert tuple(body.startswith(shared_prompt) for body in sent) == (True, True)
+    assert tuple(json.loads(body)["max_tokens"] for body in sent) == (16, 32)
+
+
 @pytest.mark.parametrize(
     ("stream", "operation"),
     [(False, "rawPredict"), (True, "streamRawPredict")],
