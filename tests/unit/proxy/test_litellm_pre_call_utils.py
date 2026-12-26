@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+import timeit
 import uuid
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -9744,12 +9745,25 @@ def test_a_logged_value_too_long_to_scan_is_masked_only_when_it_holds_a_marker(
     }
 
     key_inside_oversized: Final = "a" * 100_000 + " " + "-".join(("sk", uuid.uuid4().hex))
+    encoded_key_inside_oversized: Final = "a" * 100_000 + "%20" + "".join(
+        f"%{byte:02X}" for byte in "-".join(("sk", uuid.uuid4().hex)).encode()
+    )
     oversized: Final = redact_credential_headers(
-        {"x-big": "a" * 100_000, "x-big-with-key": key_inside_oversized, "x-plain": "kept"}
+        {
+            "x-big": "a" * 100_000,
+            "x-big-with-key": key_inside_oversized,
+            "x-big-with-encoded-key": encoded_key_inside_oversized,
+            "x-plain": "kept",
+        }
     )
     many_jwts: Final = redact_credential_headers(outside_tokens)
 
-    assert oversized == {"x-big": "a" * 100_000, "x-big-with-key": "***REDACTED***", "x-plain": "kept"}
+    assert oversized == {
+        "x-big": "a" * 100_000,
+        "x-big-with-key": "***REDACTED***",
+        "x-big-with-encoded-key": "***REDACTED***",
+        "x-plain": "kept",
+    }
     assert set(many_jwts.values()) == {"***REDACTED***"}
 
 
@@ -9762,6 +9776,8 @@ def test_logged_values_past_the_request_scan_budget_are_masked_only_when_they_ho
     monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
     large_plain_values: Final = {f"x-note-{index}": "a" * 8000 for index in range(20)}
     late_key: Final = "trace-" + "-".join(("sk", uuid.uuid4().hex))
+    late_basic: Final = "Basic " + base64.b64encode(f"user:{late_key}".encode()).decode()
+    late_encoded: Final = "".join(f"%{byte:02X}" for byte in late_key.encode())
 
     redacted: Final = redact_credential_headers(
         {
@@ -9769,6 +9785,9 @@ def test_logged_values_past_the_request_scan_budget_are_masked_only_when_they_ho
             **large_plain_values,
             "x-litellm-disable-callbacks": "langfuse",
             "x-late-key": late_key,
+            "x-late-basic": late_basic,
+            "x-late-encoded": late_encoded,
+            "x-late-plain-basic": "Basic " + base64.b64encode(b"team:plain-words").decode(),
         }
     )
 
@@ -9776,22 +9795,27 @@ def test_logged_values_past_the_request_scan_budget_are_masked_only_when_they_ho
     assert redacted["x-note-19"] == "a" * 8000
     assert redacted["x-litellm-disable-callbacks"] == "langfuse"
     assert redacted["x-late-key"] == "***REDACTED***"
+    assert redacted["x-late-basic"] == "***REDACTED***"
+    assert redacted["x-late-encoded"] == "***REDACTED***"
+    assert redacted["x-late-plain-basic"] == "Basic " + base64.b64encode(b"team:plain-words").decode()
 
 
-def test_logged_headers_full_of_jwt_starts_are_checked_in_bounded_time(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_logged_headers_full_of_jwt_starts_cost_about_what_plain_headers_of_that_size_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
 
     monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
-    crafted: Final = {f"x-trace-{index}": "eyJ-" * 2048 for index in range(8)}
+    crafted: Final = {f"x-trace-{index}": ("eyJ-", "eyJ_")[index % 2] * 2048 for index in range(8)}
+    plain: Final = {f"x-trace-{index}": "a" * 8192 for index in range(8)}
     redact_credential_headers({"x-warm-up": "kept"})
 
-    started: Final = time.perf_counter()
-    redacted: Final = redact_credential_headers(crafted)
-    elapsed: Final = time.perf_counter() - started
+    crafted_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(crafted), number=1, repeat=5))
+    plain_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(plain), number=1, repeat=5))
 
-    assert redacted == crafted
-    assert elapsed < 1.0
+    assert redact_credential_headers(crafted) == crafted
+    assert crafted_seconds < 50 * plain_seconds + 0.005
 
 
 @pytest.mark.parametrize(

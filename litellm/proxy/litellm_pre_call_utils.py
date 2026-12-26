@@ -2526,26 +2526,27 @@ def _basic_credential(value: str) -> str:
         return ""
 
 
+def _decoded_forms(value: str) -> tuple[str, ...]:
+    decoded: Final = unquote(value) if "%" in value else ""
+    return tuple(form for form in (decoded, _basic_credential(value)) if form != "")
+
+
 def _logs_as_litellm_credential(
     value: str, master_key: str | None, *, verify_jwts: bool, over_budget: bool, jwt_tokens: tuple[str, ...]
 ) -> bool:
     """Whether a logged header value holds what may be a LiteLLM credential, as sent, URL-decoded, or inside its Basic
     credential: a token shaped like a virtual key or a gateway bearer, the master key, or a JWT the master key signed
     or JWT auth may accept, found without a key table lookup. A value too long to scan cheaply, or past the request's
-    scan budget, counts as one when any credential marker appears in it at all, and so does any JWT-shaped token once
-    the headers hold more than are checked, so no request makes logging cost more than a fixed amount."""
+    scan budget, counts as one when any credential marker appears in any of those forms at all, and so does any
+    JWT-shaped token once the headers hold more than are checked, so no request makes logging cost more than a fixed
+    amount."""
     if over_budget or len(value) > _LOGGED_VALUE_SCAN_LIMIT:
-        return _holds_credential_marker(value, master_key)
+        return any(_holds_credential_marker(form, master_key) for form in (value, *_decoded_forms(value)))
     if _shows_litellm_credential(value, master_key, verify_jwts=verify_jwts, jwt_tokens=jwt_tokens):
         return True
-    decoded: Final = unquote(value) if "%" in value else ""
-    if decoded != "" and _shows_litellm_credential(
-        decoded, master_key, verify_jwts=False, jwt_tokens=_jwt_tokens(decoded)
-    ):
-        return True
-    basic: Final = _basic_credential(value)
-    return basic != "" and _shows_litellm_credential(
-        basic, master_key, verify_jwts=False, jwt_tokens=_jwt_tokens(basic)
+    return any(
+        _shows_litellm_credential(form, master_key, verify_jwts=False, jwt_tokens=_jwt_tokens(form))
+        for form in _decoded_forms(value)
     )
 
 
