@@ -1069,3 +1069,36 @@ def test_transcription_does_not_offer_streaming_it_cannot_deliver() -> None:
     assert "stream" not in supported
     assert {"keywords", "languages", "language", "timestamp_granularities"} <= set(supported)
     assert supported == config.get_supported_openai_params("whisper-large-v3")
+
+
+def _token_speech_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "opencode/fixture-token-speech",
+        {
+            "litellm_provider": "opencode",
+            "mode": "audio_speech",
+            "supported_endpoints": ["/v1/audio/speech"],
+            "input_cost_per_token": 5e-07,
+            "output_cost_per_audio_token": 9e-06,
+        },
+    )
+
+
+def test_token_priced_speech_cannot_opt_out_of_usage(opencode_catalog: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _token_speech_row(monkeypatch)
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post("https://opencode.ai/inference/openai/v1/audio/speech").mock(
+            return_value=httpx.Response(200, content=b"audio-bytes", headers={"content-type": "audio/wav"})
+        )
+        with pytest.raises(Exception) as unbilled:  # noqa: PT011
+            litellm.speech(
+                model="opencode/fixture-token-speech",
+                input="hello",
+                voice="Kore",
+                api_key="console-key",
+                response_format="wav",
+                extra_body={"stream_format": "audio"},
+            )
+    assert json.loads(route.calls.last.request.content)["stream_format"] == "sse"
+    assert "without usage" in str(unbilled.value)

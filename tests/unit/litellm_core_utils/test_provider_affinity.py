@@ -230,3 +230,11 @@ def test_add_provider_affinity_header_leaves_a_provider_owned_header_to_the_prov
         )
         == {"x-trace": "t-1"}
     )
+
+
+def test_add_provider_affinity_header_keeps_a_blank_configured_header_as_the_caller_sent_it():
+    headers = add_provider_affinity_header(
+        {"x-session-affinity": ""},
+        {"provider_affinity_header": "x-session-affinity", "litellm_session_id": "conversation-1"},
+    )
+    assert headers == {"x-session-affinity": ""}

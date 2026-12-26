@@ -218,10 +218,15 @@ def add_provider_affinity_header(
     header_name: Final = _get_provider_affinity_header_name(litellm_params, default_header)
     if header_name is None or header_name.lower() in provider_owned_headers:
         return dict(headers)
+    is_opencode_session: Final = (
+        default_header == _OPENCODE_SESSION_HEADER and header_name.lower() == _OPENCODE_SESSION_HEADER
+    )
     existing_headers: Final = tuple(
         (key, value) for key, value in headers.items() if key.lower() == header_name.lower()
     )
-    if any(not isinstance(value, str) or value.strip() for _, value in existing_headers):
+    if existing_headers and (
+        not is_opencode_session or any(not isinstance(value, str) or value.strip() for _, value in existing_headers)
+    ):
         return dict(headers)
     filtered_headers: Final[Mapping[str, object]] = (
         {key: value for key, value in headers.items() if key.lower() != header_name.lower()}
@@ -229,9 +234,6 @@ def add_provider_affinity_header(
         else headers
     )
 
-    is_opencode_session: Final = (
-        default_header == _OPENCODE_SESSION_HEADER and header_name.lower() == _OPENCODE_SESSION_HEADER
-    )
     session_id: Final = (
         _client_affinity_header_value(litellm_params, header_name) if is_opencode_session else None
     ) or get_stable_session_id(litellm_params)

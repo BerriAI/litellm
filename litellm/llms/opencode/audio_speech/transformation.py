@@ -160,6 +160,9 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
             "v1/audio/speech",
         )
 
+    def _bills_audio_tokens(self, model: str) -> bool:
+        return opencode_model_info(model, self.llm_provider).get("output_cost_per_audio_token") is not None
+
     def transform_text_to_speech_request(
         self,
         model: str,
@@ -176,16 +179,13 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
                 "x-opencode-session",
             )
         )
-        bills_audio_tokens: Final = (
-            opencode_model_info(model, self.llm_provider).get("output_cost_per_audio_token") is not None
-        )
         return TextToSpeechRequestData(
             dict_body={
                 "model": model.removeprefix(f"{self.llm_provider}/"),
                 "input": input,
                 **({"voice": voice} if voice else {}),
-                **({_STREAM_FORMAT_KEY: "sse"} if bills_audio_tokens else {}),
                 **optional_params,
+                **({_STREAM_FORMAT_KEY: "sse"} if self._bills_audio_tokens(model) else {}),
             },
             headers=request_headers,
         )
@@ -198,10 +198,16 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
     ) -> "HttpxBinaryResponseContent":
         from litellm.types.llms.openai import HttpxBinaryResponseContent
 
-        if not raw_response.headers.get("content-type", "").startswith(_SSE_MEDIA_TYPE):  # pyright: ignore[reportAny]  # httpx Headers.get is untyped
+        if not self._bills_audio_tokens(model):
             return HttpxBinaryResponseContent(raw_response)
         events: Final = _speech_events(raw_response.content)
         usage: Final = next((event.usage for event in reversed(events) if event.usage is not None), None)
+        if usage is None:
+            raise OpenCodeError(
+                status_code=502,
+                message=f"OpenCode returned speech for {model} without usage, so the audio cannot be billed.",
+                headers=raw_response.headers,
+            )
         audio: Final = _with_wav_sizes(b"".join(base64.b64decode(event.audio) for event in events if event.audio))
         media_type: Final = _AUDIO_MEDIA_TYPES.get(_requested_format(raw_response.request) or "", "audio/wav")
         kept_headers: Final = tuple(
@@ -216,7 +222,7 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
                 content=audio,
                 request=raw_response.request,
             ),
-            usage=None if usage is None else _token_usage(usage),
+            usage=_token_usage(usage),
         )
         set_response_cost_in_hidden_params(speech_response, opencode_reported_cost(usage, self.llm_provider))
         return speech_response
