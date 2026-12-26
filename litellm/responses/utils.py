@@ -1643,6 +1643,31 @@ def held_by_a_provider(response_id: str) -> bool:
     )
 
 
+def _has_placeholder_responses_counts(response: object, usage: Mapping[str, object]) -> bool:
+    fields: Final = as_str_mapping(response)
+    kind: Final = fields.get("object") if fields is not None else attribute_or_none(response, "object")
+    if kind != "chat.completion":
+        return False
+    prompt: Final = usage.get("prompt_tokens")
+    completion: Final = usage.get("completion_tokens")
+    total: Final = usage.get("total_tokens")
+    inputs: Final = usage.get("input_tokens")
+    outputs: Final = usage.get("output_tokens")
+    return (
+        type(prompt) is int
+        and type(completion) is int
+        and type(total) is int
+        and prompt >= 0
+        and completion >= 0
+        and prompt + completion == total
+        and type(inputs) is int
+        and type(outputs) is int
+        and inputs in (0, prompt)
+        and outputs in (0, completion)
+        and (inputs != prompt or outputs != completion)
+    )
+
+
 class ResponseAPILoggingUtils:
     @staticmethod
     def is_response_api_usage(usage: Mapping[str, object] | ResponseAPIUsage) -> bool:
@@ -1672,6 +1697,28 @@ class ResponseAPILoggingUtils:
             return False
         known: Final = _known_counts(fields)
         return known.input_tokens is None or known.output_tokens is None
+
+    @staticmethod
+    def usage_for_response(response: object, usage: Mapping[str, object] | ResponseAPIUsage) -> Usage:
+        if isinstance(usage, ResponseAPIUsage) or not _has_placeholder_responses_counts(response, usage):
+            return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+
+        chat: Final = {key: value for key, value in usage.items() if key not in ("input_tokens", "output_tokens")}
+        if not any(field in usage or alias in usage for field, alias in _TOKEN_DETAILS_FIELDS_BY_REALTIME_ALIAS):
+            return Usage(**_UsageExtraFields(**chat))
+
+        mapped: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+            {**usage, "input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"]}
+        )
+        details: Final = {
+            key: value
+            for key, value in (
+                ("prompt_tokens_details", mapped.prompt_tokens_details),
+                ("completion_tokens_details", mapped.completion_tokens_details),
+            )
+            if chat.get(key) is None
+        }
+        return Usage(**_UsageExtraFields(**{**chat, **details}))
 
     @staticmethod
     def transform_response_api_usage_to_chat_usage(

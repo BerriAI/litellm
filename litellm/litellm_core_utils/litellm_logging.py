@@ -9609,7 +9609,7 @@ class StandardLoggingPayloadSetup:
         raw_fields: Final = as_str_mapping(_raw)
         if isinstance(raw_fields, dict):
             if ResponseAPILoggingUtils.is_response_api_usage(raw_fields):
-                return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_fields).model_dump()
+                return ResponseAPILoggingUtils.usage_for_response(response_obj, raw_fields).model_dump()
             if InteractionsUsageObjectTransformation.is_interactions_usage_object(raw_fields):
                 return InteractionsUsageObjectTransformation.transform_interactions_usage_object(
                     raw_fields

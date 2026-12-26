@@ -8174,6 +8174,33 @@ def test_get_final_response_obj_redacts_the_served_text_when_message_logging_is_
     assert "4111" not in json.dumps(logged), logged
 
 
+@pytest.mark.parametrize(
+    "kind, prompt, completion, total, output, expected",
+    [
+        ("chat.completion", 16, 28, 44, 0, (16, 28, 44)),
+        ("chat.completion", 16, 0, 16, 8, (16, 8, 24)),
+        ("chat.completion", 16, 28, 44, 30, (16, 30, 46)),
+        ("response", 16, 28, 16, 0, (16, 0, 16)),
+        ("response", 16, 28, 44, 0, (16, 0, 16)),
+        ("chat.completion", 0, 0, 0, 8, (16, 8, 24)),
+        ("chat.completion", 16, 28, 16, 0, (16, 0, 16)),
+    ],
+)
+def test_logging_mixed_usage_counts(
+    kind: str, prompt: int, completion: int, total: int, output: int, expected: tuple[int, int, int]
+) -> None:
+    usage: Final = {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "input_tokens": 16,
+        "output_tokens": output,
+    }
+    logged: Final = StandardLoggingPayloadSetup.get_usage_as_dict({"object": kind, "usage": usage})
+
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == expected
+
+
 def test_get_usage_as_dict():
     """
     Test get_usage_as_dict returns usage as plain dict from response_obj or combined_usage_object.

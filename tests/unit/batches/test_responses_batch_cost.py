@@ -12,6 +12,7 @@ Line shape decides the parse, not the batch's declared endpoint, so an output
 file mixing Responses-shaped and chat-shaped lines sums across both.
 """
 
+from typing import Final
 
 import pytest
 
@@ -118,3 +119,16 @@ async def test_mixed_shape_batch_output_sums_across_both_line_shapes(local_model
     assert result.cost == pytest.approx(
         133 * model_info["input_cost_per_token_batches"] + 107 * model_info["output_cost_per_token_batches"]
     )
+
+
+def test_mixed_chat_batch_charges_the_output_and_keeps_responses_zero_output() -> None:
+    usage: Final = {"prompt_tokens": 16, "completion_tokens": 28, "input_tokens": 16, "output_tokens": 0}
+    chat: Final = {"object": "chat.completion", "model": MODEL, "usage": {**usage, "total_tokens": 44}}
+    response: Final = {"object": "response", "model": MODEL, "usage": {**usage, "total_tokens": 16}}
+    result: Final = bu.batch_cost_and_usage(
+        [{"response": {"status_code": 200, "body": body}} for body in (chat, response)], "openai", MODEL
+    )
+    expected: Final = bu.batch_cost_and_usage([_chat_line(16, 28), _responses_line(16, 0)], "openai", MODEL)
+    assert result.usage.completion_tokens == 28
+    assert result.usage.total_tokens == 60
+    assert result.cost == expected.cost > 0
