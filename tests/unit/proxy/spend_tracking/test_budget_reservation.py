@@ -691,6 +691,90 @@ def test_an_alias_name_is_held_at_the_price_of_the_model_it_resolves_to(caller: 
     assert unaliased is None
 
 
+@pytest.mark.parametrize(
+    ("caller", "model"),
+    [
+        (UserAPIKeyAuth(team_id="team-a"), "team-flash"),
+        (UserAPIKeyAuth(aliases={"voice": "reference-flash"}), "voice"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("route", "routed"),
+    [
+        ("/v1/messages", True),
+        ("/chat/completions", True),
+        ("/openai/deployments/{model}/chat/completions", True),
+        ("/anthropic/v1/messages", False),
+    ],
+)
+def test_a_pass_through_route_holds_the_name_as_sent_while_router_routes_hold_what_routing_serves(
+    caller: UserAPIKeyAuth, model: str, route: str, routed: bool
+) -> None:
+    router: Final = Router(
+        model_list=[_priced_group("reference-flash", 1e-03), _priced_group("team-flash", 1e-03, team_id="team-a")]
+    )
+    body: Final = {**TEAM_MODEL_BODY, "model": model}
+    path: Final = route.format(model=model)
+
+    reserved: Final = estimate_request_max_cost(request_body=body, route=path, llm_router=router, caller=caller)
+    as_sent: Final = estimate_request_max_cost(request_body=body, route=path, llm_router=router)
+    routed_hold: Final = _reference_hold()
+
+    assert routed_hold is not None
+    assert reserved == (pytest.approx(routed_hold) if routed else as_sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_rates", [False, True])
+async def test_a_subscription_call_through_an_anthropic_wildcard_is_held_unless_priced_at_api_rates(
+    api_rates: bool,
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores,
+) -> None:
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "operator-bearer")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {
+                    "model": "anthropic/*",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            }
+        ]
+    )
+    subscription: Final = "-".join(("sk", "ant", "oat", "test"))
+
+    reservation: Final = await reserve_budget_for_request(
+        request_body={"model": "anthropic/claude-sonnet-4-5", "messages": ANTHROPIC_MESSAGES, "max_tokens": 1},
+        route="/v1/messages",
+        llm_router=router,
+        valid_token=_budgeted_token(),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        request=Request(
+            {
+                "type": "http",
+                "path": "/v1/messages",
+                "headers": [(b"authorization", f"Bearer {subscription}".encode()), (b"x-litellm-api-key", b"sk-test")],
+            }
+        ),
+    )
+
+    assert reservation is not None and reservation["reserved_cost"] > 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_rates", [False, True])
 async def test_a_teamless_proxy_admins_subscription_call_to_a_team_model_skips_the_hold_like_a_team_key(

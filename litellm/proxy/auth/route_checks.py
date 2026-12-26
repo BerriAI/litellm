@@ -591,13 +591,7 @@ class RouteChecks:
         if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
-        if route in LiteLLMRoutes.openai_routes.value:
-            return True
-
-        if route in LiteLLMRoutes.anthropic_routes.value:
-            return True
-
-        if route in LiteLLMRoutes.google_routes.value:
+        if RouteChecks.is_router_llm_route(route=route):
             return True
 
         if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.mcp_inference_routes.value):
@@ -609,6 +603,21 @@ class RouteChecks:
         if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
             return True
 
+        for _llm_passthrough_route in LiteLLMRoutes.mapped_pass_through_routes.value:
+            if route == _llm_passthrough_route or route.startswith(_llm_passthrough_route + "/"):
+                return True
+        return RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+
+    @staticmethod
+    def is_router_llm_route(route: str) -> bool:
+        """An OpenAI, Anthropic, or Google API route the proxy serves through its router, as opposed to a provider
+        pass-through route, which can share its prefix (`/openai/deployments/...` is one, `/openai/v1/...` the other)."""
+        if (
+            route in LiteLLMRoutes.openai_routes.value
+            or route in LiteLLMRoutes.anthropic_routes.value
+            or route in LiteLLMRoutes.google_routes.value
+        ):
+            return True
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
         # Check for routes with placeholders or wildcard patterns
         for openai_route in LiteLLMRoutes.openai_routes.value:
@@ -634,13 +643,7 @@ class RouteChecks:
                 if RouteChecks._route_matches_pattern(route=route, pattern=anthropic_route):
                     return True
 
-        if RouteChecks._is_azure_openai_route(route=route):
-            return True
-
-        for _llm_passthrough_route in LiteLLMRoutes.mapped_pass_through_routes.value:
-            if route == _llm_passthrough_route or route.startswith(_llm_passthrough_route + "/"):
-                return True
-        return RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+        return RouteChecks._is_azure_openai_route(route=route)
 
     @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:

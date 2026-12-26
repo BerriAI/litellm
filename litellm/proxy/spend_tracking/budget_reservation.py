@@ -520,7 +520,7 @@ async def _forwards_subscription_oauth(
         upstreams: Final = tuple(
             chain.from_iterable(
                 registry.resolve(group, kind="upstreams", team_id=valid_token.team_id)
-                for group in dict.fromkeys(deployment["model_name"] for deployment in deployments)
+                for group in dict.fromkeys((served_model, *_team_deployment_groups(deployments)))
             )
         )
         return bool(upstreams) and all(provider == "anthropic" for _, provider in upstreams)
@@ -528,6 +528,16 @@ async def _forwards_subscription_oauth(
         return litellm.get_llm_provider(model=served_model)[1] == "anthropic"
     except litellm.BadRequestError:
         return False
+
+
+def _team_deployment_groups(deployments: Sequence[DeploymentTypedDict]) -> tuple[str, ...]:
+    """The internal group names of the team deployments among `deployments`, which a teamless proxy admin's call to a
+    team's public name routes to and the public name alone does not resolve."""
+    return tuple(
+        deployment["model_name"]
+        for deployment in deployments
+        if _get_value(_get_value(deployment, "model_info"), "team_id") is not None
+    )
 
 
 def _uses_operator_oauth(params: Mapping[str, object]) -> bool:
@@ -1438,7 +1448,8 @@ def _bound(
     )
     priced: Final = tuple(
         chain.from_iterable(
-            ((model, group) for group in routed) for model, routed in _routed_groups(models, llm_router, caller).items()
+            ((model, group) for group in routed)
+            for model, routed in _routed_groups(models, route, llm_router, caller).items()
         )
     )
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
@@ -1459,13 +1470,23 @@ def _bound(
 
 
 def _routed_groups(
-    models: Sequence[str], llm_router: Router | None, caller: UserAPIKeyAuth | None
+    models: Sequence[str], route: str, llm_router: Router | None, caller: UserAPIKeyAuth | None
 ) -> Mapping[str, tuple[str, ...]]:
     """Each requested model's router groups, the ones routing can send this caller's request to. The name is resolved
     through the key's and team's aliases first, as the request will be, and a team's model is held under the internal
     group name each of its deployments has, since routing sends the team's public name, or a teamless proxy admin's
-    call to it, only to those deployments."""
+    call to it, only to those deployments. A pass-through route forwards the name as sent, so it is priced as sent."""
+    if _forwards_the_name_as_sent(route):
+        return MappingProxyType({model: (model,) for model in models})
     return MappingProxyType({model: _caller_groups(model, llm_router, caller) for model in models})
+
+
+def _forwards_the_name_as_sent(route: str) -> bool:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    return not RouteChecks.is_router_llm_route(
+        route=route
+    ) and InitPassThroughEndpointHelpers.is_registered_pass_through_route(route)
 
 
 def _caller_groups(model: str, llm_router: Router | None, caller: UserAPIKeyAuth | None) -> tuple[str, ...]:
@@ -1761,7 +1782,7 @@ async def count_request_input_tokens(
     if not models:
         return MappingProxyType({})
     team_id: Final = caller.team_id if caller is not None else None
-    groups: Final = _routed_groups(models, llm_router, caller)
+    groups: Final = _routed_groups(models, route, llm_router, caller)
     counted_models: Final = MappingProxyType(
         {
             model: tuple(
