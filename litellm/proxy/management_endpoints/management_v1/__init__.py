@@ -8,6 +8,9 @@ from litellm.proxy.management.roles.endpoints import router as roles_router
 from litellm.proxy.management.users.endpoints import router as current_user_router
 from litellm.proxy.management_endpoints.management_v1.app_groups import router as app_groups_router
 from litellm.proxy.management_endpoints.management_v1.apps import router as apps_router
+from litellm.proxy.management_endpoints.management_v1.budget_increase_requests import (
+    router as budget_increase_requests_router,
+)
 from litellm.proxy.management_endpoints.management_v1.budgets import (
     router as budgets_router,
 )
@@ -34,6 +37,7 @@ router: Final = APIRouter()
 router.include_router(apps_router)
 router.include_router(app_groups_router)
 router.include_router(budgets_router)
+router.include_router(budget_increase_requests_router)
 router.include_router(customers_router)
 router.include_router(customer_budget_increase_requests_router)
 router.include_router(customer_usage_router)
