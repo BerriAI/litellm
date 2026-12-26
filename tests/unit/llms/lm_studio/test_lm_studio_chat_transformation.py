@@ -32,6 +32,16 @@ class TestLMStudioChatConfigResponseFormat:
         schema = transformed.get("json_schema", {}).get("schema")
         assert schema["properties"] == Book.model_json_schema()["properties"]
 
+    def test_json_object_response_format_is_sent_as_open_json_schema(self):
+        assert get_optional_params(
+            model="lm_studio/test-model",
+            response_format={"type": "json_object"},
+            custom_llm_provider="lm_studio",
+        )["response_format"] == {
+            "type": "json_schema",
+            "json_schema": {"schema": {"type": "object"}},
+        }, "LM Studio rejects json_object, so JSON mode must reach it as a json_schema"
+
     def test_map_openai_params_with_dict_json_schema(self):
         config = LMStudioChatConfig()
         schema = Book.model_json_schema()
