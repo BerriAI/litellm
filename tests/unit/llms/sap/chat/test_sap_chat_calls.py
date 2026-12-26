@@ -63,7 +63,7 @@ def sap_api_stream_response():
 
 @pytest.fixture
 def fake_token_creator():
-    return lambda: "Bearer FAKE_TOKEN", "https://api.ai.mock-sap.com", "fake-group"
+    return lambda: "Bearer FAKE_TOKEN", "https://auth.sap.com", "https://api.ai.mock-sap.com", "fake-group"
 
 
 @pytest.fixture
