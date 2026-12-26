@@ -3037,6 +3037,90 @@ def test_a_gpt_5_base_model_keeps_the_params_a_known_foundry_deployment_name_lis
     assert set(by_name) <= set(with_base_model)
 
 
+_KNOWN_NAMES: Final = ("model-router", "Phi-4")
+_GPT_5_BASE_MODELS: Final = ("azure_ai/gpt-5.6-terra", "azure_ai/gpt-chat-latest")
+_GPT_5_ONLY_REQUESTS: Final = (
+    *(
+        MappingProxyType({"reasoning_effort": level})
+        for level in ("none", "minimal", "low", "medium", "high", "xhigh")
+    ),
+    MappingProxyType({"verbosity": "low"}),
+)
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
+@pytest.mark.parametrize("request_params", _GPT_5_ONLY_REQUESTS)
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_known_foundry_deployment_name_never_silently_drops_what_its_gpt_5_base_model_offers(
+    local_model_cost_map: None,
+    model: str,
+    base_model: str,
+    request_params: MappingProxyType[str, object],
+    drop_params: bool,
+) -> None:
+    outcome: Final = _foundry_outcome(model, base_model, request_params, drop_params)
+
+    if drop_params:
+        assert isinstance(outcome, dict)
+    else:
+        assert isinstance(outcome, str) or request_params.items() <= outcome.items()
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize(
+    ("base_model", "request_params", "sent"),
+    [
+        ("azure_ai/gpt-5.6-terra", MappingProxyType({"reasoning_effort": "none"}), False),
+        ("azure_ai/gpt-5.6-terra", MappingProxyType({"verbosity": "low"}), False),
+        ("azure_ai/gpt-chat-latest", MappingProxyType({"reasoning_effort": "medium"}), True),
+        ("azure_ai/gpt-chat-latest", MappingProxyType({"verbosity": "low"}), False),
+    ],
+)
+def test_a_known_foundry_deployment_name_refuses_the_gpt_5_params_its_request_does_not_carry(
+    local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object], sent: bool
+) -> None:
+    refused: Final = _foundry_outcome(model, base_model, request_params, drop_params=False)
+    dropped: Final = _foundry_outcome(model, base_model, request_params, drop_params=True)
+
+    if sent:
+        assert isinstance(refused, dict) and request_params.items() <= refused.items()
+    else:
+        assert isinstance(refused, str)
+        assert isinstance(dropped, dict) and not request_params.keys() & dropped.keys()
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
+@pytest.mark.parametrize("request_params", _GPT_5_ONLY_REQUESTS)
+def test_allowed_openai_params_still_sends_a_gpt_5_param_to_a_known_foundry_deployment_name(
+    local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object]
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="azure_ai",
+        base_model=base_model,
+        allowed_openai_params=list(request_params),
+        **request_params,
+    )
+
+    assert request_params.items() <= params.items()
+
+
+def test_model_router_still_takes_tool_choice_from_a_gpt_5_base_model_that_supports_it(
+    local_model_cost_map: None,
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model="model-router",
+        custom_llm_provider="azure_ai",
+        base_model="azure_ai/gpt-chat-latest",
+        tools=[_GET_WEATHER_TOOL],
+        tool_choice="required",
+    )
+
+    assert params["tool_choice"] == "required"
+
+
 _GET_TIME_TOOL: Final = {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
 
 
