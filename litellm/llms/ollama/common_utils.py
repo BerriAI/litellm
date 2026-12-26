@@ -197,15 +197,26 @@ class OllamaModelInfo(BaseLLMModelInfo):
     Returns the union of all model names.
     """
 
+    def __init__(self, custom_llm_provider: str = "ollama") -> None:
+        self.custom_llm_provider: Final = custom_llm_provider
+
     @staticmethod
-    def get_api_key(api_key: str | None = None) -> str | None:
+    def get_api_key(api_key: str | None = None, ollama_chat_key: str | None = None) -> str | None:
         """Get API key from environment variables or litellm configuration"""
         import os
 
         import litellm
         from litellm.secret_managers.main import get_secret_str
 
-        return api_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key or get_secret_str("OLLAMA_API_KEY")
+        in_place_of_global_key: Final = ollama_chat_key if litellm.api_key else None
+        return (
+            api_key
+            or os.environ.get("OLLAMA_API_KEY")
+            or in_place_of_global_key
+            or litellm.api_key
+            or get_secret_str("OLLAMA_API_KEY")
+            or ollama_chat_key
+        )
 
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str:
@@ -236,10 +247,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
         List all models available on the Ollama server via /api/tags endpoint.
         """
 
-        passed_api_base: Final = api_base
-        base: Final = self.get_server_api_base(api_base)
-        api_key = self.get_api_key(api_key) if passed_api_base is None or api_key else None
-        headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        base, lookup_key = self._lookup_server_and_key(self.custom_llm_provider, api_base, api_key)
+        headers: Final = {"Authorization": f"Bearer {lookup_key}"} if lookup_key else {}
 
         names: Final[set[str]] = set()
         try:
@@ -273,6 +282,12 @@ class OllamaModelInfo(BaseLLMModelInfo):
         # assemble full model names
         result: Final = sorted(names)
         return result
+
+    def _lookup_server_and_key(self, route: str, api_base: str | None, api_key: str | None) -> tuple[str, str | None]:
+        if api_base is not None:
+            return self.get_server_api_base(api_base), api_key or None
+        route_key: Final = litellm.ollama_key if route == "ollama_chat" and not litellm.api_base else None
+        return self.get_server_api_base(None), self.get_api_key(api_key, route_key)
 
     @staticmethod
     def _strip_ollama_model_prefix(model: str) -> str:
@@ -352,13 +367,14 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_base: str | None,
         api_key: str | None,
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+        route: Final = (
+            model.partition("/")[0] if model.startswith(("ollama/", "ollama_chat/")) else self.custom_llm_provider
+        )
         model = self._strip_ollama_model_prefix(model)
-        passed_api_base: Final = api_base
-        api_base = self.get_server_api_base(api_base)
-        api_key = self.get_api_key(api_key) if passed_api_base is None or api_key else None
+        server, lookup_key = self._lookup_server_and_key(route, api_base, api_key)
         try:
             return _MODEL_INFO_ANSWERS.result(
-                (model, api_base, api_key), lambda: self._ask_server_for_model_info(model, api_base, api_key)
+                (model, server, lookup_key), lambda: self._ask_server_for_model_info(model, server, lookup_key)
             )
         except LookupUnanswered:
             verbose_logger.debug("OllamaError: Model info is still being looked up.")
