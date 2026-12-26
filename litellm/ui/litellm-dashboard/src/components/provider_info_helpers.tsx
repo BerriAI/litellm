@@ -63,6 +63,7 @@ import sambanovaLogo from "../../public/assets/logos/sambanova.svg";
 import sapLogo from "../../public/assets/logos/sap.png";
 import scxAiLogo from "../../public/assets/logos/scx_ai.svg";
 import snowflakeLogo from "../../public/assets/logos/snowflake.svg";
+import sparkmaasLogo from "../../public/assets/logos/sparkmaas.svg";
 import sonioxLogo from "../../public/assets/logos/soniox.svg";
 import strandsLogo from "../../public/assets/logos/strands.svg";
 import tencentLogo from "../../public/assets/logos/tencent.svg";
@@ -194,6 +195,7 @@ export enum Providers {
   SAP = "SAP Generative AI Hub",
   SCX_AI = "SCX.ai",
   Snowflake = "Snowflake",
+  SparkMaaS = "Spark MaaS",
   Soniox = "Soniox",
   StrandsDecider = "Strands Decider",
   StreamLake = "StreamLake",
@@ -338,6 +340,7 @@ export const provider_map: Record<string, string> = {
   SAP: "sap",
   SCX_AI: "scx-ai",
   Snowflake: "snowflake",
+  SparkMaaS: "sparkmaas",
   Soniox: "soniox",
   StrandsDecider: "strands_decider",
   StreamLake: "streamlake",
@@ -465,6 +468,7 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.SAP]: sapLogo.src,
   [Providers.SCX_AI]: scxAiLogo.src,
   [Providers.Snowflake]: snowflakeLogo.src,
+  [Providers.SparkMaaS]: sparkmaasLogo.src,
   [Providers.Soniox]: sonioxLogo.src,
   [Providers.StrandsDecider]: strandsLogo.src,
   [Providers.Tencent]: tencentLogo.src,
@@ -552,6 +556,7 @@ const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.Bivia]: "bivia/dec-1",
   [Providers.Laya]: "laya/english",
   [Providers.Snowflake]: "snowflake/mistral-7b",
+  [Providers.SparkMaaS]: "sparkmaas/spark-x2.6",
   [Providers.StrandsDecider]: "strands_decider/strands-decider-2B-hobson-v19",
   [Providers.Tencent]: "tencent/deepseek-v4-pro",
   [Providers.TypeSafe]: "typesafe/jev-latest",

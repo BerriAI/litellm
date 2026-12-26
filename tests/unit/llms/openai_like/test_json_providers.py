@@ -2,8 +2,10 @@
 Tests for JSON-based provider configuration system.
 """
 
+import json
 import os
 import sys
+import uuid
 from collections.abc import Callable
 from typing import Final
 from unittest.mock import patch
@@ -352,7 +354,7 @@ def _create_realtime_transcription_session(model: str) -> object:
     return asyncio.run(litellm.acreate_realtime_transcription_session(model=model))
 
 
-@pytest.mark.parametrize("provider", ("resetdata", "parasail"))
+@pytest.mark.parametrize("provider", ("resetdata", "parasail", "sparkmaas"))
 @pytest.mark.parametrize(
     "call",
     (
@@ -614,3 +616,169 @@ def test_json_provider_realtime_call_without_its_key_sends_the_callers_ephemeral
 
     assert route.call_count == 1
     assert route.calls.last.request.headers["authorization"] == "Bearer ek_caller"
+
+
+@pytest.mark.parametrize("model", ("spark-x2.6", "spark-x2.6-4b"))
+@pytest.mark.parametrize("thinking", ("enabled", "disabled"))
+@pytest.mark.parametrize("via_extra_body", (True, False))
+def test_sparkmaas_chat_uses_the_maas_key_and_forwards_thinking(
+    monkeypatch: pytest.MonkeyPatch, model: str, thinking: str, via_extra_body: bool
+):
+    import respx
+
+    import litellm
+
+    key: Final = uuid.uuid4().hex
+    monkeypatch.setenv("SPARKMAAS_API_KEY", key)
+    monkeypatch.setenv("OPENAI_API_KEY", uuid.uuid4().hex)
+    tools: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    name: Final = f"sparkmaas/{model}"
+    assert name in litellm.models_by_provider["sparkmaas"]
+    assert litellm.supports_function_calling(model=name)
+    assert litellm.supports_reasoning(model=name)
+    params: Final = {"thinking": {"type": thinking}}
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": model}
+        )
+        response = litellm.completion(
+            model=name,
+            messages=[{"role": "user", "content": "Find \"Zürich\"\n"}],
+            tools=tools,
+            **({"extra_body": params} if via_extra_body else params),
+        )
+
+    assert route.call_count == 1
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {key}"
+    payload: Final = json.loads(request.content)
+    assert payload["model"] == model
+    assert payload["tools"] == tools
+    assert payload["thinking"] == {"type": thinking}
+    assert payload["messages"] == [{"role": "user", "content": "Find \"Zürich\"\n"}]
+    assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.parametrize(
+    ("model", "requested", "sent"),
+    (
+        ("spark-x2.6-4b", "minimal", "low"),
+        ("spark-x2.6-4b", "medium", "high"),
+        ("spark-x2.6-4b", "max", "high"),
+        ("spark-x2.6-4b", "xhigh", "high"),
+        ("spark-x2.6-4b", "low", "low"),
+        ("spark-x2.6", "medium", "medium"),
+        ("spark-x2.6", "max", "max"),
+    ),
+)
+def test_sparkmaas_sends_only_reasoning_efforts_the_model_accepts(
+    monkeypatch: pytest.MonkeyPatch, model: str, requested: str, sent: str
+):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.delenv("SPARKMAAS_API_BASE", raising=False)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": model}
+        )
+        litellm.completion(
+            model=f"sparkmaas/{model}",
+            messages=[{"role": "user", "content": "hi"}],
+            reasoning_effort=requested,
+        )
+
+    assert json.loads(route.calls.last.request.content)["reasoning_effort"] == sent
+
+
+def test_sparkmaas_api_base_env_points_calls_at_the_international_host(monkeypatch: pytest.MonkeyPatch):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.setenv("SPARKMAAS_API_BASE", "https://api.xhtoken.ai/v1")
+
+    with respx.mock() as upstream:
+        international: Final = upstream.post("https://api.xhtoken.ai/v1/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6"}
+        )
+        litellm.completion(model="sparkmaas/spark-x2.6", messages=[{"role": "user", "content": "hi"}])
+
+    assert international.call_count == 1
+
+
+def test_sparkmaas_drops_n_above_one_under_drop_params_and_refuses_it_otherwise(monkeypatch: pytest.MonkeyPatch):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.delenv("SPARKMAAS_API_BASE", raising=False)
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6"}
+        )
+        litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, n=2, drop_params=True)
+        dropped: Final = json.loads(route.calls.last.request.content)
+        litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, n=1)
+        kept: Final = json.loads(route.calls.last.request.content)
+        with pytest.raises(litellm.UnsupportedParamsError):
+            litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, n=2)
+
+    assert "n" not in dropped
+    assert kept["n"] == 1
+    assert route.call_count == 2
+
+
+def test_sparkmaas_sends_tools_to_a_spark_model_the_cost_map_does_not_list(monkeypatch: pytest.MonkeyPatch):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.delenv("SPARKMAAS_API_BASE", raising=False)
+    tools: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6-preview"}
+        )
+        litellm.completion(
+            model="sparkmaas/spark-x2.6-preview",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=tools,
+            tool_choice="auto",
+            reasoning_effort="low",
+        )
+
+    payload: Final = json.loads(route.calls.last.request.content)
+    assert payload["tools"] == tools
+    assert payload["tool_choice"] == "auto"
+    assert payload["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("model", ("spark-x2.6", "xopglm54"))
+def test_sparkmaas_forwards_sampling_values_for_every_model_on_the_host(monkeypatch: pytest.MonkeyPatch, model: str):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.delenv("SPARKMAAS_API_BASE", raising=False)
+    sampling: Final = {"temperature": 0.2, "top_p": 0.5, "presence_penalty": 0.5, "frequency_penalty": 0.5}
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": model}
+        )
+        litellm.completion(model=f"sparkmaas/{model}", messages=[{"role": "user", "content": "hi"}], **sampling)
+
+    payload: Final = json.loads(route.calls.last.request.content)
+    assert {param: payload[param] for param in sampling} == sampling
