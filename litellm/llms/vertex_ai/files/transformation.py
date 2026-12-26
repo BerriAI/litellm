@@ -24,7 +24,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_CHAT_COMPLETION_PARAM_VALUES, RESPONSE_FORMAT_TOOL_NAME
-from litellm.exceptions import UnsupportedParamsError
+from litellm.exceptions import MalformedRequestFieldError, UnsupportedParamsError
 from litellm.files.types import FileContentStreamingResult
 from litellm.files.utils import FilesAPIUtils
 from litellm.litellm_core_utils.cloud_storage_security import (
@@ -1467,7 +1467,9 @@ def _openai_batch_jsonl_entry_to_vertex_line(
         if _is_responses_batch_entry(openai_entry)
         else entry_body
     )
-    chat_messages: Final = map_developer_role_to_system_role(chat_request_body.get("messages", []))
+    chat_messages: Final = map_developer_role_to_system_role(
+        chat_request_body.get("messages", []), model=model, llm_provider="vertex_ai"
+    )
     if not fetch_media and openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai", model):
         return _UnconvertedMediaBatchLine()
     if is_anthropic_model:
@@ -1517,6 +1519,8 @@ def _describe_batch_row_error(error: Exception) -> str:
     match error:
         case KeyError():
             return f"missing field {error}"
+        case MalformedRequestFieldError():
+            return error.message.removeprefix("litellm.BadRequestError: ")
         case _:
             return str(error)
 
