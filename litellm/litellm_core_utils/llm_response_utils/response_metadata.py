@@ -2,7 +2,7 @@ import datetime
 from collections.abc import Mapping
 from functools import reduce
 from typing import Final
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -157,32 +157,51 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
-def _is_vertex_decisions(logging_obj: LiteLLMLoggingObject) -> bool:
-    return (
-        getattr(logging_obj, "custom_llm_provider", None) == "vertex_ai"
-        and getattr(logging_obj, "call_type", None) in _DECISIONS_CALL_TYPES
-    )
-
-
-def _reports_called_url(logging_obj: LiteLLMLoggingObject) -> bool:
-    return getattr(logging_obj, "custom_llm_provider", None) == "bedrock" or _is_vertex_decisions(logging_obj)
+def _without_userinfo(url: str) -> str:
+    parts: Final = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, parts.query, parts.fragment))
 
 
 def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
-    if not _reports_called_url(logging_obj):
-        return None
     litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
     called: Final[object] = _hidden_params_mapping(litellm_params).get("api_base")
     return called if isinstance(called, str) and called else None
 
 
-def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
-    called: Final = _called_url(logging_obj)
-    if called is None or (configured is None and not _is_vertex_decisions(logging_obj)):
-        return configured
-    if configured is not None and _origin(called) == _origin(configured):
+def _is_under(url: str, base: str | None) -> bool:
+    if base is None:
+        return False
+    called: Final = urlsplit(url)
+    configured: Final = urlsplit(base)
+    prefix: Final = configured.path.rstrip("/")
+    return (called.scheme, called.netloc) == (configured.scheme, configured.netloc) and (
+        called.path == prefix or called.path.startswith((f"{prefix}/", f"{prefix}:"))
+    )
+
+
+def _configured_or_called_origin(configured: str | None, called: str | None) -> str | None:
+    if called is None or (configured is not None and _origin(called) == _origin(configured)):
         return configured
     return _origin(called)
+
+
+def _reported_api_base(
+    model: str, request: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None
+) -> str | None:
+    configured: Final = get_api_base(model=model, optional_params=request)
+    racing: Final = bool(_hidden_params_mapping(request).get("fastest_response"))
+    called: Final = _called_url(logging_obj)
+    match getattr(logging_obj, "custom_llm_provider", None):
+        case "vertex_ai" if getattr(logging_obj, "call_type", None) in _DECISIONS_CALL_TYPES:
+            return _configured_or_called_origin(configured, called)
+        case "vertex_ai" | "vertex_ai_beta" if cache_hit is True or racing:
+            return configured
+        case "vertex_ai" | "vertex_ai_beta" if called is not None and not _is_under(called, configured):
+            return _without_userinfo(called)
+        case "bedrock" if configured is not None:
+            return _configured_or_called_origin(configured, called)
+        case _:
+            return configured
 
 
 def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
@@ -229,8 +248,7 @@ class ResponseMetadata:
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
             "api_base": _reported_api_base(
-                get_api_base(model=model or "", optional_params=_OPAQUE_REQUEST_KWARGS.validate_python(kwargs)),
-                logging_obj,
+                model or "", _OPAQUE_REQUEST_KWARGS.validate_python(kwargs), logging_obj, cache_hit
             ),
             "model_id": model_id,
             **(
