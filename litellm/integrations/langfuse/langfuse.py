@@ -883,6 +883,8 @@ class LangFuseLogger:
                 if proxy_base_url is not None:
                     tags.append(f"proxy_base_url:{proxy_base_url}")
 
+            from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
+
             api_base: Final = litellm_params.get("api_base", None)
             vertex_location: Final = kwargs.get("vertex_location", None)
             aws_region_name: Final = kwargs.get("aws_region_name", None)
@@ -890,7 +892,11 @@ class LangFuseLogger:
             candidate_enrichments: Final = (
                 ("litellm_response_cost", cost, True),
                 ("hidden_params", filter_exceptions_from_params(hidden_params), hidden_params is not None),
-                ("api_base", api_base, bool(api_base)),
+                (
+                    "api_base",
+                    mask_api_base_credentials(api_base) if isinstance(api_base, str) else api_base,
+                    bool(api_base),
+                ),
                 ("vertex_location", vertex_location, bool(vertex_location)),
                 ("aws_region_name", aws_region_name, bool(aws_region_name)),
                 ("cache_hit", kwargs.get("cache_hit") or False, "cache_hit" in kwargs),

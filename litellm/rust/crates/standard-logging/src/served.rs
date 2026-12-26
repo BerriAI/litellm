@@ -225,6 +225,10 @@ mod tests {
     )]
     #[case::empty(Some(""), "")]
     #[case::already_masked(Some("https://*****@h.test/v1"), "https://*****@h.test/v1")]
+    #[case::non_ascii_digits_in_password(
+        Some("https://user:\u{664}\u{665}\u{666}/x@h.test/v1"),
+        "https://*****@h.test/v1"
+    )]
     #[case::masked_key_without_its_slash(
         Some("https://h.test/v1?key=*****efg"),
         "https://h.test/v1?key=*****efg"

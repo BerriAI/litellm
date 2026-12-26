@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime, timezone
 import threading
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -238,6 +239,35 @@ async def test_langfuse_generation_id_metadata_names_the_exported_observation(
     generation: Final = next(span for span in _exported_spans(route) if span["trace_id"] == resolve_trace_id(trace_id))
     assert generation["span_id"] == resolve_observation_id("my-generation")
     _expected_generation(route, "completion.json", trace_id)
+
+
+@pytest.mark.asyncio
+async def test_langfuse_generation_metadata_shows_the_api_base_without_its_userinfo(
+    langfuse_export: tuple[respx.Route, str],
+) -> None:
+    route, trace_id = langfuse_export
+    url_password: Final = "pass" + "word-" + "x" * 8
+    logged_at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    LangFuseLogger().log_event_on_langfuse(
+        kwargs={
+            "litellm_call_id": "unsent-call",
+            "call_type": "completion",
+            "model": "gpt-5.6",
+            "messages": [{"role": "user", "content": "Hello!"}],
+            "optional_params": {},
+            "litellm_params": {
+                "api_base": f"https://user:{url_password}@host.test/v1",
+                "metadata": {"trace_id": trace_id},
+            },
+        },
+        response_obj=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "ok"}}]),
+        start_time=logged_at,
+        end_time=logged_at,
+    )
+    await _flush_langfuse()
+    generation: Final = next(span for span in _exported_spans(route) if span["trace_id"] == resolve_trace_id(trace_id))
+    attributes: Final = TypeAdapter(dict[str, object]).validate_python(generation["attributes"])
+    assert attributes["langfuse.observation.metadata.api_base"] == "https://*****@host.test/v1"
 
 
 @pytest.mark.asyncio

@@ -929,6 +929,11 @@ _URL_PASSWORD: Final = "pass" + "word-" + "x" * 8
         pytest.param("", "", id="empty"),
         pytest.param("https://*****@host.test/v1", "https://*****@host.test/v1", id="already_masked"),
         pytest.param(
+            "https://user:\u0664\u0665\u0666/x@host.test/v1",
+            "https://*****@host.test/v1",
+            id="non_ascii_digits_in_password",
+        ),
+        pytest.param(
             "https://host.test/v1?key=*****efg", "https://host.test/v1?key=*****efg", id="masked_key_without_its_slash"
         ),
     ],
@@ -1041,6 +1046,54 @@ async def test_a_cache_hit_logs_the_api_base_without_its_userinfo_password(
         (False, "https://*****@host.test/v1", "https://*****@host.test/v1"),
         (True, "https://*****@host.test/v1", "https://*****@host.test/v1"),
     ]
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_failed_retry_looks_up_model_info_at_its_own_server_not_one_an_earlier_attempt_recorded(
+    respx_mock: respx.MockRouter,
+) -> None:
+    routing_metadata: Final = {"deployment": "ollama_chat/retry-probe"}
+    logging_obj: Final = LitellmLogging(
+        model="ollama_chat/retry-probe",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="retry-probe",
+        function_id="retry-probe",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"api_base": "http://server-a.test:11434", "metadata": dict(routing_metadata)},
+        optional_params={},
+        custom_llm_provider="ollama_chat",
+    )
+    logging_obj.record_call_target("http://server-a.test:11434", None, {})
+    logging_obj.update_environment_variables(
+        litellm_params={"api_base": "http://server-b.test:11434", "metadata": dict(routing_metadata)},
+        optional_params={},
+        custom_llm_provider="ollama_chat",
+    )
+    server_a: Final = respx_mock.post("http://server-a.test:11434/api/show").respond(
+        json={"template": "", "model_info": {}}
+    )
+    server_b: Final = respx_mock.post("http://server-b.test:11434/api/show").respond(
+        json={"template": "", "model_info": {}}
+    )
+    failed_at: Final = datetime_unit_test(2026, 1, 1)
+
+    get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={},
+        start_time=failed_at,
+        end_time=failed_at,
+        logging_obj=logging_obj,
+        status="failure",
+        original_exception=litellm.APIConnectionError(
+            message="server-b refused the connection", llm_provider="ollama_chat", model="retry-probe"
+        ),
+    )
+
+    assert (server_a.call_count, server_b.call_count) == (0, 1)
 
 
 @pytest.mark.asyncio

@@ -876,7 +876,7 @@ def _prompt_management_hooks_run_without_prompt_id(
     )
 
 
-_HOST_AND_PORT: Final = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::\d*)?")
+_HOST_AND_PORT: Final = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::[0-9]*)?")
 
 
 def mask_url_userinfo(url: str) -> str:
@@ -2193,6 +2193,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ):
         if self.replaying_recovered_request and "optional_params" in self.model_call_details:
             return
+        self.model_info_api_base = None
         logged_provider: Final = _text(self.model_call_details.get("custom_llm_provider"))
         params_provider: Final = _text(self._litellm_params_view.get("custom_llm_provider"))
         self.optional_params = optional_params
