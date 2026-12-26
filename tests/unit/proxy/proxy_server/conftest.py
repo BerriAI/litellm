@@ -598,6 +598,49 @@ def openai_only_router(monkeypatch: pytest.MonkeyPatch) -> Router:
     return router
 
 
+@pytest.fixture
+def provider_rejecting_router(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
+    """Route tts-1, omni-moderation and gpt-3.5-turbo-instruct to OpenAI deployments whose provider answers 401,
+    each deployment's id being its model name with a ``-deployment`` suffix."""
+    import litellm
+    from litellm import Router
+    from litellm.proxy import proxy_server
+
+    api_base: Final = "https://rejecting-provider.example/v1"
+    respx_mock.route(url__startswith=api_base).respond(
+        401, json={"error": {"message": "Incorrect API key provided", "type": "invalid_request_error"}}
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {
+                    "model": provider_model,
+                    "api_base": api_base,
+                    "api_key": "provider-key",
+                    "max_retries": 0,
+                },
+                "model_info": {"id": f"{model_name}-deployment"},
+            }
+            for model_name, provider_model in (
+                ("tts-1", "openai/tts-1"),
+                ("omni-moderation", "openai/omni-moderation-latest"),
+                ("gpt-3.5-turbo-instruct", "text-completion-openai/gpt-3.5-turbo-instruct"),
+            )
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", {}),
+        ("user_model", None),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+
+
 AZURE_STREAM_CUT_ERROR: Final = "Response payload is not completed"
 
 
