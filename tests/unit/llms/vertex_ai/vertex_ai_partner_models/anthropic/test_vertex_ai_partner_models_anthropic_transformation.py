@@ -1614,3 +1614,30 @@ async def test_vertex_ai_anthropic_response_alone_is_enough_to_price_a_dated_mod
 
     assert response._hidden_params["custom_llm_provider"] == "vertex_ai"
     assert litellm.completion_cost(completion_response=response) == pytest.approx(40 * input_rate + 7 * output_rate)
+
+
+def test_vertex_anthropic_chat_request_puts_messages_after_system_and_tools() -> None:
+    body: Final = VertexAIAnthropicConfig().transform_request(
+        model="claude-sonnet-5-5",
+        messages=[
+            {"role": "system", "content": "You are helpful"},
+            {"role": "user", "content": "hi"},
+        ],
+        optional_params={
+            "max_tokens": 100,
+            "tools": [
+                {
+                    "name": "get_w",
+                    "description": "d",
+                    "input_schema": {"type": "object", "properties": {"c": {"type": "string"}}},
+                }
+            ],
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    keys: Final = list(body)
+    assert keys.index("system") < keys.index("messages")
+    assert keys.index("tools") < keys.index("messages")
+    assert keys[-1] == "messages"
