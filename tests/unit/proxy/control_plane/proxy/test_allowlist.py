@@ -311,6 +311,14 @@ def test_a_method_and_path_the_dataplane_does_not_serve_is_denied(method: str, p
         ("POST", "/v1/change_requests/change-id/decide"),
         ("POST", "/v1/change_requests/change-id/withdraw"),
         ("POST", "/v1/agents/agent-id/rollback"),
+        # Behind the discovery switch, for the same reason.
+        ("GET", "/v1/agents/discovery/inventory"),
+        ("GET", "/v1/agents/discovery/sources"),
+        ("POST", "/v1/agents/discovery/sources"),
+        ("PATCH", "/v1/agents/discovery/sources/source-id"),
+        ("POST", "/v1/agents/discovery/sources/source-id/sync"),
+        ("POST", "/v1/agents/discovery/stop"),
+        ("POST", "/v1/agents/discovery/resume"),
     ],
 )
 def test_a_change_request_path_is_allowed_only_with_the_switch_the_dataplane_must_report_on(

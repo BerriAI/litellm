@@ -42,6 +42,7 @@ from tests.integration.management._discovery import (
 from tests.integration.management._discovery_cloud import aws_reply, fake_cloud
 from tests.integration.management._discovery_scans import require_claim
 from tests.integration.management._discovery_startup import isolated_store
+from tests.unit.proxy.agent_endpoints.discovery_switch import switch_discovery
 
 pytestmark: Final = pytest.mark.asyncio
 
@@ -291,6 +292,11 @@ async def down(name: str) -> None:
 
 async def hung(name: str) -> None:
     await asyncio.Event().wait()
+
+
+@pytest.fixture(autouse=True)
+def discovery_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    switch_discovery(monkeypatch, True)
 
 
 def admin_api(store: Store) -> AsyncClient:
