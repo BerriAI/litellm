@@ -17,7 +17,7 @@ class PanwPrismaAirsGuardrailConfigModel(GuardrailConfigModel):
 
     profile_name: str | None = Field(
         default=None,
-        description="PANW Prisma AIRS security profile name configured in Strata Cloud Manager. Optional if API key has a linked profile.",
+        description="PANW Prisma AIRS security profile name configured in Strata Cloud Manager. Optional if API key has a linked profile. If not provided, the `PANW_PRISMA_AIRS_PROFILE_NAME` environment variable is checked.",
     )
 
     app_name: str | None = Field(
