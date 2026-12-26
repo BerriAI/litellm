@@ -113,14 +113,54 @@ async def test_a_worker_routes_on_latency_only_another_worker_measured(
 
 
 @pytest.mark.asyncio
-async def test_recording_a_sample_restarts_the_shared_window(redis_server: OwnedRedis) -> None:
+async def test_a_timed_out_deployment_gets_traffic_again_after_the_window_while_its_group_stays_busy(
+    redis_server: OwnedRedis,
+) -> None:
+    worker: Final = LowestLatencyLoggingHandler(
+        router_cache=DualCache(redis_cache=RedisCache(host=redis_server.host, port=redis_server.port)),
+        routing_args={"ttl": 1},
+    )
+    deployments: Final = [_deployment("healthy"), _deployment("recovered")]
+    await _succeed(worker, "healthy", 1.0)
+    await _time_out(worker, "recovered")
+    picks: Final[list[str]] = []
+    windows_to_wait: Final = 5
+    deadline: Final = asyncio.get_running_loop().time() + windows_to_wait * worker.routing_args.ttl
+
+    while "recovered" not in picks and asyncio.get_running_loop().time() < deadline:
+        await _succeed(worker, "healthy", 1.0)
+        picked = await worker.async_get_available_deployments(_GROUP, deployments, messages=[])
+        picks.append(picked["model_info"]["id"])
+        await asyncio.sleep(0.02)
+
+    assert "recovered" in picks, f"no traffic in {windows_to_wait} windows, {len(picks)} picks all went to healthy"
+
+
+@pytest.mark.asyncio
+async def test_a_worker_drops_a_timeout_the_shared_map_no_longer_holds(redis_server: OwnedRedis) -> None:
+    with Redis(host=redis_server.host, port=redis_server.port) as client:
+        worker: Final = _worker(redis_server)
+        await _succeed(worker, "healthy", 1.0)
+        await _time_out(worker, "recovered")
+        client.delete(_LATENCY_KEY)
+        await _succeed(worker, "healthy", 1.0)
+
+    local: Final = await worker.router_cache.async_get_cache(_LATENCY_KEY, local_only=True)
+    assert {deployment_id: recorded.get("latency_normalized") for deployment_id, recorded in local.items()} == {
+        "healthy": [1.0],
+        "recovered": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_shared_map_saved_without_an_expiry_gets_the_window(redis_server: OwnedRedis) -> None:
     with Redis(host=redis_server.host, port=redis_server.port) as client:
         worker: Final = _worker(redis_server)
         await _succeed(worker, "both", 1.0)
-        client.pexpire(_LATENCY_KEY, 60_000)
+        client.persist(_LATENCY_KEY)
         await _succeed(worker, "both", 2.0)
 
-        assert 60_000 < client.pttl(_LATENCY_KEY) <= worker.routing_args.ttl * 1000
+        assert 0 < client.pttl(_LATENCY_KEY) <= worker.routing_args.ttl * 1000
 
 
 @pytest.mark.asyncio
