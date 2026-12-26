@@ -674,8 +674,8 @@ def _is_before_a_value(escapes: re.Match[str]) -> bool:
     return _VALUE_START.match(escapes.string, escapes.end()) is not None
 
 
-def _as_spaces_before_a_value(escapes: re.Match[str]) -> str:
-    return " " * len(escapes[0]) if _is_before_a_value(escapes) else escapes[0]
+def _as_line_breaks_before_a_value(escapes: re.Match[str]) -> str:
+    return " \n" * (len(escapes[0]) // 2) if _is_before_a_value(escapes) else escapes[0]
 
 
 def _detection_span(item: PresidioAnalyzeResponseItem) -> tuple[object, ...]:
@@ -943,10 +943,12 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         right after a literal ``\\n``, ``\\t`` or ``\\r`` escape. When such an
         escape comes right before a character a value can start with (a digit,
         an uppercase or non-ASCII letter, ``(`` or ``+``), the text is analyzed
-        again with each such run of escapes as spaces, and the detections of
-        that reading that start right after one are added. A lowercase letter
-        after the escape reads as the rest of a word, as in ``\\rho`` or
-        ``C:\\Users\\nancy``, so it is left to the first reading.
+        again with each escape in such a run as a space and a line break, so a
+        detected name stops at it as it would at a real line break. The
+        detections of that reading that start right after such a run are added
+        after the first reading's, a duplicate keeping its higher score. A
+        lowercase letter after the escape reads as the rest of a word, as in
+        ``\\rho`` or ``C:\\Users\\nancy``, so it is left to the first reading.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -978,14 +980,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if not escape_ends:
             return await self._analyze_text_once(text, presidio_config, request_data)
         found: Final = await self._analyze_text_once(text, presidio_config, request_data)
-        found_as_spaced: Final = await self._analyze_text_once(
-            _ESCAPE_RUN.sub(_as_spaces_before_a_value, text), presidio_config, request_data
+        found_with_line_breaks: Final = await self._analyze_text_once(
+            _ESCAPE_RUN.sub(_as_line_breaks_before_a_value, text), presidio_config, request_data
         )
-        added: Final = (item for item in found_as_spaced if item.get("start") in escape_ends)
-        best_by_span: Final = MappingProxyType(
-            {_detection_span(item): item for item in sorted((*found, *added), key=_detection_score)}
+        added: Final = MappingProxyType(
+            {_detection_span(item): item for item in found_with_line_breaks if item.get("start") in escape_ends}
         )
-        return list(best_by_span.values())
+        found_spans: Final = frozenset(map(_detection_span, found))
+        return [
+            *(max(item, added.get(_detection_span(item), item), key=_detection_score) for item in found),
+            *(item for span, item in added.items() if span not in found_spans),
+        ]
 
     async def _analyze_text_once(
         self,

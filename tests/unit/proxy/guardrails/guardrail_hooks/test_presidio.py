@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from itertools import accumulate, chain, pairwise
+from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
@@ -2703,7 +2704,7 @@ def _block_stop_sse(index: int) -> bytes:
 
 
 def _regex_presidio_app(
-    entity_type: PiiEntityType, *patterns: re.Pattern[str], score: Callable[[str], float] = lambda _: 0.75
+    entity_type: PiiEntityType, *patterns: re.Pattern[str], score: Callable[[re.Match[str]], float] = lambda _: 0.75
 ) -> web.Application:
     async def analyze(request: web.Request) -> web.Response:
         text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
@@ -2714,7 +2715,7 @@ def _regex_presidio_app(
                     entity_type=entity_type.value,
                     start=match.start(),
                     end=match.end(),
-                    score=score(text),
+                    score=score(match),
                     analysis_explanation=None,
                 )
                 for match in matches
@@ -3924,7 +3925,7 @@ async def test_a_value_both_readings_find_is_masked_whole_when_it_starts_with_an
 async def test_a_value_both_readings_find_is_reported_once_with_its_higher_score():
     async with TestServer(
         _regex_presidio_app(
-            PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, score=lambda text: 0.4 if "\\n" in text else 0.75
+            PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, score=lambda match: 0.4 if "\\n" in match.string else 0.75
         )
     ) as server:
         guardrail: Final = OPTIONAL_PresidioPIIMasking(
@@ -3967,6 +3968,48 @@ async def test_a_long_run_of_escapes_is_scanned_without_stalling_the_worker():
 
     assert found == []
     assert elapsed < 5
+
+
+@pytest.mark.asyncio
+async def test_a_name_found_after_an_escape_stops_at_the_next_escape():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r"\bJohn Smith(?:[ \t]+\w+)?"), PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text="printf 'Name:\\nJohn Smith\\nCity:\\nBoston\\n'",
+            output_parse_pii=False,
+            presidio_config=None,
+            request_data={},
+        )
+
+    assert masked == "printf 'Name:\\n<PERSON>\\nCity:\\nBoston\\n'"
+
+
+@pytest.mark.asyncio
+async def test_detections_keep_the_first_readings_order_with_the_added_ones_after():
+    scores: Final = MappingProxyType({"415": 0.9, "650": 0.5})
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.PHONE_NUMBER,
+            re.compile(r"\b\d{3}-\d{3}-\d{4}"),
+            score=lambda match: scores.get(match[0][:3], 0.75),
+        )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        )
+        try:
+            found: Final = await guardrail.analyze_text(
+                text=f"Office 415-555-0199, mobile:\\n{_PHONE}, fax 650-555-0123",
+                presidio_config=None,
+                request_data={},
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert [(item.get("start"), item.get("end")) for item in found] == [(7, 19), (48, 60), (30, 42)]
 
 
 @pytest.mark.asyncio
