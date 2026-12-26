@@ -1,13 +1,15 @@
+import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Final
+from typing import TYPE_CHECKING, Final
 
 import httpx
 from httpx._types import RequestFiles
-from pydantic import StringConstraints, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict, override
 
 import litellm
 from litellm.images.utils import image_to_data_url
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.llms.dashscope.common_utils import (
     DASHSCOPE_CHAT_COMPATIBLE_PATH,
@@ -43,27 +45,50 @@ DASHSCOPE_IMAGE_EDIT_PARAMS: Final = (
 
 
 class _ImageReference(TypedDict):
-    image_url: ReadOnly[Annotated[str, StringConstraints(min_length=1)]]
+    image_url: ReadOnly[str]
 
 
 _IMAGES: Final = TypeAdapter(tuple[object, ...])
-_IMAGE_REFERENCES: Final = TypeAdapter(tuple[_ImageReference, ...])
+_IMAGE_REFERENCE: Final = TypeAdapter(_ImageReference)
+_LOADABLE_URL: Final = re.compile(r"(?:https?|oss)://|data:[^,]*;base64,", re.IGNORECASE)
 
 
-def _referenced_image_urls(references: object, model: str) -> tuple[str, ...]:
+def _entries(references: object) -> tuple[object, ...] | None:
+    try:
+        return _IMAGES.validate_json(references) if isinstance(references, str) else _IMAGES.validate_python(references)
+    except ValidationError:
+        return None
+
+
+def _loadable_url(entry: object) -> str | None:
+    try:
+        url: Final = _IMAGE_REFERENCE.validate_python(entry)["image_url"]
+    except ValidationError:
+        return None
+    return url if _LOADABLE_URL.match(url) else None
+
+
+def _reference_urls(references: object) -> tuple[str | None, ...]:
     if references is None:
         return ()
-    try:
-        return tuple(reference["image_url"] for reference in _IMAGE_REFERENCES.validate_python(references))
-    except ValidationError:
-        raise litellm.BadRequestError(
+    entries: Final = _entries(references)
+    return (None,) if entries is None else tuple(map(_loadable_url, entries))
+
+
+def _sendable_reference_urls(references: object, uploads: int, model: str, drop_params: bool) -> tuple[str, ...]:
+    urls: Final = _reference_urls(references)
+    if None in urls and not drop_params:
+        raise litellm.UnsupportedParamsError(
             message=(
-                "DashScope image edit takes `images` as a list of objects that each carry an `image_url` string, "
-                "either a data URL or an https URL. A `file_id` reference cannot be sent to DashScope."
+                "DashScope image edit takes `images` as a list of objects that each carry an `image_url` DashScope "
+                "can load, an http(s) URL, an oss:// URL, or a base64 data URL, so a `file_id` reference or bare base64 "
+                "cannot be sent. To drop the references DashScope cannot load, set `litellm.drop_params = True`."
             ),
             model=model,
             llm_provider="dashscope",
-        ) from None
+        )
+    loadable: Final = tuple(url for url in urls if url is not None)
+    return loadable[: max(MAX_INPUT_IMAGES - uploads, 0)] if drop_params else loadable
 
 
 def _dashscope_size(size: object) -> object:
@@ -160,9 +185,15 @@ class DashScopeImageEditConfig(BaseImageEditConfig):
         headers: Mapping[str, str],
     ) -> tuple[dict[str, object], RequestFiles]:  # mutable-ok: mirrors override contract
         candidates: Final = _IMAGES.validate_python(image) if isinstance(image, list) else (image,)
+        uploads: Final = tuple(candidate for candidate in candidates if candidate is not None)
         images: Final = (
-            *(candidate for candidate in candidates if candidate is not None),
-            *_referenced_image_urls(image_edit_optional_request_params.get(JSON_IMAGES_PARAM), model),
+            *uploads,
+            *_sendable_reference_urls(
+                image_edit_optional_request_params.get(JSON_IMAGES_PARAM),
+                len(uploads),
+                model,
+                drops_unsupported_params(litellm_params.drop_params),
+            ),
         )
         if len(images) > MAX_INPUT_IMAGES:
             raise litellm.BadRequestError(
