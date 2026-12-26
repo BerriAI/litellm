@@ -78,6 +78,7 @@ from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.health_check_latest import (
     LatestHealthCheckRow,
+    latest_by_deployment,
     query_latest_health_checks,
 )
 from litellm.proxy.db.proxy_worker_heartbeat import count_live_proxy_workers
@@ -1091,11 +1092,12 @@ async def save_background_health_checks_to_db(
 
         # Step 3: Get latest health checks for all models in one query to compare status
         latest_checks: Final = await query_latest_health_checks(prisma_client)
-        latest_checks_map: Final[dict[_LatestCheckKey, LatestHealthCheckRow]] = {}
-        for check in latest_checks:
-            key = _latest_check_key(check.model_id, check.model_name)
-            if key not in latest_checks_map:
-                latest_checks_map[key] = check
+        latest_checks_map: Final = MappingProxyType(
+            {
+                _latest_check_key(check.model_id, check.model_name): check
+                for check in latest_checks
+            }
+        )
 
         # Step 4: Save aggregated results, but only if status changed
         return await _save_health_check_results_if_changed(
@@ -1567,21 +1569,21 @@ async def _perform_health_check_and_save(
         **perform_health_check_extra,
     )
 
-    # Optionally save health check result to database (non-blocking)
-    if prisma_client is not None:
-        model_name_for_db: Final = cli_model if cli_model is not None else recorded_model_name
-        if model_name_for_db is not None:
-            asyncio.create_task(
-                _save_health_check_to_db(
-                    prisma_client,
-                    model_name_for_db,
-                    healthy_endpoints,
-                    unhealthy_endpoints,
-                    start_time,
-                    user_id,
-                    model_id=model_id,
-                )
+    if prisma_client is not None and cli_model is not None:
+        asyncio.create_task(
+            _save_health_check_to_db(
+                prisma_client, cli_model, healthy_endpoints, unhealthy_endpoints, start_time, user_id
             )
+        )
+    elif prisma_client is not None and recorded_model_name is not None:
+        model_results: Final = _aggregate_health_check_results(
+            _build_model_param_to_info_mapping(model_list), healthy_endpoints, unhealthy_endpoints
+        )
+        asyncio.create_task(
+            _save_health_check_results_if_changed(
+                prisma_client, model_results, MappingProxyType({}), start_time, user_id
+            )
+        )
 
     return {
         "healthy_endpoints": healthy_endpoints,
@@ -1883,10 +1885,9 @@ async def latest_health_checks_endpoint(
     try:
         latest_checks: Final = await prisma_client.get_all_latest_health_checks()
 
-        # Convert to dict format for JSON response using helper function
         checks_data: Final = {
-            (check.model_id if check.model_id else check.model_name): convert_health_check_to_dict(check)
-            for check in latest_checks
+            key: convert_health_check_to_dict(check)
+            for (_, key), check in sorted(latest_by_deployment(latest_checks).items())
         }
 
         return {
