@@ -4222,13 +4222,18 @@ def _split_turn_grounding(counted_from: str, sentences: Sequence[str]) -> dict[s
     }
 
 
-def _mock_split_turn(respx_mock: respx.MockRouter, plan: str, answer: str, grounding: Mapping[str, object]) -> None:
-    parts: Final = (
-        {"text": "Plan the lookup", "thought": True},
-        {"text": plan},
-        {"text": "Read the results", "thought": True},
-        {"text": answer},
-    )
+def _mock_split_turn(
+    respx_mock: respx.MockRouter,
+    plan: str,
+    answer: str,
+    grounding: Mapping[str, object],
+    *,
+    thinks_before_answer: bool = True,
+) -> None:
+    opening: Final = ({"text": "Plan the lookup", "thought": True}, {"text": plan})
+    before_answer: Final = ({"text": "Read the results", "thought": True},) if thinks_before_answer else ()
+    parts: Final = (*opening, *before_answer, {"text": answer})
+    chunks: Final = (*opening, *before_answer, {"text": answer[:5]}, {"text": answer[5:]})
 
     def event(*event_parts: Mapping[str, object], **candidate_fields: object) -> dict[str, object]:
         return {
@@ -4241,7 +4246,7 @@ def _mock_split_turn(respx_mock: respx.MockRouter, plan: str, answer: str, groun
     )
     respx_mock.post(f"{_GEMINI_3_STUDIO_URL}:streamGenerateContent?alt=sse").mock(
         return_value=_gemini_sse(
-            *map(event, parts), event({"text": ""}, finishReason="STOP", groundingMetadata=grounding)
+            *map(event, chunks), event({"text": ""}, finishReason="STOP", groundingMetadata=grounding)
         )
     )
 
@@ -4254,8 +4259,9 @@ def _mock_split_turn(respx_mock: respx.MockRouter, plan: str, answer: str, groun
     [_PLAN, f"{_PLAN}My guess is this. {' '.join(_CITED_SENTENCES)} Let me check. "],
     ids=["plan", "plan_guesses_the_cited_sentences"],
 )
-def test_gemini_citations_cover_the_cited_sentence_when_thinking_splits_the_answer(
-    respx_mock: respx.MockRouter, stream: bool, counted_from_last_part: bool, plan: str
+@pytest.mark.parametrize("thinks_before_answer", [True, False], ids=["thinks_again", "answers_at_once"])
+def test_gemini_citations_cover_the_cited_sentence_when_the_answer_follows_a_plan(
+    respx_mock: respx.MockRouter, stream: bool, counted_from_last_part: bool, plan: str, thinks_before_answer: bool
 ) -> None:
     answer: Final = "Results are in. " + " ".join(_CITED_SENTENCES)
     _mock_split_turn(
@@ -4263,6 +4269,7 @@ def test_gemini_citations_cover_the_cited_sentence_when_thinking_splits_the_answ
         plan,
         answer,
         _split_turn_grounding(answer if counted_from_last_part else plan + answer, _CITED_SENTENCES),
+        thinks_before_answer=thinks_before_answer,
     )
 
     response: Final = litellm.completion(**_SEARCHED_REQUEST, stream=stream)

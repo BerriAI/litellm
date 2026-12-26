@@ -418,30 +418,26 @@ def _char_offset(utf8_text: bytes, byte_offset: int) -> int:
     return len(utf8_text[:byte_offset].decode(errors="ignore")) + max(0, byte_offset - len(utf8_text))
 
 
-def _segment_origin(utf8_text: bytes, segments: Sequence[GroundingSegment], part_starts: Sequence[int]) -> int:
+def _segment_origin(utf8_text: bytes, segments: Sequence[GroundingSegment], piece_starts: Sequence[int]) -> int:
     """
     The byte of the answer that ``segments`` are counted from. Some Gemini models count
-    from the last text part when thinking splits the answer, and the response does not
-    say so, only each segment's own text shows it.
+    from the last text part when the answer has several, and a stream does not mark where
+    that part begins, only each segment's own text shows it.
     """
     placed: Final = tuple(
         (segment.get("startIndex", 0), text.encode()) for segment in segments if (text := segment.get("text"))
     )
+    if all(utf8_text.startswith(text, start) for start, text in placed):
+        return 0
     return max(
-        (0, *reversed(part_starts)),
+        (0, *reversed(piece_starts)),
         key=lambda origin: sum(utf8_text.startswith(text, origin + start) for start, text in placed),
     )
 
 
-def _answer_pieces(parts: Sequence[HttpxPartType]) -> tuple[str | None, ...]:
-    """The answer text of each part, ``None`` for a part that has none, such as thinking"""
-    return tuple(VertexGeminiConfig().get_assistant_content_message(parts=[part])[0] for part in parts)
-
-
-def _part_starts(pieces: Sequence[str | None]) -> tuple[int, ...]:
-    """The byte of the answer where each run of text begins"""
-    starts: Final = accumulate((len((piece or "").encode()) for piece in pieces), initial=0)
-    return tuple(start for before, piece, start in zip((None, *pieces), pieces, starts) if piece and before is None)
+def _answer_pieces(parts: Sequence[HttpxPartType]) -> tuple[str, ...]:
+    contents: Final = (VertexGeminiConfig().get_assistant_content_message(parts=[part])[0] for part in parts)
+    return tuple(filter(None, contents))
 
 
 def _candidate_parts(candidate: Candidates) -> Sequence[HttpxPartType]:
@@ -3614,7 +3610,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     def _convert_grounding_metadata_to_annotations(
         grounding_metadata: list[dict],
         content_text: str | None,
-        part_starts: Sequence[int] = (),
+        piece_starts: Sequence[int] = (),
     ) -> list[ChatCompletionAnnotation]:
         """
         Convert Vertex AI grounding metadata to OpenAI-style annotations.
@@ -3646,7 +3642,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 0
                 if utf8_text is None
                 else _segment_origin(
-                    utf8_text, tuple(support.get("segment", {}) for support in grounding_supports), part_starts
+                    utf8_text, tuple(support.get("segment", {}) for support in grounding_supports), piece_starts
                 )
             )
 
@@ -3693,7 +3689,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         wraps_raw_audio_as_wav: bool = False,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
-        streamed_answers: Mapping[int, Sequence[str | None]] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[list[dict[str, object]], list[dict[str, object]], list, list, int]:
         """
         Helper method to process candidates and extract metadata
@@ -3791,8 +3787,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     )
                     annotations = VertexGeminiConfig._convert_grounding_metadata_to_annotations(
                         grounding_metadata=candidate_grounding_metadata,
-                        content_text="".join(filter(None, pieces)),
-                        part_starts=_part_starts(pieces),
+                        content_text="".join(pieces),
+                        piece_starts=tuple(accumulate((len(piece.encode()) for piece in pieces[:-1]), initial=0)),
                     )
                     if annotations:
                         chat_completion_message["annotations"] = annotations
@@ -3906,7 +3902,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         *,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
-        streamed_answers: Mapping[int, Sequence[str | None]] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[  # mutable-ok: mirrors override contract
         list[dict[str, object]],
         list[dict[str, object]],
@@ -5133,7 +5129,7 @@ class ModelResponseIterator:
         self._answer_offset: int = 0
         self._hop_answer_bytes: int = 0
         self._streamed_answers: Final[  # mutable-ok: appending keeps the work per chunk constant on long answers
-            defaultdict[int, list[str | None]]
+            defaultdict[int, list[str]]
         ] = defaultdict(list)
         self._held_thought_images: Mapping[int, tuple[ImageURLListItem, ...]] = MappingProxyType({})
         self._image_settled_indexes: frozenset[int] = frozenset()
