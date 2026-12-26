@@ -153,8 +153,13 @@ def _request_router(router_config: Mapping[str, object]) -> LitellmRouter:
     router: Final = litellm.Router.from_config(
         build_router_config(router_arguments(**_without_keys(router_config, ("cache_responses",))))
     )
-    if router_config.get("cache_responses"):
-        _ = router.apply(ChangeSet(assign={"cache_responses": True}))
+    if not router_config.get("cache_responses"):
+        return router
+    if litellm.cache is None:
+        verbose_proxy_logger.warning(
+            "user_config cache_responses has no effect: this proxy has no response cache configured"
+        )
+    _ = router.apply(ChangeSet(assign={"cache_responses": True}))
     return router
 
 

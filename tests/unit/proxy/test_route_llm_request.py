@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import logging
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
@@ -19,6 +20,7 @@ from fakeredis import TcpFakeServer
 from fastapi import HTTPException
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import Cache, DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -4038,6 +4040,20 @@ async def test_a_user_config_that_caches_responses_leaves_another_callers_repeat
     )
 
     assert (_answer_text(first), _answer_text(repeat)) == ("first answer", "second answer")
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_that_caches_responses_on_a_proxy_without_a_cache_logs_that_it_has_no_effect(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        _ = await _user_config_answer("weighted", [_answering_deployment("answer")], {}, cache_responses=True)
+
+    assert "user_config cache_responses has no effect" in caplog.text
+
 
 @pytest.mark.asyncio
 async def test_a_user_config_that_caches_responses_answers_a_repeat_from_the_proxy_cache(

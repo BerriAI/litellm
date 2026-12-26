@@ -1342,8 +1342,8 @@ def _reject_user_config_redis(user_config: object) -> None:
     named: Final = next((setting for setting in _USER_CONFIG_REDIS_SETTINGS if config.get(setting) is not None), None)
     if named is not None:
         raise ValueError(
-            f"Rejected Request: user_config.{named} is not allowed in the request body. A proxy admin configures "
-            "the Redis a router uses in the proxy config."
+            f"Rejected Request: user_config.{named} is not allowed in the request body, since the proxy connects "
+            "only to a Redis its admin configures."
         )
 
 
