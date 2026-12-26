@@ -9,16 +9,64 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
 import pytest
-from psycopg import sql
-from prisma import Prisma
-
 from integration._support.database import read_rows
+from prisma import Prisma  # noqa: TID253  # these database integration tests require the generated client
+from psycopg import sql
+
+from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import SpendLogCleanup
 from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import SpendLogsPartitionManager, partition_name
 
 
 @dataclass(frozen=True)
 class PartitionConnection:
     db: Prisma
+
+
+@pytest.mark.parametrize(
+    "key_type", [sql.SQL("timestamp(3)"), sql.SQL("timestamptz(3)")], ids=["timestamp", "timestamptz"]
+)
+async def test_seoul_session_preserves_the_first_hours_of_the_surviving_partition(key_type: sql.SQL) -> None:
+    url: Final = os.environ["DATABASE_URL"]
+    schema: Final = f"integration_{uuid.uuid4().hex}"
+    parsed: Final = urlsplit(url)
+    scoped_url: Final = urlunsplit(
+        parsed._replace(query=urlencode({**dict(parse_qsl(parsed.query)), "schema": schema, "connection_limit": 1}))
+    )
+    parent: Final = sql.Identifier(schema, "LiteLLM_SpendLogs")
+    with psycopg.connect(url, autocommit=True) as setup:
+        setup.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            setup.execute(
+                sql.SQL(
+                    'CREATE TABLE {} (request_id text, "startTime" {} NOT NULL) PARTITION BY RANGE ("startTime")'
+                ).format(parent, key_type)
+            )
+            setup.execute(
+                sql.SQL("CREATE TABLE {} PARTITION OF {} DEFAULT").format(sql.Identifier(schema, "stragglers"), parent)
+            )
+            async with Prisma(datasource={"url": scoped_url}) as db:
+                await db.execute_raw("SET TIME ZONE 'Asia/Seoul'")
+                client: Final = PartitionConnection(db)
+                manager: Final = SpendLogsPartitionManager(interval="day", precreate_ahead=1)
+                expired, kept = await manager.ensure_partitions(client, lambda: 7000)
+                cutoff: Final = datetime.strptime(kept[-8:], "%Y%m%d").replace(tzinfo=timezone.utc)
+                for name, instant in (
+                    ("straggler", cutoff - timedelta(days=2)),
+                    ("last-expired", cutoff - timedelta(milliseconds=1)),
+                    ("at-cutoff", cutoff),
+                    ("morning", cutoff + timedelta(hours=8, minutes=59)),
+                ):
+                    setup.execute(sql.SQL("INSERT INTO {} VALUES (%s, %s)").format(parent), (name, instant.isoformat()))
+                assert await manager.drop_partitions_older_than(client, cutoff, lambda: 7000) == [expired]
+                cleanup: Final = SpendLogCleanup(general_settings={"maximum_spend_logs_retention_period": "1d"})
+                result: Final = await cleanup._delete_old_logs(client, cutoff, time.monotonic() + 30)
+                assert result.rows_deleted == 1
+                assert setup.execute(
+                    sql.SQL("SELECT request_id FROM {} ORDER BY request_id").format(parent)
+                ).fetchall() == [("at-cutoff",), ("morning",)]
+                assert await db.query_raw("SELECT current_setting('TimeZone') AS zone") == [{"zone": "Asia/Seoul"}]
+        finally:
+            setup.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
 async def _wait_for_partition_ddl_lock(blocker_pid: int, relation: sql.Identifier | None = None) -> float:
