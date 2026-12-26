@@ -19,7 +19,7 @@ from pydantic import Field, TypeAdapter
 from typing_extensions import TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm._redis import _redis_kwargs_from_environment
+from litellm._redis import _redis_kwargs_from_environment, resolve_secret_references
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy._types import (
@@ -29,6 +29,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.config_resolvers.settings_store import SettingsStore
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.route_metadata import RouteCategory, route_category
@@ -42,6 +43,7 @@ from litellm.types.management_endpoints import (
 )
 
 if TYPE_CHECKING:
+    from litellm.proxy.proxy_server import ProxyConfig
     from litellm.proxy.utils import PrismaClient
 
 router: Final = APIRouter()
@@ -193,28 +195,55 @@ def _target_repr(value: object) -> str:
     return str(value)
 
 
+_DEFAULT_REDIS_PORT: Final[str] = "6379"
+
+
 def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str, object]) -> bool:
     """Whether a stored credential may be restored for this request.
 
     A stored secret belongs to the stored connection target, so it is reused only
     when the request describes that same target on every dimension the stored
-    config pins (host/port, url, cluster nodes, sentinel nodes/service). This
-    prevents credential replay: a caller cannot omit the credential, point at a
-    different (or incomplete) target, and have the proxy send the stored secret
-    to a Redis of their choosing.
+    config pins (host/port, url, cluster nodes, sentinel nodes/service) and does
+    not introduce a new connection target (such as cluster or sentinel nodes) that
+    would redirect the connection elsewhere. This prevents credential replay: a
+    caller cannot omit the credential, point at a different (or incomplete)
+    target, and have the proxy send the stored secret to a Redis of their choosing.
 
     Non-secret target fields (host/port/nodes/service) must be supplied and match
-    in normalized form, so equivalent representations (port "6379" vs 6379) are
-    not seen as a change while an omitted or different value is. ``url`` is the
-    exception: it is itself the secret and the form never re-prefills it, so a
-    redacted or omitted url means "keep the stored url" (same target) and only a
-    different supplied url blocks reuse.
+    in normalized form, so equivalent representations (port "6379" vs 6379, or an
+    omitted saved field echoed back from the REDIS_* environment overlay / default
+    port 6379) are not seen as a change while an omitted, added, or different value
+    is. ``url`` is the exception: it is itself the secret and the form never
+    re-prefills it, so a redacted or omitted url means "keep the stored url" (same
+    target) and only a different supplied url blocks reuse.
     """
+    saved_has_discrete_target: Final = (
+        _has_connection_target(saved.get("host"))
+        or _has_connection_target(saved.get("redis_startup_nodes"))
+        or _has_connection_target(saved.get("sentinel_nodes"))
+    )
+    overlaid_saved: Final = _overlay_environment(saved)
+    if saved_has_discrete_target and not _has_connection_target(saved.get("url")):
+        overlaid_saved.pop("url", None)
+    effective_saved: Final = _resolve_cache_url_precedence(overlaid_saved)
     for field in _CONNECTION_TARGET_FIELDS:
         saved_value = saved.get(field)
-        if saved_value in (None, "", [], {}):
-            continue  # the stored config does not pin this dimension
         incoming_value = incoming.get(field)
+        if saved_value in (None, "", [], {}):
+            if not _has_connection_target(incoming_value):
+                continue
+            effective_value = effective_saved.get(field)
+            if effective_value not in (None, "", [], {}):
+                if _target_repr(incoming_value) == _target_repr(effective_value):
+                    continue
+                return False
+            if (
+                field == "port"
+                and _has_connection_target(effective_saved.get("host"))
+                and _target_repr(incoming_value) == _DEFAULT_REDIS_PORT
+            ):
+                continue
+            return False
         if field == "url":
             if incoming_value in (None, "", _REDACTED_VALUE):
                 continue  # url kept as-is (same target)
@@ -351,6 +380,12 @@ class CacheSettingsManager:
     _last_cache_params: dict[str, object] | None = None
 
     @staticmethod
+    def cache_settings_owned_by_config(litellm_settings: SettingsStore) -> bool:
+        return litellm_settings.owned_by_config("cache_params") is True or (
+            litellm_settings.owned_by_config("cache") is True and litellm_settings.config_value("cache") is False
+        )
+
+    @staticmethod
     def _cache_params_equal(params1: dict[str, object], params2: dict[str, object]) -> bool:
         """
         Compare two cache parameter dictionaries for equality.
@@ -374,11 +409,21 @@ class CacheSettingsManager:
         return normalized1 == normalized2
 
     @staticmethod
-    async def init_cache_settings_in_db(prisma_client: "PrismaClient", proxy_config):
+    async def init_cache_settings_in_db(
+        prisma_client: "PrismaClient",
+        proxy_config,
+        *,
+        owned_by_config: bool = False,
+    ):
         """
         Initialize cache settings from database into the router on startup.
-        Only reinitializes if cache params have changed.
+        Only reinitializes if cache params have changed, and skips when
+        config.yaml owns litellm_settings.cache_params (or sets cache: false).
         """
+        if owned_by_config:
+            verbose_proxy_logger.debug("Cache settings owned by config.yaml; skipping database cache initialization")
+            return
+
         try:
             cache_config: Final = await call_with_db_reconnect_retry(
                 prisma_client,
@@ -453,6 +498,36 @@ class CacheSettingsUpdateRequest(LiteLLMBaseModel):
     cache_settings: dict[str, object] = Field(description="Cache settings to save")
 
 
+async def _read_effective_cache_settings(
+    *, prisma_client: "PrismaClient | None", proxy_config: "ProxyConfig"
+) -> Mapping[str, object]:
+    if CacheSettingsManager.cache_settings_owned_by_config(proxy_config.litellm_settings):
+        config_cache_params: Final = proxy_config.litellm_settings.config_value("cache_params")
+        if not isinstance(config_cache_params, Mapping):
+            return {}
+        filtered: Final = {
+            key: value
+            for key, value in config_cache_params.items()
+            if key == "type" or key in _CACHE_SETTINGS_FIELD_NAMES
+        }
+        return resolve_secret_references(filtered, kept_references=frozenset())
+    if prisma_client is None:
+        return {}
+    cache_config: Final = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
+    if cache_config is None or not cache_config.cache_settings:
+        return {}
+    return proxy_config.decrypt_db_variables(variables_dict=_parse_stored_settings(cache_config.cache_settings))
+
+
+async def _read_saved_settings_for_test(
+    *, prisma_client: "PrismaClient | None", proxy_config: "ProxyConfig"
+) -> Mapping[str, object]:
+    try:
+        return await _read_effective_cache_settings(prisma_client=prisma_client, proxy_config=proxy_config)
+    except Exception:  # noqa: BLE001 - a saved-settings lookup failure must not block a connection test
+        return {}
+
+
 @router.get(
     "/cache/settings",
     tags=["Cache Settings"],
@@ -475,14 +550,9 @@ async def get_cache_settings(
         # Get cache settings fields from types file
         cache_fields: Final = [field.model_copy(deep=True) for field in CACHE_SETTINGS_FIELDS]
 
-        # Read the stored settings (decrypted); an env-only cache has none.
-        stored: dict[str, object] = {}
-        if prisma_client is not None:
-            cache_config = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
-            if cache_config is not None and cache_config.cache_settings:
-                stored = proxy_config.decrypt_db_variables(  # rebind-ok: pre-existing rebinding on a rename-only line
-                    variables_dict=_parse_stored_settings(cache_config.cache_settings)
-                )
+        # Read the effective cache settings: config.yaml when it owns cache_params
+        # (or disables cache), otherwise the decrypted database row.
+        stored: Final = await _read_effective_cache_settings(prisma_client=prisma_client, proxy_config=proxy_config)
 
         # Fill connection fields from the REDIS_* environment the cache resolves
         # from when the stored config leaves them unset, then apply url precedence
@@ -541,20 +611,12 @@ async def test_cache_connection(
 
     try:
         # A credential the form left untouched arrives redacted; resolve it back
-        # to the stored secret so the test connects with the real password. A
-        # lookup failure must not block the test, so fall back to no stored row.
-        saved_settings: dict[str, object] = {}
-        if prisma_client is not None:
-            try:
-                existing_row: Final = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
-                if existing_row is not None and existing_row.cache_settings:
-                    saved_settings = (  # rebind-ok: pre-existing rebinding on a rename-only line
-                        proxy_config.decrypt_db_variables(
-                            variables_dict=_parse_stored_settings(existing_row.cache_settings)
-                        )
-                    )
-            except Exception:  # noqa: BLE001 - a saved-settings lookup failure must not block a connection test
-                saved_settings = {}
+        # to the effective secret (config.yaml when file-owned, else DB) so the
+        # test connects with the real password. A lookup failure must not block
+        # the test, so fall back to no stored row.
+        saved_settings: Final = await _read_saved_settings_for_test(
+            prisma_client=prisma_client, proxy_config=proxy_config
+        )
         cache_settings: Final = _resolve_cache_url_precedence(_merge_over_saved(request.cache_settings, saved_settings))
         # cache_settings now carries the resolved plaintext credential; never log it raw
         verbose_proxy_logger.debug("Testing cache connection with settings: %s", _redact_credentials(cache_settings))
@@ -622,6 +684,16 @@ async def update_cache_settings(
             status_code=500,
             detail={"error": "Set `'STORE_MODEL_IN_DB='True'` in your env to enable this feature."},
         )
+
+    if proxy_config.litellm_settings.owned_by_config("cache_params") is True:
+        proxy_config.reject_config_owned_deletes(
+            section_name="litellm_settings",
+            keys=("cache_params",),
+        )
+    proxy_config.reject_config_owned_writes(
+        section_name="litellm_settings",
+        changed_keys={"cache": True},
+    )
 
     try:
         # Read the stored row first: its decrypted values back any credential the

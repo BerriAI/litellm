@@ -4,6 +4,7 @@ Unit tests for cache settings management endpoints
 
 import asyncio
 import json
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,6 +13,7 @@ import pytest
 import litellm
 from litellm.proxy._types import LitellmTableNames, LitellmUserRoles
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.proxy.config_resolvers.settings_rules import JsonValue
 from litellm.proxy.management_endpoints.cache_settings_endpoints import (
     _CACHE_SENSITIVE_FIELDS,
     _REDACTED_VALUE,
@@ -480,6 +482,55 @@ class TestCacheSettingsManager:
         mock_prisma_client.attempt_db_reconnect.assert_awaited_once()
         reconnect_kwargs = mock_prisma_client.attempt_db_reconnect.await_args.kwargs
         assert reconnect_kwargs["reason"] == "init_cache_settings_in_db_lookup_failure"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("yaml_litellm_settings", "expected_db_applied"),
+        [
+            ({"cache": True, "cache_params": {"type": "redis", "host": "yaml-redis"}}, False),
+            ({"cache_params": {"type": "redis", "host": "yaml-redis"}}, False),
+            ({"cache": False}, False),
+            ({"cache": True}, True),
+            ({}, True),
+        ],
+    )
+    async def test_init_cache_settings_in_db_respects_config_ownership(
+        self,
+        yaml_litellm_settings: Mapping[str, JsonValue],
+        expected_db_applied: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from litellm.proxy.proxy_server import ProxyConfig
+
+        CacheSettingsManager._last_cache_params = None
+
+        mock_prisma_client: Final = MagicMock()
+        mock_cache_config: Final = MagicMock()
+        mock_cache_config.cache_settings = '{"type": "local", "ttl": 123}'
+        mock_prisma_client.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=mock_cache_config)
+
+        proxy_config: Final = ProxyConfig()
+        proxy_config.litellm_settings.load_yaml(yaml_litellm_settings)
+
+        monkeypatch.setattr(litellm, "cache", None)
+
+        owned_by_config: Final = CacheSettingsManager.cache_settings_owned_by_config(proxy_config.litellm_settings)
+        assert owned_by_config is (not expected_db_applied)
+
+        await CacheSettingsManager.init_cache_settings_in_db(
+            prisma_client=mock_prisma_client,
+            proxy_config=proxy_config,
+            owned_by_config=owned_by_config,
+        )
+
+        if expected_db_applied:
+            mock_prisma_client.db.litellm_cacheconfig.find_unique.assert_awaited_once()
+            assert isinstance(litellm.cache, litellm.Cache)
+            assert litellm.cache.type == "local"
+            assert litellm.cache.ttl == 123
+        else:
+            mock_prisma_client.db.litellm_cacheconfig.find_unique.assert_not_awaited()
+            assert litellm.cache is None
 
 
 # ── Audit-log emission for /cache/settings ────────────────────────────────────
@@ -1214,3 +1265,298 @@ async def test_load_config_populates_redis_env_defaults_when_cache_params_only_s
     await config.load_config(router=None, config_file_path=str(config_file))
 
     assert captured == [{"exact_cache_scope": "key", "type": "redis", "host": "redis.internal", "port": "6380"}]
+
+
+@pytest.mark.asyncio
+async def test_get_cache_settings_returns_config_yaml_values_over_db_row_when_owned_by_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE, get_cache_settings
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.setenv("TEST_YAML_CACHE_HOST", "yaml-cache-redis")
+    monkeypatch.setenv("TEST_YAML_CACHE_PASS", "yaml-secret-pw")
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.litellm_settings.load_yaml(
+        {
+            "cache": True,
+            "cache_params": {
+                "type": "redis",
+                "host": "os.environ/TEST_YAML_CACHE_HOST",
+                "port": 6380,
+                "password": "os.environ/TEST_YAML_CACHE_PASS",
+            },
+        }
+    )
+
+    mock_prisma: Final = MagicMock()
+    mock_row: Final = MagicMock()
+    mock_row.cache_settings = '{"type": "redis", "host": "stale-db-redis", "port": "6379"}'
+    mock_prisma.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=mock_row)
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+        patch("litellm.proxy.management_endpoints.cache_settings_endpoints._redis_kwargs_from_environment", return_value={}),
+    ):
+        response: Final = await get_cache_settings(user_api_key_dict=_admin_auth())
+
+    assert response.current_values["host"] == "yaml-cache-redis"
+    assert response.current_values["port"] == 6380
+    assert response.current_values["password"] == _REDACTED_VALUE
+    mock_prisma.db.litellm_cacheconfig.find_unique.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_cache_settings_omits_non_ui_config_yaml_keys_such_as_redis_url() -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import get_cache_settings
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    semantic_url: Final = "".join(("redis", "://:", "test-secret", "@yaml-semantic-redis:6379/0"))
+    proxy_config: Final = ProxyConfig()
+    proxy_config.litellm_settings.load_yaml(
+        {
+            "cache": True,
+            "cache_params": {
+                "type": "redis-semantic",
+                "host": "yaml-semantic-redis",
+                "port": 6379,
+                "redis_url": semantic_url,
+            },
+        }
+    )
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", None),
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+        patch("litellm.proxy.management_endpoints.cache_settings_endpoints._redis_kwargs_from_environment", return_value={}),
+    ):
+        response: Final = await get_cache_settings(user_api_key_dict=_admin_auth())
+
+    assert "redis_url" not in response.current_values
+    assert response.current_values["host"] == "yaml-semantic-redis"
+    assert response.current_values["port"] == 6379
+
+
+@pytest.mark.asyncio
+async def test_test_cache_connection_restores_config_yaml_password_when_owned_by_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import (
+        _REDACTED_VALUE,
+        CacheTestRequest,
+        test_cache_connection,
+    )
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.setenv("TEST_YAML_CACHE_CONN_PASS", "yaml-conn-secret")
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.litellm_settings.load_yaml(
+        {
+            "cache": True,
+            "cache_params": {
+                "type": "redis",
+                "host": "yaml-cache-redis",
+                "port": 6380,
+                "password": "os.environ/TEST_YAML_CACHE_CONN_PASS",
+            },
+        }
+    )
+
+    mock_prisma: Final = MagicMock()
+    mock_row: Final = MagicMock()
+    mock_row.cache_settings = '{"type": "redis", "host": "yaml-cache-redis", "port": "6380", "password": "stale-db-password"}'
+    mock_prisma.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=mock_row)
+
+    captured_kwargs: Final[list[dict[str, object]]] = []
+
+    class _FakeTempCache:
+        def __init__(self, **kwargs: object) -> None:
+            captured_kwargs.append(dict(kwargs))
+            self.cache: Final = MagicMock(test_connection=AsyncMock(return_value={"status": "success", "message": "ok"}))
+
+    monkeypatch.setattr(litellm, "Cache", _FakeTempCache)
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+    ):
+        result: Final = await test_cache_connection(
+            request=CacheTestRequest(
+                cache_settings={
+                    "type": "redis",
+                    "host": "yaml-cache-redis",
+                    "port": 6380,
+                    "password": _REDACTED_VALUE,
+                }
+            ),
+            user_api_key_dict=_admin_auth(),
+        )
+
+    assert result.status == "success"
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["password"] == "yaml-conn-secret"
+    mock_prisma.db.litellm_cacheconfig.find_unique.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "added_target",
+    [
+        {"redis_startup_nodes": [{"host": "other-redis", "port": 6379}]},
+        {"sentinel_nodes": [["other-sentinel", 26379]]},
+        {"url": "redis://other-redis:6379"},
+    ],
+)
+def test_merge_over_saved_drops_secret_when_request_adds_redirecting_target(
+    added_target: Mapping[str, object],
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE
+
+    saved: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "port": 6380,
+        "password": "yaml-conn-secret",
+    }
+    incoming: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "port": 6380,
+        "password": _REDACTED_VALUE,
+        **added_target,
+    }
+    merged: Final = _merge_over_saved(incoming, saved)
+    assert "password" not in merged
+
+
+@pytest.mark.parametrize(
+    ("env_redis_port", "incoming_port", "expected_preserved"),
+    [
+        (None, 6379, True),
+        (None, "6379", True),
+        (None, 6380, False),
+        ("6380", 6379, False),
+        ("6380", 6380, True),
+    ],
+)
+def test_merge_over_saved_preserves_secret_for_default_redis_port_when_saved_omits_port(
+    env_redis_port: str | None,
+    incoming_port: int | str,
+    expected_preserved: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE
+
+    if env_redis_port is None:
+        monkeypatch.delenv("REDIS_PORT", raising=False)
+    else:
+        monkeypatch.setenv("REDIS_PORT", env_redis_port)
+
+    saved: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "password": "yaml-conn-secret",
+    }
+    incoming: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "port": incoming_port,
+        "password": _REDACTED_VALUE,
+    }
+    merged: Final = _merge_over_saved(incoming, saved)
+    if expected_preserved:
+        assert merged["password"] == "yaml-conn-secret"
+    else:
+        assert "password" not in merged
+
+
+def test_merge_over_saved_preserves_secret_when_echoing_env_overlaid_host_and_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE
+
+    monkeypatch.setenv("REDIS_HOST", "env-redis")
+    monkeypatch.setenv("REDIS_PORT", "6380")
+
+    saved: Final[dict[str, object]] = {
+        "type": "redis",
+        "redis_startup_nodes": [{"host": "cluster-node-1", "port": "6379"}],
+        "password": "cluster-secret",
+    }
+    incoming_noop: Final[dict[str, object]] = {
+        "type": "redis",
+        "redis_startup_nodes": [{"host": "cluster-node-1", "port": "6379"}],
+        "host": "env-redis",
+        "port": "6380",
+        "password": _REDACTED_VALUE,
+    }
+    assert _merge_over_saved(incoming_noop, saved)["password"] == "cluster-secret"
+
+    incoming_different_host: Final[dict[str, object]] = {
+        **incoming_noop,
+        "host": "other-redis",
+    }
+    assert "password" not in _merge_over_saved(incoming_different_host, saved)
+
+
+def test_merge_over_saved_preserves_secret_for_saved_host_default_port_when_redis_url_env_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE
+
+    monkeypatch.setenv("REDIS_URL", "redis://env-url-redis:6379")
+    monkeypatch.delenv("REDIS_PORT", raising=False)
+
+    saved: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "password": "yaml-conn-secret",
+    }
+    incoming: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "port": 6379,
+        "password": _REDACTED_VALUE,
+    }
+    assert _merge_over_saved(incoming, saved)["password"] == "yaml-conn-secret"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("yaml_litellm_settings", "expected_key"),
+    [
+        ({"cache": True, "cache_params": {"type": "redis", "host": "yaml-cache-redis"}}, "cache_params"),
+        ({"cache": False}, "cache"),
+    ],
+)
+async def test_update_cache_settings_rejects_write_when_config_yaml_owns_cache(
+    yaml_litellm_settings: Mapping[str, JsonValue],
+    expected_key: str,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config: Final = ProxyConfig()
+    config.litellm_settings.load_yaml(yaml_litellm_settings)
+
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_cacheconfig.upsert = AsyncMock()
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.proxy_config", config),
+        patch("litellm.proxy.proxy_server.store_model_in_db", True),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await update_cache_settings(
+            request=CacheSettingsUpdateRequest(cache_settings={"type": "redis", "host": "db-redis", "port": "6379"}),
+            user_api_key_dict=_admin_auth(),
+            litellm_changed_by=None,
+        )
+
+    assert exc_info.value.status_code == 400
+    assert expected_key in str(exc_info.value.detail)
+    mock_prisma.db.litellm_cacheconfig.upsert.assert_not_awaited()
