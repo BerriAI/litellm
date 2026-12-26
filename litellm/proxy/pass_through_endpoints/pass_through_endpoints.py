@@ -137,6 +137,7 @@ from litellm.proxy.auth.auth_utils import (
     pass_through_auth_enabled,
     request_dispatched_to_pass_through_endpoint,
 )
+from litellm.proxy.auth.requested_model import SentModels, logged_models
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import is_model_allowed_for_key, user_api_key_auth
 from litellm.proxy.common_request_processing import (
@@ -1541,8 +1542,25 @@ def _logging_url(url: str, query_params: Mapping[str, object] | None) -> str:
     return f"{url}{'&' if '?' in url else '?'}{query}"
 
 
+async def _body_sent_upstream(
+    request: Request, json_body: Mapping[str, object] | None, *, raw: bool, multipart: bool, stream: bool
+) -> Mapping[str, object] | None:
+    if raw:
+        return json_body
+    if request.method == "GET" and not stream:
+        return None
+    if not multipart:
+        return json_body
+    form: Final = await request.form()
+    return {name: form.getlist(name) for name in form}
+
+
 def _log_models_outside_list(
-    request: Request, body: object, auth: UserAPIKeyAuth, llm_router: litellm.Router | None
+    request: Request,
+    body: object,
+    auth: UserAPIKeyAuth,
+    llm_router: litellm.Router | None,
+    sent_models: SentModels,
 ) -> None:
     if request_dispatched_to_pass_through_endpoint(request):
         return
@@ -1551,6 +1569,7 @@ def _log_models_outside_list(
         body,
         auth,
         partial(is_model_allowed_for_key, user_api_key_dict=auth, llm_router=llm_router),
+        sent_models,
     )
 
 
@@ -1931,6 +1950,7 @@ async def pass_through_request(
     preserve_trace_context: bool = False,
     follow_redirects: bool | None = None,
     strip_litellm_params: bool = True,
+    sent_models: SentModels = logged_models,
 ) -> Response:
     """
     Pass through endpoint handler, makes the httpx request for pass-through endpoints and ensures logging hooks are called
@@ -1963,6 +1983,7 @@ async def pass_through_request(
         follow_redirects: Override the HTTP client's redirect behavior
         strip_litellm_params: Remove body keys named like LiteLLM params from the upstream request, else send
             the client's own values for them
+        sent_models: Which models of the body sent upstream to check against the caller's model list
     """
     from litellm.exceptions import ModifyResponseException
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2363,7 +2384,10 @@ async def pass_through_request(
             ),
             outbound_headers,
         )
-        _log_models_outside_list(request, forwarded_json_body, user_api_key_dict, llm_router)
+        sent_body: Final = await _body_sent_upstream(
+            request, forwarded_json_body, raw=state_raw_body is not None, multipart=is_multipart, stream=bool(stream)
+        )
+        _log_models_outside_list(request, sent_body, user_api_key_dict, llm_router, sent_models)
 
         if stream:
             logging_obj.stream = True
@@ -3075,7 +3099,7 @@ def create_pass_through_route(
     cost_per_request: float | None = None,
     custom_llm_provider: str | None = None,
     is_streaming_request: bool | None = False,
-    query_params: dict | None = None,
+    query_params: Mapping[str, object] | None = None,
     default_query_params: dict[str, object] | None = None,
     guardrails: dict[str, object] | None = None,
     config_file_path: str | None = None,
@@ -3086,7 +3110,8 @@ def create_pass_through_route(
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
     late_sse_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
-):
+    sent_models: SentModels = logged_models,
+) -> Callable[..., Awaitable[object]]:
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
     from litellm.proxy.types_utils.utils import get_instance_fn
@@ -3243,6 +3268,7 @@ def create_pass_through_route(
                         keep_target_query=keep_target_query,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
                         strip_litellm_params=target_params.get("strip_litellm_params") is not False,
+                        sent_models=sent_models,
                     )
                 finally:
                     _clear_pass_through_request_state(request.state)

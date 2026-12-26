@@ -13,7 +13,7 @@ from enum import Enum
 from functools import lru_cache, reduce
 from itertools import chain, islice
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeAlias
 
 from typing_extensions import assert_never
 
@@ -199,6 +199,10 @@ class LoggedModel:
     """As the body spells it."""
 
 
+SentModels: TypeAlias = Callable[[str, Mapping[str, object]], tuple[LoggedModel, ...]]
+"""The models to check in the body sent upstream for a route."""
+
+
 @dataclass(frozen=True, slots=True)
 class RouterGroups:
     """The model groups a proxy serves, as far as a pass-through path can name one."""
@@ -251,14 +255,19 @@ def identify(asked: ModelRequest) -> RequestedModels | InvalidModel:
 
 def logged_models(route: str, body: Mapping[str, object]) -> tuple[LoggedModel, ...]:
     """The first distinct models the body names in the places ``LOGGED_MODELS`` lists for ``route``."""
-    named: Final = chain.from_iterable(_named_at(row, body) for row in _logged_rows(route, body))
+    named: Final = chain.from_iterable(
+        models_named_at(row.provider, row.field, body) for row in _logged_rows(route, body)
+    )
     return tuple(islice(dict.fromkeys(named), MAX_LOGGED_MODELS))
 
 
-def _named_at(row: LoggedModels, body: Mapping[str, object]) -> Iterable[LoggedModel]:
-    values: Final = _values_at(body, row.field)
+def models_named_at(
+    provider: LlmProviders, field: tuple[str, ...], body: Mapping[str, object]
+) -> Iterable[LoggedModel]:
+    """The distinct models at ``field``, a path of keys where one ``EACH`` stands for every entry of a list."""
+    values: Final = _values_at(body, field)
     names: Final = (value[:MAX_LOGGED_MODEL_LENGTH] for value in values if isinstance(value, str) and value)
-    return (LoggedModel(row.provider.value, name) for name in dict.fromkeys(names))
+    return (LoggedModel(provider.value, name) for name in dict.fromkeys(names))
 
 
 def _logged_rows(route: str, body: Mapping[str, object]) -> tuple[LoggedModels, ...]:
