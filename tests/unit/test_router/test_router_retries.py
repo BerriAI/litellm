@@ -7,6 +7,9 @@ from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock
 
+import google.auth
+import google.auth.credentials
+import google.auth.transport
 import httpx
 import openai
 import pytest
@@ -15,8 +18,10 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm import Router
+from litellm.fine_tuning import main as fine_tuning_main
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.openai.common_utils import create_may_already_exist
+from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.router import AllowedFailsPolicy, RetryPolicy
 import os
@@ -807,6 +812,18 @@ _CREATED_OBJECTS: Final = {
         "purpose": "batch",
         "status": "processed",
     },
+    "fine-tuning-job": {
+        "id": "ftjob-abc123",
+        "object": "fine_tuning.job",
+        "created_at": 1,
+        "hyperparameters": {"n_epochs": 3},
+        "model": "gpt-batch",
+        "organization_id": "org-test",
+        "result_files": [],
+        "seed": 42,
+        "status": "validating_files",
+        "training_file": "file-abc123",
+    },
     **{
         create: {"id": "video_abc", "object": "video", "status": "queued", "created_at": 1, "model": "sora-2"}
         for create in ("video", "remix", "edit", "extension")
@@ -815,7 +832,7 @@ _CREATED_OBJECTS: Final = {
     "container": {"id": "cntr_abc", "object": "container", "created_at": 1, "status": "running", "name": "c"},
 }
 
-_CREATES: Final = ("batch", "file", "video", "remix", "edit", "extension", "character", "container")
+_CREATES: Final = ("batch", "file", "fine-tuning-job", "video", "remix", "edit", "extension", "character", "container")
 
 
 def _batch_router(api_bases: tuple[str, ...], num_retries: int, orders: tuple[int, ...] | None = None) -> Router:
@@ -857,6 +874,8 @@ async def _create(router: Router, create: str) -> object:
                 file=("batch.jsonl", b'{"custom_id": "1", "body": {"model": "gpt-batch"}}\n', "application/jsonl"),
                 purpose="batch",
             )
+        case "fine-tuning-job":
+            return await router.acreate_fine_tuning_job(model="batch-primary", training_file="file-abc123")
         case "video":
             return await router.avideo_generation(model="batch-primary", prompt="a cat on a skateboard")
         case "remix":
@@ -876,8 +895,8 @@ async def _create(router: Router, create: str) -> object:
 
 @pytest.mark.parametrize(
     "num_retries, orders",
-    [(2, 1), (0, 2)],
-    ids=["retries", "order-fallback"],
+    [(2, 1), (0, 2), (2, 2)],
+    ids=["retries", "order-fallback", "retries-and-order-fallback"],
 )
 @pytest.mark.parametrize("create", _CREATES)
 async def test_a_create_that_times_out_is_neither_retried_nor_sent_to_a_fallback(
@@ -923,6 +942,40 @@ async def test_a_create_whose_connection_drops_after_the_send_is_not_retried(
     assert create_route.call_count == 1
 
 
+class _StaticGoogleCredentials(google.auth.credentials.Credentials):
+    def refresh(self, request: google.auth.transport.Request) -> None:
+        self.token = "test-token"
+
+
+async def test_a_vertex_fine_tuning_job_create_that_times_out_is_not_retried(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(google.auth, "default", lambda scopes: (_StaticGoogleCredentials(), "test-project"))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(fine_tuning_main, "vertex_fine_tuning_apis_instance", VertexFineTuningAPI())
+    create_route: Final = respx_mock.post(host="us-central1-aiplatform.googleapis.com").mock(
+        side_effect=httpx.ReadTimeout("the provider answered after the caller's timeout")
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "vertex-tuning",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-1.0-pro-002",
+                    "vertex_project": "test-project",
+                    "vertex_location": "us-central1",
+                },
+            }
+        ],
+        num_retries=2,
+    )
+
+    with pytest.raises(litellm.Timeout):
+        await router.acreate_fine_tuning_job(model="vertex-tuning", training_file="gs://bucket/train.jsonl")
+
+    assert create_route.call_count == 1
+
+
 @pytest.mark.parametrize("create", _CREATES)
 async def test_a_create_that_times_out_on_a_retry_is_not_retried_again(
     create: str,
@@ -945,9 +998,13 @@ async def test_a_create_that_times_out_on_a_retry_is_not_retried_again(
     assert create_route.call_count == 2
 
 
-@pytest.mark.parametrize("create", _CREATES)
+@pytest.mark.parametrize(
+    ("create", "sends_to_the_unreachable_deployment"),
+    [(create, 3 if create == "fine-tuning-job" else 1) for create in _CREATES],
+)
 async def test_a_create_that_times_out_on_a_fallback_is_not_sent_to_the_next_fallback(
     create: str,
+    sends_to_the_unreachable_deployment: int,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -968,7 +1025,7 @@ async def test_a_create_that_times_out_on_a_fallback_is_not_sent_to_the_next_fal
     with pytest.raises(openai.APITimeoutError) as raised:
         await _create(_batch_router(api_bases, num_retries=0), create)
 
-    assert [route.call_count for route in routes] == [1, 1, 0]
+    assert [route.call_count for route in routes] == [sends_to_the_unreachable_deployment, 1, 0]
     assert "No fallback was attempted" not in raised.value.message
 
 
@@ -1009,7 +1066,7 @@ async def test_a_batch_create_that_times_out_on_a_fallback_raises_the_fallbacks_
     assert "No fallback was attempted" not in raised.value.message
 
 
-@pytest.mark.parametrize("unsent_timeout", [httpx.ConnectTimeout, httpx.PoolTimeout])
+@pytest.mark.parametrize("unsent_failure", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
 @pytest.mark.parametrize(
     "num_retries, orders",
     [(1, 1), (0, 2)],
@@ -1020,7 +1077,7 @@ async def test_a_create_that_timed_out_before_it_was_sent_is_still_retried_and_s
     create: str,
     num_retries: int,
     orders: int,
-    unsent_timeout: type[httpx.TimeoutException],
+    unsent_failure: type[httpx.TransportError],
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1028,7 +1085,7 @@ async def test_a_create_that_timed_out_before_it_was_sent_is_still_retried_and_s
     api_base: Final = f"https://router-{create}-{orders}-unsent.test"
     create_route: Final = respx_mock.post(url__startswith=api_base).mock(
         side_effect=[
-            unsent_timeout("no connection to the provider before the caller's timeout"),
+            unsent_failure("no connection to the provider before the caller's timeout"),
             httpx.Response(200, json=_CREATED_OBJECTS[create]),
         ]
     )
@@ -1103,7 +1160,7 @@ async def test_a_mistral_batch_create_is_retried_only_when_the_failed_post_canno
     assert create_route.call_count == expected_posts
 
 
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
 async def test_a_create_whose_connection_dropped_after_it_was_sent_is_neither_retried_nor_sent_to_a_fallback(
     create: str,
     respx_mock: respx.MockRouter,
@@ -1254,7 +1311,7 @@ async def test_a_gemini_video_create_with_an_unreadable_answer_fails_once_withou
     assert "Traceback" not in raised.value.message
 
 
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
 async def test_a_create_the_provider_rejected_with_should_retry_false_still_falls_back(
     create: str,
     respx_mock: respx.MockRouter,

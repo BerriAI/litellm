@@ -352,6 +352,10 @@ _CREATE_MAY_EXIST_NOTICES: Final[Mapping[CreatedResource, str]] = MappingProxyTy
     {
         "file": "The provider may already have created this file, so check your newest files before you send it again",
         "batch": "The provider may already have created this batch, so check your newest batches before you send it again",
+        "fine_tuning_job": (
+            "The provider may already have created this fine-tuning job, "
+            "so check your newest fine-tuning jobs before you send it again"
+        ),
         "video": (
             "The provider may already have created this video, so check with the provider before you send it again"
         ),
