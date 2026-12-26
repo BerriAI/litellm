@@ -1,3 +1,4 @@
+import base64
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
@@ -2966,6 +2967,288 @@ async def test_previous_response_on_turns_stored_redacted_answers_from_the_histo
 
     assert "PLUM-42" in sent_body
     assert REDACTED_BY_LITELLM not in sent_body
+
+
+_NOTES_TEXT: Final = "".join(f"Note {number}: Project Heron ships on Friday.\n" for number in range(200))
+_NOTES_DATA_URL: Final = "data:text/plain;base64," + base64.b64encode(_NOTES_TEXT.encode()).decode()
+_PNG_DATA_URL: Final = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 12).decode()
+_NOTES_QUESTION: Final = "Read the attached notes and tell me when Project Heron ships."
+_NOTES_LOOKUP: Final = {"type": "function_call", "call_id": "call_notes", "name": "open_notes", "arguments": "{}"}
+
+
+def _notes_turn(file_part: Mapping[str, object]) -> list[dict[str, object]]:
+    return [{"role": "user", "content": [{"type": "input_text", "text": _NOTES_QUESTION}, file_part]}]
+
+
+def _turn_stored_through_spend_logs(response_id: str, turn_input: list[dict[str, object]]) -> dict[str, object]:
+    with patch(
+        "litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs",
+        return_value=True,
+    ):
+        stored_request: Final = json.loads(
+            _get_proxy_server_request_for_spend_logs_payload(
+                metadata={},
+                litellm_params={"proxy_server_request": {"body": {"model": "gemini-bridge", "input": turn_input}}},
+            )
+        )
+    return {
+        "request_id": response_id,
+        "call_type": "aresponses",
+        "session_id": "notes-session",
+        "proxy_server_request": stored_request,
+        "response": _chat_completion_response(response_id, "Friday."),
+    }
+
+
+_STORED_FILE_INPUTS: Final = (
+    pytest.param(
+        _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}), id="input_file"
+    ),
+    pytest.param(_notes_turn({"type": "input_image", "image_url": _PNG_DATA_URL}), id="input_image"),
+    pytest.param(_notes_turn({"type": "input_image", "url": _PNG_DATA_URL}), id="input_image_under_url"),
+    pytest.param(
+        [
+            {"role": "user", "content": "Open my notes."},
+            _NOTES_LOOKUP,
+            {
+                "type": "function_call_output",
+                "call_id": "call_notes",
+                "output": [{"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}],
+            },
+        ],
+        id="function_call_output_file",
+    ),
+    pytest.param(
+        [
+            {"role": "user", "content": "Open my notes."},
+            _NOTES_LOOKUP,
+            {
+                "type": "function_call_output",
+                "call_id": "call_notes",
+                "output": [{"type": "input_image", "image_url": _PNG_DATA_URL}],
+            },
+        ],
+        id="function_call_output_image",
+    ),
+    pytest.param(
+        [
+            {"role": "user", "content": "Take a screenshot."},
+            {
+                "type": "computer_call",
+                "call_id": "call_screen",
+                "action": {"type": "screenshot"},
+                "pending_safety_checks": [],
+                "status": "completed",
+            },
+            {
+                "type": "computer_call_output",
+                "call_id": "call_screen",
+                "output": {"type": "computer_screenshot", "image_url": _PNG_DATA_URL},
+            },
+        ],
+        id="computer_call_output_screenshot",
+    ),
+)
+
+
+@pytest.mark.parametrize("turn_input", _STORED_FILE_INPUTS)
+async def test_previous_response_refuses_to_replay_a_file_spend_logs_stored_cut(
+    turn_input: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB") as refusal:
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input="Which day was that again?",
+                previous_response_id=response_id,
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
+    assert (refusal.value.status_code, refusal.value.param) == (400, "previous_response_id")
+    assert response_id in refusal.value.message
+
+
+async def test_previous_response_replays_a_file_spend_logs_stored_whole(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("MAX_STRING_LENGTH_PROMPT_IN_DB", str(len(_NOTES_DATA_URL)))
+    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
+    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input="Which day was that again?",
+            previous_response_id=response_id,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert _NOTES_DATA_URL.split(",", 1)[1] in sent_body
+
+
+async def test_previous_response_on_a_file_spend_logs_stored_cut_answers_from_the_history_resent_in_input(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
+    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=[
+                *turn_input,
+                {"role": "assistant", "content": "Friday."},
+                {"role": "user", "content": "Which day was that again?"},
+            ],
+            previous_response_id=response_id,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert _NOTES_DATA_URL.split(",", 1)[1] in sent_body
+    assert LITELLM_TRUNCATED_PAYLOAD_FIELD not in sent_body
+
+
+@pytest.mark.parametrize(
+    ("turn_input", "replayed_text"),
+    [
+        pytest.param([{"role": "user", "content": _NOTES_TEXT}], "Project Heron ships on Friday", id="long_prompt"),
+        pytest.param(
+            [{"role": "user", "content": [{"type": "input_text", "text": _NOTES_DATA_URL}]}],
+            _NOTES_DATA_URL[:200],
+            id="data_url_written_as_text",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Open my notes."},
+                _NOTES_LOOKUP,
+                {"type": "function_call_output", "call_id": "call_notes", "output": _NOTES_DATA_URL},
+            ],
+            _NOTES_DATA_URL[:200],
+            id="tool_text_holding_a_data_url",
+        ),
+        pytest.param(
+            [{"role": "user", "content": [{"type": "input_text", "text": _NOTES_QUESTION, "file_data": _NOTES_DATA_URL}]}],
+            _NOTES_QUESTION,
+            id="text_part_with_a_stray_file_data_key",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": [{"type": "input_file", "file_data": _NOTES_DATA_URL}]},
+                _COMPACTION_ITEM_SENT,
+                {"role": "user", "content": "Plan a Tokyo trip."},
+            ],
+            "Plan a Tokyo trip.",
+            id="file_before_a_compaction_item",
+        ),
+        pytest.param(
+            _notes_turn(
+                {
+                    "type": "input_file",
+                    "file_data": "data:text/plain;name=litellm_truncated.txt;base64,"
+                    + base64.b64encode(b"Project Heron ships on Friday.").decode(),
+                }
+            ),
+            base64.b64encode(b"Project Heron ships on Friday.").decode(),
+            id="whole_file_named_after_the_marker",
+        ),
+    ],
+)
+async def test_previous_response_still_replays_text_spend_logs_stored_cut(
+    turn_input: list[dict[str, object]], replayed_text: str, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input="Which day was that again?",
+            previous_response_id=response_id,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert replayed_text in sent_body
+
+
+async def test_previous_response_still_replays_a_long_image_link_spend_logs_stored_cut(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    image_link: Final = "https://images.example.com/chart.png?" + "&".join(f"part{number}=x" for number in range(500))
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="mistral", model_id=None, response_id="chatcmpl-chart-turn"
+    )
+    stored: Final = _StoredSpendLogs(
+        (_turn_stored_through_spend_logs(response_id, _notes_turn({"type": "input_image", "image_url": image_link})),)
+    )
+    mistral_answer: Final = {
+        "id": "chatcmpl-follow-up",
+        "object": "chat.completion",
+        "created": 1798000000,
+        "model": "mistral-large-latest",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+    }
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post("https://api.mistral.ai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=mistral_answer)
+        )
+        await litellm.aresponses(
+            model="mistral/mistral-large-latest",
+            input="Which day was that again?",
+            previous_response_id=response_id,
+            api_key="test-mistral-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "https://images.example.com/chart.png?part0=x" in sent_body
+
+
+async def test_previous_response_still_replays_a_cut_file_to_a_model_that_never_reads_files(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="deepseek", model_id=None, response_id="chatcmpl-notes-turn"
+    )
+    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+    deepseek_answer: Final = {
+        "id": "chatcmpl-follow-up",
+        "object": "chat.completion",
+        "created": 1798000000,
+        "model": "deepseek-v4-pro",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+    }
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=r"https://api\.deepseek\.com/.*chat/completions").mock(
+            return_value=httpx.Response(200, json=deepseek_answer)
+        )
+        await litellm.aresponses(
+            model="deepseek/deepseek-v4-pro",
+            input="Which day was that again?",
+            previous_response_id=response_id,
+            api_key="test-deepseek-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert _NOTES_QUESTION in sent_body
 
 
 _TOKYO_REPLY: Final = [{"role": "assistant", "content": "Day 1: Asakusa."}]

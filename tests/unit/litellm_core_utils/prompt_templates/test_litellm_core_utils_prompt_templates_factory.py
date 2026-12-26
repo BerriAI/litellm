@@ -2530,6 +2530,79 @@ async def test_bedrock_process_image_async_factory():
     assert content_block["document"]["source"] == {"bytes": image_url.partition("base64,")[2]}
 
 
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        "data:text/plain;base64,TGluZSAx... (litellm_truncated skipped 9 chars. Full, untruncated data) ...IGVuZA==",
+        "data:image/png;base64",
+    ],
+    ids=["comma_inside_the_data", "no_comma"],
+)
+def test_bedrock_converse_answers_400_for_a_base64_data_url_it_cannot_split(image_url: str):
+    with respx.mock(assert_all_called=False) as router:
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        with pytest.raises(litellm.BadRequestError, match="cannot read this base64 data URL") as refusal:
+            litellm.completion(
+                model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "What does this say?"},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    }
+                ],
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="test-secret-access-key",
+                aws_region_name="us-east-1",
+                num_retries=0,
+            )
+
+    assert refusal.value.status_code == 400
+    assert not bedrock.called
+
+
+def test_bedrock_converse_fetches_an_image_link_whose_path_says_base64(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    png: Final = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    converse_answer: Final = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "A logo."}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7},
+    }
+    with respx.mock(assert_all_called=False) as router:
+        image: Final = router.get("https://cdn.example.com/base64/logo.png").mock(
+            return_value=httpx.Response(200, content=png, headers={"content-type": "image/png"})
+        )
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json=converse_answer)
+        )
+        litellm.completion(
+            model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What does this show?"},
+                        {"type": "image_url", "image_url": {"url": "https://cdn.example.com/base64/logo.png"}},
+                    ],
+                }
+            ],
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret-access-key",
+            aws_region_name="us-east-1",
+            num_retries=0,
+        )
+
+    assert image.called
+    assert base64.b64encode(png).decode() in bedrock.calls.last.request.content.decode()
+
+
 def test_unpack_defs_resolves_nested_ref_inside_anyof_items():
     """Ensure unpack_defs correctly resolves $ref inside items within anyOf (Issue #11372)."""
     from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs

@@ -5116,7 +5116,14 @@ class BedrockImageProcessor:
     @staticmethod
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
         """Parse base64 encoded image data."""
-        image_metadata, img_without_base_64 = image_url.split(",")
+        image_metadata, separator, img_without_base_64 = image_url.partition(",")
+        if not separator or "," in img_without_base_64:
+            raise litellm.BadRequestError(
+                message="Bedrock Converse cannot read this base64 data URL. "
+                "Send it as `data:<media type>;base64,<data>`, with exactly one comma, right before the data.",
+                model="",
+                llm_provider="bedrock",
+            )
 
         # Extract MIME type using regular expression
         mime_type_match: Final = re.match(r"data:(.*?);base64", image_metadata)
@@ -5310,9 +5317,10 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        is_link: Final = "http://" in image_url or "https://" in image_url
+        if "base64" in image_url and not is_link:
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
-        elif "http://" in image_url or "https://" in image_url:
+        elif is_link:
             img_bytes, mime_type = BedrockImageProcessor.get_image_details(image_url)
             image_format = mime_type.split("/")[1]
         else:
@@ -5333,9 +5341,10 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        is_link: Final = "http://" in image_url or "https://" in image_url
+        if "base64" in image_url and not is_link:
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
-        elif "http://" in image_url or "https://" in image_url:
+        elif is_link:
             img_bytes, mime_type = await BedrockImageProcessor.get_image_details_async(image_url)
             image_format = mime_type.split("/")[1]
         else:
