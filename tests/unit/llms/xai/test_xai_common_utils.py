@@ -148,7 +148,9 @@ def test_get_valid_models_lists_xai_models_and_falls_back_to_empty_on_a_malforme
         ("grok-5", False),
         ("grok-latest", False),
         ("grok-build-latest", False),
+        ("grok-" + "9" * 5000, False),
     ],
+    ids=lambda value: value[:24] if isinstance(value, str) else None,
 )
 def test_grok_4_5_and_later_and_unversioned_names_refuse_reasoning_effort_none(model: str, takes_none: bool) -> None:
     assert xai_takes_reasoning_effort_none(model) is takes_none

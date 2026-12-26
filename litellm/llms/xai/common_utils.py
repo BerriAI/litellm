@@ -17,7 +17,7 @@ USD_TICKS_PER_DOLLAR: Final = 10_000_000_000
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_VALUES: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
 _MODEL_ID: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
-_GROK_VERSION: Final = re.compile(r"grok-(\d+)(?:\.(\d+))?")
+_GROK_VERSION: Final = re.compile(r"grok-(\d{1,4})(?:\.(\d{1,4}))?")
 # api.x.ai answered 400 to reasoning_effort none on grok-4.5, 4.6, 4.7 and grok-build-latest, and 200 on grok-4.3 and
 # on grok-4-latest, which it serves with grok-4.3, checked 2026-12-26
 _FIRST_GROK_REFUSING_REASONING_EFFORT_NONE: Final = (4, 5)
