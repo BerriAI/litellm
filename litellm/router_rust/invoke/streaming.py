@@ -281,7 +281,7 @@ class StreamAttempt:
             "fallback",
             self.op,
             request or self.request,
-            self.origin(),
+            {**self.origin(), "resumes_output": request is not None},
             trigger,
             caller_key_origin=self.caller_key_origin,
         )
