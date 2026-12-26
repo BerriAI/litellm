@@ -279,6 +279,24 @@ const toolsetFormDefaults = (toolset?: MCPToolset): ToolsetFormValues => ({
   description: toolset?.description || "",
 });
 
+const savedToolsOf = (toolset?: MCPToolset): readonly MCPToolsetTool[] => toolset?.tools ?? NO_TOOLS;
+
+function PickerNote({ loading, noServers }: { loading: boolean; noServers: boolean }) {
+  const { t } = useTranslation();
+  if (loading) {
+    return (
+      <div className="flex justify-center py-3">
+        <UiLoadingSpinner className="size-4" />
+      </div>
+    );
+  }
+  return (
+    <p className="text-muted-foreground text-sm">
+      {noServers ? t("mcpServers.toolsetsTab.modal.noServers") : t("mcpServers.toolsetsTab.modal.noSearchMatches")}
+    </p>
+  );
+}
+
 function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRoleServers }: CreateToolsetModalProps) {
   const { t } = useTranslation();
   const toolsetSchema = React.useMemo(() => buildToolsetSchema(t), [t]);
@@ -295,7 +313,7 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRo
     open,
     listedServerIds,
   );
-  const savedTools = initialToolset?.tools ?? NO_TOOLS;
+  const savedTools = savedToolsOf(initialToolset);
   const mcpServers = React.useMemo(
     () => pickableServers(listedServers, addableServerIds, savedTools),
     [listedServers, addableServerIds, savedTools],
@@ -449,19 +467,9 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRo
               </div>
             )}
             <div className="space-y-2 overflow-y-auto" style={{ maxHeight: 300 }}>
-              {addableServersLoading && (
-                <div className="flex justify-center py-3">
-                  <UiLoadingSpinner className="size-4" />
-                </div>
-              )}
-              {!addableServersLoading && serverViews.length === 0 && (
-                <p className="text-muted-foreground text-sm">
-                  {mcpServers.length === 0
-                    ? t("mcpServers.toolsetsTab.modal.noServers")
-                    : t("mcpServers.toolsetsTab.modal.noSearchMatches")}
-                </p>
-              )}
-              {!addableServersLoading &&
+              {addableServersLoading || serverViews.length === 0 ? (
+                <PickerNote loading={addableServersLoading} noServers={mcpServers.length === 0} />
+              ) : (
                 serverViews.map(({ server, serverName, state, visibleTools }) => (
                   <ServerToolGroup
                     key={server.server_id}
@@ -476,7 +484,8 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRo
                     onToggleTool={handleToggleTool}
                     onSetToolsSelected={handleSetToolsSelected}
                   />
-                ))}
+                ))
+              )}
             </div>
           </div>
 

@@ -617,13 +617,9 @@ describe("MCPToolsetsTab with roles", () => {
     expect(screen.queryByText("delete_artifact")).not.toBeInTheDocument();
     expect(screen.queryByText("flaky")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    const unchanged = { toolset_id: "ts-1", toolset_name: "triage", description: "", tools: saved };
     await waitFor(() => {
-      expect(networking.updateMCPToolset).toHaveBeenCalledWith("sk-test", {
-        toolset_id: "ts-1",
-        toolset_name: "triage",
-        description: "",
-        tools: saved,
-      });
+      expect(networking.updateMCPToolset).toHaveBeenCalledWith("sk-test", unchanged);
     });
   });
 
