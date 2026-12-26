@@ -3643,6 +3643,36 @@ def test_a_caller_header_counts_in_any_spelling_because_a_second_spelling_still_
     assert is_caller_credential_failure(deployment, {}, details, 401, rejection) is True
 
 
+@pytest.mark.parametrize(
+    ("model", "header", "call_type", "field"),
+    [
+        pytest.param("openai/gpt-6.2-sol", "Authorization", "acompletion", "extra_headers", id="openai_chat"),
+        pytest.param("openai/gpt-6.2-sol", "Authorization", "aembedding", "headers", id="openai_embeddings"),
+        pytest.param("anthropic/claude-opus-5-5", "x-api-key", "aanthropic_messages", "extra_headers", id="anthropic"),
+    ],
+)
+@pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "whitespace"])
+def test_a_blank_caller_key_header_counts_because_it_replaces_the_deployment_key(
+    model: str, header: str, call_type: str, field: str, blank: str
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": model, "api_key": "configured-key"}
+    )
+    details: Final = {"litellm_params": {field: {header: blank}}, "call_type": call_type}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is True
+
+
+def test_a_blank_deployment_header_is_not_a_configured_credential() -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key", "extra_headers": {"Authorization": ""}},
+    )
+    details: Final = {"litellm_params": {"headers": {"Authorization": ""}}, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is False
+
+
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
     message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
 )
@@ -3845,6 +3875,11 @@ _CLAUDE_OAUTH_TOKEN: Final = "-".join(("sk", "ant", "oat01", "configured"))
             {"model": "anthropic/claude-opus-5-5", "api_key": _CLAUDE_OAUTH_TOKEN}, False, id="claude_oauth_token_key"
         ),
         pytest.param(
+            {"model": "anthropic/claude-opus-5-5", "api_key": "os.environ/QA_CLAUDE_OAUTH_TOKEN"},
+            False,
+            id="claude_oauth_token_from_the_environment",
+        ),
+        pytest.param(
             {"model": "anthropic/claude-opus-5-5", "anthropic_auth_type": "claude_subscription"},
             False,
             id="claude_subscription_deployment",
@@ -3852,8 +3887,9 @@ _CLAUDE_OAUTH_TOKEN: Final = "-".join(("sk", "ant", "oat01", "configured"))
     ],
 )
 def test_a_caller_x_api_key_does_not_count_when_the_deployment_sends_its_claude_token(
-    litellm_params: Mapping[str, object], caller_failure: bool
+    litellm_params: Mapping[str, object], caller_failure: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("QA_CLAUDE_OAUTH_TOKEN", _CLAUDE_OAUTH_TOKEN)
     deployment: Final = Deployment(model_name="shared-model", litellm_params={**litellm_params})
     sent: Final = {"extra_headers": {"x-api-key": "caller-key"}}
     details: Final = {"litellm_params": sent, "call_type": "aanthropic_messages"}

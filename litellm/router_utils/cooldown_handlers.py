@@ -1118,7 +1118,7 @@ def _caller_credential_headers(
         else _NO_HEADERS
     )
     scoped: Final = tuple(
-        _credential_headers(entry.get("extra_headers"))
+        _sent_credential_headers(entry.get("extra_headers"))
         for entry in _provider_specific_entries(
             call_params.get("provider_specific_header") if call_type in _PROVIDER_SPECIFIC_HEADER_CALL_TYPES else None
         )
@@ -1126,11 +1126,11 @@ def _caller_credential_headers(
     )
     headers_field: Final = tuple(
         header
-        for header in _credential_headers(call_params.get("headers")).items()
+        for header in _sent_credential_headers(call_params.get("headers")).items()
         if header[0] not in deployment_header_names
     )
     sent: Final = itertools.chain(
-        _credential_headers(call_params.get("extra_headers")).items(),
+        _sent_credential_headers(call_params.get("extra_headers")).items(),
         headers_field,
         itertools.chain.from_iterable(headers.items() for headers in scoped),
     )
@@ -1182,6 +1182,11 @@ def _credential_header_mappings(sources: Sequence[Mapping[str, object]]) -> tupl
 
 
 def _credential_headers(headers: object) -> Mapping[str, str]:
+    return MappingProxyType({name: value for name, value in _sent_credential_headers(headers).items() if value.strip()})
+
+
+def _sent_credential_headers(headers: object) -> Mapping[str, str]:
+    """A caller's blank value still replaces the deployment's on the wire, so it counts here."""
     mapping: Final = as_str_mapping(headers)
     if mapping is None:
         return MappingProxyType({})
@@ -1189,10 +1194,7 @@ def _credential_headers(headers: object) -> Mapping[str, str]:
         {
             name.lower(): value
             for name, value in _HEADERS_ADAPTER.validate_python(mapping).items()
-            if isinstance(name, str)
-            and name.lower() in _PROVIDER_CREDENTIAL_HEADERS
-            and isinstance(value, str)
-            and value.strip()
+            if isinstance(name, str) and name.lower() in _PROVIDER_CREDENTIAL_HEADERS and isinstance(value, str)
         }
     )
 
@@ -1219,19 +1221,15 @@ def _sends_its_own_credential(deployment: Deployment, provider: str, call_type: 
     client-credentials or workload identity deployment, an Anthropic deployment on a Claude OAuth token or
     subscription, OpenAI's experimental HTTP handler, which only chat completions use, or the SDK's
     ``litellm.proxy_auth`` token on the routes that send it."""
-    from litellm.secret_managers.main import get_secret_bool, get_secret_str
+    from litellm.secret_managers.main import get_secret_bool
 
     params: Final = deployment.litellm_params
     configured: Final = params.model_dump(exclude_none=True)
-    api_key: Final = configured.get("api_key")
-    own_key: Final = (
-        get_secret_str(api_key) if isinstance(api_key, str) and api_key.startswith(_ENV_REFERENCE_PREFIX) else api_key
-    )
     return (
         params.oauth_client_credentials is True
         or not WIF_SECRET_BEARING_KEYS.isdisjoint(configured)
         or configured.get("anthropic_auth_type") == "claude_subscription"
-        or (provider == "anthropic" and isinstance(own_key, str) and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX))
+        or (provider == "anthropic" and _is_claude_oauth_token(configured.get("api_key")))
         or (litellm.proxy_auth is not None and call_type in _PROXY_AUTH_CALL_TYPES)
         or (
             provider in _OPENAI_PROVIDERS
@@ -1241,9 +1239,20 @@ def _sends_its_own_credential(deployment: Deployment, provider: str, call_type: 
     )
 
 
+def _is_claude_oauth_token(api_key: object) -> bool:
+    from litellm.secret_managers.main import get_secret_str
+
+    own_key: Final = (
+        get_secret_str(api_key) if isinstance(api_key, str) and api_key.startswith(_ENV_REFERENCE_PREFIX) else api_key
+    )
+    return isinstance(own_key, str) and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+
+
 def _deployment_extra_header_names(deployment: Deployment) -> frozenset[str]:
     """The headers the deployment's own ``extra_headers`` set, which litellm applies over a caller's ``headers``."""
-    return frozenset(_credential_headers(deployment.litellm_params.model_dump(exclude_none=True).get("extra_headers")))
+    return frozenset(
+        _sent_credential_headers(deployment.litellm_params.model_dump(exclude_none=True).get("extra_headers"))
+    )
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:
