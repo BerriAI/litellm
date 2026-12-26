@@ -461,7 +461,10 @@ def _one_candidate_route(respx_mock: MockRouter) -> Route:
     ).mock(
         return_value=httpx.Response(
             200,
-            json={"candidates": [{"content": {"role": "model", "parts": [{"text": "Hi"}]}, "finishReason": "STOP"}]},
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4},
+            },
         )
     )
 
