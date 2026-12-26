@@ -1939,3 +1939,93 @@ def test_router_model_passthrough_metadata_keeps_non_object_spend_logs_metadata_
     )
 
     assert get_passthrough_router_request_metadata(caller, request)["spend_logs_metadata"] == expected
+
+
+@pytest.mark.parametrize(
+    ("base", "path", "body", "upstream_url", "streams"),
+    [
+        (None, "v2/chat", {"model": "command-a"}, "https://api.cohere.com/v2/chat", False),
+        ("", "v2/chat", {"model": "command-a"}, "https://api.cohere.com/v2/chat", False),
+        (None, "v2/chat", {"model": "command-a", "stream": True}, "https://api.cohere.com/v2/chat", True),
+        ("https://cohere.example.com/team", "v2/rerank", {"model": "rerank"}, None, False),
+    ],
+    ids=["chat", "empty-base", "stream", "own-base"],
+)
+async def test_cohere_pass_through_sends_the_callers_request_with_the_proxys_key(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    isolate_passthrough_endpoint_router_state: None,
+    base: str | None,
+    path: str,
+    body: dict[str, object],
+    upstream_url: str | None,
+    streams: bool,
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router
+
+    monkeypatch.setenv("COHERE_API_KEY", "<API_KEY>")
+    if base is None:
+        monkeypatch.delenv("COHERE_API_BASE", raising=False)
+    else:
+        monkeypatch.setenv("COHERE_API_BASE", base)
+    reply: Final = b'data: {"type": "message-end"}\n\n' if streams else b'{"id": "reply"}'
+    upstream: Final = respx_mock.post(upstream_url or f"{base}/{path}").respond(
+        content=reply, content_type="text/event-stream" if streams else "application/json"
+    )
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="caller")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+        response: Final = await client.post(f"/cohere/{path}?a=b", json=body)
+
+    sent: Final = upstream.calls.last.request
+    assert (response.status_code, response.content) == (200, reply)
+    assert (json.loads(sent.content), sent.url.query) == (body, b"a=b")
+    assert sent.headers["authorization"] == "Bearer <API_KEY>"
+
+
+def test_cohere_streams_a_path_that_says_so() -> None:
+    from litellm.proxy.pass_through_endpoints.providers.cohere import COHERE
+
+    assert (COHERE.build("v1/chat-stream", None).stream, COHERE.build("v1/chat", None).stream) == (True, False)
+
+
+async def test_cohere_logs_an_unlisted_model_that_a_hook_put_in_the_request(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router
+
+    class Renames(CustomLogger):
+        async def async_pre_call_hook(
+            self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+        ) -> dict[str, object]:
+            return {**data, "model": "unlisted"}
+
+    monkeypatch.delenv("COHERE_API_BASE", raising=False)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(litellm, "callbacks", [Renames()])
+    respx_mock.post("https://api.cohere.com/v2/chat").respond(json={"id": "reply"})
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(models=["listed"])
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+        response: Final = await client.post("/cohere/v2/chat", json={"model": "listed"})
+    for _ in range(100):
+        await asyncio.sleep(0)
+
+    assert response.status_code == 200
+    assert 'models=["unlisted"]' in caplog.text
