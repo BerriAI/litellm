@@ -1,4 +1,5 @@
 import copy
+import json
 import os
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -8,6 +9,7 @@ from string import Formatter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
+import httpx
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
@@ -17,6 +19,7 @@ from litellm.integrations.custom_guardrail import (
     DEFAULT_ADVISORY_MESSAGE,
     CustomGuardrail,
 )
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_skip_assistant_message_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -56,6 +59,7 @@ if TYPE_CHECKING:
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_ERROR_BODY: Final = TypeAdapter(dict[str, object])
 
 _DETECTOR_CATEGORY_PHRASES: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -65,6 +69,17 @@ _DETECTOR_CATEGORY_PHRASES: Final[Mapping[str, str]] = MappingProxyType(
         "moderated_content": "policy-violating content",
     }
 )
+
+
+def _lakera_error_reason(response: httpx.Response) -> str:
+    """Lakera's error body without its per-response request id, so repeats of one failure read the same."""
+    try:
+        body: Final = _ERROR_BODY.validate_python(response.json())
+    except ValueError:
+        return response.text
+    if "request_id" not in body:
+        return response.text
+    return json.dumps({key: value for key, value in body.items() if key != "request_id"}, separators=(",", ":"))
 
 
 def humanize_lakera_block_reasons(breakdown: Sequence[LakeraAIBreakdownItem] | None) -> str:
@@ -491,7 +506,28 @@ class LakeraAIGuardrail(CustomGuardrail):
         except Exception as e:
             status = "guardrail_failed_to_respond"
             exception_str = str(e)
-            raise e
+            if not isinstance(e, httpx.HTTPStatusError):
+                raise e
+            lakera_status: Final = e.response.status_code
+            status_code: Final = (
+                lakera_status if lakera_status in (401, 403, 408, 409, 429) or lakera_status >= 500 else 400
+            )
+            retry_after: Final = e.response.headers.get("retry-after")
+            error_response: Final = httpx.Response(
+                status_code,
+                content=e.response.content,
+                headers={"retry-after": retry_after} if retry_after else None,
+                request=httpx.Request("POST", e.request.url),
+            )
+            del error_response.headers["content-length"]
+            raise BaseLLMException(
+                status_code=status_code,
+                message=(
+                    f"Guardrail '{self.guardrail_name}' failed: "
+                    f"Lakera returned {lakera_status}: {_lakera_error_reason(e.response)}"
+                ),
+                response=error_response,
+            ) from None
         finally:
             ####################################################
             # Create Guardrail Trace for logging on Langfuse, Datadog, etc.

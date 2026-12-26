@@ -20,7 +20,10 @@ export const toCredentialOption = (credential: CredentialItem): SearchSelectOpti
   sublabel: credential.display_name ? credential.credential_name : undefined,
 });
 
+export const isPersonalClaudeCredential = (credential: CredentialItem): boolean =>
+  credential.credential_values?.anthropic_auth_type === "claude_code_per_user";
+
 export const credentialOptions = (credentials: CredentialItem[]): SearchSelectOption[] => [
   { ...NO_CREDENTIAL_OPTION, label: i18n.t(NO_CREDENTIAL_LABEL) },
-  ...credentials.map(toCredentialOption),
+  ...credentials.filter((credential) => !isPersonalClaudeCredential(credential)).map(toCredentialOption),
 ];
