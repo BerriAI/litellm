@@ -32,6 +32,7 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.integrations.custom_logger import CustomLogger, Span
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request
 from litellm.redis.stores.router_session_pins import (
     DeploymentPin,
@@ -123,9 +124,11 @@ class DeploymentAffinityCheck(CustomLogger):
             [str, Mapping[str, object], Sequence[AllMessageValues] | None, Mapping[str, object]], Awaitable[bool]
         ]
         | None = None,
+        registered_deployment_ids: Callable[[str, str | None], Sequence[str]] | None = None,
     ):
         super().__init__()
         self.session_pin_admits = session_pin_admits
+        self.registered_deployment_ids = registered_deployment_ids
         self.pins: Final = pins
         self.ttl_seconds = ttl_seconds
         self.enable_user_key_affinity = enable_user_key_affinity
@@ -222,11 +225,15 @@ class DeploymentAffinityCheck(CustomLogger):
         Prefer `base_model` when available (important for Azure), otherwise fall back to
         parsing `litellm_params.model`.
         """
+        model_info: Final = deployment.get("model_info")
+        team_model: Final = DeploymentAffinityCheck._team_model(model_info)
+        if team_model is not None:
+            return DeploymentAffinityCheck._team_pin_group(*team_model)
+
         model_name: Final = deployment.get("model_name")
         if isinstance(model_name, str) and model_name:
             return model_name
 
-        model_info: Final = deployment.get("model_info")
         if isinstance(model_info, dict):
             base_model = model_info.get("base_model")
             if isinstance(base_model, str) and base_model:
@@ -244,29 +251,83 @@ class DeploymentAffinityCheck(CustomLogger):
         return None
 
     @staticmethod
-    def _get_stable_model_map_key_from_deployments(
+    def _team_model(model_info: object) -> tuple[str, str] | None:
+        """``(team_id, public name)`` of a team-scoped deployment, whose own ``model_name`` is unique to it."""
+        info: Final = as_str_mapping(model_info) or {}
+        team_id: Final = info.get("team_id")
+        public_name: Final = info.get("team_public_model_name")
+        if not isinstance(team_id, str) or not isinstance(public_name, str):
+            return None
+        return (team_id, public_name) if team_id and public_name else None
+
+    @staticmethod
+    def _team_pin_group(team_id: str, public_name: str) -> str:
+        return f"team:{len(team_id)}:{team_id}:{public_name}"
+
+    @classmethod
+    def _pin_group(cls, request_kwargs: Mapping[str, object], model_group: str) -> str:
+        """The name ``model_group``'s pins are stored under, which is per team for a team-scoped deployment."""
+        team_model: Final = cls._team_model(cls._served_model_info(request_kwargs))
+        return model_group if team_model is None else cls._team_pin_group(*team_model)
+
+    @classmethod
+    def _served_model_info(cls, request_kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+        return next(
+            (
+                model_info
+                for candidate in (
+                    request_kwargs.get("model_info"),
+                    *(metadata.get("model_info") for metadata in cls._iter_metadata_dicts(request_kwargs)),
+                )
+                if (model_info := as_str_mapping(candidate)) is not None
+            ),
+            None,
+        )
+
+    @classmethod
+    def _served_group(cls, request_kwargs: Mapping[str, object]) -> tuple[str | None, str | None]:
+        """``(model group, team id)`` of the request's deployment: a team-scoped deployment belongs to
+        its team's public name, any other to its ``deployment_model_name``."""
+        team_model: Final = cls._team_model(cls._served_model_info(request_kwargs))
+        if team_model is not None:
+            return team_model[1], team_model[0]
+        return cls.get_served_deployment_name(request_kwargs), None
+
+    @classmethod
+    def get_served_deployment_name(cls, request_kwargs: Mapping[str, object]) -> str | None:
+        """The ``model_name`` of the deployment that served the request."""
+        return next(
+            (
+                value
+                for metadata in cls._iter_metadata_dicts(request_kwargs)
+                if isinstance(value := metadata.get("deployment_model_name"), str) and value
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _get_stable_model_map_keys_from_deployments(
         healthy_deployments: Sequence[Mapping[str, object]],
-    ) -> str | None:
+    ) -> tuple[str, ...]:
         """
         Only use model-map key scoping when it is stable across the deployment set.
 
         This prevents accidentally keying on per-deployment identifiers like Azure deployment
-        names (when `base_model` is not configured).
+        names (when `base_model` is not configured). A set mixing shared and team-scoped
+        deployments has one key for each kind, since a pin is stored under its own deployment's key.
         """
-        if not healthy_deployments:
-            return None
-
-        keys: Final[list[str]] = []
-        for deployment in healthy_deployments:
-            key = DeploymentAffinityCheck._get_model_map_key_from_deployment(deployment)
-            if key is None:
-                return None
-            keys.append(key)
-
-        unique_keys: Final = set(keys)
-        if len(unique_keys) != 1:
-            return None
-        return keys[0]
+        keys: Final = tuple(
+            (
+                DeploymentAffinityCheck._team_model(deployment.get("model_info")) is not None,
+                DeploymentAffinityCheck._get_model_map_key_from_deployment(deployment),
+            )
+            for deployment in healthy_deployments
+        )
+        shared_keys: Final = frozenset(key for is_team, key in keys if not is_team)
+        team_keys: Final = frozenset(key for is_team, key in keys if is_team)
+        if None in shared_keys | team_keys or len(shared_keys) > 1 or len(team_keys) > 1:
+            return ()
+        return tuple(key for key in (*shared_keys, *team_keys) if key is not None)
 
     @staticmethod
     def _shorten_for_logs(value: str, keep: int = 8) -> str:
@@ -317,8 +378,8 @@ class DeploymentAffinityCheck(CustomLogger):
         """
         Extract a stable affinity key from request kwargs.
 
-        Source (proxy): `metadata.user_api_key_hash` for virtual-key callers. JWT-authenticated
-        callers carry no key hash, so their `metadata.user_api_key_user_id` stands in for it,
+        Source (proxy): `metadata.user_api_key_hash`, a virtual key's hash or a session key. For a
+        caller that carries neither, `metadata.user_api_key_user_id` stands in for it,
         namespaced under `USER_ID_AFFINITY_PREFIX` so a user id can never alias a key hash.
 
         Note: the OpenAI `user` parameter is an end-user identifier and is intentionally
@@ -385,6 +446,31 @@ class DeploymentAffinityCheck(CustomLogger):
         winner: Final = await claim_affinity_pin(self.pins, cache_key, pin_value, ttl_seconds)
         return self._pinned_model_id(winner)
 
+    async def _claim_caller_pin(
+        self,
+        model_group: str,
+        team_id: str | None,
+        cache_key: PinKey,
+        pin_value: DeploymentAffinityCacheValue,
+        ttl_seconds: int,
+    ) -> str | None:
+        """A pin whose deployment left the group is taken over; one that is only cooling down is kept."""
+        claimed: Final = await self._claim_pin(cache_key, pin_value, ttl_seconds)
+        if claimed == pin_value["model_id"] or self.registered_deployment_ids is None:
+            return claimed
+        registered: Final = self.registered_deployment_ids(model_group, team_id)
+        if claimed in registered or pin_value["model_id"] not in registered:
+            return claimed
+        winner: Final = await claim_affinity_pin(
+            self.pins,
+            cache_key,
+            pin_value,
+            ttl_seconds,
+            eligible_values=tuple(DeploymentAffinityCacheValue(model_id=model_id) for model_id in registered),
+            preserve_legacy_model_ids=True,
+        )
+        return self._pinned_model_id(winner)
+
     @staticmethod
     def _find_deployment_by_model_id(healthy_deployments: Sequence[_DeploymentT], model_id: str) -> _DeploymentT | None:
         for deployment in healthy_deployments:
@@ -441,10 +527,10 @@ class DeploymentAffinityCheck(CustomLogger):
         if self.is_priority_group is not None and self.is_priority_group(model):
             return typed_healthy_deployments
 
-        stable_model_map_key: Final = self._get_stable_model_map_key_from_deployments(
+        stable_model_map_keys: Final = self._get_stable_model_map_keys_from_deployments(
             healthy_deployments=typed_healthy_deployments
         )
-        if stable_model_map_key is None:
+        if not stable_model_map_keys:
             return typed_healthy_deployments
 
         session_affinity_active: Final = (
@@ -460,60 +546,99 @@ class DeploymentAffinityCheck(CustomLogger):
         )
 
         # 2) Session-id -> deployment affinity
-        session_deployment, declined_session_id = (
-            await self._session_pin(
-                model,
-                stable_model_map_key,
-                typed_healthy_deployments,
-                messages,
-                request_kwargs,
-                user_key,
-                failed_deployment_ids,
-                parent_otel_span,
-            )
-            if session_affinity_active
-            else (None, None)
+        session_deployment, declined_session_ids = await self._first_session_pin(
+            model,
+            stable_model_map_keys if session_affinity_active else (),
+            typed_healthy_deployments,
+            messages,
+            request_kwargs,
+            user_key,
+            failed_deployment_ids,
+            parent_otel_span,
         )
         if session_deployment is not None:
             return [session_deployment]
 
         # 3) User key -> deployment affinity
-        if not enable_user_key:
+        if not enable_user_key or user_key is None:
             return typed_healthy_deployments
 
-        if user_key is None:
-            return typed_healthy_deployments
-
-        cache_key: Final = self.get_affinity_cache_key(model_group=stable_model_map_key, user_key=user_key)
-        cache_result: Final = await self.pins.get(cache_key)
-
-        model_id: str | None = None
-        if isinstance(cache_result, dict):
-            model_id = cast(str | None, cache_result.get("model_id"))
-        elif isinstance(cache_result, str):
-            # Backwards / safety: allow raw string values.
-            model_id = cache_result
-
-        if not model_id or model_id in failed_deployment_ids or model_id == declined_session_id:
-            return typed_healthy_deployments
-
-        deployment = self._find_deployment_by_model_id(
-            healthy_deployments=typed_healthy_deployments,
-            model_id=model_id,
+        caller_deployment: Final = await self._caller_pin(
+            stable_model_map_keys,
+            typed_healthy_deployments,
+            user_key,
+            failed_deployment_ids | declined_session_ids,
         )
-        if deployment is None:
-            verbose_router_logger.debug(
-                "DeploymentAffinityCheck: pinned deployment=%s not found in healthy_deployments",
-                model_id,
+        return typed_healthy_deployments if caller_deployment is None else [caller_deployment]
+
+    async def _first_session_pin(
+        self,
+        model: str,
+        stable_model_map_keys: Sequence[str],
+        healthy_deployments: Sequence[_DeploymentT],
+        messages: Sequence[AllMessageValues] | None,
+        request_kwargs: Mapping[str, object],
+        user_key: str | None,
+        failed_deployment_ids: frozenset[str],
+        parent_otel_span: Span | None,
+    ) -> tuple[_DeploymentT | None, frozenset[str]]:
+        """The session's pinned deployment under the first key that holds one, with the ids of the pins
+        ``session_pin_admits`` declined on the way."""
+        if not stable_model_map_keys:
+            return None, frozenset()
+        deployment, declined_id = await self._session_pin(
+            model,
+            stable_model_map_keys[0],
+            healthy_deployments,
+            messages,
+            request_kwargs,
+            user_key,
+            failed_deployment_ids,
+            parent_otel_span,
+        )
+        if deployment is not None:
+            return deployment, frozenset()
+        later_deployment, later_declined_ids = await self._first_session_pin(
+            model,
+            stable_model_map_keys[1:],
+            healthy_deployments,
+            messages,
+            request_kwargs,
+            user_key,
+            failed_deployment_ids,
+            parent_otel_span,
+        )
+        declined_ids: Final[frozenset[str]] = frozenset(() if declined_id is None else (declined_id,))
+        return later_deployment, later_declined_ids | declined_ids
+
+    async def _caller_pin(
+        self,
+        stable_model_map_keys: Sequence[str],
+        healthy_deployments: Sequence[_DeploymentT],
+        user_key: str,
+        skipped_deployment_ids: frozenset[str],
+    ) -> _DeploymentT | None:
+        """The healthy deployment the caller is pinned to, under the first key that holds a usable pin."""
+        for stable_model_map_key in stable_model_map_keys:
+            model_id = self._pinned_model_id(
+                await self.pins.get(self.get_affinity_cache_key(model_group=stable_model_map_key, user_key=user_key))
             )
-            return typed_healthy_deployments
-
-        verbose_router_logger.debug(
-            "DeploymentAffinityCheck: caller affinity hit -> deployment=%s user_key=%s",
-            model_id,
-            self._shorten_for_logs(self._hash_user_key(user_key)),
-        )
-        return [deployment]
+            if not model_id or model_id in skipped_deployment_ids:
+                continue
+            deployment = self._find_deployment_by_model_id(healthy_deployments=healthy_deployments, model_id=model_id)
+            if deployment is None:
+                verbose_router_logger.debug(
+                    "DeploymentAffinityCheck: pinned deployment=%s not found in healthy_deployments",
+                    model_id,
+                )
+                continue
+            verbose_router_logger.debug(
+                "DeploymentAffinityCheck: caller affinity hit -> deployment=%s user_key=%s",
+                model_id,
+                self._shorten_for_logs(self._hash_user_key(user_key)),
+            )
+            return deployment
+        return None
 
     async def _session_pin(
         self,
@@ -603,15 +728,12 @@ class DeploymentAffinityCheck(CustomLogger):
                 self._set_local_pin(cache_key, shared, ttl_seconds)
         return shared
 
+    def get_served_team_id(self, request_kwargs: Mapping[str, object]) -> str | None:
+        """The team owning the deployment that served the request, which a caller outside that team can also reach."""
+        return self._served_group(request_kwargs)[1]
+
     def get_repin_model_group(self, request_kwargs: Mapping[str, object]) -> str | None:
-        model_group: Final = next(
-            (
-                value
-                for metadata in self._iter_metadata_dicts(request_kwargs)
-                if isinstance(value := metadata.get("deployment_model_name"), str) and value
-            ),
-            None,
-        )
+        model_group, _ = self._served_group(request_kwargs)
         if model_group is None or self._get_session_id_from_request_kwargs(request_kwargs) is None:
             return None
         if (
@@ -626,7 +748,11 @@ class DeploymentAffinityCheck(CustomLogger):
         request_kwargs: Mapping[str, object],
         model_group: str,
         eligible_deployment_ids: frozenset[str],
+        group_deployments: Sequence[Mapping[str, object]] = (),
     ) -> None:
+        """``group_deployments`` are the deployments sharing the served one's ``model_name``. When they mix
+        shared and team-scoped deployments the pin moves under both of their names, since a pin left under
+        the other name would send the session back once its old deployment recovers."""
         marker_ttl: Final = self._get_marker_session_affinity_ttl(request_kwargs)
         if not self._get_effective_flags(model_group)[2] and marker_ttl is None:
             return
@@ -637,17 +763,21 @@ class DeploymentAffinityCheck(CustomLogger):
         model_id: Final = model_info.get("id")
         if model_id is None or str(model_id) not in eligible_deployment_ids:
             return
-        cache_key: Final = self.get_session_affinity_cache_key(
-            model_group, session_id, self.get_user_key_from_request_kwargs(request_kwargs)
-        )
-        await claim_affinity_pin(
-            self.pins,
-            cache_key,
-            DeploymentAffinityCacheValue(model_id=str(model_id)),
-            marker_ttl if marker_ttl is not None else self.ttl_seconds,
-            eligible_values=tuple(DeploymentAffinityCacheValue(model_id=value) for value in eligible_deployment_ids),
-            preserve_legacy_model_ids=True,
-        )
+        group_keys: Final = self._get_stable_model_map_keys_from_deployments(group_deployments)
+        user_key: Final = self.get_user_key_from_request_kwargs(request_kwargs)
+        for pin_group in dict.fromkeys(
+            (self._pin_group(request_kwargs, model_group), *(group_keys if len(group_keys) > 1 else ()))
+        ):
+            await claim_affinity_pin(
+                self.pins,
+                self.get_session_affinity_cache_key(pin_group, session_id, user_key),
+                DeploymentAffinityCacheValue(model_id=str(model_id)),
+                marker_ttl if marker_ttl is not None else self.ttl_seconds,
+                eligible_values=tuple(
+                    DeploymentAffinityCacheValue(model_id=value) for value in eligible_deployment_ids
+                ),
+                preserve_legacy_model_ids=True,
+            )
 
     async def async_pre_call_deployment_hook(
         self, kwargs: dict[str, object], call_type: CallTypes | None
@@ -659,16 +789,7 @@ class DeploymentAffinityCheck(CustomLogger):
         - LiteLLM runs async success callbacks via a background logging worker for performance.
         - We want affinity to be immediately available for subsequent requests.
         """
-        metadata_dicts: Final = self._iter_metadata_dicts(kwargs)
-
-        # Extract deployment_model_name first — needed for both per-group flag resolution
-        # and cache key scoping.
-        deployment_model_name: str | None = None
-        for metadata in metadata_dicts:
-            maybe_deployment_model_name = metadata.get("deployment_model_name")
-            if isinstance(maybe_deployment_model_name, str) and maybe_deployment_model_name:
-                deployment_model_name = maybe_deployment_model_name
-                break
+        deployment_model_name, team_id = self._served_group(kwargs)
 
         if not deployment_model_name:
             verbose_router_logger.debug(
@@ -701,17 +822,7 @@ class DeploymentAffinityCheck(CustomLogger):
         if not ((enable_user_key and user_key is not None) or session_id is not None):
             return None
 
-        model_info = kwargs.get("model_info")
-        if not isinstance(model_info, dict):
-            model_info = None
-
-        if model_info is None:
-            for metadata in metadata_dicts:
-                maybe_model_info = metadata.get("model_info")
-                if isinstance(maybe_model_info, dict):
-                    model_info = maybe_model_info
-                    break
-
+        model_info: Final = self._served_model_info(kwargs)
         if model_info is None:
             # Router sets `model_info` after selecting a deployment. If it's missing, this is
             # likely a non-router call or a call path that doesn't support affinity.
@@ -723,11 +834,14 @@ class DeploymentAffinityCheck(CustomLogger):
             return None
 
         pin_value: Final = DeploymentAffinityCacheValue(model_id=str(model_id))
+        pin_group: Final = self._pin_group(kwargs, deployment_model_name)
 
         if enable_user_key and user_key is not None:
             try:
-                cache_key: Final = self.get_affinity_cache_key(model_group=deployment_model_name, user_key=user_key)
-                claimed_user_pin: Final = await self._claim_pin(
+                cache_key: Final = self.get_affinity_cache_key(model_group=pin_group, user_key=user_key)
+                claimed_user_pin: Final = await self._claim_caller_pin(
+                    model_group=deployment_model_name,
+                    team_id=team_id,
                     cache_key=cache_key,
                     pin_value=pin_value,
                     ttl_seconds=self.ttl_seconds,
@@ -760,7 +874,7 @@ class DeploymentAffinityCheck(CustomLogger):
             try:
                 session_affinity_ttl: Final = marker_session_ttl if marker_session_ttl is not None else self.ttl_seconds
                 session_cache_key: Final = self.get_session_affinity_cache_key(
-                    model_group=deployment_model_name, session_id=session_id, user_key=user_key
+                    model_group=pin_group, session_id=session_id, user_key=user_key
                 )
                 claimed_session_pin: Final = await self._claim_pin(
                     cache_key=session_cache_key,

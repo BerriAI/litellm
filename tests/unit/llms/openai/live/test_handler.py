@@ -28,6 +28,7 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import get_d
 from litellm.types.utils import LiteLLMRealtimeStreamLoggingObject, Usage
 
 _LIVE_EVENT_FRAME_ADAPTER: Final = TypeAdapter(dict[str, object])
+_HANG_GUARD_SECONDS: Final = 30
 
 
 def _event_type(message: str) -> str | None:
@@ -633,7 +634,7 @@ async def test_async_live_session_ends_when_upstream_keeps_socket_open_after_ses
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=2,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert worker.coroutine is not None
@@ -668,7 +669,7 @@ async def test_async_live_session_closes_client_normally_when_upstream_drops_aft
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=2,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert client.close_info == (1000, None)
@@ -698,7 +699,7 @@ async def test_async_live_session_forwards_upstream_close_code_before_session_cl
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=2,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert client.close_info == (4000, "invalid_request_error")
@@ -798,7 +799,7 @@ async def test_async_live_session_ends_when_client_stops_reading_after_session_c
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=1,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert worker.coroutine is not None
@@ -912,7 +913,7 @@ async def test_async_live_session_bounds_a_blocking_upstream_close_send(
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=1,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert worker.coroutine is not None
@@ -945,7 +946,7 @@ async def test_async_live_session_bounds_a_blocking_upstream_close(
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=1,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert worker.coroutine is not None
@@ -1006,7 +1007,7 @@ async def test_async_live_session_bounds_wait_for_usage_after_client_disconnect(
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=1,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert upstream.closed

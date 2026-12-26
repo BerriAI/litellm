@@ -106,6 +106,10 @@ async def test_counters_cross_the_bridge_as_domain_tuples_under_the_router_usage
             "dep:openai/gpt-5.4-nano:rpm:12-34",
         ),
         (UsageCounter.for_deployment(f"{7}", f"{None}", "tpd", "2026-11-10"), "7:None:tpd:2026-11-10"),
+        (
+            UsageCounter.for_deployment("azure:eu", "openai/m:free", "rpm", "12-34"),
+            "azure%3Aeu:openai/m:free:rpm:12-34",
+        ),
     ],
 )
 def test_counters_count_under_mains_keys(counter: UsageCounter, key: str) -> None:

@@ -14,21 +14,6 @@ class RealtimeMeteredUsage:
     text_messages: int
 
 
-class XAIWebSearchFilters(TypedDict, total=False):
-    """Filters for XAI web search tool"""
-
-    allowed_domains: list[str] | None  # Max 5 domains
-    excluded_domains: list[str] | None  # Max 5 domains
-
-
-class XAIWebSearchTool(TypedDict, total=False):
-    """XAI web search tool configuration"""
-
-    type: Literal["web_search"]
-    filters: XAIWebSearchFilters | None
-    enable_image_understanding: bool | None
-
-
 class XAIXSearchTool(TypedDict, total=False):
     """XAI X (Twitter) search tool configuration"""
 

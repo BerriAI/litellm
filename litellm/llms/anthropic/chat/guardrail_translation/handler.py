@@ -30,6 +30,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
+    as_object_list,
     as_str_mapping,
     is_undecodable_json_object,
     iter_items,
@@ -38,7 +39,10 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH, truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.llms.anthropic.common_utils import anthropic_server_tool_calls
+from litellm.llms.anthropic.common_utils import (
+    anthropic_server_tool_calls,
+    claude_code_billing_header_text,
+)
 from litellm.llms.anthropic.messages.adapters.transformation import (
     LiteLLMAnthropicMessagesAdapter,
     is_anthropic_web_search_tool,
@@ -586,12 +590,86 @@ def _tools_after_guardrail(
     ]
 
 
-def _write_back_system_block(system: object, block_idx: int, response: str) -> None:
-    if not isinstance(system, list):
+def _scanned_system_text_block_indexes(system: object) -> tuple[int, ...]:
+    blocks: Final = as_object_list(system)
+    if blocks is None:
+        return ()
+    first_scanned: Final = 0 if claude_code_billing_header_text(system, only_claude_code_fields=True) is None else 1
+    return tuple(
+        idx
+        for idx, block in enumerate(blocks)
+        if idx >= first_scanned and (mapping := as_str_mapping(block)) is not None and mapping.get("type") == "text"
+    )
+
+
+def _scanned_system_text_blocks(system: object) -> tuple[object, ...]:
+    """
+    The system text blocks a guardrail scans, as the request's own block objects.
+
+    Guardrails that overlap on one request each hold on to the blocks they
+    scanned, so a block another guardrail left out or rewrote in the meantime
+    never shifts a response onto its neighbour.
+    """
+    blocks: Final = as_object_list(system) or ()
+    return tuple(blocks[idx] for idx in _scanned_system_text_block_indexes(system))
+
+
+def _write_back_system_block(scanned_blocks: Sequence[object], block_idx: int, response: str) -> None:
+    if block_idx >= len(scanned_blocks):
         return
-    text_blocks: Final = tuple(block for block in system if isinstance(block, dict) and block.get("type") == "text")
-    if block_idx < len(text_blocks):
-        text_blocks[block_idx]["text"] = response
+    block: Final = scanned_blocks[block_idx]
+    if isinstance(block, dict):
+        block["text"] = response
+
+
+def _system_blocks_a_guardrail_emptied(
+    scanned: Sequence[ScannedText], responses: Sequence[str], scanned_blocks: Sequence[object]
+) -> frozenset[int]:
+    return frozenset(
+        id(scanned_blocks[item.target.block_idx])
+        for item, response in zip(scanned, responses)
+        if isinstance(item.target, SystemBlockTextTarget)
+        and item.target.block_idx < len(scanned_blocks)
+        and item.text.strip()
+        and not response.strip()
+    )
+
+
+def _system_blocks_without(system: object, dropped_block_ids: frozenset[int]) -> Sequence[object] | None:
+    blocks: Final = as_object_list(system)
+    if blocks is None:
+        return None
+    return [block for block in blocks if id(block) not in dropped_block_ids]
+
+
+def _claude_code_billing_header_only(system: object) -> str | Sequence[object] | None:
+    billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
+    blocks: Final = as_object_list(system)
+    if billing_header is None:
+        return None
+    return billing_header if blocks is None else blocks[:1]
+
+
+def _system_string_after_guardrail(
+    system: str, guardrail_response: str
+) -> str | list[dict[str, str]]:  # mutable-ok: API message payload
+    billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
+    if billing_header is None:
+        return guardrail_response
+    if not guardrail_response.strip():
+        return billing_header
+    return [{"type": "text", "text": billing_header}, {"type": "text", "text": guardrail_response}]
+
+
+def _string_system_keeping_billing_header(
+    system: object, converted_rows: Sequence[Mapping[str, object] | None]
+) -> str | list[dict[str, str]] | None:  # mutable-ok: API message payload
+    if not isinstance(system, str) or claude_code_billing_header_text(system) is None:
+        return None
+    contents: Final = tuple(row["content"] for row in converted_rows if row is not None)
+    if len(contents) != 1 or not isinstance(only_content := contents[0], str):
+        return None
+    return _system_string_after_guardrail(system, only_content)
 
 
 def _write_back_message_text(message: _WritableMessage, target: MessageTextTarget, response: str) -> None:
@@ -1110,7 +1188,9 @@ class AnthropicMessagesHandler(BaseTranslation):
             chat_completion_compatible_request,
             _tool_name_mapping,
         ) = LiteLLMAnthropicMessagesAdapter(
-            keep_cache_control=keep_cache_control, keep_tool_errors=keep_tool_errors
+            keep_cache_control=keep_cache_control,
+            keep_tool_errors=keep_tool_errors,
+            only_claude_code_billing_fields=True,
         ).translate_anthropic_to_openai(
             anthropic_message_request=cast(
                 AnthropicMessagesRequest, scannable_tool_result_request(_with_valid_roles_only(data))
@@ -1212,6 +1292,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
 
         # Step 1: Extract all text content, images, and tool calls
+        scanned_system_blocks: Final = _scanned_system_text_blocks(
+            cast(Mapping[str, object], data).get("system")  # cast-ok: Anthropic request body
+        )
         top_level_system_scanned: Final = (
             ()
             if hoisted_system_message is None or scan_only_tool_results
@@ -1319,6 +1402,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                     data=data,
                     responses=guardrailed_texts,
                     scanned=scanned,
+                    scanned_system_blocks=scanned_system_blocks,
                 )
 
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
@@ -1394,7 +1478,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         include_existing_system: bool,
     ) -> None:
         """Deliver leading system rows through Anthropic's top-level system param, which rejects them in messages."""
-        existing: Final = data.get("system") if include_existing_system else None
+        system: Final = data.get("system")
+        existing: Final = system if include_existing_system else _claude_code_billing_header_only(system)
         existing_blocks: Final[list[object]] = (  # mutable-ok: API message payload
             [{"type": "text", "text": existing}]
             if isinstance(existing, str) and existing
@@ -1407,6 +1492,12 @@ class AnthropicMessagesHandler(BaseTranslation):
             for message in leading_systems
             if isinstance(message, dict)
         )
+        string_system: Final = (
+            None if include_existing_system else _string_system_keeping_billing_header(system, converted_rows)
+        )
+        if string_system is not None:
+            data["system"] = string_system  # rebind-ok: write-back mutates the request payload in place
+            return
         folded: Final[list[object]] = existing_blocks + [  # mutable-ok: API message payload
             block
             for row in converted_rows
@@ -1735,6 +1826,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         data: dict[str, object],  # mutable-ok: API message payload
         responses: Sequence[str],
         scanned: tuple[ScannedText, ...],
+        scanned_system_blocks: Sequence[object],
     ) -> None:
         """
         Apply guardrail responses back to the top-level system prompt and the input messages.
@@ -1744,10 +1836,10 @@ class AnthropicMessagesHandler(BaseTranslation):
         for item, guardrail_response in zip(scanned, responses):
             match item.target:
                 case SystemStringTarget():
-                    if isinstance(data.get("system"), str):
-                        data["system"] = guardrail_response
+                    if isinstance(system := data.get("system"), str):
+                        data["system"] = _system_string_after_guardrail(system, guardrail_response)
                 case SystemBlockTextTarget(block_idx=block_idx):
-                    _write_back_system_block(data.get("system"), block_idx, guardrail_response)
+                    _write_back_system_block(scanned_system_blocks, block_idx, guardrail_response)
                 case (
                     MessageContentTarget()
                     | ContentBlockTextTarget()
@@ -1757,6 +1849,13 @@ class AnthropicMessagesHandler(BaseTranslation):
                     _write_back_message_text(messages[message_target.msg_idx], message_target, guardrail_response)
                 case _:
                     assert_never(item.target)
+        emptied_system_blocks: Final = _system_blocks_a_guardrail_emptied(scanned, responses, scanned_system_blocks)
+        if emptied_system_blocks:
+            remaining_system: Final = _system_blocks_without(data.get("system"), emptied_system_blocks)
+            if remaining_system:
+                data["system"] = remaining_system  # rebind-ok: write-back mutates the request payload in place
+            else:
+                data.pop("system", None)
 
     @staticmethod
     def _apply_guardrail_tool_calls_to_input(

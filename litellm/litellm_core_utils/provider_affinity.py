@@ -4,10 +4,12 @@ from typing import Final
 
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
+    PREVIOUS_RESPONSE_IDS_METADATA_KEY,
+    SENT_SESSION_ID_PARAM_KEY,
     SESSION_ID_FROM_TRACE_ID_PARAM_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, is_codex_user_agent
 
 _HTTP_HEADER_NAME_PATTERN: Final = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _FORBIDDEN_AFFINITY_HEADERS: Final = frozenset(
@@ -33,6 +35,11 @@ _FORBIDDEN_AFFINITY_HEADERS: Final = frozenset(
         "x-goog-api-key",
     }
 )
+
+
+_VENDOR_SESSION_HEADER_PATTERN: Final = re.compile(r"^x-.+-session-id$")
+_CODEX_SESSION_HEADERS: Final = ("session-id", "session_id", "thread-id", "conversation_id")
+_SESSION_ID_VALUE_PATTERN: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 
 
 def validate_provider_affinity_header_name(header: str) -> str:
@@ -103,39 +110,84 @@ def get_stable_session_id(litellm_params: object | None) -> str | None:
     return _non_generated_litellm_session_id(litellm_params) or _metadata_session_id(litellm_params)
 
 
+def _request_headers(source: object) -> Mapping[str, object]:
+    return {key.lower(): value for key, value in (as_str_mapping(_get_value(source, "headers")) or {}).items()}
+
+
+def _session_id_header(headers: Mapping[str, object]) -> str | None:
+    """The session header, by the proxy's rules: LiteLLM's own, a vendor's, Codex's, then ``x-session-id``."""
+    explicit: Final = headers.get("x-litellm-session-id")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    codex_headers: Final = _CODEX_SESSION_HEADERS if is_codex_user_agent(str(headers.get("user-agent"))) else ()
+    names: Final = (*filter(_VENDOR_SESSION_HEADER_PATTERN.match, headers), *codex_headers, "x-session-id")
+    values: Final = (value for name in names if isinstance(value := headers.get(name), str))
+    return next(filter(_SESSION_ID_VALUE_PATTERN.match, values), None)
+
+
+def _resolve_caller_session(
+    litellm_params: object, preserving_metadata: tuple[object, ...], trace_ids: tuple[object, ...]
+) -> str | None:
+    preserved_sessions: Final = (
+        _get_value(metadata, CALLER_SESSION_ID_METADATA_KEY) for metadata in preserving_metadata
+    )
+    resolved: Final = (
+        value
+        for value in (
+            get_caller_litellm_session_id(litellm_params),
+            *(
+                _get_value(metadata, "session_id")
+                for metadata in _metadata_values(litellm_params)
+                if not _get_value(metadata, SESSION_ID_GENERATED_METADATA_KEY)
+            ),
+        )
+        if value not in trace_ids
+    )
+    candidates: Final = (*preserved_sessions, _get_value(litellm_params, "session_id"), *resolved)
+    return next((value for value in candidates if isinstance(value, str) and value), None)
+
+
 def get_caller_session_id(litellm_params: object | None) -> str | None:
     """Resolve a caller conversation without accepting a generated session or a promoted trace id."""
     if litellm_params is None:
         return None
-    metadata_values: Final = _metadata_values(litellm_params)
-    preserved_session: Final = next(
-        (
-            value
-            for metadata in metadata_values
-            if isinstance(value := _get_value(metadata, CALLER_SESSION_ID_METADATA_KEY), str) and value
-        ),
-        None,
+    headers: Final = _request_headers(_get_value(litellm_params, "proxy_server_request"))
+    return _resolve_caller_session(
+        litellm_params, _metadata_values(litellm_params), (headers.get("x-litellm-trace-id"),)
     )
-    if preserved_session:
-        return preserved_session
-    direct_session: Final = _get_value(litellm_params, "session_id")
-    if isinstance(direct_session, str) and direct_session:
-        return direct_session
 
-    proxy_request: Final = _get_value(litellm_params, "proxy_server_request")
-    headers: Final = as_str_mapping(_get_value(proxy_request, "headers"))
-    trace_header: Final = next(
-        (value for key, value in (headers or {}).items() if key.lower() == "x-litellm-trace-id"), None
+
+def get_sent_session_id(litellm_params: object | None) -> str | None:
+    """The session the client sent with this request. Unlike ``get_caller_session_id``, a Responses follow-up never
+    takes the first turn's session, and calls logged with only their headers are covered."""
+    if litellm_params is None:
+        return None
+    passed_on: Final = _get_value(litellm_params, SENT_SESSION_ID_PARAM_KEY)
+    if isinstance(passed_on, str):
+        return passed_on or None
+    metadata_values: Final = _metadata_values(litellm_params)
+    chain_id: Final = _get_value(litellm_params, "litellm_trace_id")
+    own_metadata: Final = tuple(
+        metadata
+        for metadata in metadata_values
+        if not (
+            _get_value(metadata, CALLER_SESSION_ID_METADATA_KEY) == chain_id
+            and _get_value(metadata, PREVIOUS_RESPONSE_IDS_METADATA_KEY)
+        )
     )
-    candidates: Final = (
-        get_caller_litellm_session_id(litellm_params),
-        *(
-            _get_value(metadata, "session_id")
-            for metadata in metadata_values
-            if not _get_value(metadata, SESSION_ID_GENERATED_METADATA_KEY)
-        ),
+    request_headers: Final = tuple(
+        map(_request_headers, (_get_value(litellm_params, "proxy_server_request"), *metadata_values))
     )
-    return next((value for value in candidates if isinstance(value, str) and value and value != trace_header), None)
+    trace_ids: Final = tuple(headers.get("x-litellm-trace-id") for headers in request_headers)
+    return _resolve_caller_session(litellm_params, own_metadata, trace_ids) or next(
+        filter(None, map(_session_id_header, request_headers)), None
+    )
+
+
+def sent_session_kwargs(*parent_scopes: object) -> Mapping[str, str]:
+    """Tells a sub-call which session the caller sent, or that there was none. Its other session ids can be a trace id,
+    and spend logs and other loggers rely on those."""
+    return {SENT_SESSION_ID_PARAM_KEY: next(filter(None, map(get_sent_session_id, parent_scopes)), "")}
 
 
 ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})

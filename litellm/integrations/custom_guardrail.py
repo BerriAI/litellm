@@ -29,7 +29,7 @@ from pydantic import BaseModel, TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
-from litellm.cost.shared.guardrail_cost import proxy_recorded
+from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -97,6 +97,7 @@ MCP_TOOL_CALL_EVENTS: Final = frozenset(
 # field to suppress a guardrail on the direct-SDK path that never reaches the
 # proxy's metadata sanitizer.
 _PRE_CALL_EXECUTED_TOKEN: Final = secrets.token_hex(16)
+_WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN}"
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
@@ -430,6 +431,33 @@ def get_session_id_from_request_data(request_data: Mapping[str, object]) -> str 
     return None
 
 
+_ROUTE_HAS_NO_DURING_CALL_STEP: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "guardrail_route_has_no_during_call_step", default=False
+)
+
+
+@contextlib.contextmanager
+def route_without_during_call_step() -> Generator[None]:
+    token: Final = _ROUTE_HAS_NO_DURING_CALL_STEP.set(True)
+    try:
+        yield
+    finally:
+        _ROUTE_HAS_NO_DURING_CALL_STEP.reset(token)
+
+
+_RunsByTag: TypeAlias = Callable[[Mapping[str, object], Mode, GuardrailEventHooks], bool | None]
+
+
+def _header_tag_moved_check_to_during_call(data: object, mode: Mode, runs_by_tag: _RunsByTag) -> bool:
+    """Whether only a tag read from the request headers moves a guardrail from pre_call to during_call."""
+    request: Final[Mapping[str, object]] = _str_keyed_dict(data) or MappingProxyType({})
+    without_headers: Final[Mapping[str, object]] = {**request, "proxy_server_request": {}}
+    return bool(
+        runs_by_tag(request, mode, GuardrailEventHooks.during_call)
+        and runs_by_tag(without_headers, mode, GuardrailEventHooks.pre_call)
+    )
+
+
 _REALTIME_STREAMING_HOOKS: Final = frozenset({GuardrailEventHooks.realtime_input_transcription})
 
 
@@ -542,6 +570,16 @@ def _record_guardrail_marker(
                 meta[PRE_CALL_EXECUTED_GUARDRAILS_KEY] = [marker]
             return
     data["metadata"] = {PRE_CALL_EXECUTED_GUARDRAILS_KEY: [marker]}
+
+
+def record_web_search_denied(
+    data: dict[str, object],  # mutable-ok: the request payload the marker is recorded on
+) -> None:
+    _record_guardrail_marker(data, _WEB_SEARCH_DENIED_MARKER)
+
+
+def web_search_was_denied(data: Mapping[str, object]) -> bool:
+    return _request_carries_marker(data, _WEB_SEARCH_DENIED_MARKER)
 
 
 _RESPONSE_METADATA_KEYS: Final = frozenset(
@@ -1777,7 +1815,16 @@ class CustomGuardrail(CustomLogger):
                 )
             result = EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag(data, self.event_hook, event_type)
             if result is not None:
-                return bool(cast(object, result)) and self.stream_scope_allows(data, event_type)  # cast-ok: helper
+                runs: Final = bool(cast(object, result)) or (  # cast-ok: helper
+                    event_type is GuardrailEventHooks.pre_call
+                    and _ROUTE_HAS_NO_DURING_CALL_STEP.get()
+                    and _header_tag_moved_check_to_during_call(
+                        data,
+                        self.event_hook,
+                        cast(_RunsByTag, EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag),  # cast-ok: helper
+                    )
+                )
+                return runs and self.stream_scope_allows(data, event_type)
         return self.stream_scope_allows(data, event_type)
 
     def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:
@@ -2327,7 +2374,9 @@ def fold_guardrail_log_entries(
     earlier: StandardLoggingGuardrailInformation,
     later: StandardLoggingGuardrailInformation,
 ) -> StandardLoggingGuardrailInformation:
-    folded: Final = _folded_entry(earlier, later)
+    summed: Final = _folded_entry(earlier, later)
+    # Scans the proxy recorded stay proxy-recorded once folded, so a failed request still bills them.
+    folded: Final = proxy_recorded(summed) if len(proxy_recorded_entries((earlier, later))) == 2 else summed
     logging_obj: Final = request_data.get("litellm_logging_obj")
     model_call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details"))
     metadata_dicts: Final = (

@@ -27,6 +27,7 @@ class MistralCountTokensConfig(OpenAICountTokensConfig):
         instructions: str | None = None,
         text: Mapping[str, object] | None = None,
         tool_choice: JsonValue = None,
+        reasoning_effort: str | None = None,
     ) -> dict[str, object]:  # mutable-ok: matches OpenAICountTokensConfig contract
         return {
             "model": model,
@@ -39,4 +40,5 @@ class MistralCountTokensConfig(OpenAICountTokensConfig):
             ),
             **({} if text is None else {"text": dict(text)}),
             **({} if tool_choice is None else {"tool_choice": tool_choice}),
+            **({} if reasoning_effort is None else {"reasoning": {"effort": reasoning_effort}}),
         }

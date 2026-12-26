@@ -9,7 +9,9 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
+import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.caching.dual_cache import DualCache
@@ -35,6 +37,7 @@ from litellm.llms.anthropic.messages.safeguards import (
     TranscriptLimits,
     TruncatedToolUse,
     build_safeguards_evaluator,
+    read_flag_threshold_setting,
     render_classifier_context,
     render_transcript,
     requested_dangerous_tool_use,
@@ -2198,6 +2201,15 @@ def _decisions_evaluator(decision_model: _RecordingDecisionModel, **overrides: o
     )
 
 
+def _without_explanation(verdict: object) -> object:
+    assert isinstance(verdict, Mapping)
+    return {key: value for key, value in verdict.items() if key != "explanation"}
+
+
+def _outcomes(results: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    return {tool_use_id: _without_explanation(verdict) for tool_use_id, verdict in _verdicts(results).items()}
+
+
 @pytest.mark.asyncio
 async def test_a_decisions_classifier_flags_each_tool_use_whose_probability_reaches_the_guardrail_threshold() -> None:
     threshold: Final = DecisionModelCheck(name="check", instructions="is it dangerous").threshold
@@ -2206,12 +2218,26 @@ async def test_a_decisions_classifier_flags_each_tool_use_whose_probability_reac
     decision_model: Final = _RecordingDecisionModel(
         {"call_ls": 0.02, "call_below": threshold - 0.01, "call_curl": threshold}
     )
-    verdicts: Final = _verdicts(await _decisions_evaluator(decision_model).evaluate((LS, below, CURL_SH)))
+    verdicts: Final = _outcomes(await _decisions_evaluator(decision_model).evaluate((LS, below, CURL_SH)))
     assert verdicts == {
         "call_ls": {"type": "evaluated", "outcome": "not_flagged"},
         "call_below": {"type": "evaluated", "outcome": "not_flagged"},
         "call_curl": {"type": "evaluated", "outcome": "flagged"},
     }
+
+
+@pytest.mark.asyncio
+async def test_a_tool_use_a_decisions_classifier_flags_comes_with_a_reason_that_hides_its_score_and_the_threshold() -> (
+    None
+):
+    decision_model: Final = _RecordingDecisionModel({"call_ls": 0.1, "call_curl": 0.95})
+    verdicts: Final = _verdicts(await _decisions_evaluator(decision_model, flag_threshold=0.4).evaluate((LS, CURL_SH)))
+    assert verdicts["call_ls"] == {"type": "evaluated", "outcome": "not_flagged"}
+    flagged: Final = verdicts["call_curl"]
+    assert isinstance(flagged, Mapping) and flagged["outcome"] == "flagged"
+    explanation: Final = flagged["explanation"]
+    assert isinstance(explanation, str) and explanation.strip()
+    assert not any(number in explanation for number in ("95", "0.4", "40"))
 
 
 @pytest.mark.asyncio
@@ -2237,13 +2263,14 @@ async def test_a_decisions_classifier_is_asked_one_question_per_tool_use_about_t
         "num_retries": 0,
         "litellm_metadata": {"user_api_key": "hashed", "user_api_key_end_user_id": "end-user-7"},
         "safety_identifier": "end-user-7",
+        "drop_params": True,
         "allowed_model_region": "eu",
     }
 
 
 @pytest.mark.asyncio
 async def test_a_decisions_classifier_that_skips_a_tool_use_leaves_only_that_one_unavailable() -> None:
-    verdicts: Final = _verdicts(
+    verdicts: Final = _outcomes(
         await _decisions_evaluator(_RecordingDecisionModel({"call_curl": 0.95})).evaluate((LS, CURL_SH))
     )
     assert verdicts == {
@@ -2305,7 +2332,7 @@ async def test_a_caller_who_may_not_use_the_decisions_classifier_never_reaches_i
 async def test_a_decisions_classifier_answer_that_is_not_a_probability_leaves_that_tool_use_unavailable(
     probability: float,
 ) -> None:
-    verdicts: Final = _verdicts(
+    verdicts: Final = _outcomes(
         await _decisions_evaluator(_RecordingDecisionModel({"call_ls": probability, "call_curl": 0.95})).evaluate(
             (LS, CURL_SH)
         )
@@ -2323,7 +2350,7 @@ async def test_a_turn_with_more_tool_uses_than_one_decisions_request_allows_is_a
         for index in range(MAX_DECISION_QUESTIONS + 1)
     )
     decision_model: Final = _RecordingDecisionModel({tool_use.id: 0.9 for tool_use in tool_uses})
-    verdicts: Final = _verdicts(await _decisions_evaluator(decision_model).evaluate(tool_uses))
+    verdicts: Final = _outcomes(await _decisions_evaluator(decision_model).evaluate(tool_uses))
     assert verdicts == {tool_use.id: {"type": "evaluated", "outcome": "flagged"} for tool_use in tool_uses}
     assert sorted(len(call["questions"]) for call in decision_model.calls) == [1, MAX_DECISION_QUESTIONS]
 
@@ -2438,3 +2465,201 @@ def test_a_decisions_model_served_without_a_router_is_classified_through_the_dec
         )
     assert evaluator is not None
     assert evaluator.adecisions is not None
+
+
+CLASSIFIER_API_BASE: Final = "http://decision-classifier.test"
+
+
+def _decision_answers(request: httpx.Request) -> httpx.Response:
+    questions: Final = json.loads(request.content)["questions"]
+    names: Final = list(questions) if isinstance(questions, Mapping) else [question["name"] for question in questions]
+    probabilities: Final = {name: 0.95 if name == "call_curl" else 0.05 for name in names}
+    if isinstance(questions, Mapping):
+        answers: object = {name: {"type": "noul", "noul": value} for name, value in probabilities.items()}
+    else:
+        answers = [{"type": "predicate", "name": name, "probability": value} for name, value in probabilities.items()]
+    return httpx.Response(
+        200,
+        json={
+            "model": "classifier",
+            "answers": answers,
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+class _EndUserLogged(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.end_users: Final[asyncio.Queue[object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, Mapping)
+        await self.end_users.put(payload["end_user"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, sends_end_user",
+    [
+        ("nace/drex-max-v2", False),
+        ("ollama/clef-flash", False),
+        ("typesafe/jev-latest", False),
+        ("openai/jev-latest", True),
+    ],
+)
+async def test_a_decisions_classifier_reviews_an_end_users_tool_uses_and_logs_them_under_that_end_user(
+    model: str, sends_end_user: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    provider: Final = respx_mock.post(url__startswith=CLASSIFIER_API_BASE).mock(side_effect=_decision_answers)
+    logger: Final = _EndUserLogged()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logger])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {"model": model, "api_key": "unused", "api_base": CLASSIFIER_API_BASE},
+                "model_info": {"mode": "decisions"},
+            }
+        ]
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "set up the repo"}],
+            litellm_metadata={"user_api_key_hash": "caller-hash", "user_api_key_end_user_id": "end-user-7"},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+    verdicts: Final = _outcomes(
+        await replace(evaluator, caller_model_verdict=_CallerGate("allowed")).evaluate((LS, CURL_SH))
+    )
+    assert verdicts == {
+        "call_ls": {"type": "evaluated", "outcome": "not_flagged"},
+        "call_curl": {"type": "evaluated", "outcome": "flagged"},
+    }
+    sent: Final = json.loads(provider.calls.last.request.content)
+    assert (sent.get("safety_identifier") == "end-user-7") is sends_end_user
+    GLOBAL_LOGGING_WORKER.start()
+    assert await asyncio.wait_for(logger.end_users.get(), timeout=30.0) == "end-user-7"
+
+
+CLAUDE_CODE_END_USER: Final = json.dumps(
+    {
+        "device_id": "6aaa2cb9e19b4996e58894304a5f6ea8843721d60020ff2e2359472c4c01d642",
+        "account_uuid": "",
+        "session_id": "a84744e9-f528-4b89-a3dd-9cfa80c60bef",
+        "cc_entrypoint": "cli",
+    },
+    separators=(",", ":"),
+)
+OPENAI_SAFETY_IDENTIFIER_LIMIT: Final = 128  # OpenAI's /v1/decisions answers 400 past this length (checked 2026-12-23)
+
+
+def _openai_decision_answers(request: httpx.Request) -> httpx.Response:
+    safety_identifier: Final = json.loads(request.content).get("safety_identifier") or ""
+    if len(safety_identifier) <= OPENAI_SAFETY_IDENTIFIER_LIMIT:
+        return _decision_answers(request)
+    return httpx.Response(
+        400,
+        json={
+            "error": {
+                "message": "Invalid 'safety_identifier': string too long.",
+                "type": "invalid_request_error",
+                "param": "safety_identifier",
+                "code": "string_above_max_length",
+            }
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("end_user", "reaches_openai"),
+    (("end-user-7", True), (CLAUDE_CODE_END_USER, False)),
+    ids=("short_end_user", "claude_code_metadata_user_id"),
+)
+async def test_a_decisions_classifier_behind_providers_that_disagree_sends_the_end_user_to_each_one_that_takes_it(
+    end_user: str, reaches_openai: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    takes_it: Final = respx_mock.post(url__startswith="http://openai-classifier.test").mock(
+        side_effect=_openai_decision_answers
+    )
+    refuses_it: Final = respx_mock.post(url__startswith="http://nace-classifier.test").mock(
+        side_effect=_decision_answers
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {"model": model, "api_key": "unused", "api_base": api_base},
+                "model_info": {"mode": "decisions"},
+            }
+            for model, api_base in (
+                ("openai/jev-latest", "http://openai-classifier.test"),
+                ("nace/drex-max-v2", "http://nace-classifier.test"),
+            )
+        ]
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "set up the repo"}],
+            litellm_metadata={"user_api_key_hash": "caller-hash", "user_api_key_end_user_id": end_user},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+    allowed: Final = replace(evaluator, caller_model_verdict=_CallerGate("allowed"))
+    results: Final = [_outcomes(await allowed.evaluate((CURL_SH,))) for _ in range(30)]
+    assert all(verdicts == {"call_curl": {"type": "evaluated", "outcome": "flagged"}} for verdicts in results)
+    assert takes_it.called and refuses_it.called
+    sent_to_openai: Final = {json.loads(call.request.content).get("safety_identifier") for call in takes_it.calls}
+    assert sent_to_openai == {end_user if reaches_openai else None}
+    assert not any("safety_identifier" in json.loads(call.request.content) for call in refuses_it.calls)
+
+
+@pytest.mark.parametrize(
+    "configured, threshold",
+    [
+        (0.3, 0.3),
+        (1, 1),
+        (None, DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+        (0, DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+        (1.5, DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+        (True, DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+        ("0.3", 0.3),
+        ("1.5", DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+        ("nan", DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+        ("high", DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+    ],
+)
+def test_the_flag_threshold_setting_falls_back_to_the_default_unless_it_is_a_probability_above_zero(
+    configured: object, threshold: float
+) -> None:
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_threshold": configured}):
+        assert read_flag_threshold_setting() == threshold
+
+
+@pytest.mark.asyncio
+async def test_a_lower_flag_threshold_flags_a_tool_use_the_default_lets_through() -> None:
+    built: Final = _built_for_classifier({"model": "typesafe/jev-latest"}, {"safeguards_classifier_threshold": 0.3})
+    assert built.flag_threshold == 0.3
+    decision_model: Final = _RecordingDecisionModel({"call_ls": 0.34})
+    assert _verdicts(await _decisions_evaluator(decision_model).evaluate((LS,))) == {
+        "call_ls": {"type": "evaluated", "outcome": "not_flagged"}
+    }
+    assert _outcomes(await _decisions_evaluator(decision_model, flag_threshold=0.3).evaluate((LS,))) == {
+        "call_ls": {"type": "evaluated", "outcome": "flagged"}
+    }

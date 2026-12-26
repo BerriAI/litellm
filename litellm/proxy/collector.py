@@ -29,6 +29,7 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit
 
 from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
 from litellm.proxy.db.db_url_settings import DatabaseURLSettings
@@ -184,13 +185,16 @@ def pod_pgbouncer_database_url(
     """The proxy container's PgBouncer URL for ``environ["DATABASE_URL"]``, or None to connect to Postgres directly.
 
     Direct is the answer when PgBouncer is off, and also under token auth: that PgBouncer's auth file
-    only holds the token its own container minted, which this container cannot present.
+    only holds the token its own container minted, which this container cannot present. It is the
+    answer for a passwordless database user too, since PgBouncer 1.26.2 refuses an empty-password login.
     """
     if not pgbouncer.enabled or token_auth:
         return None
     upstream_url: Final = environ.get("DATABASE_URL")
     if upstream_url is None:
         return PgBouncerError("LITELLM_PGBOUNCER_ENABLED is set but no DATABASE_URL could be assembled")
+    if not urlsplit(upstream_url).password:
+        return None
     return pooled_database_url(upstream_url, pgbouncer)
 
 

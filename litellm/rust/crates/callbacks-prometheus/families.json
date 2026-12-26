@@ -1089,6 +1089,16 @@
       ]
     },
     {
+      "declared": "litellm_provider_filtered_responses_total",
+      "documentation": "Successful responses whose output the provider's content filter blocked or cut short, by the provider's finish or block reason (content_filter when it gives no known one)",
+      "kind": "counter",
+      "labelnames": [
+        "model",
+        "api_provider",
+        "reason"
+      ]
+    },
+    {
       "declared": "litellm_spend_capture_rate",
       "documentation": "Share of the provider's bill LiteLLM captured as spend over the scheduled check's window (captured spend / provider bill), by api_provider; NaN when the last check produced no rate",
       "kind": "gauge",
@@ -1846,6 +1856,11 @@
       "requested_model",
       "model",
       "model_id",
+      "api_provider",
+      "reason"
+    ],
+    "litellm_provider_filtered_responses_total": [
+      "model",
       "api_provider",
       "reason"
     ],

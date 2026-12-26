@@ -76,6 +76,7 @@ from litellm.llms.anthropic.common_utils import (
     anthropic_pass_through_api_base,
     drop_clear_thinking_edits_for_dropped_thinking,
     strip_provider_specific_fields_from_anthropic_messages,
+    with_resolved_native_advisor_models,
 )
 from litellm.llms.anthropic.messages.convertible_blocks import reject_non_string_system_text
 from litellm.llms.anthropic.messages.deferred_tools import (
@@ -90,18 +91,14 @@ from litellm.llms.anthropic.messages.native.handler import (
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _BridgeTarget,  # pyright: ignore[reportPrivateUsage]  # the handler's own bridge target
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _native_messages_config as native_messages_config,  # pyright: ignore[reportPrivateUsage]  # the handler's own config lookup
+    native_messages_config,
+    with_deployment_output_effort,
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _resolve_requested_provider as _requested_provider,  # pyright: ignore[reportPrivateUsage]  # the handler's own provider resolution
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _sets_own_entra_credential as _own_entra_credential,  # pyright: ignore[reportPrivateUsage]  # the handler's own credential check
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _with_deployment_output_effort as _deployment_output_effort,  # pyright: ignore[reportPrivateUsage]  # the handler's own effort rounding
 )
 from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor, get_messages_interceptors
 from litellm.llms.anthropic.messages.native.utils import (
@@ -411,7 +408,7 @@ def body_params(
 ) -> Mapping[str, object]:
     """`shapes_invoke_tools` is set by Rust for a Bedrock invoke call, whose Python transform shapes the caller's
     own tool dicts in place."""
-    fields: Final = _body_fields(request)
+    fields: Final = _with_native_advisor_models(_body_fields(request), request)
     if shapes_invoke_tools:
         _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
@@ -421,8 +418,18 @@ def body_params(
         **fields,
         "messages": messages,
         **({"system": system} if "system" in fields else {}),
-        **({"tools": tools} if tools is not None and "tools" in fields else {}),
+        **(
+            {"tools": with_resolved_native_advisor_models(tools, request)}
+            if tools is not None and "tools" in fields
+            else {}
+        ),
     }
+
+
+def _with_native_advisor_models(fields: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
+    if "tools" not in fields:
+        return fields
+    return {**fields, "tools": with_resolved_native_advisor_models(fields["tools"], request)}
 
 
 def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
@@ -435,7 +442,7 @@ def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, 
         )
     except litellm.BadRequestError:
         return params
-    return _deployment_output_effort(
+    return with_deployment_output_effort(
         params,
         model=model,
         custom_llm_provider=provider,
@@ -1747,6 +1754,10 @@ def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingI
     routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
     fallback."""
     if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
+        return None
+    # Let the same logger price stream events and final spend. The native meter only
+    # knows token rates and cannot tell covered usage from paid overage.
+    if request.get("anthropic_auth_type") == "claude_subscription":
         return None
     if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
         return None
