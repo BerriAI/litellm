@@ -1878,6 +1878,95 @@ async def test_async_audio_speech_records_provider_response_headers():
     _assert_provider_headers_recorded(response)
 
 
+def _unavailable_embedding_response(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        503,
+        json={"error": {"message": "temporarily unavailable"}},
+        headers={"retry-after-ms": "1"},
+        request=request,
+    )
+
+
+@pytest.mark.parametrize("max_retries,expected_retries", [(0, 0), (3, 3), (None, litellm.DEFAULT_MAX_RETRIES)])
+def test_embedding_limits_requests_after_retryable_failure(max_retries: int | None, expected_retries: int) -> None:
+    requests: Final = Mock(side_effect=_unavailable_embedding_response)
+    with (
+        OpenAI(
+            api_key="transport-only",
+            base_url="https://embedding.example/v1",
+            max_retries=7,
+            http_client=httpx.Client(transport=httpx.MockTransport(requests)),
+        ) as client,
+        pytest.raises(litellm.ServiceUnavailableError) as error,
+    ):
+        litellm.embedding(
+            model="openai/embedding-test",
+            input=["retry control"],
+            client=client,
+            max_retries=max_retries,
+            num_retries=0,
+            api_key="transport-only",
+            api_base=str(client.base_url),
+        )
+
+    assert error.value.status_code == 503
+    assert requests.call_count == expected_retries + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_retries,expected_retries", [(0, 0), (3, 3), (None, litellm.DEFAULT_MAX_RETRIES)])
+async def test_aembedding_limits_requests_after_retryable_failure(
+    max_retries: int | None, expected_retries: int
+) -> None:
+    requests: Final = Mock(side_effect=_unavailable_embedding_response)
+    async with AsyncOpenAI(
+        api_key="transport-only",
+        base_url="https://embedding.example/v1",
+        max_retries=7,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(requests)),
+    ) as client:
+        with pytest.raises(litellm.ServiceUnavailableError) as error:
+            await litellm.aembedding(
+                model="openai/embedding-test",
+                input=["retry control"],
+                client=client,
+                max_retries=max_retries,
+                num_retries=0,
+                api_key="transport-only",
+                api_base=str(client.base_url),
+            )
+
+    assert error.value.status_code == 503
+    assert requests.call_count == expected_retries + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("num_retries", [0, 1])
+async def test_router_aembedding_sends_one_upstream_request_per_router_attempt(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, num_retries: int
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    embeddings: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(
+        side_effect=_unavailable_embedding_response
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {"model": "openai/text-embedding-3-large", "api_key": "transport-only"},
+            }
+        ],
+        num_retries=num_retries,
+        retry_after=0,
+    )
+
+    with pytest.raises(litellm.ServiceUnavailableError):
+        await router.aembedding(model="embed", input=["Say hi"])
+
+    assert embeddings.call_count == num_retries + 1
+
+
 @pytest.fixture()
 def _vcr_outcome_gate(request, vcr):
     install_live_call_probe(request, vcr)
