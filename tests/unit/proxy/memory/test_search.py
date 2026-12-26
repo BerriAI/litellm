@@ -214,6 +214,65 @@ async def test_a_hook_tag_picks_the_deployment_when_the_embedding_model_is_an_al
     assert served == {(1.0, 0.0)}, "the hook's tag must route the embedding through an alias too"
 
 
+def _embed_pool(model_name: str, model: str) -> list[dict[str, object]]:
+    return [
+        {
+            "model_name": model_name,
+            "litellm_params": {"model": model, "api_key": "<API_KEY>", "mock_response": vector, "tags": tags},
+        }
+        for vector, tags in (([1.0, 0.0], ["hook-pool"]), ([0.0, 1.0], ["default"]))
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_hook_tag_picks_the_deployment_when_the_alias_points_at_a_wildcard_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RouteToHookTag()])
+    router: Final = Router(
+        model_list=_embed_pool("openai/*", "openai/*"),
+        model_group_alias={"embed-alias": "openai/text-embedding-3-small"},
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release"]})
+    embedder: Final = router_embedder(router, "embed-alias", caller, ProxyLogging(UserApiKeyCache()))
+
+    served: Final = {(await embedder(("note",)))[0] for _ in range(20)}
+
+    assert served == {(1.0, 0.0)}, "the hook's tag must route an alias whose target only a wildcard deployment serves"
+
+
+@pytest.mark.asyncio
+async def test_a_hook_tag_picks_the_backup_deployment_after_the_main_model_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RouteToHookTag()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "<API_KEY>",
+                    "mock_response": "error",
+                    "tags": ["default"],
+                },
+            },
+            *_embed_pool("embed-backup", "openai/text-embedding-3-small"),
+        ],
+        fallbacks=[{"embed": ["embed-backup"]}],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release"]})
+    embedder: Final = router_embedder(router, "embed", caller, ProxyLogging(UserApiKeyCache()))
+
+    served: Final = {(await embedder(("note",)))[0] for _ in range(20)}
+
+    assert served == {(1.0, 0.0)}, "the hook's tag must still pick the backup group's deployment after a fallback"
+
+
 class _AddPrefixedTag(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         return {**data, "metadata": {**data["metadata"], "tags": [*data["metadata"]["tags"], "route:tenant-private"]}}

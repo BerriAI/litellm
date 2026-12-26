@@ -116,7 +116,8 @@ def _routing_tags_after_hooks(
     deployment_tags: frozenset[str],
 ) -> dict[str, object]:  # mutable-ok: router mutates it
     """Spend tags only label the call. The caller's `&tag` and `!tag` policy routes, and so does a tag a pre-call
-    hook added when it is a constraint or a deployment of the model carries it."""
+    hook added when it is a constraint or a deployment carries it. Any deployment counts, since the model can be an
+    alias, match a wildcard, or fall back to another group."""
     tags: Final = metadata.get("tags")
     if inherited is None and not isinstance(tags, list):
         return dict(metadata)
@@ -178,9 +179,7 @@ def router_embedder(
                 processed.metadata,
                 key_tags,
                 router.settings().tag_routing_prefix or "",
-                _deployment_tags(
-                    router.registry().deployments(processed.model, team_id=user_api_key_dict.team_id) or ()
-                ),
+                _deployment_tags(router.registry().deployments(team_id=user_api_key_dict.team_id) or ()),
             ),
             **routing,
         )
