@@ -10,13 +10,14 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, get_args
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, get_args
 
 from pydantic import BaseModel, ConfigDict
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.repeatable_read_transaction import RepeatableReadTransaction
 from litellm.repositories.table_repositories import (
     ArtifactRepository,
     OrganizationMembershipRepository,
@@ -26,7 +27,6 @@ from litellm.repositories.table_repositories import (
 from litellm.repositories.user_repository import UserRepository
 
 if TYPE_CHECKING:
-    from prisma import Prisma
     from prisma import models as prisma_models
 
     from litellm.proxy.utils import PrismaClient
@@ -133,16 +133,23 @@ def _saved(value: object) -> tuple[StoredLimit, ...]:
     return () if value is None else _SavedLimits.model_validate(value).limits
 
 
+class _ConfigTransaction(Protocol):
+    @property
+    def litellm_config(self) -> object: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ListingSnapshot:
-    writer_db: "Prisma"
+    writer_db: object
     rules: tuple[StoredLimit, ...]
 
     @classmethod
-    async def start(cls, tx: "Prisma") -> "ListingSnapshot":
-        await tx.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    async def start(cls, tx: RepeatableReadTransaction) -> "ListingSnapshot":
+        await tx.execute_raw("SET TRANSACTION READ ONLY")
         config: Final[TableActions[prisma_models.LiteLLM_Config]] = require_attributes(
-            tx.litellm_config, TableActions["prisma_models.LiteLLM_Config"], "find_unique"
+            require_attributes(tx, _ConfigTransaction, "litellm_config").litellm_config,
+            TableActions["prisma_models.LiteLLM_Config"],
+            "find_unique",
         )
         row: Final = await config.find_unique(where={"param_name": _SAVED_AS})
         value: Final = row.param_value if row is not None else None
