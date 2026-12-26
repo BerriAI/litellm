@@ -4,6 +4,7 @@ from typing import ClassVar, Final
 import httpx
 from pydantic import TypeAdapter
 
+from litellm.litellm_core_utils.audio_utils.transcription_streaming import transcription_stream_requested
 from litellm.litellm_core_utils.audio_utils.utils import process_audio_file
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, set_response_cost_in_hidden_params
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
@@ -105,7 +106,7 @@ class OpenCodeAudioTranscriptionConfig(OpenAIWhisperAudioTranscriptionConfig):
         import litellm
 
         extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
-        if any(str(source.get("stream")).lower() == "true" for source in (extra_body, optional_params)):
+        if any(transcription_stream_requested(source.get("stream")) for source in (extra_body, optional_params)):
             raise litellm.BadRequestError(
                 message="OpenCode audio transcription through LiteLLM does not support stream.",
                 model=model,

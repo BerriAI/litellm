@@ -1119,7 +1119,8 @@ def test_token_priced_speech_cannot_opt_out_of_usage(opencode_catalog: None, mon
     assert "without usage" in str(unbilled.value)
 
 
-def test_transcription_rejects_stream_before_calling_opencode(opencode_catalog: None) -> None:
+@pytest.mark.parametrize("stream", [True, "true", "1", "yes", "on"])
+def test_transcription_rejects_stream_before_calling_opencode(opencode_catalog: None, stream: object) -> None:
     with respx.mock(using="httpx", assert_all_called=False) as transport:
         route: Final = transport.post("https://opencode.ai/inference/openai/v1/audio/transcriptions").mock(
             return_value=httpx.Response(200, json={"text": "hello"})
@@ -1129,7 +1130,7 @@ def test_transcription_rejects_stream_before_calling_opencode(opencode_catalog: 
                 model="opencode/fixture-transcription",
                 file=("audio.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"),
                 api_key="console-key",
-                extra_body={"stream": True},
+                extra_body={"stream": stream},
             )
     assert not route.called
 
@@ -1603,3 +1604,51 @@ async def test_native_generate_content_on_a_chat_format_model_still_goes_through
             extra_headers={"x-opencode-session": "conversation-1"},
         )
     assert route.calls.last.request.url.path.endswith("/v1/chat/completions")
+
+
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+def test_gemini_format_chat_keeps_the_callers_nested_generation_config_beside_loose_params(
+    opencode_catalog: None, provider: str
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(200, json=upstream_reply("gemini", "fixture-gemini"))
+        )
+        litellm.completion(
+            model=f"{provider}/fixture-gemini",
+            messages=[{"role": "user", "content": "ping"}],
+            api_key="console-key",
+            top_k=5,
+            temperature=0.5,
+            extra_body={"generationConfig": {"maxOutputTokens": 64}},
+            extra_headers={"x-opencode-session": "conversation-1"},
+        )
+    sent: Final = json.loads(route.calls.last.request.content)["generationConfig"]
+    assert (sent["maxOutputTokens"], sent["top_k"], sent["temperature"]) == (64, 5, 0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+async def test_systemone_forwards_the_callers_safety_identifier(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    monkeypatch.setenv("OPENCODE_API_KEY", "console-key")
+    questions: Final = {"blue": {"type": "noul", "instructions": "Is the sky blue?"}}
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "jev-fixture",
+                    "answers": {"blue": {"type": "noul", "noul": True}},
+                    "usage": {"input_tokens": 9, "output_tokens": 0},
+                },
+            )
+        )
+        await litellm.asystemone(
+            model=f"{provider}/jev-fixture",
+            state="The sky is blue.",
+            questions=questions,
+            safety_identifier="user-123",
+        )
+    assert json.loads(route.calls.last.request.content)["safety_identifier"] == "user-123"

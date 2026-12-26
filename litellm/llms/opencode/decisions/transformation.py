@@ -15,7 +15,7 @@ from litellm.llms.opencode.common_utils import (
     OPENCODE_PROVIDER,
     opencode_reported_cost,
 )
-from litellm.types.decisions import DecisionsIRRequest, DecisionsIRResponse
+from litellm.types.decisions import DecisionsIRRequest, DecisionsIRResponse, UnsupportedDecisionsRequest
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _STRING_HEADERS: Final = TypeAdapter(dict[str, str])
@@ -103,6 +103,19 @@ class OpenCodeSystemOneConfig(_OpenCodeHop):
     path = "/v1/systemone"
     supports_images = True
     confidence_optional = True
+    supports_safety_identifier = True
+    safety_identifier_max_length = 128
+
+    def transform_decisions_request(
+        self,
+        model: str,
+        request: DecisionsIRRequest,
+        custom_llm_provider: str,
+    ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
+        body: Final = super().transform_decisions_request(model, request, custom_llm_provider)
+        if isinstance(body, UnsupportedDecisionsRequest) or request.safety_identifier is None:
+            return body
+        return {**body, "safety_identifier": request.safety_identifier}
 
 
 class OpenCodeGoSystemOneConfig(_OpenCodeGoHop, OpenCodeSystemOneConfig):

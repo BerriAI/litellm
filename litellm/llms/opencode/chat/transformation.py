@@ -495,18 +495,19 @@ class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiC
         generation_params: Final = {
             key: value for key, value in extra_body.items() if _get_equivalent_key(key, generation_fields)
         }
-        existing: Final = request.get("generationConfig")
+        nested: Final = {
+            **_OBJECT.validate_python(request.get("generationConfig") or {}),
+            **_OBJECT.validate_python(extra_body.get("generationConfig") or {}),
+            **generation_params,
+        }
         return {
             **{
                 key: value
                 for key, value in extra_body.items()
-                if key not in generation_params and key not in ("reasoning_summary", "reasoningSummary")
+                if key not in generation_params
+                and key not in ("generationConfig", "reasoning_summary", "reasoningSummary")
             },
-            **(
-                {"generationConfig": {**(_OBJECT.validate_python(existing) if existing else {}), **generation_params}}
-                if generation_params
-                else {}
-            ),
+            **({"generationConfig": nested} if nested else {}),
         }
 
 
