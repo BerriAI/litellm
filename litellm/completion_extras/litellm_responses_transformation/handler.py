@@ -215,7 +215,9 @@ class ResponsesToCompletionBridgeHandler:
             request_data["cache"] = kwargs["cache"]
         if kwargs.get(HEADROOM_REQUEST_CONTEXT_KEY) is not None:
             request_data[HEADROOM_REQUEST_CONTEXT_KEY] = kwargs[HEADROOM_REQUEST_CONTEXT_KEY]
-        result: Final = responses(**request_data, **PROMPT_MANAGEMENT_APPLIED)
+        result: Final = responses(
+            **{**request_data, "num_retries": 0, "retry_policy": None}, **PROMPT_MANAGEMENT_APPLIED
+        )
 
         from litellm.types.utils import ModelResponse
 
@@ -334,7 +336,7 @@ class ResponsesToCompletionBridgeHandler:
         if kwargs.get(HEADROOM_REQUEST_CONTEXT_KEY) is not None:
             request_data[HEADROOM_REQUEST_CONTEXT_KEY] = kwargs[HEADROOM_REQUEST_CONTEXT_KEY]
         result: Final = await aresponses(
-            **request_data,
+            **{**request_data, "num_retries": 0, "retry_policy": None},
             **PROMPT_MANAGEMENT_APPLIED,
             aresponses=True,
             _agentic_loop_api_surface=CHAT_COMPLETION_AGENTIC_SURFACE,
