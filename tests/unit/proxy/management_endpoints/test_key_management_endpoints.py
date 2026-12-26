@@ -14610,6 +14610,40 @@ async def test_regenerate_links_a_legacy_aliasless_key_to_its_initial_archive(mo
 
 
 @pytest.mark.asyncio
+async def test_regenerate_moves_the_pass_through_jobs_of_the_key_to_its_new_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints import key_management_endpoints
+    from litellm.proxy.pass_through_endpoints.pass_through_ownership import PassThroughOwnership
+    from litellm.repositories.pass_through_object_owner_repository import PassThroughObjectOwnerRepository
+
+    database: Final = _make_regenerate_mock_prisma()
+    owners: Final = AsyncMock()
+    database.db.litellm_passthroughobjectowner = owners
+    monkeypatch.setattr(litellm, "store_audit_logs", False)
+    monkeypatch.setattr(
+        key_management_endpoints,
+        "pass_through_ownership",
+        PassThroughOwnership(repository=lambda: PassThroughObjectOwnerRepository(database)),
+    )
+
+    await _execute_virtual_key_regeneration(
+        prisma_client=database,
+        key_in_db=LiteLLM_VerificationToken(token="initial-token"),
+        hashed_api_key="initial-token",
+        key="initial-token",
+        data=None,
+        user_api_key_dict=_make_regenerate_user_api_key_dict(),
+        litellm_changed_by=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+    )
+
+    new_token: Final = database.db.litellm_verificationtoken.update.await_args.kwargs["data"]["token"]
+    owners.update_many.assert_awaited_once_with(where={"key_hash": "initial-token"}, data={"key_hash": new_token})
+
+
+@pytest.mark.asyncio
 async def test_regenerate_within_custom_key_policy_rotates_the_key():
     existing_key = _make_regenerate_existing_key()
     mock_prisma_client = _make_regenerate_mock_prisma()

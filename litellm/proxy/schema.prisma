@@ -2541,6 +2541,21 @@ model LiteLLM_BackgroundResponseCreator {
   @@index([created_at], map: "idx_background_response_creator_created_at")
 }
 
+model LiteLLM_PassThroughObjectOwner {
+  provider         String
+  provider_account String
+  kind             String
+  object_id        String
+  user_id          String?
+  team_id          String?
+  key_hash         String?
+  created_at       DateTime @default(now())
+
+  @@id([provider, provider_account, kind, object_id])
+  @@index([key_hash])
+  @@index([created_at])
+}
+
 model LiteLLM_Lens {
   reviews LiteLLM_LensReview[]
   id      String @id

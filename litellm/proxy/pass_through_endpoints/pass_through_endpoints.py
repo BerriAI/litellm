@@ -201,6 +201,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
+from litellm.proxy.pass_through_endpoints.pass_through_ownership import pass_through_ownership
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     PASSTHROUGH_FALLBACK_STATE,
     VectorStorePassthroughPlan,
@@ -1899,6 +1900,23 @@ async def _run_pre_call_hook(
         )
 
 
+def _builtin_route(request: Request) -> str:
+    return "" if request_dispatched_to_pass_through_endpoint(request) else get_request_route(request)
+
+
+async def _before_upstream_request(
+    request: Request,
+    url: httpx.URL,
+    query_params: Mapping[str, str] | None,
+    outbound_headers: Mapping[str, str],
+    caller: UserAPIKeyAuth,
+) -> None:
+    await pass_through_endpoint_logging.settle_background_response_before_delete(
+        request.method, str(url.copy_merge_params(query_params) if query_params else url), outbound_headers
+    )
+    pass_through_ownership.on_request(_builtin_route(request), url, caller)
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -2287,7 +2305,6 @@ async def pass_through_request(
             and request.method == "GET"
             and proxy_logging_obj.get_proxy_hook("managed_files") is not None
         ):
-            from litellm.proxy.auth.auth_utils import get_request_route
             from litellm.proxy.pass_through_endpoints.managed_id_rewriter import (
                 is_passthrough_list_route,
                 list_passthrough_ids_from_db,
@@ -2354,14 +2371,12 @@ async def pass_through_request(
             stream=stream,
         )
         forwarded_json_body: Final = _forwarded_json_body(upstream_body, request.method, request_sent_body(request))
-        await pass_through_endpoint_logging.settle_background_response_before_delete(
-            request.method,
-            str(
-                url.copy_merge_params(requested_query_params)  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
-                if requested_query_params
-                else url
-            ),
+        await _before_upstream_request(
+            request,
+            url,
+            requested_query_params,  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
             outbound_headers,
+            user_api_key_dict,
         )
 
         if stream:
@@ -2641,6 +2656,14 @@ async def pass_through_request(
         # failure-hook log payload below still reflects upstream error bodies.
         _content_modified = False
         response_body: dict | None = get_response_body(response)
+        pass_through_ownership.on_reply(
+            _builtin_route(request),
+            request.method,
+            url,
+            response.status_code,
+            response_body,  # pyright: ignore[reportUnknownArgumentType]  # get_response_body keeps its legacy untyped dict annotation
+            user_api_key_dict,
+        )
 
         failure_request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
@@ -2714,7 +2737,6 @@ async def pass_through_request(
             )
             _passthrough_managed_hook = proxy_logging_obj.get_proxy_hook("managed_files")
             if _passthrough_managed_hook is not None:
-                from litellm.proxy.auth.auth_utils import get_request_route
                 from litellm.proxy.pass_through_endpoints.managed_id_rewriter import (
                     rewrite_response_ids,
                 )

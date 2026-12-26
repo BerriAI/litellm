@@ -224,6 +224,7 @@ from litellm.proxy.mcp_server.db import (
 from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
     rotate_sso_identity_assertions_master_key,
 )
+from litellm.proxy.pass_through_endpoints.pass_through_ownership import pass_through_ownership
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.search_endpoints.search_tool_registry import rotate_search_tools_master_key
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
@@ -7589,6 +7590,7 @@ async def _execute_virtual_key_regeneration(
         previous_key_token=hashed_api_key,
         new_key_token=new_token_hash,
     )
+    await pass_through_ownership.key_regenerated(hashed_api_key, new_token_hash)
 
     # After credential invalidation, so a failure here can never keep the old key alive.
     await sync_key_regeneration_access_group_membership(
