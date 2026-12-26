@@ -3100,6 +3100,28 @@ def test_gemini_transcript_opened_response_is_closed_by_generation_complete() ->
     assert item_done["item"]["id"] == first["current_output_item_id"]
 
 
+def test_gemini_maps_the_two_vad_sensitivities():
+    """start_of_speech_sensitivity / end_of_speech_sensitivity reach Gemini's
+    automaticActivityDetection; values outside the enums are not forwarded."""
+    config = GeminiRealtimeConfig()
+
+    mapped = config.map_automatic_turn_detection(
+        {
+            "type": "server_vad",
+            "create_response": True,
+            "silence_duration_ms": 700,
+            "start_of_speech_sensitivity": "START_SENSITIVITY_LOW",
+            "end_of_speech_sensitivity": "END_SENSITIVITY_LOW",
+        }
+    )
+    assert mapped["startOfSpeechSensitivity"] == "START_SENSITIVITY_LOW"
+    assert mapped["endOfSpeechSensitivity"] == "END_SENSITIVITY_LOW"
+    assert mapped["silenceDurationMs"] == 700
+
+    rejected = config.map_automatic_turn_detection({"type": "server_vad", "end_of_speech_sensitivity": "TRES_BASSE"})
+    assert "endOfSpeechSensitivity" not in rejected
+
+
 _THINKING_LIVE_MODEL: Final = "gemini-synthetic-thinking-live"
 
 
