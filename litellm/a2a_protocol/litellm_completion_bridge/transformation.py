@@ -52,10 +52,10 @@ class A2AStreamingContext:
     Tracks task_id, context_id, and message accumulation.
     """
 
-    def __init__(self, request_id: str, input_message: Mapping[str, object]):
+    def __init__(self, request_id: str, input_message: Mapping[str, object], *, context_id: str | None = None):
         self.request_id = request_id
         self.task_id = str(uuid4())
-        self.context_id = str(uuid4())
+        self.context_id = context_id or str(uuid4())
         self.input_message = input_message
         self.accumulated_text = ""
         self.has_emitted_task = False
@@ -294,6 +294,9 @@ class A2ACompletionBridgeTransformation:
     def create_artifact_update_event(
         ctx: A2AStreamingContext,
         text: str,
+        *,
+        artifact_id: str | None = None,
+        append: bool = False,
     ) -> dict[str, object]:
         """
         Create an artifact update event with content.
@@ -301,18 +304,21 @@ class A2ACompletionBridgeTransformation:
         Args:
             ctx: Streaming context
             text: The text content for the artifact
+            artifact_id: Reuse this ID for all blocks of a single artifact.
+            append: Add this block to the existing artifact.
         """
         return {
             "id": ctx.request_id,
             "jsonrpc": "2.0",
             "result": {
                 "artifact": {
-                    "artifactId": str(uuid4()),
+                    "artifactId": artifact_id or str(uuid4()),
                     "name": "response",
                     "parts": [{"kind": "text", "text": text}],
                 },
                 "contextId": ctx.context_id,
                 "kind": "artifact-update",
+                **({"append": True} if append else {}),
                 "taskId": ctx.task_id,
             },
         }
