@@ -64,6 +64,10 @@ def _registered_entry(kwargs: Mapping[str, object]) -> Mapping[str, object] | No
     return _cost_map_entry(str(deployment["id"])) if deployment is not None else None
 
 
+def _declares_prices(entry: Mapping[str, object] | None) -> bool:
+    return entry is not None and any(entry.get(field) is not None for field in CustomPricingLiteLLMParams.model_fields)
+
+
 def _custom_fields(kwargs: Mapping[str, object], registered: Mapping[str, object] | None) -> Mapping[str, object]:
     return {
         field: kwargs[field]
@@ -145,7 +149,10 @@ def per_call_model_info(
         else row
     )
     catalog: Final = litellm.utils.without_overridden_price_variants(
-        _priced_for_mode(merged, registered or _cost_map_entry(str(row.get("key"))), mode), custom
+        _priced_for_mode(
+            merged, registered if _declares_prices(registered) else _cost_map_entry(str(row.get("key"))), mode
+        ),
+        custom,
     )
     return _MODEL_INFO.validate_python(
         {
@@ -187,8 +194,9 @@ def _tiers_with_flat_overrides(catalog: Mapping[str, object], custom: Mapping[st
 def _priced_for_mode(
     row: Mapping[str, object], priced_by: Mapping[str, object] | None, mode: Literal["chat", "embedding", "decisions"]
 ) -> Mapping[str, object]:
-    """A Decisions call takes the ``_decisions`` rates of the entry that prices it, the deployment's registered entry
-    on a Router call (which keeps them only for a direction the deployment leaves unpriced), else the cost map row."""
+    """A Decisions call takes the ``_decisions`` rates of the entry that prices it: the registered entry of a Router
+    deployment that sets its own prices (which keeps them only for a direction it leaves unpriced), else the cost map
+    row."""
     if mode != "decisions":
         return row
     return {**row, **decisions_pricing_fields(priced_by or {})}

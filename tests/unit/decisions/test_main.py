@@ -1020,8 +1020,11 @@ async def test_a_decisions_call_whose_metadata_has_a_key_that_is_not_text_is_ans
 
 
 @pytest.mark.asyncio
-async def test_a_request_input_price_on_a_priced_router_deployment_keeps_the_decisions_output_rate(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "deployment_prices", [{"input_cost_per_token": 0.00002}, {}], ids=["priced-deployment", "unpriced-deployment"]
+)
+async def test_a_request_input_price_on_a_router_deployment_keeps_the_decisions_output_rate(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deployment_prices: Mapping[str, float]
 ) -> None:
     monkeypatch.setitem(
         litellm.model_cost,
@@ -1037,7 +1040,7 @@ async def test_a_request_input_price_on_a_priced_router_deployment_keeps_the_dec
                     "model": "openai/gpt-6-luna",
                     "api_base": "https://openai.example/v1",
                     "api_key": "caller-key",
-                    "input_cost_per_token": 0.00002,
+                    **deployment_prices,
                 },
             }
         ]

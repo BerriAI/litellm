@@ -16527,6 +16527,21 @@ def test_a_router_litellm_proxy_chat_whose_malformed_price_drop_params_dropped_b
 
     assert response._hidden_params["response_cost"] == pytest.approx(0.00058)
 
+
+def test_a_priced_chat_call_whose_metadata_has_a_key_that_is_not_text_is_answered(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://openai.example/v1/chat/completions").mock(return_value=_cached_luna_chat_answer())
+
+    response: Final = litellm.completion(
+        model="openai/gpt-6-luna",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://openai.example/v1",
+        api_key="caller-key",
+        metadata={1: "x"},
+        input_cost_per_token=0.0001,
+    )
+
+    assert response.choices[0].message.content == "ok"
+
 class _PreCallParamsRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
