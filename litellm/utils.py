@@ -12982,6 +12982,7 @@ class ProviderConfigManager:
         )
         from litellm.llms.perplexity.search.transformation import PerplexitySearchConfig
         from litellm.llms.searchapi.search.transformation import SearchAPIConfig
+        from litellm.llms.searchdataapi.search.transformation import SearchDataAPISearchConfig
         from litellm.llms.searxng.search.transformation import SearXNGSearchConfig
         from litellm.llms.seltz.search.transformation import SeltzSearchConfig
         from litellm.llms.serper.search.transformation import SerperSearchConfig
@@ -13005,6 +13006,7 @@ class ProviderConfigManager:
             SearchProviders.LINKUP: LinkupSearchConfig,
             SearchProviders.DUCKDUCKGO: DuckDuckGoSearchConfig,
             SearchProviders.SEARCHAPI: SearchAPIConfig,
+            SearchProviders.SEARCHDATAAPI: SearchDataAPISearchConfig,
             SearchProviders.SERPER: SerperSearchConfig,
             SearchProviders.SELTZ: SeltzSearchConfig,
             SearchProviders.YOU_COM: YouComSearchConfig,
