@@ -20,7 +20,7 @@ from prometheus_client import REGISTRY
 
 import litellm
 from litellm.caching.dual_cache import DualCache
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, web_search_was_denied
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
@@ -30,7 +30,9 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import (
     CustomCodeGuardrail,
 )
+from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
 from litellm.proxy.policy_engine import policy_endpoints
+from litellm.proxy.utils import ProxyLogging
 from litellm.proxy.policy_engine.pipeline_executor import (
     PipelineExecutor,
     UndeliverableStreamRewrite,
@@ -2818,3 +2820,40 @@ async def test_the_pipeline_preview_runs_a_team_guardrail_for_its_own_team(monke
     )
 
     assert post.await_count == expected_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scan_raw_request", [False, True], ids=["live_request", "raw_scan"])
+@pytest.mark.parametrize(("decision", "denied"), [("deny", True), ("allow", False)])
+async def test_a_pipeline_tool_permission_step_keeps_its_web_search_denial_on_the_request(
+    decision: str, denied: bool, scan_raw_request: bool, monkeypatch: pytest.MonkeyPatch
+):
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="tools",
+        rules=[{"id": "search", "tool_name": "^web_search$", "decision": decision}],
+        default_action="allow",
+        on_disallowed_action="block",
+        event_hook=GuardrailEventHooks.pre_call,
+        scan_raw_request=scan_raw_request,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request: Final = {
+        "model": "bedrock-claude",
+        "messages": [{"role": "user", "content": "latest ai news"}],
+        "web_search_options": {},
+        "metadata": {},
+    }
+
+    result: Final = await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail="tools", on_fail="block", on_pass="next")],
+        mode="pre_call",
+        data=request,
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="acompletion",
+        policy_name="search-policy",
+        raw_request_snapshot=copy.deepcopy(request),
+    )
+    live_request: Final = ProxyLogging._handle_pipeline_result(result, data=request, policy_name="search-policy")
+
+    assert result.terminal_action == "allow", result
+    assert web_search_was_denied(live_request) is denied, live_request

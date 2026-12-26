@@ -19,6 +19,8 @@ from litellm.constants import LOGS_GUARDRAIL_INFORMATION_MARKER
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
+    record_web_search_denied,
+    web_search_was_denied,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
@@ -753,6 +755,10 @@ class PipelineExecutor:
                     request_data=data,
                     entries=recorded_guardrail_information(hook_input)[snapshot_entries_before:],
                 )
+                if web_search_was_denied(hook_input):
+                    record_web_search_denied(
+                        cast(dict[str, object], data)  # cast-ok: the request payload is str-keyed
+                    )
             if step_completed or step_exc is not None:
                 from litellm.proxy.utils import ProxyLogging
 
