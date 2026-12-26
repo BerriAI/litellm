@@ -16,6 +16,7 @@ from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.llm_shield_proxy 
     LLMShieldProxyGuardrail,
 )
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
+from litellm.types.google_genai.main import GenerateContentResponse
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import (
     FunctionCallArgumentsDeltaEvent,
@@ -1750,7 +1751,7 @@ class TestAnthropicStreamRestoration:
         thinking = {"type": "thinking_delta", "thinking": "[EMAIL_1]"}
         frames = [
             _sse({"type": "content_block_delta", "index": 0, "delta": thinking}),
-            b'data: {"candidates": [{"content": {"parts": [{"text": "[EMAIL_1]"}]}}]}\n\n',
+            b'data: {"generated_text": "[EMAIL_1]"}\n\n',
             b"data: not json\n\n",
         ]
 
@@ -1781,6 +1782,237 @@ class TestAnthropicStreamRestoration:
 
         deltas = [e["delta"]["text"] for e in _sse_events(out) if e["type"] == "content_block_delta"]
         assert "".join(deltas) == "Mail a@example.com"
+
+
+def _gemini_event(*parts: dict, finish: str | None = None, index: int | None = None) -> bytes:
+    candidate = {
+        **({"content": {"parts": list(parts), "role": "model"}} if parts else {}),
+        **({"finishReason": finish} if finish else {}),
+        **({"index": index} if index is not None else {}),
+    }
+    return f"data: {json.dumps({'candidates': [candidate]})}\n\n".encode()
+
+
+def _gemini_parts(out: list, index: int = 0) -> list[dict]:
+    return [
+        part
+        for event in _sse_events(out)
+        for candidate in event["candidates"]
+        if candidate.get("index", 0) == index
+        for part in candidate.get("content", {}).get("parts", [])
+    ]
+
+
+def _gemini_text(out: list, index: int = 0) -> str:
+    return "".join(part.get("text", "") for part in _gemini_parts(out, index))
+
+
+class TestGeminiGenerateContent:
+    """Gemini's native shape: `contents` in, `candidates` out, and raw SSE when streamed."""
+
+    EMAIL = "jane.doe@example.com"
+    VAULT = {"[EMAIL_1]": "a@example.com"}
+
+    async def _redacted(self, data: dict) -> tuple[dict, list[list[str]]]:
+        guardrail = _guardrail()
+        sent = _redacting_shield(guardrail, {self.EMAIL: "[EMAIL_1]"})
+        result = await guardrail.async_pre_call_hook(
+            user_api_key_dict=None, cache=None, data=data, call_type="agenerate_content"
+        )
+        return result, sent
+
+    @pytest.mark.asyncio
+    async def test_every_text_of_the_request_is_redacted_and_the_rest_is_left_alone(self):
+        def body(value: str) -> dict:
+            return {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": value},
+                            {"inlineData": {"mimeType": "image/png", "data": self.EMAIL}},
+                            {"fileData": {"mimeType": "image/png", "fileUri": self.EMAIL}},
+                        ],
+                    },
+                    {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionCall": {"name": self.EMAIL, "args": {"to": [value], "count": 2}},
+                                "thoughtSignature": self.EMAIL,
+                            },
+                            {"executableCode": {"language": "PYTHON", "code": value}},
+                            {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": value}},
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "functionResponse": {
+                                    "name": self.EMAIL,
+                                    "response": {"rows": [{"mail": value}]},
+                                    "parts": [{"inlineData": {"mimeType": "image/png", "data": self.EMAIL}}],
+                                }
+                            }
+                        ],
+                    },
+                ],
+                "systemInstruction": {"parts": [{"text": value}]},
+                "tools": [
+                    {
+                        "functionDeclarations": [
+                            {
+                                "name": self.EMAIL,
+                                "description": value,
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {"to": {"type": "STRING", "description": value}},
+                                },
+                                "responseJsonSchema": {"type": "object", "title": value},
+                            }
+                        ]
+                    }
+                ],
+                "generationConfig": {"temperature": 0.2, "stopSequences": [self.EMAIL]},
+            }
+
+        data, sent = await self._redacted(body(self.EMAIL))
+
+        data.pop("litellm_metadata")
+        assert data == body("[EMAIL_1]")
+        privileged, caller = sent
+        assert (len(privileged), len(caller)) == (4, 5)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            lambda text: {"contents": text},
+            lambda text: {"contents": [text]},
+            lambda text: {"contents": {"parts": {"text": text}}},
+            lambda text: {"contents": [{"role": "user", "parts": [text]}]},
+            lambda text: {"contents": [{"parts": [{"function_response": {"response": {"mail": text}}}]}]},
+            lambda text: {"system_instruction": {"parts": [{"text": text}]}},
+            lambda text: {"tools": [{"function_declarations": [{"description": text}]}]},
+            lambda text: {"extra_body": {"contents": [{"parts": [{"text": text}]}]}},
+        ],
+    )
+    async def test_the_other_spellings_of_the_request_are_redacted(self, shape):
+        data, _ = await self._redacted(shape(self.EMAIL))
+
+        data.pop("litellm_metadata", None)
+        assert data == shape("[EMAIL_1]")
+
+    @pytest.mark.asyncio
+    async def test_arguments_nested_too_deep_to_inspect_block_the_request(self):
+        nested: dict = {"to": self.EMAIL}
+        for _ in range(100):
+            nested = {"inner": nested}
+
+        with pytest.raises(GuardrailRaisedException, match="nests deeper"):
+            await self._redacted({"contents": [{"parts": [{"functionCall": {"name": "send", "args": nested}}]}]})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_model", [True, False])
+    async def test_a_whole_reply_is_restored_in_a_copy(self, as_model: bool):
+        def body(value: str) -> dict:
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": f"Mail {value}"},
+                                {"functionCall": {"name": "send", "args": {"to": [value]}}},
+                                {"inlineData": {"mimeType": "image/png", "data": "[EMAIL_1]"}},
+                            ],
+                        },
+                        "finishReason": "STOP",
+                    },
+                    {"content": {"role": "model", "parts": [{"text": value}]}, "index": 1},
+                ],
+                "usageMetadata": {"totalTokenCount": 3},
+            }
+
+        guardrail, _ = _shielded(self.VAULT)
+        reply = GenerateContentResponse(**body("[EMAIL_1]")) if as_model else body("[EMAIL_1]")
+
+        restored = await guardrail.async_post_call_success_hook(
+            data={"contents": []}, user_api_key_dict=None, response=reply
+        )
+
+        assert _field(restored, "candidates") == body("a@example.com")["candidates"]
+        assert _field(reply, "candidates") == body("[EMAIL_1]")["candidates"]
+
+    @pytest.mark.asyncio
+    async def test_a_placeholder_split_across_events_is_restored_as_the_stream_runs(self):
+        guardrail, _ = _shielded(self.VAULT)
+        frames = [_gemini_event({"text": t}) for t in ("Mail [EMA", "IL_1] now")]
+
+        out = await _restore_stream(guardrail, [*frames, _gemini_event({"text": "."}, finish="STOP")])
+
+        assert [_gemini_text([frame]) for frame in out] == ["Mail ", "a@example.com now", "."]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "last",
+        [
+            [_gemini_event({"text": " a["}, finish="STOP")],
+            [_gemini_event({"text": " a["}), _gemini_event({"text": "", "thoughtSignature": "sig"}, finish="STOP")],
+            [_gemini_event({"text": " a["}), _gemini_event(finish="STOP")],
+            [_gemini_event({"text": " a["})],
+        ],
+        ids=["with the last text", "with an empty signed part", "with an event without content", "stream cut short"],
+    )
+    async def test_held_text_is_not_lost_when_the_stream_ends(self, last: list[bytes]):
+        guardrail, _ = _shielded(self.VAULT)
+
+        out = await _restore_stream(guardrail, [_gemini_event({"text": "[EMAIL_1]"}), *last])
+
+        assert _gemini_text(out) == "a@example.com a["
+
+    @pytest.mark.asyncio
+    async def test_held_text_goes_out_before_a_part_of_another_kind(self):
+        """Clients join thoughts and answer text separately, and a call ends the text before it."""
+        guardrail, _ = _shielded(self.VAULT)
+        call = {"functionCall": {"name": "send", "args": {"to": "[EMAIL_1]"}}}
+
+        out = await _restore_stream(
+            guardrail,
+            [
+                _gemini_event({"text": "think [", "thought": True}),
+                _gemini_event({"text": "say ["}),
+                _gemini_event(call, finish="STOP"),
+            ],
+        )
+
+        assert _gemini_parts(out) == [
+            {"text": "think ", "thought": True},
+            {"text": "[", "thought": True},
+            {"text": "say "},
+            {"text": "["},
+            {"functionCall": {"name": "send", "args": {"to": "a@example.com"}}},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_candidates_do_not_share_a_window(self):
+        guardrail, _ = _shielded(self.VAULT)
+        events = [("one [EMA", None), ("two [EMA", 1), ("IL_1]", None), ("IL_1]", 1)]
+
+        out = await _restore_stream(guardrail, [_gemini_event({"text": text}, index=at) for text, at in events])
+
+        assert (_gemini_text(out), _gemini_text(out, 1)) == ("one a@example.com", "two a@example.com")
+
+    @pytest.mark.asyncio
+    async def test_streamed_media_and_usage_are_left_alone(self):
+        guardrail, _ = _shielded(self.VAULT)
+        media = {"inlineData": {"mimeType": "image/png", "data": "[EMAIL_1]"}}
+        frames = [_gemini_event(media), b'data: {"candidates": [], "usageMetadata": {"totalTokenCount": 3}}\n\n']
+
+        out = await _restore_stream(guardrail, frames)
+
+        assert _sse_events(out) == _sse_events(frames)
 
 
 class TestResponsesStreamRestoration:

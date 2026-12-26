@@ -13,16 +13,28 @@ from .payload import (
     as_object,
     collect,
     collect_entry,
+    collect_gemini_part,
     collect_json_input,
     collect_json_leaves,
     collect_text_parts,
     is_container,
     read_list,
+    repeated_field,
 )
 
 PRIVILEGED_ROLES: Final = frozenset({"system", "developer"})
 
 MAX_CONTENT_DEPTH: Final = 8
+
+TOOL_SCHEMA_FIELDS: Final = (
+    "parameters",
+    "input_schema",
+    "parametersJsonSchema",
+    "parameters_json_schema",
+    "response",
+    "responseJsonSchema",
+    "response_json_schema",
+)
 
 SCHEMA_STRUCTURAL_KEYWORDS: Final = frozenset(
     (
@@ -154,6 +166,31 @@ def collect_system(data: MutableRequest, slots: SlotSink) -> None:
     collect_text_parts(data, "system", slots)
 
 
+def collect_gemini_turns(data: MutableRequest, key: str, slots: SlotSink) -> None:
+    """Collects the text of the Gemini turns at `key`, where a turn or a part may be a bare string."""
+    collect(data, key, slots)
+    turns: Final = repeated_field(data.get(key))
+    for turn_index, entry in enumerate(turns):
+        collect_entry(turns, turn_index, slots)
+        turn = as_object(entry)
+        if turn is None:
+            continue
+        collect(turn, "parts", slots)
+        parts = repeated_field(turn.get("parts"))
+        for part_index, part_entry in enumerate(parts):
+            collect_entry(parts, part_index, slots)
+            part = as_object(part_entry)
+            if part is not None:
+                collect_gemini_part(part, slots, strict=True)
+
+
+def collect_gemini_fields(data: MutableRequest, slots: SlotSink, privileged: SlotSink) -> None:
+    """Gemini's generateContent sends its text in `contents` and `systemInstruction`."""
+    collect_gemini_turns(data, "contents", slots)
+    collect_gemini_turns(data, "systemInstruction", privileged)
+    collect_gemini_turns(data, "system_instruction", privileged)
+
+
 def collect_responses_fields(data: MutableRequest, slots: SlotSink, privileged: SlotSink) -> None:
     """The Responses API sends text outside `messages`, in `instructions` and `input`.
 
@@ -195,19 +232,25 @@ def collect_tool_definitions(data: MutableRequest, slots: SlotSink, privileged: 
     restorable from the reply. `enum` and `const` values are the exception, and go to the
     caller's vault -- see `SCHEMA_LITERAL_KEYWORDS`. Names and types are left as sent.
 
-    Covers Chat `tools[].function`, the legacy `functions[]`, and the flat tool shape the
-    Responses API and Anthropic share, whose schema is `parameters` or `input_schema`.
+    Covers Chat `tools[].function`, the legacy `functions[]`, the flat tool shape the
+    Responses API and Anthropic share, whose schema is `parameters` or `input_schema`, and
+    Gemini's `tools[].functionDeclarations[]`.
     """
     for key in ("tools", "functions"):
-        for entry in as_array(data.get(key)) or ():
+        for entry in repeated_field(data.get(key)):
             tool = as_object(entry)
             if tool is None:
                 continue
-            function = as_object(tool.get("function"))
-            for holder in (tool, function) if function is not None else (tool,):
+            declared = (
+                tool,
+                tool.get("function"),
+                *repeated_field(tool.get("functionDeclarations")),
+                *repeated_field(tool.get("function_declarations")),
+            )
+            for holder in filter(None, map(as_object, declared)):
                 collect(holder, "description", privileged)
-                collect_schema_text(holder.get("parameters"), slots, privileged)
-                collect_schema_text(holder.get("input_schema"), slots, privileged)
+                for field in TOOL_SCHEMA_FIELDS:
+                    collect_schema_text(holder.get(field), slots, privileged)
 
 
 def collect_schema_text(schema: object, slots: SlotSink, privileged: SlotSink) -> None:
@@ -330,7 +373,7 @@ def locate_request_texts(
 
     The split exists because the response is restored against one vault only.
     Server-authored spans -- system and developer turns, Anthropic's top-level
-    `system`, the Responses API `instructions`, tool and output schemas -- go into a
+    `system`, Gemini's `systemInstruction`, the Responses API `instructions`, tool and output schemas -- go into a
     vault nothing is ever restored against, so a caller who gets the model to
     echo one of their placeholders back receives the placeholder, not the value
     behind it. End-user identifiers go there too: nothing in a reply needs them.
@@ -357,6 +400,7 @@ def locate_request_texts(
                 collect_content(message, sink)
                 collect_participant_name(message, sink)
                 collect_tool_arguments(message, sink)
+        collect_gemini_fields(payload, slots, privileged)
         collect_responses_fields(payload, slots, privileged)
         collect_prompt(payload, slots)
         collect_system(payload, privileged)
