@@ -925,3 +925,58 @@ def test_metadata_callers_never_log_in_for_a_declared_chatgpt_deployment(
         .group("codex")
     )
     assert group is not None and group.providers == ["chatgpt"]
+
+
+@pytest.mark.parametrize(
+    ("api_base", "env_var", "provider"),
+    [
+        ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "groq"),
+        ("https://api.perplexity.ai", "PERPLEXITYAI_API_KEY", "perplexity"),
+        ("https://api.deepinfra.com/v1/openai", "DEEPINFRA_API_KEY", "deepinfra"),
+        ("https://api.mistral.ai/v1", "MISTRAL_API_KEY", "mistral"),
+        ("https://api.tokenfactory.nebius.com/v1", "NEBIUS_API_KEY", "nebius"),
+    ],
+)
+@pytest.mark.parametrize(("caller_key", "expected_key"), [("caller-key", "caller-key"), (None, "env-key")])
+def test_known_endpoint_api_base_returns_the_callers_api_key_over_the_env_key(
+    api_base: str,
+    env_var: str,
+    provider: str,
+    caller_key: str | None,
+    expected_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(env_var, "env-key")
+
+    _, resolved_provider, key, base = get_llm_provider(model="some-model", api_base=api_base, api_key=caller_key)
+
+    assert (resolved_provider, key, base) == (provider, expected_key, api_base)
+
+
+@pytest.mark.parametrize(
+    ("params_key", "params_base", "expected"),
+    [
+        ("caller-key", "http://caller-proxy.example", ("caller-key", "http://caller-proxy.example")),
+        ("caller-key", None, ("caller-key", "http://env-proxy.example")),
+        (None, "http://caller-proxy.example", ("env-key", "http://env-proxy.example")),
+        (None, None, ("env-key", "http://env-proxy.example")),
+    ],
+    ids=["key-and-base", "key-only", "base-only-keeps-env-pair", "neither"],
+)
+def test_use_litellm_proxy_resolves_the_key_and_base_carried_in_litellm_params(
+    params_key: str | None,
+    params_base: str | None,
+    expected: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "env-key")
+    monkeypatch.setenv("LITELLM_PROXY_API_BASE", "http://env-proxy.example")
+
+    _, provider, key, base = get_llm_provider(
+        model="openai/gpt-5.4-mini",
+        litellm_params=LiteLLM_Params(
+            model="openai/gpt-5.4-mini", use_litellm_proxy=True, api_key=params_key, api_base=params_base
+        ),
+    )
+
+    assert (provider, key, base) == ("litellm_proxy", *expected)

@@ -389,6 +389,7 @@ def image_generation(
             model=model,
             custom_llm_provider=custom_llm_provider,
             api_base=api_base,
+            api_key=api_key,
             litellm_params=chatgpt_params,
         )
         model_response.hidden_params["model"] = model
