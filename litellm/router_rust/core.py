@@ -5870,7 +5870,11 @@ class _Driver:
                     deployment_id, failure, uncounted=True, batch_api=_is_batch_api_call(self._plan)
                 )
                 done: Final = await core._drive_cache_steps(report)  # pyright: ignore[reportPrivateUsage]  # see above
-                _ = core.cooled_down(done, deployment_id, error.status_code)
+                cooled: Final = core.cooled_down(done, deployment_id, error.status_code)
+                if error.request.method in ("MODEL_RATE_LIMIT_CHECK", "IO_TOKEN_RATE_LIMIT_CHECK"):
+                    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+                    inherit: Final = cooled or params.get("num_retries") is not None
+                    error.num_retries = None if inherit else 0  # rebind-ok: _failed stamps deployment retries next
         return {**self._failed(step, deployment, call, error), "recorded": True}
 
     def _pick_kwargs(self, step: Mapping[str, object]) -> Mapping[str, object]:
