@@ -255,6 +255,8 @@ from litellm.utils import ProviderConfigManager, aresolve_api_key_secret_referen
 from litellm.vector_stores.fallbacks import native_store_id
 
 from .passthrough_endpoint_router import PassthroughEndpointRouter
+from .provider_pass_through import check_and_send
+from .providers.cohere import COHERE
 
 if TYPE_CHECKING:
     from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
@@ -848,45 +850,9 @@ async def cohere_proxy_route(
     """
     [Docs](https://docs.litellm.ai/docs/pass_through/cohere)
     """
-    base_target_url: Final = os.getenv("COHERE_API_BASE") or "https://api.cohere.com"
-    encoded_endpoint = httpx.URL(endpoint).path
-
-    # Ensure endpoint starts with '/' for proper URL construction
-    if not encoded_endpoint.startswith("/"):
-        encoded_endpoint = "/" + encoded_endpoint
-
-    # Construct the full target URL using httpx, preserving any base path
-    # prefix that the operator configured on base_target_url.
-    base_url: Final = httpx.URL(base_target_url)
-    updated_url: Final = base_url.copy_with(
-        path=HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, encoded_endpoint)
+    return await check_and_send(
+        COHERE, endpoint, passthrough_endpoint_router, request, fastapi_response, user_api_key_dict
     )
-
-    # Add or update query parameters
-    cohere_api_key: Final = passthrough_endpoint_router.get_credentials(
-        custom_llm_provider="cohere",
-        region_name=None,
-    )
-
-    ## check for streaming
-    is_streaming_request = False
-    if "stream" in str(updated_url):
-        is_streaming_request = True
-
-    ## CREATE PASS-THROUGH
-    endpoint_func: Final = create_pass_through_route(
-        endpoint=endpoint,
-        target=str(updated_url),
-        custom_headers={"Authorization": f"Bearer {cohere_api_key}"},
-        is_streaming_request=is_streaming_request,
-    )  # dynamically construct pass-through endpoint based on incoming path
-    received_value: Final = await endpoint_func(
-        request,
-        fastapi_response,
-        user_api_key_dict,
-    )
-
-    return received_value
 
 
 def _fal_target(endpoint: str) -> httpx.URL:
