@@ -3600,6 +3600,13 @@ def test_a_provider_specific_header_counts_only_on_routes_that_send_it(
         pytest.param("gemini/gemini-4-neon", "x-goog-api-key", "agenerate_content", False, id="gemini_native"),
         pytest.param("anthropic/claude-opus-5-5", "x-api-key", "aanthropic_messages", True, id="anthropic_messages"),
         pytest.param("anthropic/claude-opus-5-5", "x-api-key", "acompletion", False, id="anthropic_chat"),
+        pytest.param("gemini/gemini-4-neon", "Authorization", "acompletion", True, id="gemini_chat_authorization"),
+        pytest.param("gemini/gemini-4-neon", "Authorization", "aembedding", True, id="gemini_embeddings_authorization"),
+        pytest.param("gemini/gemini-4-neon", "Authorization", "aresponses", True, id="gemini_responses_authorization"),
+        pytest.param(
+            "anthropic/claude-opus-5-5", "Authorization", "aanthropic_messages", True, id="anthropic_messages_bearer"
+        ),
+        pytest.param("anthropic/claude-opus-5-5", "Authorization", "acompletion", True, id="anthropic_chat_bearer"),
     ],
 )
 def test_a_caller_credential_header_counts_only_on_routes_that_send_it(
@@ -3682,6 +3689,27 @@ def test_a_blank_router_default_header_is_the_deployment_own_credential(field: s
     details: Final = {"litellm_params": {field: {"x-api-key": ""}}, "call_type": "aanthropic_messages"}
 
     assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is False
+
+
+def test_a_caller_headers_entry_under_a_router_default_extra_header_does_not_count() -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"}
+    )
+    router_defaults: Final = {"extra_headers": {"x-api-key": "default-key"}}
+    sent: Final = {"extra_headers": {"x-api-key": "default-key"}, "headers": {"x-api-key": "caller-key"}}
+    details: Final = {"litellm_params": sent, "call_type": "aanthropic_messages"}
+
+    assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is False
+
+
+def test_a_whitespace_caller_value_matches_the_blank_one_the_deployment_sends() -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={"model": "anthropic/claude-opus-5-5", "api_key": "configured-key", "headers": {"x-api-key": ""}},
+    )
+    details: Final = {"litellm_params": {"extra_headers": {"x-api-key": "   "}}, "call_type": "aanthropic_messages"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is False
 
 
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
@@ -3913,6 +3941,11 @@ def test_a_caller_x_api_key_does_not_count_when_the_deployment_sends_its_claude_
     [
         pytest.param({"headers": {"Authorization": "caller-token"}}, False, id="headers_field_under_deployment_header"),
         pytest.param({"extra_headers": {"Authorization": "caller-token"}}, True, id="extra_headers_replace_deployment"),
+        pytest.param(
+            {"extra_headers": {"X-Trace": "trace"}, "headers": {"Authorization": "caller-token"}},
+            True,
+            id="caller_extra_headers_replace_the_deployment_ones_so_headers_reach",
+        ),
     ],
 )
 def test_a_caller_header_the_deployment_extra_headers_override_does_not_count(

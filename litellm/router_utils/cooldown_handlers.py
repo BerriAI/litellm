@@ -163,20 +163,28 @@ class _CallerHeaders:
     call_types: frozenset[str]
 
 
-_OPENAI_CALLER_HEADERS: Final = _CallerHeaders(_OPENAI_CREDENTIAL_HEADERS, _OPENAI_HEADER_CALL_TYPES)
-_CALLER_HEADERS_BY_PROVIDER: Final[Mapping[str, _CallerHeaders]] = MappingProxyType(
+_OPENAI_CALLER_HEADERS: Final = (_CallerHeaders(_OPENAI_CREDENTIAL_HEADERS, _OPENAI_HEADER_CALL_TYPES),)
+_CALLER_HEADERS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerHeaders, ...]]] = MappingProxyType(
     {
         "openai": _OPENAI_CALLER_HEADERS,
         "text-completion-openai": _OPENAI_CALLER_HEADERS,
-        "gemini": _CallerHeaders(
-            frozenset({"x-goog-api-key"}), _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _EMBEDDING_CALL_TYPES
+        "gemini": (
+            _CallerHeaders(
+                frozenset({"x-goog-api-key", "authorization"}),
+                _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _EMBEDDING_CALL_TYPES,
+            ),
         ),
-        "anthropic": _CallerHeaders(frozenset({"x-api-key"}), _NATIVE_MESSAGES_CALL_TYPES),
+        "anthropic": (
+            _CallerHeaders(frozenset({"x-api-key"}), _NATIVE_MESSAGES_CALL_TYPES),
+            _CallerHeaders(frozenset({"authorization"}), _NATIVE_MESSAGES_CALL_TYPES | _CHAT_CALL_TYPES),
+        ),
     }
 )
 _NO_HEADERS: Final[frozenset[str]] = frozenset()
 _PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
-    itertools.chain.from_iterable(headers.names for headers in _CALLER_HEADERS_BY_PROVIDER.values())
+    itertools.chain.from_iterable(
+        rule.names for rule in itertools.chain.from_iterable(_CALLER_HEADERS_BY_PROVIDER.values())
+    )
 )
 _API_KEY_HEADERS: Final = ("x-api-key", "api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
@@ -1086,7 +1094,7 @@ def is_caller_credential_failure(
                 provider or "",
                 call_type,
                 _sends_its_own_credential(deployment, provider or "", call_type),
-                _deployment_extra_header_names(deployment),
+                _call_extra_header_names(call_params, deployment),
             )
             if _blamed(_AUTH_REJECTED, status)
             else ()
@@ -1111,12 +1119,12 @@ def _caller_credential_headers(
     """The credential headers the caller sent that the provider authenticates the call with on this route: only
     the provider and route pairs whose handler sends the caller's value in place of the deployment's own."""
     native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
-    caller_headers: Final = _CALLER_HEADERS_BY_PROVIDER.get(provider)
-    read_by_provider: Final = (
-        caller_headers.names - (_KEY_HEADERS if sends_own_credential else _NO_HEADERS)
-        if caller_headers is not None and call_type in caller_headers.call_types
-        else _NO_HEADERS
+    routed: Final = frozenset(
+        itertools.chain.from_iterable(
+            rule.names for rule in _CALLER_HEADERS_BY_PROVIDER.get(provider, ()) if call_type in rule.call_types
+        )
     )
+    read_by_provider: Final = routed - (_KEY_HEADERS if sends_own_credential else _NO_HEADERS)
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))
         for entry in _provider_specific_entries(
@@ -1182,13 +1190,14 @@ def _credential_header_mappings(sources: Sequence[Mapping[str, object]]) -> tupl
 
 
 def _credential_headers(headers: object) -> Mapping[str, str]:
-    """A blank value still replaces any other value of that header on the wire, so it is kept on both sides."""
+    """Values as they go on the wire, stripped, and a blank one still replaces any other value of that header, so it
+    is kept on both sides."""
     mapping: Final = as_str_mapping(headers)
     if mapping is None:
         return MappingProxyType({})
     return MappingProxyType(
         {
-            name.lower(): value
+            name.lower(): value.strip()
             for name, value in _HEADERS_ADAPTER.validate_python(mapping).items()
             if isinstance(name, str) and name.lower() in _PROVIDER_CREDENTIAL_HEADERS and isinstance(value, str)
         }
@@ -1244,9 +1253,16 @@ def _is_claude_oauth_token(api_key: object) -> bool:
     return isinstance(own_key, str) and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
 
 
-def _deployment_extra_header_names(deployment: Deployment) -> frozenset[str]:
-    """The headers the deployment's own ``extra_headers`` set, which litellm applies over a caller's ``headers``."""
-    return frozenset(_credential_headers(deployment.litellm_params.model_dump(exclude_none=True).get("extra_headers")))
+def _call_extra_header_names(call_params: Mapping[str, object], deployment: Deployment) -> frozenset[str]:
+    """The headers the call's ``extra_headers`` set, which litellm applies over a caller's ``headers``: the request's
+    own ``extra_headers`` (the caller's or the router default's) when it has them, else the deployment's."""
+    sent: Final = call_params.get("extra_headers")
+    applied: Final = (
+        sent
+        if as_str_mapping(sent) is not None
+        else deployment.litellm_params.model_dump(exclude_none=True).get("extra_headers")
+    )
+    return frozenset(_credential_headers(applied))
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:
