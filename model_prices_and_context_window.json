@@ -83127,6 +83127,117 @@
         "supports_system_messages": true,
         "supports_tool_choice": true
     },
+    "pareto/deepseek/deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 2.7e-09,
+        "input_cost_per_token": 1.35e-07,
+        "litellm_provider": "pareto",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 1.35e-09,
+            "input_cost_per_token": 6.75e-08,
+            "output_cost_per_token": 2.7e-07,
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-01:00",
+                        "04:00-06:00",
+                        "10:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 5.4e-07,
+        "source": "https://api.paretoinference.com/v1/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true
+    },
+    "pareto/deepseek/deepseek-v4.1-flash-1214": {
+        "cache_read_input_token_cost": 2.7e-09,
+        "input_cost_per_token": 1.35e-07,
+        "litellm_provider": "pareto",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 1.35e-09,
+            "input_cost_per_token": 6.75e-08,
+            "output_cost_per_token": 2.7e-07,
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-01:00",
+                        "04:00-06:00",
+                        "10:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 5.4e-07,
+        "source": "https://api.paretoinference.com/v1/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "pareto/z-ai/glm-5.3-flash": {
+        "cache_read_input_token_cost": 1.404e-08,
+        "input_cost_per_token": 5.265e-08,
+        "litellm_provider": "pareto",
+        "max_input_tokens": 917504,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 2.115e-07,
+        "source": "https://api.paretoinference.com/v1/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true
+    },
+    "pareto/deepseek-v4.1-flash": {
+        "alias_of": "pareto/deepseek/deepseek-v4.1-flash"
+    },
+    "pareto/deepseek-v4.1-flash-1214": {
+        "alias_of": "pareto/deepseek/deepseek-v4.1-flash-1214"
+    },
+    "pareto/glm-5.3-flash": {
+        "alias_of": "pareto/z-ai/glm-5.3-flash"
+    },
     "xai/grok-4.20-0309-non-reasoning": {
         "supported_modalities": ["text", "image"],
         "cache_read_input_token_cost": 2e-07,
