@@ -28,6 +28,7 @@ _VERTEX_LOCATION: Final = "us-east5"
 _ENABLED: Final[dict[str, JsonValue]] = {"type": "enabled", "budget_tokens": 1024}
 _EPHEMERAL: Final[dict[str, JsonValue]] = {"type": "ephemeral"}
 _SIGNED: Final = thinking_block(THINKING, SIGNATURE)
+_SECOND_SIGNED: Final = thinking_block("gamma delta", "scripted-signature-" + "t" * 32)
 _REDACTED: Final[dict[str, JsonValue]] = {"type": "redacted_thinking", "data": "scripted-redacted-" + "r" * 32}
 _BLANK_REDACTED: Final[dict[str, JsonValue]] = {"type": "redacted_thinking", "data": " "}
 _ROUTES: Final[tuple[Route, ...]] = ("anthropic", "bedrock_invoke", "claude_platform", "vertex_ai", "azure_ai")
@@ -146,6 +147,21 @@ def test_block_in_content_and_thinking_blocks_reaches_claude_once_in_order(gatew
             assistant={"content": [_REDACTED, _text(answer(marker))], "thinking_blocks": [_SIGNED, _REDACTED]},
         )
     assert sent == (_SIGNED, _REDACTED, _text(answer(marker)))
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_thinking_blocks_beside_text_only_content_reach_claude_in_order(gateway: Gateway, route: Route) -> None:
+    marker: Final = uuid.uuid4().hex
+    with wire_server(standard_peer) as wire, gateway.scenario() as scenario:
+        model: Final = _deployment(scenario, route, wire.url, gateway.upstream_url)
+        sent: Final = _replayed_turn(
+            gateway,
+            wire,
+            model=model,
+            marker=marker,
+            assistant={"content": [_text(answer(marker))], "thinking_blocks": [_SIGNED, _REDACTED, _SECOND_SIGNED]},
+        )
+    assert sent == (_SIGNED, _REDACTED, _SECOND_SIGNED, _text(answer(marker)))
 
 
 def test_streamed_thinking_replayed_in_content_reaches_claude_without_its_index(gateway: Gateway) -> None:
