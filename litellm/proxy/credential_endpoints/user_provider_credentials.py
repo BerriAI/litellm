@@ -8,7 +8,7 @@ negative marker so an unconnected user does not hit the DB per request.
 """
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -40,6 +40,7 @@ from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
 
 if TYPE_CHECKING:
+    from prisma import Prisma
     from prisma import models as prisma_models
 
     from litellm.proxy.utils import PrismaClient
@@ -53,6 +54,18 @@ class GithubCopilotUserConnectionPayload(BaseModel):
     access_token: str = Field(repr=False)
     github_login: str
     github_host: str = GITHUB_COPILOT_DEFAULT_HOST
+
+
+class DeletedUserProviderLogin(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    user_id: str
+    credential_name: str
+
+
+_DELETE_USERS_LOGINS_SQL: Final = (
+    'DELETE FROM "LiteLLM_UserProviderCredentials" WHERE user_id = ANY($1::text[]) RETURNING user_id, credential_name'
+)
 
 
 class _UserProviderCredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_UserProviderCredentials"]):
@@ -175,6 +188,14 @@ async def delete_user_provider_credentials_for_credential(
     user_ids: Final = tuple(dict.fromkeys(row.user_id for row in rows))
     await _table(prisma_client).delete_many(where={"credential_name": credential_name})
     return user_ids
+
+
+async def delete_user_provider_credentials_for_users(
+    tx: "Prisma", user_ids: Collection[str]
+) -> tuple[DeletedUserProviderLogin, ...]:
+    """Delete every login the users saved, whatever the provider. The caller tombstones each
+    returned login's cache entry once ``tx`` commits."""
+    return tuple(await tx.query_raw(_DELETE_USERS_LOGINS_SQL, sorted(user_ids), model=DeletedUserProviderLogin))
 
 
 async def list_user_provider_credentials(
