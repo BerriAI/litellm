@@ -621,29 +621,38 @@ class _PooledTransaction:
 
     def __init__(self) -> None:
         self._statements_since_begin = 1
+        self._isolation = "READ COMMITTED"
+        self.isolation_of_reads: set[str] = set()
 
     async def execute_raw(self, query: str, /, *args: object) -> int:
         if query.startswith("SET TRANSACTION") and self._statements_since_begin:
             raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+        if query == "ROLLBACK":
+            self._isolation = "READ COMMITTED"
+        elif query.startswith(("BEGIN", "SET TRANSACTION")):
+            self._isolation = query.partition("ISOLATION LEVEL ")[2] or self._isolation
         self._statements_since_begin = 0 if query.startswith("BEGIN") else self._statements_since_begin + 1
         return 0
 
     async def query_raw(self, query: str, /, *args: object) -> list[dict[str, object]]:
+        self.isolation_of_reads.add(self._isolation)
         return [{"date": "2026-02-03", "api_key": "pooled-key", "entity_id": None, "payload": "{}"}]
 
 
 @pytest.mark.asyncio
-async def test_report_snapshot_reads_rows_when_a_statement_already_ran_in_the_transaction() -> None:
+async def test_report_snapshot_reads_rows_from_one_snapshot_when_a_statement_already_ran_in_the_transaction() -> None:
+    transaction: Final = _PooledTransaction()
     client: Final = MagicMock()
-    client.read_db.tx.return_value.__aenter__.return_value = _PooledTransaction()
+    client.read_db.tx.return_value.__aenter__.return_value = transaction
     repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
 
     snapshot: Final = await repository.report_snapshot(
-        _scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False
+        _scope(), api_key_limit=1, include_entity_breakdown=True, include_guardrails=False
     )
 
     assert tuple(snapshot.groups.pages) == ("2026-02-03",)
     assert snapshot.groups.api_keys == frozenset(("pooled-key",))
+    assert transaction.isolation_of_reads == {"REPEATABLE READ, READ ONLY"}
 
 
 @pytest.mark.asyncio
