@@ -2334,7 +2334,11 @@ def responses(
                 request_kwargs={
                     **chat_kwargs,
                     "extra_body": extra_body,
-                    "timeout": timeout if timeout is not None else request_timeout,
+                    "timeout": (
+                        timeout
+                        if timeout is not None or custom_llm_provider == litellm.LlmProviders.A2A.value
+                        else request_timeout
+                    ),
                     "allowed_openai_params": allowed_openai_params,
                 },
             )

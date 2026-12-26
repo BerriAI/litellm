@@ -24,6 +24,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import COMPLETION_HTTP_FALLBACK_SECONDS, DEFAULT_REQUEST_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -1997,6 +1998,88 @@ async def test_aresponses_replays_the_thought_signature_to_a_litellm_proxy_targe
     sent_input: Final = json.loads(upstream.calls[0].request.read())["input"]
     assert [item.get("call_id") for item in sent_input] == [None, _SIGNED_CALL_ID, _SIGNED_CALL_ID]
     assert sent_input[1]["provider_specific_fields"] == {"thought_signature": _THOUGHT_SIGNATURE}
+
+
+_AGENT_READ_TIMEOUT: Final = COMPLETION_HTTP_FALLBACK_SECONDS * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("routed", "deployment_timeout"),
+    [(False, None), (True, None), (True, COMPLETION_HTTP_FALLBACK_SECONDS)],
+    ids=["direct", "routed", "routed-explicit-deployment"],
+)
+@pytest.mark.parametrize(
+    ("request_timeout", "global_timeout", "expected_connect", "expected_read"),
+    [
+        (None, None, COMPLETION_HTTP_FALLBACK_SECONDS, _AGENT_READ_TIMEOUT),
+        (19.0, None, 19.0, 19.0),
+        (None, 23.0, 23.0, 23.0),
+        (19.0, 23.0, 19.0, 19.0),
+    ],
+    ids=["agent-default", "request-explicit", "global-explicit", "request-over-global"],
+)
+async def test_a2a_responses_bridge_preserves_timeout_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    routed: bool,
+    deployment_timeout: float | None,
+    request_timeout: float | None,
+    global_timeout: float | None,
+    expected_connect: float,
+    expected_read: float,
+) -> None:
+    monkeypatch.setattr("litellm.litellm_core_utils.completion_timeout.DEFAULT_A2A_AGENT_TIMEOUT", _AGENT_READ_TIMEOUT)
+    monkeypatch.setattr(
+        litellm, "request_timeout", DEFAULT_REQUEST_TIMEOUT_SECONDS if global_timeout is None else global_timeout
+    )
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", global_timeout is not None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    def agent_reply(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        assert body["method"] == "message/send"
+        return httpx.Response(
+            200,
+            json={
+                "id": body["id"],
+                "jsonrpc": "2.0",
+                "result": {
+                    "kind": "message",
+                    "messageId": "reply-1",
+                    "role": "agent",
+                    "parts": [{"kind": "text", "text": "Agent answer"}],
+                },
+            },
+        )
+
+    api_base: Final = "http://example.invalid/"
+    model: Final = "a2a/local-agent"
+    upstream: Final = respx_mock.post(api_base).mock(side_effect=agent_reply)
+    if routed:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "agent-alias",
+                    "model_info": {"mode": "responses"},
+                    "litellm_params": {"model": model, "api_base": api_base, "timeout": deployment_timeout},
+                }
+            ],
+            num_retries=0,
+        )
+        response = await router.aresponses(model="agent-alias", input="Hello", timeout=request_timeout)
+    else:
+        response = await litellm.aresponses(model=model, api_base=api_base, input="Hello", timeout=request_timeout)
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.output_text == "Agent answer"
+    deployment_deadline: Final = deployment_timeout if request_timeout is None else None
+    connect: Final = expected_connect if deployment_deadline is None else deployment_deadline
+    read: Final = expected_read if deployment_deadline is None else deployment_deadline
+    assert [call.request.extensions["timeout"] for call in upstream.calls] == [
+        {"connect": connect, "read": read, "write": connect, "pool": connect}
+    ]
 
 
 def test_non_streamed_response_ignores_a_stream_timeout_it_never_uses() -> None:

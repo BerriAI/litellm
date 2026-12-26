@@ -1294,6 +1294,7 @@ def _generic_attempt(
         _generic_shadow_extras(kwargs, data, core.shaping.default_litellm_params) if mirrored else {}
     )
     socket: Final = handler == "_aresponses_websocket"
+    provider: Final = _generic_provider(data)
     update_kwargs_with_deployment(
         core.shaping,
         deployment,
@@ -1302,10 +1303,10 @@ def _generic_attempt(
         function_name="_ageneric_api_call_with_fallbacks",
         splits_stream_timeout=handler in STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
         opens_responses_socket=socket,
+        defer_passthrough_default=(handler in {"responses", "aresponses"} and provider == "a2a"),
         caller_only_keys=_caller_only_keys(plan.endpoint),
     )
     model_name: Final = str(data.get("model"))
-    provider: Final = _generic_provider(data)
     endpoint: Final = kwargs.get("endpoint")
     if endpoint:
         kwargs["endpoint"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them

@@ -779,6 +779,7 @@ def update_kwargs_with_deployment(
     function_name: str | None = None,
     splits_stream_timeout: bool = False,
     opens_responses_socket: bool = False,
+    defer_passthrough_default: bool = False,
     caller_only_keys: frozenset[str] = frozenset(),
 ) -> None:
     """``_update_kwargs_with_deployment``, in place on the attempt's kwargs."""
@@ -918,7 +919,14 @@ def update_kwargs_with_deployment(
     kwargs["model_info"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
         call_model_info
     )
-    _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
+    _set_timeouts(
+        shaping,
+        deployment_params,
+        kwargs,
+        function_name,
+        splits_stream_timeout,
+        defer_passthrough_default=defer_passthrough_default,
+    )
     ttft_timeout: Final = stream_ttft_timeout(kwargs, deployment_params)
     if kwargs.get("stream") and ttft_timeout is not None:
         kwargs["stream_ttft_timeout"] = ttft_timeout  # rebind-ok: the attempt's kwargs are shaped in place
@@ -941,9 +949,18 @@ def _set_timeouts(
     kwargs: MutableMapping[str, object],  # mutable-ok: the request kwargs the Python router mutates in place
     function_name: str | None,
     splits_stream_timeout: bool,
+    *,
+    defer_passthrough_default: bool,
 ) -> None:
     if function_name == "_ageneric_api_call_with_fallbacks":
-        from litellm.passthrough.timeout_utils import resolve_llm_passthrough_timeout
+        from litellm.passthrough.timeout_utils import (
+            configured_llm_passthrough_timeout,
+            resolve_llm_passthrough_timeout,
+        )
+
+        resolve_timeout: Final = (
+            configured_llm_passthrough_timeout if defer_passthrough_default else resolve_llm_passthrough_timeout
+        )
 
         router_timeout: Final = (
             shaping.request_timeout
@@ -960,7 +977,7 @@ def _set_timeouts(
             else shaping.default_litellm_params.get("stream_timeout")
         )
         passthrough_timeout: Final = partial(
-            resolve_llm_passthrough_timeout,
+            resolve_timeout,
             litellm_params=deployment_params,
             router_timeout=router_timeout,
             router_stream_timeout=router_stream_timeout,  # pyright: ignore[reportArgumentType]  # a configured default, passed as the Python router passes it
