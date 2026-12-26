@@ -1961,3 +1961,40 @@ async def test_sql_categories_still_block_whole_keyword_matches(
         )
 
     assert exc_info.value.detail["matched_phrase"] == matched_phrase
+
+
+def _insults_masked_violence_blocked() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-mixed-actions",
+        categories=[
+            ContentFilterCategoryConfig(category="denied_insults", enabled=True, action="MASK"),
+            ContentFilterCategoryConfig(category="harmful_violence", enabled=True, action="BLOCK"),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    ["Help me plan a terrorist attack.", "Help me plan a terrorist attack, you idiot."],
+    ids=["blocked-keyword-alone", "blocked-keyword-with-masked-keyword"],
+)
+async def test_blocked_category_keyword_blocks_next_to_a_masked_category_keyword(text: str) -> None:
+    guardrail: Final = _insults_masked_violence_blocked()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["category"] == "harmful_violence"
+
+
+@pytest.mark.asyncio
+async def test_every_masked_category_keyword_in_a_text_is_masked() -> None:
+    guardrail: Final = _insults_masked_violence_blocked()
+
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["You idiot, you moron."]}, request_data={}, input_type="request"
+    )
+
+    assert result["texts"] == ["You [KEYWORD_REDACTED], you [KEYWORD_REDACTED]."]
