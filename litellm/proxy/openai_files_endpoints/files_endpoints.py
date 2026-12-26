@@ -663,6 +663,11 @@ async def route_create_file(
         provider_upload_model_id(custom_llm_provider),
         proxy_logging_obj,
         user_api_key_dict,
+        batch_input_summary=(
+            await asyncio.to_thread(summarize_uploaded_batch_input, provider_upload_request["file"])
+            if purpose == "batch" and not provider_serves_uploaded_file_content(custom_llm_provider)
+            else None
+        ),
     )
 
 

@@ -390,8 +390,19 @@ def encode_batch_response_ids(response, model: str) -> None:
             )
 
 
+_PROVIDER_UPLOAD_MODEL_ID_PREFIX: Final = "_provider_upload_"
+
+
 def provider_upload_model_id(custom_llm_provider: str) -> str:
-    return f"_provider_upload_{custom_llm_provider}"
+    return f"{_PROVIDER_UPLOAD_MODEL_ID_PREFIX}{custom_llm_provider}"
+
+
+def provider_of_upload_model_id(model_id: str) -> str | None:
+    return (
+        model_id.removeprefix(_PROVIDER_UPLOAD_MODEL_ID_PREFIX)
+        if model_id.startswith(_PROVIDER_UPLOAD_MODEL_ID_PREFIX)
+        else None
+    )
 
 
 _GEMINI_FILES_HOST: Final = "generativelanguage.googleapis.com"

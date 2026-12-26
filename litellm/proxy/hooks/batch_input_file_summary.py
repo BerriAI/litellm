@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.batches.batch_utils import batch_row_counter, estimate_batch_entry_tokens, iter_batch_input_lines
+from litellm.batches.batch_utils import (
+    batch_row_counter,
+    estimate_batch_entry_tokens,
+    estimate_batch_size_tokens,
+    iter_batch_input_lines,
+)
 from litellm.litellm_core_utils.batch_utils import replace_model_in_jsonl, should_replace_model_in_jsonl
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import extract_file_data
@@ -188,6 +193,40 @@ def deployment_model_counted_at_upload(llm_router: "Router", purpose: str, model
     if not targets or any(target is None or provider_serves_uploaded_file_content(target[1]) for target in targets):
         return None
     return targets[0][0] if targets[0] is not None else None
+
+
+def _copy_provider(llm_router: "Router", model_id: str) -> str | None:
+    from litellm.proxy.openai_files_endpoints.common_utils import provider_of_upload_model_id
+
+    raw_upload_provider: Final = provider_of_upload_model_id(model_id)
+    if raw_upload_provider is not None:
+        return raw_upload_provider
+    credentials: Final = llm_router.registry().credentials(model_id, form="with_provider")
+    provider: Final[object] = credentials.get("custom_llm_provider") if credentials else None
+    return provider if isinstance(provider, str) else None
+
+
+def no_copy_is_served_back(llm_router: "Router", model_ids: Sequence[str]) -> bool:
+    """Whether every provider copy of a recorded upload sits with a provider that never serves an upload back."""
+    providers: Final = tuple(_copy_provider(llm_router, model_id) for model_id in model_ids)
+    return bool(providers) and all(
+        provider is not None and not provider_serves_uploaded_file_content(provider) for provider in providers
+    )
+
+
+def size_estimate_summary(size_bytes: int, row_model: str | None) -> BatchInputFileSummary:
+    """A file LiteLLM never counted and cannot read, estimated from its size as one request with no output cap."""
+    return BatchInputFileSummary(
+        row_groups=(
+            BatchInputRowGroup(
+                row_model=row_model,
+                request_count=1,
+                input_tokens=estimate_batch_size_tokens(size_bytes),
+                capped_output_tokens=0,
+                uncapped_outputs=1,
+            ),
+        )
+    )
 
 
 def summarize_upload_to_deployment(

@@ -8,6 +8,7 @@ from litellm.models.managed_files import BatchInputRowGroup
 from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.proxy.hooks.batch_input_file_summary import (
     deployment_model_counted_at_upload,
+    no_copy_is_served_back,
     summarize_batch_input,
     summarize_upload_to_deployment,
 )
@@ -110,3 +111,30 @@ def test_a_row_that_is_not_an_object_still_counts_as_a_request_with_an_uncapped_
             uncapped_outputs=1,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("model_ids", "unreadable"),
+    [
+        (("_provider_upload_gemini",), True),
+        (("_provider_upload_openai",), False),
+        (("gemini-batch",), True),
+        (("gemini-deployment",), True),
+        (("gemini-deployment", "openai-deployment"), False),
+        (("no-such-model",), False),
+        ((), False),
+    ],
+    ids=[
+        "raw gemini upload",
+        "raw openai upload",
+        "gemini model name",
+        "gemini deployment id",
+        "mixed",
+        "unknown",
+        "none",
+    ],
+)
+def test_a_recorded_upload_is_unreadable_only_when_every_copy_sits_with_a_provider_that_keeps_it(
+    model_ids: tuple[str, ...], unreadable: bool
+):
+    assert no_copy_is_served_back(_router(), model_ids) is unreadable
