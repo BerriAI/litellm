@@ -26,6 +26,32 @@ class BudgetResetSettings(LiteLLMBaseModel):
 
     timezone: str = "UTC"
     reset_time_of_day: time = time(0, 0)
+    weekly_reset_day: int = 0
+
+
+_WEEKDAY_MAP: Final[dict[str, int]] = {
+    "monday": 0, "mon": 0, "tuesday": 1, "tue": 1, "wednesday": 2, "wed": 2,
+    "thursday": 3, "thu": 3, "friday": 4, "fri": 4, "saturday": 5, "sat": 5,
+    "sunday": 6, "sun": 6,
+}
+
+
+def parse_budget_weekly_reset_day(raw: object) -> int:
+    if raw is None or raw == "":
+        return 0
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid budget_weekly_reset_day {raw!r}; expected a weekday name or integer 0..6")
+    if isinstance(raw, int):
+        if 0 <= raw <= 6:
+            return raw
+        raise ValueError(f"Invalid budget_weekly_reset_day {raw!r}; integer weekday must be between 0 and 6")
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in _WEEKDAY_MAP:
+            return _WEEKDAY_MAP[cleaned]
+        if cleaned.isdigit() and 0 <= int(cleaned) <= 6:
+            return int(cleaned)
+    raise ValueError(f"Invalid budget_weekly_reset_day {raw!r}; expected weekday name (e.g. 'saturday') or 0..6")
 
 
 def parse_budget_reset_time(raw: object) -> time:
@@ -66,6 +92,7 @@ def get_budget_reset_settings() -> BudgetResetSettings:
     return BudgetResetSettings(
         timezone=get_budget_reset_timezone(),
         reset_time_of_day=parse_budget_reset_time(getattr(litellm, "budget_reset_time", None)),
+        weekly_reset_day=parse_budget_weekly_reset_day(getattr(litellm, "budget_weekly_reset_day", None)),
     )
 
 
@@ -83,6 +110,7 @@ def compute_budget_reset_at(
         timezone_str=settings.timezone,
         reset_time_of_day=settings.reset_time_of_day,
         elapsed_anchor=previous_reset,
+        weekly_reset_day=settings.weekly_reset_day,
     )
 
 
