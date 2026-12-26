@@ -589,6 +589,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "GDCGeminiConfig": (".llms.gdc.chat.transformation", "GDCGeminiConfig"),
                 "ModelScopeChatConfig": (".llms.modelscope.chat.transformation", "ModelScopeChatConfig"),
                 "MoonshotChatConfig": (".llms.moonshot.chat.transformation", "MoonshotChatConfig"),
+                "QianfanChatConfig": (".llms.qianfan.chat.transformation", "QianfanChatConfig"),
                 "DockerModelRunnerChatConfig": (
                     ".llms.docker_model_runner.chat.transformation",
                     "DockerModelRunnerChatConfig",
