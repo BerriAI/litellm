@@ -3967,6 +3967,29 @@ fn a_request_fallback_list_can_take_over_a_stream(
 }
 
 #[rstest]
+fn provider_prefixed_stream_fallbacks_are_scoped_to_the_request(config: RouterConfig) {
+    let router = router(config, json!({}), Arc::new(ScriptedHost::default()));
+    let bare = RouterRequest {
+        fallbacks: Some(Some(fallback_list(json!([{"openai/primary": ["backup"]}])))),
+        ..request()
+    };
+    let inferred = RouterRequest {
+        provider_prefixed: [("primary".to_owned(), "openai/primary".to_owned())].into(),
+        ..bare.clone()
+    };
+    assert!(
+        router
+            .stream_policy(&inferred, &stream_origin(), None)
+            .can_fall_back
+    );
+    assert!(
+        !router
+            .stream_policy(&bare, &stream_origin(), None)
+            .can_fall_back
+    );
+}
+
+#[rstest]
 fn a_request_content_policy_list_can_take_over_a_stream(config: RouterConfig) {
     let router = router(config, json!({}), Arc::new(ScriptedHost::default()));
     let request = RouterRequest {

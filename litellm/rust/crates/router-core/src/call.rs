@@ -234,7 +234,7 @@ struct Lists<'a> {
     fallbacks: Option<&'a Fallbacks>,
     context_window: Option<&'a Fallbacks>,
     content_policy: Option<&'a Fallbacks>,
-    keys: &'a FallbackKeys,
+    keys: Cow<'a, FallbackKeys>,
 }
 
 impl<'a> Lists<'a> {
@@ -244,6 +244,12 @@ impl<'a> Lists<'a> {
             Some(own) => own.as_ref(),
             None => router,
         };
+        let mut keys = Cow::Borrowed(&dynamic.fallback_keys);
+        if !request.provider_prefixed.is_empty() {
+            keys.to_mut()
+                .provider_prefixed
+                .extend(request.provider_prefixed.clone());
+        }
         Self {
             fallbacks: pick(&request.fallbacks, Some(&dynamic.fallbacks)),
             context_window: pick(
@@ -254,7 +260,7 @@ impl<'a> Lists<'a> {
                 &request.content_policy_fallbacks,
                 dynamic.content_policy_fallbacks.as_ref(),
             ),
-            keys: &dynamic.fallback_keys,
+            keys,
         }
     }
 
@@ -283,7 +289,7 @@ fn unattempted_chain(
     let attempted = &chain.attempted;
     let (routed, served_as) = served;
     let lookup = fallback_lookup(snapshot, routed, served_as, target, request);
-    list.lookup_groups(&lookup, lists.keys)
+    list.lookup_groups(&lookup, &lists.keys)
         .is_some_and(|targets| {
             at.level == 0
                 || targets.iter().any(|next| match next.identity() {
@@ -319,7 +325,7 @@ fn context_window_fallback_resolves(level: &Level<'_>) -> bool {
     let lookup = fallback_lookup(snapshot, target.routed.as_deref(), None, target, request);
     lists
         .context_window
-        .and_then(|list| list.lookup_groups(&lookup, lists.keys))
+        .and_then(|list| list.lookup_groups(&lookup, &lists.keys))
         .is_some_and(|targets| {
             targets
                 .iter()
@@ -1219,10 +1225,10 @@ impl<H: RouterHost> Call<'_, H> {
         // `order_model_group`: the pre-routing selection's order levels, else the level's own.
         let order_group = routed.unwrap_or(target.group.as_str());
         let chain = |list: &Fallbacks| {
-            if list.is_client_side(lists.keys) {
+            if list.is_client_side(&lists.keys) {
                 Some(list.as_chain())
             } else {
-                list.lookup_groups(&lookup, lists.keys)
+                list.lookup_groups(&lookup, &lists.keys)
             }
         };
         let fallbacks_of = |targets: Vec<FallbackTarget>, router_owned: bool| {
@@ -1252,7 +1258,7 @@ impl<H: RouterHost> Call<'_, H> {
                 (None, false)
             };
         let error_specific_targets =
-            error_specific_list.and_then(|list| list.lookup_groups(&lookup, lists.keys));
+            error_specific_list.and_then(|list| list.lookup_groups(&lookup, &lists.keys));
         if error_specific_targets.is_none() {
             // A routing group's members, with a priority group's priorities as their order.
             let members = listed_members(snapshot, request, order_group);
@@ -1304,7 +1310,7 @@ impl<H: RouterHost> Call<'_, H> {
             );
         }
         if let Some(list) = lists.fallbacks
-            && list.is_client_side(lists.keys)
+            && list.is_client_side(&lists.keys)
         {
             return (
                 Some(fallbacks_of(list.as_chain(), regular_router_owned)),
@@ -1314,7 +1320,7 @@ impl<H: RouterHost> Call<'_, H> {
         (
             lists
                 .fallbacks
-                .and_then(|list| list.lookup_groups(&lookup, lists.keys))
+                .and_then(|list| list.lookup_groups(&lookup, &lists.keys))
                 .map(|targets| fallbacks_of(targets, regular_router_owned)),
             false,
         )
@@ -2388,7 +2394,7 @@ impl Level<'_> {
                 all,
                 has_context_window_fallbacks: lists
                     .context_window
-                    .is_some_and(|list| list.lookup_groups(lookup, lists.keys).is_some()),
+                    .is_some_and(|list| list.lookup_groups(lookup, &lists.keys).is_some()),
                 has_content_policy_fallbacks: lists.content_policy.is_some(),
                 has_regular_fallbacks: lists.has_regular(),
             },

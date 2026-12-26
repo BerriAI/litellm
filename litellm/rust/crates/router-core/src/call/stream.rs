@@ -258,7 +258,7 @@ fn names(chain: Option<Vec<FallbackTarget>>) -> Option<Vec<String>> {
 fn content_policy_targets(lists: &Lists<'_>, lookup: &[&str]) -> Option<Option<Vec<String>>> {
     lists
         .content_policy
-        .map(|list| names(list.lookup_groups(lookup, lists.keys)))
+        .map(|list| names(list.lookup_groups(lookup, &lists.keys)))
 }
 
 /// The router's `default_fallbacks`, which Python folds into its `fallbacks` as `{"*": [...]}`: a
@@ -281,7 +281,7 @@ fn regular_targets(
     names(
         lists
             .fallbacks
-            .and_then(|list| list.lookup_groups(lookup, lists.keys)),
+            .and_then(|list| list.lookup_groups(lookup, &lists.keys)),
     )
     .or_else(|| (!defaults.is_empty()).then(|| defaults.to_vec()))
 }
@@ -809,7 +809,7 @@ fn regular_fallback_available(
     }
     if lists
         .fallbacks
-        .is_some_and(|list| list.is_client_side(lists.keys))
+        .is_some_and(|list| list.is_client_side(&lists.keys))
     {
         return true;
     }
@@ -904,7 +904,7 @@ fn context_window_fallback_available(
     let lists = Lists::of(snapshot, request);
     let lookup = origin.lookup(snapshot, request);
     lists.context_window.is_some_and(|list| {
-        origin.has_unattempted(request, names(list.lookup_groups(&lookup, lists.keys)))
+        origin.has_unattempted(request, names(list.lookup_groups(&lookup, &lists.keys)))
     })
 }
 
