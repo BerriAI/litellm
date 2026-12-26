@@ -713,12 +713,19 @@ def _record_raising_guardrail(request_data: Mapping[str, object], callback: obje
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=guardrail_name)
 
 
+async def _empty_async_iter() -> AsyncIterator[Any]:
+    return
+    yield  # pragma: no cover
+
+
 class _UpstreamStreamBoundary(Generic[_T]):
     __slots__ = ("_source", "_upstream", "failure")
 
-    def __init__(self, upstream: AsyncIterable[_T]) -> None:
+    def __init__(self, upstream: AsyncIterable[_T] | None) -> None:
         self._source: Final = upstream
-        self._upstream: Final = upstream.__aiter__()
+        self._upstream: Final = (
+            _empty_async_iter() if upstream is None else upstream.__aiter__()
+        )
         self.failure: BaseException | None = None
 
     def __getattr__(self, name: str) -> object:
@@ -6366,6 +6373,8 @@ class ProxyLogging:
         Covers:
         1. /chat/completions
         """
+        if response is None:
+            return
         caps: Final = ProxyLogging.callback_capabilities()
         post_call_pipelines: Final = _streamable_post_call_pipelines(request_data, user_api_key_dict)
         # Fast path: no real overrides. Internal proxy CustomLogger callbacks
