@@ -123,6 +123,10 @@ def _cannot_run_batches(deployment: Mapping[str, object], provider: str | None) 
     return provider in _AZURE_PROVIDERS and not is_batch_capable(deployment)
 
 
+def serves_only_batches(deployment: Mapping[str, object]) -> bool:
+    return _deployment_provider(deployment) in _AZURE_PROVIDERS and is_batch_capable(deployment)
+
+
 def without_deployments_that_cannot_batch(
     deployments: Sequence[_DeploymentT], caller_deployments: Callable[[], Iterable[Mapping[str, object]]]
 ) -> Sequence[_DeploymentT]:

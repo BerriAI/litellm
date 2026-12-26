@@ -6804,6 +6804,68 @@ async fn a_refused_deployment_with_a_sibling_is_retried_on_the_sibling() {
     );
 }
 
+/// Routing group `pool` over `first` (`p1`) and `second` (`p2`), one deployment each at a `rpm`
+/// of 1, checked by `enforce_model_rate_limits`. `p1` takes every pick while it is not cooling down.
+fn rate_limited_routing_group(host: Arc<ScriptedHost>) -> Hosted {
+    let member = |name: &str, id: &str, weight: u32| {
+        json!({"model_name": name, "litellm_params": {"model": format!("openai/{id}"), "rpm": 1, "weight": weight},
+               "model_info": {"id": id}})
+    };
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [member("first", "p1", 1), member("second", "p2", 0)],
+        "routing_groups": [
+            {"group_name": "pool", "models": ["first", "second"], "routing_strategy": "simple-shuffle"},
+        ],
+        "pre_call_checks": ["enforce_model_rate_limits"],
+    }))
+    .unwrap();
+    let dynamic: RouterDynamicConfig = serde_json::from_value(json!({"num_retries": 2})).unwrap();
+    let router = Router::builder(config, dynamic)
+        .randomness(Arc::new(SeededRandomness::new(7)))
+        .clock(Arc::new(StoppedClock(utc_hour(10))))
+        .build()
+        .unwrap();
+    Hosted { router, host }
+}
+
+/// A refused member of a routing group with no sibling of its own cools down when the request
+/// named the group, so the retry moves on to the group's other member. A member named directly
+/// has nothing to move to: it keeps the single-deployment exemption and the refusal is answered.
+#[rstest]
+#[case::the_group("pool", true, vec!["p1"])]
+#[case::the_member_by_name("first", false, vec![])]
+#[tokio::test]
+async fn a_refused_routing_group_member_cools_down_only_when_the_request_named_the_group(
+    #[case] model: &str,
+    #[case] served: bool,
+    #[case] cooled: Vec<&str>,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = rate_limited_routing_group(host.clone());
+    at_its_rpm(&host, "p1").await;
+
+    let ended = router
+        .call(Op::from("acompletion"), request_for(model))
+        .await;
+
+    let cooling = router
+        .health()
+        .active_cooldowns(&["p1".to_owned(), "p2".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            ended.is_ok(),
+            host.cache.get_outcomes("p2").await.unwrap().successes,
+            cooling
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+        ),
+        (served, u64::from(served), cooled)
+    );
+}
+
 /// When every deployment is past its limit, each is refused once and the call ends on the last
 /// refusal, with no healthy deployment left to retry on.
 #[tokio::test]

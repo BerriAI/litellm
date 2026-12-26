@@ -84,7 +84,9 @@ def route_entry_points_to_stubs(router: _RouterDouble) -> _RouterDouble:
             return router.wildcard_routed_models(model_name, team_id)
         raise AssertionError(f"unstubbed names kind {kind!r}")
 
-    def _resolve(name, *, kind="group", team_id=None, custom_llm_provider=_NOT_GIVEN, served_model=None):
+    def _resolve(
+        name, *, kind="group", team_id=None, custom_llm_provider=_NOT_GIVEN, served_model=None, refused_id=None
+    ):
         if kind == "group":
             return router.routable_model_group(name)
         if kind == "alias":
@@ -117,7 +119,7 @@ def route_entry_points_to_stubs(router: _RouterDouble) -> _RouterDouble:
         if kind == "team_model_alternatives":
             return router.team_model_has_alternatives(name)
         if kind == "routing_group_alternatives":
-            return router.routing_group_has_alternatives(name)
+            return router.routing_group_has_alternatives(name, **_given(refused_id=refused_id))
         raise AssertionError(f"unstubbed resolve kind {kind!r}")
 
     def _group(name, *, field="info", include_hidden=False, team_id=None):

@@ -203,7 +203,8 @@ pub(crate) fn team_model_has_alternatives(
 }
 
 /// `_core_routing_group_has_alternatives`: `model_group` names a callable routing group whose
-/// members span more than one deployment that could take `deployment`'s place on the failed call.
+/// members span more than one distinct deployment that could take `deployment`'s place on the
+/// failed call. A member listed twice adds no deployment.
 pub(crate) fn routing_group_has_alternatives(
     registry: &Registry,
     model_group: &str,
@@ -212,16 +213,15 @@ pub(crate) fn routing_group_has_alternatives(
 ) -> bool {
     let resolved = registry.alias_of(model_group).unwrap_or(model_group);
     registry.routing_group_named(resolved).is_some_and(|group| {
-        group
+        let mut peers = group
             .models
             .iter()
-            .map(|member| {
-                registry
-                    .core_deployments_named(member)
-                    .map_or(0, |members| deployment.peers_in(&members, batch_call))
-            })
-            .sum::<usize>()
-            > 1
+            .filter_map(|member| registry.core_deployments_named(member))
+            .flatten()
+            .filter(|peer| deployment.shares_calls_with(peer, batch_call));
+        peers
+            .next()
+            .is_some_and(|first| peers.any(|peer| peer.id != first.id))
     })
 }
 
@@ -1349,6 +1349,7 @@ mod tests {
     #[rstest]
     #[case::spans_two_deployments(&["a", "b"], "rg", true)]
     #[case::one_deployment(&["a"], "rg", false)]
+    #[case::one_deployment_listed_twice(&["a", "a"], "rg", false)]
     #[case::through_its_alias(&["a", "b"], "alias", true)]
     #[case::a_member_called_directly(&["a", "b"], "a", false)]
     fn a_routing_group_has_alternatives_past_one_deployment(

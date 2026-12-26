@@ -1919,7 +1919,13 @@ impl<H: RouterHost> Call<'_, H> {
                             // so its refusal is answered now.
                             RaisedBy::PreCallCheck(_) => {
                                 let cooled = self
-                                    .cool_down_refused(snapshot, request, &deployment, failure)
+                                    .cool_down_refused(
+                                        snapshot,
+                                        request,
+                                        &target.group,
+                                        &deployment,
+                                        failure,
+                                    )
                                     .await;
                                 if !cooled {
                                     failure.num_retries = Some(0);
@@ -2142,11 +2148,13 @@ impl<H: RouterHost> Call<'_, H> {
         &self,
         snapshot: &RouterStateSnapshot,
         request: &RouterRequest,
+        requested_group: &str,
         deployment: &crate::registry::Deployment,
         failure: &AttemptError,
     ) -> bool {
         let report = FailureReport {
             uncounted: true,
+            requested_group: Some(requested_group.to_owned()),
             batch_api: request.batch_api,
             ..FailureReport::default()
         };

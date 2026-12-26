@@ -5867,7 +5867,11 @@ class _Driver:
             if isinstance(deployment_id, str):
                 failure: Final = {**attempt_failure(error), "caller_scoped": core.per_user_deployment(deployment_id)}
                 report: Final = core._handle.report_failure(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
-                    deployment_id, failure, uncounted=True, batch_api=_is_batch_api_call(self._plan)
+                    deployment_id,
+                    failure,
+                    uncounted=True,
+                    requested_group=call.group,
+                    batch_api=_is_batch_api_call(self._plan),
                 )
                 done: Final = await core._drive_cache_steps(report)  # pyright: ignore[reportPrivateUsage]  # see above
                 _ = core.cooled_down(done, deployment_id, error.status_code)

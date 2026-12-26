@@ -77,6 +77,7 @@ from litellm.cost.shared.rate_keys import (
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
+from litellm.litellm_core_utils.batch_utils import serves_only_batches
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     prompt_management_callback_names,
@@ -2398,8 +2399,10 @@ class HostRegistry(HostModelInfo):
             return None
         return group
 
-    def _core_routing_group_has_alternatives(self, model_group: str | None) -> bool:
-        """A callable routing group whose member union spans more than one deployment."""
+    def _core_routing_group_has_alternatives(self, model_group: str | None, refused_id: str | None = None) -> bool:
+        """A callable routing group whose members hold more than one distinct deployment that could take
+        ``refused_id``'s place on a call other than a batch, where a deployment serving only batches stands in
+        only for another one. A member listed twice adds no deployment."""
         with self._deployment_index_lock:
             if model_group is None:
                 return False
@@ -2408,11 +2411,18 @@ class HostRegistry(HostModelInfo):
             if group is None:
                 return False
             handle: Final = self._lookup()
-
-            def held(member: str) -> Sequence[object]:
-                return cast(Sequence[object], handle.named_positions(member) or ())  # cast-ok: positions, or junk
-
-            return sum(len(held(member)) for member in group.models) > 1
+            entries: Final = tuple(
+                itertools.chain.from_iterable(self._at(handle.named_positions(member) or ()) for member in group.models)
+            )
+            batch_only_peers_count: Final = refused_id is None or any(
+                serves_only_batches(entry) for entry in entries if _model_info_of(entry).get("id") == refused_id
+            )
+            peers: Final = frozenset(
+                _model_info_of(entry).get("id")
+                for entry in entries
+                if batch_only_peers_count or not serves_only_batches(entry)
+            )
+            return len(peers) > 1
 
     def _group_members(self, model_group: str) -> GroupMembers | None:
         # An alias or a wildcard name reads state the registry version does not cover: those list every time.
