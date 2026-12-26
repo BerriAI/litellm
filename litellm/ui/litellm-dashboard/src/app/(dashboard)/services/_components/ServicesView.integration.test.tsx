@@ -19,7 +19,7 @@ const STRIPE = {
   url: "https://api.example.com",
   extra_hosts: [],
   auth: [{ in: "header", name: "Authorization", prefix: "Bearer", ref: "agent/stripe" }],
-  allow: [{ methods: ["GET", "HEAD"], paths: ["/*"] }],
+  allow: [{ methods: ["GET", "HEAD"], paths: ["/*"], approval: null }],
 };
 
 const WAREHOUSE = {
@@ -89,6 +89,7 @@ describe("ServicesView", () => {
     fill(dialog, "URL", "https://api.github.example.com");
     fill(dialog, "Secret name", "agent/github");
     await userEvent.click(within(dialog).getByRole("button", { name: "POST" }));
+    await userEvent.click(within(dialog).getByRole("switch", { name: "Ask the person before each request" }));
     await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));
 
     expect(await written()).toEqual({
@@ -99,7 +100,7 @@ describe("ServicesView", () => {
         name: "github",
         url: "https://api.github.example.com",
         auth: [{ ...STRIPE.auth[0], ref: "agent/github" }],
-        allow: [{ methods: ["GET", "HEAD", "POST"], paths: ["/*"] }],
+        allow: [{ methods: ["GET", "HEAD", "POST"], paths: ["/*"], approval: "required" }],
       },
     });
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());

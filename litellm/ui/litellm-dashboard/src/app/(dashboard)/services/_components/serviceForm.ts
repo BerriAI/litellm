@@ -25,6 +25,7 @@ const keyShape = {
 const ruleShape = {
   methods: z.array(z.enum(METHODS)),
   paths: z.string(),
+  needsApproval: z.boolean(),
 };
 
 const serviceShape = {
@@ -51,7 +52,7 @@ type FormKey = ServiceFormValues["keys"][number];
 type FormRule = ServiceFormValues["rules"][number];
 
 export const NEW_KEY: FormKey = { place: "header", name: "Authorization", prefix: "Bearer", username: "", ref: "" };
-export const NEW_RULE: FormRule = { methods: ["GET", "HEAD"], paths: "/*" };
+export const NEW_RULE: FormRule = { methods: ["GET", "HEAD"], paths: "/*", needsApproval: false };
 
 const NEW_SERVICE: ServiceFormValues = {
   name: "",
@@ -105,9 +106,10 @@ export const toFormValues = (service: ServiceDefinition | null): ServiceFormValu
       url: service.url,
       extraHosts: service.extra_hosts.join("\n"),
       keys: service.auth.map(toFormKey),
-      rules: service.allow.map(({ methods, paths }) => ({
+      rules: service.allow.map(({ methods, paths, approval }) => ({
         methods,
         paths: paths.join("\n"),
+        needsApproval: approval === "required",
       })),
     };
   }
@@ -152,9 +154,10 @@ export const toDefinition = (values: ServiceFormValues): ServiceDefinition => {
       url: values.url.trim(),
       extra_hosts: lines(values.extraHosts),
       auth: keysInUse(values.source, values.keys).map((key) => toPlacement(key, values.source)),
-      allow: values.rules.map(({ methods, paths }) => ({
+      allow: values.rules.map(({ methods, paths, needsApproval }) => ({
         methods,
         paths: lines(paths),
+        approval: needsApproval ? "required" : null,
       })),
     };
   }

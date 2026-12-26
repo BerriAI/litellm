@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH open AS (\n    SELECT a.approval_id, a.status\n    FROM \"LiteLLM_AgentApproval\" AS a\n    WHERE a.request_hash = $6\n      AND a.user_id = $4\n      AND a.agent_id = $2\n      AND a.team_id = $3\n      AND a.service_id = $5\n      AND a.status IN ('pending', 'approved', 'denied')\n      AND a.expires_at > NOW() AT TIME ZONE 'UTC'\n),\nused AS (\n    UPDATE \"LiteLLM_AgentApproval\" AS a\n    SET status = 'used'\n    WHERE a.approval_id = (\n        SELECT b.approval_id\n        FROM \"LiteLLM_AgentApproval\" AS b\n        WHERE b.approval_id IN (SELECT open.approval_id FROM open)\n          AND b.status = 'approved'\n          AND b.expires_at > NOW() AT TIME ZONE 'UTC'\n        ORDER BY b.expires_at\n        LIMIT 1\n        FOR UPDATE SKIP LOCKED\n    )\n    RETURNING a.approval_id\n),\nasked AS (\n    INSERT INTO \"LiteLLM_AgentApproval\"\n        (approval_id, agent_id, team_id, user_id, service_id, request_hash, status, created_at, expires_at)\n    SELECT $1, $2, $3, $4, $5, $6, 'pending', NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC' + make_interval(secs => $7)\n    WHERE NOT EXISTS (SELECT 1 FROM used)\n      AND NOT EXISTS (SELECT 1 FROM open WHERE open.status IN ('pending', 'denied'))\n    RETURNING approval_id\n)\nSELECT found.approval_id AS \"approval_id!\", found.status AS \"status!\"\nFROM (\n    SELECT used.approval_id, 'used' AS status, 1 AS place FROM used\n    UNION ALL\n    SELECT open.approval_id, open.status, CASE open.status WHEN 'denied' THEN 2 ELSE 3 END\n    FROM open\n    WHERE open.status IN ('pending', 'denied')\n    UNION ALL\n    SELECT asked.approval_id, 'pending', 4 FROM asked\n) AS found\nORDER BY found.place\nLIMIT 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "approval_id!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "c70a1f4d0f3cec804237a834288fb8b958c56f11640c599f882c21a743ef141e"
+}

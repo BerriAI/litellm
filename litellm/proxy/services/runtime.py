@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy.agent_sessions.lifecycle import ActingFor
+from litellm.proxy.services.approvals import Approvals
 from litellm.proxy.services.call_log import log_service_call
 from litellm.proxy.services.catalog import service_access, usable_services
 from litellm.proxy.services.configured import configured_services, named_managers
@@ -19,6 +20,7 @@ from litellm.proxy.services.keys import Login, ServiceKeys, SharedKeys
 from litellm.proxy.services.relay import ServiceRelay
 from litellm.proxy.services.sources import KeySource
 from litellm.proxy.services.tunnel import ServiceTunnels, Tunnel
+from litellm.repositories.agent_approval_repository import AgentApprovalRepository
 from litellm.repositories.service_connection_repository import ServiceConnectionRepository
 from litellm.repositories.service_repository import ServiceRepository
 from litellm.secret_managers.main import async_read_secret_without_env_fallback
@@ -48,6 +50,12 @@ def key_sources() -> Mapping[str, KeySource]:
     return MappingProxyType({DEFAULT_MANAGER: default, **named_managers()})
 
 
+def proxy_master_key() -> str | None:
+    from litellm.proxy.proxy_server import master_key
+
+    return master_key
+
+
 def _client() -> httpx.AsyncClient:
     return get_async_httpx_client(httpxSpecialProvider.AgentServices).client
 
@@ -74,6 +82,7 @@ TUNNELS: Final = ServiceTunnels(
 )
 RELAY: Final = ServiceRelay(
     keys=ServiceKeys(_SHARED_KEYS, PERSONAL_KEYS.find),
+    approvals=Approvals(AgentApprovalRepository(), proxy_master_key),
     configured=configured_services,
     client=_client,
     log=log_service_call,

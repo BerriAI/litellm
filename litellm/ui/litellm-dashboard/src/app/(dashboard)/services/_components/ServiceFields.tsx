@@ -270,6 +270,16 @@ export const AllowedRequests = ({ control, readOnly }: FieldsProps & { readonly 
               >
                 {(control) => <Textarea {...control} rows={2} className="font-mono text-xs" />}
               </FormField>
+              <FormField
+                control={control}
+                name={`rules.${index}.needsApproval`}
+                orientation="horizontal"
+                label={t("services.fields.needsApproval")}
+              >
+                {({ value, onChange, ...rest }) => (
+                  <Switch {...rest} checked={value} onCheckedChange={onChange} disabled={readOnly} />
+                )}
+              </FormField>
             </FieldGroup>
             {fields.length > 1 && (
               <RemoveButton

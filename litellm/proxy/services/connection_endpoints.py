@@ -20,6 +20,7 @@ from litellm.proxy.services.configured import configured_services, find_service
 from litellm.proxy.services.connect_page import SignedIn, connect_page, message_page, page_seal, sign_in
 from litellm.proxy.services.connections import PersonalKeys
 from litellm.proxy.services.dependencies import Keys, Stored
+from litellm.proxy.services.runtime import proxy_master_key
 from litellm.repositories.service_repository import ServiceRepository
 from litellm.types.proxy.services import SERVICES_ROUTE, ConnectServiceRequest, ServiceConnectionResponse
 
@@ -141,11 +142,10 @@ async def _signed_in(request: Request) -> SignedIn | None:
 
 
 def _page_secret() -> str:
-    from litellm.proxy.proxy_server import master_key
-
-    if not master_key:
+    secret: Final = proxy_master_key()
+    if not secret:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, {"error": "This proxy has no master key"})
-    return master_key
+    return secret
 
 
 async def _connectable(name: str, user_id: str, stored: ServiceRepository) -> Service | _CantConnect:

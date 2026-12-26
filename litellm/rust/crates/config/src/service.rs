@@ -124,6 +124,15 @@ pub enum KeySource {
 pub struct ServiceRule {
     pub methods: Box<[ServiceMethod]>,
     pub paths: Box<[String]>,
+    /// Set when the person has to agree to each request first. It wins over any other rule that
+    /// allows the same request.
+    pub approval: Option<Approval>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Approval {
+    Required,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -164,6 +173,7 @@ fn read_only() -> Box<[ServiceRule]> {
     Box::new([ServiceRule {
         methods: Box::new([ServiceMethod::Get, ServiceMethod::Head]),
         paths: Box::new(["/*".to_owned()]),
+        approval: None,
     }])
 }
 
@@ -229,6 +239,7 @@ mod tests {
             [ServiceRule {
                 methods: Box::new([ServiceMethod::Get, ServiceMethod::Head]),
                 paths: Box::new(["/*".to_owned()]),
+                approval: None,
             }]
         );
         assert_eq!(
@@ -245,7 +256,7 @@ mod tests {
     fn a_written_rule_replaces_the_read_only_one() {
         let service = service(
             "type: http, source: default, how_to_use: Ask first, extra_hosts: [files.stripe.com], \
-             allow: [{methods: [POST, DELETE], paths: [/v1/refunds]}]",
+             allow: [{methods: [POST, DELETE], paths: [/v1/refunds], approval: required}]",
         )
         .unwrap();
         assert_eq!(service.how_to_use, "Ask first");
@@ -255,6 +266,7 @@ mod tests {
             [ServiceRule {
                 methods: Box::new([ServiceMethod::Post, ServiceMethod::Delete]),
                 paths: Box::new(["/v1/refunds".to_owned()]),
+                approval: Some(Approval::Required),
             }]
         );
     }
@@ -318,6 +330,7 @@ mod tests {
     #[case::a_flag_that_is_no_flag("enabled: later")]
     #[case::a_misspelled_key("alow: []")]
     #[case::a_misspelled_key_in_a_rule("allow: [{methods: [GET], paths: [/a], aproval: required}]")]
+    #[case::an_unknown_approval("allow: [{methods: [GET], paths: [/a], approval: maybe}]")]
     #[case::an_unknown_method("allow: [{methods: [FETCH], paths: [/a]}]")]
     #[case::an_unknown_type("type: ftp")]
     fn a_mistake_that_would_loosen_a_service_is_refused(#[case] fields: &str) {
