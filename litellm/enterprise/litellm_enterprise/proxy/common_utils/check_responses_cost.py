@@ -25,6 +25,7 @@ first lookup by that id rekeys it by the provider id, and the poll retires such 
 billing it once a read has already tracked the response under the provider id.
 """
 
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -260,7 +261,10 @@ def _managed_object_table(prisma_client: "PrismaClient") -> "TableActions[Manage
 
 
 def _is_response_gone_at_provider(error: Exception, provider_response_id: str) -> bool:
-    return getattr(error, "status_code", None) == 404 and provider_response_id in str(error)
+    if getattr(error, "status_code", None) != 404 or not provider_response_id:
+        return False
+    # Routing errors can echo the request URL. Look for the ID outside the URL path.
+    return re.search(rf"(?<![\w/-]){re.escape(provider_response_id)}(?![\w/-])", str(error)) is not None
 
 
 def _keyed_by_issued_id(job: ManagedObjectRow) -> bool:

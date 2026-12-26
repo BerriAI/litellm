@@ -2806,6 +2806,11 @@ def _complete_custom_openai(
                 provider_config=provider_config,
             )
         else:
+            sdk_litellm_params: Final = (
+                {**litellm_params, "api_base": str(client.base_url)}
+                if custom_llm_provider == "codestral" and isinstance(client, (openai.OpenAI, openai.AsyncOpenAI))
+                else litellm_params
+            )
             response = openai_chat_completions.completion(
                 model=model,
                 messages=messages,
@@ -2817,7 +2822,7 @@ def _complete_custom_openai(
                 acompletion=acompletion,
                 logging_obj=logging,
                 optional_params=optional_params,
-                litellm_params=litellm_params,
+                litellm_params=sdk_litellm_params,
                 logger_fn=logger_fn,
                 timeout=timeout,
                 custom_prompt_dict=custom_prompt_dict,

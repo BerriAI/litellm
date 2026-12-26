@@ -1902,8 +1902,10 @@ def test_allowlisted_prompt_cache_key_reaches_a_gateway_in_front_of_mistral(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api_base", [AZURE_HOSTED_MISTRAL_API_BASE, None], ids=["explicit-base", "client-base"])
 async def test_prompt_cache_key_is_dropped_from_an_async_codestral_call_to_another_host(
     respx_mock: respx.MockRouter,
+    api_base: str | None,
 ) -> None:
     import litellm
 
@@ -1914,7 +1916,7 @@ async def test_prompt_cache_key_is_dropped_from_an_async_codestral_call_to_anoth
     await litellm.acompletion(
         model="codestral/codestral-latest",
         messages=[{"role": "user", "content": "hi"}],
-        api_base=AZURE_HOSTED_MISTRAL_API_BASE,
+        api_base=api_base,
         api_key="azure-key",
         prompt_cache_key="session-1",
         drop_params=True,
