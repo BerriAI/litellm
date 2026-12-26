@@ -1077,3 +1077,69 @@ async def test_a_session_of_only_screenshots_past_the_window_share_goes_out_with
         ],
     }
     assert "tools" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"model": "openai/gpt-5.5"},
+        {"model": "anthropic/claude-haiku-4-5", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+    ],
+)
+async def test_a_route_left_whole_is_still_compressed_once_its_request_could_overflow_the_window(
+    deployment: dict[str, object],
+) -> None:
+    fits: Final = await _left_out_weather_result({**deployment, "model_info": {"max_input_tokens": 1_000_000}})
+    could_overflow: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await could_overflow.async_pre_call_deployment_hook(
+        kwargs={**deployment, "model_info": {"max_input_tokens": 4000}, "messages": list(_LONG_SESSION)},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert fits == (_WEATHER_REPORT, False, True)
+    assert sent is not None
+    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
+    assert _LONG_SESSION[2] not in forwarded, "the long tool result was sent whole"
+    assert token_counter(model="gpt-4o", messages=forwarded) < 2000
+
+
+@pytest.mark.asyncio
+async def test_kept_tool_calls_that_alone_could_overflow_the_window_are_dropped_as_before() -> None:
+    edit_call: Final = {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "toolu_edit",
+                "name": "edit_file",
+                "input": {"new_content": "The Hanseatic League tied Baltic trading towns together.\n" * 300},
+            }
+        ],
+    }
+    session: Final = [
+        {"role": "user", "content": "Rewrite the history page."},
+        edit_call,
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_edit", "content": "Applied the edit to one line.\n" * 120}
+            ],
+        },
+        {"role": "assistant", "content": "Rewritten."},
+        {"role": "user", "content": "History notes:\n" + "Lübeck led the league for three centuries.\n" * 200},
+        {"role": "assistant", "content": "Noted the history notes."},
+        {"role": "user", "content": "Which month should I book the plumber for?"},
+    ]
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": "anthropic/claude-haiku-4-5", "model_info": {"max_input_tokens": 4000}, "messages": session},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
+    assert edit_call not in forwarded, "the oversized tool call was sent whole"
+    assert token_counter(model="gpt-4o", messages=forwarded) < 2000
