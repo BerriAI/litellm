@@ -3,16 +3,25 @@ Main compress() function — normalizes input messages, orchestrates BM25/embedd
 scoring, message stubbing, and retrieval tool injection.
 """
 
+import json
 from collections.abc import Callable, Mapping, Sequence
-from typing import Final, cast
+from collections.abc import Set as AbstractSet
+from functools import cache, partial, reduce
+from itertools import chain
+from types import MappingProxyType
+from typing import Final, TypeAlias, cast
 
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.caching.dual_cache import DualCache
 from litellm.compression.message_stubbing import (
+    TRUNCATION_MARKER,
+    UNREADABLE_TOOL_RESULT_STUB,
     extract_key,
     stub_message,
+    stub_tool_result_text,
     truncate_message,
+    with_retrieval_hint,
 )
 from litellm.compression.retrieval_tool import build_retrieval_tool
 from litellm.compression.scoring.bm25 import bm25_score_messages
@@ -34,6 +43,8 @@ _SUPPORTED_CALL_TYPES: Final = frozenset(
     }
 )
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+_ATTACHMENT_BLOCK_TYPES: Final = frozenset({"image", "document"})
+_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MAPPING_LIST: Final = TypeAdapter(list[Mapping[str, object]])
 
 
@@ -100,6 +111,18 @@ def _content_to_text(content: object) -> str:
     return " ".join(parts)
 
 
+def _readable_text(content: object) -> str | None:
+    if isinstance(content, str):
+        return content
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return None
+    if not all(block.get("type") == "text" for block in blocks):
+        return None
+    return _content_to_text(blocks)
+
+
 def _normalize_messages_for_compression(
     messages: Sequence[Mapping[str, object]],
     call_type: str,
@@ -164,6 +187,30 @@ def _extract_tool_result_ids(content: object) -> set[str]:
         if isinstance(tool_use_id, str) and tool_use_id:
             tool_result_ids.add(tool_use_id)
     return tool_result_ids
+
+
+def _server_tool_block_ids(content: object) -> tuple[frozenset[str], frozenset[str]]:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return frozenset(), frozenset()
+    calls: Final = frozenset(
+        str(block.get("id")) for block in blocks if block.get("type") in ("server_tool_use", "mcp_tool_use")
+    )
+    results: Final = frozenset(str(block.get("tool_use_id")) for block in blocks if _is_server_tool_result(block))
+    return calls, results
+
+
+def _is_server_tool_result(block: Mapping[str, object]) -> bool:
+    block_type: Final = block.get("type")
+    return isinstance(block_type, str) and block_type.endswith("_tool_result") and block_type != "tool_result"
+
+
+def _server_tool_turns(messages: Sequence[Mapping[str, object]]) -> frozenset[int]:
+    """Messages holding a web search, code execution, or MCP connector call or result, which stay whole, since a
+    stub would hide a call the model could then run again and a split pair is rejected by the provider."""
+    ids_by_message: Final = [_server_tool_block_ids(message.get("content")) for message in messages]
+    return frozenset(index for index, (calls, results) in enumerate(ids_by_message) if calls or results)
 
 
 def _extract_anthropic_tool_exchange_spans(
@@ -266,7 +313,7 @@ def _first_replayed_thinking_index(messages: Sequence[Mapping[str, object]]) -> 
     return next((index for index, msg in enumerate(messages) if _replays_thinking(msg)), None)
 
 
-def _binds_thinking_to_history(model: str, custom_llm_provider: str | None) -> bool:
+def binds_thinking_to_history(model: str, custom_llm_provider: str | None) -> bool:
     from litellm.exceptions import BadRequestError
     from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
@@ -421,13 +468,22 @@ def _select_kept_indices_for_budget(
     model: str,
     initial_kept_indices: set[int],
     tool_exchange_spans: list[set[int]],
+    tool_exchange_costs: Sequence[tuple[int, int]],
+    notes_removed_parts: bool = True,
+    kept_whole_for_content: AbstractSet[int] = frozenset(),
 ) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
-    current_tokens = 0
+    current_tokens = sum(
+        left_out
+        for span, (_whole, left_out) in zip(tool_exchange_spans, tool_exchange_costs)
+        if not span & kept_indices
+    )
     for i in kept_indices:
-        current_tokens += token_counter(
-            model=model,
-            text=cast(str, normalized_messages[i].get("content", "") or ""),
+        # An image or a server tool result has no text to count, so a message kept for one is counted as sent.
+        current_tokens += (
+            token_counter(model=model, messages=[original_messages[i]])
+            if i in kept_whole_for_content
+            else token_counter(model=model, text=cast(str, normalized_messages[i].get("content", "") or ""))
         )
 
     # Fill token budget from highest-scoring units.
@@ -441,32 +497,34 @@ def _select_kept_indices_for_budget(
             span_id_by_index[idx] = span_id
 
     # Build single-message candidate units (non-span messages).
-    candidate_units: Final[list[tuple[float, tuple[int, ...], bool]]] = []
+    candidate_units: Final[list[tuple[float, tuple[int, ...], bool, int | None]]] = []
     for idx in range(len(normalized_messages)):
         if idx in span_id_by_index or idx in kept_indices:
             continue
-        candidate_units.append((combined_scores[idx], (idx,), True))
+        candidate_units.append((combined_scores[idx], (idx,), True, None))
 
     # Build span candidate units (atomic keep/drop for tool exchanges).
-    for span in tool_exchange_spans:
+    for span, (whole, left_out) in zip(tool_exchange_spans, tool_exchange_costs):
         span_indices = tuple(sorted(span))
         if any(idx in kept_indices for idx in span_indices):
             continue
         span_score = max(combined_scores[idx] for idx in span_indices)
-        candidate_units.append((span_score, span_indices, False))
+        candidate_units.append((span_score, span_indices, False, whole - left_out))
 
     # Sort by descending relevance score.
     candidate_units.sort(key=lambda item: item[0], reverse=True)
 
-    for _score, indices, can_truncate in candidate_units:
+    for _score, indices, can_truncate, extra_tokens in candidate_units:
         if any(idx in kept_indices for idx in indices):
             continue
-        msg_tokens = 0
-        for idx in indices:
-            msg_tokens += token_counter(
-                model=model,
-                text=cast(str, normalized_messages[idx].get("content", "") or ""),
+        msg_tokens = (
+            extra_tokens
+            if extra_tokens is not None
+            else sum(
+                token_counter(model=model, text=cast(str, normalized_messages[idx].get("content", "") or ""))
+                for idx in indices
             )
+        )
         remaining = compression_target - current_tokens
 
         if remaining <= 0:
@@ -479,7 +537,7 @@ def _select_kept_indices_for_budget(
         elif can_truncate and len(indices) == 1 and remaining >= 100:
             # Too large to fit whole single message, but we have budget — truncate it.
             idx = indices[0]
-            truncated = truncate_message(original_messages[idx], remaining)
+            truncated = truncate_message(original_messages[idx], remaining, notes_removed_parts=notes_removed_parts)
             truncated_tokens = token_counter(
                 model=model,
                 text=truncated.get("content", "") or "",
@@ -499,6 +557,231 @@ def _get_dropped_tool_span_indices(kept_indices: set[int], tool_exchange_spans: 
     return dropped_tool_span_indices
 
 
+def _stubbable_result_text(block: Mapping[str, object], index: int) -> str | None:
+    if block.get("type") != "tool_result":
+        return None
+    text: Final = _readable_text(block.get("content", ""))
+    if text is None or len(stub_tool_result_text(text, f"message_{index}")) >= len(text):
+        return None
+    return text
+
+
+def _is_unreadable_result(block: Mapping[str, object]) -> bool:
+    return block.get("type") == "tool_result" and _readable_text(block.get("content", "")) is None
+
+
+def _with_unreadable_parts_stubbed(content: object) -> str | Sequence[Mapping[str, object]]:
+    try:
+        parts: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return UNREADABLE_TOOL_RESULT_STUB
+    return [
+        part if part.get("type") == "text" else {"type": "text", "text": UNREADABLE_TOOL_RESULT_STUB} for part in parts
+    ]
+
+
+def _stubbed_result_block(
+    block: Mapping[str, object],
+    position: int,
+    keys: Mapping[int, str],
+    results: Mapping[int, str],
+    unreadable: bool,
+) -> Mapping[str, object]:
+    if position in keys:
+        return {**block, "content": stub_tool_result_text(results[position], keys[position])}
+    return {**block, "content": _with_unreadable_parts_stubbed(block.get("content"))} if unreadable else block
+
+
+def _stub_tool_results(
+    message: Mapping[str, object],
+    index: int,
+    taken_keys: AbstractSet[str],
+    stubs_unreadable: bool = False,
+) -> tuple[Mapping[str, object], Mapping[str, str]]:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(message.get("content"))
+    except ValidationError:
+        return message, {}
+    results: Final = {
+        position: text
+        for position, text in enumerate(map(partial(_stubbable_result_text, index=index), blocks))
+        if text is not None
+    }
+    claimed_keys: Final = set(taken_keys)
+    keys: Final = {
+        position: extract_key({"content": text}, fallback_index=index, used_keys=claimed_keys)
+        for position, text in results.items()
+    }
+    stubbed_blocks: Final = [
+        _stubbed_result_block(block, position, keys, results, stubs_unreadable and _is_unreadable_result(block))
+        for position, block in enumerate(blocks)
+    ]
+    return {**message, "content": stubbed_blocks}, {keys[position]: results[position] for position in keys}
+
+
+def _block_text(block: Mapping[str, object]) -> str | None:
+    match block.get("type"):
+        case "text":
+            return str(block.get("text", ""))
+        case "tool_use":
+            return f"{block.get('name', '')} {json.dumps(block.get('input', {}), default=str)}"
+        case "tool_result":
+            return _readable_text(block.get("content", ""))
+        case _:
+            return None
+
+
+@cache
+def _message_overhead_tokens(model: str) -> int:
+    message_tokens: Final = token_counter(model=model, messages=[{"role": "user", "content": "x"}])
+    return message_tokens - token_counter(model=model, text="x")
+
+
+def _exchange_message_tokens(model: str, message: Mapping[str, object]) -> int:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(message.get("content"))
+    except ValidationError:
+        return token_counter(model=model, messages=[dict(message)])
+    texts: Final = tuple(text for text in map(_block_text, blocks) if text is not None)
+    if len(texts) != len(blocks):
+        return token_counter(model=model, messages=[dict(message)])
+    return _message_overhead_tokens(model) + token_counter(model=model, text=" ".join(texts))
+
+
+def _tool_exchange_costs(
+    messages: Sequence[Mapping[str, object]], span: AbstractSet[int], model: str, left_out_result: Mapping[str, object]
+) -> tuple[int, int]:
+    """Tokens a tool exchange costs kept whole, and what it still costs left out, since the call stays and only
+    results the model can read back become stubs."""
+    call_index, result_index = sorted(span)
+    call_tokens: Final = _exchange_message_tokens(model, messages[call_index])
+    whole_result: Final = _exchange_message_tokens(model, messages[result_index])
+    stubbed_result: Final = _exchange_message_tokens(model, left_out_result)
+    return call_tokens + whole_result, call_tokens + stubbed_result
+
+
+_SentMessage: TypeAlias = tuple[Mapping[str, object], Mapping[str, str]]
+_StubbedToolResults: TypeAlias = tuple[AbstractSet[str], Mapping[int, _SentMessage]]
+
+
+def _stub_every_tool_result(
+    messages: Sequence[Mapping[str, object]],
+    tool_exchange_spans: Sequence[AbstractSet[int]],
+    stubs_unreadable: bool,
+) -> Mapping[int, _SentMessage]:
+    result_indices: Final = sorted(max(span) for span in tool_exchange_spans)
+
+    def stub_next(done: _StubbedToolResults, index: int) -> _StubbedToolResults:
+        claimed, stubbed = done
+        stubbed_message, results = _stub_tool_results(
+            messages[index],
+            index=index,
+            taken_keys=claimed,
+            stubs_unreadable=stubs_unreadable,
+        )
+        return claimed | results.keys(), {**stubbed, index: (stubbed_message, results)}
+
+    empty: Final[_StubbedToolResults] = (frozenset(), MappingProxyType({}))
+    return reduce(stub_next, result_indices, empty)[1]
+
+
+def _stubs_attachments(original_tokens: int, past_tokens: int | None, drops_left_out_tool_exchanges: bool) -> bool:
+    return drops_left_out_tool_exchanges or (past_tokens is not None and original_tokens > past_tokens)
+
+
+def _server_tool_turns_kept_whole(
+    messages: Sequence[Mapping[str, object]],
+    tool_exchange_spans: Sequence[AbstractSet[int]],
+    drops_left_out_tool_exchanges: bool,
+) -> frozenset[int]:
+    if drops_left_out_tool_exchanges:
+        return frozenset()
+    return _server_tool_turns(messages) - frozenset(chain.from_iterable(tool_exchange_spans))
+
+
+def _left_out_tool_results(
+    messages: Sequence[Mapping[str, object]],
+    tool_exchange_spans: Sequence[AbstractSet[int]],
+    stubs_unreadable: bool,
+    drops_left_out_tool_exchanges: bool,
+) -> Mapping[int, _SentMessage]:
+    if drops_left_out_tool_exchanges:
+        return MappingProxyType({})
+    return _stub_every_tool_result(messages, tool_exchange_spans, stubs_unreadable=stubs_unreadable)
+
+
+def _left_out_exchange_costs(
+    messages: Sequence[Mapping[str, object]],
+    normalized_messages: Sequence[Mapping[str, object]],
+    span: AbstractSet[int],
+    model: str,
+    stubbed_tool_results: Mapping[int, _SentMessage],
+) -> tuple[int, int]:
+    stubbed: Final = stubbed_tool_results.get(max(span))
+    if stubbed is not None:
+        return _tool_exchange_costs(messages, span, model, stubbed[0])
+    dropped: Final = sum(
+        token_counter(model=model, text=str(normalized_messages[index].get("content", "") or "")) for index in span
+    )
+    return dropped, 0
+
+
+def _message_as_sent(
+    message: Mapping[str, object],
+    index: int,
+    normalized: Mapping[str, object],
+    truncated: Mapping[str, object] | None,
+    taken_keys: AbstractSet[str],
+    kept: bool,
+    in_left_out_tool_exchange: bool,
+    stubbed_tool_results: Mapping[int, _SentMessage],
+    drops_left_out_tool_exchanges: bool,
+) -> _SentMessage | None:
+    if in_left_out_tool_exchange:
+        return None if drops_left_out_tool_exchanges else stubbed_tool_results.get(index, (message, {}))
+    if kept and drops_left_out_tool_exchanges:
+        return (message if truncated is None else truncated), {}
+    if kept:
+        return _kept_message(message, index=index, normalized=normalized, truncated=truncated, taken_keys=taken_keys)
+    return _left_out_message(message, index=index, normalized=normalized, taken_keys=taken_keys)
+
+
+def _has_attachment(content: object) -> bool:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return False
+    return any(block.get("type") in _ATTACHMENT_BLOCK_TYPES for block in blocks)
+
+
+def _left_out_message(
+    message: Mapping[str, object],
+    index: int,
+    normalized: Mapping[str, object],
+    taken_keys: AbstractSet[str],
+) -> tuple[Mapping[str, object], Mapping[str, str]]:
+    key: Final = extract_key(dict(normalized), fallback_index=index, used_keys=set(taken_keys))
+    return stub_message(dict(message), key), {key: _content_to_text(message.get("content", ""))}
+
+
+def _kept_message(
+    message: Mapping[str, object],
+    index: int,
+    normalized: Mapping[str, object],
+    truncated: Mapping[str, object] | None,
+    taken_keys: AbstractSet[str],
+) -> tuple[Mapping[str, object], Mapping[str, str]]:
+    if truncated is None:
+        return message, {}
+    content: Final = str(truncated.get("content", ""))
+    if TRUNCATION_MARKER not in content:
+        return truncated, {}
+    key: Final = extract_key(dict(normalized), fallback_index=index, used_keys=set(taken_keys))
+    return {**truncated, "content": with_retrieval_hint(content, key)}, {
+        key: _content_to_text(message.get("content", ""))
+    }
+
+
 def compress(
     messages: Sequence[Mapping[str, object]],
     model: str,
@@ -511,6 +794,8 @@ def compress(
     custom_llm_provider: str | None = None,
     base_model: str | None = None,
     thinking_block_binding: bool | None = None,
+    stub_attachments_past_tokens: int | None = None,
+    drops_left_out_tool_exchanges: bool = False,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -546,6 +831,14 @@ def compress(
             name, read for the same check.
         thinking_block_binding: The deployment's own
             ``supports_thinking_block_binding`` flag, which wins over the cost map.
+        stub_attachments_past_tokens: Past this many tokens a request could overflow the
+            model's context window, so a left-out message holding an image or document is
+            stubbed too, as is a left-out tool result holding one, though only their text can
+            be read back. Below it they are sent whole.
+        drops_left_out_tool_exchanges: Compress the way this function did before it kept
+            left-out tool calls, for a route with no live proof of the newer behavior. A
+            left-out tool exchange is dropped whole, attachments and server tool turns get
+            no special handling, and a result that saves nothing is still returned.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -564,6 +857,9 @@ def compress(
         model=model,
         messages=original_messages,
     )
+    past_stub_threshold: Final = _stubs_attachments(
+        original_tokens, stub_attachments_past_tokens, drops_left_out_tool_exchanges
+    )
 
     # Pass through if below trigger
     if original_tokens <= compression_trigger:
@@ -581,7 +877,7 @@ def compress(
     binds_thinking: Final = replayed_thinking_index is not None and (
         thinking_block_binding
         if thinking_block_binding is not None
-        else any(_binds_thinking_to_history(name, custom_llm_provider) for name in (model, base_model) if name)
+        else any(binds_thinking_to_history(name, custom_llm_provider) for name in (model, base_model) if name)
     )
     if replayed_thinking_index is not None and binds_thinking:
 
@@ -599,6 +895,8 @@ def compress(
                 compression_cache=compression_cache,
                 custom_llm_provider=custom_llm_provider,
                 base_model=base_model,
+                stub_attachments_past_tokens=stub_attachments_past_tokens,
+                drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
             )
 
         return _compress_around_replayed_thinking(
@@ -637,6 +935,15 @@ def compress(
     # Protected messages are never compressed
     protected_indices: Final = get_protected_indices(original_messages)
     kept_indices: set[int] = set(protected_indices)
+    attachments_kept_whole: Final = (
+        frozenset()
+        if past_stub_threshold
+        else frozenset(
+            index for index, message in enumerate(original_messages) if _has_attachment(message.get("content"))
+        )
+    )
+    kept_indices.update(attachments_kept_whole)
+    server_tool_turns: frozenset[int] = frozenset()
 
     tool_exchange_spans: list[set[int]] = []
     if _is_anthropic_call_type(call_type_str):
@@ -652,11 +959,24 @@ def compress(
                 compression_skipped_reason=tool_sequence_error,
             )
 
+        server_tool_turns = _server_tool_turns_kept_whole(
+            original_messages, tool_exchange_spans, drops_left_out_tool_exchanges
+        )
+        kept_indices.update(server_tool_turns)
         for span in tool_exchange_spans:
             # If any message in the span is protected, keep the whole span.
             if any(idx in kept_indices for idx in span):
                 kept_indices.update(span)
 
+    stubbed_tool_results: Final = _left_out_tool_results(
+        original_messages, tool_exchange_spans, past_stub_threshold, drops_left_out_tool_exchanges
+    )
+    tool_exchange_costs: Final = tuple(
+        (0, 0)
+        if span & kept_indices
+        else _left_out_exchange_costs(original_messages, normalized_messages, span, model, stubbed_tool_results)
+        for span in tool_exchange_spans
+    )
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(
         normalized_messages=normalized_messages,
         original_messages=original_messages,
@@ -665,6 +985,9 @@ def compress(
         model=model,
         initial_kept_indices=kept_indices,
         tool_exchange_spans=tool_exchange_spans,
+        tool_exchange_costs=tool_exchange_costs,
+        notes_removed_parts=not drops_left_out_tool_exchanges,
+        kept_whole_for_content=attachments_kept_whole | server_tool_turns,
     )
 
     # Build compressed messages and cache
@@ -675,17 +998,25 @@ def compress(
         kept_indices=kept_indices, tool_exchange_spans=tool_exchange_spans
     )
 
+    used_keys.update(chain.from_iterable(results for _stubbed, results in stubbed_tool_results.values()))
     for i, msg in enumerate(original_messages):
-        if i in dropped_tool_span_indices:
+        as_sent = _message_as_sent(
+            msg,
+            index=i,
+            normalized=normalized_messages[i],
+            truncated=truncated_overrides.get(i),
+            taken_keys=used_keys,
+            kept=i in kept_indices,
+            in_left_out_tool_exchange=i in dropped_tool_span_indices,
+            stubbed_tool_results=stubbed_tool_results,
+            drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+        )
+        if as_sent is None:
             continue
-        if i in kept_indices:
-            # Use the truncated version if we made one, otherwise the original
-            compressed_messages.append(truncated_overrides.get(i, msg))
-        else:
-            key = extract_key(normalized_messages[i], fallback_index=i, used_keys=used_keys)
-            content = _content_to_text(msg.get("content", ""))
-            cache[key] = content
-            compressed_messages.append(stub_message(msg, key))
+        sent, sent_cache = as_sent
+        compressed_messages.append(dict(sent))
+        cache.update(sent_cache)
+        used_keys.update(sent_cache)
 
     # Build retrieval tool in the target request schema
     tools: Final = _build_retrieval_tools(list(cache.keys()), call_type=call_type_str)
@@ -694,6 +1025,17 @@ def compress(
         model=model,
         messages=compressed_messages,
     )
+    retrieval_tool_tokens: Final = token_counter(model=model, text=json.dumps(tools)) if tools else 0
+    if not drops_left_out_tool_exchanges and compressed_tokens + retrieval_tool_tokens >= original_tokens:
+        return CompressedResult(
+            messages=original_messages,
+            original_tokens=original_tokens,
+            compressed_tokens=original_tokens,
+            compression_ratio=0.0,
+            cache={},
+            tools=[],
+            compression_skipped_reason="no_savings",
+        )
 
     return CompressedResult(
         messages=compressed_messages,

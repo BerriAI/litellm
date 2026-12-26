@@ -25,6 +25,7 @@ import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
+    routes_to_snowflake,
 )
 from litellm.types.utils import Message
 
@@ -1348,3 +1349,19 @@ def test_replaying_many_reasoning_and_text_pairs_reads_each_message_a_fixed_numb
         return _RoleReadCounter.reads / len(messages)
 
     assert _role_reads_per_message(400) == pytest.approx(_role_reads_per_message(50), rel=0.1)
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "expected"),
+    [
+        ("snowflake/claude-opus-4-6", None, True),
+        ("claude-opus-4-6", "snowflake", True),
+        ("claude-opus-4-6", "anthropic", False),
+        ("bedrock/converse/anthropic.claude-opus-4-6-v1", None, False),
+        ("a-name-no-provider-claims", None, False),
+    ],
+)
+def test_only_a_snowflake_route_keeps_the_text_first_replay_order(
+    model: str, provider: str | None, expected: bool
+) -> None:
+    assert routes_to_snowflake(model, provider) is expected
