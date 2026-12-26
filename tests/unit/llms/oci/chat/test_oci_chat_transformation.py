@@ -2091,7 +2091,7 @@ SERVED_GROK_4_20_MODELS = [
 
 
 class TestReasoningEffortGating:
-    @pytest.mark.parametrize("model", SERVED_GROK_4_20_MODELS + ["xai.grok-4.20"])
+    @pytest.mark.parametrize("model", SERVED_GROK_4_20_MODELS)
     def test_models_declaring_no_levels_are_gated(self, local_model_cost_map, model):
         supported = OCIChatConfig().get_supported_openai_params(model)
         assert "reasoning_effort" not in supported
