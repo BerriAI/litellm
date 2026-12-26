@@ -46,6 +46,8 @@ pub struct StreamOrigin {
     provider_refused_window: bool,
     /// The targets the fallback chain tried on the way to the stream, its own included.
     attempted_targets: Vec<FallbackTarget>,
+    /// The request continues an answer the stream already sent part of.
+    resumes_output: bool,
 }
 
 /// A [`StreamOrigin`] as the Python host hands it back. It carries the deployments
@@ -70,6 +72,7 @@ struct Document {
     provider_refused_window: bool,
     failover_excluded: Vec<String>,
     attempted_targets: Vec<FallbackTarget>,
+    resumes_output: bool,
 }
 
 impl From<Document> for StreamOrigin {
@@ -91,6 +94,7 @@ impl From<Document> for StreamOrigin {
             refused_ids: document.refused_ids,
             provider_refused_window: document.provider_refused_window,
             attempted_targets: document.attempted_targets,
+            resumes_output: document.resumes_output,
         }
     }
 }
@@ -164,6 +168,7 @@ impl StreamOrigin {
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
             attempted_targets: attempt.attempted_targets.clone(),
+            resumes_output: false,
         }
     }
 
@@ -177,6 +182,7 @@ impl StreamOrigin {
         LevelFailures {
             first: self.deployment_id.clone(),
             ids: self.deployment_id.iter().cloned().collect(),
+            resumes_output: self.resumes_output,
         }
     }
 

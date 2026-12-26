@@ -206,7 +206,10 @@ def _apply_claude(base_url: str, credential: StaticToken, listing: _Listing, mod
         "recorded, which behind a raw-model auto-router is the tier model."
     )
     click.echo(
-        f"/model will list all {len(listed)} of the proxy's models."
+        "This key lists no models by name, so /model shows only Claude Code's own; pass --model to start on a proxy "
+        "model."
+        if not listed
+        else f"/model will list all {len(listed)} of the proxy's models."
         if in_picker == len(listed)
         else f"/model will list {in_picker} of the proxy's {len(listed)} models: Claude Code shows only ids containing "
         "'claude' or 'anthropic', and this proxy does not list the rest under such names."

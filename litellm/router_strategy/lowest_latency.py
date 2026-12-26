@@ -177,10 +177,15 @@ local function merged_with(saved)
     latency_map[ARGV[1]] = deployment
     return cjson.encode(latency_map)
 end
-local readable, merged = pcall(merged_with, redis.call('GET', KEYS[1]) or '{}')
+local window = tonumber(ARGV[3])
+local remaining = redis.call('PTTL', KEYS[1])
+-- a map in its last millisecond has aged out, so its samples are not carried into a new window
+local saved = remaining ~= 0 and redis.call('GET', KEYS[1]) or '{}'
+local readable, merged = pcall(merged_with, saved)
 if not readable and ARGV[6] ~= '' then readable, merged = pcall(merged_with, ARGV[6]) end
 if not readable then return redis.error_reply('unreadable latency map') end
-redis.call('SET', KEYS[1], merged, 'PX', ARGV[3])
+if remaining <= 0 or remaining > window then remaining = window end
+redis.call('SET', KEYS[1], merged, 'PX', remaining)
 local now = redis.call('TIME')
 return {merged, now[1], now[2]}
 """
@@ -321,10 +326,15 @@ class LowestLatencyLoggingHandler(CustomLogger):
         if merged_at < self._adopted_at.get(latency_key, merged_at):
             return
         self._adopted_at[latency_key] = merged_at
-        for deployment_id, recorded in _SHARED_LATENCY_MAP.validate_json(merged).items():
+        shared: Final = _SHARED_LATENCY_MAP.validate_json(merged)
+        for deployment_id, recorded in shared.items():
             latency_map.setdefault(deployment_id, {}).update(
                 {field: recorded[field] for field in _SAMPLE_FIELDS if isinstance(recorded.get(field), list)}
             )
+        # samples the shared map no longer holds have aged out of the window
+        for deployment_id in latency_map.keys() - shared.keys():
+            for field in _SAMPLE_FIELDS:
+                latency_map[deployment_id].pop(field, None)
 
     def _record_samples(
         self,

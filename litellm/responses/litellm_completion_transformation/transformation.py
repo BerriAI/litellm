@@ -261,6 +261,31 @@ _INCOMPLETE_REASON_BY_FINISH_REASON: Final[Mapping[str, Literal["max_output_toke
 )
 
 
+def annotations_within_text(
+    annotations: Sequence[GenericResponseOutputItemContentAnnotation], start: int, end: int | None
+) -> Sequence[GenericResponseOutputItemContentAnnotation]:
+    """
+    The annotations of a turn's whole text that start inside ``[start, end)``,
+    counted from ``start`` and cut off at ``end``. ``end`` is ``None`` for the
+    last text, which also keeps the annotations that have no position.
+    """
+    return [
+        annotation.model_copy(
+            update={
+                "start_index": annotation.start_index - start,
+                "end_index": None
+                if annotation.end_index is None
+                else (annotation.end_index if end is None else min(annotation.end_index, end)) - start,
+            }
+        )
+        if annotation.start_index is not None
+        else annotation
+        for annotation in annotations
+        if (end is None if annotation.start_index is None else start <= annotation.start_index)
+        and (end is None or annotation.start_index is None or annotation.start_index < end)
+    ]
+
+
 class _EchoedResponsesRequestParams(TypedDict, total=False):
     """Responses API request fields that the response object echoes back."""
 
@@ -1433,6 +1458,19 @@ def target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) ->
     except BadRequestError:
         return False
     return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
+
+
+def routes_to_snowflake(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    try:
+        return (
+            resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=custom_llm_provider)[1]
+            == "snowflake"
+        )
+    except BadRequestError:
+        return False
 
 
 def target_writes_thinking_blocks_apart(model: str, custom_llm_provider: str | None) -> bool:
@@ -4858,6 +4896,7 @@ class LiteLLMCompletionResponsesConfig:
             )
             for index, run in enumerate(runs)
         )
+        text_ends: Final = tuple(accumulate(map(len, texts)))
         messages: Final = tuple(
             message.model_copy(
                 update={
@@ -4867,7 +4906,13 @@ class LiteLLMCompletionResponsesConfig:
                         OutputText(
                             type="output_text",
                             text=text,
-                            annotations=output_text.annotations if index == len(texts) - 1 else [],
+                            annotations=[
+                                *annotations_within_text(
+                                    output_text.annotations or (),
+                                    text_ends[index - 1] if index else 0,
+                                    text_ends[index] if index < len(texts) - 1 else None,
+                                )
+                            ],
                         ),
                         *(other_parts if index == len(texts) - 1 and not parts_after_last_thinking else ()),
                     ],

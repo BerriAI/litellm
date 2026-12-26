@@ -7,6 +7,7 @@ SAME model group (weighted across the remaining deployments) before any
 cross-group fallback runs.
 """
 
+import json
 from collections import Counter
 from typing import Final, Optional
 
@@ -751,3 +752,94 @@ async def test_a_messages_stream_never_fails_over_to_a_peer_its_retries_failed_o
     hosts: Final = [call.request.url.host for call in route.calls]
     failed_over_from: Final = hosts.index("backup.local")
     assert set(hosts[:failed_over_from]).isdisjoint(hosts[failed_over_from:]), hosts
+
+
+def _anthropic_sse(events: list[tuple[str, dict[str, object]]]) -> bytes:
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+
+
+def _anthropic_text_stream(words: list[str], *, ends_in_error: bool) -> bytes:
+    message: Final = {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-4-5", "content": []}
+    usage: Final = {"input_tokens": 5, "output_tokens": 1}
+    opening: Final[list[tuple[str, dict[str, object]]]] = [
+        ("message_start", {"type": "message_start", "message": {**message, "stop_reason": None, "usage": usage}}),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+    ]
+    deltas: Final[list[tuple[str, dict[str, object]]]] = [
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": word}},
+        )
+        for word in words
+    ]
+    closing: Final[list[tuple[str, dict[str, object]]]] = (
+        [("error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})]
+        if ends_in_error
+        else [
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "message_delta",
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 6}},
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+    )
+    return _anthropic_sse([*opening, *deltas, *closing])
+
+
+@pytest.mark.asyncio
+async def test_a_responses_stream_cut_after_text_is_finished_by_the_only_deployment_left(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://first.local/v1/messages").mock(
+        return_value=httpx.Response(500, json={"type": "error", "error": {"type": "api_error", "message": "down"}})
+    )
+    warm_answer: Final = {
+        "id": "msg_0",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-4-5",
+        "content": [{"type": "text", "text": "warm"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 5, "output_tokens": 1},
+    }
+    second: Final = respx_mock.post("https://second.local/v1/messages").mock(
+        side_effect=[
+            httpx.Response(200, json=warm_answer),
+            *(
+                httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+                for body in (
+                    _anthropic_text_stream(["one ", "two "], ends_in_error=True),
+                    _anthropic_text_stream(["three."], ends_in_error=False),
+                )
+            ),
+        ]
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5",
+                    "api_key": "k",
+                    "api_base": f"https://{name}.local",
+                    "order": order,
+                },
+                "model_info": {"id": name},
+            }
+            for order, name in enumerate(("first", "second"), start=1)
+        ],
+        routing_strategy="simple-shuffle",
+        enable_mid_stream_fallback_continuation=True,
+    )
+    await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hi"}])
+
+    stream: Final = await router.aresponses(model="test-model", input="count", stream=True)
+    events: Final = [event async for event in stream]
+
+    text: Final = "".join(event.delta for event in events if event.type == "response.output_text.delta")
+    assert (text, events[-1].type, second.call_count) == ("one two three.", "response.completed", 3)

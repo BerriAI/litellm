@@ -39,8 +39,10 @@ from litellm.litellm_core_utils.bridged_audio_output import (
     bridged_audio_output_request,
     raise_audio_output_refusal,
 )
+from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -1125,3 +1127,16 @@ def anthropic_messages_handler(
         partial(_proxy_classifies, model, safeguard_kwargs.get("safeguards"), anthropic_messages_provider_config),
         partial(_native_safeguards_evaluator, safeguard_kwargs, messages),
     )
+
+
+def serves_messages_natively(model: str, kwargs: Mapping[str, object]) -> bool:
+    """Whether /v1/messages sends this deployment's calls to a provider's own Messages API, the only route whose
+    agentic loop answers a server-side tool the proxy added."""
+    api_base: Final = optional_str(kwargs.get("api_base"))
+    try:
+        resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(
+            model, optional_str(kwargs.get("custom_llm_provider")), api_base
+        )
+    except litellm.BadRequestError:
+        return False
+    return native_messages_config(resolved_model, resolved_provider, kwargs.get("model_info"), api_base) is not None

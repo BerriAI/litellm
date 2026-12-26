@@ -580,6 +580,31 @@ async def test_a_team_alias_to_a_deleted_team_model_is_not_listed(router: Router
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_models", "team_models"),
+    [
+        (["gpt-4.1"], ["no-default-models"]),
+        (["gpt-4.1"], ["gpt-4.1-mini"]),
+        (["*"], ["no-default-models"]),
+        (["gpt-*"], ["no-default-models"]),
+    ],
+)
+async def test_a_model_stays_listed_when_a_same_named_team_alias_points_at_a_deleted_team_model(
+    router: Router, key_models: list[str], team_models: list[str]
+) -> None:
+    caller: Final = _team_member(
+        models=key_models, team_models=team_models, team_model_aliases={"gpt-4.1": "model_name_team1_gone"}
+    )
+    holder: Final = _team_member(models=["gpt-4.1"])
+
+    assert await _v1_models(caller) == ["gpt-4.1"]
+    assert await _model_group_rows(caller) == await _model_group_rows(holder)
+    assert await proxy_server.model_info(model_id="gpt-4.1", user_api_key_dict=caller) == await proxy_server.model_info(
+        model_id="gpt-4.1", user_api_key_dict=holder
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_no_default_models_team_s_alias_named_like_a_model_lists_only_as_the_model_chat_sends_it_to(
     router: Router,
 ) -> None:
