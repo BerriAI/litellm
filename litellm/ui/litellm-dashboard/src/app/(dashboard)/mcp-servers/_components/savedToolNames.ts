@@ -13,11 +13,8 @@ const spellingsReader = (serverPrefixes: Prefixes) => {
 /** The listed tools a saved name switches on. One name can switch on two, such as `search` and `ocean-search`. */
 const switchedOnReader = (listed: readonly string[], serverPrefixes: Prefixes) => {
   const spellingsOf = spellingsReader(serverPrefixes);
-  const tools = new Map<string, string[]>();
-  for (const tool of listed) {
-    for (const spelling of spellingsOf(tool)) tools.set(spelling, [...(tools.get(spelling) ?? []), tool]);
-  }
-  return (name: string) => tools.get(name) ?? [];
+  const spelled = listed.flatMap((tool) => spellingsOf(tool).map((spelling) => ({ spelling, tool })));
+  return (name: string) => spelled.filter(({ spelling }) => spelling === name).map(({ tool }) => tool);
 };
 
 /**
