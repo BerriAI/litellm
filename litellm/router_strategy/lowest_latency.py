@@ -177,11 +177,13 @@ local function merged_with(saved)
     latency_map[ARGV[1]] = deployment
     return cjson.encode(latency_map)
 end
-local readable, merged = pcall(merged_with, redis.call('GET', KEYS[1]) or '{}')
-if not readable and ARGV[6] ~= '' then readable, merged = pcall(merged_with, ARGV[6]) end
-if not readable then return redis.error_reply('unreadable latency map') end
 local window = tonumber(ARGV[3])
 local remaining = redis.call('PTTL', KEYS[1])
+-- a map in its last millisecond has aged out, so its samples are not carried into a new window
+local saved = remaining ~= 0 and redis.call('GET', KEYS[1]) or '{}'
+local readable, merged = pcall(merged_with, saved)
+if not readable and ARGV[6] ~= '' then readable, merged = pcall(merged_with, ARGV[6]) end
+if not readable then return redis.error_reply('unreadable latency map') end
 if remaining <= 0 or remaining > window then remaining = window end
 redis.call('SET', KEYS[1], merged, 'PX', remaining)
 local now = redis.call('TIME')
