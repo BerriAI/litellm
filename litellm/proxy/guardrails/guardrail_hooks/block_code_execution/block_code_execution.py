@@ -51,7 +51,7 @@ NON_EXECUTABLE_TAGS: Final[frozenset[str]] = frozenset(
 
 # Regex: fenced code block with optional language tag. Handles ```lang\n...\n```
 # Content between fences; does not handle nested ``` inside body (documented edge case).
-FENCED_BLOCK_RE: Final = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
+FENCED_BLOCK_RE: Final = re.compile(r"```(\w*)(?:\r\n|\r|\n)(.*?)```", re.DOTALL)
 ESCAPED_FENCED_BLOCK_RE: Final = re.compile(r"```(\w*)\\[nr](.*?)```", re.DOTALL)
 
 # Execution intent: phrases that mean "do NOT run/execute" (allow even if code block present).
