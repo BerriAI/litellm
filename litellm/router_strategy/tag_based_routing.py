@@ -342,20 +342,31 @@ def _resolve_or_fail_open(
     routing_confirmed: frozenset[str],
     model: str,
     request_tags: object,
+    *,
+    constraint_only: bool = False,
 ) -> tuple[_DeploymentLike, ...]:
     if pool:
         return tuple(pool)
-    if _chain_allows_fail_open(healthy_deployments, request_deployments, excluded_set, required_set, routing_confirmed):
+    trusted_pool: Final = _trusted_only_pool(
+        healthy_deployments, excluded_set, required_set, inherited_excluded_set, inherited_required_set
+    )
+    if (
+        _chain_allows_fail_open(healthy_deployments, request_deployments, excluded_set, required_set, routing_confirmed)
+        and trusted_pool
+    ):
         # Fall open only within whatever still satisfies whichever constraints
         # trace back to key/team policy. A constraint with no inherited backing at
         # all (or, when inherited_tags is unavailable, any constraint at all) can
         # be discarded; one inherited from key/team policy cannot -- if that alone
         # is unsatisfiable, raise instead of silently routing around it.
-        trusted_pool: Final = _trusted_only_pool(
-            healthy_deployments, excluded_set, required_set, inherited_excluded_set, inherited_required_set
+        return _default_tagged_pool(trusted_pool)
+    if constraint_only and inherited_excluded_set is not None and inherited_required_set is not None and trusted_pool:
+        # Inherited policy allows at least one healthy deployment, so only
+        # caller-supplied "&" / "!" constraints eliminated the pool: report a
+        # bad request (400) rather than an auth failure (401).
+        raise ValueError(
+            f"{RouterErrors.no_deployments_matching_request_tags.value}. Passed model={model} and tags={request_tags}"
         )
-        if trusted_pool:
-            return _default_tagged_pool(trusted_pool)
     raise ValueError(
         f"{RouterErrors.no_deployments_with_tag_routing.value}. Passed model={model} and tags={request_tags}"
     )
@@ -388,6 +399,7 @@ def _resolve_constraint_only_pool(
         routing_confirmed,
         model,
         request_tags,
+        constraint_only=True,
     )
 
 
