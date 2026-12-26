@@ -65,6 +65,7 @@ from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, ProxyException, UserAPIKeyAuth
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.router_rust.invoke.streaming import (
     MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS,
     MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS,
@@ -20768,6 +20769,88 @@ async def test_batch_completion_multiple_models_and_messages_preserves_each_pair
         {"first:first prompt", "second:first prompt"},
         {"first:second prompt", "second:second prompt"},
     ]
+
+
+class _LoggedBatchCalls(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[asyncio.Queue[tuple[object, ...]]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = cast(Mapping[str, object], kwargs["standard_logging_object"])
+        metadata: Final = cast(Mapping[str, object], cast(Mapping[str, object], kwargs["litellm_params"])["metadata"])
+        await self.logged.put(
+            (
+                payload["model_group"],
+                payload["model_id"],
+                payload["response_cost"],
+                kwargs["litellm_call_id"],
+                metadata.get("user_api_key_budget_reservation"),
+            )
+        )
+
+
+@pytest.mark.parametrize("messages", [[{"role": "user", "content": "p"}], [[{"role": "user", "content": "p"}]]])
+@pytest.mark.asyncio
+async def test_batch_completion_logs_and_prices_every_model_of_a_shared_proxy_request(
+    messages: list[object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    logger: Final = _LoggedBatchCalls()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        body: Final = _batch_response(request).json()
+        return httpx.Response(
+            200, json={**body, "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}}
+        )
+
+    respx_mock.post("https://batch-router.test/v1/chat/completions").mock(side_effect=answer)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "api_key": "test-key",
+                    "api_base": "https://batch-router.test/v1",
+                    "input_cost_per_token": cost,
+                    "output_cost_per_token": 0.0,
+                },
+                "model_info": {"id": f"{name}-id"},
+            }
+            for name, cost in (("first", 0.001), ("second", 1.0))
+        ],
+        num_retries=0,
+    )
+    reservation: Final = {"reserved_cost": 1.0}
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime(2026, 1, 1),
+        messages=messages,
+        model="first,second",
+        litellm_call_id="proxy-call",
+        metadata={"user_api_key_budget_reservation": reservation},
+    )
+    logging_obj.defer_async_logging = True
+    kwargs: Final = {key: value for key, value in request.items() if key not in ("model", "messages")}
+
+    await router.abatch_completion(
+        models=["first", "second"], messages=messages, **{**kwargs, "litellm_logging_obj": logging_obj}
+    )
+    await drain_logging_tasks()
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert logger.logged.empty(), "no model may be logged before the proxy's response guardrails release the logs"
+    logging_obj.enqueue_deferred_logging()
+    logged: Final = sorted([await asyncio.wait_for(logger.logged.get(), timeout=10) for _ in range(2)])
+
+    assert [event[:3] for event in logged] == [("first", "first-id", 0.001), ("second", "second-id", 1.0)]
+    assert logged[0][3:] == ("proxy-call", reservation)
+    assert logged[1][3] != "proxy-call"
+    assert logged[1][4] is None
 
 
 @pytest.mark.asyncio

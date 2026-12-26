@@ -36,6 +36,8 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
     only,
     without,
@@ -2685,24 +2687,24 @@ class RustEndpoints:
         **kwargs: object,  # kwargs-ok: the endpoint's open request
     ) -> object:
         if isinstance(messages, list) and all(isinstance(m, dict) for m in messages):  # pyright: ignore[reportUnknownVariableType]  # checked item by item
-            return await asyncio.gather(
-                *(self._no_exceptions(model=model, messages=messages, **kwargs) for model in models)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
+            return await _gather_fan_out(
+                kwargs,
+                tuple({"model": model, "messages": messages} for model in models),  # pyright: ignore[reportUnknownArgumentType]  # the request messages, checked item by item
+                self._no_exceptions,
             )
         if isinstance(messages, list) and all(isinstance(m, list) for m in messages):  # pyright: ignore[reportUnknownVariableType]  # same
             rows: Final[list[object]] = list(messages)  # pyright: ignore[reportUnknownArgumentType]  # same  # mutable-ok: the request kwargs the Python router mutates in place
 
-            async def indexed(model: str, message: object, idx: int) -> tuple[object, int]:
-                return await self._no_exceptions(model=model, messages=message, **kwargs), idx
-
-            responses: Final = await asyncio.gather(
-                *(
-                    indexed(model, message, idx) for idx, message in enumerate(rows) for model in models
-                )  # comprehension-ok: a flat walk of nested rows
+            targets: Final = tuple(product(enumerate(rows), models))
+            responses: Final = await _gather_fan_out(
+                kwargs,
+                tuple({"model": model, "messages": message} for (_, message), model in targets),
+                self._no_exceptions,
             )
             final: Final[list[list[object]]] = [  # mutable-ok: the request kwargs the Python router mutates in place
                 [] for _ in rows
             ]
-            for response, idx in responses:
+            for response, ((idx, _), _) in zip(responses, targets, strict=True):
                 final[idx].append(response)
             return final
         return None
@@ -2713,7 +2715,9 @@ class RustEndpoints:
         messages: list[object],  # mutable-ok: the request kwargs the Python router mutates in place
         **kwargs: object,  # kwargs-ok: the endpoint's open request
     ) -> object:
-        return await asyncio.gather(*(self._no_exceptions(model=model, messages=m, **kwargs) for m in messages))
+        return await _gather_fan_out(
+            kwargs, tuple({"model": model, "messages": m} for m in messages), self._no_exceptions
+        )
 
     async def abatch_completion_fastest_response(
         self,
@@ -3176,6 +3180,62 @@ class RustEndpoints:
 
 
 _SINGLE_ATTEMPT: Final[Mapping[str, object]] = MappingProxyType({"num_retries": 0, "disable_fallbacks": True})
+
+
+def _own_metadata(bucket: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: the call's own metadata dict
+    return {
+        key: list(items) if (items := as_object_list(value)) is not None else value
+        for key, value in without_budget_reservation(bucket).items()
+    }
+
+
+def _request_of_its_own(request: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    buckets: Final = {
+        name: _own_metadata(bucket)
+        for name in ("metadata", "litellm_metadata")
+        if (bucket := as_str_mapping(request.get(name))) is not None
+    }
+    logging_obj: Final = request.get("litellm_logging_obj")
+    if not isinstance(logging_obj, LiteLLMLogging):
+        return {**request, **buckets}
+    call_id: Final = str(uuid.uuid4())
+    own_logging_obj: Final = logging_obj.copy_for_new_call(call_id, logging_obj.start_time)
+    return {**request, **buckets, "litellm_call_id": call_id, "litellm_logging_obj": own_logging_obj}
+
+
+async def _gather_fan_out(
+    request: Mapping[str, object],
+    calls: Sequence[Mapping[str, object]],
+    send: Callable[..., Awaitable[object]],
+) -> list[object]:  # mutable-ok: the list the batch endpoints answer with
+    """The proxy releases or drops only the log parked on the request's own logging object, so the first call
+    takes over every other call's parked log."""
+    requests: Final = tuple(request if index == 0 else _request_of_its_own(request) for index in range(len(calls)))
+    responses: Final = await asyncio.gather(
+        *(send(**{**own, **call}) for own, call in zip(requests, calls, strict=True))
+    )
+    _park_logs_on_the_first(tuple(own.get("litellm_logging_obj") for own in requests))
+    return responses
+
+
+def _park_logs_on_the_first(logging_objs: Sequence[object]) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    parked: Final = tuple(
+        release
+        for own in logging_objs
+        if isinstance(own, LiteLLMLogging) and (release := own.enqueue_deferred_logging) is not None
+    )
+    if not parked or not isinstance(first := logging_objs[0], LiteLLMLogging):
+        return
+
+    def release_all() -> None:
+        for release in parked:
+            release()
+
+    first.enqueue_deferred_logging = release_all
 
 
 async def _answers_none(*_args: object, **_kwargs: object) -> None:  # kwargs-ok: any request
