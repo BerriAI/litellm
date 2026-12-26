@@ -345,7 +345,8 @@ _JSON_NUMBER: Final = re.compile(r"-?[0-9]*(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?")
 _JSON_LITERALS: Final = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
 _JSON_ESCAPE: Final = re.compile(r'\\(?:u(?P<code>[0-9a-fA-F]{4})|(?P<char>["\\/bfnrt]))')
 _JSON_ESCAPED_CHARS: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"})
-_ESCAPES_BEFORE_A_VALUE: Final = re.compile(r"(?:\\[ntr])+(?=[(+]|[^\W_a-z])")
+_ESCAPE_RUN: Final = re.compile(r"(?:\\[ntr])+")
+_VALUE_START: Final = re.compile(r"[(+]|[^\W_a-z]")
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
 
 
@@ -669,12 +670,20 @@ def _analyze_items(
     return analyze_results
 
 
-def _as_spaces(match: re.Match[str]) -> str:
-    return " " * len(match[0])
+def _is_before_a_value(escapes: re.Match[str]) -> bool:
+    return _VALUE_START.match(escapes.string, escapes.end()) is not None
 
 
-def _detection_key(item: PresidioAnalyzeResponseItem) -> tuple[object, ...]:
-    return (item.get("entity_type"), item.get("start"), item.get("end"), item.get("score"))
+def _as_spaces_before_a_value(escapes: re.Match[str]) -> str:
+    return " " * len(escapes[0]) if _is_before_a_value(escapes) else escapes[0]
+
+
+def _detection_span(item: PresidioAnalyzeResponseItem) -> tuple[object, ...]:
+    return (item.get("entity_type"), item.get("start"), item.get("end"))
+
+
+def _detection_score(item: PresidioAnalyzeResponseItem) -> float:
+    return item.get("score") or 0.0
 
 
 def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> tuple[_Detection, ...]:
@@ -963,22 +972,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if self.mock_redacted_text is not None:
             return self.mock_redacted_text
 
-        escape_ends: Final = frozenset(escapes.end() for escapes in _ESCAPES_BEFORE_A_VALUE.finditer(text))
+        escape_ends: Final = frozenset(
+            escapes.end() for escapes in _ESCAPE_RUN.finditer(text) if _is_before_a_value(escapes)
+        )
         if not escape_ends:
             return await self._analyze_text_once(text, presidio_config, request_data)
         found: Final = await self._analyze_text_once(text, presidio_config, request_data)
         found_as_spaced: Final = await self._analyze_text_once(
-            _ESCAPES_BEFORE_A_VALUE.sub(_as_spaces, text), presidio_config, request_data
+            _ESCAPE_RUN.sub(_as_spaces_before_a_value, text), presidio_config, request_data
         )
-        already_found: Final = frozenset(map(_detection_key, found))
-        return [
-            *found,
-            *(
-                item
-                for item in found_as_spaced
-                if item.get("start") in escape_ends and _detection_key(item) not in already_found
-            ),
-        ]
+        added: Final = (item for item in found_as_spaced if item.get("start") in escape_ends)
+        best_by_span: Final = MappingProxyType(
+            {_detection_span(item): item for item in sorted((*found, *added), key=_detection_score)}
+        )
+        return list(best_by_span.values())
 
     async def _analyze_text_once(
         self,

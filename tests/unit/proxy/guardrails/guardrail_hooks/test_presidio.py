@@ -8,8 +8,9 @@ import copy
 import json
 import os
 import re
+import time
 import tracemalloc
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from itertools import accumulate, chain, pairwise
@@ -2701,7 +2702,9 @@ def _block_stop_sse(index: int) -> bytes:
     return _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": index})
 
 
-def _regex_presidio_app(entity_type: PiiEntityType, *patterns: re.Pattern[str]) -> web.Application:
+def _regex_presidio_app(
+    entity_type: PiiEntityType, *patterns: re.Pattern[str], score: Callable[[str], float] = lambda _: 0.75
+) -> web.Application:
     async def analyze(request: web.Request) -> web.Response:
         text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
         matches: Final = chain.from_iterable(pattern.finditer(text) for pattern in patterns)
@@ -2711,7 +2714,7 @@ def _regex_presidio_app(entity_type: PiiEntityType, *patterns: re.Pattern[str]) 
                     entity_type=entity_type.value,
                     start=match.start(),
                     end=match.end(),
-                    score=0.75,
+                    score=score(text),
                     analysis_explanation=None,
                 )
                 for match in matches
@@ -3918,13 +3921,25 @@ async def test_a_value_both_readings_find_is_masked_whole_when_it_starts_with_an
 
 
 @pytest.mark.asyncio
-async def test_a_value_both_readings_find_is_reported_once():
-    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
-        found: Final = await guardrail.analyze_text(
-            text=f"Phone:\\n{_PHONE}", presidio_config=None, request_data={}
+async def test_a_value_both_readings_find_is_reported_once_with_its_higher_score():
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, score=lambda text: 0.4 if "\\n" in text else 0.75
         )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        )
+        try:
+            found: Final = await guardrail.analyze_text(
+                text=f"Phone:\\n{_PHONE}", presidio_config=None, request_data={}
+            )
+        finally:
+            await guardrail._close_http_session()
 
-    assert [(item.get("start"), item.get("end")) for item in found] == [(8, 20)]
+    assert [(item.get("start"), item.get("end"), item.get("score")) for item in found] == [(8, 20, 0.75)]
 
 
 @pytest.mark.asyncio
@@ -3937,6 +3952,21 @@ async def test_a_run_of_escapes_before_a_phone_is_blanked_whole_so_its_context_w
         )
 
     assert masked == "Phone:\\r\\n<PHONE_NUMBER>"
+
+
+@pytest.mark.asyncio
+async def test_a_long_run_of_escapes_is_scanned_without_stalling_the_worker():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PHONE_NUMBER, _WHOLE_WORD_PHONE_PATTERN, PiiAction.MASK
+    ) as guardrail:
+        started: Final = time.monotonic()
+        found: Final = await guardrail.analyze_text(
+            text="\\n" * 20_000 + "x", presidio_config=None, request_data={}
+        )
+        elapsed: Final = time.monotonic() - started
+
+    assert found == []
+    assert elapsed < 5
 
 
 @pytest.mark.asyncio
