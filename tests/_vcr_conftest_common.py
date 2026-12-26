@@ -37,7 +37,6 @@ from tests._vcr_redis_persister import (
     filter_non_2xx_response,
     make_redis_persister,
     mark_test_outcome_for_cassette,
-    patch_vcrpy_aiohttp_record_path,
 )
 
 # Force litellm to use its bundled model-cost-map backup instead of fetching it
@@ -1162,7 +1161,6 @@ def register_persister_if_enabled(vcr) -> None:
     vcr.register_matcher(KEY_FINGERPRINT_MATCHER_NAME, _key_fingerprint_matcher)
     vcr.register_matcher(TOLERANT_QUERY_MATCHER_NAME, _tolerant_query_matcher)
     vcr.register_matcher(TOLERANT_PATH_MATCHER_NAME, _tolerant_path_matcher)
-    patch_vcrpy_aiohttp_record_path()
     patch_vcrpy_cassette_load_guard()
     global _atexit_banner_registered
     if not _atexit_banner_registered:
