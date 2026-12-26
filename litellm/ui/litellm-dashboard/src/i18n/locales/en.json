@@ -19735,6 +19735,7 @@
     "addModelModes": {
       "chat": "Chat - /chat/completions",
       "responses": "Responses - /v1/responses",
+      "interactions": "Interactions - /v1beta/interactions",
       "completion": "Completion - /completions",
       "embedding": "Embedding - /embeddings",
       "audioSpeech": "Audio Speech - /audio/speech",

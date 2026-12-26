@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
 from pydantic import TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, str_param
+from litellm.litellm_core_utils.model_cost_table import published
 from litellm.llms.base_llm.ocr.transformation import DocumentType
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.ocr.entrypoints import NATIVE_OCR_HEALTH_CHECK_DOCUMENT
@@ -33,6 +35,10 @@ IMAGE_EDIT_HEALTH_CHECK_PROMPT: Final = (
 
 ANTHROPIC_MESSAGES_HEALTH_CHECK_MAX_TOKENS: Final = 16
 RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS: Final = 16
+INTERACTIONS_ENDPOINT: Final = "/v1beta/interactions"
+INTERACTIONS_HEALTH_CHECK_PROMPT: Final = (
+    "Respond only with plain text. Never generate video, audio, or images. Reply with only the word OK."
+)
 WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT: Final = 2
 WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT: Final = 3
 BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
@@ -49,8 +55,42 @@ def responses_health_check_params(model_params: Mapping[str, object]) -> Mapping
     return {**params, "max_output_tokens": max(max_tokens, RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS)}
 
 
+def _cost_map_list(model: str, custom_llm_provider: str, field: str) -> Sequence[object]:
+    model_cost: Final = published()
+    row: Final = as_str_mapping(model_cost.get(f"{custom_llm_provider}/{model}")) or as_str_mapping(
+        model_cost.get(model)
+    )
+    return (as_object_list(row.get(field)) if row is not None else None) or ()
+
+
+def interactions_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
+    defaults: Final = {"store": False, "input": INTERACTIONS_HEALTH_CHECK_PROMPT}
+    return {k: v for k, v in {**defaults, **model_params}.items() if k not in ("messages", "stream", "background")}
+
+
+def interactions_health_check_mode(model: str, custom_llm_provider: str) -> Literal["interactions"] | None:
+    from litellm.interactions.utils import get_provider_interactions_api_config
+
+    if get_provider_interactions_api_config(provider=custom_llm_provider) is None:
+        return None
+    endpoints: Final = _cost_map_list(model, custom_llm_provider, "supported_endpoints")
+    if tuple(endpoints) == (INTERACTIONS_ENDPOINT,):
+        return "interactions"
+    return None
+
+
 def native_health_check_mode(
     model: str, custom_llm_provider: str | None
+) -> Literal["anthropic_messages", "realtime", "interactions"] | None:
+    if custom_llm_provider is None:
+        return None
+    return _provider_family_health_check_mode(model, custom_llm_provider) or interactions_health_check_mode(
+        model, custom_llm_provider
+    )
+
+
+def _provider_family_health_check_mode(
+    model: str, custom_llm_provider: str
 ) -> Literal["anthropic_messages", "realtime"] | None:
     if custom_llm_provider == "soniox":
         from litellm.llms.soniox.common_utils import soniox_health_check_mode
@@ -72,10 +112,10 @@ def native_health_check_mode(
 
 
 def _cost_map_mode(model: str) -> str | None:
-    import litellm
     from litellm.litellm_core_utils.health_check_utils import OPTIONAL_STR
 
-    return OPTIONAL_STR.validate_python(litellm.model_cost.get(model, {}).get("mode"))
+    row: Final = as_str_mapping(published().get(model))
+    return OPTIONAL_STR.validate_python(row.get("mode") if row is not None else None)
 
 
 def default_health_check_mode(requested_model: str, model: str, custom_llm_provider: str) -> str:
@@ -269,6 +309,12 @@ class HealthCheckHelpers:
         return await litellm.alist_batches(**{**filtered_model_params, "custom_llm_provider": custom_llm_provider})
 
     @staticmethod
+    async def _interactions_health_check(
+        create_interaction: Callable[..., Awaitable[object]], params: Mapping[str, object]
+    ) -> object:
+        return await create_interaction(**params)
+
+    @staticmethod
     async def _image_generation_health_check(
         image_request: Callable[[], Awaitable[_ImageAnswer]],
     ) -> "_ImageAnswer | ImageResponse":
@@ -314,6 +360,7 @@ class HealthCheckHelpers:
             "realtime",
             "batch",
             "responses",
+            "interactions",
             "anthropic_messages",
             "ocr",
             "decisions",
@@ -347,6 +394,7 @@ class HealthCheckHelpers:
         )
         from litellm.realtime_api.main import realtime_health_check
 
+        typed_params: Final = as_str_mapping(model_params) or {}
         return {
             "chat": lambda: litellm.acompletion(
                 **model_params,
@@ -396,10 +444,10 @@ class HealthCheckHelpers:
             "realtime": lambda: realtime_health_check(
                 model=model,
                 custom_llm_provider=custom_llm_provider,
-                api_base=model_params.get("api_base", None),
-                api_key=model_params.get("api_key", None),
-                api_version=model_params.get("api_version", None),
-                model_params=model_params,
+                api_base=str_param(typed_params, "api_base"),
+                api_key=str_param(typed_params, "api_key"),
+                api_version=str_param(typed_params, "api_version"),
+                model_params=typed_params,
             ),
             "batch": lambda: HealthCheckHelpers._batch_health_check(
                 custom_llm_provider=custom_llm_provider,
@@ -409,6 +457,10 @@ class HealthCheckHelpers:
             "responses": lambda: litellm.aresponses(
                 **responses_health_check_params(model_params),
                 input=prompt or "test",
+            ),
+            "interactions": lambda: HealthCheckHelpers._interactions_health_check(
+                create_interaction=litellm.interactions.acreate,
+                params=interactions_health_check_params(typed_params),
             ),
             "anthropic_messages": lambda: litellm.anthropic_messages(
                 **{

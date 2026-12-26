@@ -19328,6 +19328,7 @@
     },
     "addModelModes": {
       "chat": "对话 - /chat/completions",
+      "interactions": "交互 - /v1beta/interactions",
       "completion": "文本补全 - /completions",
       "embedding": "向量嵌入 - /embeddings",
       "audioSpeech": "语音合成 - /audio/speech",
