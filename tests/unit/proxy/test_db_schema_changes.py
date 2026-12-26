@@ -74,3 +74,16 @@ def test_only_the_renamed_customer_member_fields_may_be_removed() -> None:
     assert check_breaking_changes(previous, parse_model_fields(ORIGINAL + without_alias)) == (
         "Breaking: Field LiteLLM_CustomerMemberTable.alias was removed",
     )
+
+
+def test_removing_a_model_index_does_not_remove_a_field() -> None:
+    indexed: Final = """\
+model Item {
+  id String @id
+  label String?
+  @@index([label, id])
+}
+"""
+    without_index: Final = indexed.replace("  @@index([label, id])\n", "")
+    assert parse_model_fields(indexed) == parse_model_fields(without_index)
+    assert check_breaking_changes(parse_model_fields(indexed), parse_model_fields(without_index)) == ()
