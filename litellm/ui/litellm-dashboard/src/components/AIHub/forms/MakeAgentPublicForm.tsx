@@ -35,6 +35,7 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
   const [currentStep, setCurrentStep] = useState(0);
   const { getValues, setValue, watch } = useZodForm(makeAgentPublicSchema, { defaultValues: { agentIds: [] } });
   const selectedAgents = new Set(watch("agentIds"));
+  const canSave = selectedAgents.size > 0 || agentHubData.some((agent) => agent.is_public === true);
   const [loading, setLoading] = useState(false);
 
   const handleClose = () => {
@@ -45,7 +46,7 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
 
   const handleNext = () => {
     if (currentStep === 0) {
-      if (!makeAgentPublicSchema.safeParse(getValues()).success) {
+      if (!canSave || !makeAgentPublicSchema.safeParse(getValues()).success) {
         toast.fromError(t("aiHub.makeAgentPublic.selectAtLeastOne"));
         return;
       }
@@ -92,7 +93,7 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
 
   const handleSubmit = async () => {
     const result = makeAgentPublicSchema.safeParse(getValues());
-    if (!result.success) {
+    if (!canSave || !result.success) {
       toast.fromError(t("aiHub.makeAgentPublic.selectAtLeastOne"));
       return;
     }
@@ -104,7 +105,11 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
       // Make batch API call for all agents
       await makeAgentsPublicCall(accessToken, agentIdsToMakePublic);
 
-      toast.success(t("aiHub.makeAgentPublic.success", { total: agentIdsToMakePublic.length }));
+      toast.success(
+        agentIdsToMakePublic.length === 0
+          ? t("aiHub.makeAgentPublic.allPrivate")
+          : t("aiHub.makeAgentPublic.success", { total: agentIdsToMakePublic.length }),
+      );
       handleClose();
       onSuccess();
     } catch (error) {
@@ -198,6 +203,17 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
   };
 
   const renderStep2Content = () => {
+    if (selectedAgents.size === 0) {
+      return (
+        <div className="space-y-4">
+          <h3 className="text-lg font-semibold">{t("aiHub.makeAgentPublic.step2Title")}</h3>
+          <div className="bg-warning/10 border border-warning/20 rounded-lg p-4">
+            <p className="text-sm text-warning">{t("aiHub.makeAgentPublic.noneSelected")}</p>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="space-y-4">
         <h3 className="text-lg font-semibold">{t("aiHub.makeAgentPublic.step2Title")}</h3>
@@ -265,7 +281,7 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
 
         <div className="flex space-x-2">
           {currentStep === 0 && (
-            <Button onClick={handleNext} disabled={selectedAgents.size === 0}>
+            <Button onClick={handleNext} disabled={!canSave}>
               {t("aiHub.makeAgentPublic.next")}
             </Button>
           )}
@@ -273,7 +289,9 @@ const MakeAgentPublicForm: React.FC<MakeAgentPublicFormProps> = ({
           {currentStep === 1 && (
             <Button onClick={handleSubmit} disabled={loading}>
               {loading && <Loader2 className="size-4 animate-spin" />}
-              {t("aiHub.makeAgentPublic.makePublic")}
+              {selectedAgents.size === 0
+                ? t("aiHub.makeAgentPublic.makeAllPrivate")
+                : t("aiHub.makeAgentPublic.makePublic")}
             </Button>
           )}
         </div>

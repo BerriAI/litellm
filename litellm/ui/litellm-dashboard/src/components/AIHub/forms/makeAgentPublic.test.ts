@@ -10,7 +10,11 @@ describe("Agent publication", () => {
     });
   });
 
-  it("rejects an empty selection", () => {
-    expect(makeAgentPublicSchema.safeParse({ agentIds: [] }).success).toBe(false);
+  it("sends an empty list when nothing is selected", () => {
+    expect(toAgentPublicationRequest(makeAgentPublicSchema.parse({ agentIds: [] }))).toEqual({ agent_ids: [] });
+  });
+
+  it("rejects a missing selection", () => {
+    expect(makeAgentPublicSchema.safeParse({}).success).toBe(false);
   });
 });

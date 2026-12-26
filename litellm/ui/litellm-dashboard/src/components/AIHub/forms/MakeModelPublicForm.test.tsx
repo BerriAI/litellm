@@ -1,5 +1,6 @@
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { toast } from "@/lib/toast";
 import MakeModelPublicForm from "./MakeModelPublicForm";
 
 interface ModelGroupInfo {
@@ -203,26 +204,42 @@ describe("MakeModelPublicForm", () => {
     expect(checkboxes[2]).not.toBeChecked();
   });
 
-  it("should show error when no models selected", async () => {
+  it("makes the last public model private when it is unchecked", async () => {
+    mockMakeModelGroupPublic.mockResolvedValueOnce({});
     render(<MakeModelPublicForm {...mockProps} />);
 
-    // Deselect all models first
-    const checkboxes = screen.getAllByRole("checkbox");
     await act(async () => {
-      fireEvent.click(checkboxes[0]); // Click select all to select all
+      fireEvent.click(screen.getAllByRole("checkbox")[2]);
     });
     await act(async () => {
-      fireEvent.click(checkboxes[0]); // Click select all again to deselect all
+      fireEvent.click(screen.getByRole("button", { name: "Next" }));
     });
 
-    // Try to go to next step
+    expect(await screen.findByText("Confirm Making Models Public")).toBeInTheDocument();
+    expect(
+      screen.getByText("No models will be public. Every model will be removed from the public model hub."),
+    ).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Make All Private" }));
+    });
+
+    await waitFor(() => expect(mockMakeModelGroupPublic).toHaveBeenCalledWith("test-token", []));
+    expect(toast.success).toHaveBeenCalledWith("All model groups are now private");
+    expect(mockProps.onSuccess).toHaveBeenCalled();
+  });
+
+  it("keeps Next disabled when no model is public and none is selected", async () => {
+    const noPublicModels = mockProps.modelHubData.map((model) => ({ ...model, is_public_model_group: false }));
+    render(<MakeModelPublicForm {...mockProps} modelHubData={noPublicModels} />);
+
     const nextButton = screen.getByRole("button", { name: "Next" });
+    expect(nextButton).toBeDisabled();
     await act(async () => {
       fireEvent.click(nextButton);
     });
 
-    // Should stay on same step
     expect(screen.getByText("Select Models to Make Public")).toBeInTheDocument();
+    expect(mockMakeModelGroupPublic).not.toHaveBeenCalled();
   });
 
   it("should display empty state when no models are available", () => {
