@@ -695,6 +695,156 @@ func TestMCPServerReadProducesStablePlan(t *testing.T) {
 	}
 }
 
+func TestMCPServerForwardClientMetaRoundTrip(t *testing.T) {
+	var created map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&created); err != nil {
+			t.Errorf("decode create payload: %v", err)
+		}
+		w.Write([]byte(`{"server_id":"srv-1","server_name":"crm","url":"https://mcp.example.com","transport":"http","forward_client_meta":true}`))
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMMCPServer().Schema, map[string]interface{}{
+		"server_name":         "crm",
+		"url":                 "https://mcp.example.com",
+		"transport":           "http",
+		"forward_client_meta": true,
+	})
+	if err := resourceLiteLLMMCPServerCreate(d, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if created["forward_client_meta"] != true {
+		t.Fatalf("forward_client_meta not sent, got %v", created)
+	}
+
+	if err := updateSchemaFromResponse(d, &MCPServerResponse{ServerID: "srv-1", ServerName: "crm"}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.Get("forward_client_meta").(bool) {
+		t.Fatal("a proxy that does not return forward_client_meta must not reset it in state")
+	}
+
+	off := false
+	if err := updateSchemaFromResponse(d, &MCPServerResponse{ServerID: "srv-1", ServerName: "crm", ForwardClientMeta: &off}); err != nil {
+		t.Fatal(err)
+	}
+	if d.Get("forward_client_meta").(bool) {
+		t.Fatal("forward_client_meta drift from the proxy was not read back")
+	}
+}
+
+func TestMCPServerOAuthIdentityBindingRoundTrip(t *testing.T) {
+	var request struct {
+		Binding map[string]interface{} `json:"oauth_identity_binding"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Write([]byte(`{"server_id":"example","oauth_identity_binding":{"mode":"enforce","issuer":"https://id.example.com","audiences":["example"],"caller_field":"user_email","principal_claim":"email","require_email_verified":false}}`))
+	}))
+	defer srv.Close()
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMMCPServer().Schema, map[string]interface{}{
+		"server_name": "example",
+		"url":         "https://mcp.example.com",
+		"oauth_identity_binding": []interface{}{map[string]interface{}{
+			"mode": "audit", "issuer": "https://id.example.com", "audiences": []interface{}{"example"}, "require_email_verified": false,
+		}},
+	})
+	if err := resourceLiteLLMMCPServerCreate(d, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatal(err)
+	}
+	if request.Binding["mode"] != "audit" || request.Binding["require_email_verified"] != false {
+		t.Fatalf("identity binding request = %#v", request.Binding)
+	}
+	if got := d.Get("oauth_identity_binding.0.mode"); got != "enforce" {
+		t.Fatalf("identity binding mode in state = %v", got)
+	}
+}
+
+func TestMCPServerPlanPreservesUnconfiguredIdentityAndForwarding(t *testing.T) {
+	res := resourceLiteLLMMCPServer()
+	config := map[string]interface{}{"server_name": "example", "url": "https://mcp.example.com", "transport": "http"}
+	d := schema.TestResourceDataRaw(t, res.Schema, config)
+	d.SetId("example")
+	forward := true
+	if err := updateSchemaFromResponse(d, &MCPServerResponse{
+		ServerID: "example", ServerName: "example", URL: "https://mcp.example.com", Transport: "http",
+		ForwardClientMeta: &forward,
+		OAuthIdentityBinding: optionalMCPOAuthIdentityBinding{
+			Present: true,
+			Value: &mcpOAuthIdentityBinding{
+				Mode: "enforce", Issuer: "https://id.example.com", Audiences: []string{"example"},
+				PrincipalClaim: "email", CallerField: "user_email", RequireEmailVerified: true,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantChange bool) {
+		t.Helper()
+		state := d.State()
+		diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planned, err := schema.InternalMap(res.Schema).Data(state, diff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"oauth_identity_binding", "forward_client_meta"} {
+			if got := planned.HasChange(field); got != wantChange {
+				t.Errorf("%s planned change = %v, want %v", field, got, wantChange)
+			}
+		}
+	}
+	check(false)
+	config["oauth_identity_binding"] = []interface{}{}
+	config["forward_client_meta"] = false
+	check(true)
+}
+
+func TestMCPServerOAuthIdentityBindingOmittedVsExplicitNullResponse(t *testing.T) {
+	res := resourceLiteLLMMCPServer()
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"server_name": "example",
+		"url":         "https://mcp.example.com",
+		"transport":   "http",
+		"oauth_identity_binding": []interface{}{map[string]interface{}{
+			"mode":                   "enforce",
+			"issuer":                 "https://id.example.com",
+			"audiences":              []interface{}{"example"},
+			"principal_claim":        "email",
+			"caller_field":           "user_email",
+			"require_email_verified": true,
+		}},
+	})
+	d.SetId("example")
+
+	var omittedResp MCPServerResponse
+	if err := json.Unmarshal([]byte(`{"server_id":"example","server_name":"example","url":"https://mcp.example.com","transport":"http"}`), &omittedResp); err != nil {
+		t.Fatalf("unmarshal omitted response: %v", err)
+	}
+	if err := updateSchemaFromResponse(d, &omittedResp); err != nil {
+		t.Fatalf("updateSchemaFromResponse (omitted): %v", err)
+	}
+	if got := d.Get("oauth_identity_binding").([]interface{}); len(got) != 1 {
+		t.Fatalf("omitted oauth_identity_binding cleared state: got %#v", got)
+	}
+
+	var nullResp MCPServerResponse
+	if err := json.Unmarshal([]byte(`{"server_id":"example","server_name":"example","url":"https://mcp.example.com","transport":"http","oauth_identity_binding":null}`), &nullResp); err != nil {
+		t.Fatalf("unmarshal null response: %v", err)
+	}
+	if err := updateSchemaFromResponse(d, &nullResp); err != nil {
+		t.Fatalf("updateSchemaFromResponse (explicit null): %v", err)
+	}
+	if got := d.Get("oauth_identity_binding").([]interface{}); len(got) != 0 {
+		t.Fatalf("explicit null oauth_identity_binding did not clear state: got %#v", got)
+	}
+}
+
 func TestMCPServerAWSSigV4AndAllowedToolsCreateAndReadBack(t *testing.T) {
 	awsFields := map[string]string{
 		"aws_access_key_id": "aws-key-id-fixture",
@@ -1305,4 +1455,240 @@ func TestMCPServerExtraHeadersAndAllowAllKeysUpdateSemantics(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMCPServerAdditionalAuthWO(t *testing.T) {
+	accountsJSON := `[{"id":"readonly","auth_type":"bearer_token","authentication_token":"readonly-token-fixture"},{"id":"oauth-svc","auth_type":"oauth2","oauth2_flow":"client_credentials","token_url":"https://id.example.com/token","client_id":"svc-client","client_secret":"svc-secret-fixture"}]`
+
+	t.Run("create_sends_additional_auth_and_keeps_it_out_of_state", func(t *testing.T) {
+		var sent map[string]interface{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+				t.Error(err)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"server_id":   "srv-acct-1",
+				"server_name": "crm",
+				"url":         "https://mcp.example.com/mcp",
+				"transport":   "http",
+			})
+		}))
+		defer srv.Close()
+
+		res := resourceLiteLLMMCPServer()
+		cfg := map[string]interface{}{
+			"server_name":                "crm",
+			"url":                        "https://mcp.example.com/mcp",
+			"transport":                  "http",
+			"additional_auth_wo_version": 1,
+		}
+		diff, err := res.Diff(context.Background(), nil, terraform.NewResourceConfigRaw(cfg), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		diff.RawConfig = cty.ObjectVal(map[string]cty.Value{
+			"additional_auth_wo": cty.StringVal(accountsJSON),
+		})
+		d, err := schema.InternalMap(res.Schema).Data(nil, diff)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := resourceLiteLLMMCPServerCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+			t.Fatalf("create failed: %v", err)
+		}
+		got, ok := sent["additional_auth"].([]interface{})
+		if !ok || len(got) != 2 {
+			t.Fatalf("create additional_auth = %#v, want 2-element array", sent["additional_auth"])
+		}
+		first, _ := got[0].(map[string]interface{})
+		if first["id"] != "readonly" || first["authentication_token"] != "readonly-token-fixture" {
+			t.Errorf("first account = %#v", first)
+		}
+		if d.Get("additional_auth_wo").(string) != "" {
+			t.Errorf("additional_auth_wo must never be stored in state, got %q", d.Get("additional_auth_wo").(string))
+		}
+	})
+
+	t.Run("create_without_additional_auth_omits_field", func(t *testing.T) {
+		var sent map[string]interface{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&sent)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"server_id":   "srv-acct-2",
+				"server_name": "crm",
+				"url":         "https://mcp.example.com/mcp",
+				"transport":   "http",
+			})
+		}))
+		defer srv.Close()
+
+		res := resourceLiteLLMMCPServer()
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"server_name": "crm",
+			"url":         "https://mcp.example.com/mcp",
+			"transport":   "http",
+		})
+		if err := resourceLiteLLMMCPServerCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+			t.Fatalf("create failed: %v", err)
+		}
+		if _, present := sent["additional_auth"]; present {
+			t.Errorf("create without additional_auth_wo must omit additional_auth, got %#v", sent["additional_auth"])
+		}
+	})
+
+	t.Run("update_omits_when_version_unchanged_and_sends_on_bump_or_removal", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			nextVersion *int
+			rawWO       string
+			wantPresent bool
+			wantNil     bool
+			wantLen     int
+		}{
+			{
+				name:        "version_unchanged_omits_additional_auth",
+				nextVersion: intPtr(1),
+				rawWO:       accountsJSON,
+				wantPresent: false,
+			},
+			{
+				name:        "version_bumped_sends_new_accounts",
+				nextVersion: intPtr(2),
+				rawWO:       `[{"id":"writer","auth_type":"api_key","authentication_token":"writer-token-fixture"}]`,
+				wantPresent: true,
+				wantLen:     1,
+			},
+			{
+				name:        "version_bumped_empty_array_clears_accounts",
+				nextVersion: intPtr(2),
+				rawWO:       `[]`,
+				wantPresent: true,
+				wantLen:     0,
+			},
+			{
+				name:        "removed_attributes_send_null_to_clear",
+				nextVersion: nil,
+				rawWO:       "",
+				wantPresent: true,
+				wantNil:     true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := resourceLiteLLMMCPServer()
+				initial := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+					"server_name":                "crm",
+					"url":                        "https://mcp.example.com/mcp",
+					"transport":                  "http",
+					"description":                "before",
+					"additional_auth_wo_version": 1,
+				})
+				initial.SetId("srv-acct-3")
+				prior := initial.State()
+
+				cfg := map[string]interface{}{
+					"server_name": "crm",
+					"url":         "https://mcp.example.com/mcp",
+					"transport":   "http",
+					"description": "after",
+				}
+				if tc.nextVersion != nil {
+					cfg["additional_auth_wo_version"] = *tc.nextVersion
+				}
+				diff, err := res.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(cfg), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.rawWO != "" {
+					diff.RawConfig = cty.ObjectVal(map[string]cty.Value{
+						"additional_auth_wo": cty.StringVal(tc.rawWO),
+					})
+				}
+				d, err := schema.InternalMap(res.Schema).Data(prior, diff)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.SetId("srv-acct-3")
+
+				var sent map[string]interface{}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_ = json.NewDecoder(r.Body).Decode(&sent)
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{
+						"server_id":   "srv-acct-3",
+						"server_name": "crm",
+						"url":         "https://mcp.example.com/mcp",
+						"transport":   "http",
+						"description": "after",
+					})
+				}))
+				defer srv.Close()
+
+				if err := resourceLiteLLMMCPServerUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+					t.Fatalf("update failed: %v", err)
+				}
+
+				val, present := sent["additional_auth"]
+				if present != tc.wantPresent {
+					t.Fatalf("additional_auth present = %v (val=%#v), want %v", present, val, tc.wantPresent)
+				}
+				if !tc.wantPresent {
+					return
+				}
+				if tc.wantNil {
+					if val != nil {
+						t.Errorf("additional_auth = %#v, want nil", val)
+					}
+					return
+				}
+				list, ok := val.([]interface{})
+				if !ok || len(list) != tc.wantLen {
+					t.Errorf("additional_auth = %#v, want array of len %d", val, tc.wantLen)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_non_array_json", func(t *testing.T) {
+		for _, bad := range []string{`{}`, `"not-an-array"`, `null`, `{bad`} {
+			_, errs := validateMCPAdditionalAuthJSON(bad, "additional_auth_wo")
+			if len(errs) == 0 {
+				t.Errorf("validateMCPAdditionalAuthJSON(%q) returned no error, want error", bad)
+			}
+		}
+		if _, errs := validateMCPAdditionalAuthJSON(accountsJSON, "additional_auth_wo"); len(errs) != 0 {
+			t.Errorf("validateMCPAdditionalAuthJSON(valid) returned errors: %v", errs)
+		}
+	})
+
+	t.Run("requires_positive_version", func(t *testing.T) {
+		res := resourceLiteLLMMCPServer()
+		for _, bad := range []int{0, -1} {
+			diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+				"server_name":                "crm",
+				"url":                        "https://mcp.example.com/mcp",
+				"transport":                  "http",
+				"additional_auth_wo":         accountsJSON,
+				"additional_auth_wo_version": bad,
+			}))
+			if !diags.HasError() {
+				t.Errorf("additional_auth_wo_version = %d validated, want error", bad)
+			}
+		}
+		diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+			"server_name":                "crm",
+			"url":                        "https://mcp.example.com/mcp",
+			"transport":                  "http",
+			"additional_auth_wo":         accountsJSON,
+			"additional_auth_wo_version": 1,
+		}))
+		if diags.HasError() {
+			t.Errorf("additional_auth_wo_version = 1 failed validation: %v", diags)
+		}
+	})
+}
+
+func intPtr(v int) *int {
+	return &v
 }

@@ -48,7 +48,7 @@ resource "litellm_user" "alice" {
 - `aliases` (Optional) - Map of model aliases for the user
 - `config` (Optional) - Map of config values for the user
 - `permissions` (Optional) - Map of permission values for the user
-- `model_max_budget` (Optional) - JSON string of per-model budget config, e.g. `jsonencode({"gpt-4o" = {max_budget = 10.0}})`
+- `model_max_budget` (Optional) - Per-model budget configuration as JSON, for example `jsonencode({"gpt-4o" = {max_budget = 10.0}})`. Updating a nonempty per-model budget requires a LiteLLM Enterprise license on the proxy.
 - `guardrails` (Optional) - List of guardrails applied to the user's requests
 - `blocked` (Optional, Default `false`) - Whether to block the key auto-created with the user. Only sent on creation, so changing it afterwards has no effect. The proxy has no user-level block; use `litellm_key_block` to block keys
 

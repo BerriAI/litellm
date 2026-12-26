@@ -36,6 +36,8 @@ func buildMCPServerRequest(d *schema.ResourceData) *MCPServerRequest {
 		Audience:              d.Get("audience").(string),
 		SubjectTokenType:      d.Get("subject_token_type").(string),
 		TokenExchangeProfile:  d.Get("token_exchange_profile").(string),
+		ForwardClientMeta:     d.Get("forward_client_meta").(bool),
+		OAuthIdentityBinding:  mcpOAuthIdentityBindingFromState(d),
 	}
 
 	// Set optional fields
@@ -218,6 +220,18 @@ func updateSchemaFromResponse(d *schema.ResourceData, resp *MCPServerResponse) e
 	d.Set("last_health_check", resp.LastHealthCheck)
 	d.Set("health_check_error", resp.HealthCheckError)
 	d.Set("command", resp.Command)
+	if resp.ForwardClientMeta != nil {
+		d.Set("forward_client_meta", *resp.ForwardClientMeta)
+	}
+	if resp.OAuthIdentityBinding.Present {
+		if err := d.Set("oauth_identity_binding", resp.OAuthIdentityBinding.Value.state()); err != nil {
+			return err
+		}
+	} else if len(d.Get("oauth_identity_binding").([]interface{})) == 0 {
+		if err := d.Set("oauth_identity_binding", []interface{}{}); err != nil {
+			return err
+		}
+	}
 
 	// Set access groups
 	if resp.MCPAccessGroups != nil {
@@ -271,6 +285,30 @@ func mcpInfoHasModeledFields(info *MCPInfo) bool {
 			info.MCPServerCostInfo != nil)
 }
 
+func validateMCPAdditionalAuthJSON(v interface{}, k string) ([]string, []error) {
+	raw, ok := v.(string)
+	if !ok {
+		return nil, []error{fmt.Errorf("%q must be a JSON array string", k)}
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &items); err != nil || items == nil {
+		return nil, []error{fmt.Errorf("%q must be a valid JSON array of account objects", k)}
+	}
+	return nil, nil
+}
+
+func parseMCPAdditionalAuthWO(d *schema.ResourceData) (json.RawMessage, error) {
+	raw := writeOnlyString(d, "additional_auth_wo")
+	if raw == "" {
+		return nil, nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &items); err != nil || items == nil {
+		return nil, fmt.Errorf("additional_auth_wo must be a valid JSON array of account objects")
+	}
+	return json.RawMessage(raw), nil
+}
+
 func resourceLiteLLMMCPServerCreate(d *schema.ResourceData, m interface{}) error {
 	client, ok := m.(*Client)
 	if !ok {
@@ -278,6 +316,11 @@ func resourceLiteLLMMCPServerCreate(d *schema.ResourceData, m interface{}) error
 	}
 
 	req := buildMCPServerRequest(d)
+	additionalAuth, err := parseMCPAdditionalAuthWO(d)
+	if err != nil {
+		return err
+	}
+	req.AdditionalAuth = additionalAuth
 
 	resp, err := MakeRequest(client, "POST", endpointMCPServerCreate, req)
 	if err != nil {
@@ -349,6 +392,16 @@ func resourceLiteLLMMCPServerUpdate(d *schema.ResourceData, m interface{}) error
 	var body map[string]interface{}
 	if err := json.Unmarshal(encoded, &body); err != nil {
 		return err
+	}
+	if d.HasChange("forward_client_meta") {
+		body["forward_client_meta"] = req.ForwardClientMeta
+	} else {
+		delete(body, "forward_client_meta")
+	}
+	if d.HasChange("oauth_identity_binding") {
+		body["oauth_identity_binding"] = req.OAuthIdentityBinding
+	} else {
+		delete(body, "oauth_identity_binding")
 	}
 	authChanged := d.HasChange("auth_type")
 	upstreamChanged := d.HasChange("url") || d.HasChange("issuer")
@@ -451,6 +504,19 @@ func resourceLiteLLMMCPServerUpdate(d *schema.ResourceData, m interface{}) error
 		delete(body, "credentials")
 	} else {
 		body["credentials"] = credentials
+	}
+
+	delete(body, "additional_auth")
+	if d.HasChange("additional_auth_wo_version") {
+		additionalAuth, err := parseMCPAdditionalAuthWO(d)
+		if err != nil {
+			return err
+		}
+		if additionalAuth != nil {
+			body["additional_auth"] = additionalAuth
+		} else {
+			body["additional_auth"] = nil
+		}
 	}
 
 	resp, err := MakeRequest(client, "PUT", endpointMCPServerUpdate, body)

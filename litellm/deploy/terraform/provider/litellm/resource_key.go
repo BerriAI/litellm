@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"slices"
 
 	"github.com/hashicorp/go-cty/cty"
@@ -71,6 +72,30 @@ func resourceKey() *schema.Resource {
 				Type:     schema.TypeMap,
 				Optional: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
+			},
+			"mcp_tool_search_ranking":         mcpToolSearchRankingSchema(),
+			"mcp_tool_search_embedding_model": mcpToolSearchEmbeddingModelSchema(),
+			"mcp_servers": {
+				Type:             schema.TypeList,
+				Optional:         true,
+				Elem:             &schema.Schema{Type: schema.TypeString},
+				DiffSuppressFunc: suppressUnconfiguredMCPServers,
+				Description:      "List of MCP server IDs this key is allowed to access (stored under object_permission.mcp_servers). Omit to keep the current list on update, or set to [] to clear it.",
+			},
+			"mcp_auth_profiles": {
+				Type:         schema.TypeMap,
+				Optional:     true,
+				ForceNew:     true,
+				Elem:         &schema.Schema{Type: schema.TypeString},
+				RequiredWith: []string{"mcp_servers"},
+				Description: "Map of MCP server ID to named authentication account ID (stored under object_permission.mcp_auth_profiles). " +
+					"Every server ID in this map must also be listed in mcp_servers. Requires a proxy admin key. " +
+					"Changing this attribute forces a new key because the proxy only accepts mcp_auth_profiles on key creation.",
+			},
+			"lens_enabled": {
+				Type: schema.TypeString, Optional: true, Computed: true,
+				ValidateFunc: validation.StringInSlice([]string{"true", "false", "inherit"}, false),
+				Description:  "Lens collection override for this key. Set to true, false, or inherit.",
 			},
 			loggingCallbackAttr: loggingCallbackSchema(),
 			"server_metadata": {
@@ -177,6 +202,16 @@ func resourceKey() *schema.Resource {
 				Elem:             &schema.Schema{Type: schema.TypeString},
 				DiffSuppressFunc: suppressUnconfiguredAllowedRoutes,
 			},
+			"allowed_ips": {
+				Type:     schema.TypeList,
+				Optional: true,
+				Elem: &schema.Schema{
+					Type:         schema.TypeString,
+					ValidateFunc: validateAllowedIPEntry,
+				},
+				DiffSuppressFunc: suppressUnconfiguredAllowedIPs,
+				Description:      "Client IPv4 or IPv6 addresses and CIDR ranges allowed to use this key. Omit to keep the current list on update, or set to [] to clear it (proxy admin only).",
+			},
 			"allowed_passthrough_routes": {
 				Type:     schema.TypeList,
 				Optional: true,
@@ -228,6 +263,10 @@ func resourceKeyV0Type(current map[string]*schema.Schema) cty.Type {
 		Optional: true,
 		Elem:     &schema.Schema{Type: schema.TypeFloat},
 	}
+	delete(v0, "lens_enabled")
+	delete(v0, "mcp_tool_search_ranking")
+	delete(v0, "mcp_tool_search_embedding_model")
+	delete(v0, "allowed_ips")
 	return (&schema.Resource{Schema: v0}).CoreConfigSchema().ImpliedType()
 }
 
@@ -243,6 +282,20 @@ var keyModelBudgetFields = map[string]bool{
 	"budget_duration": true,
 	"tpm_limit":       true,
 	"rpm_limit":       true,
+}
+
+func validateAllowedIPEntry(v interface{}, k string) ([]string, []error) {
+	raw, ok := v.(string)
+	if !ok || raw == "" {
+		return nil, []error{fmt.Errorf("%q must be a non-empty IP address or CIDR range", k)}
+	}
+	if _, err := netip.ParseAddr(raw); err == nil {
+		return nil, nil
+	}
+	if _, err := netip.ParsePrefix(raw); err == nil {
+		return nil, nil
+	}
+	return nil, []error{fmt.Errorf("%q must be a valid IPv4/IPv6 address or CIDR range, got %q", k, raw)}
 }
 
 func validateKeyModelMaxBudget(v interface{}, k string) ([]string, []error) {
@@ -283,11 +336,62 @@ func keyModelMaxBudgetJSON(modelMaxBudget map[string]interface{}) string {
 	return string(encoded)
 }
 
+func keyObjectPermission(d *schema.ResourceData, update bool) map[string]interface{} {
+	permission := mcpToolSearchPermission(d, update)
+	ensure := func() {
+		if permission == nil {
+			permission = map[string]interface{}{}
+		}
+	}
+	if update {
+		mcpServersConfigured, hasMCPServersRaw := attrConfigured(d, "mcp_servers")
+		if d.HasChange("mcp_servers") && (!hasMCPServersRaw || mcpServersConfigured) {
+			ensure()
+			permission["mcp_servers"] = expandStringList(d.Get("mcp_servers").([]interface{}))
+		}
+	} else {
+		if raw, ok := d.GetOk("mcp_servers"); ok {
+			ensure()
+			permission["mcp_servers"] = expandStringList(raw.([]interface{}))
+		}
+		if raw, ok := d.GetOk("mcp_auth_profiles"); ok {
+			profiles := map[string]string{}
+			for k, v := range raw.(map[string]interface{}) {
+				profiles[k] = v.(string)
+			}
+			ensure()
+			permission["mcp_auth_profiles"] = profiles
+		}
+	}
+	return permission
+}
+
+func readKeyMCPObjectPermission(d *schema.ResourceData, permission map[string]interface{}) error {
+	servers := []string{}
+	if raw, ok := permission["mcp_servers"].([]interface{}); ok {
+		servers = expandStringList(raw)
+	}
+	if err := d.Set("mcp_servers", servers); err != nil {
+		return err
+	}
+	if profiles, ok := permission["mcp_auth_profiles"].(map[string]interface{}); ok {
+		if err := d.Set("mcp_auth_profiles", profiles); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func resourceKeyCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
 	c := m.(*Client)
 
 	key := &Key{}
 	mapResourceDataToKey(d, key)
+	key.ObjectPermission = keyObjectPermission(d, false)
+	if lens := lensEnabledValue(d.Get("lens_enabled").(string)); lens != nil {
+		key.Metadata = mergeKeyMetadata(key.Metadata, nil, nil)
+		key.Metadata["lens_enabled"] = *lens
+	}
 	if len(d.Get(loggingCallbackAttr).([]interface{})) != 0 {
 		key.Metadata = mergeKeyMetadata(key.Metadata, nil, nil)
 		if err := writeLoggingCallbackMetadata(d, key.Metadata); err != nil {
@@ -367,6 +471,22 @@ func resourceKeyRead(ctx context.Context, d *schema.ResourceData, m interface{})
 	}
 
 	d.Set("server_metadata", serverKeyMetadata(key.Metadata))
+	if err := readMCPToolSearchPermission(d, key.ObjectPermission); err != nil {
+		return diag.FromErr(err)
+	}
+	if err := readKeyMCPObjectPermission(d, key.ObjectPermission); err != nil {
+		return diag.FromErr(err)
+	}
+	lensEnabled := "inherit"
+	if enabled, ok := key.Metadata["lens_enabled"].(bool); ok {
+		lensEnabled = "false"
+		if enabled {
+			lensEnabled = "true"
+		}
+	}
+	if err := d.Set("lens_enabled", lensEnabled); err != nil {
+		return diag.FromErr(err)
+	}
 	if err := readLoggingCallbacks(d, key.Metadata); err != nil {
 		return diag.FromErr(err)
 	}
@@ -380,6 +500,11 @@ func resourceKeyUpdate(ctx context.Context, d *schema.ResourceData, m interface{
 
 	key := &Key{Key: d.Id()}
 	mapResourceDataToKey(d, key)
+	key.ObjectPermission = keyObjectPermission(d, true)
+	key.UpdateLensEnabled = d.HasChange("lens_enabled")
+	key.LensEnabled = lensEnabledValue(d.Get("lens_enabled").(string))
+	allowedIPsConfigured, hasAllowedIPsRaw := attrConfigured(d, "allowed_ips")
+	key.UpdateAllowedIPs = d.HasChange("allowed_ips") && (!hasAllowedIPsRaw || allowedIPsConfigured)
 	if allowedRoutesNotConfigured(d) {
 		key.AllowedRoutes = nil
 	}
@@ -400,6 +525,14 @@ func resourceKeyUpdate(ctx context.Context, d *schema.ResourceData, m interface{
 	}
 
 	return resourceKeyRead(ctx, d, m)
+}
+
+func lensEnabledValue(mode string) *bool {
+	if mode != "true" && mode != "false" {
+		return nil
+	}
+	enabled := mode == "true"
+	return &enabled
 }
 
 // Deleting a team cascade-deletes its keys, so an apply that moves a key onto a
@@ -473,6 +606,22 @@ func suppressUnconfiguredAllowedRoutes(k, old, new string, d *schema.ResourceDat
 		return raw.IsNull()
 	}
 	return true
+}
+
+func suppressUnconfiguredListAttr(attr, new string, d *schema.ResourceData) bool {
+	if new != "" && new != "0" {
+		return false
+	}
+	configured, hasRaw := attrConfigured(d, attr)
+	return hasRaw && !configured
+}
+
+func suppressUnconfiguredAllowedIPs(k, old, new string, d *schema.ResourceData) bool {
+	return suppressUnconfiguredListAttr("allowed_ips", new, d)
+}
+
+func suppressUnconfiguredMCPServers(k, old, new string, d *schema.ResourceData) bool {
+	return suppressUnconfiguredListAttr("mcp_servers", new, d)
 }
 
 var errKeyGone = errors.New("no longer exists")
@@ -636,6 +785,7 @@ func mapResourceDataToKey(d *schema.ResourceData, key *Key) {
 	key.BudgetID = d.Get("budget_id").(string)
 	key.EnforcedParams = expandStringList(d.Get("enforced_params").([]interface{}))
 	key.AllowedRoutes = expandStringList(d.Get("allowed_routes").([]interface{}))
+	key.AllowedIPs = expandStringList(d.Get("allowed_ips").([]interface{}))
 	key.AllowedPassthroughRoutes = expandStringList(d.Get("allowed_passthrough_routes").([]interface{}))
 	key.RPMLimitType = d.Get("rpm_limit_type").(string)
 	key.TPMLimitType = d.Get("tpm_limit_type").(string)
@@ -727,6 +877,7 @@ func mapKeyToResourceData(d *schema.ResourceData, key *Key) {
 		d.Set("enforced_params", key.EnforcedParams)
 	}
 	d.Set("allowed_routes", append([]string{}, key.AllowedRoutes...))
+	d.Set("allowed_ips", append([]string{}, key.AllowedIPs...))
 	if len(key.AllowedPassthroughRoutes) > 0 {
 		d.Set("allowed_passthrough_routes", key.AllowedPassthroughRoutes)
 	}

@@ -142,6 +142,62 @@ func TestUpdateKeyOmitsUnsetNewFields(t *testing.T) {
 	}
 }
 
+func TestUpdateKeySendsLensOverrideAndMCPRanking(t *testing.T) {
+	for _, mode := range []string{"false", "true", "inherit"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]interface{}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode update payload: %v", err)
+				}
+				var want interface{}
+				if mode != "inherit" {
+					want = mode == "true"
+				}
+				if got, present := payload["lens_enabled"]; !present || got != want {
+					t.Errorf("lens_enabled = %v (present = %v), want %v", got, present, want)
+				}
+				permission, ok := payload["object_permission"].(map[string]interface{})
+				if !ok || permission["mcp_tool_search_ranking"] != "embedding" {
+					t.Errorf("object_permission = %#v", payload["object_permission"])
+				}
+				w.Write([]byte(`{"key":"example-id"}`))
+			}))
+			defer srv.Close()
+			d := schema.TestResourceDataRaw(t, resourceKey().Schema, map[string]interface{}{
+				"mcp_tool_search_ranking": "embedding",
+			})
+			key := &Key{Key: "example-id", UpdateLensEnabled: true, LensEnabled: lensEnabledValue(mode), ObjectPermission: mcpToolSearchPermission(d, false)}
+			if _, err := NewClient(srv.URL, "<API_KEY>", true).UpdateKey(key); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestParseKeyResponseExcludesLensEnabledFromMetadata(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"info":{"token":"tok-lens","metadata":{"lens_enabled":true,"owner":"platform"}}}`))
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, resourceKey().Schema, map[string]interface{}{})
+	d.SetId("tok-lens")
+	if diags := resourceKeyRead(context.Background(), d, NewClient(srv.URL, "<API_KEY>", true)); diags.HasError() {
+		t.Fatalf("resourceKeyRead failed: %v", diags)
+	}
+	if got := d.Get("lens_enabled").(string); got != "true" {
+		t.Fatalf("expected lens_enabled=\"true\", got %q", got)
+	}
+	serverMeta := d.Get("server_metadata").(map[string]interface{})
+	if _, present := serverMeta["lens_enabled"]; present {
+		t.Fatalf("expected lens_enabled excluded from server_metadata, got %#v", serverMeta)
+	}
+	if serverMeta["owner"] != "platform" {
+		t.Fatalf("expected unrelated server_metadata preserved, got %#v", serverMeta)
+	}
+}
+
 func TestParseKeyResponseNewFields(t *testing.T) {
 	client := NewClient("http://localhost:4000", "test-key", true)
 	resp := map[string]interface{}{
@@ -1720,6 +1776,198 @@ func TestResourceKeyUpdateRecreatesCascadeDeletedKeyWithMetadataChange(t *testin
 	}
 }
 
+func TestValidateAllowedIPEntry(t *testing.T) {
+	for _, valid := range []string{"203.0.113.10", "10.0.0.0/8", "2001:db8::1", "2001:db8::/32"} {
+		if _, errs := validateAllowedIPEntry(valid, "allowed_ips.0"); len(errs) != 0 {
+			t.Errorf("validateAllowedIPEntry(%q) returned unexpected errors: %v", valid, errs)
+		}
+	}
+	for _, invalid := range []string{"", "not-an-ip", "203.0.113.10/33", "example.com"} {
+		if _, errs := validateAllowedIPEntry(invalid, "allowed_ips.0"); len(errs) == 0 {
+			t.Errorf("validateAllowedIPEntry(%q) succeeded, want error", invalid)
+		}
+	}
+}
+
+func TestResourceKeyAllowedIPsLifecycle(t *testing.T) {
+	var generateBody map[string]interface{}
+	var updateBodies []map[string]interface{}
+	storedIPs := []string{"203.0.113.10", "10.0.0.0/8"}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/key/generate":
+			_ = json.Unmarshal(body, &generateBody)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"key":         "generated-value",
+				"token_id":    "hash-ips",
+				"allowed_ips": storedIPs,
+			})
+		case "/key/update":
+			var req map[string]interface{}
+			_ = json.Unmarshal(body, &req)
+			updateBodies = append(updateBodies, req)
+			if raw, ok := req["allowed_ips"]; ok {
+				storedIPs = toStringSlice(raw)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"key": "hash-ips"})
+		case "/key/info":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"key": "hash-ips",
+				"info": map[string]interface{}{
+					"token":       "hash-ips",
+					"key_alias":   "ip-key",
+					"allowed_ips": storedIPs,
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	res := resourceKey()
+
+	createData := newKeyResourceData(t, map[string]interface{}{
+		"key_alias":   "ip-key",
+		"allowed_ips": []interface{}{"203.0.113.10", "10.0.0.0/8"},
+	})
+	if diags := resourceKeyCreate(context.Background(), createData, client); diags.HasError() {
+		t.Fatalf("create failed: %+v", diags)
+	}
+	if got := toStringSlice(generateBody["allowed_ips"]); !reflect.DeepEqual(got, []string{"203.0.113.10", "10.0.0.0/8"}) {
+		t.Fatalf("/key/generate allowed_ips = %v, want [203.0.113.10 10.0.0.0/8]", got)
+	}
+	if got := expandStringList(createData.Get("allowed_ips").([]interface{})); !reflect.DeepEqual(got, []string{"203.0.113.10", "10.0.0.0/8"}) {
+		t.Fatalf("state allowed_ips after create = %v, want [203.0.113.10 10.0.0.0/8]", got)
+	}
+
+	prior := createData.State()
+	unchangedDiff, err := res.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(map[string]interface{}{
+		"key_alias":   "ip-key-renamed",
+		"allowed_ips": []interface{}{"203.0.113.10", "10.0.0.0/8"},
+	}), nil)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	prior, diags := res.Apply(context.Background(), prior, unchangedDiff, client)
+	if diags.HasError() {
+		t.Fatalf("unchanged update failed: %+v", diags)
+	}
+	if _, present := updateBodies[0]["allowed_ips"]; present {
+		t.Fatalf("unrelated update sent allowed_ips = %v, want omitted", updateBodies[0]["allowed_ips"])
+	}
+
+	attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
+	makeRawConfig := func(allowedIPs cty.Value) cty.Value {
+		vals := make(map[string]cty.Value, len(attrTypes))
+		for name, ty := range attrTypes {
+			vals[name] = cty.NullVal(ty)
+		}
+		vals["key_alias"] = cty.StringVal("ip-key-renamed")
+		vals["allowed_ips"] = allowedIPs
+		return cty.ObjectVal(vals)
+	}
+	omittedData, err := schema.InternalMap(res.Schema).Data(prior, &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"allowed_ips.#": {Old: "2", New: "0"},
+			"allowed_ips.0": {Old: "203.0.113.10", New: "", NewRemoved: true},
+			"allowed_ips.1": {Old: "10.0.0.0/8", New: "", NewRemoved: true},
+		},
+		RawConfig: makeRawConfig(cty.NullVal(cty.List(cty.String))),
+	})
+	if err != nil {
+		t.Fatalf("build omitted ResourceData: %v", err)
+	}
+	if !suppressUnconfiguredAllowedIPs("allowed_ips.#", "2", "0", omittedData) {
+		t.Fatal("suppressUnconfiguredAllowedIPs should suppress diff when allowed_ips is omitted in raw config")
+	}
+	if diags := resourceKeyUpdate(context.Background(), omittedData, client); diags.HasError() {
+		t.Fatalf("omitted allowed_ips update failed: %+v", diags)
+	}
+	if _, present := updateBodies[1]["allowed_ips"]; present {
+		t.Fatalf("omitted allowed_ips update sent allowed_ips = %v, want omitted", updateBodies[1]["allowed_ips"])
+	}
+
+	clearData, err := schema.InternalMap(res.Schema).Data(prior, &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"allowed_ips.#": {Old: "2", New: "0"},
+			"allowed_ips.0": {Old: "203.0.113.10", New: "", NewRemoved: true},
+			"allowed_ips.1": {Old: "10.0.0.0/8", New: "", NewRemoved: true},
+		},
+		RawConfig: makeRawConfig(cty.ListValEmpty(cty.String)),
+	})
+	if err != nil {
+		t.Fatalf("build clear ResourceData: %v", err)
+	}
+	if suppressUnconfiguredAllowedIPs("allowed_ips.#", "2", "0", clearData) {
+		t.Fatal("suppressUnconfiguredAllowedIPs must not suppress diff when allowed_ips is explicitly []")
+	}
+	if diags := resourceKeyUpdate(context.Background(), clearData, client); diags.HasError() {
+		t.Fatalf("clear update failed: %+v", diags)
+	}
+	rawCleared, present := updateBodies[2]["allowed_ips"]
+	if !present {
+		t.Fatal("clearing allowed_ips omitted the field from /key/update, want []")
+	}
+	if cleared, ok := rawCleared.([]interface{}); !ok || len(cleared) != 0 {
+		t.Fatalf("clearing allowed_ips sent %#v, want empty list", rawCleared)
+	}
+}
+
+func TestDataSourceKeyReadsAllowedIPs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/key/info":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"key": "hash-1",
+				"info": map[string]interface{}{
+					"token":       "hash-1",
+					"key_alias":   "ip-key",
+					"allowed_ips": []string{"198.51.100.0/24"},
+				},
+			})
+		case "/key/list":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"keys": []map[string]interface{}{{
+					"token":       "hash-1",
+					"key_alias":   "ip-key",
+					"allowed_ips": []string{"198.51.100.0/24"},
+				}},
+				"total_count":  1,
+				"current_page": 1,
+				"total_pages":  1,
+			})
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+
+	single := schema.TestResourceDataRaw(t, dataSourceLiteLLMKey().Schema, map[string]interface{}{"key": "hash-1"})
+	if err := dataSourceLiteLLMKeyRead(single, client); err != nil {
+		t.Fatalf("dataSourceLiteLLMKeyRead failed: %v", err)
+	}
+	if got := expandStringList(single.Get("allowed_ips").([]interface{})); !reflect.DeepEqual(got, []string{"198.51.100.0/24"}) {
+		t.Fatalf("dataSourceLiteLLMKey allowed_ips = %v, want [198.51.100.0/24]", got)
+	}
+
+	list := schema.TestResourceDataRaw(t, dataSourceLiteLLMKeys().Schema, map[string]interface{}{})
+	if err := dataSourceLiteLLMKeysRead(list, client); err != nil {
+		t.Fatalf("dataSourceLiteLLMKeysRead failed: %v", err)
+	}
+	keys := list.Get("keys").([]interface{})
+	if len(keys) != 1 {
+		t.Fatalf("dataSourceLiteLLMKeys returned %d keys, want 1", len(keys))
+	}
+	entry := keys[0].(map[string]interface{})
+	if got := expandStringList(entry["allowed_ips"].([]interface{})); !reflect.DeepEqual(got, []string{"198.51.100.0/24"}) {
+		t.Fatalf("dataSourceLiteLLMKeys[0].allowed_ips = %v, want [198.51.100.0/24]", got)
+	}
+}
+
 func TestKeyCreateSendsExplicitZeroLimitsAndOmitsUnset(t *testing.T) {
 	ctx := context.Background()
 	var captured map[string]interface{}
@@ -1775,4 +2023,286 @@ func TestKeyCreateSendsExplicitZeroLimitsAndOmitsUnset(t *testing.T) {
 			t.Errorf("omitted field %s should not be sent, got %v", field, captured[field])
 		}
 	}
+}
+
+func TestKeyMCPServersAndAuthProfiles(t *testing.T) {
+	t.Run("create_sends_mcp_servers_and_auth_profiles_and_read_preserves_state_when_omitted", func(t *testing.T) {
+		var createPayload map[string]interface{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/key/generate":
+				if err := json.NewDecoder(r.Body).Decode(&createPayload); err != nil {
+					t.Error(err)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"token_id": "tok-mcp-1",
+					"key":      "generated-key-fixture",
+				})
+			case "/key/info":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"info": map[string]interface{}{
+						"token": "tok-mcp-1",
+						"object_permission": map[string]interface{}{
+							"mcp_servers":             []string{"srv-1", "srv-2"},
+							"mcp_tool_search_ranking": "embedding",
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		d := schema.TestResourceDataRaw(t, resourceKey().Schema, map[string]interface{}{
+			"mcp_tool_search_ranking": "embedding",
+			"mcp_servers":             []interface{}{"srv-1", "srv-2"},
+			"mcp_auth_profiles":       map[string]interface{}{"srv-1": "readonly"},
+		})
+		if diags := resourceKeyCreate(context.Background(), d, NewClient(srv.URL, "<API_KEY>", true)); diags.HasError() {
+			t.Fatalf("create failed: %v", diags)
+		}
+
+		perm, ok := createPayload["object_permission"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("object_permission missing in create payload: %#v", createPayload)
+		}
+		if perm["mcp_tool_search_ranking"] != "embedding" {
+			t.Errorf("mcp_tool_search_ranking = %#v, want embedding", perm["mcp_tool_search_ranking"])
+		}
+		if !reflect.DeepEqual(perm["mcp_servers"], []interface{}{"srv-1", "srv-2"}) {
+			t.Errorf("mcp_servers = %#v, want [srv-1 srv-2]", perm["mcp_servers"])
+		}
+		if !reflect.DeepEqual(perm["mcp_auth_profiles"], map[string]interface{}{"srv-1": "readonly"}) {
+			t.Errorf("mcp_auth_profiles = %#v, want {srv-1: readonly}", perm["mcp_auth_profiles"])
+		}
+		if got := d.Get("mcp_servers"); !reflect.DeepEqual(got, []interface{}{"srv-1", "srv-2"}) {
+			t.Errorf("state mcp_servers = %#v, want [srv-1 srv-2]", got)
+		}
+		if got := d.Get("mcp_auth_profiles"); !reflect.DeepEqual(got, map[string]interface{}{"srv-1": "readonly"}) {
+			t.Errorf("state mcp_auth_profiles = %#v, want {srv-1: readonly}", got)
+		}
+	})
+
+	t.Run("read_syncs_mcp_auth_profiles_when_returned_by_proxy", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"info": map[string]interface{}{
+					"token": "tok-mcp-2",
+					"object_permission": map[string]interface{}{
+						"mcp_servers":       []string{"srv-1"},
+						"mcp_auth_profiles": map[string]string{"srv-1": "writer"},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		d := schema.TestResourceDataRaw(t, resourceKey().Schema, map[string]interface{}{})
+		d.SetId("tok-mcp-2")
+		if diags := resourceKeyRead(context.Background(), d, NewClient(srv.URL, "<API_KEY>", true)); diags.HasError() {
+			t.Fatalf("read failed: %v", diags)
+		}
+		if got := d.Get("mcp_auth_profiles"); !reflect.DeepEqual(got, map[string]interface{}{"srv-1": "writer"}) {
+			t.Errorf("state mcp_auth_profiles = %#v, want {srv-1: writer}", got)
+		}
+	})
+
+	t.Run("update_sends_changed_mcp_servers_without_mcp_auth_profiles", func(t *testing.T) {
+		var updatePayload map[string]interface{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/key/update":
+				if err := json.NewDecoder(r.Body).Decode(&updatePayload); err != nil {
+					t.Error(err)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"key": "tok-mcp-3"})
+			case "/key/info":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"info": map[string]interface{}{
+						"token": "tok-mcp-3",
+						"object_permission": map[string]interface{}{
+							"mcp_servers": []string{"srv-1", "srv-3"},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		res := resourceKey()
+		prior := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1"},
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "readonly"},
+		})
+		prior.SetId("tok-mcp-3")
+		diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1", "srv-3"},
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "readonly"},
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff.RequiresNew() {
+			t.Fatal("changing only mcp_servers must not force a new key")
+		}
+		d, err := schema.InternalMap(res.Schema).Data(prior.State(), diff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.SetId("tok-mcp-3")
+		if diags := resourceKeyUpdate(context.Background(), d, NewClient(srv.URL, "<API_KEY>", true)); diags.HasError() {
+			t.Fatalf("update failed: %v", diags)
+		}
+		perm, ok := updatePayload["object_permission"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("object_permission missing in update payload: %#v", updatePayload)
+		}
+		if !reflect.DeepEqual(perm["mcp_servers"], []interface{}{"srv-1", "srv-3"}) {
+			t.Errorf("update mcp_servers = %#v, want [srv-1 srv-3]", perm["mcp_servers"])
+		}
+		if _, present := perm["mcp_auth_profiles"]; present {
+			t.Errorf("update payload must not send mcp_auth_profiles, got %#v", perm["mcp_auth_profiles"])
+		}
+	})
+
+	t.Run("changing_mcp_auth_profiles_forces_new_resource", func(t *testing.T) {
+		res := resourceKey()
+		prior := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1"},
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "readonly"},
+		})
+		prior.SetId("tok-mcp-4")
+		diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1"},
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "writer"},
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !diff.RequiresNew() {
+			t.Fatal("changing mcp_auth_profiles must force a new key")
+		}
+	})
+
+	t.Run("omitting_mcp_servers_preserves_stored_list_and_explicit_empty_clears_it", func(t *testing.T) {
+		var updatePayloads []map[string]interface{}
+		storedServers := []string{"srv-docs"}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/key/update":
+				var payload map[string]interface{}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				updatePayloads = append(updatePayloads, payload)
+				if perm, ok := payload["object_permission"].(map[string]interface{}); ok {
+					if raw, present := perm["mcp_servers"].([]interface{}); present {
+						storedServers = expandStringList(raw)
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"token": "tok-mcp-5"})
+			case "/key/info":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"info": map[string]interface{}{
+						"token": "tok-mcp-5",
+						"object_permission": map[string]interface{}{
+							"mcp_servers": storedServers,
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		res := resourceKey()
+		client := NewClient(srv.URL, "<API_KEY>", true)
+		prior := &terraform.InstanceState{
+			ID: "tok-mcp-5",
+			Attributes: map[string]string{
+				"key_alias":     "docs-key",
+				"mcp_servers.#": "1",
+				"mcp_servers.0": "srv-docs",
+			},
+		}
+		attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
+		makeRawConfig := func(mcpServers cty.Value) cty.Value {
+			vals := make(map[string]cty.Value, len(attrTypes))
+			for name, ty := range attrTypes {
+				vals[name] = cty.NullVal(ty)
+			}
+			vals["key_alias"] = cty.StringVal("docs-key-renamed")
+			vals["mcp_servers"] = mcpServers
+			return cty.ObjectVal(vals)
+		}
+
+		omittedData, err := schema.InternalMap(res.Schema).Data(prior, &terraform.InstanceDiff{
+			Attributes: map[string]*terraform.ResourceAttrDiff{
+				"key_alias":     {Old: "docs-key", New: "docs-key-renamed"},
+				"mcp_servers.#": {Old: "1", New: "0"},
+				"mcp_servers.0": {Old: "srv-docs", New: "", NewRemoved: true},
+			},
+			RawConfig: makeRawConfig(cty.NullVal(cty.List(cty.String))),
+		})
+		if err != nil {
+			t.Fatalf("build omitted ResourceData: %v", err)
+		}
+		if !suppressUnconfiguredMCPServers("mcp_servers.#", "1", "0", omittedData) {
+			t.Fatal("suppressUnconfiguredMCPServers should suppress diff when mcp_servers is omitted in raw config")
+		}
+		if diags := resourceKeyUpdate(context.Background(), omittedData, client); diags.HasError() {
+			t.Fatalf("omitted mcp_servers update failed: %+v", diags)
+		}
+		if perm, ok := updatePayloads[0]["object_permission"].(map[string]interface{}); ok {
+			if _, present := perm["mcp_servers"]; present {
+				t.Fatalf("omitted mcp_servers update sent object_permission.mcp_servers = %v, want omitted", perm["mcp_servers"])
+			}
+		}
+
+		clearData, err := schema.InternalMap(res.Schema).Data(prior, &terraform.InstanceDiff{
+			Attributes: map[string]*terraform.ResourceAttrDiff{
+				"mcp_servers.#": {Old: "1", New: "0"},
+				"mcp_servers.0": {Old: "srv-docs", New: "", NewRemoved: true},
+			},
+			RawConfig: makeRawConfig(cty.ListValEmpty(cty.String)),
+		})
+		if err != nil {
+			t.Fatalf("build clear ResourceData: %v", err)
+		}
+		if suppressUnconfiguredMCPServers("mcp_servers.#", "1", "0", clearData) {
+			t.Fatal("suppressUnconfiguredMCPServers must not suppress diff when mcp_servers is explicitly []")
+		}
+		if diags := resourceKeyUpdate(context.Background(), clearData, client); diags.HasError() {
+			t.Fatalf("clear mcp_servers update failed: %+v", diags)
+		}
+		perm, ok := updatePayloads[1]["object_permission"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("clearing mcp_servers omitted object_permission from /key/update: %#v", updatePayloads[1])
+		}
+		rawCleared, present := perm["mcp_servers"]
+		if !present {
+			t.Fatal("clearing mcp_servers omitted mcp_servers from /key/update, want []")
+		}
+		if cleared, ok := rawCleared.([]interface{}); !ok || len(cleared) != 0 {
+			t.Fatalf("clearing mcp_servers sent %#v, want empty array []", rawCleared)
+		}
+	})
+
+	t.Run("mcp_servers_valid_without_mcp_auth_profiles_and_profiles_require_servers", func(t *testing.T) {
+		res := resourceKey()
+		if diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_servers": []interface{}{"srv-1"},
+		})); diags.HasError() {
+			t.Fatalf("mcp_servers without mcp_auth_profiles should validate, got errors: %v", diags)
+		}
+		if diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "readonly"},
+		})); !diags.HasError() {
+			t.Fatal("mcp_auth_profiles without mcp_servers should fail validation")
+		}
+	})
 }

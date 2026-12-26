@@ -11,6 +11,40 @@ import (
 
 const testAgentCardJSON = `{"name": "Hello Agent", "url": "http://agent.local:9999/", "version": "1.0.0"}`
 
+func TestAgentIdentityRoundTrip(t *testing.T) {
+	const identity = `{"provider":"okta","issuer":"https://id.example.com","client_id":"example-app"}`
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMAgent().Schema, map[string]interface{}{
+		"agent_name": "example", "agent_card_params": testAgentCardJSON, "identity": identity,
+	})
+	payload, err := buildAgentData(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, ok := payload["identity"].(map[string]interface{})
+	if !ok || binding["issuer"] != "https://id.example.com" || binding["client_id"] != "example-app" {
+		t.Fatalf("identity payload = %#v", payload["identity"])
+	}
+	binding["required_scopes"] = []string{}
+	binding["active"] = true
+	binding["last_authenticated_at"] = "2026-01-01T00:00:00Z"
+	got, err := agentIdentityJSON(binding)
+	if err != nil || !agentIdentityEquivalent("", got, identity, d) {
+		t.Fatalf("read-back identity = %q, error = %v", got, err)
+	}
+}
+
+func TestAgentEntraIdentityEquivalentNormalizesUUIDs(t *testing.T) {
+	canonical := `{"provider":"microsoft_entra","tenant_id":"11111111-2222-3333-4444-555555555555","client_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","service_principal_id":"01234567-89ab-cdef-0123-456789abcdef","required_scopes":["user_impersonation"],"required_roles":[]}`
+	nonCanonical := `{"provider":"microsoft_entra","tenant_id":"11111111222233334444555555555555","client_id":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE","service_principal_id":"0123456789ABCDEF0123456789ABCDEF"}`
+	if !agentIdentityEquivalent("identity", canonical, nonCanonical, nil) {
+		t.Fatal("expected Entra identity with uppercase/unhyphenated UUIDs to be equivalent to canonical form")
+	}
+	different := `{"provider":"microsoft_entra","tenant_id":"11111111-2222-3333-4444-555555555556","client_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","service_principal_id":"01234567-89ab-cdef-0123-456789abcdef"}`
+	if agentIdentityEquivalent("identity", canonical, different, nil) {
+		t.Fatal("expected Entra identity with different tenant_id not to be equivalent")
+	}
+}
+
 func newAgentTestResourceData(t *testing.T) *schema.ResourceData {
 	t.Helper()
 	return schema.TestResourceDataRaw(t, resourceLiteLLMAgent().Schema, map[string]interface{}{

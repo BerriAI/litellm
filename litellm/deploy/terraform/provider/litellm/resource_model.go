@@ -37,9 +37,14 @@ func resourceLiteLLMModel() *schema.Resource {
 				Type:     schema.TypeString,
 				Optional: true,
 				ValidateFunc: validation.StringInSlice([]string{
+					"none",
+					"minimal",
 					"low",
 					"medium",
 					"high",
+					"xhigh",
+					"max",
+					"default",
 				}, false),
 			},
 			"thinking_enabled": {
@@ -115,6 +120,12 @@ func resourceLiteLLMModel() *schema.Resource {
 				Type:        schema.TypeString,
 				Optional:    true,
 				Description: "Human-readable name returned as display_name by /v1/models, shown in client model pickers instead of model_name",
+			},
+			"codex_priority": {
+				Type:        schema.TypeInt,
+				Optional:    true,
+				Computed:    true,
+				Description: "Integer priority stored in model_info.codex_priority to order the model in the Codex model catalog. When omitted, any stored priority on the model is preserved with no diff.",
 			},
 			"access_groups": {
 				Type:        schema.TypeSet,
@@ -272,6 +283,11 @@ func resourceLiteLLMModel() *schema.Resource {
 				},
 				DiffSuppressFunc: suppressEquivalentDropParams,
 				Description:      "Additional parameters to pass to litellm_params beyond the standard ones",
+			},
+			"batch_enqueued_token_limit": {
+				Type: schema.TypeInt, Optional: true, Computed: true,
+				ValidateFunc: validation.IntAtLeast(1),
+				Description:  "Shared batch enqueued-token pool for this model deployment.",
 			},
 		},
 	}

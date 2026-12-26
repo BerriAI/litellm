@@ -103,6 +103,8 @@ The following arguments are supported:
 
 * `allowed_routes` - (Optional) List of proxy routes this key is allowed to call.
 
+* `allowed_ips` - (Optional) List of client IPv4 or IPv6 addresses and CIDR ranges allowed to use this key. Omit on update to keep the stored list, or set to `[]` to send an empty list and clear the restriction (proxy admin only).
+
 * `allowed_passthrough_routes` - (Optional) List of pass-through routes this key is allowed to call.
 
 * `rpm_limit_type` - (Optional) How the RPM limit is enforced. One of `guaranteed_throughput`, `best_effort_throughput` or `dynamic`.
@@ -114,6 +116,12 @@ The following arguments are supported:
 * `organization_id` - (Optional) ID of the organization this key belongs to.
 
 * `project_id` - (Optional) ID of the project this key belongs to. Changing this forces a new key to be created.
+
+* `mcp_tool_search_ranking` - (Optional) MCP tool-search ranking method, `keyword` or `embedding`.
+* `mcp_tool_search_embedding_model` - (Optional) Embedding model used for MCP tool-search ranking.
+* `mcp_servers` - (Optional) List of MCP server IDs this key is allowed to access (stored under `object_permission.mcp_servers`). Omit to keep the current list on update, or set to `[]` to clear it.
+* `mcp_auth_profiles` - (Optional, Forces new resource) Map of MCP server ID to named authentication account ID (stored under `object_permission.mcp_auth_profiles`). Every server ID in this map must also be listed in `mcp_servers`. Requires a proxy admin key.
+* `lens_enabled` - (Optional) Set to `"true"` or `"false"` to override Lens collection for the key. Set to `"inherit"` to use the team default. Omit to leave the current setting unchanged.
 
 ## Attribute Reference
 

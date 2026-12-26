@@ -114,6 +114,25 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 				RequiredWith: []string{"auth_value_wo"},
 				Description:  "Version of auth_value_wo. Change it whenever auth_value_wo changes to trigger an update.",
 			},
+			"additional_auth_wo": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				WriteOnly:    true,
+				Sensitive:    true,
+				RequiredWith: []string{"additional_auth_wo_version"},
+				ValidateFunc: validateMCPAdditionalAuthJSON,
+				Description: "Write-only JSON array of named authentication accounts for this MCP server. " +
+					"Each entry defines an id and either static token credentials or OAuth 2.0 client credentials. " +
+					"Sent on creation or when additional_auth_wo_version changes and never written to plan or state. " +
+					"Requires Terraform 1.11 or later. Send \"[]\" with a bumped version or remove both attributes to clear stored accounts.",
+			},
+			"additional_auth_wo_version": {
+				Type:         schema.TypeInt,
+				Optional:     true,
+				RequiredWith: []string{"additional_auth_wo"},
+				ValidateFunc: validation.IntAtLeast(1),
+				Description:  "Positive integer version of additional_auth_wo (at least 1). Change it whenever additional_auth_wo changes to trigger an update.",
+			},
 			"client_id": {
 				Type:        schema.TypeString,
 				Optional:    true,
@@ -236,6 +255,13 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 				Sensitive:   true,
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "Environment variables for the command (stdio transport)",
+			},
+			"oauth_identity_binding": mcpOAuthIdentityBindingSchema(false),
+			"forward_client_meta": {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Computed:    true,
+				Description: "Copy the client's custom params._meta keys onto upstream tools/call requests. Keys the MCP protocol or the gateway own are never forwarded",
 			},
 			"mcp_info": {
 				Type:        schema.TypeList,

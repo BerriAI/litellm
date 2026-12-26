@@ -56,14 +56,15 @@ func TestResourceLiteLLMProjectCreate(t *testing.T) {
 	defer srv.Close()
 
 	d := schema.TestResourceDataRaw(t, resourceLiteLLMProject().Schema, map[string]interface{}{
-		"team_id":       "team-1",
-		"project_alias": "ml-experiments",
-		"description":   "ML experimentation project",
-		"models":        []interface{}{"gpt-4"},
-		"metadata":      map[string]interface{}{"env": "prod"},
-		"tags":          []interface{}{"research", "gpu"},
-		"max_budget":    100.0,
-		"tpm_limit":     5000,
+		"team_id":                          "team-1",
+		"project_alias":                    "ml-experiments",
+		"description":                      "ML experimentation project",
+		"models":                           []interface{}{"gpt-4"},
+		"metadata":                         map[string]interface{}{"env": "prod"},
+		"model_batch_enqueued_token_limit": map[string]interface{}{"gpt-4": 1000},
+		"tags":                             []interface{}{"research", "gpu"},
+		"max_budget":                       100.0,
+		"tpm_limit":                        5000,
 	})
 
 	if err := resourceLiteLLMProjectCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
@@ -87,6 +88,11 @@ func TestResourceLiteLLMProjectCreate(t *testing.T) {
 	}
 	if createPayload["max_budget"] != 100.0 {
 		t.Errorf("expected payload max_budget 100.0, got %v", createPayload["max_budget"])
+	}
+	metadata := createPayload["metadata"].(map[string]interface{})
+	allocations, ok := metadata["model_batch_enqueued_token_limit"].(map[string]interface{})
+	if !ok || allocations["gpt-4"] != float64(1000) || metadata["env"] != "prod" {
+		t.Errorf("metadata = %#v, want numeric allocation and declared metadata", metadata)
 	}
 	if createPayload["tpm_limit"] != float64(5000) {
 		t.Errorf("expected payload tpm_limit 5000, got %v", createPayload["tpm_limit"])

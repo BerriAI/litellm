@@ -29,6 +29,17 @@ longer signal it.
 
 ### Added
 
+- Configure write-only named authentication accounts (`additional_auth_wo` and `additional_auth_wo_version`) on `litellm_mcp_server`, and configure `mcp_servers` and create-time `mcp_auth_profiles` grants under `object_permission` on `litellm_key`.
+- Configure `codex_priority` on `litellm_model` (preserving explicit `0` and omitting unset priorities), export `codex_priority` from the `litellm_model` and `litellm_models` data sources, and accept `none`, `minimal`, `xhigh`, `max`, and `default` for `reasoning_effort` on `litellm_model`.
+- Configure `max_budget_in_organization` on `litellm_organization_member` and `litellm_organization_member_add` (preserving explicit `0` and omitting unset budgets and empty `user_email`).
+- Configure `model_tpm_limit` and `model_rpm_limit` on `litellm_budget` and read them through the `litellm_budget` and `litellm_budgets` data sources, and clear `model_max_budget`, `model_tpm_limit`, and `model_rpm_limit` on `/budget/update` when removed from configuration.
+- Configure MCP client metadata forwarding and OAuth identity binding on servers. Read both settings through the MCP server data sources, and configure MCP tool-search ranking and embedding models on keys and teams.
+- Bind agents to an Okta or Microsoft Entra identity and read the binding through the agent data sources.
+- Attach an existing budget to an organization, configure its per-model budgets, and set `max_budget_alert_emails` for spend threshold alerts on `litellm_organization` and its data source.
+- Clear `max_parallel_requests` on `litellm_user` updates when the attribute is removed from configuration.
+- Set shared batch enqueued-token pools on model deployments and per-model allocations on teams and projects.
+- Override Lens collection on keys or inherit the team default.
+- Configure per-key IP allowlists (`allowed_ips`) on `litellm_key` and read them through the `litellm_key` and `litellm_keys` data sources.
 - **mcp_server**: Support `extra_headers` and `allow_all_keys` on `litellm_mcp_server`. Both attributes are read back from the proxy for drift tracking and preserve stored proxy values when omitted across updates and provider upgrades. Set `extra_headers = []` to clear forwarded headers and `allow_all_keys = false` to disable global virtual-key access.
 - **model**: Optional `access_groups` set on `litellm_model`, sent as `model_info.access_groups` on create and applied through `PATCH /model/{id}/update` on change. Omitted keeps groups assigned elsewhere (for example by `litellm_access_group`) untouched with no diff; `[]` clears them.
 - **mcp_server**: Support `allowed_tools` and AWS SigV4 credential attributes (`aws_region_name`, `aws_service_name`, `aws_role_name`, `aws_session_name`, `aws_access_key_id`, `aws_secret_access_key_wo`, and `aws_session_token_wo`, with `_wo_version` companions) on `litellm_mcp_server`. `allowed_tools` is read back from the proxy for drift tracking and clears when set to `[]`. Unchanged or omitted AWS credential fields and `allowed_tools` are omitted from `PUT /v1/mcp/server` so partial updates and provider upgrades preserve existing proxy state.

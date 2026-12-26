@@ -215,6 +215,8 @@ When the upstream URL, issuer, or authentication type changes, Terraform resends
 * `auth_type` - (Optional) Authentication type the proxy uses against this server. Valid values: `none`, `api_key`, `bearer_token`, `basic`, `authorization`, `oauth2`, `aws_sigv4`, `token`, `oauth2_token_exchange`, `oauth2_id_jag`, `true_passthrough`, `oauth_delegate` (`bearer` is still accepted). Defaults to `none`.
 * `auth_value_wo` - (Optional, Write-only, Sensitive) Credential for `api_key`, `bearer_token`, `basic` and `authorization` auth types (the token, or `user:password` for basic). Sent to the proxy on every apply and never written to plan or state. Requires Terraform 1.11 or later and `auth_value_wo_version`.
 * `auth_value_wo_version` - (Optional) Integer that triggers an update when `auth_value_wo` changes. Bump it whenever you rotate the token.
+* `additional_auth_wo` - (Optional, Write-only, Sensitive) JSON array of named authentication accounts for this MCP server. Each entry defines an `id` and either static credentials (`auth_type` and `authentication_token`) or OAuth 2.0 client credentials (`auth_type = "oauth2"`, `oauth2_flow = "client_credentials"`, `token_url`, `client_id`, and `client_secret`). Sent on creation or when `additional_auth_wo_version` changes and never written to plan or state. Requires Terraform 1.11 or later and `additional_auth_wo_version`. Send `"[]"` with a bumped version or remove both attributes to clear stored accounts.
+* `additional_auth_wo_version` - (Optional) Positive integer (at least 1) that triggers an update when `additional_auth_wo` changes. Bump it whenever you add, rotate, or remove named accounts.
 * `client_id` - (Optional) OAuth 2.0 client id the proxy presents to the server's token endpoint (`oauth2` auth types). Not a secret, stored in state.
 * `client_secret_wo` - (Optional, Write-only, Sensitive) OAuth 2.0 client secret paired with `client_id`. Never written to plan or state. Requires Terraform 1.11 or later, `client_id` and `client_secret_wo_version`.
 * `client_secret_wo_version` - (Optional) Integer that triggers an update when `client_secret_wo` changes. Bump it whenever you rotate the secret.
@@ -234,6 +236,9 @@ When the upstream URL, issuer, or authentication type changes, Terraform resends
 * `command` - (Optional) Command to run for stdio transport.
 * `args` - (Optional) List of arguments for the command (stdio transport only). Do not pass secrets as arguments; args are shown in plans, stored unencrypted in state, and visible in the server's process list.
 * `env` - (Optional, Sensitive) Map of environment variables for the command (stdio transport only). Hidden from plan output but still stored unencrypted in state; secure your state backend when configuring tokens here.
+* `forward_client_meta` - (Optional) Copy the custom `params._meta` keys a client sends onto the upstream `tools/call`, for servers that read caller context from `_meta`. Keys the MCP protocol or the gateway own are never forwarded. Omit to preserve the existing server setting. The proxy defaults to `false` on create. Needs a proxy that includes [#55741](https://github.com/BerriAI/litellm/pull/55741).
+
+* `oauth_identity_binding` - (Optional) OAuth identity binding block. Set `issuer` and `audiences`, and choose `mode` from `disabled` (default), `audit`, or `enforce`. Optional fields are `jwks_url`, `principal_claim` (default `email`), `caller_field` (`user_email` by default or `user_id`), and `require_email_verified` (default `true`). Omit the block to preserve the current binding, or set `oauth_identity_binding = []` to clear it.
 
 ### MCP Info Block
 

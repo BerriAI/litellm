@@ -23,7 +23,7 @@ func TestDataSourceOrganizationRead(t *testing.T) {
 			"budget_id": "budget-1",
 			"models": ["gpt-4o"],
 			"spend": 77.5,
-			"metadata": {"env": "prod"},
+			"metadata": {"env": "prod", "max_budget_alert_emails": {"80": ["alerts@example.com"]}},
 			"created_at": "2026-01-01T00:00:00Z",
 			"updated_at": "2026-02-01T00:00:00Z",
 			"litellm_budget_table": {
@@ -68,8 +68,11 @@ func TestDataSourceOrganizationRead(t *testing.T) {
 		}
 	}
 	metadata := d.Get("metadata").(map[string]interface{})
-	if metadata["env"] != "prod" {
+	if metadata["env"] != "prod" || len(metadata) != 1 {
 		t.Errorf("unexpected metadata: %v", metadata)
+	}
+	if got := d.Get("max_budget_alert_emails").(string); got != `{"80":["alerts@example.com"]}` {
+		t.Errorf("unexpected max_budget_alert_emails: %q", got)
 	}
 }
 

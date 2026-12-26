@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -46,6 +47,12 @@ func TestDataSourceBudgetRead_MapsFields(t *testing.T) {
 	if got := d.Get("budget_reset_at").(string); got != "2026-09-01T00:00:00Z" {
 		t.Errorf("expected budget_reset_at set, got %q", got)
 	}
+	if got := d.Get("model_tpm_limit"); !reflect.DeepEqual(got, map[string]interface{}{"gpt-4o": 400000}) {
+		t.Errorf("expected model_tpm_limit {gpt-4o: 400000}, got %#v", got)
+	}
+	if got := d.Get("model_rpm_limit"); !reflect.DeepEqual(got, map[string]interface{}{"gpt-4o": 200}) {
+		t.Errorf("expected model_rpm_limit {gpt-4o: 200}, got %#v", got)
+	}
 }
 
 func TestDataSourceBudgetsRead_MapsList(t *testing.T) {
@@ -59,6 +66,8 @@ func TestDataSourceBudgetsRead_MapsList(t *testing.T) {
 				"max_budget":       10.0,
 				"tpm_limit":        500,
 				"model_max_budget": map[string]interface{}{"gpt-4o": map[string]interface{}{"max_budget": 1.0}},
+				"model_tpm_limit":  map[string]interface{}{"gpt-4o": 400000},
+				"model_rpm_limit":  map[string]interface{}{"gpt-4o": 200},
 			},
 			{
 				"budget_id":   "bud-2",
@@ -95,6 +104,12 @@ func TestDataSourceBudgetsRead_MapsList(t *testing.T) {
 	}
 	if _, ok := mmb["gpt-4o"]; !ok {
 		t.Errorf("expected gpt-4o key in model_max_budget, got %v", mmb)
+	}
+	if got := first["model_tpm_limit"]; !reflect.DeepEqual(got, map[string]interface{}{"gpt-4o": 400000}) {
+		t.Errorf("expected model_tpm_limit {gpt-4o: 400000}, got %#v", got)
+	}
+	if got := first["model_rpm_limit"]; !reflect.DeepEqual(got, map[string]interface{}{"gpt-4o": 200}) {
+		t.Errorf("expected model_rpm_limit {gpt-4o: 200}, got %#v", got)
 	}
 	second := budgets[1].(map[string]interface{})
 	if got := second["soft_budget"].(float64); got != 5.0 {

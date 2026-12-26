@@ -44,7 +44,10 @@ In addition to all arguments above, the following attributes are exported:
 * `mode` - Model mode, e.g. `chat` or `embedding`.
 * `team_id` - Team the deployment is scoped to, if any.
 * `display_name` - Human-readable name returned by `/v1/models`, if configured.
+* `codex_priority` - Priority stored in `model_info.codex_priority` to order the model in the Codex model catalog, if configured.
 * `db_model` - Whether the deployment is stored in the database (as opposed to config).
+
+* `batch_enqueued_token_limit` - Limit for the model's shared pool of enqueued batch tokens.
 
 ## Security Note
 

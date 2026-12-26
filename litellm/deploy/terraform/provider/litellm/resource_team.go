@@ -61,7 +61,10 @@ func ResourceLiteLLMTeam() *schema.Resource {
 				Optional: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 			},
-			loggingCallbackAttr: loggingCallbackSchema(),
+			"mcp_tool_search_ranking":         mcpToolSearchRankingSchema(),
+			batchTokenAllocations:             batchTokenAllocationsSchema(),
+			"mcp_tool_search_embedding_model": mcpToolSearchEmbeddingModelSchema(),
+			loggingCallbackAttr:               loggingCallbackSchema(),
 			"server_metadata": {
 				Type:        schema.TypeMap,
 				Computed:    true,
@@ -259,6 +262,9 @@ func resourceLiteLLMTeamCreate(d *schema.ResourceData, m interface{}) error {
 
 	teamID := resolveTeamID(d)
 	teamData := buildTeamData(d, teamID)
+	if permission := mcpToolSearchPermission(d, false); permission != nil {
+		teamData["object_permission"] = permission
+	}
 
 	// Throughput limit types are only accepted by /team/new, not /team/update.
 	for _, key := range []string{"rpm_limit_type", "tpm_limit_type"} {
@@ -267,13 +273,18 @@ func resourceLiteLLMTeamCreate(d *schema.ResourceData, m interface{}) error {
 		}
 	}
 
-	if len(d.Get(loggingCallbackAttr).([]interface{})) != 0 {
-		metadata := buildTeamMetadata(d)
+	_, hasAllocations := d.GetOk(batchTokenAllocations)
+	hasCallbacks := len(d.Get(loggingCallbackAttr).([]interface{})) != 0
+	if hasAllocations || hasCallbacks {
+		metadata, _ := teamData["metadata"].(map[string]interface{})
 		if metadata == nil {
 			metadata = map[string]interface{}{}
 		}
-		if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
-			return err
+		updateBatchTokenAllocations(d, metadata, false)
+		if hasCallbacks {
+			if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
+				return err
+			}
 		}
 		teamData["metadata"] = metadata
 	}
@@ -319,10 +330,16 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("team_id", d.Id())
 	d.Set("team_alias", GetStringValue(teamResp.TeamAlias, d.Get("team_alias").(string)))
 	d.Set("organization_id", GetStringValue(teamResp.OrganizationID, d.Get("organization_id").(string)))
+	if err := readMCPToolSearchPermission(d, teamResp.ObjectPermission); err != nil {
+		return err
+	}
 
 	metadata, tags, alertEmails := splitTeamMetadata(teamResp.Metadata)
 	d.Set("metadata", declaredTeamMetadata(metadata, d.Get("metadata").(map[string]interface{})))
 	d.Set("server_metadata", serverTeamMetadata(teamResp.Metadata))
+	if err := d.Set(batchTokenAllocations, teamResp.Metadata[batchTokenAllocations]); err != nil {
+		return err
+	}
 	if err := readLoggingCallbacks(d, teamResp.Metadata); err != nil {
 		return err
 	}
@@ -514,6 +531,9 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 
 func legacyTeamUpdate(d *schema.ResourceData, client *Client) error {
 	teamData := buildTeamData(d, d.Id())
+	if permission := mcpToolSearchPermission(d, true); permission != nil {
+		teamData["object_permission"] = permission
+	}
 	declared, hasMetadata := teamData["metadata"].(map[string]interface{})
 	callbacksChanged := d.HasChange(loggingCallbackAttr)
 	fallbacksChanged := d.HasChange("router_settings_fallbacks")
@@ -544,6 +564,7 @@ func legacyTeamUpdate(d *schema.ResourceData, client *Client) error {
 					return err
 				}
 			}
+			updateBatchTokenAllocations(d, metadata, true)
 			teamData["metadata"] = metadata
 		}
 		if fallbacksChanged {
@@ -857,6 +878,7 @@ var teamFieldsStoredInMetadata = []string{
 	"prompts",
 	"team_member_budget_id",
 	"secret_manager_settings",
+	batchTokenAllocations,
 }
 
 func shouldFallbackTeamPatch(statusCode int) bool {
@@ -902,6 +924,7 @@ func buildTeamMetadataPatch(d *schema.ResourceData) map[string]interface{} {
 	} else if d.HasChange("soft_budget_alerting_emails") {
 		patch["soft_budget_alerting_emails"] = nil
 	}
+	patchBatchTokenAllocations(d, patch)
 
 	if len(patch) == 0 {
 		return nil
@@ -911,6 +934,9 @@ func buildTeamMetadataPatch(d *schema.ResourceData) map[string]interface{} {
 
 func buildTeamPatchData(d *schema.ResourceData, client *Client) (map[string]interface{}, error) {
 	patchData := buildTeamData(d, d.Id())
+	if permission := mcpToolSearchPermission(d, true); permission != nil {
+		patchData["object_permission"] = permission
+	}
 	delete(patchData, "metadata")
 
 	metadataPatch := buildTeamMetadataPatch(d)
@@ -930,7 +956,7 @@ func buildTeamPatchData(d *schema.ResourceData, client *Client) (map[string]inte
 			return nil, fmt.Errorf("team %s not found", d.Id())
 		}
 		if callbacksChanged {
-			if !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") {
+			if !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") && !d.HasChange(batchTokenAllocations) {
 				metadataPatch = map[string]interface{}{}
 			} else if metadataPatch == nil {
 				metadataPatch = map[string]interface{}{}
@@ -1078,7 +1104,7 @@ func mergeTeamMetadata(server, oldDeclared, newDeclared, teamData map[string]int
 	clearable := teamClearableFieldMap()
 	result := make(map[string]interface{}, len(server)+len(newDeclared))
 	for k, v := range server {
-		if _, isOwned := owned[k]; !isOwned {
+		if _, isOwned := owned[k]; !isOwned || k == batchTokenAllocations {
 			result[k] = v
 			continue
 		}
@@ -1106,7 +1132,7 @@ func buildTeamMetadata(d *schema.ResourceData) map[string]interface{} {
 	if v, ok := d.GetOk("soft_budget_alerting_emails"); ok {
 		metadata["soft_budget_alerting_emails"] = v
 	}
-	if len(metadata) == 0 && !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") {
+	if len(metadata) == 0 && !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") && !d.HasChange(batchTokenAllocations) {
 		return nil
 	}
 	return metadata
