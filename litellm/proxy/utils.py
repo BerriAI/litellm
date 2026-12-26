@@ -191,6 +191,8 @@ from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
     is_guardrail_intervention,
     merged_guardrail_entries,
+    record_web_search_denied,
+    web_search_was_denied,
 )
 from litellm.integrations.custom_logger import NO_OP_STREAM_CHUNK_HOOK, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.call import CallFacts
@@ -412,6 +414,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.responses.bridge_check import str_keyed_mapping
 from litellm.router_attempt import for_requested_model
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
@@ -2725,6 +2728,15 @@ def _parallel_input(
     return independent_snapshot(raw_request_snapshot)
 
 
+def _carry_web_search_denial(
+    scanned: object,
+    data: dict[str, object],  # mutable-ok: the live request payload the marker is recorded on
+) -> None:
+    scanned_request: Final = str_keyed_mapping(scanned)
+    if scanned_request is not None and web_search_was_denied(scanned_request):
+        record_web_search_denied(data)
+
+
 @dataclass(slots=True, eq=False)
 class _PreCallRun:
     user_api_key_dict: UserAPIKeyAuth
@@ -2750,6 +2762,7 @@ class _PreCallRun:
             result = slot[0]
             if callback.scan_raw_request and not isinstance(result, BaseException) and result is not None:
                 callback.mark_pre_call_hook_ran(data)
+                _carry_web_search_denial(result, data)
             if isinstance(result, BaseException) and not isinstance(result, SensitiveDataRouteException):
                 _record_raising_guardrail(data, callback)
 
@@ -3911,6 +3924,7 @@ class ProxyLogging:
                 # via _pre_call_hook_already_ran and re-run the same guardrail a
                 # second time on live kwargs.
                 callback.mark_pre_call_hook_ran(data)
+            _carry_web_search_denial(input_data, data)  # pyright: ignore[reportUnknownArgumentType]  # independent_snapshot returns an unparameterized dict
             return data
         if result is None:
             return data

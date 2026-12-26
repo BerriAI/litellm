@@ -11,9 +11,10 @@ from fastapi import HTTPException
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.exceptions import RejectedRequestError
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, web_search_was_denied
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral
@@ -1065,3 +1066,36 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
     expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
     assert data["input"] == expected
     assert logging_obj.model_call_details["messages"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_in_parallel", [False, True], ids=["sequential", "parallel"])
+@pytest.mark.parametrize(("decision", "denied"), [("deny", True), ("allow", False)])
+async def test_scan_raw_request_tool_permission_keeps_its_web_search_denial_on_the_live_request(
+    decision: str, denied: bool, run_in_parallel: bool, proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="tools",
+        rules=[{"id": "search", "tool_name": "^web_search$", "decision": decision}],
+        default_action="allow",
+        on_disallowed_action="block",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        scan_raw_request=True,
+        run_in_parallel=run_in_parallel,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    live_request: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data={
+            "model": "bedrock-claude",
+            "messages": [{"role": "user", "content": "latest ai news"}],
+            "web_search_options": {},
+            "metadata": {},
+        },
+        call_type="acompletion",
+    )
+
+    assert web_search_was_denied(live_request) is denied, live_request

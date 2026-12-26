@@ -138,7 +138,7 @@ WEBSEARCH_DOMAIN_FILTER_KEY: Final = "_litellm_websearch_domain_filter"
 _RESPONSE_CONTENT_FIELD: Final = "content"
 
 _OPTIONAL_PARAMS: Final = TypeAdapter(Mapping[str, object])
-_PARAM_NAMES: Final = TypeAdapter(list[str])
+_LISTED_PARAM_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
 
 _CLAUDE_CODE_WEB_SEARCH_PROMPT_PREFIX: Final = "Perform a web search for the query:"
 
@@ -505,21 +505,34 @@ def _deployment_drops_web_search_options(kwargs: Mapping[str, object]) -> bool:
     return isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params
 
 
-def _model_accepts_param(param: str, kwargs: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
-    if param in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
-        return True
+def _listed_supported_params(
+    kwargs: Mapping[str, object], model: str, custom_llm_provider: str
+) -> tuple[str, ...] | None:
     model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
     resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
     deployment_base_model: Final = model_info.get("base_model") if model_info is not None else None
-    supported: Final = _PARAM_NAMES.validate_python(
+    return _LISTED_PARAM_NAMES.validate_python(
         litellm.get_supported_openai_params(
             model=resolved_model.removeprefix("responses/"),
             custom_llm_provider=provider,
             base_model=_optional_str(kwargs.get("base_model")) or _optional_str(deployment_base_model),
         )
-        or []
     )
-    return param in supported
+
+
+def _model_accepts_param(param: str, kwargs: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    if param in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
+        return True
+    return param in (_listed_supported_params(kwargs, model, custom_llm_provider) or ())
+
+
+def _model_is_listed_as_rejecting_web_search_options(
+    kwargs: Mapping[str, object], model: str, custom_llm_provider: str
+) -> bool:
+    if "web_search_options" in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
+        return False
+    supported: Final = _listed_supported_params(kwargs, model, custom_llm_provider)
+    return supported is not None and "web_search_options" not in supported
 
 
 def _web_search_options_pass_the_param_check(
@@ -604,9 +617,9 @@ def _needs_interception_to_search_through_web_search_options(
         or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
     ):
         return False
-    return _bedrock_rejects_hosted_web_search(model, custom_llm_provider) or not _model_accepts_param(
-        "web_search_options", kwargs, model, custom_llm_provider
-    )
+    return _bedrock_rejects_hosted_web_search(
+        model, custom_llm_provider
+    ) or _model_is_listed_as_rejecting_web_search_options(kwargs, model, custom_llm_provider)
 
 
 def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
