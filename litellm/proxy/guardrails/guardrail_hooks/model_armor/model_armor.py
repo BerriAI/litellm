@@ -773,6 +773,85 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
 
+    # Call types whose user text lives in data["prompt"] instead of messages (video / image generation & edits).
+    _PROMPT_ONLY_CALL_TYPES: Final = frozenset(
+        {
+            "video_generation",
+            "avideo_generation",
+            "video_remix",
+            "avideo_remix",
+            "video_edit",
+            "avideo_edit",
+            "video_extension",
+            "avideo_extension",
+            "image_generation",
+            "aimage_generation",
+            "image_edit",
+            "aimage_edit",
+        }
+    )
+    # Image / video attachments on these requests. Model Armor does not accept them, so only the text prompt is scanned.
+    _PROMPT_ONLY_MEDIA_FIELDS: Final = ("input_reference", "image", "mask", "video")
+
+    async def _scan_prompt_only_request(self, data: dict, call_type: object, hook_label: str) -> dict:
+        """Scan data["prompt"] for prompt-only call types (video / image generation), which have no messages."""
+        from litellm.proxy.common_utils.callback_utils import (
+            add_guardrail_to_applied_guardrails_header,
+        )
+
+        call_type_value = getattr(call_type, "value", call_type)
+        prompt = data.get("prompt") if call_type_value in self._PROMPT_ONLY_CALL_TYPES else None
+        if not isinstance(prompt, str) or not prompt.strip():
+            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
+            return data
+
+        if any(data.get(field) for field in self._PROMPT_ONLY_MEDIA_FIELDS):
+            verbose_proxy_logger.info(
+                "Model Armor: call_type=%s has image/video inputs; only the text prompt is scanned", call_type_value
+            )
+
+        try:
+            armor_response: Final = await self.make_model_armor_request(
+                content=prompt,
+                source="user_prompt",
+                request_data=data,
+            )
+
+            blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
+            _, metadata = get_or_create_metadata_bucket(data)
+            metadata["_model_armor_response"] = self._append_armor_response(
+                metadata.get("_model_armor_response"),
+                self._build_logging_response(armor_response),
+            )
+            if blocked or metadata.get("_model_armor_status") == "blocked":
+                metadata["_model_armor_status"] = "blocked"
+            else:
+                metadata["_model_armor_status"] = "success"
+
+            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+
+            if blocked:
+                raise HTTPException(
+                    status_code=400,
+                    detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
+                )
+
+            if self.mask_request_content:
+                sanitized_content: Final = self._get_sanitized_content(armor_response)
+                if sanitized_content and sanitized_content != prompt:
+                    data["prompt"] = sanitized_content
+
+        except ModelArmorAPIError as e:
+            self._raise_if_fail_closed(e)
+        except HTTPException:
+            raise
+        except Exception as e:
+            verbose_proxy_logger.error("Model Armor %s error: %s", hook_label, str(e), exc_info=True)
+            if self.optional_params.get("fail_on_error", True):
+                raise
+
+        return data
+
     @log_guardrail_information
     async def async_pre_call_hook(
         self,
@@ -796,8 +875,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         messages: Final = data.get("messages")
         if not messages:
-            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
-            return data
+            # No messages: prompt-only requests (video / image generation) are scanned via data["prompt"].
+            return await self._scan_prompt_only_request(data=data, call_type=call_type, hook_label="pre-call")
 
         # Extract content from messages using helper from common_utils
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -895,8 +974,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         messages: Final = data.get("messages")
         if not messages:
-            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
-            return data
+            # No messages: prompt-only requests (video / image generation) are scanned via data["prompt"].
+            return await self._scan_prompt_only_request(data=data, call_type=call_type, hook_label="moderation")
 
         # Extract content from messages
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
