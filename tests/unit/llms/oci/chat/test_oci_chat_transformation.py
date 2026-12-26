@@ -1269,6 +1269,55 @@ def test_generic_response_bills_cached_prompt_tokens_at_the_cache_read_rate(loca
     assert litellm.completion_cost(completion_response=result, model=f"oci/{model}") == pytest.approx(expected)
 
 
+# chatResponse.usage that OCI's GenerativeAiInferenceClient.chat returned in us-chicago-1 on 2026-12-25 for "Write two
+# sentences about the sea.": xAI and Gemini leave reasoning out of completionTokens and add it to totalTokens, while
+# gpt-oss counts it inside completionTokens
+@pytest.mark.parametrize(
+    ("model", "prompt", "visible", "reasoning", "total", "billed_output"),
+    [
+        ("xai.grok-4.3", 199, 44, 228, 471, 272),
+        ("google.gemini-2.5-flash", 7, 40, 137, 184, 177),
+        ("openai.gpt-oss-120b", 74, 81, 33, 155, 81),
+    ],
+)
+def test_generic_response_bills_every_output_token_oci_counts(
+    local_model_cost_map, model, prompt, visible, reasoning, total, billed_output
+):
+    oci_response: Final = {
+        "modelId": model,
+        "modelVersion": "1.0",
+        "chatResponse": {
+            "apiFormat": "GENERIC",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "ASSISTANT", "content": [{"type": "TEXT", "text": "The sea is wide."}]},
+                    "finishReason": "STOP",
+                }
+            ],
+            "timeCreated": "2026-12-25T00:00:00Z",
+            "usage": {
+                "promptTokens": prompt,
+                "completionTokens": visible,
+                "totalTokens": total,
+                "completionTokensDetails": {"reasoningTokens": reasoning},
+            },
+        },
+    }
+    result: Final = handle_generic_response(
+        json_data=oci_response,
+        model=model,
+        model_response=ModelResponse(),
+        raw_response=httpx.Response(status_code=200, json=oci_response),
+    )
+    row: Final = litellm.model_cost[f"oci/{model}"]
+
+    assert result.usage.prompt_tokens + result.usage.completion_tokens == total
+    assert litellm.completion_cost(completion_response=result, model=f"oci/{model}") == pytest.approx(
+        prompt * row["input_cost_per_token"] + billed_output * row["output_cost_per_token"]
+    )
+
+
 class TestOCIStreamingSignedBody:
     """
     Unit test for Bug 1: sync and async streaming paths must use signed_json_body

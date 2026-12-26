@@ -358,9 +358,14 @@ def handle_generic_response(
     if oci_usage.completionTokensDetails and oci_usage.completionTokensDetails.reasoningTokens is not None:
         reasoning_tokens = oci_usage.completionTokensDetails.reasoningTokens
     cached_tokens: Final = oci_usage.promptTokensDetails.cachedTokens if oci_usage.promptTokensDetails else None
+    visible_tokens: Final = oci_usage.completionTokens or 0
+    reasoning_outside_completion: Final = (
+        reasoning_tokens is not None
+        and oci_usage.totalTokens == oci_usage.promptTokens + visible_tokens + reasoning_tokens
+    )
     model_response.usage = Usage(
         prompt_tokens=oci_usage.promptTokens,
-        completion_tokens=oci_usage.completionTokens or 0,
+        completion_tokens=visible_tokens + (reasoning_tokens or 0) if reasoning_outside_completion else visible_tokens,
         total_tokens=oci_usage.totalTokens,
         reasoning_tokens=reasoning_tokens,
         prompt_tokens_details=(
